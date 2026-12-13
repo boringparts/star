@@ -1,0 +1,147 @@
+import {
+  agentSessionSchema,
+  agentSessionSummaryStatusSchema,
+  entryIdSchema,
+  harnessSchema,
+  hubDiagnosticsSchema,
+  hubModelsResponseSchema,
+  hubNodeDetailResponseSchema,
+  hubNodesResponseSchema,
+  hubSessionDetailResponseSchema,
+  hubSessionsResponseSchema,
+  hubTurnDetailResponseSchema,
+  isoTimestampSchema,
+  modelSchema,
+  nodeIdSchema,
+  providerSchema,
+  sessionIdSchema,
+  transcriptRecordSchema,
+  turnIdSchema,
+  attachmentIdSchema,
+} from "@star/protocol";
+import { z } from "zod";
+
+const positiveIntStringSchema = z
+  .string()
+  .regex(/^[1-9]\d*$/u, "Must be a positive integer.");
+
+const nonNegIntStringSchema = z
+  .string()
+  .regex(/^\d+$/u, "Must be a non-negative integer.");
+
+const connectionInputShape = {
+  hubUrl: z.string().trim().min(1).optional(),
+  token: z.string().trim().min(1).optional(),
+};
+
+export const nodesInputSchema = z.object({
+  node: nodeIdSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const nodeDetailInputSchema = z.object({
+  nodeId: nodeIdSchema,
+  ...connectionInputShape,
+});
+
+export const modelsInputSchema = z.object({
+  node: nodeIdSchema.optional(),
+  harness: harnessSchema.optional(),
+  provider: providerSchema.optional(),
+  model: modelSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const sessionsInputSchema = z.object({
+  node: nodeIdSchema.optional(),
+  status: agentSessionSummaryStatusSchema.optional(),
+  harness: harnessSchema.optional(),
+  provider: providerSchema.optional(),
+  model: modelSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const sessionDetailInputSchema = z.object({
+  sessionId: sessionIdSchema,
+  cursor: nonNegIntStringSchema.optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const turnDetailInputSchema = z.object({
+  turnId: turnIdSchema,
+  cursor: nonNegIntStringSchema.optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const entryDetailInputSchema = z.object({
+  entryId: entryIdSchema,
+  ...connectionInputShape,
+});
+
+export const attachmentDownloadInputSchema = z.object({
+  attachmentId: attachmentIdSchema,
+  out: z.string().trim().min(1),
+  ...connectionInputShape,
+});
+
+export const diagnosticsInputSchema = z.object({
+  ...connectionInputShape,
+});
+
+export const exportInputSchema = z.object({
+  out: z.string().trim().min(1),
+  node: nodeIdSchema.optional(),
+  session: sessionIdSchema.optional(),
+  from: isoTimestampSchema.optional(),
+  to: isoTimestampSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const nodesOutputSchema = hubNodesResponseSchema;
+export const nodeDetailOutputSchema = hubNodeDetailResponseSchema;
+export const modelsOutputSchema = hubModelsResponseSchema;
+export const sessionsOutputSchema = hubSessionsResponseSchema;
+export const sessionDetailOutputSchema = hubSessionDetailResponseSchema;
+export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
+export const entryDetailOutputSchema = transcriptRecordSchema;
+export const diagnosticsOutputSchema = hubDiagnosticsSchema;
+
+export const attachmentDownloadOutputSchema = z.object({
+  attachmentId: attachmentIdSchema,
+  outPath: z.string().min(1),
+  byteLength: z.number().int().nonnegative(),
+  sha256: z.string().min(1),
+});
+
+export const exportOutputSchema = z.object({
+  outDir: z.string().min(1),
+  transcriptPath: z.string().min(1),
+  recordsCount: z.number().int().nonnegative(),
+  gapsCount: z.number().int().nonnegative(),
+  inlineAttachmentsDownloaded: z.number().int().nonnegative(),
+  externalReferencesCount: z.number().int().nonnegative(),
+  totalAttachmentBytes: z.number().int().nonnegative(),
+  attachmentPaths: z.array(z.string().min(1)),
+});
+
+export const hubFailurePayloadSchema = z.object({
+  code: z.string().min(1),
+  message: z.string().min(1),
+  statusCode: z.number().int().positive().optional(),
+});
+
+export const notFoundFailurePayloadSchema = z.object({
+  id: z.string().min(1),
+  code: z.string().min(1),
+  message: z.string().min(1),
+});
+
+export const nodeDetailSessionsSummarySchema = z.array(agentSessionSchema);

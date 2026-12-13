@@ -8,6 +8,7 @@ import {
   toolCallIdSchema,
   turnIdSchema,
 } from "./identifiers.ts";
+import { sha256Utf8Hex } from "./sha256.ts";
 import { harnessSchema } from "./target.ts";
 
 export const transcriptCompletenessSchema = z.enum([
@@ -58,6 +59,69 @@ export const transcriptAttachmentRefSchema = z.object({
 export type TranscriptAttachmentRef = z.output<
   typeof transcriptAttachmentRefSchema
 >;
+
+const SAFE_PATH_SEGMENT_CHARS = /[^A-Za-z0-9._-]/gu;
+
+function sanitizeFilenameSegment(
+  raw: string | undefined,
+  fallback: string,
+): string {
+  if (raw === undefined) {
+    return fallback;
+  }
+  const normalized = raw.replaceAll("\\", "/");
+  const base = normalized.split("/").at(-1) ?? "";
+  const cleaned = base
+    .replace(SAFE_PATH_SEGMENT_CHARS, "_")
+    .replace(/^\.+/u, "")
+    .slice(0, 80);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+/**
+ * Builds a deterministic, collision-free, traversal-safe relative export path
+ * for an inline attachment under `attachments/<safeId>-<hash8>-<safeName>`.
+ */
+export function buildSafeAttachmentExportPath(
+  attachmentId: string,
+  originalName?: string,
+): string {
+  const safeId = sanitizeFilenameSegment(attachmentId, "attachment");
+  const hash8 = sha256Utf8Hex(attachmentId).slice(0, 8);
+  const safeName = sanitizeFilenameSegment(originalName, "attachment.bin");
+  return `attachments/${safeId}-${hash8}-${safeName}`;
+}
+
+/**
+ * Validates that a relative export path is strictly a single flat file inside
+ * `attachments/` (`attachments/<single-safe-segment>`) so inline attachments
+ * never overwrite `transcript.jsonl`, escape the export directory, or create
+ * file/directory prefix conflicts.
+ */
+export function isSafeRelativeExportPath(relativePath: string): boolean {
+  if (
+    relativePath.length === 0 ||
+    relativePath.includes("\0") ||
+    relativePath.includes("\\") ||
+    relativePath.includes(":") ||
+    relativePath.startsWith("/")
+  ) {
+    return false;
+  }
+  const segments = relativePath.split("/");
+  if (segments.length !== 2 || segments[0] !== "attachments") {
+    return false;
+  }
+  const filename = segments[1];
+  return (
+    filename !== undefined &&
+    filename.length > 0 &&
+    filename !== "." &&
+    filename !== ".." &&
+    !filename.startsWith(".") &&
+    /^[A-Za-z0-9._-]+$/u.test(filename)
+  );
+}
 
 export const transcriptEntryIndexSchema = z.object({
   entryId: entryIdSchema,

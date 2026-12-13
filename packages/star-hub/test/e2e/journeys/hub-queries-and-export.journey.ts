@@ -1,0 +1,390 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, renameSync } from "node:fs";
+import path from "node:path";
+
+import type {
+  HubDiagnostics,
+  HubExportRecord,
+  HubModelsResponse,
+  HubNodesResponse,
+  HubSessionDetailResponse,
+  HubSessionsResponse,
+  TranscriptRecord,
+} from "@star/protocol";
+
+import {
+  LARGE_SECRET_BODY,
+  MULTI_SLASH_MODEL,
+  seedPrimaryHubDataset,
+  seedSecondaryHubDataset,
+  startBuiltHubServer,
+  startExternalTrapServer,
+  type SeededHubDataset,
+  type StartedHubServer,
+  type TrapHttpServer,
+} from "../../support/hub-test-harness.ts";
+import type { CliJourney, CliJourneyContext } from "../journey.ts";
+
+type JourneyState = {
+  readonly hubA: StartedHubServer;
+  readonly hubB: StartedHubServer;
+  readonly trap: TrapHttpServer;
+  readonly seeded: SeededHubDataset;
+  readonly exportInitialDir: string;
+  readonly exportFilteredDir: string;
+  hubsStopped: boolean;
+};
+
+const states = new Map<string, JourneyState>();
+
+function parseEnvelopeData<T>(stdout: string): T {
+  const parsed = JSON.parse(stdout) as {
+    readonly schemaVersion: string;
+    readonly kind: string;
+    readonly data: T;
+  };
+  assert.equal(parsed.schemaVersion, "3");
+  assert.equal(parsed.kind, "data");
+  return parsed.data;
+}
+
+const journey: CliJourney = {
+  name: "hub-queries-and-export",
+  modes: ["source", "packed"],
+
+  async setup(context: CliJourneyContext) {
+    const trap = await startExternalTrapServer();
+    const hubA = await startBuiltHubServer();
+    const hubB = await startBuiltHubServer({
+      ingestToken: "hub-b-s4-ingest-token",
+      readToken: "hub-b-s4-read-token",
+    });
+
+    try {
+      const seeded = await seedPrimaryHubDataset({
+        baseUrl: hubA.baseUrl,
+        ingestToken: hubA.ingestToken,
+        externalTrapUrl: trap.url,
+      });
+      await seedSecondaryHubDataset({
+        baseUrl: hubB.baseUrl,
+        ingestToken: hubB.ingestToken,
+      });
+
+      states.set(context.workDir, {
+        hubA,
+        hubB,
+        trap,
+        seeded,
+        exportInitialDir: path.join(context.workDir, "export-initial"),
+        exportFilteredDir: path.join(context.workDir, "export-filtered"),
+        hubsStopped: false,
+      });
+    } catch (error) {
+      await hubA.stop();
+      await hubB.stop();
+      await trap.close();
+      throw error;
+    }
+  },
+
+  commands(context: CliJourneyContext) {
+    const state = states.get(context.workDir);
+    if (state === undefined) {
+      throw new Error("Missing S4 journey setup state.");
+    }
+    const envHubA = {
+      STAR_HUB_URL: state.hubA.baseUrl,
+      STAR_HUB_READ_TOKEN: state.hubA.readToken,
+    };
+    return [
+      {
+        name: "0: missing hub url",
+        args: ["nodes"],
+        env: { STAR_HUB_URL: "", STAR_HUB_READ_TOKEN: "" },
+      },
+      {
+        name: "1: --hub-url overrides STAR_HUB_URL to Hub B",
+        args: [
+          "nodes",
+          "--hub-url",
+          state.hubB.baseUrl,
+          "--token",
+          state.hubB.readToken,
+        ],
+        env: envHubA,
+      },
+      {
+        name: "2: ingest token rejected with 403",
+        args: ["nodes", "--token", state.hubA.ingestToken],
+        env: envHubA,
+      },
+      {
+        name: "3: nodes query on Hub A",
+        args: ["nodes"],
+        env: envHubA,
+      },
+      {
+        name: "4: models multi-slash filter",
+        args: ["models", "--model", MULTI_SLASH_MODEL],
+        env: envHubA,
+      },
+      {
+        name: "5: models dual provider list text",
+        args: ["models", "--node", "node-alpha", "--output", "text"],
+        env: envHubA,
+      },
+      {
+        name: "6: sessions list without bodies",
+        args: ["sessions", "--limit", "2"],
+        env: envHubA,
+      },
+      {
+        name: "7: session detail page 1",
+        args: ["session", "ses_alpha_multi", "--limit", "3"],
+        env: envHubA,
+      },
+      {
+        name: "8: entry detail on demand (native_other + unknown fields)",
+        args: ["entry", "ent_unknown_native_other"],
+        env: envHubA,
+      },
+      {
+        name: "9: diagnostics Hub vs node snapshots",
+        args: ["diagnostics"],
+        env: envHubA,
+      },
+      {
+        name: "10: cross-page export node-alpha",
+        args: [
+          "export",
+          "--node",
+          "node-alpha",
+          "--out",
+          state.exportInitialDir,
+        ],
+        env: envHubA,
+      },
+      {
+        name: "11: filtered time-window export",
+        args: [
+          "export",
+          "--session",
+          "ses_alpha_multi",
+          "--from",
+          "2026-12-13T10:01:00.000Z",
+          "--to",
+          "2026-12-13T10:02:00.000Z",
+          "--out",
+          state.exportFilteredDir,
+        ],
+        env: envHubA,
+      },
+    ];
+  },
+
+  async assertions({ context, results }) {
+    const state = states.get(context.workDir);
+    if (state === undefined) {
+      throw new Error("Missing S4 journey setup state.");
+    }
+
+    // 0: missing URL fails cleanly.
+    assert.equal(results[0]?.exitCode, 1);
+    assert.match(results[0]?.stderr ?? "", /STAR_HUB_URL/u);
+
+    // 1: --hub-url overrides STAR_HUB_URL to Hub B.
+    assert.equal(results[1]?.exitCode, 0);
+    assert.equal(results[1]?.stderr, "");
+    const hubBNodes = parseEnvelopeData<HubNodesResponse>(
+      results[1]?.stdout ?? "",
+    );
+    assert.deepStrictEqual(
+      hubBNodes.items.map((n) => n.nodeId),
+      ["node-hub-b"],
+    );
+
+    // 2: ingest token rejected with 403.
+    assert.equal(results[2]?.exitCode, 1);
+    assert.match(results[2]?.stderr ?? "", /403/u);
+
+    // 3: nodes query on Hub A (account quota isolated, single-provider quota isolated).
+    assert.equal(results[3]?.exitCode, 0);
+    const nodesA = parseEnvelopeData<HubNodesResponse>(
+      results[3]?.stdout ?? "",
+    );
+    assert.deepStrictEqual(
+      nodesA.items.map((n) => n.nodeId),
+      ["node-alpha", "node-beta"],
+    );
+    const alphaNode = nodesA.items[0]!;
+    const ocQuota = alphaNode.quotaSnapshots.find(
+      (q) => q.harness === "opencode",
+    )!;
+    assert.equal(ocQuota.windows.length, 1);
+    assert.equal(ocQuota.windows[0]?.provider, "star-one");
+
+    // 4 & 5: multi-slash model filter + dual-provider separation + no account quota.
+    assert.equal(results[4]?.exitCode, 0);
+    const filteredModels = parseEnvelopeData<HubModelsResponse>(
+      results[4]?.stdout ?? "",
+    );
+    assert.equal(filteredModels.totalCount, 1);
+    assert.equal(filteredModels.items[0]?.model, MULTI_SLASH_MODEL);
+
+    assert.equal(results[5]?.exitCode, 0);
+    assert.match(results[5]?.stdout ?? "", /provider=star-one/u);
+    assert.match(results[5]?.stdout ?? "", /provider=star-two/u);
+    assert.equal((results[5]?.stdout ?? "").includes("primary_5h"), false);
+
+    // 6: sessions list carries no large detail body.
+    assert.equal(results[6]?.exitCode, 0);
+    assert.equal((results[6]?.stdout ?? "").includes(LARGE_SECRET_BODY), false);
+    const sessionsPage = parseEnvelopeData<HubSessionsResponse>(
+      results[6]?.stdout ?? "",
+    );
+    assert.equal(sessionsPage.totalCount, 4);
+    assert.equal(sessionsPage.items.length, 2);
+
+    // 7: session detail on demand.
+    assert.equal(results[7]?.exitCode, 0);
+    const sessionDetail = parseEnvelopeData<HubSessionDetailResponse>(
+      results[7]?.stdout ?? "",
+    );
+    assert.equal(sessionDetail.session.summaryStatus, "lost");
+    assert.equal(sessionDetail.transcriptEntries.length, 3);
+    assert.equal(sessionDetail.nextTranscriptCursor, "3");
+
+    // 8: entry detail on demand.
+    assert.equal(results[8]?.exitCode, 0);
+    const entryDetail = parseEnvelopeData<TranscriptRecord>(
+      results[8]?.stdout ?? "",
+    );
+    assert.equal(entryDetail.nativeType, "codex.vendor_telemetry");
+    assert.deepStrictEqual(
+      (entryDetail as Record<string, unknown>).vendorExtensionTag,
+      { tier: "custom", preserved: true },
+    );
+
+    // 9: diagnostics.
+    assert.equal(results[9]?.exitCode, 0);
+    const diag = parseEnvelopeData<HubDiagnostics>(results[9]?.stdout ?? "");
+    assert.equal(diag.storage.sessionsCount, 4);
+    assert.equal(diag.nodes.length, 2);
+
+    // 10 & 11: exports succeeded and trap server received 0 requests.
+    assert.equal(results[10]?.exitCode, 0);
+    assert.equal(results[11]?.exitCode, 0);
+    assert.equal(state.trap.requestCount(), 0);
+
+    // STOP BOTH HUBS completely before moving and verifying exported directories offline!
+    await state.hubA.stop();
+    await state.hubB.stop();
+    await state.trap.close();
+    state.hubsStopped = true;
+
+    const movedInitialDir = path.join(
+      context.workDir,
+      "portable-archive-moved",
+    );
+    const movedFilteredDir = path.join(
+      context.workDir,
+      "portable-filtered-moved",
+    );
+    renameSync(state.exportInitialDir, movedInitialDir);
+    renameSync(state.exportFilteredDir, movedFilteredDir);
+
+    // Pure offline verification on moved export directories:
+    const allLines = readFileSync(
+      path.join(movedInitialDir, "transcript.jsonl"),
+      "utf8",
+    )
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as HubExportRecord);
+    assert.equal(allLines.length, state.seeded.totalPrimaryNodeEntries);
+
+    // Verify deterministic session & sequence order across >100 cross-page entries.
+    const sesMultiLines = allLines.filter(
+      (r) => r.sessionId === "ses_alpha_multi",
+    );
+    assert.deepStrictEqual(
+      sesMultiLines.map((r) => r.sequence),
+      [1, 2, 3, 4, 5, 6],
+    );
+    const crossPageLines = allLines.filter(
+      (r) => r.sessionId === "ses_cross_page",
+    );
+    assert.equal(crossPageLines.length, state.seeded.crossPageEntriesCount);
+    assert.equal(crossPageLines[0]?.sequence, 1);
+    assert.equal(
+      crossPageLines.at(-1)?.sequence,
+      state.seeded.crossPageEntriesCount,
+    );
+
+    // Verify gaps, unknown fields, relative attachment path, and exact attachment bytes.
+    const gapLine = allLines.find((r) => r.entryId === "ent_alpha_gap");
+    assert.equal(gapLine?.kind, "gap");
+    assert.equal(gapLine?.completeness, "missing_gap");
+    assert.equal(gapLine?.turnStatus, "lost");
+
+    const nativeOtherLine = allLines.find(
+      (r) => r.entryId === "ent_unknown_native_other",
+    );
+    assert.equal(nativeOtherLine?.nativeType, "codex.vendor_telemetry");
+    assert.deepStrictEqual(
+      (nativeOtherLine as Record<string, unknown>).vendorExtensionTag,
+      { tier: "custom", preserved: true },
+    );
+
+    const attLine = allLines.find((r) => r.entryId === "ent_alpha_att");
+    assert.equal(
+      attLine?.attachment?.relativeExportPath,
+      state.seeded.attachmentRelPath,
+    );
+    const movedAttPath = path.join(
+      movedInitialDir,
+      attLine.attachment.relativeExportPath,
+    );
+    assert.equal(existsSync(movedAttPath), true);
+    assert.equal(
+      Buffer.compare(
+        readFileSync(movedAttPath),
+        Buffer.from(state.seeded.attachmentBytes),
+      ),
+      0,
+    );
+
+    const extLine = allLines.find((r) => r.entryId === "ent_alpha_ext");
+    assert.equal(extLine?.attachment?.delivery, "external_reference");
+    assert.equal(extLine?.attachment?.relativeExportPath, undefined);
+
+    // Verify filtered time-window export range after move.
+    const filteredLines = readFileSync(
+      path.join(movedFilteredDir, "transcript.jsonl"),
+      "utf8",
+    )
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as HubExportRecord);
+    assert.deepStrictEqual(
+      filteredLines.map((r) => r.entryId),
+      ["ent_alpha_msg", "ent_alpha_att", "ent_alpha_gap", "ent_alpha_ext"],
+    );
+  },
+
+  async teardown(context: CliJourneyContext) {
+    const state = states.get(context.workDir);
+    if (state === undefined) {
+      return;
+    }
+    states.delete(context.workDir);
+    if (!state.hubsStopped) {
+      await state.hubA.stop();
+      await state.hubB.stop();
+      await state.trap.close();
+    }
+  },
+};
+
+export default journey;

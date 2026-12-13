@@ -1,6 +1,10 @@
 import { z } from "zod";
 
-import { rawCatalogSchema } from "./catalog.ts";
+import {
+  catalogModelSchema,
+  harnessHealthSchema,
+  rawCatalogSchema,
+} from "./catalog.ts";
 import { daemonDiagnosticsSchema } from "./diagnostics.ts";
 import {
   attachmentIdSchema,
@@ -12,12 +16,22 @@ import {
   turnIdSchema,
 } from "./identifiers.ts";
 import { milestoneEventSchema } from "./milestone.ts";
-import { agentSessionSchema, turnSchema } from "./session.ts";
+import {
+  agentSessionLifecycleSchema,
+  agentSessionSchema,
+  agentSessionSummaryStatusSchema,
+  turnErrorSchema,
+  turnSchema,
+  turnStatusSchema,
+} from "./session.ts";
 import {
   effortSchema,
+  effortSelectionSchema,
+  executionTargetSchema,
   harnessSchema,
   modelSchema,
   observedTargetSchema,
+  providerSchema,
 } from "./target.ts";
 import {
   toolCallSchema,
@@ -26,7 +40,7 @@ import {
   transcriptRecordSchema,
 } from "./transcript.ts";
 import { quotaSnapshotSchema, usageLedgerEntrySchema } from "./usage.ts";
-import { workspaceModeSchema } from "./workspace.ts";
+import { workspaceModeSchema, workspaceSchema } from "./workspace.ts";
 
 export const validationErrorBodySchema = z.object({
   code: z.enum(["INVALID_CONTENT_TYPE", "VALIDATION_ERROR"]),
@@ -448,3 +462,123 @@ export const sessionIdParamSchema = z.object({
 export const turnIdParamSchema = z.object({
   turnId: turnIdSchema,
 });
+
+const hubPageLimitQuerySchema = z
+  .string()
+  .regex(/^[1-9]\d*$/u, "limit must be a positive integer.")
+  .transform(Number)
+  .refine((value) => value <= 1000, "limit must not exceed 1000.")
+  .optional();
+
+export const hubNodesQuerySchema = z.object({
+  nodeId: nodeIdSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: hubPageLimitQuerySchema,
+});
+export type HubNodesQuery = z.output<typeof hubNodesQuerySchema>;
+
+export const hubNodeSummarySchema = z.object({
+  nodeId: nodeIdSchema,
+  lastHeartbeatAt: isoTimestampSchema,
+  diagnosticsObservedAt: isoTimestampSchema.optional(),
+  catalogObservedAt: isoTimestampSchema.optional(),
+  harnesses: z.array(harnessHealthSchema),
+  quotaSnapshots: z.array(quotaSnapshotSchema),
+  modelsCount: z.number().int().nonnegative(),
+  sessionsCount: z.number().int().nonnegative(),
+  transcriptGapsCount: z.number().int().nonnegative(),
+  capacityBlocked: z.boolean().optional(),
+});
+export type HubNodeSummary = z.output<typeof hubNodeSummarySchema>;
+
+export const hubNodesResponseSchema = z.object({
+  items: z.array(hubNodeSummarySchema),
+  totalCount: z.number().int().nonnegative(),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubNodesResponse = z.output<typeof hubNodesResponseSchema>;
+
+export const hubModelsQuerySchema = z.object({
+  nodeId: nodeIdSchema.optional(),
+  harness: harnessSchema.optional(),
+  provider: providerSchema.optional(),
+  model: modelSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: hubPageLimitQuerySchema,
+});
+export type HubModelsQuery = z.output<typeof hubModelsQuerySchema>;
+
+export const hubCatalogModelItemSchema = z.object({
+  ...catalogModelSchema.shape,
+  nodeId: nodeIdSchema,
+  catalogObservedAt: isoTimestampSchema,
+});
+export type HubCatalogModelItem = z.output<typeof hubCatalogModelItemSchema>;
+
+export const hubModelsResponseSchema = z.object({
+  items: z.array(hubCatalogModelItemSchema),
+  totalCount: z.number().int().nonnegative(),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubModelsResponse = z.output<typeof hubModelsResponseSchema>;
+
+export const hubSessionsQuerySchema = z.object({
+  nodeId: nodeIdSchema.optional(),
+  summaryStatus: agentSessionSummaryStatusSchema.optional(),
+  harness: harnessSchema.optional(),
+  provider: providerSchema.optional(),
+  model: modelSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: hubPageLimitQuerySchema,
+});
+export type HubSessionsQuery = z.output<typeof hubSessionsQuerySchema>;
+
+export const hubSessionListItemSchema = z.object({
+  ...agentSessionSchema.shape,
+  transcriptGapsCount: z.number().int().nonnegative(),
+});
+export type HubSessionListItem = z.output<typeof hubSessionListItemSchema>;
+
+export const hubSessionsResponseSchema = z.object({
+  items: z.array(hubSessionListItemSchema),
+  totalCount: z.number().int().nonnegative(),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubSessionsResponse = z.output<typeof hubSessionsResponseSchema>;
+
+export const hubExportJsonlQuerySchema = z
+  .object({
+    nodeId: nodeIdSchema.optional(),
+    sessionId: sessionIdSchema.optional(),
+    from: isoTimestampSchema.optional(),
+    to: isoTimestampSchema.optional(),
+  })
+  .refine(
+    (query) =>
+      query.from === undefined ||
+      query.to === undefined ||
+      Date.parse(query.from) <= Date.parse(query.to),
+    {
+      message: "`from` timestamp must be earlier than or equal to `to`.",
+      path: ["from"],
+    },
+  );
+export type HubExportJsonlQuery = z.output<typeof hubExportJsonlQuerySchema>;
+
+export const hubExportRecordSchema = z.looseObject({
+  ...transcriptRecordSchema.shape,
+  nodeId: nodeIdSchema,
+  sessionLifecycle: agentSessionLifecycleSchema,
+  sessionSummaryStatus: agentSessionSummaryStatusSchema,
+  executionTarget: executionTargetSchema,
+  effortSelection: effortSelectionSchema,
+  observedTarget: observedTargetSchema.optional(),
+  workspace: workspaceSchema,
+  turnSeq: z.number().int().positive().optional(),
+  turnStatus: turnStatusSchema.optional(),
+  turnError: turnErrorSchema.optional(),
+  turnHasTranscriptGap: z.boolean().optional(),
+  toolCall: toolCallSchema.optional(),
+  usageLedger: z.array(usageLedgerEntrySchema).optional(),
+});
+export type HubExportRecord = z.output<typeof hubExportRecordSchema>;

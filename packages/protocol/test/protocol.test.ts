@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 
 import {
   agentSessionSchema,
+  buildSafeAttachmentExportPath,
   canDispatchTurn,
   closeRequestSchema,
   createSessionRequestSchema,
@@ -15,13 +16,22 @@ import {
   gcResponseSchema,
   hubDiagnosticsSchema,
   hubErrorBodySchema,
+  hubExportJsonlQuerySchema,
+  hubExportRecordSchema,
   hubHealthzResponseSchema,
   hubIngestBatchAckSchema,
   hubIngestBatchRequestSchema,
+  hubModelsQuerySchema,
+  hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
+  hubNodesQuerySchema,
+  hubNodesResponseSchema,
   hubSessionDetailResponseSchema,
+  hubSessionsQuerySchema,
+  hubSessionsResponseSchema,
   hubTranscriptSliceQuerySchema,
   hubTurnDetailResponseSchema,
+  isSafeRelativeExportPath,
   invokeRequestSchema,
   milestoneEventSchema,
   nodeIdParamSchema,
@@ -40,6 +50,10 @@ import {
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function hash8(raw: string): string {
+  return sha256(raw).slice(0, 8);
 }
 
 void describe("@star/protocol domain contracts", () => {
@@ -802,5 +816,211 @@ void describe("@star/protocol domain contracts", () => {
       usageLedger: [],
     });
     assert.equal(turnDetail.turn.turnId, "trn_hub_1");
+  });
+
+  void it("validates Hub query, pagination, export record, and safe attachment export path contracts", () => {
+    assert.equal(
+      buildSafeAttachmentExportPath("att_1", "../../dir/my file (v1).png"),
+      `attachments/att_1-${hash8("att_1")}-my_file__v1_.png`,
+    );
+    assert.equal(
+      buildSafeAttachmentExportPath("att_2"),
+      `attachments/att_2-${hash8("att_2")}-attachment.bin`,
+    );
+    // Leading-dot stripping and 80-char truncation must never collide across distinct IDs.
+    assert.notEqual(
+      buildSafeAttachmentExportPath(".att_1", "report.png"),
+      buildSafeAttachmentExportPath("..att_1", "report.png"),
+    );
+    const longPrefix = "a".repeat(85);
+    assert.notEqual(
+      buildSafeAttachmentExportPath(`${longPrefix}_1`, "report.png"),
+      buildSafeAttachmentExportPath(`${longPrefix}_2`, "report.png"),
+    );
+
+    assert.equal(isSafeRelativeExportPath("attachments/att_1-file.bin"), true);
+    assert.equal(
+      isSafeRelativeExportPath(`attachments/att_1-${hash8("att_1")}-file.bin`),
+      true,
+    );
+    assert.equal(isSafeRelativeExportPath("transcript.jsonl"), false);
+    assert.equal(isSafeRelativeExportPath("attachments"), false);
+    assert.equal(isSafeRelativeExportPath("attachments/"), false);
+    assert.equal(isSafeRelativeExportPath("attachments/."), false);
+    assert.equal(isSafeRelativeExportPath("attachments/.."), false);
+    assert.equal(isSafeRelativeExportPath("attachments/.hidden"), false);
+    assert.equal(isSafeRelativeExportPath("attachments/foo/bar.bin"), false);
+    assert.equal(isSafeRelativeExportPath("other/file.bin"), false);
+    assert.equal(isSafeRelativeExportPath("../escape.bin"), false);
+    assert.equal(isSafeRelativeExportPath("/abs/path.bin"), false);
+    assert.equal(isSafeRelativeExportPath("attachments/../escape.bin"), false);
+    assert.equal(isSafeRelativeExportPath("attachments\\win.bin"), false);
+
+    assert.deepStrictEqual(
+      hubNodesQuerySchema.parse({
+        nodeId: "node-a",
+        cursor: "c1",
+        limit: "25",
+      }),
+      { nodeId: "node-a", cursor: "c1", limit: 25 },
+    );
+    assert.equal(hubNodesQuerySchema.safeParse({ limit: "0" }).success, false);
+    assert.equal(
+      hubNodesQuerySchema.safeParse({ limit: "1001" }).success,
+      false,
+    );
+
+    const multiSlashModel = "vendor/same/id+v #1";
+    assert.deepStrictEqual(
+      hubModelsQuerySchema.parse({
+        harness: "opencode",
+        provider: "star-one",
+        model: multiSlashModel,
+        limit: "10",
+      }),
+      {
+        harness: "opencode",
+        provider: "star-one",
+        model: multiSlashModel,
+        limit: 10,
+      },
+    );
+
+    assert.deepStrictEqual(
+      hubSessionsQuerySchema.parse({
+        summaryStatus: "idle",
+        model: multiSlashModel,
+      }),
+      { summaryStatus: "idle", model: multiSlashModel },
+    );
+    assert.equal(
+      hubSessionsQuerySchema.safeParse({ summaryStatus: "not_a_status" })
+        .success,
+      false,
+    );
+
+    assert.equal(
+      hubExportJsonlQuerySchema.safeParse({
+        from: "2026-12-13T10:00:00Z",
+        to: "2026-12-13T09:00:00Z",
+      }).success,
+      false,
+    );
+    assert.deepStrictEqual(
+      hubExportJsonlQuerySchema.parse({
+        nodeId: "node-a",
+        sessionId: "ses_1",
+        from: "2026-12-13T09:00:00Z",
+        to: "2026-12-13T10:00:00Z",
+      }),
+      {
+        nodeId: "node-a",
+        sessionId: "ses_1",
+        from: "2026-12-13T09:00:00Z",
+        to: "2026-12-13T10:00:00Z",
+      },
+    );
+
+    const now = "2026-12-13T03:00:00Z";
+    const nodesRes = hubNodesResponseSchema.parse({
+      items: [
+        {
+          nodeId: "node-a",
+          lastHeartbeatAt: now,
+          harnesses: [{ harness: "codex", status: "ready", observedAt: now }],
+          quotaSnapshots: [],
+          modelsCount: 0,
+          sessionsCount: 0,
+          transcriptGapsCount: 0,
+        },
+      ],
+      totalCount: 1,
+    });
+    assert.equal(nodesRes.items[0]?.nodeId, "node-a");
+
+    const modelsRes = hubModelsResponseSchema.parse({
+      items: [
+        {
+          nodeId: "node-a",
+          catalogObservedAt: now,
+          harness: "opencode",
+          model: multiSlashModel,
+          provider: "star-one",
+          supportedEfforts: ["high"],
+          enabled: true,
+          observedAt: now,
+        },
+      ],
+      totalCount: 1,
+    });
+    assert.equal(modelsRes.items[0]?.model, multiSlashModel);
+
+    const sessionsRes = hubSessionsResponseSchema.parse({
+      items: [
+        {
+          sessionId: "ses_1",
+          nodeId: "node-a",
+          lifecycle: "open",
+          summaryStatus: "idle",
+          executionTarget: { harness: "opencode", model: multiSlashModel },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "inherit",
+            requestedCwd: "/repo",
+            effectiveCwd: "/repo",
+            keepWorktree: false,
+            worktreeRetained: false,
+          },
+          archiveMode: "hub",
+          nativeContextRecoverable: true,
+          turnCount: 1,
+          latestTurnId: "trn_1",
+          latestTurnStatus: "completed",
+          createdAt: now,
+          updatedAt: now,
+          transcriptGapsCount: 0,
+        },
+      ],
+      totalCount: 1,
+    });
+    assert.equal(sessionsRes.items[0]?.transcriptGapsCount, 0);
+
+    const exportRec = hubExportRecordSchema.parse({
+      entryId: "ent_1",
+      sessionId: "ses_1",
+      sequence: 1,
+      turnId: "trn_1",
+      observedAt: now,
+      source: "harness",
+      harness: "opencode",
+      harnessVersion: "2.4.5",
+      kind: "native_other",
+      nativeType: "custom.event",
+      role: "standalone",
+      byteLength: 2,
+      completeness: "complete",
+      contentText: "ok",
+      nativePayload: { raw: 1 },
+      vendorUnknownField: "kept",
+      nodeId: "node-a",
+      sessionLifecycle: "open",
+      sessionSummaryStatus: "idle",
+      executionTarget: { harness: "opencode", model: multiSlashModel },
+      effortSelection: "harness_default",
+      workspace: {
+        mode: "inherit",
+        requestedCwd: "/repo",
+        effectiveCwd: "/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      },
+      turnSeq: 1,
+      turnStatus: "completed",
+      turnHasTranscriptGap: false,
+    });
+    assert.equal(
+      (exportRec as Record<string, unknown>).vendorUnknownField,
+      "kept",
+    );
   });
 });

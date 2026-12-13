@@ -396,13 +396,19 @@ importers:
       '@boringparts/cli-contract':
         specifier: 'catalog:'
         version: 0.7.0
-      '@star/protocol':
-        specifier: workspace:*
-        version: link:../protocol
+      hono:
+        specifier: 'catalog:'
+        version: 4.13.23
       zod:
         specifier: 'catalog:'
         version: 4.6.7
     devDependencies:
+      '@star/api':
+        specifier: workspace:*
+        version: link:../../apps/api
+      '@star/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       '@star/tooling-config':
         specifier: workspace:*
         version: link:../tooling-config

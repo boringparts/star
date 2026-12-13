@@ -7,6 +7,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import {
   agentSessionLifecycleSchema,
   archiveModeSchema,
+  buildSafeAttachmentExportPath,
   daemonDiagnosticsSchema,
   deriveAgentSessionSummary,
   effortSelectionSchema,
@@ -31,14 +32,26 @@ import {
   type AgentSessionLifecycle,
   type DaemonDiagnostics,
   type ExecutionTarget,
+  type HarnessHealth,
+  type HubCatalogModelItem,
   type HubDiagnostics,
+  type HubExportJsonlQuery,
+  type HubExportRecord,
   type HubIngestAttachment,
   type HubIngestBatchAck,
   type HubIngestBatchRequest,
   type HubIngestFactKind,
+  type HubModelsQuery,
+  type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodeDiagnosticsSnapshot,
+  type HubNodeSummary,
+  type HubNodesQuery,
+  type HubNodesResponse,
   type HubSessionDetailResponse,
+  type HubSessionListItem,
+  type HubSessionsQuery,
+  type HubSessionsResponse,
   type HubTurnDetailResponse,
   type MilestoneEvent,
   type ObservedTarget,
@@ -85,6 +98,118 @@ const FORBIDDEN_EXTRA_KEYS = new Set<string>([
 const extraRecordSchema = z.record(z.string(), z.unknown());
 const stringArraySchema = z.array(z.string());
 const quotaWindowsArraySchema = z.array(quotaWindowSchema);
+const DEFAULT_PAGE_LIMIT = 50;
+const EXPORT_BATCH_SIZE = 100;
+
+const nodesCursorSchema = z.strictObject({
+  kind: z.literal("nodes"),
+  nodeId: z.string().min(1),
+});
+
+const modelsCursorSchema = z.strictObject({
+  kind: z.literal("models"),
+  nodeId: z.string().min(1),
+  harness: z.string().min(1),
+  provider: z.string(),
+  model: z.string().min(1),
+  dupIndex: z.number().int().nonnegative(),
+});
+
+const sessionsCursorSchema = z.strictObject({
+  kind: z.literal("sessions"),
+  createdAtMs: z.number().finite(),
+  createdAt: z.string().min(1),
+  sessionId: z.string().min(1),
+});
+
+export class InvalidCursorError extends Error {
+  constructor(message = "Invalid pagination cursor.") {
+    super(message);
+    this.name = "InvalidCursorError";
+  }
+}
+
+function compareStrings(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function encodeCursor(payload: Record<string, unknown>): string {
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+}
+
+function decodeCursor<Schema extends z.ZodType>(
+  raw: string,
+  schema: Schema,
+): z.output<Schema> {
+  try {
+    const json = Buffer.from(raw, "base64url").toString("utf8");
+    const parsed: unknown = JSON.parse(json);
+    const checked = schema.safeParse(parsed);
+    if (!checked.success) {
+      throw new InvalidCursorError();
+    }
+    return checked.data;
+  } catch (error) {
+    if (error instanceof InvalidCursorError) {
+      throw error;
+    }
+    throw new InvalidCursorError();
+  }
+}
+
+function paginateSorted<T, CursorKey extends Record<string, unknown>>(options: {
+  readonly items: readonly T[];
+  readonly cursor: string | undefined;
+  readonly limit: number | undefined;
+  readonly cursorSchema: z.ZodType<CursorKey>;
+  readonly isAfterCursor: (item: T, cursorKey: CursorKey) => boolean;
+  readonly toCursorKey: (item: T) => CursorKey;
+}): {
+  readonly items: T[];
+  readonly totalCount: number;
+  readonly nextCursor?: string;
+} {
+  const totalCount = options.items.length;
+  const cursorKey =
+    options.cursor !== undefined
+      ? decodeCursor(options.cursor, options.cursorSchema)
+      : undefined;
+  const filtered =
+    cursorKey !== undefined
+      ? options.items.filter((item) => options.isAfterCursor(item, cursorKey))
+      : [...options.items];
+  const limit = options.limit ?? DEFAULT_PAGE_LIMIT;
+  const hasMore = filtered.length > limit;
+  const pageItems = filtered.slice(0, limit);
+  const nextCursor =
+    hasMore && pageItems.length > 0
+      ? encodeCursor(options.toCursorKey(pageItems.at(-1)!))
+      : undefined;
+  return {
+    items: pageItems,
+    totalCount,
+    ...(nextCursor !== undefined ? { nextCursor } : {}),
+  };
+}
+
+function mergeNodeHarnesses(
+  catalogHarnesses: readonly HarnessHealth[],
+  diagHarnesses: readonly HarnessHealth[],
+): HarnessHealth[] {
+  const byHarness = new Map<string, HarnessHealth>();
+  for (const candidate of [...catalogHarnesses, ...diagHarnesses]) {
+    const existing = byHarness.get(candidate.harness);
+    if (
+      existing === undefined ||
+      compareIsoTimestamps(candidate.observedAt, existing.observedAt) >= 0
+    ) {
+      byHarness.set(candidate.harness, candidate);
+    }
+  }
+  return [...byHarness.values()].toSorted((left, right) =>
+    compareStrings(left.harness, right.harness),
+  );
+}
 
 class BatchValidationAbortError extends Error {}
 
@@ -151,7 +276,22 @@ function compareIsoTimestamps(left: string, right: string): number {
   ) {
     return leftMs - rightMs;
   }
-  return left.localeCompare(right);
+  return compareStrings(left, right);
+}
+
+function compareSessionsDesc(left: AgentSession, right: AgentSession): number {
+  const timeCmp = compareIsoTimestamps(right.createdAt, left.createdAt);
+  if (timeCmp !== 0) {
+    return timeCmp;
+  }
+  return compareStrings(left.sessionId, right.sessionId);
+}
+
+function compareToolCallsAsc(left: ToolCall, right: ToolCall): number {
+  return (
+    compareIsoTimestamps(left.startedAt, right.startedAt) ||
+    compareStrings(left.toolCallId, right.toolCallId)
+  );
 }
 
 function decodeBase64Strict(
@@ -2844,7 +2984,9 @@ export class HubStorage {
         ? parseJsonWithSchema(optStr(nodeRow, "catalog_json"), rawCatalogSchema)
         : undefined;
 
-    const sessions = sessionRows.map((row) => this.#projectSession(row));
+    const sessions = sessionRows
+      .map((row) => this.#projectSession(row))
+      .toSorted(compareSessionsDesc);
     const quotaSnapshots = this.#getLatestQuotaSnapshotsForNode(nodeId);
     const lastHeartbeatAt =
       nodeRow !== undefined
@@ -2883,11 +3025,10 @@ export class HubStorage {
       .map((row) => this.#projectTurn(asPlainRow(row)));
     const latestTurn = turns.at(-1);
     const toolCalls = this.#db
-      .prepare(
-        "SELECT * FROM hub_tool_calls WHERE session_id = ? ORDER BY started_at ASC, tool_call_id ASC",
-      )
+      .prepare("SELECT * FROM hub_tool_calls WHERE session_id = ?")
       .all(sessionId)
-      .map((row) => this.#projectToolCall(asPlainRow(row)));
+      .map((row) => this.#projectToolCall(asPlainRow(row)))
+      .toSorted(compareToolCallsAsc);
 
     const entrySlice = this.#readTranscriptIndexSlice({
       whereSql: "session_id = ?",
@@ -2956,11 +3097,11 @@ export class HubStorage {
     const toolCalls = this.#db
       .prepare(
         `SELECT * FROM hub_tool_calls
-         WHERE session_id = ? AND turn_id = ?
-         ORDER BY started_at ASC, tool_call_id ASC`,
+         WHERE session_id = ? AND turn_id = ?`,
       )
       .all(session.sessionId, turnId)
-      .map((row) => this.#projectToolCall(asPlainRow(row)));
+      .map((row) => this.#projectToolCall(asPlainRow(row)))
+      .toSorted(compareToolCallsAsc);
 
     const entrySlice = this.#readTranscriptIndexSlice({
       whereSql: "session_id = ? AND turn_id = ?",
@@ -3018,7 +3159,518 @@ export class HubStorage {
     if (raw === undefined) {
       return undefined;
     }
+    return this.#hydrateTranscriptRecord(asPlainRow(raw));
+  }
+
+  getAttachmentContent(attachmentId: string):
+    | {
+        readonly attachment: TranscriptAttachmentRef;
+        readonly bytes?: Uint8Array;
+      }
+    | undefined {
+    const raw = this.#db
+      .prepare("SELECT * FROM hub_attachments WHERE attachment_id = ?")
+      .get(attachmentId);
+    if (raw === undefined) {
+      return undefined;
+    }
     const row = asPlainRow(raw);
+    const attachment = this.#projectAttachmentRow(row);
+    const blob = this.#readBlobBytes(optStr(row, "blob_hash"));
+    return {
+      attachment,
+      ...(blob !== undefined ? { bytes: blob.bytes } : {}),
+    };
+  }
+
+  listNodes(query: HubNodesQuery = {}): HubNodesResponse {
+    const whereSql = query.nodeId !== undefined ? "WHERE node_id = ?" : "";
+    const params: SQLInputValue[] =
+      query.nodeId !== undefined ? [query.nodeId] : [];
+    const nodeRows = this.#db
+      .prepare(`SELECT * FROM hub_nodes ${whereSql} ORDER BY node_id ASC`)
+      .all(...params)
+      .map(asPlainRow);
+
+    const summaries: HubNodeSummary[] = nodeRows.map((row) => {
+      const nodeId = reqStr(row, "node_id");
+      const diagnosticsObservedAt = optStr(row, "diagnostics_observed_at");
+      const catalogObservedAt = optStr(row, "catalog_observed_at");
+      const diagnostics = parseJsonWithSchema(
+        optStr(row, "diagnostics_json"),
+        daemonDiagnosticsSchema,
+      );
+      const catalog = parseJsonWithSchema(
+        optStr(row, "catalog_json"),
+        rawCatalogSchema,
+      );
+      const harnesses = mergeNodeHarnesses(
+        catalog?.harnesses ?? [],
+        diagnostics?.harnesses ?? [],
+      );
+      const quotaSnapshots = this.#getLatestQuotaSnapshotsForNode(nodeId);
+      const sessionsCount = reqNum(
+        asPlainRow(
+          this.#db
+            .prepare(
+              "SELECT COUNT(*) AS cnt FROM hub_sessions WHERE node_id = ?",
+            )
+            .get(nodeId),
+        ),
+        "cnt",
+      );
+      const transcriptGapsCount = reqNum(
+        asPlainRow(
+          this.#db
+            .prepare(
+              `SELECT COUNT(*) AS cnt
+               FROM hub_transcript_entries e
+               JOIN hub_sessions s ON s.session_id = e.session_id
+               WHERE s.node_id = ? AND (e.kind = 'gap' OR e.completeness = 'missing_gap')`,
+            )
+            .get(nodeId),
+        ),
+        "cnt",
+      );
+
+      return {
+        nodeId,
+        lastHeartbeatAt: reqStr(row, "last_heartbeat_at"),
+        ...(diagnosticsObservedAt !== undefined
+          ? { diagnosticsObservedAt }
+          : {}),
+        ...(catalogObservedAt !== undefined ? { catalogObservedAt } : {}),
+        harnesses,
+        quotaSnapshots,
+        modelsCount: catalog?.models.length ?? 0,
+        sessionsCount,
+        transcriptGapsCount,
+        ...(diagnostics !== undefined
+          ? { capacityBlocked: diagnostics.storage.capacityBlocked }
+          : {}),
+      };
+    });
+
+    return paginateSorted({
+      items: summaries,
+      cursor: query.cursor,
+      limit: query.limit,
+      cursorSchema: nodesCursorSchema,
+      isAfterCursor: (item, cursorKey) =>
+        compareStrings(item.nodeId, cursorKey.nodeId) > 0,
+      toCursorKey: (item) => ({ kind: "nodes" as const, nodeId: item.nodeId }),
+    });
+  }
+
+  listModels(query: HubModelsQuery = {}): HubModelsResponse {
+    const whereSql =
+      query.nodeId !== undefined
+        ? "WHERE catalog_json IS NOT NULL AND node_id = ?"
+        : "WHERE catalog_json IS NOT NULL";
+    const params: SQLInputValue[] =
+      query.nodeId !== undefined ? [query.nodeId] : [];
+    const nodeRows = this.#db
+      .prepare(
+        `SELECT node_id, catalog_json FROM hub_nodes ${whereSql} ORDER BY node_id ASC`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const matched: HubCatalogModelItem[] = [];
+    for (const row of nodeRows) {
+      const catalog = parseJsonWithSchema(
+        optStr(row, "catalog_json"),
+        rawCatalogSchema,
+      );
+      if (catalog === undefined) {
+        continue;
+      }
+      for (const model of catalog.models) {
+        if (query.harness !== undefined && model.harness !== query.harness) {
+          continue;
+        }
+        if (query.provider !== undefined && model.provider !== query.provider) {
+          continue;
+        }
+        if (query.model !== undefined && model.model !== query.model) {
+          continue;
+        }
+        matched.push({
+          ...model,
+          nodeId: catalog.nodeId,
+          catalogObservedAt: catalog.observedAt,
+        });
+      }
+    }
+
+    matched.sort(
+      (left, right) =>
+        compareStrings(left.nodeId, right.nodeId) ||
+        compareStrings(left.harness, right.harness) ||
+        compareStrings(left.provider ?? "", right.provider ?? "") ||
+        compareStrings(left.model, right.model),
+    );
+
+    const indexed = matched.map((item, idx) => {
+      const prev = idx > 0 ? matched[idx - 1] : undefined;
+      const sameKeyAsPrev =
+        prev !== undefined &&
+        prev.nodeId === item.nodeId &&
+        prev.harness === item.harness &&
+        (prev.provider ?? "") === (item.provider ?? "") &&
+        prev.model === item.model;
+      return { item, sameKeyAsPrev };
+    });
+
+    type IndexedModel = {
+      readonly item: HubCatalogModelItem;
+      readonly dupIndex: number;
+    };
+    const withDupIndex: IndexedModel[] = [];
+    let currentDup = 0;
+    for (const entry of indexed) {
+      currentDup = entry.sameKeyAsPrev ? currentDup + 1 : 0;
+      withDupIndex.push({ item: entry.item, dupIndex: currentDup });
+    }
+
+    const page = paginateSorted({
+      items: withDupIndex,
+      cursor: query.cursor,
+      limit: query.limit,
+      cursorSchema: modelsCursorSchema,
+      isAfterCursor: (entry, cursorKey) => {
+        const cmp =
+          compareStrings(entry.item.nodeId, cursorKey.nodeId) ||
+          compareStrings(entry.item.harness, cursorKey.harness) ||
+          compareStrings(entry.item.provider ?? "", cursorKey.provider) ||
+          compareStrings(entry.item.model, cursorKey.model);
+        if (cmp !== 0) {
+          return cmp > 0;
+        }
+        return entry.dupIndex > cursorKey.dupIndex;
+      },
+      toCursorKey: (entry) => ({
+        kind: "models" as const,
+        nodeId: entry.item.nodeId,
+        harness: entry.item.harness,
+        provider: entry.item.provider ?? "",
+        model: entry.item.model,
+        dupIndex: entry.dupIndex,
+      }),
+    });
+
+    return {
+      items: page.items.map((entry) => entry.item),
+      totalCount: page.totalCount,
+      ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+    };
+  }
+
+  listSessions(query: HubSessionsQuery = {}): HubSessionsResponse {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (query.nodeId !== undefined) {
+      clauses.push("node_id = ?");
+      params.push(query.nodeId);
+    }
+    if (query.harness !== undefined) {
+      clauses.push("harness = ?");
+      params.push(query.harness);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.#db
+      .prepare(`SELECT * FROM hub_sessions ${whereSql}`)
+      .all(...params)
+      .map(asPlainRow);
+
+    const matched: HubSessionListItem[] = [];
+    for (const row of rows) {
+      const session = this.#projectSession(row);
+      if (
+        query.summaryStatus !== undefined &&
+        session.summaryStatus !== query.summaryStatus
+      ) {
+        continue;
+      }
+      if (
+        query.model !== undefined &&
+        session.executionTarget.model !== query.model &&
+        session.observedTarget?.model !== query.model
+      ) {
+        continue;
+      }
+      if (query.provider !== undefined) {
+        const sessionProvider = session.observedTarget?.provider;
+        if (sessionProvider !== undefined) {
+          if (sessionProvider !== query.provider) {
+            continue;
+          }
+        } else {
+          const turnMatch = this.#db
+            .prepare(
+              "SELECT 1 FROM hub_turns WHERE session_id = ? AND observed_provider = ? LIMIT 1",
+            )
+            .get(session.sessionId, query.provider);
+          if (turnMatch === undefined) {
+            continue;
+          }
+        }
+      }
+
+      const transcriptGapsCount = reqNum(
+        asPlainRow(
+          this.#db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM hub_transcript_entries
+               WHERE session_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')`,
+            )
+            .get(session.sessionId),
+        ),
+        "cnt",
+      );
+      matched.push({
+        ...session,
+        transcriptGapsCount,
+      });
+    }
+
+    matched.sort(compareSessionsDesc);
+
+    return paginateSorted({
+      items: matched,
+      cursor: query.cursor,
+      limit: query.limit,
+      cursorSchema: sessionsCursorSchema,
+      isAfterCursor: (item, cursorKey) => {
+        const itemMs = Date.parse(item.createdAt);
+        if (
+          Number.isFinite(itemMs) &&
+          Number.isFinite(cursorKey.createdAtMs) &&
+          itemMs !== cursorKey.createdAtMs
+        ) {
+          return itemMs < cursorKey.createdAtMs;
+        }
+        const isoCmp = compareStrings(item.createdAt, cursorKey.createdAt);
+        if (isoCmp !== 0) {
+          return isoCmp < 0;
+        }
+        return compareStrings(item.sessionId, cursorKey.sessionId) > 0;
+      },
+      toCursorKey: (item) => ({
+        kind: "sessions" as const,
+        createdAtMs: Date.parse(item.createdAt),
+        createdAt: item.createdAt,
+        sessionId: item.sessionId,
+      }),
+    });
+  }
+
+  *iterateExportRecords(
+    query: HubExportJsonlQuery = {},
+  ): Generator<HubExportRecord, void, void> {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (query.nodeId !== undefined) {
+      clauses.push("node_id = ?");
+      params.push(query.nodeId);
+    }
+    if (query.sessionId !== undefined) {
+      clauses.push("session_id = ?");
+      params.push(query.sessionId);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sessionRows = this.#db
+      .prepare(`SELECT * FROM hub_sessions ${whereSql}`)
+      .all(...params)
+      .map(asPlainRow);
+
+    const sessions = sessionRows
+      .map((row) => this.#projectSession(row))
+      .toSorted((left, right) => {
+        const createdCmp = compareIsoTimestamps(
+          left.createdAt,
+          right.createdAt,
+        );
+        if (createdCmp !== 0) {
+          return createdCmp;
+        }
+        return (
+          compareStrings(left.nodeId, right.nodeId) ||
+          compareStrings(left.sessionId, right.sessionId)
+        );
+      });
+
+    const fromMs =
+      query.from !== undefined ? Date.parse(query.from) : undefined;
+    const toMs = query.to !== undefined ? Date.parse(query.to) : undefined;
+
+    for (const session of sessions) {
+      const turnRows = this.#db
+        .prepare(
+          "SELECT * FROM hub_turns WHERE session_id = ? ORDER BY turn_seq ASC",
+        )
+        .all(session.sessionId)
+        .map(asPlainRow);
+      const turnsById = new Map<
+        string,
+        Omit<Turn, "promptText" | "resultText">
+      >();
+      for (const row of turnRows) {
+        const meta = this.#projectTurnMetadata(row);
+        turnsById.set(meta.turnId, meta);
+      }
+
+      const toolCallsById = new Map<string, ToolCall>();
+      const toolCallRows = this.#db
+        .prepare("SELECT * FROM hub_tool_calls WHERE session_id = ?")
+        .all(session.sessionId)
+        .map(asPlainRow);
+      for (const row of toolCallRows) {
+        const tc = this.#projectToolCall(row);
+        toolCallsById.set(tc.toolCallId, tc);
+      }
+
+      const usageByTurnId = new Map<string, UsageLedgerEntry[]>();
+      const usageRows = this.#db
+        .prepare(
+          `SELECT * FROM hub_usage_ledger
+           WHERE session_id = ?
+           ORDER BY observed_at_ms ASC, ledger_id ASC`,
+        )
+        .all(session.sessionId)
+        .map(asPlainRow);
+      for (const row of usageRows) {
+        const entry = this.#projectUsageLedger(row);
+        const list = usageByTurnId.get(entry.turnId);
+        if (list !== undefined) {
+          list.push(entry);
+        } else {
+          usageByTurnId.set(entry.turnId, [entry]);
+        }
+      }
+
+      let afterSequence = 0;
+      while (true) {
+        const batchRows = this.#db
+          .prepare(
+            `SELECT * FROM hub_transcript_entries
+             WHERE session_id = ? AND sequence > ?
+             ORDER BY sequence ASC
+             LIMIT ?`,
+          )
+          .all(session.sessionId, afterSequence, EXPORT_BATCH_SIZE)
+          .map(asPlainRow);
+
+        if (batchRows.length === 0) {
+          break;
+        }
+
+        for (const row of batchRows) {
+          afterSequence = reqNum(row, "sequence");
+          const observedMs = Date.parse(reqStr(row, "observed_at"));
+          if (fromMs !== undefined && observedMs < fromMs) {
+            continue;
+          }
+          if (toMs !== undefined && observedMs > toMs) {
+            continue;
+          }
+
+          const entry = this.#hydrateTranscriptRecord(row);
+
+          const normalizedAttachment =
+            entry.attachment !== undefined
+              ? this.#normalizeExportAttachment(entry.attachment)
+              : undefined;
+          const turn =
+            entry.turnId !== undefined
+              ? turnsById.get(entry.turnId)
+              : undefined;
+          const toolCall =
+            entry.toolCallId !== undefined
+              ? toolCallsById.get(entry.toolCallId)
+              : undefined;
+          const usageLedger =
+            entry.turnId !== undefined
+              ? usageByTurnId.get(entry.turnId)
+              : undefined;
+          const mergedObserved = mergeObservedTarget(
+            session.observedTarget,
+            turn?.observedTarget,
+          );
+
+          yield {
+            ...entry,
+            ...(normalizedAttachment !== undefined
+              ? { attachment: normalizedAttachment }
+              : {}),
+            nodeId: session.nodeId,
+            sessionLifecycle: session.lifecycle,
+            sessionSummaryStatus: session.summaryStatus,
+            executionTarget: turn?.requestedTarget ?? session.executionTarget,
+            effortSelection: turn?.effortSelection ?? session.effortSelection,
+            ...(mergedObserved !== undefined
+              ? { observedTarget: mergedObserved }
+              : {}),
+            workspace: session.workspace,
+            ...(turn !== undefined
+              ? {
+                  turnSeq: turn.turnSeq,
+                  turnStatus: turn.status,
+                  ...(turn.error !== undefined
+                    ? { turnError: turn.error }
+                    : {}),
+                  turnHasTranscriptGap: turn.hasTranscriptGap,
+                }
+              : {}),
+            ...(toolCall !== undefined ? { toolCall } : {}),
+            ...(usageLedger !== undefined && usageLedger.length > 0
+              ? { usageLedger }
+              : {}),
+          };
+        }
+
+        if (batchRows.length < EXPORT_BATCH_SIZE) {
+          break;
+        }
+      }
+    }
+  }
+
+  #normalizeExportAttachment(
+    attachment: TranscriptAttachmentRef,
+  ): TranscriptAttachmentRef {
+    if (attachment.delivery === "external_reference") {
+      return {
+        attachmentId: attachment.attachmentId,
+        delivery: "external_reference",
+        ...(attachment.mediaType !== undefined
+          ? { mediaType: attachment.mediaType }
+          : {}),
+        ...(attachment.originalName !== undefined
+          ? { originalName: attachment.originalName }
+          : {}),
+        ...(attachment.byteLength !== undefined
+          ? { byteLength: attachment.byteLength }
+          : {}),
+        ...(attachment.sha256 !== undefined
+          ? { sha256: attachment.sha256 }
+          : {}),
+        ...(attachment.externalUri !== undefined
+          ? { externalUri: attachment.externalUri }
+          : {}),
+      };
+    }
+
+    return {
+      ...attachment,
+      relativeExportPath: buildSafeAttachmentExportPath(
+        attachment.attachmentId,
+        attachment.originalName,
+      ),
+    };
+  }
+
+  #hydrateTranscriptRecord(row: SqlRow): TranscriptRecord {
     const index = this.#projectTranscriptEntryIndex(row);
     const effectiveBlobHash = optStr(row, "effective_blob_hash");
     let contentText: string | undefined;
@@ -3046,24 +3698,32 @@ export class HubStorage {
     };
   }
 
-  getAttachmentContent(attachmentId: string):
-    | {
-        readonly attachment: TranscriptAttachmentRef;
-        readonly bytes?: Uint8Array;
-      }
-    | undefined {
-    const raw = this.#db
-      .prepare("SELECT * FROM hub_attachments WHERE attachment_id = ?")
-      .get(attachmentId);
-    if (raw === undefined) {
-      return undefined;
-    }
-    const row = asPlainRow(raw);
-    const attachment = this.#projectAttachmentRow(row);
-    const blob = this.#readBlobBytes(optStr(row, "blob_hash"));
+  #projectTurnMetadata(row: SqlRow): Omit<Turn, "promptText" | "resultText"> {
+    const requestedTarget = parseJsonWithSchema(
+      reqStr(row, "requested_target_json"),
+      executionTargetSchema,
+    )!;
+    const observedTarget = this.#projectObservedTarget(row);
+    const error = parseJsonWithSchema(
+      optStr(row, "error_json"),
+      turnErrorSchema,
+    );
+    const endedAt = optStr(row, "ended_at");
+
     return {
-      attachment,
-      ...(blob !== undefined ? { bytes: blob.bytes } : {}),
+      turnId: reqStr(row, "turn_id"),
+      sessionId: reqStr(row, "session_id"),
+      turnSeq: reqNum(row, "turn_seq"),
+      status: turnStatusSchema.parse(reqStr(row, "status")),
+      requestedTarget,
+      effortSelection: effortSelectionSchema.parse(
+        reqStr(row, "effort_selection"),
+      ),
+      ...(observedTarget !== undefined ? { observedTarget } : {}),
+      ...(error !== undefined ? { error } : {}),
+      hasTranscriptGap: reqBool(row, "has_transcript_gap"),
+      startedAt: reqStr(row, "started_at"),
+      ...(endedAt !== undefined ? { endedAt } : {}),
     };
   }
 
@@ -3247,30 +3907,59 @@ export class HubStorage {
 
     const turnRows = this.#db
       .prepare(
-        "SELECT turn_id, status FROM hub_turns WHERE session_id = ? ORDER BY turn_seq DESC",
+        "SELECT turn_id, turn_seq, status FROM hub_turns WHERE session_id = ? ORDER BY turn_seq DESC",
       )
       .all(sessionId)
       .map(asPlainRow);
 
-    const reportedTurnCount = reqNum(row, "reported_turn_count");
-    const turnCount =
-      turnRows.length > 0
-        ? Math.max(turnRows.length, reportedTurnCount)
-        : reportedTurnCount;
-
     const latestTurnRow = turnRows[0];
-    const latestTurnId =
+    const highestTurnSeq =
+      latestTurnRow !== undefined ? reqNum(latestTurnRow, "turn_seq") : 0;
+    const reportedTurnCount = reqNum(row, "reported_turn_count");
+    const turnCount = Math.max(
+      highestTurnSeq,
+      turnRows.length,
+      reportedTurnCount,
+    );
+
+    const reportedLatestTurnId = optStr(row, "reported_latest_turn_id");
+    const reportedLatestTurnStatusRaw = optStr(
+      row,
+      "reported_latest_turn_status",
+    );
+    const reportedLatestTurnStatus =
+      reportedLatestTurnStatusRaw !== undefined
+        ? turnStatusSchema.parse(reportedLatestTurnStatusRaw)
+        : undefined;
+
+    const rowTurnId =
       latestTurnRow !== undefined
         ? reqStr(latestTurnRow, "turn_id")
-        : optStr(row, "reported_latest_turn_id");
-    const latestTurnStatusRaw =
-      latestTurnRow !== undefined
-        ? reqStr(latestTurnRow, "status")
-        : optStr(row, "reported_latest_turn_status");
-    const latestTurnStatus =
-      latestTurnStatusRaw !== undefined
-        ? turnStatusSchema.parse(latestTurnStatusRaw)
         : undefined;
+    const rowTurnStatus =
+      latestTurnRow !== undefined
+        ? turnStatusSchema.parse(reqStr(latestTurnRow, "status"))
+        : undefined;
+
+    let latestTurnId = rowTurnId ?? reportedLatestTurnId;
+    let latestTurnStatus = rowTurnStatus ?? reportedLatestTurnStatus;
+
+    if (latestTurnRow !== undefined && rowTurnStatus !== undefined) {
+      if (reportedTurnCount > highestTurnSeq) {
+        if (reportedLatestTurnId !== undefined) {
+          latestTurnId = reportedLatestTurnId;
+          latestTurnStatus = reportedLatestTurnStatus;
+        } else if (reportedLatestTurnStatus !== undefined) {
+          latestTurnStatus = reportedLatestTurnStatus;
+        }
+      } else if (
+        rowTurnId === reportedLatestTurnId &&
+        reportedLatestTurnStatus !== undefined &&
+        turnStatusRank(reportedLatestTurnStatus) > turnStatusRank(rowTurnStatus)
+      ) {
+        latestTurnStatus = reportedLatestTurnStatus;
+      }
+    }
 
     const effort = optStr(row, "effort");
     const observedTarget = this.#projectObservedTarget(row);
@@ -3309,35 +3998,14 @@ export class HubStorage {
   }
 
   #projectTurn(row: SqlRow): Turn {
-    const requestedTarget = parseJsonWithSchema(
-      reqStr(row, "requested_target_json"),
-      executionTargetSchema,
-    )!;
-    const observedTarget = this.#projectObservedTarget(row);
+    const meta = this.#projectTurnMetadata(row);
     const promptText = this.#readBlobText(optStr(row, "prompt_blob_hash"));
     const resultText = this.#readBlobText(optStr(row, "result_blob_hash"));
-    const error = parseJsonWithSchema(
-      optStr(row, "error_json"),
-      turnErrorSchema,
-    );
-    const endedAt = optStr(row, "ended_at");
 
     return {
-      turnId: reqStr(row, "turn_id"),
-      sessionId: reqStr(row, "session_id"),
-      turnSeq: reqNum(row, "turn_seq"),
-      status: turnStatusSchema.parse(reqStr(row, "status")),
-      requestedTarget,
-      effortSelection: effortSelectionSchema.parse(
-        reqStr(row, "effort_selection"),
-      ),
-      ...(observedTarget !== undefined ? { observedTarget } : {}),
+      ...meta,
       ...(promptText !== undefined ? { promptText } : {}),
       ...(resultText !== undefined ? { resultText } : {}),
-      ...(error !== undefined ? { error } : {}),
-      hasTranscriptGap: reqBool(row, "has_transcript_gap"),
-      startedAt: reqStr(row, "started_at"),
-      ...(endedAt !== undefined ? { endedAt } : {}),
     };
   }
 
