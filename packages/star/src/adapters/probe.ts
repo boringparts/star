@@ -62,12 +62,16 @@ async function probeCliBinaryVersion(
 export async function probeSingleHarness(options: {
   readonly harness: string;
   readonly cwd: string;
+  readonly refresh?: boolean | undefined;
   readonly daemonEnv: Readonly<Record<string, string | undefined>>;
   readonly adapters: ReadonlyMap<string, HarnessAdapter>;
 }): Promise<HarnessProbeOutcome | undefined> {
   const registered = options.adapters.get(options.harness);
   if (registered !== undefined) {
-    return await registered.probe(options.cwd);
+    return await registered.probe(
+      options.cwd,
+      options.refresh !== undefined ? { refresh: options.refresh } : undefined,
+    );
   }
   if ((knownHarnessValues as readonly string[]).includes(options.harness)) {
     return {
@@ -85,6 +89,7 @@ export async function probeSingleHarness(options: {
 export async function probeCatalog(options: {
   readonly nodeId: string;
   readonly cwd: string;
+  readonly refresh?: boolean | undefined;
   readonly daemonEnv: Readonly<Record<string, string | undefined>>;
   readonly adapters: ReadonlyMap<string, HarnessAdapter>;
 }): Promise<RawCatalog> {
@@ -101,6 +106,7 @@ export async function probeCatalog(options: {
       probeSingleHarness({
         harness,
         cwd: options.cwd,
+        refresh: options.refresh,
         daemonEnv: options.daemonEnv,
         adapters: options.adapters,
       }),

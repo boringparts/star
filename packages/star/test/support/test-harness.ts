@@ -22,6 +22,7 @@ import {
 } from "../../src/rpc/ensure-daemon.ts";
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import type { FakeHarnessConfig } from "./fake-harness-bin.ts";
+import { sanitizeIsolatedBaseEnv } from "./opencode-test-env.ts";
 
 const supportDir = path.dirname(fileURLToPath(import.meta.url));
 export const packageRoot = path.resolve(supportDir, "..", "..");
@@ -80,16 +81,22 @@ export async function withIsolatedTestEnv(
 ): Promise<void> {
   const seed = process.env.STAR_TEST_SEED ?? String(Date.now());
   const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-"));
+  const homeDir = path.join(rootDir, "home");
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
   const codexHome = path.join(rootDir, "codex-home");
+  const opencodeXdg = path.join(rootDir, "opencode-xdg");
   const sockDir = mkdtempSync(path.join(tmpdir(), "ss-"));
   const socketPath = path.join(sockDir, "d.sock");
   const fakeConfigPath = path.join(rootDir, "fake-harness.json");
 
+  mkdirSync(homeDir, { recursive: true });
   mkdirSync(repoDir, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(codexHome, { recursive: true });
+  for (const sub of ["data", "config", "state", "cache"]) {
+    mkdirSync(path.join(opencodeXdg, sub), { recursive: true });
+  }
 
   if (options.initGit !== false) {
     execFileSync("git", ["init", "-q"], { cwd: repoDir });
@@ -130,8 +137,8 @@ export async function withIsolatedTestEnv(
     },
   );
 
-  const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+  const env = sanitizeIsolatedBaseEnv(process.env, {
+    HOME: homeDir,
     CODEX_HOME: codexHome,
     STAR_CODEX_DISABLE_FEATURES: JSON.stringify([
       "daemon_auto_start",
@@ -139,17 +146,20 @@ export async function withIsolatedTestEnv(
       "remote_plugin",
       "plugins",
     ]),
+    XDG_DATA_HOME: path.join(opencodeXdg, "data"),
+    XDG_CONFIG_HOME: path.join(opencodeXdg, "config"),
+    XDG_STATE_HOME: path.join(opencodeXdg, "state"),
+    XDG_CACHE_HOME: path.join(opencodeXdg, "cache"),
+    OPENCODE_DB: ":memory:",
+    OPENCODE_DISABLE_AUTOUPDATE: "1",
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({}),
     STAR_STATE_DIR: stateDir,
     STAR_SOCKET_PATH: socketPath,
     STAR_NODE_NAME: "test-node",
     STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
     STAR_TEST_FAKE_HARNESS_CONFIG: fakeConfigPath,
     ...options.extraEnv,
-  };
-  // Strip any outer agent marker from test base env unless explicitly injected via extraEnv.
-  if (options.extraEnv?.STAR_MANAGED === undefined) {
-    delete env.STAR_MANAGED;
-  }
+  });
   if (options.extraEnv?.STAR_HUB_URL === undefined) {
     delete env.STAR_HUB_URL;
   }
@@ -233,7 +243,7 @@ export async function withIsolatedTestEnv(
   } finally {
     const diagBeforeCleanup = await readDiagnostics();
     if (!testPassed) {
-      const paths = resolveStarPaths(env, process.env.HOME ?? "/tmp");
+      const paths = resolveStarPaths(env, env.HOME ?? homeDir);
       writeFileSync(
         path.join(rootDir, "failure-evidence.json"),
         JSON.stringify(

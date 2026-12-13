@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 
 import type {
   AgentSession,
+  CatalogModel,
   CloseReceipt,
   CloseRequest,
   CreateSessionRequest,
@@ -12,6 +13,7 @@ import type {
   DoctorResponse,
   GcRequest,
   GcResponse,
+  HarnessHealth,
   InterruptResponse,
   InvokeRequest,
   InvokeResponse,
@@ -33,13 +35,18 @@ import type {
   WaitRequest,
   WaitResponse,
 } from "@star/protocol";
-import { isTerminalTurnStatus } from "@star/protocol";
+import { isTerminalTurnStatus, knownHarnessValues } from "@star/protocol";
 
 import { CodexAdapter } from "../adapters/codex-adapter.ts";
 import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
-import { probeCatalog, probeSingleHarness } from "../adapters/probe.ts";
-import type { HarnessAdapter, HarnessStreamEvent } from "../adapters/types.ts";
+import { OpenCodeAdapter } from "../adapters/opencode-adapter.ts";
+import { probeSingleHarness } from "../adapters/probe.ts";
+import type {
+  HarnessAdapter,
+  HarnessProbeOutcome,
+  HarnessStreamEvent,
+} from "../adapters/types.ts";
 import {
   resolveArchiveConfig,
   type ResolvedArchiveConfig,
@@ -214,7 +221,16 @@ export class DaemonCoordinator {
   readonly #closingSessionIds = new Set<string>();
   readonly #creatingSessionIds = new Set<string>();
 
-  #cachedCatalog: RawCatalog | undefined;
+  readonly #cachedCatalogByCwd = new Map<
+    string,
+    Map<
+      string,
+      {
+        readonly outcome: HarnessProbeOutcome;
+        readonly revision: number;
+      }
+    >
+  >();
   #shuttingDown = false;
 
   constructor(options: {
@@ -246,6 +262,13 @@ export class DaemonCoordinator {
       new CodexAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+      }),
+    );
+
+    this.#adapters.set(
+      "opencode",
+      new OpenCodeAdapter({
+        daemonEnv: options.daemonEnv,
       }),
     );
 
@@ -314,17 +337,75 @@ export class DaemonCoordinator {
     readonly cwd: string;
     readonly refresh: boolean;
   }): Promise<RawCatalog> {
-    if (!options.refresh && this.#cachedCatalog !== undefined) {
-      return this.#cachedCatalog;
-    }
     const start = performance.now();
     const resolvedCwd = resolveExistingDirectory(options.cwd) ?? process.cwd();
-    const catalog = await probeCatalog({
+    const harnessNames: string[] = [...knownHarnessValues];
+    for (const extra of this.#adapters.keys()) {
+      if (!harnessNames.includes(extra)) {
+        harnessNames.push(extra);
+      }
+    }
+
+    let dirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
+    if (dirCache === undefined) {
+      dirCache = new Map();
+      this.#cachedCatalogByCwd.set(resolvedCwd, dirCache);
+    }
+
+    const outcomes = await Promise.all(
+      harnessNames.map(async (harness) => {
+        const adapter = this.#adapters.get(harness);
+        const monitored = adapter?.isCatalogMonitored?.() ?? true;
+        const rev = adapter?.getCatalogRevision?.() ?? 0;
+        const cached = dirCache.get(harness);
+        if (
+          !options.refresh &&
+          monitored &&
+          cached !== undefined &&
+          cached.revision === rev
+        ) {
+          return cached.outcome;
+        }
+        const outcome = await probeSingleHarness({
+          harness,
+          cwd: resolvedCwd,
+          refresh: options.refresh,
+          daemonEnv: this.#daemonEnv,
+          adapters: this.#adapters,
+        });
+        if (outcome === undefined) {
+          dirCache.delete(harness);
+          return undefined;
+        }
+        const postMonitored = adapter?.isCatalogMonitored?.() ?? true;
+        if (postMonitored) {
+          dirCache.set(harness, {
+            outcome,
+            revision: adapter?.getCatalogRevision?.() ?? 0,
+          });
+        } else {
+          dirCache.delete(harness);
+        }
+        return outcome;
+      }),
+    );
+
+    const harnesses: HarnessHealth[] = [];
+    const models: CatalogModel[] = [];
+    for (const outcome of outcomes) {
+      if (outcome === undefined) {
+        continue;
+      }
+      harnesses.push(outcome.health);
+      models.push(...outcome.models);
+    }
+
+    const catalog: RawCatalog = {
       nodeId: this.#storage.nodeId,
-      cwd: resolvedCwd,
-      daemonEnv: this.#daemonEnv,
-      adapters: this.#adapters,
-    });
+      observedAt: new Date().toISOString(),
+      harnesses,
+      models,
+    };
     this.#phaseTimingsMs.lastCatalogProbeMs = Number(
       (performance.now() - start).toFixed(2),
     );
@@ -332,7 +413,6 @@ export class DaemonCoordinator {
       "catalog_probe",
       `harnesses=${String(catalog.harnesses.length)}`,
     );
-    this.#cachedCatalog = catalog;
     return catalog;
   }
 
@@ -345,7 +425,21 @@ export class DaemonCoordinator {
       refresh: options?.refreshHarnesses ?? false,
     });
     const storageStats = this.#storage.getStorageAndOutboxStats();
-    const poolStats = this.#pool.stats;
+    let hits = 0;
+    let misses = 0;
+    let evictions = 0;
+    const managedProcesses: DaemonDiagnostics["workerPool"]["managedProcesses"][number][] =
+      [];
+    for (const adapter of this.#adapters.values()) {
+      const adapterStats = adapter.getWorkerPoolStats?.();
+      if (adapterStats === undefined) {
+        continue;
+      }
+      hits += adapterStats.hits;
+      misses += adapterStats.misses;
+      evictions += adapterStats.evictions;
+      managedProcesses.push(...adapterStats.managedProcesses);
+    }
     const archive = this.getArchiveConfig();
 
     return {
@@ -357,10 +451,10 @@ export class DaemonCoordinator {
       traceEventCount: this.#traceEvents.length,
       activeLogSubscribers: this.activeLogSubscribersCount,
       workerPool: {
-        hits: poolStats.hits,
-        misses: poolStats.misses,
-        evictions: poolStats.evictions,
-        managedProcesses: [...poolStats.managedProcesses],
+        hits,
+        misses,
+        evictions,
+        managedProcesses,
       },
       phaseTimingsMs: { ...this.#phaseTimingsMs },
       storage: storageStats.storage,
@@ -1355,17 +1449,17 @@ export class DaemonCoordinator {
               handshakeTarget,
             );
           }
-          if (worker.client.pid !== undefined) {
+          if (worker.pid !== undefined) {
             this.#storage.attachTurnWorkerProcess(
               turn.turnId,
-              worker.client.pid,
-              worker.client.pgid,
+              worker.pid,
+              worker.pgid,
             );
           }
         },
-        (worker) => {
+        () => {
           if (this.#pendingInterruptTurnIds.has(turn.turnId)) {
-            void adapter.interruptTurn(worker, turn.turnId);
+            void adapter.interruptTurn(turn.turnId);
           }
         },
       )
@@ -2139,10 +2233,9 @@ export class DaemonCoordinator {
       }
     }
 
-    const worker = this.#pool.findWorkerForActiveTurn(turnId);
     const adapter = this.#adapters.get(before.requestedTarget.harness);
-    if (worker !== undefined && adapter !== undefined) {
-      await adapter.interruptTurn(worker, turnId);
+    if (adapter !== undefined) {
+      await adapter.interruptTurn(turnId);
     }
 
     const latest = this.#storage.getTurn(turnId) ?? updated;
@@ -2447,7 +2540,18 @@ export class DaemonCoordinator {
   async runGc(input?: GcRequest): Promise<GcResponse> {
     const maxIdleMs =
       input?.idleWorkerMaxAgeMs ?? this.#defaultIdleWorkerMaxAgeMs;
+    let evictedWorkerCount = 0;
+    const evictedWorkerPids: number[] = [];
+    for (const adapter of this.#adapters.values()) {
+      if (adapter.evictIdleWorkers !== undefined) {
+        const res = await adapter.evictIdleWorkers(maxIdleMs);
+        evictedWorkerCount += res.evictedCount;
+        evictedWorkerPids.push(...res.evictedPids);
+      }
+    }
     const poolResult = await this.#pool.evictIdleWorkers({ maxIdleMs });
+    evictedWorkerCount += poolResult.evictedCount;
+    evictedWorkerPids.push(...poolResult.evictedPids);
 
     const removedWorktreePaths: string[] = [];
     const retainedWorktreePaths: string[] = [];
@@ -2525,8 +2629,8 @@ export class DaemonCoordinator {
     return {
       nodeId: this.#storage.nodeId,
       observedAt: new Date().toISOString(),
-      evictedWorkerCount: poolResult.evictedCount,
-      evictedWorkerPids: [...poolResult.evictedPids],
+      evictedWorkerCount,
+      evictedWorkerPids: [...new Set(evictedWorkerPids)],
       removedWorktreePaths: [...new Set(removedWorktreePaths)],
       retainedWorktreePaths: [...new Set(retainedWorktreePaths)],
       preservedGitRefs: [...new Set(preservedGitRefs)],
@@ -2542,6 +2646,11 @@ export class DaemonCoordinator {
       }
     }
     this.#turnWaiters.clear();
+    await Promise.all(
+      [...this.#adapters.values()].map(async (adapter) => {
+        await adapter.shutdown?.();
+      }),
+    );
     await this.#pool.shutdownAll();
     while (this.#inflightTurnPromises.size > 0) {
       await Promise.allSettled(this.#inflightTurnPromises);

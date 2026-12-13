@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-import type { PooledWorker } from "../../src/adapters/jsonrpc-stdio.ts";
 import type {
   HarnessAdapter,
   HarnessStreamEvent,
   HarnessTurnOutcome,
+  HarnessWorkerHandle,
 } from "../../src/adapters/types.ts";
 import type { DaemonClient } from "../../src/rpc/ensure-daemon.ts";
 
@@ -177,7 +177,8 @@ export type SharedAdapterContractOptions = {
   readonly willRetryPrompt: string;
   readonly interruptPrompt: string;
   readonly resumePrompt: string;
-  readonly onInterruptWorkerAttached?: (worker: PooledWorker) => void;
+  readonly skipColdResume?: boolean | undefined;
+  readonly onInterruptWorkerAttached?: (worker: HarnessWorkerHandle) => void;
   readonly assertInterruptWorked?: (
     outcome: HarnessTurnOutcome,
     events: readonly HarnessStreamEvent[],
@@ -304,14 +305,15 @@ export async function runSharedAdapterContractSuite(
       eventsRetry.some(
         (ev) =>
           ev.kind === "transcript_item" &&
-          ev.nativeType === "error" &&
+          (ev.nativeType === "error" ||
+            ev.nativeType === "session.retry.scheduled") &&
           ev.extraFields?.willRetry === true,
       ),
       "Expected transient error with willRetry=true to be preserved in transcript",
     );
 
-    // 3. turn/interrupt receipt is non-terminal; settles only on turn/completed.
-    let workerForInterrupt: PooledWorker | undefined;
+    // 3. Interrupt receipt is non-terminal; settles only when terminal completion arrives.
+    let workerForInterrupt: HarnessWorkerHandle | undefined;
     let dispatchedResolve: (() => void) | undefined;
     const dispatchedPromise = new Promise<void>((resolve) => {
       dispatchedResolve = resolve;
@@ -354,10 +356,7 @@ export async function runSharedAdapterContractSuite(
 
     await Promise.all([dispatchedPromise, readyToInterruptPromise]);
     assert.ok(workerForInterrupt !== undefined);
-    await instance1.adapter.interruptTurn(
-      workerForInterrupt,
-      "turn_contract_interrupt",
-    );
+    await instance1.adapter.interruptTurn("turn_contract_interrupt");
     const settledAtInterruptReceipt = turn3Settled;
     const sawInterruptReceipt = interruptEvents.some(
       (ev) => ev.kind === "trace" && ev.phase === "turn_interrupt_receipt",
@@ -366,20 +365,21 @@ export async function runSharedAdapterContractSuite(
     assert.equal(
       sawInterruptReceipt,
       true,
-      "interruptTurn must dispatch turn/interrupt RPC and observe receipt before turn completion",
+      "interruptTurn must dispatch interrupt request and observe receipt before turn completion",
     );
     assert.equal(
       settledAtInterruptReceipt,
       false,
-      "interruptTurn RPC receipt must not prematurely settle runTurn before turn/completed",
+      "interruptTurn receipt must not prematurely settle runTurn before terminal completion",
     );
     assert.equal(outcome3.status, "interrupted");
     assert.ok(
       interruptEvents.some(
         (ev) =>
-          ev.kind === "transcript_item" && ev.itemKind === "thought_summary",
+          ev.kind === "transcript_item" &&
+          (ev.itemKind === "thought_summary" || ev.itemKind === "thought"),
       ),
-      "Expected pre-interrupt thought_summary to be preserved",
+      "Expected pre-interrupt reasoning item to be preserved",
     );
     assert.ok(
       interruptEvents.some(
@@ -394,6 +394,9 @@ export async function runSharedAdapterContractSuite(
   }
 
   // Phase 2: Cold resume in a brand-new adapter + worker pool instance.
+  if (options.skipColdResume === true) {
+    return;
+  }
   const instance2 = await createAdapterInstance();
   try {
     assert.ok(nativeSessionId !== undefined);

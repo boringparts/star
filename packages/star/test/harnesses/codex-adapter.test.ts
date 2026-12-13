@@ -6,11 +6,11 @@ import { describe, it } from "node:test";
 import { z } from "zod";
 
 import { CodexAdapter } from "../../src/adapters/codex-adapter.ts";
-import {
-  StdioWorkerPool,
-  type PooledWorker,
-} from "../../src/adapters/jsonrpc-stdio.ts";
-import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
+import { StdioWorkerPool } from "../../src/adapters/jsonrpc-stdio.ts";
+import type {
+  HarnessStreamEvent,
+  HarnessWorkerHandle,
+} from "../../src/adapters/types.ts";
 import { runSharedAdapterContractSuite } from "../support/adapter-behavior-suite.ts";
 import {
   buildFakeCodexConfigOverrides,
@@ -869,6 +869,7 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
               }
             | undefined;
           let offInterruptWire: (() => void) | undefined;
+          let activePool: StdioWorkerPool | undefined;
 
           await runSharedAdapterContractSuite({
             harness: "codex",
@@ -876,6 +877,7 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             cwd: envCtx.repoDir,
             createAdapterInstance: async () => {
               const pool = new StdioWorkerPool();
+              activePool = pool;
               const adapter = new CodexAdapter({
                 daemonEnv: envCtx.env,
                 pool,
@@ -895,9 +897,13 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             willRetryPrompt: "contract-will-retry",
             interruptPrompt: "contract-hang-interrupt",
             resumePrompt: "contract-cold-resume",
-            onInterruptWorkerAttached: (worker) => {
+            onInterruptWorkerAttached: () => {
               offInterruptWire?.();
-              offInterruptWire = worker.client.onNotification((notif) => {
+              const rawWorker = activePool?.findWorkerForActiveTurn(
+                "turn_contract_interrupt",
+              );
+              assert.ok(rawWorker !== undefined);
+              offInterruptWire = rawWorker.client.onNotification((notif) => {
                 if (notif.method !== "turn/completed") {
                   return;
                 }
@@ -991,7 +997,7 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             });
             fakeServer.setQueue([{ hangUntilAborted: true }]);
 
-            let attachedWorker: PooledWorker | undefined;
+            let attachedWorker: HarnessWorkerHandle | undefined;
             const earlyEvents: HarnessStreamEvent[] = [];
             const earlyOutcome = await earlyAdapter.runTurn(
               {
@@ -1005,7 +1011,7 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
               (ev) => earlyEvents.push(ev),
               (worker) => {
                 attachedWorker = worker;
-                void earlyAdapter.interruptTurn(worker, "turn_early_int");
+                void earlyAdapter.interruptTurn("turn_early_int");
               },
             );
             assert.ok(attachedWorker !== undefined);
