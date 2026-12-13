@@ -1,0 +1,138 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+
+import {
+  acpSessionCreateOrLoadResultSchema,
+  acpSetConfigOptionResultSchema,
+  extractAcpCatalogFromConfigOptions,
+  findAcpConfigOption,
+  parseAcpInitializeResult,
+} from "../../src/adapters/acp-protocol.ts";
+import { buildManagedHarnessEnv } from "../../src/adapters/env.ts";
+import {
+  JsonRpcProtocolError,
+  JsonRpcStdioClient,
+} from "../../src/adapters/jsonrpc-stdio.ts";
+import { assertPinnedAgyBinary } from "../support/acp-test-env.ts";
+
+void describe("quality:conditional authenticated agy ACP probe (no session/prompt)", () => {
+  void it(
+    "executes initialize -> session/new -> session/set_config_option -> session/close without session/prompt",
+    { timeout: 45_000 },
+    async () => {
+      const agy = await assertPinnedAgyBinary(process.env.PATH);
+      const client = new JsonRpcStdioClient({
+        command: agy.path,
+        args: ["acp", "--disable-telemetry"],
+        cwd: process.cwd(),
+        env: buildManagedHarnessEnv(process.env),
+      });
+
+      let promptSent = false;
+      let sessionId: string | undefined;
+
+      try {
+        const rawInit = await client.request(
+          "initialize",
+          {
+            protocolVersion: 1,
+            clientCapabilities: {},
+            clientInfo: { name: "star-auth-probe", version: "1.0.0" },
+          },
+          15_000,
+        );
+        const init = parseAcpInitializeResult(rawInit);
+        assert.equal(init.protocolVersion, 1);
+        assert.equal(init.harnessVersion, pinnedHarnessVersions.agy.version);
+        assert.equal(init.capabilities.supportsClose, true);
+
+        const rawCreated = await client.request(
+          "session/new",
+          { cwd: process.cwd(), mcpServers: [] },
+          15_000,
+        );
+        const created = acpSessionCreateOrLoadResultSchema.parse(rawCreated);
+        assert.ok(created.sessionId !== undefined);
+        sessionId = created.sessionId;
+
+        const baseConfig = created.configOptions ?? [];
+        const modelOpt = findAcpConfigOption(baseConfig, "model");
+        assert.ok(modelOpt !== undefined);
+        assert.ok((modelOpt.options?.length ?? 0) > 0);
+
+        const effortOpt = findAcpConfigOption(baseConfig, "effort");
+        assert.ok(effortOpt !== undefined);
+        const validEffort = effortOpt.options?.[0]?.value;
+        assert.ok(validEffort !== undefined);
+
+        const updatedValidRaw = await client.request(
+          "session/set_config_option",
+          {
+            sessionId,
+            configId: effortOpt.id,
+            value: validEffort,
+          },
+          15_000,
+        );
+        const updatedValid =
+          acpSetConfigOptionResultSchema.parse(updatedValidRaw);
+        assert.equal(
+          findAcpConfigOption(updatedValid.configOptions, "effort")
+            ?.currentValue,
+          validEffort,
+        );
+
+        let rejectedCode: number | undefined;
+        let rejectedMessage = "";
+        try {
+          await client.request(
+            "session/set_config_option",
+            {
+              sessionId,
+              configId: effortOpt.id,
+              value: "__invalid_effort_probe__",
+            },
+            15_000,
+          );
+          assert.fail(
+            "Expected invalid effort selection to reject with -32602.",
+          );
+        } catch (error) {
+          assert.ok(error instanceof JsonRpcProtocolError);
+          rejectedCode = error.rpcCode;
+          rejectedMessage = error.message;
+        }
+        assert.equal(rejectedCode, -32602);
+
+        const models = extractAcpCatalogFromConfigOptions("agy", baseConfig);
+        assert.equal(models.length > 0, true);
+
+        await client.request("session/close", { sessionId }, 10_000);
+        sessionId = undefined;
+
+        process.stdout.write(
+          `${JSON.stringify({
+            probe: "test:agy-auth",
+            role: "quality:conditional",
+            harness: "agy",
+            version: init.harnessVersion,
+            modelsDiscovered: models.map((m) => m.model),
+            testedEffortSet: validEffort,
+            invalidEffortErrorCode: rejectedCode,
+            invalidEffortMessage: rejectedMessage,
+            promptSent,
+          })}\n`,
+        );
+      } finally {
+        if (sessionId !== undefined && client.isAlive) {
+          await client
+            .request("session/close", { sessionId }, 5_000)
+            .catch(() => undefined);
+        }
+        await client.terminate();
+      }
+    },
+  );
+});

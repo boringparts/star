@@ -37,6 +37,10 @@ import type {
 } from "@star/protocol";
 import { isTerminalTurnStatus, knownHarnessValues } from "@star/protocol";
 
+import {
+  createAgyAdapter,
+  createMcodeAdapter,
+} from "../adapters/acp-adapter.ts";
 import { CodexAdapter } from "../adapters/codex-adapter.ts";
 import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
@@ -269,6 +273,27 @@ export class DaemonCoordinator {
       "opencode",
       new OpenCodeAdapter({
         daemonEnv: options.daemonEnv,
+      }),
+    );
+
+    this.#adapters.set(
+      "agy",
+      createAgyAdapter({
+        daemonEnv: options.daemonEnv,
+        pool: this.#pool,
+        onBackgroundQuotaSnapshot: (snapshot) => {
+          if (!this.#shuttingDown) {
+            this.#storage.saveQuotaSnapshot(snapshot);
+          }
+        },
+      }),
+    );
+
+    this.#adapters.set(
+      "mcode",
+      createMcodeAdapter({
+        daemonEnv: options.daemonEnv,
+        pool: this.#pool,
       }),
     );
 

@@ -18,6 +18,7 @@ import {
 
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
+import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
 import { fakeHarnessBinPath } from "../support/test-harness.ts";
 
 function hashSeed(seed: string): number {
@@ -163,13 +164,14 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
           storage.reconcileInflightTurnsOnStartup();
           const coordinator = new DaemonCoordinator({
             storage,
-            daemonEnv: {
-              ...process.env,
+            daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+              HOME: stateDir,
+              MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
               STAR_STATE_DIR: stateDir,
               STAR_WORKTREES_DIR: worktreesDir,
               STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
               STAR_TEST_FAKE_HARNESS_CONFIG: cfgPath,
-            },
+            }),
             dbInitMs: 1,
           });
           return { storage, coordinator };

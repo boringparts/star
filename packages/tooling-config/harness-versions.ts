@@ -11,4 +11,12 @@ export const pinnedHarnessVersions = {
     npmPackage: "@opencode/cli",
     version: "2.4.5",
   },
+  mcode: {
+    npmPackage: "@minimax-ai/code",
+    version: "0.8.8",
+  },
+  agy: {
+    installScriptUrl: "https://antigravity.google/cli/install.sh",
+    version: "1.5.30",
+  },
 } as const;

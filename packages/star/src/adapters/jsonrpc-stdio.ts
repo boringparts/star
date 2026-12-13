@@ -538,6 +538,7 @@ export class StdioWorkerPool {
   readonly #missesByHarness = new Map<string, number>();
   readonly #evictionsByHarness = new Map<string, number>();
   readonly #inflightSpawns = new Set<Promise<PooledWorker>>();
+  readonly #inflightConcurrentSpawns = new Map<string, Promise<PooledWorker>>();
   #shuttingDown = false;
   #hits = 0;
   #misses = 0;
@@ -617,6 +618,7 @@ export class StdioWorkerPool {
     readonly sessionId: string;
     readonly turnId: string;
     readonly allowMultiplexIfSessionOwned?: boolean | undefined;
+    readonly allowConcurrentSessions?: boolean | undefined;
     readonly spawnWorker: () => Promise<{
       readonly client: JsonRpcStdioClient;
       readonly harnessVersion?: string;
@@ -626,31 +628,38 @@ export class StdioWorkerPool {
       throw new Error("Worker pool is shutting down.");
     }
 
-    const preferredWorkerId = this.#latestWorkerIdBySession.get(
-      options.sessionId,
-    );
-    const preferred =
-      preferredWorkerId !== undefined
-        ? this.#workers.find(
-            (candidate) =>
-              candidate.workerId === preferredWorkerId &&
-              candidate.harness === options.harness &&
-              candidate.client.isAlive &&
-              (candidate.activeTurnIds.size === 0 ||
-                (options.allowMultiplexIfSessionOwned === true &&
-                  candidate.nativeSessionIds.has(options.sessionId))),
-          )
-        : undefined;
-    const existing =
-      preferred ??
-      this.#workers.find(
-        (candidate) =>
-          candidate.harness === options.harness &&
-          candidate.client.isAlive &&
-          candidate.activeTurnIds.size === 0,
+    const findReusableWorker = (): PooledWorker | undefined => {
+      const preferredWorkerId = this.#latestWorkerIdBySession.get(
+        options.sessionId,
       );
+      const preferred =
+        preferredWorkerId !== undefined
+          ? this.#workers.find(
+              (candidate) =>
+                candidate.workerId === preferredWorkerId &&
+                candidate.harness === options.harness &&
+                candidate.client.isAlive &&
+                (candidate.activeTurnIds.size === 0 ||
+                  options.allowConcurrentSessions === true ||
+                  (options.allowMultiplexIfSessionOwned === true &&
+                    candidate.nativeSessionIds.has(options.sessionId))),
+            )
+          : undefined;
+      return (
+        preferred ??
+        this.#workers.find(
+          (candidate) =>
+            candidate.harness === options.harness &&
+            candidate.client.isAlive &&
+            (candidate.activeTurnIds.size === 0 ||
+              options.allowConcurrentSessions === true),
+        )
+      );
+    };
 
-    if (existing !== undefined) {
+    const attachReuse = (
+      existing: PooledWorker,
+    ): { readonly worker: PooledWorker; readonly cacheHit: boolean } => {
       this.#hits += 1;
       this.#hitsByHarness.set(
         options.harness,
@@ -662,6 +671,29 @@ export class StdioWorkerPool {
       this.#latestWorkerIdBySession.set(options.sessionId, existing.workerId);
       this.#invalidateOtherWorkersForSession(options.sessionId, existing);
       return { worker: existing, cacheHit: true };
+    };
+
+    const existing = findReusableWorker();
+    if (existing !== undefined) {
+      return attachReuse(existing);
+    }
+
+    if (options.allowConcurrentSessions === true) {
+      const inflight = this.#inflightConcurrentSpawns.get(options.harness);
+      if (inflight !== undefined) {
+        try {
+          const spawned = await inflight;
+          if (!this.#shuttingDown && spawned.client.isAlive) {
+            return attachReuse(spawned);
+          }
+        } catch {
+          // Concurrent spawn failed; fall through to re-check or attempt a fresh spawn.
+        }
+        const retryExisting = findReusableWorker();
+        if (retryExisting !== undefined) {
+          return attachReuse(retryExisting);
+        }
+      }
     }
 
     this.#misses += 1;
@@ -705,11 +737,20 @@ export class StdioWorkerPool {
       return worker;
     })();
     this.#inflightSpawns.add(spawnTask);
+    if (options.allowConcurrentSessions === true) {
+      this.#inflightConcurrentSpawns.set(options.harness, spawnTask);
+    }
     try {
       const worker = await spawnTask;
       return { worker, cacheHit: false };
     } finally {
       this.#inflightSpawns.delete(spawnTask);
+      if (
+        options.allowConcurrentSessions === true &&
+        this.#inflightConcurrentSpawns.get(options.harness) === spawnTask
+      ) {
+        this.#inflightConcurrentSpawns.delete(options.harness);
+      }
     }
   }
 

@@ -138,33 +138,52 @@ export const SENSITIVE_VENDOR_ENV_KEYS = [
   "OPENCODE_API_KEY",
   "MINIMAX_API_KEY",
   "MINIMAX_CN_API_KEY",
+  "MCODE_PROVIDER_API_KEY",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
   "AZURE_OPENAI_API_KEY",
   "GROQ_API_KEY",
   "MISTRAL_API_KEY",
   "XAI_API_KEY",
   "DEEPSEEK_API_KEY",
+  "STAR_DISABLE_AGY_QUOTA",
 ] as const;
 
 /**
  * Copies defined entries from `baseEnv`, strips host vendor keys, inherited
- * `OPENCODE_*` settings, `STAR_MANAGED`, `STAR_HUB_URL`, and fake-harness
- * overrides, then applies explicit test `overrides`.
+ * harness settings (`OPENCODE_*`, `MINIMAX_*`, `MCODE_*`, `MAVIS_*`, `AGY_*`,
+ * `ANTIGRAVITY_*`), `STAR_MANAGED`, `STAR_HUB_URL`, and fake-harness overrides,
+ * defaults isolated `agy` subdir/quota flags, then applies explicit test `overrides`.
  */
 export function sanitizeIsolatedBaseEnv(
   baseEnv: NodeJS.ProcessEnv | Readonly<Record<string, string | undefined>>,
   overrides?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = {
+    STAR_DISABLE_AGY_QUOTA: "1",
+    STAR_AGY_APP_DATA_DIR: "agy-app",
+    STAR_AGY_GEMINI_DIR: ".agy-gem",
+  };
   const blocked = new Set<string>(SENSITIVE_VENDOR_ENV_KEYS);
+  const blockedPrefixes = [
+    "OPENCODE_",
+    "MINIMAX_",
+    "MAVIS_",
+    "MCODE_",
+    "AGY_",
+    "ANTIGRAVITY_",
+    "GOOGLE_",
+    "STAR_AGY_",
+    "STAR_MCODE_",
+  ];
   for (const [k, v] of Object.entries(baseEnv)) {
     if (v === undefined) {
       continue;
     }
     if (
       blocked.has(k) ||
-      k.startsWith("OPENCODE_") ||
+      blockedPrefixes.some((prefix) => k.startsWith(prefix)) ||
       k === "STAR_MANAGED" ||
       k === "STAR_HUB_URL" ||
       k === "STAR_TEST_FAKE_HARNESS" ||

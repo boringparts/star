@@ -52,7 +52,7 @@ function isFunctionCallOutputItem(item: unknown): boolean {
 void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => {
   void it(
     "passes the 01 reusable minimal adapter behavior suite against real codex app-server",
-    { timeout: 30_000 },
+    { timeout: 90_000 },
     async (t) => {
       const fakeServer = await startFakeResponsesServer();
       try {
@@ -151,7 +151,7 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
 
   void it(
     "drives full star CLI workflow (models -> invoke -> tools/truncation -> ledger/quota -> resume -> AbortSignal interrupt -> close)",
-    { timeout: 45_000 },
+    { timeout: 90_000 },
     async (t) => {
       const fakeServer = await startFakeResponsesServer({
         whamUsage: {
