@@ -863,4 +863,213 @@ void describe("HubStorage SQLite archive engine", () => {
       }
     },
   );
+
+  void it(
+    "allows active tool_call enrichment across sync batches and post-terminal parentToolCallId backfill while rejecting tampered settled fields",
+    { timeout: 15_000 },
+    () => {
+      const { dir, dbPath } = makeTempDbPath();
+      const storage = new HubStorage({ dbPath });
+      try {
+        const t0 = "2026-12-13T10:00:00.000Z";
+        const t1 = "2026-12-13T10:00:01.000Z";
+        const target = { harness: "opencode", model: "opencode-go/minimax-m4" };
+        const workspace = {
+          mode: "inherit" as const,
+          requestedCwd: "/tmp/ws-tc",
+          effectiveCwd: "/tmp/ws-tc",
+          keepWorktree: false,
+          worktreeRetained: false,
+        };
+
+        const activeStep = storage.ingestBatch({
+          nodeId: "node-tc",
+          sentAt: t0,
+          blobs: [],
+          attachments: [],
+          sessions: [
+            {
+              factHash: "h_ses_tc",
+              session: {
+                sessionId: "ses_tc",
+                nodeId: "node-tc",
+                lifecycle: "open",
+                summaryStatus: "running",
+                executionTarget: target,
+                effortSelection: "harness_default",
+                workspace,
+                archiveMode: "hub",
+                nativeContextRecoverable: false,
+                turnCount: 1,
+                createdAt: t0,
+                updatedAt: t0,
+              },
+            },
+          ],
+          turns: [
+            {
+              factHash: "h_trn_tc",
+              turn: {
+                turnId: "trn_tc",
+                sessionId: "ses_tc",
+                turnSeq: 1,
+                status: "running",
+                requestedTarget: target,
+                effortSelection: "harness_default",
+                hasTranscriptGap: false,
+                startedAt: t0,
+              },
+            },
+          ],
+          transcriptEntries: [],
+          toolCalls: [
+            {
+              factHash: "h_tc_1",
+              toolCall: {
+                toolCallId: "tc_refine",
+                sessionId: "ses_tc",
+                turnId: "trn_tc",
+                toolName: "tool",
+                status: "in_progress",
+                startedAt: t0,
+                inputEntryId: "ent_in_placeholder",
+                outputEntryId: "ent_out_progress",
+                completeness: "unknown",
+              },
+            },
+          ],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+        });
+        assert.equal(activeStep.ok, true);
+        if (activeStep.ok) {
+          assert.equal(activeStep.ack.conflicts.length, 0);
+        }
+
+        const settleStep = storage.ingestBatch({
+          nodeId: "node-tc",
+          sentAt: t1,
+          blobs: [],
+          attachments: [],
+          sessions: [],
+          turns: [],
+          transcriptEntries: [],
+          toolCalls: [
+            {
+              factHash: "h_tc_2",
+              toolCall: {
+                toolCallId: "tc_refine",
+                sessionId: "ses_tc",
+                turnId: "trn_tc",
+                toolName: "read",
+                status: "completed",
+                startedAt: t0,
+                endedAt: t1,
+                durationMs: 120,
+                inputEntryId: "ent_in_real",
+                outputEntryId: "ent_out_final",
+                completeness: "complete",
+              },
+            },
+          ],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+        });
+        assert.equal(settleStep.ok, true);
+        if (settleStep.ok) {
+          assert.equal(settleStep.ack.conflicts.length, 0);
+        }
+
+        const parentBackfill = storage.ingestBatch({
+          nodeId: "node-tc",
+          sentAt: t1,
+          blobs: [],
+          attachments: [],
+          sessions: [],
+          turns: [],
+          transcriptEntries: [],
+          toolCalls: [
+            {
+              factHash: "h_tc_3",
+              toolCall: {
+                toolCallId: "tc_refine",
+                sessionId: "ses_tc",
+                turnId: "trn_tc",
+                parentToolCallId: "tc_parent",
+                toolName: "read",
+                status: "completed",
+                startedAt: t0,
+                endedAt: t1,
+                durationMs: 120,
+                inputEntryId: "ent_in_real",
+                outputEntryId: "ent_out_final",
+                completeness: "complete",
+              },
+            },
+          ],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+        });
+        assert.equal(parentBackfill.ok, true);
+        if (parentBackfill.ok) {
+          assert.equal(parentBackfill.ack.conflicts.length, 0);
+        }
+
+        const refined = storage
+          .getTurnDetail("trn_tc")!
+          .toolCalls.find((tc) => tc.toolCallId === "tc_refine");
+        assert.equal(refined?.toolName, "read");
+        assert.equal(refined?.inputEntryId, "ent_in_real");
+        assert.equal(refined?.outputEntryId, "ent_out_final");
+        assert.equal(refined?.parentToolCallId, "tc_parent");
+
+        // Post-terminal mutation of toolName/outputEntryId must conflict cleanly.
+        const postTerminalTamper = storage.ingestBatch({
+          nodeId: "node-tc",
+          sentAt: t1,
+          blobs: [],
+          attachments: [],
+          sessions: [],
+          turns: [],
+          transcriptEntries: [],
+          toolCalls: [
+            {
+              factHash: "h_tc_tamper",
+              toolCall: {
+                toolCallId: "tc_refine",
+                sessionId: "ses_tc",
+                turnId: "trn_tc",
+                parentToolCallId: "tc_parent",
+                toolName: "bash",
+                status: "completed",
+                startedAt: t0,
+                endedAt: t1,
+                durationMs: 120,
+                inputEntryId: "ent_in_real",
+                outputEntryId: "ent_out_tampered",
+                completeness: "complete",
+              },
+            },
+          ],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+        });
+        assert.equal(postTerminalTamper.ok, true);
+        if (postTerminalTamper.ok) {
+          assert.equal(postTerminalTamper.ack.conflicts.length, 1);
+          assert.equal(
+            postTerminalTamper.ack.conflicts[0]?.factId,
+            "tc_refine",
+          );
+        }
+      } finally {
+        storage.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

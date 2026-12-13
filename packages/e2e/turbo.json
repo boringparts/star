@@ -31,9 +31,49 @@
     },
     "test:e2e": {
       "cache": false,
-      "dependsOn": ["@star/api#build", "@star/protocol#build"],
+      "dependsOn": [
+        "@star/api#build",
+        "@star/protocol#build",
+        "@star/star#build",
+        "@star/star-hub#build"
+      ],
       "outputs": [],
+      "passThroughEnv": [
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
+        "REMOTE_CONTAINERS_IPC",
+        "STAR_TEST_HUB_BIND_HOST"
+      ],
       "tags": ["quality:heavy"]
+    },
+    "test:live": {
+      "cache": false,
+      "dependsOn": [
+        "@star/api#build",
+        "@star/protocol#build",
+        "@star/star#build",
+        "@star/star-hub#build"
+      ],
+      "outputs": [],
+      "passThroughEnv": [
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
+        "REMOTE_CONTAINERS_IPC",
+        "STAR_TEST_HUB_BIND_HOST",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "CODEX_HOME",
+        "OPENAI_API_KEY",
+        "OPENCODE_API_KEY",
+        "MINIMAX_API_KEY",
+        "STAR_AGY_APP_DATA_DIR",
+        "STAR_AGY_GEMINI_DIR"
+      ],
+      "tags": ["quality:conditional"]
     },
     "typecheck": {
       "cache": true,

@@ -1,0 +1,922 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import {
+  agentSessionSchema,
+  catalogModelSchema,
+  daemonDiagnosticsSchema,
+  harnessHealthSchema,
+  milestoneEventSchema,
+  turnSchema,
+  waitResponseSchema,
+  workspaceSchema,
+  type AgentSession,
+  type CatalogModel,
+  type DaemonDiagnostics,
+  type HarnessHealth,
+  type MilestoneEvent,
+  type Turn,
+  type WaitResponse,
+  type Workspace,
+} from "@star/protocol";
+
+import type { StartedS4HubCompose } from "./s4-hub-compose.ts";
+
+export type CliExecResult = {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+};
+
+export type IsolatedNodeContext = {
+  readonly rootDir: string;
+  readonly repoDir: string;
+  readonly originHeadSha: string;
+  readonly stateDir: string;
+  readonly worktreesDir: string;
+  readonly socketPath: string;
+  readonly hubHomeDir: string;
+  readonly nodeId: string;
+  readonly starEnv: Record<string, string>;
+  readonly starHubEnv: Record<string, string>;
+  readonly setPreserveOnCleanup: (preserve: boolean) => void;
+  readonly isPreserved: () => boolean;
+  readonly cleanup: () => Promise<void>;
+};
+
+export type ArchiveSyncSnapshot = {
+  readonly archiveMode: "local_only" | "hub";
+  readonly archiveHubUrl?: string;
+  readonly state: "local_only" | "pending" | "confirmed";
+  readonly pendingCount: number;
+  readonly pendingBytes: number;
+  readonly lastSyncAt?: string;
+  readonly lastSyncError?: string;
+};
+
+export type StarDoctorData = {
+  readonly ok: boolean;
+  readonly diagnostics: DaemonDiagnostics;
+};
+
+export type StarModelsData = {
+  readonly nodeId: string;
+  readonly archiveMode: string;
+  readonly archiveHubUrl?: string;
+  readonly harnesses: readonly HarnessHealth[];
+  readonly models: readonly CatalogModel[];
+};
+
+export type StarCreateData = {
+  readonly sessionId: string;
+  readonly lifecycle: string;
+  readonly summaryStatus: string;
+  readonly workspace: Workspace;
+  readonly archiveMode: string;
+  readonly archiveHubUrl?: string;
+};
+
+export type StarSendData = {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly status: string;
+  readonly workspace: Workspace;
+  readonly archiveMode: string;
+  readonly archiveHubUrl?: string;
+};
+
+export type StarSessionStatusData = {
+  readonly kind: "session";
+  readonly session: AgentSession;
+  readonly latestTurn?: Turn;
+  readonly toolCallsCount: number;
+  readonly transcriptGapsCount: number;
+  readonly archiveSync?: ArchiveSyncSnapshot;
+};
+
+export type StarInterruptData = {
+  readonly turnId: string;
+  readonly sessionId: string;
+  readonly status: string;
+};
+
+export type StarCloseData = {
+  readonly session: AgentSession;
+  readonly worktreeRetained: boolean;
+};
+
+export type StarHubAttachmentDownloadData = {
+  readonly attachmentId: string;
+  readonly outPath: string;
+  readonly byteLength: number;
+  readonly sha256: string;
+};
+
+export type StarHubExportSummaryData = {
+  readonly outDir: string;
+  readonly transcriptPath: string;
+  readonly recordsCount: number;
+  readonly gapsCount: number;
+  readonly inlineAttachmentsDownloaded: number;
+  readonly externalReferencesCount: number;
+  readonly totalAttachmentBytes: number;
+  readonly attachmentPaths: readonly string[];
+};
+
+const agentPollutionExactKeys = new Set([
+  "STAR_MANAGED",
+  "STAR_SESSION_ID",
+  "STAR_TURN_ID",
+  "AGY_SUBAGENT_DEPTH",
+  "AGY_SUBAGENT_ID",
+  "AGY_SUBAGENT_ROLE",
+  "CLAUDECODE",
+  "CODEX_CI",
+  "CODEX_THREAD_ID",
+  "CODEX_SANDBOX",
+  "CODEX_SANDBOX_NETWORK_DISABLED",
+  "CODEX_MANAGED_BY_NPM",
+  "CODEX_MANAGED_BY_BUN",
+  "OPENCODE",
+  "OPENCODE_CLIENT",
+  "OPENCODE_SESSION_ID",
+  "MCODE_SUBAGENT_DEPTH",
+  "MCODE_SESSION_ID",
+  "GEMINI_CLI",
+]);
+
+const agentPollutionPrefixes = ["ANTIGRAVITY_", "CLAUDE_CODE_", "STAR_"];
+
+function isStrippedEnvKey(key: string): boolean {
+  if (agentPollutionExactKeys.has(key)) {
+    return true;
+  }
+  return agentPollutionPrefixes.some((prefix) => key.startsWith(prefix));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function expectRecord(value: unknown, label: string): Record<string, unknown> {
+  assert.ok(isRecord(value), `Expected object for ${label}`);
+  return value;
+}
+
+function expectString(value: unknown, label: string): string {
+  assert.ok(
+    typeof value === "string" && value.length > 0,
+    `Expected non-empty string for ${label}, got ${String(value)}`,
+  );
+  return value;
+}
+
+function expectOptionalString(
+  value: unknown,
+  label: string,
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  assert.ok(
+    typeof value === "string",
+    `Expected string for ${label}, got ${typeof value}`,
+  );
+  return value;
+}
+
+function expectNumber(value: unknown, label: string): number {
+  assert.ok(
+    typeof value === "number" && Number.isFinite(value),
+    `Expected finite number for ${label}, got ${String(value)}`,
+  );
+  return value;
+}
+
+function expectBoolean(value: unknown, label: string): boolean {
+  assert.ok(
+    typeof value === "boolean",
+    `Expected boolean for ${label}, got ${typeof value}`,
+  );
+  return value;
+}
+
+function expectArray(value: unknown, label: string): unknown[] {
+  assert.ok(Array.isArray(value), `Expected array for ${label}`);
+  return value;
+}
+
+function parseArchiveSync(
+  raw: unknown,
+  label: string,
+): ArchiveSyncSnapshot | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const obj = expectRecord(raw, `${label}.archiveSync`);
+  const archiveModeRaw = expectString(
+    obj.archiveMode,
+    `${label}.archiveSync.archiveMode`,
+  );
+  assert.ok(archiveModeRaw === "local_only" || archiveModeRaw === "hub");
+  const stateRaw = expectString(obj.state, `${label}.archiveSync.state`);
+  assert.ok(
+    stateRaw === "local_only" ||
+      stateRaw === "pending" ||
+      stateRaw === "confirmed",
+  );
+  const archiveHubUrl = expectOptionalString(
+    obj.archiveHubUrl,
+    `${label}.archiveSync.archiveHubUrl`,
+  );
+  const lastSyncAt = expectOptionalString(
+    obj.lastSyncAt,
+    `${label}.archiveSync.lastSyncAt`,
+  );
+  const lastSyncError = expectOptionalString(
+    obj.lastSyncError,
+    `${label}.archiveSync.lastSyncError`,
+  );
+  return {
+    archiveMode: archiveModeRaw,
+    ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+    state: stateRaw,
+    pendingCount: expectNumber(
+      obj.pendingCount,
+      `${label}.archiveSync.pendingCount`,
+    ),
+    pendingBytes: expectNumber(
+      obj.pendingBytes,
+      `${label}.archiveSync.pendingBytes`,
+    ),
+    ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
+    ...(lastSyncError !== undefined ? { lastSyncError } : {}),
+  };
+}
+
+function buildLivePath(currentPath: string | undefined): string {
+  const candidates = [
+    path.dirname(process.execPath),
+    "/root/.local/share/pnpm/bin",
+    "/root/.opencode/bin",
+    "/root/.minimax-code/bin",
+    "/root/.local/bin",
+    ...(currentPath !== undefined && currentPath.length > 0
+      ? currentPath.split(path.delimiter)
+      : []),
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+  ];
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const entry of candidates) {
+    if (entry.length > 0 && !seen.has(entry)) {
+      seen.add(entry);
+      unique.push(entry);
+    }
+  }
+  return unique.join(path.delimiter);
+}
+
+/**
+ * Executes a CLI subprocess with explicit timeout handling and secret redaction
+ * if an assertion inspects or formats command diagnostics.
+ */
+export async function runCliSubprocess(
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly cwd: string;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly timeoutMs?: number | undefined;
+    readonly redactSecrets?: readonly string[] | undefined;
+  },
+): Promise<CliExecResult> {
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const startedAt = Date.now();
+
+  return await new Promise<CliExecResult>((resolve, reject) => {
+    const child = spawn(command, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let timedOut = false;
+    let killEscalation: ReturnType<typeof setTimeout> | undefined;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      killEscalation = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, 2_000);
+      killEscalation.unref();
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      if (killEscalation !== undefined) {
+        clearTimeout(killEscalation);
+      }
+      reject(error);
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (killEscalation !== undefined) {
+        clearTimeout(killEscalation);
+      }
+      let stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      let stderr = Buffer.concat(stderrChunks).toString("utf8");
+      for (const secret of options.redactSecrets ?? []) {
+        if (secret.length > 0) {
+          stdout = stdout.replaceAll(secret, "[REDACTED]");
+          stderr = stderr.replaceAll(secret, "[REDACTED]");
+        }
+      }
+      resolve({
+        exitCode: code ?? 1,
+        stdout,
+        stderr,
+        timedOut,
+        durationMs: Date.now() - startedAt,
+      });
+    });
+  });
+}
+
+/**
+ * Unwraps and validates the schemaVersion 3 CLI JSON output envelope (`kind: "data"`).
+ */
+export function parseCliDataEnvelope<T>(
+  stdout: string,
+  label: string,
+  parser: (data: unknown) => T,
+): T {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch (error) {
+    throw new Error(
+      `Failed to parse JSON output for ${label}: ${error instanceof Error ? error.message : String(error)}\nstdout=${stdout}`,
+      { cause: error },
+    );
+  }
+  const record = expectRecord(parsed, label);
+  assert.equal(
+    record.schemaVersion,
+    "3",
+    `Expected schemaVersion 3 for ${label}, got ${String(record.schemaVersion)}`,
+  );
+  assert.equal(
+    record.kind,
+    "data",
+    `Expected kind=data for ${label}, got ${String(record.kind)}: ${stdout}`,
+  );
+  return parser(record.data);
+}
+
+export function parseDoctorOutput(stdout: string): StarDoctorData {
+  return parseCliDataEnvelope(stdout, "star doctor", (raw) => {
+    const obj = expectRecord(raw, "star doctor.data");
+    return {
+      ok: expectBoolean(obj.ok, "doctor.ok"),
+      diagnostics: daemonDiagnosticsSchema.parse(obj.diagnostics),
+    };
+  });
+}
+
+export function parseModelsOutput(stdout: string): StarModelsData {
+  return parseCliDataEnvelope(stdout, "star models", (raw) => {
+    const obj = expectRecord(raw, "star models.data");
+    const archiveHubUrl = expectOptionalString(
+      obj.archiveHubUrl,
+      "models.archiveHubUrl",
+    );
+    return {
+      nodeId: expectString(obj.nodeId, "models.nodeId"),
+      archiveMode: expectString(obj.archiveMode, "models.archiveMode"),
+      ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+      harnesses: expectArray(obj.harnesses, "models.harnesses").map((item) =>
+        harnessHealthSchema.parse(item),
+      ),
+      models: expectArray(obj.models, "models.models").map((item) =>
+        catalogModelSchema.parse(item),
+      ),
+    };
+  });
+}
+
+export function parseCreateOutput(stdout: string): StarCreateData {
+  return parseCliDataEnvelope(stdout, "star create", (raw) => {
+    const obj = expectRecord(raw, "star create.data");
+    const archiveHubUrl = expectOptionalString(
+      obj.archiveHubUrl,
+      "create.archiveHubUrl",
+    );
+    return {
+      sessionId: expectString(obj.sessionId, "create.sessionId"),
+      lifecycle: expectString(obj.lifecycle, "create.lifecycle"),
+      summaryStatus: expectString(obj.summaryStatus, "create.summaryStatus"),
+      workspace: workspaceSchema.parse(obj.workspace),
+      archiveMode: expectString(obj.archiveMode, "create.archiveMode"),
+      ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+    };
+  });
+}
+
+export function parseSendOutput(stdout: string, label: string): StarSendData {
+  return parseCliDataEnvelope(stdout, label, (raw) => {
+    const obj = expectRecord(raw, `${label}.data`);
+    const archiveHubUrl = expectOptionalString(
+      obj.archiveHubUrl,
+      `${label}.archiveHubUrl`,
+    );
+    return {
+      sessionId: expectString(obj.sessionId, `${label}.sessionId`),
+      turnId: expectString(obj.turnId, `${label}.turnId`),
+      status: expectString(obj.status, `${label}.status`),
+      workspace: workspaceSchema.parse(obj.workspace),
+      archiveMode: expectString(obj.archiveMode, `${label}.archiveMode`),
+      ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+    };
+  });
+}
+
+export function parseWaitOutput(stdout: string, label: string): WaitResponse {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    waitResponseSchema.parse(raw),
+  );
+}
+
+export function parseSessionStatusOutput(
+  stdout: string,
+  label: string,
+): StarSessionStatusData {
+  return parseCliDataEnvelope(stdout, label, (raw) => {
+    const obj = expectRecord(raw, `${label}.data`);
+    assert.equal(obj.kind, "session", `Expected session status for ${label}`);
+    const archiveSync = parseArchiveSync(obj.archiveSync, label);
+    return {
+      kind: "session",
+      session: agentSessionSchema.parse(obj.session),
+      ...(obj.latestTurn !== undefined
+        ? { latestTurn: turnSchema.parse(obj.latestTurn) }
+        : {}),
+      toolCallsCount: expectNumber(
+        obj.toolCallsCount,
+        `${label}.toolCallsCount`,
+      ),
+      transcriptGapsCount: expectNumber(
+        obj.transcriptGapsCount,
+        `${label}.transcriptGapsCount`,
+      ),
+      ...(archiveSync !== undefined ? { archiveSync } : {}),
+    };
+  });
+}
+
+export function parseInterruptOutput(
+  stdout: string,
+  label: string,
+): StarInterruptData {
+  return parseCliDataEnvelope(stdout, label, (raw) => {
+    const obj = expectRecord(raw, `${label}.data`);
+    return {
+      turnId: expectString(obj.turnId, `${label}.turnId`),
+      sessionId: expectString(obj.sessionId, `${label}.sessionId`),
+      status: expectString(obj.status, `${label}.status`),
+    };
+  });
+}
+
+export function parseCloseOutput(stdout: string, label: string): StarCloseData {
+  return parseCliDataEnvelope(stdout, label, (raw) => {
+    const obj = expectRecord(raw, `${label}.data`);
+    return {
+      session: agentSessionSchema.parse(obj.session),
+      worktreeRetained: expectBoolean(
+        obj.worktreeRetained,
+        `${label}.worktreeRetained`,
+      ),
+    };
+  });
+}
+
+export function parseAttachmentDownloadOutput(
+  stdout: string,
+  label: string,
+): StarHubAttachmentDownloadData {
+  return parseCliDataEnvelope(stdout, label, (raw) => {
+    const obj = expectRecord(raw, `${label}.data`);
+    return {
+      attachmentId: expectString(obj.attachmentId, `${label}.attachmentId`),
+      outPath: expectString(obj.outPath, `${label}.outPath`),
+      byteLength: expectNumber(obj.byteLength, `${label}.byteLength`),
+      sha256: expectString(obj.sha256, `${label}.sha256`),
+    };
+  });
+}
+
+export function parseExportSummaryOutput(
+  stdout: string,
+  label: string,
+): StarHubExportSummaryData {
+  return parseCliDataEnvelope(stdout, label, (raw) => {
+    const obj = expectRecord(raw, `${label}.data`);
+    const rawPaths = expectArray(
+      obj.attachmentPaths,
+      `${label}.attachmentPaths`,
+    );
+    return {
+      outDir: expectString(obj.outDir, `${label}.outDir`),
+      transcriptPath: expectString(
+        obj.transcriptPath,
+        `${label}.transcriptPath`,
+      ),
+      recordsCount: expectNumber(obj.recordsCount, `${label}.recordsCount`),
+      gapsCount: expectNumber(obj.gapsCount, `${label}.gapsCount`),
+      inlineAttachmentsDownloaded: expectNumber(
+        obj.inlineAttachmentsDownloaded,
+        `${label}.inlineAttachmentsDownloaded`,
+      ),
+      externalReferencesCount: expectNumber(
+        obj.externalReferencesCount,
+        `${label}.externalReferencesCount`,
+      ),
+      totalAttachmentBytes: expectNumber(
+        obj.totalAttachmentBytes,
+        `${label}.totalAttachmentBytes`,
+      ),
+      attachmentPaths: rawPaths.map((item, idx) =>
+        expectString(item, `${label}.attachmentPaths[${String(idx)}]`),
+      ),
+    };
+  });
+}
+
+/**
+ * Splits `star logs` output into non-empty trimmed lines.
+ */
+export function parseMilestoneLogLines(stdout: string): readonly string[] {
+  return stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+/**
+ * Parses `star logs --json` NDJSON milestone records (`data` or raw objects).
+ */
+export function parseMilestoneLogEvents(
+  stdout: string,
+  label: string,
+): readonly MilestoneEvent[] {
+  const events: MilestoneEvent[] = [];
+  const lines = parseMilestoneLogLines(stdout);
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
+    const raw: unknown = JSON.parse(line);
+    const obj = expectRecord(raw, `${label}[${String(index)}]`);
+    if (obj.kind === "record") {
+      events.push(milestoneEventSchema.parse(obj.data));
+      continue;
+    }
+    if (typeof obj.milestoneId === "string") {
+      events.push(milestoneEventSchema.parse(obj));
+    }
+  }
+  return events;
+}
+
+async function seedIsolatedGitRepo(repoDir: string): Promise<string> {
+  await mkdir(repoDir, { recursive: true });
+  const runGit = async (args: readonly string[]): Promise<CliExecResult> => {
+    const result = await runCliSubprocess("git", args, {
+      cwd: repoDir,
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: repoDir,
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+      timeoutMs: 20_000,
+    });
+    assert.equal(
+      result.exitCode,
+      0,
+      `git ${args.join(" ")} failed in ${repoDir}: ${result.stderr || result.stdout}`,
+    );
+    return result;
+  };
+
+  await runGit(["init", "--initial-branch=main"]);
+  await runGit(["config", "user.name", "Star S4 Acceptance"]);
+  await runGit(["config", "user.email", "s4-acceptance@example.invalid"]);
+  await writeFile(
+    path.join(repoDir, "README.md"),
+    "# S4 Isolated Acceptance Repo\n",
+    "utf8",
+  );
+  await runGit(["add", "README.md"]);
+  await runGit(["commit", "-m", "chore: seed isolated acceptance repo"]);
+  const revParse = await runGit(["rev-parse", "HEAD"]);
+  return revParse.stdout.trim();
+}
+
+/**
+ * Creates an isolated temporary Git repository, daemon state paths, short UNIX
+ * IPC socket path (< 96 bytes), and mode-specific environment variables.
+ */
+export async function createIsolatedNodeContext(options: {
+  readonly mode: "fake" | "live";
+  readonly hub: StartedS4HubCompose;
+  readonly fakeHarnessPath?: string;
+  readonly syncIntervalMs?: number;
+}): Promise<IsolatedNodeContext> {
+  // Keep root prefix short so Unix domain socket paths always remain under 96 UTF-8 bytes.
+  const rootDir = await mkdtemp(path.join(tmpdir(), "s4n-"));
+  const repoDir = path.join(rootDir, "repo");
+  const stateDir = path.join(rootDir, "state");
+  const worktreesDir = path.join(rootDir, "wt");
+  const socketPath = path.join(rootDir, "d.sock");
+  const hubHomeDir = path.join(rootDir, "hub-home");
+  const nodeId = `node-s4-${options.mode}-${randomBytes(3).toString("hex")}`;
+  let preserveOnCleanup = false;
+
+  try {
+    await Promise.all([
+      mkdir(stateDir, { recursive: true }),
+      mkdir(worktreesDir, { recursive: true }),
+      mkdir(hubHomeDir, { recursive: true }),
+    ]);
+    const originHeadSha = await seedIsolatedGitRepo(repoDir);
+
+    const starEnv: Record<string, string> = {};
+    if (options.mode === "live") {
+      for (const [key, value] of Object.entries(process.env)) {
+        if (value !== undefined && !isStrippedEnvKey(key)) {
+          starEnv[key] = value;
+        }
+      }
+      starEnv.PATH = buildLivePath(process.env.PATH);
+      // Do not pass STAR_DISABLE_AGY_QUOTA=1 or inject mock model configs in live mode.
+    } else {
+      assert.ok(
+        options.fakeHarnessPath !== undefined &&
+          options.fakeHarnessPath.length > 0,
+        "fakeHarnessPath is required when mode === 'fake'",
+      );
+      const fakeHomeDir = path.join(rootDir, "fake-home");
+      await Promise.all([
+        mkdir(path.join(fakeHomeDir, ".config"), { recursive: true }),
+        mkdir(path.join(fakeHomeDir, ".local", "share"), { recursive: true }),
+        mkdir(path.join(fakeHomeDir, ".codex"), { recursive: true }),
+      ]);
+      starEnv.PATH = `${path.dirname(process.execPath)}${path.delimiter}/usr/local/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
+      starEnv.HOME = fakeHomeDir;
+      starEnv.XDG_CONFIG_HOME = path.join(fakeHomeDir, ".config");
+      starEnv.XDG_DATA_HOME = path.join(fakeHomeDir, ".local", "share");
+      starEnv.CODEX_HOME = path.join(fakeHomeDir, ".codex");
+      starEnv.STAR_DISABLE_AGY_QUOTA = "1";
+      starEnv.STAR_TEST_FAKE_HARNESS = options.fakeHarnessPath;
+    }
+
+    starEnv.STAR_STATE_DIR = stateDir;
+    starEnv.STAR_SOCKET_PATH = socketPath;
+    starEnv.STAR_WORKTREES_DIR = worktreesDir;
+    starEnv.STAR_NODE_NAME = nodeId;
+    starEnv.STAR_HUB_URL = options.hub.baseUrl;
+    starEnv.STAR_HUB_INGEST_TOKEN = options.hub.ingestToken;
+    starEnv.STAR_HUB_SYNC_INTERVAL_MS = String(options.syncIntervalMs ?? 200);
+
+    // star-hub gets an empty home without ambient tokens; tests pass explicit --hub-url and --token.
+    const starHubEnv: Record<string, string> = {
+      PATH: `${path.dirname(process.execPath)}${path.delimiter}/usr/local/bin${path.delimiter}/usr/bin${path.delimiter}/bin`,
+      HOME: hubHomeDir,
+      XDG_CONFIG_HOME: path.join(hubHomeDir, ".config"),
+      XDG_DATA_HOME: path.join(hubHomeDir, ".local", "share"),
+    };
+
+    return {
+      rootDir,
+      repoDir,
+      originHeadSha,
+      stateDir,
+      worktreesDir,
+      socketPath,
+      hubHomeDir,
+      nodeId,
+      starEnv,
+      starHubEnv,
+      setPreserveOnCleanup: (preserve: boolean) => {
+        preserveOnCleanup = preserve;
+      },
+      isPreserved: () => preserveOnCleanup,
+      cleanup: async () => {
+        if (preserveOnCleanup) {
+          return;
+        }
+        await rm(rootDir, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    await rm(rootDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function waitForPidExit(
+  pid: number,
+  timeoutMs = 10_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) {
+      return true;
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
+  }
+  return !isPidAlive(pid);
+}
+
+/**
+ * Evicts managed worker processes cleanly via `star gc --json` and terminates
+ * the isolated daemon PID with SIGTERM, confirming complete exit.
+ */
+export async function stopStarDaemonCleanly(options: {
+  readonly starBinPath: string;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly knownPid?: number;
+  readonly redactSecrets?: readonly string[];
+}): Promise<number | undefined> {
+  let pid = options.knownPid;
+  if (pid === undefined) {
+    const doc = await runCliSubprocess(
+      options.starBinPath,
+      ["doctor", "--json"],
+      {
+        cwd: options.cwd,
+        env: options.env,
+        timeoutMs: 20_000,
+        redactSecrets: options.redactSecrets,
+      },
+    );
+    if (doc.exitCode === 0) {
+      pid = parseDoctorOutput(doc.stdout).diagnostics.pid;
+    }
+  }
+
+  await runCliSubprocess(options.starBinPath, ["gc", "--json"], {
+    cwd: options.cwd,
+    env: options.env,
+    timeoutMs: 20_000,
+    redactSecrets: options.redactSecrets,
+  }).catch(() => undefined);
+
+  if (pid !== undefined && isPidAlive(pid)) {
+    process.kill(pid, "SIGTERM");
+    const exited = await waitForPidExit(pid, 10_000);
+    if (!exited) {
+      process.kill(pid, "SIGKILL");
+      await waitForPidExit(pid, 2_000);
+      throw new Error(
+        `Star daemon PID ${String(pid)} did not exit cleanly after SIGTERM.`,
+      );
+    }
+  }
+
+  return pid;
+}
+
+/**
+ * Verifies the original temporary Git repository stays at its seed commit with
+ * zero untracked or modified working-tree entries after `--worktree` execution.
+ */
+export async function assertGitRepoUnmodified(
+  repoDir: string,
+  expectedHeadSha: string,
+): Promise<void> {
+  const [headRes, statusRes] = await Promise.all([
+    runCliSubprocess("git", ["rev-parse", "HEAD"], {
+      cwd: repoDir,
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: repoDir,
+      },
+      timeoutMs: 10_000,
+    }),
+    runCliSubprocess("git", ["status", "--porcelain"], {
+      cwd: repoDir,
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: repoDir,
+      },
+      timeoutMs: 10_000,
+    }),
+  ]);
+  assert.equal(headRes.exitCode, 0, headRes.stderr);
+  assert.equal(statusRes.exitCode, 0, statusRes.stderr);
+  assert.equal(
+    headRes.stdout.trim(),
+    expectedHeadSha,
+    "Original temporary Git repository HEAD must not change after worktree session",
+  );
+  assert.equal(
+    statusRes.stdout.trim(),
+    "",
+    `Original temporary Git repository must stay clean, found:\n${statusRes.stdout}`,
+  );
+}
+
+/**
+ * Waits until `star status <sessionId> --json` reports `archiveSync.state === "confirmed"`
+ * and `pendingCount === 0` for every requested session ID.
+ */
+export async function waitForSessionsArchiveConfirmed(options: {
+  readonly starBinPath: string;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly sessionIds: readonly string[];
+  readonly timeoutMs?: number;
+  readonly redactSecrets?: readonly string[];
+}): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 45_000;
+  const deadline = Date.now() + timeoutMs;
+  let lastSummary = "no status probe completed";
+
+  while (Date.now() < deadline) {
+    let allConfirmed = true;
+    const states: string[] = [];
+
+    for (const sessionId of options.sessionIds) {
+      const result = await runCliSubprocess(
+        options.starBinPath,
+        ["status", sessionId, "--json"],
+        {
+          cwd: options.cwd,
+          env: options.env,
+          timeoutMs: 20_000,
+          redactSecrets: options.redactSecrets,
+        },
+      );
+      if (result.exitCode !== 0) {
+        allConfirmed = false;
+        states.push(`${sessionId}=exit(${String(result.exitCode)})`);
+        continue;
+      }
+      const data = parseSessionStatusOutput(
+        result.stdout,
+        `status ${sessionId}`,
+      );
+      const sync = data.archiveSync;
+      const syncState = sync?.state ?? "missing";
+      const pending = sync?.pendingCount ?? -1;
+      states.push(
+        `${sessionId}=${syncState}(pending=${String(pending)}${sync?.lastSyncError !== undefined ? `,err=${sync.lastSyncError}` : ""})`,
+      );
+      if (sync?.state !== "confirmed" || sync.pendingCount !== 0) {
+        allConfirmed = false;
+      }
+    }
+
+    lastSummary = states.join("; ");
+    if (allConfirmed) {
+      return;
+    }
+
+    await new Promise((resolve) => {
+      setTimeout(resolve, 400);
+    });
+  }
+
+  throw new Error(
+    `Timed out waiting for Hub archive confirmation (${String(timeoutMs)}ms): ${lastSummary}`,
+  );
+}
