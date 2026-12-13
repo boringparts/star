@@ -177,6 +177,11 @@ export type SharedAdapterContractOptions = {
   readonly willRetryPrompt: string;
   readonly interruptPrompt: string;
   readonly resumePrompt: string;
+  readonly onInterruptWorkerAttached?: (worker: PooledWorker) => void;
+  readonly assertInterruptWorked?: (
+    outcome: HarnessTurnOutcome,
+    events: readonly HarnessStreamEvent[],
+  ) => void;
   readonly assertResumeWorked?: (
     outcome: HarnessTurnOutcome,
     events: readonly HarnessStreamEvent[],
@@ -201,6 +206,8 @@ export async function runSharedAdapterContractSuite(
     willRetryPrompt,
     interruptPrompt,
     resumePrompt,
+    onInterruptWorkerAttached,
+    assertInterruptWorked,
     assertResumeWorked,
   } = options;
 
@@ -309,6 +316,11 @@ export async function runSharedAdapterContractSuite(
     const dispatchedPromise = new Promise<void>((resolve) => {
       dispatchedResolve = resolve;
     });
+    let readyToInterruptResolve: (() => void) | undefined;
+    const readyToInterruptPromise = new Promise<void>((resolve) => {
+      readyToInterruptResolve = resolve;
+    });
+    const interruptEvents: HarnessStreamEvent[] = [];
     let turn3Settled = false;
     const turn3Promise = instance1.adapter
       .runTurn(
@@ -321,9 +333,15 @@ export async function runSharedAdapterContractSuite(
           cwd,
           tracingEnabled: true,
         },
-        () => {},
+        (ev) => {
+          interruptEvents.push(ev);
+          if (ev.kind === "tool_call" && ev.status === "started") {
+            readyToInterruptResolve?.();
+          }
+        },
         (worker) => {
           workerForInterrupt = worker;
+          onInterruptWorkerAttached?.(worker);
         },
         () => {
           dispatchedResolve?.();
@@ -334,20 +352,43 @@ export async function runSharedAdapterContractSuite(
         return res;
       });
 
-    await dispatchedPromise;
+    await Promise.all([dispatchedPromise, readyToInterruptPromise]);
     assert.ok(workerForInterrupt !== undefined);
     await instance1.adapter.interruptTurn(
       workerForInterrupt,
       "turn_contract_interrupt",
     );
     const settledAtInterruptReceipt = turn3Settled;
+    const sawInterruptReceipt = interruptEvents.some(
+      (ev) => ev.kind === "trace" && ev.phase === "turn_interrupt_receipt",
+    );
     const outcome3 = await turn3Promise;
+    assert.equal(
+      sawInterruptReceipt,
+      true,
+      "interruptTurn must dispatch turn/interrupt RPC and observe receipt before turn completion",
+    );
     assert.equal(
       settledAtInterruptReceipt,
       false,
       "interruptTurn RPC receipt must not prematurely settle runTurn before turn/completed",
     );
     assert.equal(outcome3.status, "interrupted");
+    assert.ok(
+      interruptEvents.some(
+        (ev) =>
+          ev.kind === "transcript_item" && ev.itemKind === "thought_summary",
+      ),
+      "Expected pre-interrupt thought_summary to be preserved",
+    );
+    assert.ok(
+      interruptEvents.some(
+        (ev) =>
+          ev.kind === "transcript_item" && ev.itemKind === "assistant_message",
+      ),
+      "Expected pre-interrupt assistant_message to be preserved",
+    );
+    assertInterruptWorked?.(outcome3, interruptEvents);
   } finally {
     await instance1.shutdown();
   }

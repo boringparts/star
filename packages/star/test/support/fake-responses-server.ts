@@ -517,6 +517,7 @@ export async function startFakeResponsesServer(options?: {
     chatgptBaseUrl: `${baseUrl}/backend-api`,
     recordedRequests,
     setHandler(handler) {
+      queue = [];
       activeHandler = handler;
     },
     setQueue(steps) {

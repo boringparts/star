@@ -281,16 +281,16 @@ export function parseCodexRateLimitsToSnapshot(
         slot,
         ...rawWin,
         ...(limitIdRaw !== undefined ? { limitId: limitIdRaw } : {}),
-        ...(snapshot.limitName != null
-          ? { limitName: snapshot.limitName }
-          : {}),
-        ...(snapshot.planType != null ? { planType: snapshot.planType } : {}),
-        ...(snapshot.rateLimitReachedType != null
-          ? { rateLimitReachedType: snapshot.rateLimitReachedType }
-          : {}),
-        ...(snapshot.credits != null ? { credits: snapshot.credits } : {}),
         ...(ordinaryUsageAllowed !== undefined ? { ordinaryUsageAllowed } : {}),
       };
+      for (const [key, value] of Object.entries(snapshot)) {
+        if (key === "primary" || key === "secondary" || value == null) {
+          continue;
+        }
+        if (!(key in nativeFields)) {
+          nativeFields[key] = value;
+        }
+      }
 
       windows.push({
         scope: "account",
@@ -470,6 +470,8 @@ function buildToolStartEvent(
       kind: "tool_call",
       ...(harnessVersion !== undefined ? { harnessVersion } : {}),
       toolCallId: itemId,
+      nativeType: "commandExecution",
+      nativeItemId: itemId,
       toolName: "commandExecution",
       status: "started",
       observedAt,
@@ -497,6 +499,8 @@ function buildToolStartEvent(
       kind: "tool_call",
       ...(harnessVersion !== undefined ? { harnessVersion } : {}),
       toolCallId: itemId,
+      nativeType: "mcpToolCall",
+      nativeItemId: itemId,
       toolName: `${server}.${tool}`,
       status: "started",
       observedAt,
@@ -512,6 +516,8 @@ function buildToolStartEvent(
       kind: "tool_call",
       ...(harnessVersion !== undefined ? { harnessVersion } : {}),
       toolCallId: itemId,
+      nativeType: "dynamicToolCall",
+      nativeItemId: itemId,
       toolName: tool,
       status: "started",
       observedAt,
@@ -531,6 +537,8 @@ function buildToolStartEvent(
       kind: "tool_call",
       ...(harnessVersion !== undefined ? { harnessVersion } : {}),
       toolCallId: itemId,
+      nativeType: "collabAgentToolCall",
+      nativeItemId: itemId,
       toolName: tool,
       status: "started",
       observedAt,
@@ -559,6 +567,7 @@ export function mapCodexStartedItem(
     | {
         readonly toolCallId: string;
         readonly toolName: string;
+        readonly nativeType?: string | undefined;
       }
     | undefined;
 } {
@@ -578,6 +587,9 @@ export function mapCodexStartedItem(
     trackedTool: {
       toolCallId: toolStart.toolCallId,
       toolName: toolStart.toolName,
+      ...(toolStart.nativeType !== undefined
+        ? { nativeType: toolStart.nativeType }
+        : {}),
     },
   };
 }
@@ -680,6 +692,22 @@ export function mapCodexCompletedItem(
       });
     }
 
+    if (events.length === 0) {
+      events.push({
+        kind: "transcript_item",
+        ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+        itemKind: "thought",
+        role: "final",
+        observedAt: options.observedAt,
+        nativeType: "reasoning",
+        ...(itemId !== undefined ? { nativeItemId: itemId } : {}),
+        contentText: "",
+        completeness: "empty",
+        ...(extraFields !== undefined ? { extraFields } : {}),
+        nativePayload: rawItem,
+      });
+    }
+
     return { events };
   }
 
@@ -746,7 +774,9 @@ export function mapCodexCompletedItem(
         ? "truncated_by_harness"
         : status === "interrupted"
           ? "partial_interrupted"
-          : "complete";
+          : aggregatedOutput === undefined
+            ? "unknown"
+            : "complete";
     const durationMs =
       typeof rawItem.durationMs === "number" &&
       Number.isFinite(rawItem.durationMs) &&
@@ -761,6 +791,8 @@ export function mapCodexCompletedItem(
           kind: "tool_call",
           ...(harnessVersion !== undefined ? { harnessVersion } : {}),
           toolCallId: itemId,
+          nativeType: "commandExecution",
+          nativeItemId: itemId,
           toolName: "commandExecution",
           status,
           observedAt: options.observedAt,
@@ -784,6 +816,9 @@ export function mapCodexCompletedItem(
             aggregatedOutput: aggregatedOutput ?? null,
             status: rawItem.status ?? null,
           },
+          ...(aggregatedOutput !== undefined
+            ? { outputText: aggregatedOutput }
+            : {}),
           nativePayload: rawItem,
         },
       ],
@@ -817,6 +852,8 @@ export function mapCodexCompletedItem(
           kind: "tool_call",
           ...(harnessVersion !== undefined ? { harnessVersion } : {}),
           toolCallId: itemId,
+          nativeType: itemType,
+          nativeItemId: itemId,
           toolName,
           status,
           observedAt: options.observedAt,

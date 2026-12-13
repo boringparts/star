@@ -460,7 +460,7 @@ export type PooledWorker = {
   readonly client: JsonRpcStdioClient;
   readonly openSessionIds: Set<string>;
   readonly nativeSessionIds: Map<string, string>;
-  activeTurnId: string | undefined;
+  readonly activeTurnIds: Set<string>;
   idleSince: string | undefined;
 };
 
@@ -470,10 +470,32 @@ export type PooledWorker = {
  */
 export class StdioWorkerPool {
   readonly #workers: PooledWorker[] = [];
+  readonly #latestWorkerIdBySession = new Map<string, string>();
   #hits = 0;
   #misses = 0;
   #evictions = 0;
   #workerSeq = 0;
+
+  #invalidateOtherWorkersForSession(
+    sessionId: string,
+    activeWorker: PooledWorker,
+  ): void {
+    for (const other of this.#workers) {
+      if (other === activeWorker) {
+        continue;
+      }
+      other.nativeSessionIds.delete(sessionId);
+      other.openSessionIds.delete(sessionId);
+    }
+  }
+
+  #clearLatestWorkerReferences(workerId: string): void {
+    for (const [sessionId, mappedWorkerId] of this.#latestWorkerIdBySession) {
+      if (mappedWorkerId === workerId) {
+        this.#latestWorkerIdBySession.delete(sessionId);
+      }
+    }
+  }
 
   get stats(): {
     readonly hits: number;
@@ -490,7 +512,7 @@ export class StdioWorkerPool {
         pid: worker.client.pid,
         harness: worker.harness,
         activeSessions: worker.openSessionIds.size,
-        ...(worker.idleSince !== undefined && worker.activeTurnId === undefined
+        ...(worker.idleSince !== undefined && worker.activeTurnIds.size === 0
           ? { idleSince: worker.idleSince }
           : {}),
       });
@@ -507,23 +529,43 @@ export class StdioWorkerPool {
     readonly harness: string;
     readonly sessionId: string;
     readonly turnId: string;
+    readonly allowMultiplexIfSessionOwned?: boolean | undefined;
     readonly spawnWorker: () => Promise<{
       readonly client: JsonRpcStdioClient;
       readonly harnessVersion?: string;
     }>;
   }): Promise<{ readonly worker: PooledWorker; readonly cacheHit: boolean }> {
-    const existing = this.#workers.find(
-      (candidate) =>
-        candidate.harness === options.harness &&
-        candidate.client.isAlive &&
-        candidate.activeTurnId === undefined,
+    const preferredWorkerId = this.#latestWorkerIdBySession.get(
+      options.sessionId,
     );
+    const preferred =
+      preferredWorkerId !== undefined
+        ? this.#workers.find(
+            (candidate) =>
+              candidate.workerId === preferredWorkerId &&
+              candidate.harness === options.harness &&
+              candidate.client.isAlive &&
+              (candidate.activeTurnIds.size === 0 ||
+                (options.allowMultiplexIfSessionOwned === true &&
+                  candidate.nativeSessionIds.has(options.sessionId))),
+          )
+        : undefined;
+    const existing =
+      preferred ??
+      this.#workers.find(
+        (candidate) =>
+          candidate.harness === options.harness &&
+          candidate.client.isAlive &&
+          candidate.activeTurnIds.size === 0,
+      );
 
     if (existing !== undefined) {
       this.#hits += 1;
-      existing.activeTurnId = options.turnId;
+      existing.activeTurnIds.add(options.turnId);
       existing.idleSince = undefined;
       existing.openSessionIds.add(options.sessionId);
+      this.#latestWorkerIdBySession.set(options.sessionId, existing.workerId);
+      this.#invalidateOtherWorkersForSession(options.sessionId, existing);
       return { worker: existing, cacheHit: true };
     }
 
@@ -539,14 +581,17 @@ export class StdioWorkerPool {
       client: spawned.client,
       openSessionIds: new Set([options.sessionId]),
       nativeSessionIds: new Map(),
-      activeTurnId: options.turnId,
+      activeTurnIds: new Set([options.turnId]),
       idleSince: undefined,
     };
     this.#workers.push(worker);
+    this.#latestWorkerIdBySession.set(options.sessionId, worker.workerId);
+    this.#invalidateOtherWorkersForSession(options.sessionId, worker);
 
     spawned.client.onExit(() => {
+      this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
-      if (idx !== -1 && worker.activeTurnId === undefined) {
+      if (idx !== -1 && worker.activeTurnIds.size === 0) {
         this.#workers.splice(idx, 1);
       }
     });
@@ -555,11 +600,12 @@ export class StdioWorkerPool {
   }
 
   finishTurn(worker: PooledWorker, turnId: string): void {
-    if (worker.activeTurnId === turnId) {
-      worker.activeTurnId = undefined;
+    worker.activeTurnIds.delete(turnId);
+    if (worker.activeTurnIds.size === 0) {
       worker.idleSince = new Date().toISOString();
     }
     if (!worker.client.isAlive) {
+      this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
       if (idx !== -1) {
         this.#workers.splice(idx, 1);
@@ -569,18 +615,19 @@ export class StdioWorkerPool {
 
   findWorkerForActiveTurn(turnId: string): PooledWorker | undefined {
     return this.#workers.find(
-      (worker) => worker.activeTurnId === turnId && worker.client.isAlive,
+      (worker) => worker.activeTurnIds.has(turnId) && worker.client.isAlive,
     );
   }
 
   async releaseSession(sessionId: string): Promise<void> {
+    this.#latestWorkerIdBySession.delete(sessionId);
     const toTerminate: PooledWorker[] = [];
     for (const worker of this.#workers) {
       if (worker.openSessionIds.delete(sessionId)) {
         worker.nativeSessionIds.delete(sessionId);
         if (
           worker.openSessionIds.size === 0 &&
-          worker.activeTurnId === undefined
+          worker.activeTurnIds.size === 0
         ) {
           toTerminate.push(worker);
         }
@@ -588,6 +635,7 @@ export class StdioWorkerPool {
     }
 
     for (const worker of toTerminate) {
+      this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
       if (idx !== -1) {
         this.#workers.splice(idx, 1);
@@ -599,9 +647,10 @@ export class StdioWorkerPool {
   async evictIdleWorkers(): Promise<number> {
     const idle = this.#workers.filter(
       (worker) =>
-        worker.activeTurnId === undefined && worker.openSessionIds.size === 0,
+        worker.activeTurnIds.size === 0 && worker.openSessionIds.size === 0,
     );
     for (const worker of idle) {
+      this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
       if (idx !== -1) {
         this.#workers.splice(idx, 1);
@@ -613,6 +662,7 @@ export class StdioWorkerPool {
   }
 
   async shutdownAll(): Promise<void> {
+    this.#latestWorkerIdBySession.clear();
     const all = this.#workers.splice(0, this.#workers.length);
     await Promise.all(all.map((worker) => worker.client.terminate()));
   }

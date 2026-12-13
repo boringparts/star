@@ -101,6 +101,89 @@ void describe("Codex protocol & adapter spawn arg unit contracts", () => {
     }
   });
 
+  void it("marks commandExecution without aggregatedOutput as completeness unknown and emits nativeType, nativeItemId, and outputText", () => {
+    const observedAt = "2026-12-13T00:00:00.000Z";
+
+    for (const status of ["failed", "declined", "completed"] as const) {
+      const missingOut = mapCodexCompletedItem(
+        {
+          id: `itm_cmd_missing_${status}`,
+          type: "commandExecution",
+          command: "restricted-cmd",
+          status,
+          exitCode: status === "completed" ? 0 : 1,
+          aggregatedOutput: null,
+        },
+        { harnessVersion: "0.177.0", observedAt },
+      );
+      assert.equal(missingOut.events.length, 1);
+      const ev = missingOut.events[0];
+      assert.equal(ev?.kind, "tool_call");
+      if (ev?.kind === "tool_call") {
+        assert.equal(ev.completeness, "unknown");
+        assert.equal(ev.nativeType, "commandExecution");
+        assert.equal(ev.nativeItemId, `itm_cmd_missing_${status}`);
+        assert.equal(ev.outputText, undefined);
+      }
+    }
+
+    const withOut = mapCodexCompletedItem(
+      {
+        id: "itm_cmd_with_out",
+        type: "commandExecution",
+        command: "printf 'hi\\n'",
+        status: "completed",
+        exitCode: 0,
+        aggregatedOutput: "hi\n",
+      },
+      { harnessVersion: "0.177.0", observedAt },
+    );
+    assert.equal(withOut.events.length, 1);
+    const outEv = withOut.events[0];
+    assert.equal(outEv?.kind, "tool_call");
+    if (outEv?.kind === "tool_call") {
+      assert.equal(outEv.completeness, "complete");
+      assert.equal(outEv.nativeType, "commandExecution");
+      assert.equal(outEv.nativeItemId, "itm_cmd_with_out");
+      assert.equal(outEv.outputText, "hi\n");
+    }
+  });
+
+  void it("preserves empty reasoning items with completeness empty, native identifiers, nativePayload, and extraFields", () => {
+    const observedAt = "2026-12-13T00:00:00.000Z";
+    const rawItem = {
+      id: "rs_empty_1",
+      type: "reasoning",
+      summary: [],
+      content: [],
+      encrypted_content: "enc_blob_abc",
+      startedAtMs: 1234,
+      completedAtMs: 1250,
+    };
+
+    const mapped = mapCodexCompletedItem(rawItem, {
+      harnessVersion: "0.177.0",
+      observedAt,
+      hasSummaryDelta: false,
+      hasThoughtDelta: false,
+    });
+    assert.equal(mapped.events.length, 1);
+    const ev = mapped.events[0];
+    assert.equal(ev?.kind, "transcript_item");
+    if (ev?.kind === "transcript_item") {
+      assert.equal(ev.itemKind, "thought");
+      assert.equal(ev.role, "final");
+      assert.equal(ev.completeness, "empty");
+      assert.equal(ev.contentText, "");
+      assert.equal(ev.nativeType, "reasoning");
+      assert.equal(ev.nativeItemId, "rs_empty_1");
+      assert.deepStrictEqual(ev.nativePayload, rawItem);
+      assert.equal(ev.extraFields?.encrypted_content, "enc_blob_abc");
+      assert.equal(ev.extraFields?.startedAtMs, 1234);
+      assert.equal(ev.extraFields?.completedAtMs, 1250);
+    }
+  });
+
   void it("sums multi-request 5-dim token usage and preserves dynamic rate limit durations", () => {
     const summed = sumTokenUsages([
       {

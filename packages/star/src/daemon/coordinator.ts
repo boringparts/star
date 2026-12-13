@@ -120,6 +120,7 @@ export class DaemonCoordinator {
   readonly #milestoneListeners = new Map<string, Set<MilestoneListener>>();
   readonly #turnWaiters = new Map<string, Set<() => void>>();
   readonly #pendingInterruptTurnIds = new Set<string>();
+  readonly #inflightTurnPromises = new Set<Promise<void>>();
 
   #cachedCatalog: RawCatalog | undefined;
 
@@ -577,7 +578,7 @@ export class DaemonCoordinator {
       latestQuotaSnapshotId: undefined,
     };
 
-    void adapter
+    const promise = adapter
       .runTurn(
         {
           sessionId: session.sessionId,
@@ -670,7 +671,11 @@ export class DaemonCoordinator {
           this.#emitMilestone(settled.milestone);
         }
         this.#notifyTurnWaiters(turn.turnId);
+      })
+      .finally(() => {
+        this.#inflightTurnPromises.delete(promise);
       });
+    this.#inflightTurnPromises.add(promise);
   }
 
   #handleHarnessEvent(
@@ -710,6 +715,19 @@ export class DaemonCoordinator {
         "observed_target",
         event.observedTarget.model ?? event.observedTarget.harnessVersion,
       );
+      const modelDiverged =
+        event.observedTarget.model !== undefined &&
+        event.observedTarget.model !== session.executionTarget.model;
+      const effortDiverged =
+        session.executionTarget.effort !== undefined &&
+        event.observedTarget.effort !== undefined &&
+        event.observedTarget.effort !== session.executionTarget.effort;
+      if (modelDiverged || effortDiverged) {
+        this.#recordTrace(
+          "target_divergence",
+          `requested=${session.executionTarget.model}/${session.executionTarget.effort ?? "default"} observed=${event.observedTarget.model ?? "unset"}/${event.observedTarget.effort ?? "unset"}`,
+        );
+      }
       return;
     }
 
@@ -759,20 +777,37 @@ export class DaemonCoordinator {
     if (event.kind === "tool_call") {
       const nowMs = Date.now();
       const observedAt = event.observedAt ?? new Date().toISOString();
+      const isEndStatus =
+        event.status === "completed" ||
+        event.status === "failed" ||
+        event.status === "interrupted";
+
       const appendToolPayloadEntry = (
         payload: unknown,
         phase: "input" | "output",
       ): string | undefined => {
-        const text = JSON.stringify(payload);
+        const text =
+          phase === "output" && event.outputText !== undefined
+            ? event.outputText
+            : JSON.stringify(payload);
         if (text === undefined) {
           return undefined;
         }
+        const role =
+          phase === "output" &&
+          event.outputText !== undefined &&
+          event.nativeItemId !== undefined &&
+          isEndStatus
+            ? "final"
+            : "standalone";
         const summary =
-          phase === "input" && event.outputPayload !== undefined
+          phase === "input" &&
+          (event.outputPayload !== undefined || event.outputText !== undefined)
             ? `${event.toolName} input`
             : event.summary;
         const entryCompleteness =
-          phase === "input" && event.outputPayload !== undefined
+          phase === "input" &&
+          (event.outputPayload !== undefined || event.outputText !== undefined)
             ? "complete"
             : event.completeness;
         const entryOmittedBytes =
@@ -787,11 +822,17 @@ export class DaemonCoordinator {
             ? { harnessVersion: resolvedHarnessVersion }
             : {}),
           kind: "tool_call",
+          ...(event.nativeType !== undefined
+            ? { nativeType: event.nativeType }
+            : {}),
+          ...(event.nativeItemId !== undefined
+            ? { nativeItemId: event.nativeItemId }
+            : {}),
           toolCallId: event.toolCallId,
           ...(event.parentToolCallId !== undefined
             ? { parentToolCallId: event.parentToolCallId }
             : {}),
-          role: "standalone",
+          role,
           contentText: text,
           completeness: entryCompleteness,
           ...(entryOmittedBytes !== undefined
@@ -813,8 +854,11 @@ export class DaemonCoordinator {
       }
 
       const outputEntryId =
-        event.outputPayload !== undefined
-          ? appendToolPayloadEntry(event.outputPayload, "output")
+        event.outputPayload !== undefined || event.outputText !== undefined
+          ? appendToolPayloadEntry(
+              event.outputPayload ?? event.outputText,
+              "output",
+            )
           : undefined;
 
       if (event.status === "started") {
@@ -823,17 +867,9 @@ export class DaemonCoordinator {
       const startMs = toolStartedAt.get(event.toolCallId);
       const durationMs =
         event.durationMs ??
-        (startMs !== undefined &&
-        (event.status === "completed" ||
-          event.status === "failed" ||
-          event.status === "interrupted")
+        (startMs !== undefined && isEndStatus
           ? Math.max(0, nowMs - startMs)
           : undefined);
-
-      const isEndStatus =
-        event.status === "completed" ||
-        event.status === "failed" ||
-        event.status === "interrupted";
 
       this.#storage.upsertToolCall({
         sessionId: session.sessionId,
@@ -865,9 +901,11 @@ export class DaemonCoordinator {
         this.#emitMilestone(milestone);
       } else if (isEndStatus) {
         const outputLen =
-          event.outputPayload !== undefined
-            ? Buffer.byteLength(JSON.stringify(event.outputPayload), "utf8")
-            : undefined;
+          event.outputText !== undefined
+            ? Buffer.byteLength(event.outputText, "utf8")
+            : event.outputPayload !== undefined
+              ? Buffer.byteLength(JSON.stringify(event.outputPayload), "utf8")
+              : undefined;
         const milestone = this.#storage.appendMilestone({
           sessionId: session.sessionId,
           turnId: turn.turnId,
@@ -1345,6 +1383,9 @@ export class DaemonCoordinator {
     }
     this.#turnWaiters.clear();
     await this.#pool.shutdownAll();
+    if (this.#inflightTurnPromises.size > 0) {
+      await Promise.allSettled(this.#inflightTurnPromises);
+    }
     this.#storage.close();
   }
 }

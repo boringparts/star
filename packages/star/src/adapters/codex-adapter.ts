@@ -1,3 +1,5 @@
+import { homedir, tmpdir } from "node:os";
+
 import type {
   CatalogModel,
   ObservedTarget,
@@ -6,6 +8,7 @@ import type {
   TurnError,
 } from "@star/protocol";
 
+import { resolveExistingDirectory } from "../shared/paths.ts";
 import {
   codexAccountReadResultSchema,
   codexConfigReadResultSchema,
@@ -45,6 +48,7 @@ export type CodexAdapterOptions = {
   readonly clientVersion?: string | undefined;
   readonly disableFeatures?: readonly string[] | undefined;
   readonly configOverrides?: readonly string[] | undefined;
+  readonly allowMultiplexIfSessionOwned?: boolean | undefined;
 };
 
 type ActiveCodexTurnState = {
@@ -57,6 +61,9 @@ type ActiveCodexTurnState = {
   retryAttempts: number;
   retryTimer?: ReturnType<typeof setTimeout> | undefined;
   settled: boolean;
+  readonly onInterruptReceipt?:
+    | ((codexTurnId: string | undefined) => void)
+    | undefined;
 };
 
 type CachedThreadTarget = {
@@ -65,6 +72,41 @@ type CachedThreadTarget = {
   readonly model?: string | undefined;
   readonly effort?: string | undefined;
 };
+
+function nonEmptyTrimmed(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveQuotaWorkingDirectory(
+  daemonEnv: Readonly<Record<string, string | undefined>>,
+): string {
+  let processCwd: string | undefined;
+  try {
+    processCwd = process.cwd();
+  } catch {
+    processCwd = undefined;
+  }
+  const candidates = [
+    daemonEnv.PWD,
+    processCwd,
+    daemonEnv.HOME,
+    homedir(),
+    tmpdir(),
+  ];
+  for (const candidate of candidates) {
+    if (candidate !== undefined && candidate.trim().length > 0) {
+      const existing = resolveExistingDirectory(candidate);
+      if (existing !== undefined) {
+        return existing;
+      }
+    }
+  }
+  return "/";
+}
 
 function parseStringArrayEnv(
   raw: string | undefined,
@@ -159,6 +201,7 @@ export class CodexAdapter implements HarnessAdapter {
   readonly #clientVersion: string;
   readonly #disableFeatures: readonly string[];
   readonly #configOverrides: readonly string[];
+  readonly #allowMultiplexIfSessionOwned: boolean;
   readonly #activeTurnsByWorker = new WeakMap<
     PooledWorker,
     Map<string, ActiveCodexTurnState>
@@ -167,6 +210,8 @@ export class CodexAdapter implements HarnessAdapter {
     PooledWorker,
     Map<string, CachedThreadTarget>
   >();
+  readonly #latestWorkerIdBySession = new Map<string, string>();
+  readonly #latestWorkerBySession = new Map<string, PooledWorker>();
 
   constructor(options: CodexAdapterOptions) {
     this.#daemonEnv = options.daemonEnv;
@@ -187,6 +232,8 @@ export class CodexAdapter implements HarnessAdapter {
             options.daemonEnv.STAR_CODEX_CONFIG_OVERRIDES,
             "STAR_CODEX_CONFIG_OVERRIDES",
           );
+    this.#allowMultiplexIfSessionOwned =
+      options.allowMultiplexIfSessionOwned ?? true;
   }
 
   /**
@@ -273,6 +320,9 @@ export class CodexAdapter implements HarnessAdapter {
         },
         5000,
       );
+      if (!state.settled) {
+        state.onInterruptReceipt?.(state.codexTurnId);
+      }
     } catch (error) {
       const retryableNoActiveTurn =
         !state.settled &&
@@ -430,7 +480,7 @@ export class CodexAdapter implements HarnessAdapter {
     const client = new JsonRpcStdioClient({
       command,
       args: this.buildSpawnArgs(),
-      cwd: this.#daemonEnv.PWD ?? process.cwd(),
+      cwd: resolveQuotaWorkingDirectory(this.#daemonEnv),
       env: buildManagedHarnessEnv(this.#daemonEnv),
     });
 
@@ -491,6 +541,9 @@ export class CodexAdapter implements HarnessAdapter {
         harness: this.harness,
         sessionId: request.sessionId,
         turnId: request.turnId,
+        // Codex app-server holds process-scoped writer locks (`thread-writer-locks`) until exit,
+        // so routing follow-up turns to the owning worker avoids `already has an active writer`.
+        allowMultiplexIfSessionOwned: this.#allowMultiplexIfSessionOwned,
         spawnWorker: async () => {
           const client = new JsonRpcStdioClient({
             command,
@@ -524,6 +577,24 @@ export class CodexAdapter implements HarnessAdapter {
     }
 
     const { worker } = acquired;
+    const previousLatestWorker = this.#latestWorkerBySession.get(
+      request.sessionId,
+    );
+    if (previousLatestWorker !== undefined && previousLatestWorker !== worker) {
+      this.#threadTargetsByWorker
+        .get(previousLatestWorker)
+        ?.delete(request.sessionId);
+      previousLatestWorker.nativeSessionIds.delete(request.sessionId);
+    }
+    if (
+      this.#latestWorkerIdBySession.get(request.sessionId) !== worker.workerId
+    ) {
+      this.#threadTargetsByWorker.get(worker)?.delete(request.sessionId);
+      worker.nativeSessionIds.delete(request.sessionId);
+    }
+    this.#latestWorkerIdBySession.set(request.sessionId, worker.workerId);
+    this.#latestWorkerBySession.set(request.sessionId, worker);
+
     const workerTurns = this.#getWorkerTurnMap(worker);
     const activeTurnState: ActiveCodexTurnState = {
       starTurnId: request.turnId,
@@ -532,6 +603,15 @@ export class CodexAdapter implements HarnessAdapter {
       interruptSent: false,
       retryAttempts: 0,
       settled: false,
+      onInterruptReceipt: (codexTurnId) => {
+        if (request.tracingEnabled) {
+          onEvent({
+            kind: "trace",
+            phase: "turn_interrupt_receipt",
+            ...(codexTurnId !== undefined ? { detail: codexTurnId } : {}),
+          });
+        }
+      },
     };
     workerTurns.set(request.turnId, activeTurnState);
 
@@ -546,17 +626,25 @@ export class CodexAdapter implements HarnessAdapter {
 
     try {
       const workerThreads = this.#getWorkerThreadMap(worker);
-      const cachedThread = workerThreads.get(request.sessionId);
+      const hasValidPoolThread = worker.nativeSessionIds.has(request.sessionId);
+      if (!hasValidPoolThread) {
+        workerThreads.delete(request.sessionId);
+      }
+      const cachedThread = hasValidPoolThread
+        ? workerThreads.get(request.sessionId)
+        : undefined;
       let nativeSessionId =
         cachedThread?.nativeSessionId ??
         worker.nativeSessionIds.get(request.sessionId);
       let harnessVersion = worker.harnessVersion;
       let provider = cachedThread?.provider;
-      let resolvedModel = cachedThread?.model ?? request.target.model;
-      let resolvedEffort = request.target.effort ?? cachedThread?.effort;
+      let resolvedModel = cachedThread?.model;
+      let resolvedEffort = cachedThread?.effort;
+      let resumedFromCold = false;
 
       if (nativeSessionId === undefined) {
         if (request.nativeSessionId !== undefined) {
+          resumedFromCold = true;
           // Cold resume: perform thread/resume BEFORE attaching turn notification handlers
           // so any replayed historical thread/tokenUsage/updated stays excluded.
           const rawResume = await worker.client.request("thread/resume", {
@@ -571,10 +659,11 @@ export class CodexAdapter implements HarnessAdapter {
           nativeSessionId = resumed.thread.id;
           harnessVersion = resumed.thread.cliVersion ?? harnessVersion;
           provider =
-            resumed.modelProvider ?? resumed.thread.modelProvider ?? provider;
-          resolvedModel = resumed.model ?? resolvedModel;
-          resolvedEffort =
-            request.target.effort ?? resumed.reasoningEffort ?? undefined;
+            nonEmptyTrimmed(resumed.modelProvider) ??
+            nonEmptyTrimmed(resumed.thread.modelProvider) ??
+            provider;
+          resolvedModel = nonEmptyTrimmed(resumed.model) ?? resolvedModel;
+          resolvedEffort = nonEmptyTrimmed(resumed.reasoningEffort);
         } else {
           const rawStart = await worker.client.request("thread/start", {
             cwd: request.cwd,
@@ -586,10 +675,11 @@ export class CodexAdapter implements HarnessAdapter {
           nativeSessionId = started.thread.id;
           harnessVersion = started.thread.cliVersion ?? harnessVersion;
           provider =
-            started.modelProvider ?? started.thread.modelProvider ?? provider;
-          resolvedModel = started.model ?? resolvedModel;
-          resolvedEffort =
-            request.target.effort ?? started.reasoningEffort ?? undefined;
+            nonEmptyTrimmed(started.modelProvider) ??
+            nonEmptyTrimmed(started.thread.modelProvider) ??
+            provider;
+          resolvedModel = nonEmptyTrimmed(started.model) ?? resolvedModel;
+          resolvedEffort = nonEmptyTrimmed(started.reasoningEffort);
         }
         worker.nativeSessionIds.set(request.sessionId, nativeSessionId);
       }
@@ -602,24 +692,26 @@ export class CodexAdapter implements HarnessAdapter {
       });
       activeTurnState.threadId = nativeSessionId;
 
-      const observedTarget: ObservedTarget = {
+      const turnNativeSessionId = nativeSessionId;
+      const buildObservedTarget = (): ObservedTarget => ({
         ...(harnessVersion !== undefined ? { harnessVersion } : {}),
         ...(provider !== undefined ? { provider } : {}),
-        model: resolvedModel,
+        ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
         ...(resolvedEffort !== undefined ? { effort: resolvedEffort } : {}),
-        nativeSessionId,
-      };
-      onEvent({
-        kind: "observed_target",
-        observedTarget,
+        nativeSessionId: turnNativeSessionId,
       });
 
-      const turnNativeSessionId = nativeSessionId;
+      onEvent({
+        kind: "observed_target",
+        observedTarget: buildObservedTarget(),
+      });
 
       return await new Promise<HarnessTurnOutcome>((resolve) => {
         let settled = false;
         let hasStreamedTranscript = false;
         let lastNonRetryError: TurnError | undefined;
+        let lastReroutedModel: string | undefined;
+        let lastReportedDivergenceKey: string | undefined;
         const earlyQueue: {
           readonly method: string;
           readonly params: Record<string, unknown>;
@@ -628,10 +720,93 @@ export class CodexAdapter implements HarnessAdapter {
         const summaryDeltaItemIds = new Set<string>();
         const thoughtDeltaItemIds = new Set<string>();
         const completedItemIds = new Set<string>();
-        const activeTools = new Map<string, { readonly toolName: string }>();
+        const activeTools = new Map<
+          string,
+          { readonly toolName: string; readonly nativeType?: string }
+        >();
         const toolOutputChunks = new Map<string, string[]>();
         const finalAnswerTexts: string[] = [];
         const fallbackAssistantTexts: string[] = [];
+
+        const emitTargetDivergence = (options: {
+          readonly nativeType: string;
+          readonly observedAt: string;
+          readonly summary: string;
+          readonly nativePayload?: unknown;
+          readonly extraFields?: Readonly<Record<string, unknown>>;
+        }) => {
+          const currentObserved = buildObservedTarget();
+          const divergenceKey = `${currentObserved.model ?? ""}|${currentObserved.effort ?? ""}`;
+          if (
+            options.nativeType !== "model/rerouted" &&
+            lastReportedDivergenceKey === divergenceKey
+          ) {
+            return;
+          }
+          lastReportedDivergenceKey = divergenceKey;
+          hasStreamedTranscript = true;
+          onEvent({
+            kind: "transcript_item",
+            ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+            itemKind: "native_other",
+            role: "standalone",
+            observedAt: options.observedAt,
+            nativeType: options.nativeType,
+            contentText: JSON.stringify({
+              requestedTarget: request.target,
+              observedTarget: currentObserved,
+              ...options.extraFields,
+            }),
+            completeness: "complete",
+            summary: options.summary,
+            extraFields: {
+              targetDivergence: true,
+              requestedModel: request.target.model,
+              ...(request.target.effort !== undefined
+                ? { requestedEffort: request.target.effort }
+                : {}),
+              ...(currentObserved.model !== undefined
+                ? { observedModel: currentObserved.model }
+                : {}),
+              ...(currentObserved.effort !== undefined
+                ? { observedEffort: currentObserved.effort }
+                : {}),
+              ...options.extraFields,
+            },
+            ...(options.nativePayload !== undefined
+              ? { nativePayload: options.nativePayload }
+              : {}),
+          });
+          if (request.tracingEnabled) {
+            onEvent({
+              kind: "trace",
+              phase: "codex.target_divergence",
+              detail: options.summary,
+            });
+          }
+        };
+
+        if (
+          resolvedModel !== undefined &&
+          resolvedModel !== request.target.model
+        ) {
+          emitTargetDivergence({
+            nativeType: resumedFromCold ? "thread/resume" : "thread/start",
+            observedAt: new Date().toISOString(),
+            summary: `Requested model '${request.target.model}' replaced by '${resolvedModel}'`,
+          });
+        } else if (
+          resumedFromCold &&
+          request.target.effort !== undefined &&
+          resolvedEffort !== undefined &&
+          resolvedEffort !== request.target.effort
+        ) {
+          emitTargetDivergence({
+            nativeType: "thread/resume",
+            observedAt: new Date().toISOString(),
+            summary: `Requested effort '${request.target.effort}' replaced by '${resolvedEffort}'`,
+          });
+        }
 
         const tokenSteps: {
           readonly breakdown: TokenUsage;
@@ -655,12 +830,19 @@ export class CodexAdapter implements HarnessAdapter {
               kind: "tool_call",
               ...(harnessVersion !== undefined ? { harnessVersion } : {}),
               toolCallId,
+              ...(meta.nativeType !== undefined
+                ? { nativeType: meta.nativeType }
+                : {}),
+              nativeItemId: toolCallId,
               toolName: meta.toolName,
               status,
               observedAt,
               completeness,
               ...(partialText !== undefined
-                ? { outputPayload: { aggregatedOutput: partialText } }
+                ? {
+                    outputText: partialText,
+                    outputPayload: { aggregatedOutput: partialText },
+                  }
                 : {}),
             });
           }
@@ -681,7 +863,7 @@ export class CodexAdapter implements HarnessAdapter {
             ...(harnessVersion !== undefined ? { harnessVersion } : {}),
             observedAt: new Date().toISOString(),
             ...(provider !== undefined ? { provider } : {}),
-            model: resolvedModel,
+            ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
             ...(currentCodexTurnId !== undefined
               ? { nativeStepId: currentCodexTurnId }
               : {}),
@@ -736,6 +918,84 @@ export class CodexAdapter implements HarnessAdapter {
             return;
           }
 
+          if (method === "thread/settings/updated") {
+            const settings = isPlainRecord(params.threadSettings)
+              ? params.threadSettings
+              : undefined;
+            if (settings === undefined) {
+              return;
+            }
+            const nextModel = nonEmptyTrimmed(settings.model);
+            const nextProvider = nonEmptyTrimmed(settings.modelProvider);
+            const nextEffort =
+              "effort" in settings
+                ? nonEmptyTrimmed(settings.effort)
+                : resolvedEffort;
+
+            if (nextModel !== undefined) {
+              resolvedModel = nextModel;
+            }
+            if (nextProvider !== undefined) {
+              provider = nextProvider;
+            }
+            resolvedEffort = nextEffort;
+
+            workerThreads.set(request.sessionId, {
+              nativeSessionId: turnNativeSessionId,
+              provider,
+              model: resolvedModel,
+              effort: resolvedEffort,
+            });
+            onEvent({
+              kind: "observed_target",
+              observedTarget: buildObservedTarget(),
+            });
+
+            const modelDiverged =
+              nextModel !== undefined && nextModel !== request.target.model;
+            const effortDiverged =
+              request.target.effort !== undefined &&
+              nextEffort !== request.target.effort;
+            if (
+              (modelDiverged && nextModel !== lastReroutedModel) ||
+              effortDiverged
+            ) {
+              emitTargetDivergence({
+                nativeType: "thread/settings/updated",
+                observedAt,
+                summary: `Harness thread settings diverged from requested target (model=${resolvedModel ?? "unset"}, effort=${resolvedEffort ?? "unset"})`,
+                nativePayload: params,
+              });
+            }
+            return;
+          }
+
+          if (method === "model/rerouted") {
+            const fromModel = nonEmptyTrimmed(params.fromModel);
+            const toModel = nonEmptyTrimmed(params.toModel);
+            const reason = nonEmptyTrimmed(params.reason);
+            if (toModel !== undefined) {
+              resolvedModel = toModel;
+              lastReroutedModel = toModel;
+            }
+            onEvent({
+              kind: "observed_target",
+              observedTarget: buildObservedTarget(),
+            });
+            emitTargetDivergence({
+              nativeType: "model/rerouted",
+              observedAt,
+              summary: `Harness rerouted model from '${fromModel ?? "unknown"}' to '${toModel ?? "unknown"}' (${reason ?? "unspecified"})`,
+              nativePayload: params,
+              extraFields: {
+                ...(fromModel !== undefined ? { fromModel } : {}),
+                ...(toModel !== undefined ? { toModel } : {}),
+                ...(reason !== undefined ? { reason } : {}),
+              },
+            });
+            return;
+          }
+
           if (method === "item/started") {
             const mapped = mapCodexStartedItem(params.item, {
               harnessVersion,
@@ -744,6 +1004,9 @@ export class CodexAdapter implements HarnessAdapter {
             if (mapped.trackedTool !== undefined) {
               activeTools.set(mapped.trackedTool.toolCallId, {
                 toolName: mapped.trackedTool.toolName,
+                ...(mapped.trackedTool.nativeType !== undefined
+                  ? { nativeType: mapped.trackedTool.nativeType }
+                  : {}),
               });
             }
             if (mapped.event !== undefined) {
@@ -1100,10 +1363,12 @@ export class CodexAdapter implements HarnessAdapter {
                   ? fallbackAssistantTexts.join("\n\n")
                   : undefined;
 
+            const currentObservedTarget = buildObservedTarget();
+
             if (turnStatus === "completed") {
               finish({
                 status: "completed",
-                observedTarget,
+                observedTarget: currentObservedTarget,
                 ...(resultText !== undefined ? { resultText } : {}),
                 nativeContextRecoverable: true,
               });
@@ -1113,7 +1378,7 @@ export class CodexAdapter implements HarnessAdapter {
             if (turnStatus === "interrupted") {
               finish({
                 status: "interrupted",
-                observedTarget,
+                observedTarget: currentObservedTarget,
                 ...(resultText !== undefined ? { resultText } : {}),
                 error: {
                   code: "interrupted",
@@ -1126,7 +1391,7 @@ export class CodexAdapter implements HarnessAdapter {
 
             finish({
               status: "failed",
-              observedTarget,
+              observedTarget: currentObservedTarget,
               ...(resultText !== undefined ? { resultText } : {}),
               error: mapCodexTurnError(turnObj?.error) ??
                 lastNonRetryError ?? {
@@ -1148,6 +1413,7 @@ export class CodexAdapter implements HarnessAdapter {
           }
           const currentCodexTurnId = activeTurnState.codexTurnId;
           if (
+            scope.turnId !== undefined &&
             currentCodexTurnId !== undefined &&
             scope.turnId !== currentCodexTurnId
           ) {
@@ -1156,6 +1422,7 @@ export class CodexAdapter implements HarnessAdapter {
           if (
             !activeTurnState.turnStarted &&
             currentCodexTurnId !== undefined &&
+            scope.turnId === currentCodexTurnId &&
             method !== "turn/completed"
           ) {
             activeTurnState.turnStarted = true;
@@ -1201,7 +1468,7 @@ export class CodexAdapter implements HarnessAdapter {
           void worker.client.terminate().then(() => {
             finish({
               status: "lost",
-              observedTarget,
+              observedTarget: buildObservedTarget(),
               error: {
                 code: "process_crashed",
                 message:
@@ -1248,7 +1515,7 @@ export class CodexAdapter implements HarnessAdapter {
           .catch((error: unknown) => {
             finish({
               status: "failed",
-              observedTarget,
+              observedTarget: buildObservedTarget(),
               error: {
                 code: classifyTurnRpcErrorCode(error),
                 message: error instanceof Error ? error.message : String(error),
@@ -1274,6 +1541,13 @@ export class CodexAdapter implements HarnessAdapter {
         activeTurnState.retryTimer = undefined;
       }
       workerTurns.delete(request.turnId);
+      if (
+        !worker.client.isAlive &&
+        this.#latestWorkerBySession.get(request.sessionId) === worker
+      ) {
+        this.#latestWorkerBySession.delete(request.sessionId);
+        this.#latestWorkerIdBySession.delete(request.sessionId);
+      }
       this.#pool.finishTurn(worker, request.turnId);
     }
   }

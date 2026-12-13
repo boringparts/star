@@ -150,7 +150,7 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
 
   void it(
     "drives full star CLI workflow (models -> invoke -> tools/truncation -> ledger/quota -> resume -> AbortSignal interrupt -> close)",
-    { timeout: 30_000 },
+    { timeout: 45_000 },
     async (t) => {
       const fakeServer = await startFakeResponsesServer({
         whamUsage: {
@@ -290,6 +290,30 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
                     },
                   };
                 }
+                if (turnStep === 2) {
+                  turnStep = 3;
+                  return {
+                    items: [
+                      {
+                        kind: "function_call",
+                        id: "fc_cli_stream",
+                        callId: "call_cli_stream",
+                        name: "exec_command",
+                        arguments: {
+                          cmd: 'sleep 0.2; printf "DELTA_1\\n"; sleep 0.2; printf "DELTA_2\\n"',
+                        },
+                      },
+                    ],
+                    usage: {
+                      input_tokens: 90,
+                      cached_tokens: 10,
+                      cache_write_tokens: 0,
+                      output_tokens: 10,
+                      reasoning_tokens: 2,
+                      total_tokens: 100,
+                    },
+                  };
+                }
                 return {
                   items: [
                     {
@@ -331,7 +355,29 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
                 };
               }
 
-              return { hangUntilAborted: true };
+              return {
+                items: [
+                  {
+                    kind: "reasoning",
+                    id: "rs_cli_int",
+                    summary: ["Reasoning before CLI interrupt"],
+                    content: [],
+                  },
+                  {
+                    kind: "message",
+                    id: "msg_cli_int_comm",
+                    phase: "commentary",
+                    text: "Starting long command before interrupt...",
+                  },
+                  {
+                    kind: "function_call",
+                    id: "fc_cli_hang",
+                    callId: "call_cli_hang",
+                    name: "exec_command",
+                    arguments: { cmd: "sleep 15" },
+                  },
+                ],
+              };
             });
 
             // 2. First `star invoke` (omitted effort -> harness_default, small + >1MB tool outputs, rateLimits header)
@@ -407,7 +453,10 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
             assert.equal(fullEntryRes.status, 200);
             const fullEntry = await fullEntryRes.json();
             assert.equal(fullEntry.completeness, "truncated_by_harness");
+            assert.equal(fullEntry.nativeType, "commandExecution");
+            assert.equal(fullEntry.nativeItemId, "call_cli_big");
             assert.ok(fullEntry.contentText?.includes("bytes omitted"));
+            assert.equal(fullEntry.contentText?.startsWith("{"), false);
 
             const completeToolEntry = tx.items.find(
               (e) =>
@@ -416,6 +465,41 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
                 e.summary?.includes("cat small.txt"),
             );
             assert.ok(completeToolEntry !== undefined);
+            assert.equal(completeToolEntry.nativeType, "commandExecution");
+            assert.equal(completeToolEntry.nativeItemId, "call_cli_small");
+
+            // Verify real Codex outputDelta chunks collapsed equivalently into final commandExecution entry
+            const streamEntries = tx.items.filter(
+              (e) => e.nativeItemId === "call_cli_stream",
+            );
+            assert.equal(streamEntries.length, 2);
+            assert.deepStrictEqual(
+              streamEntries.map((e) => e.role),
+              ["standalone", "final"],
+            );
+            assert.equal(streamEntries[1]?.nativeType, "commandExecution");
+            const streamRecRes = await client.v1["transcript-entries"][
+              ":entryId"
+            ].$get({
+              param: { entryId: streamEntries[1].entryId },
+            });
+            assert.equal(streamRecRes.status, 200);
+            const streamRec = z
+              .looseObject({
+                contentText: z.string().optional(),
+                starFoldMetadata: z
+                  .object({
+                    deltaCount: z.number().optional(),
+                  })
+                  .optional(),
+              })
+              .parse(await streamRecRes.json());
+            assert.equal(streamRec.contentText, "DELTA_1\nDELTA_2\n");
+            const foldMeta = streamRec.starFoldMetadata;
+            assert.ok(
+              foldMeta !== undefined && (foldMeta.deltaCount ?? 0) >= 2,
+              `Expected collapsed outputDelta metadata on real Codex tool output, got ${JSON.stringify(streamRec)}`,
+            );
 
             const ledgerRes = await client.v1.sessions[
               ":sessionId"
@@ -429,12 +513,12 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
             assert.equal(ledger.items[0]?.cost, undefined);
             assert.ok(ledger.items[0]?.quotaSnapshotId !== undefined);
             assert.deepStrictEqual(ledger.items[0]?.tokens, {
-              inputTokens: 630,
-              cachedInputTokens: 130,
+              inputTokens: 720,
+              cachedInputTokens: 140,
               cacheWriteInputTokens: 20,
-              outputTokens: 70,
-              reasoningOutputTokens: 15,
-              totalTokens: 720,
+              outputTokens: 80,
+              reasoningOutputTokens: 17,
+              totalTokens: 820,
             });
 
             // Cached quota from account/rateLimits/updated header (windowDurationMins: 720)
@@ -531,6 +615,7 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
                     .object({
                       nativeSessionId: z.string().optional(),
                       harnessVersion: z.string().optional(),
+                      effort: z.string().optional(),
                     })
                     .optional(),
                 }),
@@ -542,6 +627,35 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
             assert.equal(
               statusData.session.observedTarget.harnessVersion,
               envCtx.codexVersion,
+            );
+            assert.equal(
+              statusData.session.observedTarget.effort,
+              undefined,
+              "Omitted effort must keep observedTarget.effort undefined when Codex reports null",
+            );
+
+            const status2Cli = await runSourceCliCommand({
+              args: ["status", inv2Data.sessionId, "--json"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(status2Cli.exitCode, 0, status2Cli.stderr);
+            const status2Data = parseStructuredData(
+              status2Cli.stdout,
+              z.object({
+                session: z.object({
+                  observedTarget: z
+                    .object({
+                      effort: z.string().optional(),
+                    })
+                    .optional(),
+                }),
+              }),
+            ).data;
+            assert.equal(
+              status2Data.session.observedTarget?.effort,
+              explicitEffort,
+              "Explicit effort must be updated in SQLite via Codex thread/settings/updated",
             );
 
             const listCli = await runSourceCliCommand({
@@ -558,49 +672,123 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
             });
             assert.equal(logsCli.exitCode, 0, logsCli.stderr);
 
-            // 4. Foreground CLI interrupt via AbortSignal on Codex
+            // 4. Foreground CLI interrupt via AbortSignal on Codex after pre-interrupt items & sleep tool start;
+            //    verify turn/completed with itemsView: "notLoaded" preserves streamed items in SQLite.
             const controller = new AbortController();
-            const abortTimer = setTimeout(
-              () => controller.abort("SIGINT"),
-              350,
-            );
-            try {
-              const abortedCli = await runSourceCliCommand({
-                args: [
-                  "invoke",
-                  "--harness",
-                  "codex",
-                  "--model",
-                  selectedModel.model,
-                  "--workspace",
-                  "inherit",
-                  "-p",
-                  "hang-cli-turn",
-                ],
-                cwd: envCtx.repoDir,
-                env: envCtx.env,
-                signal: controller.signal,
-              });
-              assert.equal(abortedCli.exitCode, 1);
-              const errData = z
-                .object({
-                  data: z.object({
-                    sessionId: z.string(),
-                    status: z.string(),
-                  }),
-                })
-                .parse(JSON.parse(abortedCli.stderr));
-              assert.equal(errData.data.status, "interrupted");
+            const cliPromise = runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "codex",
+                "--model",
+                selectedModel.model,
+                "--workspace",
+                "inherit",
+                "-p",
+                "hang-cli-turn",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+              signal: controller.signal,
+            });
 
-              const closeAborted = await runSourceCliCommand({
-                args: ["close", errData.data.sessionId, "--json"],
-                cwd: envCtx.repoDir,
-                env: envCtx.env,
+            const deadline = Date.now() + 10_000;
+            let hangSessionId: string | undefined;
+            while (Date.now() < deadline) {
+              const sessRes = await client.v1.sessions.$get({
+                query: { allRepos: "true", includeClosed: "false" },
               });
-              assert.equal(closeAborted.exitCode, 0, closeAborted.stderr);
-            } finally {
-              clearTimeout(abortTimer);
+              if (sessRes.status === 200) {
+                const sessList = await sessRes.json();
+                const runningSess = sessList.items.find(
+                  (s) =>
+                    s.sessionId !== inv1Data.sessionId &&
+                    s.sessionId !== inv2Data.sessionId &&
+                    s.summaryStatus === "running",
+                );
+                if (runningSess !== undefined) {
+                  const hangTxRes = await client.v1.sessions[
+                    ":sessionId"
+                  ].transcript.$get({
+                    param: { sessionId: runningSess.sessionId },
+                    query: {},
+                  });
+                  if (hangTxRes.status === 200) {
+                    const hangTx = await hangTxRes.json();
+                    const hasThought = hangTx.items.some(
+                      (i) => i.nativeItemId === "rs_cli_int",
+                    );
+                    const hasComment = hangTx.items.some(
+                      (i) => i.nativeItemId === "msg_cli_int_comm",
+                    );
+                    const hasStartedTool = hangTx.toolCalls.some(
+                      (tc) =>
+                        tc.toolCallId === "call_cli_hang" &&
+                        tc.status === "started",
+                    );
+                    if (hasThought && hasComment && hasStartedTool) {
+                      hangSessionId = runningSess.sessionId;
+                      break;
+                    }
+                  }
+                }
+              }
+              await new Promise((r) => setTimeout(r, 40));
             }
+            assert.ok(
+              hangSessionId !== undefined,
+              "Timed out waiting for pre-interrupt reasoning, commentary, and sleep tool to stream into daemon",
+            );
+            controller.abort("SIGINT");
+
+            const abortedCli = await cliPromise;
+            assert.equal(abortedCli.exitCode, 1);
+            const errData = z
+              .object({
+                data: z.object({
+                  sessionId: z.string(),
+                  status: z.string(),
+                }),
+              })
+              .parse(JSON.parse(abortedCli.stderr));
+            assert.equal(errData.data.status, "interrupted");
+
+            const afterIntTxRes = await client.v1.sessions[
+              ":sessionId"
+            ].transcript.$get({
+              param: { sessionId: errData.data.sessionId },
+              query: {},
+            });
+            assert.equal(afterIntTxRes.status, 200);
+            const afterIntTx = await afterIntTxRes.json();
+            assert.ok(
+              afterIntTx.items.some(
+                (i) =>
+                  i.kind === "thought_summary" &&
+                  i.nativeItemId === "rs_cli_int",
+              ),
+              "Expected pre-interrupt reasoning summary to survive itemsView=notLoaded",
+            );
+            assert.ok(
+              afterIntTx.items.some(
+                (i) =>
+                  i.kind === "assistant_message" &&
+                  i.nativeItemId === "msg_cli_int_comm",
+              ),
+              "Expected pre-interrupt commentary message to survive itemsView=notLoaded",
+            );
+            const interruptedTool = afterIntTx.toolCalls.find(
+              (tc) => tc.toolCallId === "call_cli_hang",
+            );
+            assert.equal(interruptedTool?.status, "interrupted");
+            assert.equal(interruptedTool?.completeness, "partial_interrupted");
+
+            const closeAborted = await runSourceCliCommand({
+              args: ["close", errData.data.sessionId, "--json"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(closeAborted.exitCode, 0, closeAborted.stderr);
 
             // 5. Close both sessions and verify `star doctor --json` + zero managed worker processes
             for (const sid of [inv1Data.sessionId, inv2Data.sessionId]) {

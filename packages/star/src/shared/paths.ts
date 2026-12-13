@@ -1,6 +1,18 @@
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+/** Validates that `cwd` exists on disk and is a directory. */
+export function resolveExistingDirectory(cwd: string): string | undefined {
+  const resolved = path.resolve(cwd);
+  try {
+    const stat = statSync(resolved);
+    return stat.isDirectory() ? resolved : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export type StarPaths = {
   readonly stateDir: string;

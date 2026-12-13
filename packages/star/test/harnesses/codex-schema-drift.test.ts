@@ -65,6 +65,50 @@ function collectDiscriminatorEnums(
   return values;
 }
 
+function collectEnumValues(
+  schema: JsonSchemaObject | undefined,
+): readonly string[] {
+  if (schema === undefined) {
+    return [];
+  }
+  const values: string[] = [];
+  for (const val of schema.enum ?? []) {
+    if (typeof val === "string") {
+      values.push(val);
+    }
+  }
+  for (const branch of [...(schema.oneOf ?? []), ...(schema.anyOf ?? [])]) {
+    for (const val of branch.enum ?? []) {
+      if (typeof val === "string") {
+        values.push(val);
+      }
+    }
+  }
+  return values;
+}
+
+function findOneOfBranchByType(
+  schema: JsonSchemaObject,
+  propertyName: string,
+  expectedValue: string,
+): JsonSchemaObject {
+  const branch = (schema.oneOf ?? []).find((candidate) => {
+    const rawProp = candidate.properties?.[propertyName];
+    return (
+      typeof rawProp === "object" &&
+      rawProp !== null &&
+      "enum" in rawProp &&
+      Array.isArray(rawProp.enum) &&
+      rawProp.enum.includes(expectedValue)
+    );
+  });
+  assert.ok(
+    branch !== undefined,
+    `Missing branch with ${propertyName}='${expectedValue}'`,
+  );
+  return branch;
+}
+
 function assertHasProperties(
   schema: JsonSchemaObject,
   expectedKeys: readonly string[],
@@ -126,6 +170,9 @@ void describe("S3 Codex static JSON schema drift check", () => {
       );
 
       const clientReq = readSchema(path.join(outDir, "ClientRequest.json"));
+      const clientNotif = readSchema(
+        path.join(outDir, "ClientNotification.json"),
+      );
       const serverNotif = readSchema(
         path.join(outDir, "ServerNotification.json"),
       );
@@ -135,6 +182,7 @@ void describe("S3 Codex static JSON schema drift check", () => {
       );
       for (const method of [
         "initialize",
+        "config/read",
         "model/list",
         "thread/start",
         "thread/resume",
@@ -148,6 +196,14 @@ void describe("S3 Codex static JSON schema drift check", () => {
           `ClientRequest schema missing method '${method}'`,
         );
       }
+
+      const clientNotifMethods = new Set(
+        collectDiscriminatorEnums(clientNotif, "method"),
+      );
+      assert.ok(
+        clientNotifMethods.has("initialized"),
+        "ClientNotification schema missing method 'initialized'",
+      );
 
       const serverMethods = new Set(
         collectDiscriminatorEnums(serverNotif, "method"),
@@ -165,8 +221,11 @@ void describe("S3 Codex static JSON schema drift check", () => {
         "item/reasoning/textDelta",
         "item/commandExecution/outputDelta",
         "item/fileChange/patchUpdated",
+        "item/fileChange/outputDelta",
         "error",
         "thread/tokenUsage/updated",
+        "thread/settings/updated",
+        "model/rerouted",
         "account/rateLimits/updated",
       ]) {
         assert.ok(
@@ -180,6 +239,21 @@ void describe("S3 Codex static JSON schema drift check", () => {
         path.join(outDir, "v1", "InitializeParams.json"),
       );
       assertHasRequired(initParams, ["clientInfo"], "v1/InitializeParams");
+      assertHasProperties(
+        initParams,
+        ["capabilities", "clientInfo"],
+        "v1/InitializeParams",
+      );
+      const initCaps = initParams.definitions?.InitializeCapabilities;
+      assert.ok(
+        initCaps !== undefined,
+        "InitializeCapabilities definition missing",
+      );
+      assertHasProperties(
+        initCaps,
+        ["experimentalApi"],
+        "v1/InitializeParams.InitializeCapabilities",
+      );
       const initResp = readSchema(
         path.join(outDir, "v1", "InitializeResponse.json"),
       );
@@ -188,6 +262,23 @@ void describe("S3 Codex static JSON schema drift check", () => {
         ["userAgent", "codexHome"],
         "v1/InitializeResponse",
       );
+
+      // config/read
+      const configReadParams = readSchema(
+        path.join(outDir, "v2", "ConfigReadParams.json"),
+      );
+      assertHasProperties(
+        configReadParams,
+        ["cwd", "includeLayers"],
+        "v2/ConfigReadParams",
+      );
+      const configReadResp = readSchema(
+        path.join(outDir, "v2", "ConfigReadResponse.json"),
+      );
+      assertHasRequired(configReadResp, ["config"], "v2/ConfigReadResponse");
+      const configDef = configReadResp.definitions?.Config;
+      assert.ok(configDef !== undefined, "Config definition missing");
+      assertHasProperties(configDef, ["model_provider"], "Config");
 
       // model/list
       const modelListParams = readSchema(
@@ -202,6 +293,11 @@ void describe("S3 Codex static JSON schema drift check", () => {
         path.join(outDir, "v2", "ModelListResponse.json"),
       );
       assertHasRequired(modelListResp, ["data"], "v2/ModelListResponse");
+      assertHasProperties(
+        modelListResp,
+        ["nextCursor"],
+        "v2/ModelListResponse",
+      );
       const modelDef = modelListResp.definitions?.Model;
       assert.ok(modelDef !== undefined, "Model definition missing");
       assertHasRequired(
@@ -246,6 +342,11 @@ void describe("S3 Codex static JSON schema drift check", () => {
         ["thread", "model", "modelProvider", "approvalPolicy", "sandbox"],
         "v2/ThreadStartResponse",
       );
+      assertHasProperties(
+        threadStartResp,
+        ["reasoningEffort"],
+        "v2/ThreadStartResponse",
+      );
       const threadDef = threadStartResp.definitions?.Thread;
       assert.ok(threadDef !== undefined);
       assertHasRequired(
@@ -275,8 +376,20 @@ void describe("S3 Codex static JSON schema drift check", () => {
         ["thread", "model", "modelProvider"],
         "v2/ThreadResumeResponse",
       );
+      assertHasProperties(
+        threadResumeResp,
+        ["reasoningEffort"],
+        "v2/ThreadResumeResponse",
+      );
+      const resumeThreadDef = threadResumeResp.definitions?.Thread;
+      assert.ok(resumeThreadDef !== undefined);
+      assertHasRequired(
+        resumeThreadDef,
+        ["id", "cliVersion", "cwd", "modelProvider"],
+        "ThreadResumeResponse.Thread",
+      );
 
-      // turn/start & turn/interrupt & turn/completed
+      // turn/start & turn/interrupt & turn/started & turn/completed
       const turnStartParams = readSchema(
         path.join(outDir, "v2", "TurnStartParams.json"),
       );
@@ -289,6 +402,34 @@ void describe("S3 Codex static JSON schema drift check", () => {
         turnStartParams,
         ["cwd", "model", "effort", "approvalPolicy", "sandboxPolicy"],
         "v2/TurnStartParams",
+      );
+      const sandboxPolicyDef = turnStartParams.definitions?.SandboxPolicy;
+      assert.ok(
+        sandboxPolicyDef !== undefined,
+        "SandboxPolicy definition missing",
+      );
+      const sandboxPolicyTypes = collectDiscriminatorEnums(
+        sandboxPolicyDef,
+        "type",
+      );
+      assert.ok(
+        sandboxPolicyTypes.includes("dangerFullAccess"),
+        "SandboxPolicy must include dangerFullAccess",
+      );
+
+      const turnStartResp = readSchema(
+        path.join(outDir, "v2", "TurnStartResponse.json"),
+      );
+      assertHasRequired(turnStartResp, ["turn"], "v2/TurnStartResponse");
+      const turnStartTurnDef = turnStartResp.definitions?.Turn;
+      assert.ok(
+        turnStartTurnDef !== undefined,
+        "v2/TurnStartResponse.Turn missing",
+      );
+      assertHasRequired(
+        turnStartTurnDef,
+        ["id", "items", "status"],
+        "v2/TurnStartResponse.Turn",
       );
 
       const turnInterruptParams = readSchema(
@@ -308,6 +449,22 @@ void describe("S3 Codex static JSON schema drift check", () => {
         "turn/interrupt response must not expose a terminal turn status",
       );
 
+      const turnStarted = readSchema(
+        path.join(outDir, "v2", "TurnStartedNotification.json"),
+      );
+      assertHasRequired(
+        turnStarted,
+        ["threadId", "turn"],
+        "v2/TurnStartedNotification",
+      );
+      const turnStartedTurnDef = turnStarted.definitions?.Turn;
+      assert.ok(turnStartedTurnDef !== undefined);
+      assertHasRequired(
+        turnStartedTurnDef,
+        ["id", "items", "status"],
+        "TurnStartedNotification.Turn",
+      );
+
       const turnCompleted = readSchema(
         path.join(outDir, "v2", "TurnCompletedNotification.json"),
       );
@@ -320,6 +477,13 @@ void describe("S3 Codex static JSON schema drift check", () => {
       assert.ok(turnDef !== undefined);
       assertHasRequired(turnDef, ["id", "items", "status"], "Turn");
       assertHasProperties(turnDef, ["itemsView", "error"], "Turn");
+      const turnItemsViewValues = collectEnumValues(
+        turnCompleted.definitions?.TurnItemsView,
+      );
+      assert.ok(
+        turnItemsViewValues.includes("notLoaded"),
+        "TurnItemsView must include 'notLoaded'",
+      );
       assert.deepStrictEqual(turnCompleted.definitions?.TurnStatus?.enum, [
         "completed",
         "interrupted",
@@ -327,7 +491,124 @@ void describe("S3 Codex static JSON schema drift check", () => {
         "inProgress",
       ]);
 
-      // item/*
+      // Consumed streaming delta / plan / diff / settings / reroute notifications
+      const turnPlanUpdated = readSchema(
+        path.join(outDir, "v2", "TurnPlanUpdatedNotification.json"),
+      );
+      assertHasRequired(
+        turnPlanUpdated,
+        ["plan", "threadId", "turnId"],
+        "v2/TurnPlanUpdatedNotification",
+      );
+      assertHasProperties(
+        turnPlanUpdated,
+        ["explanation"],
+        "v2/TurnPlanUpdatedNotification",
+      );
+
+      const turnDiffUpdated = readSchema(
+        path.join(outDir, "v2", "TurnDiffUpdatedNotification.json"),
+      );
+      assertHasRequired(
+        turnDiffUpdated,
+        ["diff", "threadId", "turnId"],
+        "v2/TurnDiffUpdatedNotification",
+      );
+
+      const agentMsgDelta = readSchema(
+        path.join(outDir, "v2", "AgentMessageDeltaNotification.json"),
+      );
+      assertHasRequired(
+        agentMsgDelta,
+        ["delta", "itemId", "threadId", "turnId"],
+        "v2/AgentMessageDeltaNotification",
+      );
+
+      const planDelta = readSchema(
+        path.join(outDir, "v2", "PlanDeltaNotification.json"),
+      );
+      assertHasRequired(
+        planDelta,
+        ["delta", "itemId", "threadId", "turnId"],
+        "v2/PlanDeltaNotification",
+      );
+
+      const reasoningSummaryDelta = readSchema(
+        path.join(outDir, "v2", "ReasoningSummaryTextDeltaNotification.json"),
+      );
+      assertHasRequired(
+        reasoningSummaryDelta,
+        ["delta", "itemId", "summaryIndex", "threadId", "turnId"],
+        "v2/ReasoningSummaryTextDeltaNotification",
+      );
+
+      const reasoningTextDelta = readSchema(
+        path.join(outDir, "v2", "ReasoningTextDeltaNotification.json"),
+      );
+      assertHasRequired(
+        reasoningTextDelta,
+        ["contentIndex", "delta", "itemId", "threadId", "turnId"],
+        "v2/ReasoningTextDeltaNotification",
+      );
+
+      const cmdOutputDelta = readSchema(
+        path.join(outDir, "v2", "CommandExecutionOutputDeltaNotification.json"),
+      );
+      assertHasRequired(
+        cmdOutputDelta,
+        ["delta", "itemId", "threadId", "turnId"],
+        "v2/CommandExecutionOutputDeltaNotification",
+      );
+
+      const fileChangePatchUpdated = readSchema(
+        path.join(outDir, "v2", "FileChangePatchUpdatedNotification.json"),
+      );
+      assertHasRequired(
+        fileChangePatchUpdated,
+        ["changes", "itemId", "threadId", "turnId"],
+        "v2/FileChangePatchUpdatedNotification",
+      );
+
+      const fileChangeOutputDelta = readSchema(
+        path.join(outDir, "v2", "FileChangeOutputDeltaNotification.json"),
+      );
+      assertHasRequired(
+        fileChangeOutputDelta,
+        ["delta", "itemId", "threadId", "turnId"],
+        "v2/FileChangeOutputDeltaNotification",
+      );
+
+      const threadSettingsUpdated = readSchema(
+        path.join(outDir, "v2", "ThreadSettingsUpdatedNotification.json"),
+      );
+      assertHasRequired(
+        threadSettingsUpdated,
+        ["threadId", "threadSettings"],
+        "v2/ThreadSettingsUpdatedNotification",
+      );
+      const threadSettingsDef =
+        threadSettingsUpdated.definitions?.ThreadSettings;
+      assert.ok(
+        threadSettingsDef !== undefined,
+        "ThreadSettings definition missing",
+      );
+      assertHasRequired(
+        threadSettingsDef,
+        ["model", "modelProvider"],
+        "ThreadSettings",
+      );
+      assertHasProperties(threadSettingsDef, ["effort"], "ThreadSettings");
+
+      const modelRerouted = readSchema(
+        path.join(outDir, "v2", "ModelReroutedNotification.json"),
+      );
+      assertHasRequired(
+        modelRerouted,
+        ["fromModel", "reason", "threadId", "toModel", "turnId"],
+        "v2/ModelReroutedNotification",
+      );
+
+      // item/* & ThreadItem variants internal fields
       const itemStarted = readSchema(
         path.join(outDir, "v2", "ItemStartedNotification.json"),
       );
@@ -336,6 +617,14 @@ void describe("S3 Codex static JSON schema drift check", () => {
         ["item", "threadId", "turnId"],
         "v2/ItemStartedNotification",
       );
+      const startedThreadItemDef = itemStarted.definitions?.ThreadItem;
+      assert.ok(startedThreadItemDef !== undefined);
+      assertHasRequired(
+        findOneOfBranchByType(startedThreadItemDef, "type", "commandExecution"),
+        ["command", "id", "status", "type"],
+        "ItemStarted.ThreadItem.commandExecution",
+      );
+
       const itemCompleted = readSchema(
         path.join(outDir, "v2", "ItemCompletedNotification.json"),
       );
@@ -365,6 +654,118 @@ void describe("S3 Codex static JSON schema drift check", () => {
           `ThreadItem missing variant '${itemType}'`,
         );
       }
+
+      assertHasRequired(
+        findOneOfBranchByType(threadItemDef, "type", "userMessage"),
+        ["content", "id", "type"],
+        "ThreadItem.userMessage",
+      );
+      const agentMsgItem = findOneOfBranchByType(
+        threadItemDef,
+        "type",
+        "agentMessage",
+      );
+      assertHasRequired(
+        agentMsgItem,
+        ["id", "text", "type"],
+        "ThreadItem.agentMessage",
+      );
+      assertHasProperties(agentMsgItem, ["phase"], "ThreadItem.agentMessage");
+
+      const reasoningItem = findOneOfBranchByType(
+        threadItemDef,
+        "type",
+        "reasoning",
+      );
+      assertHasRequired(reasoningItem, ["id", "type"], "ThreadItem.reasoning");
+      assertHasProperties(
+        reasoningItem,
+        ["summary", "content"],
+        "ThreadItem.reasoning",
+      );
+
+      assertHasRequired(
+        findOneOfBranchByType(threadItemDef, "type", "plan"),
+        ["id", "text", "type"],
+        "ThreadItem.plan",
+      );
+      assertHasRequired(
+        findOneOfBranchByType(threadItemDef, "type", "fileChange"),
+        ["changes", "id", "status", "type"],
+        "ThreadItem.fileChange",
+      );
+
+      const cmdItem = findOneOfBranchByType(
+        threadItemDef,
+        "type",
+        "commandExecution",
+      );
+      assertHasRequired(
+        cmdItem,
+        ["command", "id", "status", "type"],
+        "ThreadItem.commandExecution",
+      );
+      assertHasProperties(
+        cmdItem,
+        [
+          "cwd",
+          "source",
+          "scriptPath",
+          "commandActions",
+          "aggregatedOutput",
+          "exitCode",
+          "durationMs",
+        ],
+        "ThreadItem.commandExecution",
+      );
+
+      const mcpItem = findOneOfBranchByType(
+        threadItemDef,
+        "type",
+        "mcpToolCall",
+      );
+      assertHasRequired(
+        mcpItem,
+        ["arguments", "id", "server", "status", "tool", "type"],
+        "ThreadItem.mcpToolCall",
+      );
+      assertHasProperties(
+        mcpItem,
+        ["durationMs", "result", "error"],
+        "ThreadItem.mcpToolCall",
+      );
+
+      const dynItem = findOneOfBranchByType(
+        threadItemDef,
+        "type",
+        "dynamicToolCall",
+      );
+      assertHasRequired(
+        dynItem,
+        ["arguments", "id", "status", "tool", "type"],
+        "ThreadItem.dynamicToolCall",
+      );
+      assertHasProperties(
+        dynItem,
+        ["namespace", "durationMs", "success", "contentItems"],
+        "ThreadItem.dynamicToolCall",
+      );
+
+      const collabItem = findOneOfBranchByType(
+        threadItemDef,
+        "type",
+        "collabAgentToolCall",
+      );
+      assertHasRequired(
+        collabItem,
+        ["agentsStates", "id", "receiverThreadIds", "status", "tool", "type"],
+        "ThreadItem.collabAgentToolCall",
+      );
+      assertHasProperties(
+        collabItem,
+        ["prompt", "model"],
+        "ThreadItem.collabAgentToolCall",
+      );
 
       // error (with willRetry)
       const errorNotif = readSchema(
@@ -447,7 +848,18 @@ void describe("S3 Codex static JSON schema drift check", () => {
       assert.ok(rlSnapshot !== undefined);
       assertHasProperties(
         rlSnapshot,
-        ["primary", "secondary", "limitId", "planType", "rateLimitReachedType"],
+        [
+          "primary",
+          "secondary",
+          "limitId",
+          "limitName",
+          "planType",
+          "rateLimitReachedType",
+          "credits",
+          "spendControlReached",
+          "individualLimit",
+          "normalModelSlug",
+        ],
         "RateLimitSnapshot",
       );
       const rlWindow = rlResp.definitions?.RateLimitWindow;

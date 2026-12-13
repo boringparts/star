@@ -67,6 +67,8 @@ export type HarnessStreamEvent =
       readonly harnessVersion?: string | undefined;
       readonly toolCallId: string;
       readonly parentToolCallId?: string | undefined;
+      readonly nativeType?: string | undefined;
+      readonly nativeItemId?: string | undefined;
       readonly toolName: string;
       readonly status: ToolCallStatus;
       readonly observedAt?: string | undefined;
@@ -76,6 +78,7 @@ export type HarnessStreamEvent =
       readonly summary?: string | undefined;
       readonly inputPayload?: unknown;
       readonly outputPayload?: unknown;
+      readonly outputText?: string | undefined;
       readonly nativePayload?: unknown;
     }
   | {

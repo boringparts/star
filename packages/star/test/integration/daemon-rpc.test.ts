@@ -574,6 +574,43 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           },
           {
             matchPrompt: "contract-hang-interrupt",
+            events: [
+              {
+                method: "item/event",
+                event: {
+                  kind: "transcript_item",
+                  itemKind: "thought_summary",
+                  role: "final",
+                  nativeItemId: "rs_before_int",
+                  contentText: "Preparing interruptible command",
+                  completeness: "complete",
+                },
+              },
+              {
+                method: "item/event",
+                event: {
+                  kind: "transcript_item",
+                  itemKind: "assistant_message",
+                  role: "final",
+                  nativeItemId: "msg_commentary_int",
+                  contentText: "Launching long command...",
+                  completeness: "complete",
+                },
+              },
+              {
+                method: "tool/event",
+                event: {
+                  kind: "tool_call",
+                  toolCallId: "call_hang_int",
+                  nativeType: "exec_command",
+                  nativeItemId: "call_hang_int",
+                  toolName: "exec_command",
+                  status: "started",
+                  completeness: "unknown",
+                  inputPayload: { command: "sleep 15" },
+                },
+              },
+            ],
             hangUntilInterrupt: true,
             interruptDelayMs: 50,
           },

@@ -265,6 +265,11 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
                 turn1Events.push(event);
                 if (event.kind === "observed_target") {
                   observedDuringTurn = true;
+                  assert.equal(
+                    event.observedTarget.effort,
+                    undefined,
+                    "Omitted effort must not synthesize or echo an effort when Codex reports reasoningEffort=null",
+                  );
                 }
               },
             );
@@ -282,6 +287,7 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
               envCtx.codexVersion,
             );
             assert.equal(outcome1.observedTarget?.model, chosenModel.model);
+            assert.equal(outcome1.observedTarget?.effort, undefined);
             assert.ok(outcome1.observedTarget?.nativeSessionId !== undefined);
             const nativeThreadId = outcome1.observedTarget.nativeSessionId;
 
@@ -339,7 +345,8 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
               ),
             );
 
-            // Turn 2 on same pooled worker with explicit effort
+            // Turn 2 on same pooled worker with explicit effort: observedTarget.effort is updated via thread/settings/updated
+            const turn2Observed: (string | undefined)[] = [];
             const outcome2 = await adapter.runTurn(
               {
                 sessionId: "sess_s2_slice2",
@@ -354,17 +361,57 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
                 cwd: envCtx.repoDir,
                 tracingEnabled: false,
               },
-              () => {},
+              (ev) => {
+                if (ev.kind === "observed_target") {
+                  turn2Observed.push(ev.observedTarget.effort);
+                }
+              },
             );
             assert.equal(outcome2.status, "completed");
             assert.equal(outcome2.resultText, "Follow-up complete.");
             assert.equal(outcome2.observedTarget?.effort, explicitEffort);
+            assert.ok(
+              turn2Observed.includes(explicitEffort),
+              `Expected thread/settings/updated to emit observed_target effort=${explicitEffort}, got ${JSON.stringify(turn2Observed)}`,
+            );
             assert.equal(pool.stats.hits, 1);
             assert.equal(fakeServer.recordedRequests.length, 2);
             assert.equal(
               fakeServer.recordedRequests[1]?.reasoningEffort,
               explicitEffort,
             );
+
+            // Failed turn with omitted effort must not synthesize or echo an effort
+            fakeServer.setQueue([
+              {
+                httpError: {
+                  status: 400,
+                  body: { error: { message: "Simulated upstream 400" } },
+                },
+              },
+            ]);
+            const failedTurnEvents: (string | undefined)[] = [];
+            const failedOutcome = await adapter.runTurn(
+              {
+                sessionId: "sess_s2_slice2_fail",
+                turnId: "turn_s2_slice2_fail",
+                target: {
+                  harness: "codex",
+                  model: chosenModel.model,
+                },
+                prompt: "Should fail cleanly",
+                cwd: envCtx.repoDir,
+                tracingEnabled: false,
+              },
+              (ev) => {
+                if (ev.kind === "observed_target") {
+                  failedTurnEvents.push(ev.observedTarget.effort);
+                }
+              },
+            );
+            assert.equal(failedOutcome.status, "failed");
+            assert.equal(failedOutcome.observedTarget?.effort, undefined);
+            assert.ok(failedTurnEvents.every((effort) => effort === undefined));
           } finally {
             await pool.shutdownAll();
           }
@@ -556,6 +603,9 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             );
             assert.ok(smallToolDone !== undefined);
             assert.equal(smallToolDone.completeness, "complete");
+            assert.equal(smallToolDone.nativeType, "commandExecution");
+            assert.equal(smallToolDone.nativeItemId, "call_small_1");
+            assert.ok(smallToolDone.outputText?.includes("SMALL_OK_MARKER"));
             assert.equal(smallToolDone.omittedBytes, undefined);
             const smallOut = z
               .object({ aggregatedOutput: z.string().optional() })
@@ -622,6 +672,9 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             );
             assert.ok(bigToolDone !== undefined);
             assert.equal(bigToolDone.completeness, "truncated_by_harness");
+            assert.equal(bigToolDone.nativeType, "commandExecution");
+            assert.equal(bigToolDone.nativeItemId, "call_big_1");
+            assert.equal(typeof bigToolDone.outputText, "string");
             assert.ok(
               bigToolDone.omittedBytes !== undefined &&
                 bigToolDone.omittedBytes > 0,
@@ -808,6 +861,15 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             };
           });
 
+          let rawInterruptCompletedTurn:
+            | {
+                readonly status?: unknown;
+                readonly itemsView?: unknown;
+                readonly items?: unknown;
+              }
+            | undefined;
+          let offInterruptWire: (() => void) | undefined;
+
           await runSharedAdapterContractSuite({
             harness: "codex",
             model: chosenModel.model,
@@ -833,6 +895,68 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             willRetryPrompt: "contract-will-retry",
             interruptPrompt: "contract-hang-interrupt",
             resumePrompt: "contract-cold-resume",
+            onInterruptWorkerAttached: (worker) => {
+              offInterruptWire?.();
+              offInterruptWire = worker.client.onNotification((notif) => {
+                if (notif.method !== "turn/completed") {
+                  return;
+                }
+                const parsed = z
+                  .object({
+                    turn: z
+                      .object({
+                        status: z.unknown().optional(),
+                        itemsView: z.unknown().optional(),
+                        items: z.unknown().optional(),
+                      })
+                      .optional(),
+                  })
+                  .safeParse(notif.params);
+                if (
+                  parsed.success &&
+                  parsed.data.turn?.status === "interrupted"
+                ) {
+                  rawInterruptCompletedTurn = parsed.data.turn;
+                }
+              });
+            },
+            assertInterruptWorked: (_outcome, events) => {
+              offInterruptWire?.();
+              offInterruptWire = undefined;
+              assert.ok(
+                rawInterruptCompletedTurn !== undefined,
+                "Expected raw turn/completed frame for interrupted turn",
+              );
+              assert.equal(rawInterruptCompletedTurn.itemsView, "notLoaded");
+              assert.deepStrictEqual(rawInterruptCompletedTurn.items, []);
+              assert.ok(
+                events.some(
+                  (ev) =>
+                    ev.kind === "transcript_item" &&
+                    ev.itemKind === "thought_summary" &&
+                    ev.nativeItemId === "rs_before_interrupt",
+                ),
+              );
+              assert.ok(
+                events.some(
+                  (ev) =>
+                    ev.kind === "transcript_item" &&
+                    ev.itemKind === "assistant_message" &&
+                    ev.nativeItemId === "msg_commentary_before_int",
+                ),
+              );
+              assert.ok(
+                events.some(
+                  (ev) =>
+                    ev.kind === "tool_call" &&
+                    ev.toolCallId === "call_hang_cmd" &&
+                    ev.nativeType === "commandExecution" &&
+                    ev.nativeItemId === "call_hang_cmd" &&
+                    ev.status === "interrupted" &&
+                    ev.completeness === "partial_interrupted",
+                ),
+              );
+            },
             assertResumeWorked: (outcome, events) => {
               assert.equal(
                 outcome.resultText,
@@ -888,6 +1012,130 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             assert.equal(earlyOutcome.status, "interrupted");
           } finally {
             await earlyPool.shutdownAll();
+          }
+
+          // C. Real Codex concurrent multi-session turns sharing worker pool retain full turn continuity without writer-lock failures
+          const concurrentPool = new StdioWorkerPool();
+          try {
+            const concurrentAdapter = new CodexAdapter({
+              daemonEnv: envCtx.env,
+              pool: concurrentPool,
+            });
+            fakeServer.setHandler((ctx) => {
+              if (ctx.latestUserText === "conc-s2-slow") {
+                return {
+                  delayMs: 600,
+                  items: [
+                    {
+                      kind: "message",
+                      id: `m_s2_${String(ctx.seq)}`,
+                      phase: "final_answer",
+                      text: "S2 slow finished",
+                    },
+                  ],
+                };
+              }
+              if (ctx.latestUserText === "conc-s1-t1") {
+                return {
+                  items: [
+                    {
+                      kind: "message",
+                      id: "m_s1_t1",
+                      phase: "final_answer",
+                      text: "S1_TURN1_SECRET",
+                    },
+                  ],
+                };
+              }
+              if (ctx.latestUserText === "conc-s1-t2") {
+                return {
+                  items: [
+                    {
+                      kind: "message",
+                      id: "m_s1_t2",
+                      phase: "final_answer",
+                      text: "S1_TURN2_SECRET",
+                    },
+                  ],
+                };
+              }
+              const serialized = JSON.stringify(ctx.request.input);
+              return {
+                items: [
+                  {
+                    kind: "message",
+                    id: "m_s1_t3",
+                    phase: "final_answer",
+                    text: `has_t1=${String(serialized.includes("S1_TURN1_SECRET"))} has_t2=${String(serialized.includes("S1_TURN2_SECRET"))}`,
+                  },
+                ],
+              };
+            });
+
+            const s1t1 = await concurrentAdapter.runTurn(
+              {
+                sessionId: "ses_conc_s1",
+                turnId: "trn_conc_s1_1",
+                target: { harness: "codex", model: chosenModel.model },
+                prompt: "conc-s1-t1",
+                cwd: envCtx.repoDir,
+                tracingEnabled: false,
+              },
+              () => {},
+            );
+            assert.equal(s1t1.status, "completed");
+            const s1NativeId = s1t1.observedTarget?.nativeSessionId;
+            assert.ok(s1NativeId !== undefined);
+
+            const s2Promise = concurrentAdapter.runTurn(
+              {
+                sessionId: "ses_conc_s2",
+                turnId: "trn_conc_s2_1",
+                target: { harness: "codex", model: chosenModel.model },
+                prompt: "conc-s2-slow",
+                cwd: envCtx.repoDir,
+                tracingEnabled: false,
+              },
+              () => {},
+            );
+            await new Promise((r) => setTimeout(r, 100));
+
+            const s1t2 = await concurrentAdapter.runTurn(
+              {
+                sessionId: "ses_conc_s1",
+                turnId: "trn_conc_s1_2",
+                nativeSessionId: s1NativeId,
+                target: { harness: "codex", model: chosenModel.model },
+                prompt: "conc-s1-t2",
+                cwd: envCtx.repoDir,
+                tracingEnabled: false,
+              },
+              () => {},
+            );
+            assert.equal(
+              s1t2.status,
+              "completed",
+              `Expected concurrent S1 turn 2 to succeed, got ${JSON.stringify(s1t2)}`,
+            );
+            const s2Out = await s2Promise;
+            assert.equal(s2Out.status, "completed");
+
+            const s1t3 = await concurrentAdapter.runTurn(
+              {
+                sessionId: "ses_conc_s1",
+                turnId: "trn_conc_s1_3",
+                nativeSessionId: s1NativeId,
+                target: { harness: "codex", model: chosenModel.model },
+                prompt: "conc-s1-t3",
+                cwd: envCtx.repoDir,
+                tracingEnabled: false,
+              },
+              () => {},
+            );
+            assert.equal(s1t3.status, "completed");
+            assert.equal(s1t3.resultText, "has_t1=true has_t2=true");
+          } finally {
+            await concurrentPool.shutdownAll();
           }
         },
       );
