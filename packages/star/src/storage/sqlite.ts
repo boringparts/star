@@ -14,6 +14,7 @@ import {
   buildSafeAttachmentExportPath,
   deriveAgentSessionSummary,
   hubIngestAttachmentSchema,
+  isTerminalToolCallStatus,
   isTerminalTurnStatus,
   milestoneEventSchema,
   milestoneKindSchema,
@@ -23,6 +24,7 @@ import {
   quotaWindowSchema,
   tokenUsageSchema,
   toolCallSchema,
+  toolCallStatusRank,
   toolCallStatusSchema,
   transcriptCompletenessSchema,
   transcriptEntryKindSchema,
@@ -2832,12 +2834,16 @@ export class StarStorage {
           "SELECT * FROM tool_calls WHERE session_id = ? AND tool_call_id = ?",
         )
         .get(input.sessionId, input.toolCallId);
-      const startedAt =
+      const existing =
         existingRaw !== undefined
-          ? reqStr(asPlainRow(existingRaw), "started_at")
+          ? this.#projectToolCall(asPlainRow(existingRaw))
+          : undefined;
+      const startedAt =
+        existing !== undefined
+          ? existing.startedAt
           : (input.startedAt ?? nowIso());
 
-      if (existingRaw === undefined) {
+      if (existing === undefined) {
         this.#db
           .prepare(
             `INSERT INTO tool_calls (
@@ -2859,15 +2865,46 @@ export class StarStorage {
             input.outputEntryId ?? null,
             input.completeness,
           );
-      } else {
+      } else if (isTerminalToolCallStatus(existing.status)) {
+        // Preserve settled terminal status/metadata; only fill missing nullable links monotonically.
+        const fillsMissing =
+          (input.parentToolCallId !== undefined &&
+            existing.parentToolCallId === undefined) ||
+          (input.inputEntryId !== undefined &&
+            existing.inputEntryId === undefined) ||
+          (input.outputEntryId !== undefined &&
+            existing.outputEntryId === undefined);
+        if (!fillsMissing) {
+          return existing;
+        }
         this.#db
           .prepare(
             `UPDATE tool_calls SET
-              parent_tool_call_id = COALESCE(?, parent_tool_call_id),
+              parent_tool_call_id = COALESCE(parent_tool_call_id, ?),
+              input_entry_id = COALESCE(input_entry_id, ?),
+              output_entry_id = COALESCE(output_entry_id, ?)
+             WHERE session_id = ? AND tool_call_id = ?`,
+          )
+          .run(
+            input.parentToolCallId ?? null,
+            input.inputEntryId ?? null,
+            input.outputEntryId ?? null,
+            input.sessionId,
+            input.toolCallId,
+          );
+      } else {
+        const nextStatus =
+          toolCallStatusRank(input.status) < toolCallStatusRank(existing.status)
+            ? existing.status
+            : input.status;
+        this.#db
+          .prepare(
+            `UPDATE tool_calls SET
+              parent_tool_call_id = COALESCE(parent_tool_call_id, ?),
               tool_name = ?,
               status = ?,
-              ended_at = COALESCE(?, ended_at),
-              duration_ms = COALESCE(?, duration_ms),
+              ended_at = COALESCE(ended_at, ?),
+              duration_ms = COALESCE(duration_ms, ?),
               input_entry_id = COALESCE(?, input_entry_id),
               output_entry_id = COALESCE(?, output_entry_id),
               completeness = ?
@@ -2876,7 +2913,7 @@ export class StarStorage {
           .run(
             input.parentToolCallId ?? null,
             input.toolName,
-            input.status,
+            nextStatus,
             input.endedAt ?? null,
             input.durationMs ?? null,
             input.inputEntryId ?? null,
@@ -2895,16 +2932,22 @@ export class StarStorage {
           .get(input.sessionId, input.toolCallId),
       );
       const projected = this.#projectToolCall(row);
-      const targetHubUrl = this.#getSessionHubUrlInTx(input.sessionId);
-      if (targetHubUrl !== undefined) {
-        this.#enqueueOutboxFactInTx({
-          targetHubUrl,
-          sessionId: input.sessionId,
-          factKind: "tool_call",
-          factId: projected.toolCallId,
-          payload: projected,
-          createdAt: input.endedAt ?? startedAt,
-        });
+      const existingHash =
+        existing !== undefined ? canonicalSha256(existing) : undefined;
+      const projectedHash = canonicalSha256(projected);
+      if (existingHash !== projectedHash) {
+        const targetHubUrl = this.#getSessionHubUrlInTx(input.sessionId);
+        if (targetHubUrl !== undefined) {
+          this.#enqueueOutboxFactInTx({
+            targetHubUrl,
+            sessionId: input.sessionId,
+            factKind: "tool_call",
+            factId: projected.toolCallId,
+            factHash: projectedHash,
+            payload: projected,
+            createdAt: projected.endedAt ?? startedAt,
+          });
+        }
       }
       return projected;
     });

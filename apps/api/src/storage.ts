@@ -13,11 +13,13 @@ import {
   effortSelectionSchema,
   executionTargetSchema,
   executionTargetsEqual,
+  isTerminalToolCallStatus,
   isTerminalTurnStatus,
   milestoneKindSchema,
   quotaWindowSchema,
   rawCatalogSchema,
   tokenUsageSchema,
+  toolCallStatusRank,
   toolCallStatusSchema,
   transcriptAttachmentRefSchema,
   transcriptCompletenessSchema,
@@ -58,7 +60,6 @@ import {
   type QuotaSnapshot,
   type RawCatalog,
   type ToolCall,
-  type ToolCallStatus,
   type TranscriptAttachmentRef,
   type TranscriptEntryIndex,
   type TranscriptRecord,
@@ -569,27 +570,8 @@ const TURN_STATUS_RANK: Readonly<Record<TurnStatus, number>> = {
   lost: 4,
 };
 
-const TOOL_CALL_STATUS_RANK: Readonly<Record<ToolCallStatus, number>> = {
-  started: 1,
-  in_progress: 2,
-  unknown: 3,
-  completed: 4,
-  failed: 4,
-  interrupted: 4,
-};
-
 function turnStatusRank(status: TurnStatus): number {
   return TURN_STATUS_RANK[status];
-}
-
-function toolCallStatusRank(status: ToolCallStatus): number {
-  return TOOL_CALL_STATUS_RANK[status];
-}
-
-function isTerminalToolCallStatus(status: ToolCallStatus): boolean {
-  return (
-    status === "completed" || status === "failed" || status === "interrupted"
-  );
 }
 
 function extractUnknownExtraFields(
@@ -2359,17 +2341,10 @@ export class HubStorage {
 
     const immutableMismatch =
       existing.turnId !== toolCall.turnId ||
-      existing.toolName !== toolCall.toolName ||
       existing.startedAt !== toolCall.startedAt ||
       (existing.parentToolCallId !== undefined &&
         toolCall.parentToolCallId !== undefined &&
-        existing.parentToolCallId !== toolCall.parentToolCallId) ||
-      (existing.inputEntryId !== undefined &&
-        toolCall.inputEntryId !== undefined &&
-        existing.inputEntryId !== toolCall.inputEntryId) ||
-      (existing.outputEntryId !== undefined &&
-        toolCall.outputEntryId !== undefined &&
-        existing.outputEntryId !== toolCall.outputEntryId);
+        existing.parentToolCallId !== toolCall.parentToolCallId);
 
     if (immutableMismatch) {
       conflicts.push({
@@ -2391,20 +2366,47 @@ export class HubStorage {
         return;
       }
 
-      const terminalEquivalent =
+      const terminalCompatible =
         existing.status === toolCall.status &&
+        existing.toolName === toolCall.toolName &&
         existing.completeness === toolCall.completeness &&
         (existing.endedAt ?? undefined) === (toolCall.endedAt ?? undefined) &&
         (existing.durationMs ?? undefined) ===
           (toolCall.durationMs ?? undefined) &&
         (toolCall.parentToolCallId === undefined ||
+          existing.parentToolCallId === undefined ||
           existing.parentToolCallId === toolCall.parentToolCallId) &&
         (toolCall.inputEntryId === undefined ||
+          existing.inputEntryId === undefined ||
           existing.inputEntryId === toolCall.inputEntryId) &&
         (toolCall.outputEntryId === undefined ||
+          existing.outputEntryId === undefined ||
           existing.outputEntryId === toolCall.outputEntryId);
 
-      if (terminalEquivalent) {
+      if (!terminalCompatible) {
+        conflicts.push({
+          factKind: "tool_call",
+          factId: toolCall.toolCallId,
+          existingFactHash,
+          incomingFactHash,
+        });
+        return;
+      }
+
+      const filledParent =
+        existing.parentToolCallId ?? toolCall.parentToolCallId;
+      const filledInput = existing.inputEntryId ?? toolCall.inputEntryId;
+      const filledOutput = existing.outputEntryId ?? toolCall.outputEntryId;
+      const mergedTerminal: ToolCall = {
+        ...existing,
+        ...(filledParent !== undefined
+          ? { parentToolCallId: filledParent }
+          : {}),
+        ...(filledInput !== undefined ? { inputEntryId: filledInput } : {}),
+        ...(filledOutput !== undefined ? { outputEntryId: filledOutput } : {}),
+      };
+      const mergedTerminalHash = canonicalSha256(mergedTerminal);
+      if (mergedTerminalHash === canonicalSha256(existing)) {
         acked.push({
           factKind: "tool_call",
           factId: toolCall.toolCallId,
@@ -2413,11 +2415,27 @@ export class HubStorage {
         return;
       }
 
-      conflicts.push({
+      this.#db
+        .prepare(
+          `UPDATE hub_tool_calls SET
+            fact_hash = ?,
+            parent_tool_call_id = COALESCE(parent_tool_call_id, ?),
+            input_entry_id = COALESCE(input_entry_id, ?),
+            output_entry_id = COALESCE(output_entry_id, ?)
+           WHERE session_id = ? AND tool_call_id = ?`,
+        )
+        .run(
+          mergedTerminalHash,
+          filledParent ?? null,
+          filledInput ?? null,
+          filledOutput ?? null,
+          toolCall.sessionId,
+          toolCall.toolCallId,
+        );
+      acked.push({
         factKind: "tool_call",
         factId: toolCall.toolCallId,
-        existingFactHash,
-        incomingFactHash,
+        factHash: mergedTerminalHash,
       });
       return;
     }
@@ -2435,10 +2453,12 @@ export class HubStorage {
 
     const nextParentToolCallId =
       existing.parentToolCallId ?? toolCall.parentToolCallId;
+    const nextToolName = toolCall.toolName;
     const nextEndedAt = existing.endedAt ?? toolCall.endedAt;
     const nextDurationMs = existing.durationMs ?? toolCall.durationMs;
-    const nextInputEntryId = existing.inputEntryId ?? toolCall.inputEntryId;
-    const nextOutputEntryId = existing.outputEntryId ?? toolCall.outputEntryId;
+    // Allow active tool calls to refine placeholder/progress entry links before settling.
+    const nextInputEntryId = toolCall.inputEntryId ?? existing.inputEntryId;
+    const nextOutputEntryId = toolCall.outputEntryId ?? existing.outputEntryId;
 
     const mergedToolCall: ToolCall = {
       toolCallId: existing.toolCallId,
@@ -2447,7 +2467,7 @@ export class HubStorage {
       ...(nextParentToolCallId !== undefined
         ? { parentToolCallId: nextParentToolCallId }
         : {}),
-      toolName: existing.toolName,
+      toolName: nextToolName,
       status: toolCall.status,
       startedAt: existing.startedAt,
       ...(nextEndedAt !== undefined ? { endedAt: nextEndedAt } : {}),
@@ -2476,22 +2496,24 @@ export class HubStorage {
         `UPDATE hub_tool_calls SET
           fact_hash = ?,
           parent_tool_call_id = COALESCE(parent_tool_call_id, ?),
+          tool_name = ?,
           status = ?,
           ended_at = COALESCE(ended_at, ?),
           duration_ms = COALESCE(duration_ms, ?),
-          input_entry_id = COALESCE(input_entry_id, ?),
-          output_entry_id = COALESCE(output_entry_id, ?),
+          input_entry_id = ?,
+          output_entry_id = ?,
           completeness = ?
          WHERE session_id = ? AND tool_call_id = ?`,
       )
       .run(
         mergedFactHash,
         toolCall.parentToolCallId ?? null,
+        nextToolName,
         toolCall.status,
         toolCall.endedAt ?? null,
         toolCall.durationMs ?? null,
-        toolCall.inputEntryId ?? null,
-        toolCall.outputEntryId ?? null,
+        nextInputEntryId ?? null,
+        nextOutputEntryId ?? null,
         toolCall.completeness,
         toolCall.sessionId,
         toolCall.toolCallId,

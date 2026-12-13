@@ -1,0 +1,32 @@
+services:
+  hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${STAR_HUB_IMAGE:-star-hub:local}
+    restart: unless-stopped
+    ports:
+      - "${STAR_HUB_BIND_HOST:-127.0.0.1}:${STAR_HUB_PORT:-4310}:4310"
+    environment:
+      PORT: "4310"
+      HOST: "0.0.0.0"
+      STAR_HUB_DB_PATH: ${STAR_HUB_DB_PATH:-/data/hub.sqlite}
+      STAR_HUB_INGEST_TOKEN: ${STAR_HUB_INGEST_TOKEN:-}
+      STAR_HUB_READ_TOKEN: ${STAR_HUB_READ_TOKEN:-}
+    volumes:
+      - hub_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4310/healthz').then(async (r) => { if (!r.ok) process.exit(1); const j = await r.json(); process.exit(j?.status === 'ok' ? 0 : 1); }).catch(() => process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 2s
+
+volumes:
+  hub_data:

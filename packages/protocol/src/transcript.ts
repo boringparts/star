@@ -165,6 +165,27 @@ export const toolCallStatusSchema = z.enum([
 ]);
 export type ToolCallStatus = z.output<typeof toolCallStatusSchema>;
 
+const TOOL_CALL_STATUS_RANK: Readonly<Record<ToolCallStatus, number>> = {
+  started: 1,
+  in_progress: 2,
+  unknown: 3,
+  completed: 4,
+  failed: 4,
+  interrupted: 4,
+};
+
+/** Returns monotonic lifecycle progress rank for tool call status updates. */
+export function toolCallStatusRank(status: ToolCallStatus): number {
+  return TOOL_CALL_STATUS_RANK[status];
+}
+
+/** Reports whether a tool call has reached a terminal status. */
+export function isTerminalToolCallStatus(status: ToolCallStatus): boolean {
+  return (
+    status === "completed" || status === "failed" || status === "interrupted"
+  );
+}
+
 export const toolCallSchema = z.object({
   toolCallId: toolCallIdSchema,
   sessionId: sessionIdSchema,

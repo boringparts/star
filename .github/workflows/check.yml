@@ -69,6 +69,11 @@ jobs:
           ACTUAL_AGY_VER=$(agy --version)
           echo "Installed agy: $ACTUAL_AGY_VER (expected $AGY_VER)"
           test "$ACTUAL_AGY_VER" = "$AGY_VER"
+      - name: Verify container runtime
+        run: |
+          docker --version
+          docker compose version
+          docker info --format '{{.ServerVersion}}' >/dev/null
       - name: Run Heavy Check
         id: run-heavy-check
         run: node --conditions=source scripts/task-gates.ts check:heavy

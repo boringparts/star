@@ -1,0 +1,321 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+export type PackedCliArtifact = {
+  readonly packageName: "@star/star" | "@star/star-hub";
+  readonly filename: string;
+  readonly tarballPath: string;
+  readonly version: string;
+  readonly sha256: string;
+  readonly entriesCount: number;
+};
+
+export type InstalledCliPackage = {
+  readonly artifact: PackedCliArtifact;
+  readonly installDir: string;
+  readonly binPath: string;
+};
+
+export type InstalledS4Clis = {
+  readonly rootTempDir: string;
+  readonly packDir: string;
+  readonly star: InstalledCliPackage;
+  readonly starHub: InstalledCliPackage;
+  readonly cleanup: () => Promise<void>;
+};
+
+type ExecResult = {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function runCommandCapture(
+  command: string,
+  args: readonly string[],
+  cwd: string,
+): Promise<ExecResult> {
+  return await new Promise<ExecResult>((resolve, reject) => {
+    const child = spawn(command, [...args], {
+      cwd,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      resolve({
+        exitCode: code ?? 1,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    });
+  });
+}
+
+function assertNoWorkspaceOrInternalDeps(
+  packageName: string,
+  manifest: Record<string, unknown>,
+): string {
+  assert.equal(
+    manifest.name,
+    packageName,
+    `Expected packed manifest name ${packageName}, got ${String(manifest.name)}`,
+  );
+  const rawVersion = manifest.version;
+  assert.ok(
+    typeof rawVersion === "string" && rawVersion.length > 0,
+    `Expected non-empty version in ${packageName} manifest`,
+  );
+
+  for (const field of [
+    "dependencies",
+    "optionalDependencies",
+    "peerDependencies",
+  ] as const) {
+    const section = manifest[field];
+    if (section === undefined) {
+      continue;
+    }
+    assert.ok(isRecord(section), `Expected object for ${packageName}.${field}`);
+    for (const [depName, specifier] of Object.entries(section)) {
+      assert.ok(
+        !depName.startsWith("@star/"),
+        `${packageName}.${field} must not depend on internal workspace package ${depName}`,
+      );
+      assert.ok(
+        typeof specifier === "string" && !specifier.startsWith("workspace:"),
+        `${packageName}.${field}.${depName} must not contain workspace protocol (${String(specifier)})`,
+      );
+    }
+  }
+
+  return rawVersion;
+}
+
+async function packAndVerifyCliTarball(
+  packageName: "@star/star" | "@star/star-hub",
+  packRootDir: string,
+): Promise<PackedCliArtifact> {
+  const slug = packageName.replace("@", "").replaceAll("/", "-");
+  const stagingDir = path.join(packRootDir, slug);
+  await mkdir(stagingDir, { recursive: true });
+
+  // Run pnpm pack relative to the active package cwd so package-boundary rules stay intact.
+  const packResult = await runCommandCapture(
+    "pnpm",
+    ["--filter", packageName, "pack", "--pack-destination", stagingDir],
+    process.cwd(),
+  );
+  assert.equal(
+    packResult.exitCode,
+    0,
+    `pnpm pack failed for ${packageName}: ${packResult.stderr || packResult.stdout}`,
+  );
+
+  const files = (await readdir(stagingDir)).filter((name) =>
+    name.endsWith(".tgz"),
+  );
+  assert.equal(
+    files.length,
+    1,
+    `Expected exactly one tarball for ${packageName} in ${stagingDir}, found: ${files.join(", ")}`,
+  );
+  const filename = files[0]!;
+  const tarballPath = path.join(stagingDir, filename);
+  const tarballBytes = await readFile(tarballPath);
+  const sha256 = createHash("sha256").update(tarballBytes).digest("hex");
+
+  const listResult = await runCommandCapture(
+    "tar",
+    ["-tzf", tarballPath],
+    stagingDir,
+  );
+  assert.equal(
+    listResult.exitCode,
+    0,
+    `Failed to list tarball entries for ${tarballPath}: ${listResult.stderr}`,
+  );
+  const entries = listResult.stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  assert.ok(
+    entries.some((entry) => entry.startsWith("package/dist/")),
+    `${packageName} tarball must ship built dist/ files`,
+  );
+  for (const forbiddenPrefix of [
+    "package/src/",
+    "package/test/",
+    "package/node_modules/",
+  ]) {
+    assert.ok(
+      !entries.some((entry) => entry.startsWith(forbiddenPrefix)),
+      `${packageName} tarball must not ship ${forbiddenPrefix}`,
+    );
+  }
+
+  const manifestResult = await runCommandCapture(
+    "tar",
+    ["-xOzf", tarballPath, "package/package.json"],
+    stagingDir,
+  );
+  assert.equal(
+    manifestResult.exitCode,
+    0,
+    `Failed to read package/package.json from ${tarballPath}: ${manifestResult.stderr}`,
+  );
+  const rawManifest: unknown = JSON.parse(manifestResult.stdout);
+  assert.ok(
+    isRecord(rawManifest),
+    `Expected package.json object in ${tarballPath}`,
+  );
+  const version = assertNoWorkspaceOrInternalDeps(packageName, rawManifest);
+
+  return {
+    packageName,
+    filename,
+    tarballPath,
+    version,
+    sha256,
+    entriesCount: entries.length,
+  };
+}
+
+async function installTarballStandalone(
+  artifact: PackedCliArtifact,
+  binName: "star" | "star-hub",
+  installDir: string,
+): Promise<InstalledCliPackage> {
+  await mkdir(installDir, { recursive: true });
+  await writeFile(
+    path.join(installDir, "package.json"),
+    `${JSON.stringify(
+      {
+        name: `s4-isolated-${binName}-consumer`,
+        version: "0.0.0",
+        private: true,
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+
+  // Install only the single packed tarball without overrides, workspace links, or @star/protocol.
+  const installResult = await runCommandCapture(
+    "npm",
+    [
+      "install",
+      "--no-save",
+      "--no-package-lock",
+      "--ignore-scripts=false",
+      "--no-audit",
+      "--no-fund",
+      "--prefer-offline",
+      artifact.tarballPath,
+    ],
+    installDir,
+  );
+  assert.equal(
+    installResult.exitCode,
+    0,
+    `Standalone npm install failed for ${artifact.packageName}: ${installResult.stderr || installResult.stdout}`,
+  );
+
+  const binPath = path.join(installDir, "node_modules", ".bin", binName);
+  const pkgInstallDir = path.join(
+    installDir,
+    "node_modules",
+    ...artifact.packageName.split("/"),
+  );
+  const pkgStats = await lstat(pkgInstallDir);
+  assert.ok(
+    !pkgStats.isSymbolicLink(),
+    `${artifact.packageName} must be installed from tarball rather than symlinked to workspace`,
+  );
+  const resolvedBin = await realpath(binPath);
+  const resolvedConsumer = await realpath(installDir);
+  assert.ok(
+    resolvedBin.startsWith(`${resolvedConsumer}${path.sep}`),
+    `Expected ${binName} binary (${resolvedBin}) inside isolated consumer dir ${resolvedConsumer}`,
+  );
+
+  const topLevelStarEntries = await readdir(
+    path.join(installDir, "node_modules", "@star"),
+  );
+  assert.deepStrictEqual(
+    topLevelStarEntries,
+    [artifact.packageName.split("/")[1]],
+    `Expected only ${artifact.packageName} under node_modules/@star, got: ${topLevelStarEntries.join(", ")}`,
+  );
+
+  return {
+    artifact,
+    installDir,
+    binPath,
+  };
+}
+
+/**
+ * Packs `@star/star` and `@star/star-hub` as standalone release tarballs,
+ * verifies zero workspace links or internal `@star/*` dependencies, and
+ * installs each package into an isolated empty directory outside the repo.
+ */
+export async function prepareInstalledS4Clis(
+  prefix = "star-s4-clis-",
+): Promise<InstalledS4Clis> {
+  const rootTempDir = await mkdtemp(path.join(tmpdir(), prefix));
+  const packDir = path.join(rootTempDir, "packs");
+  const starInstallDir = path.join(rootTempDir, "consumer-star");
+  const hubInstallDir = path.join(rootTempDir, "consumer-star-hub");
+
+  try {
+    const [starArtifact, starHubArtifact] = await Promise.all([
+      packAndVerifyCliTarball("@star/star", packDir),
+      packAndVerifyCliTarball("@star/star-hub", packDir),
+    ]);
+    const [star, starHub] = await Promise.all([
+      installTarballStandalone(starArtifact, "star", starInstallDir),
+      installTarballStandalone(starHubArtifact, "star-hub", hubInstallDir),
+    ]);
+
+    return {
+      rootTempDir,
+      packDir,
+      star,
+      starHub,
+      cleanup: async () => {
+        await rm(rootTempDir, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    await rm(rootTempDir, { recursive: true, force: true });
+    throw error;
+  }
+}
