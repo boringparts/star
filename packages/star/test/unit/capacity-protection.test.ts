@@ -893,4 +893,325 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       }
     },
   );
+
+  void it(
+    "monotonically preserves confirmed targetDivergence across fallback failed settleTurn without targetDivergence, deferred SQLITE_FULL flush, and idempotent Hub replay",
+    { timeout: 30_000 },
+    async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "star-mono-div-unit-"));
+      const dbPath = path.join(dir, "star.sqlite");
+      const hubDbPath = path.join(dir, "hub.sqlite");
+      const ingestToken = "mono-div-ingest-token";
+      const readToken = "mono-div-read-token";
+
+      const hubEntry = fileURLToPath(import.meta.resolve("@star/api/server"));
+      const hubProc = spawn(
+        process.execPath,
+        ["--disable-warning=ExperimentalWarning", hubEntry],
+        {
+          env: {
+            ...process.env,
+            PORT: "0",
+            HOST: "127.0.0.1",
+            STAR_HUB_DB_PATH: hubDbPath,
+            STAR_HUB_INGEST_TOKEN: ingestToken,
+            STAR_HUB_READ_TOKEN: readToken,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      try {
+        const hubUrl = await new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error("Hub start timeout")),
+            10_000,
+          );
+          const rl = createInterface({ input: hubProc.stdout });
+          rl.on("line", (line) => {
+            const match = /Hub API listening on (https?:\/\/[^\s]+)/u.exec(
+              line,
+            );
+            if (match?.[1] !== undefined) {
+              clearTimeout(timer);
+              rl.close();
+              resolve(match[1]);
+            }
+          });
+        });
+
+        const storage = new StarStorage({
+          dbPath,
+          stateDir: dir,
+          nodeId: "node-mono-div-unit",
+          minFreeDiskBytes: 1000,
+          getAvailableDiskBytes: () => 100_000,
+        });
+        const divergence = {
+          requested: {
+            harness: "opencode" as const,
+            model: "acme/primary",
+            effort: "high" as const,
+          },
+          observed: {
+            harnessVersion: "2.4.5",
+            provider: "fallback",
+            model: "fallback/alt",
+            effort: "low",
+          },
+          reason: "model_and_effort_changed" as const,
+        };
+        const makeSyncer = (targetStorage: StarStorage) =>
+          new OutboxSyncer({
+            storage: targetStorage,
+            getArchiveConfig: () => ({
+              ok: true,
+              archiveMode: "hub",
+              archiveHubUrl: hubUrl,
+            }),
+            getIngestToken: () => ingestToken,
+            heartbeatIntervalMs: 60_000,
+          });
+
+        try {
+          // 1. Normal settlement branch omitting targetDivergence (simulating defensive .catch / reverted observed target):
+          const turnNormal = storage.acceptInvoke({
+            sessionId: "ses_mono_normal_1",
+            requestId: "req_mono_normal_1",
+            requestHash: "hash-mono-normal-1",
+            requestedTarget: {
+              harness: "opencode",
+              model: "acme/primary",
+              effort: "high",
+            },
+            effortSelection: "explicit",
+            workspace: {
+              mode: "inherit",
+              requestedCwd: dir,
+              effectiveCwd: dir,
+              keepWorktree: false,
+              worktreeRetained: false,
+            },
+            prompt: "normal monotonic settle",
+            archiveMode: "hub",
+            archiveHubUrl: hubUrl,
+          });
+          if (turnNormal.kind !== "accepted") {
+            assert.fail(`Expected accepted turnNormal, got ${turnNormal.kind}`);
+          }
+          storage.updateObservedTarget(
+            turnNormal.session.sessionId,
+            turnNormal.turn.turnId,
+            divergence.observed,
+            divergence,
+          );
+          const settledNormal = storage.settleTurn({
+            turnId: turnNormal.turn.turnId,
+            status: "failed",
+            observedTarget: {
+              harnessVersion: "2.4.5",
+              provider: "acme",
+              model: "acme/primary",
+              effort: "high",
+            },
+            error: {
+              code: "unknown",
+              message:
+                "simulated exception settlement without targetDivergence",
+            },
+            nativeContextRecoverable: false,
+          });
+          assert.deepStrictEqual(
+            settledNormal.turn.targetDivergence,
+            divergence,
+          );
+          assert.deepStrictEqual(
+            storage.getTurn(turnNormal.turn.turnId)?.targetDivergence,
+            divergence,
+          );
+
+          // 2. Deferred SQLITE_FULL settlement branch omitting targetDivergence -> #projectTurn -> flushDeferredGapsIfSpaceAvailable:
+          const turnDeferred = storage.acceptInvoke({
+            sessionId: "ses_mono_deferred_1",
+            requestId: "req_mono_deferred_1",
+            requestHash: "hash-mono-deferred-1",
+            requestedTarget: {
+              harness: "opencode",
+              model: "acme/primary",
+              effort: "high",
+            },
+            effortSelection: "explicit",
+            workspace: {
+              mode: "inherit",
+              requestedCwd: dir,
+              effectiveCwd: dir,
+              keepWorktree: false,
+              worktreeRetained: false,
+            },
+            prompt: "deferred monotonic settle",
+            archiveMode: "hub",
+            archiveHubUrl: hubUrl,
+          });
+          if (turnDeferred.kind !== "accepted") {
+            assert.fail(
+              `Expected accepted turnDeferred, got ${turnDeferred.kind}`,
+            );
+          }
+          storage.updateObservedTarget(
+            turnDeferred.session.sessionId,
+            turnDeferred.turn.turnId,
+            divergence.observed,
+            divergence,
+          );
+
+          const rawDb = new DatabaseSync(dbPath);
+          try {
+            rawDb.exec(`
+              CREATE TRIGGER block_mono_te BEFORE INSERT ON transcript_entries
+              BEGIN SELECT RAISE(ABORT, 'database or disk is full (SQLITE_FULL)'); END;
+              CREATE TRIGGER block_mono_blobs BEFORE INSERT ON transcript_blobs
+              BEGIN SELECT RAISE(ABORT, 'database or disk is full (SQLITE_FULL)'); END;
+              CREATE TRIGGER block_mono_ms BEFORE INSERT ON milestones
+              BEGIN SELECT RAISE(ABORT, 'database or disk is full (SQLITE_FULL)'); END;
+              CREATE TRIGGER block_mono_turn_status BEFORE UPDATE OF status ON turns
+              BEGIN SELECT RAISE(ABORT, 'database or disk is full (SQLITE_FULL)'); END;
+            `);
+          } finally {
+            rawDb.close();
+          }
+
+          const deferredSettle = storage.settleTurn({
+            turnId: turnDeferred.turn.turnId,
+            status: "failed",
+            observedTarget: {
+              harnessVersion: "2.4.5",
+              provider: "acme",
+              model: "acme/primary",
+              effort: "high",
+            },
+            error: {
+              code: "unknown",
+              message: "simulated SQLITE_FULL catch settlement",
+            },
+            nativeContextRecoverable: false,
+          });
+          assert.deepStrictEqual(
+            deferredSettle.turn.targetDivergence,
+            divergence,
+          );
+          assert.deepStrictEqual(
+            storage.getTurn(turnDeferred.turn.turnId)?.targetDivergence,
+            divergence,
+          );
+
+          const dropDb = new DatabaseSync(dbPath);
+          try {
+            dropDb.exec(`
+              DROP TRIGGER block_mono_te;
+              DROP TRIGGER block_mono_blobs;
+              DROP TRIGGER block_mono_ms;
+              DROP TRIGGER block_mono_turn_status;
+            `);
+          } finally {
+            dropDb.close();
+          }
+
+          storage.flushDeferredGapsIfSpaceAvailable();
+          storage.close();
+
+          const reopened = new StarStorage({
+            dbPath,
+            stateDir: dir,
+            nodeId: "node-mono-div-unit",
+            minFreeDiskBytes: 1000,
+            getAvailableDiskBytes: () => 100_000,
+          });
+          try {
+            assert.deepStrictEqual(
+              reopened.getTurn(turnNormal.turn.turnId)?.targetDivergence,
+              divergence,
+            );
+            assert.deepStrictEqual(
+              reopened.getTurn(turnDeferred.turn.turnId)?.targetDivergence,
+              divergence,
+            );
+
+            const batchSnapshot = reopened.readPendingOutboxBatch({
+              targetHubUrl: hubUrl,
+            });
+            if (batchSnapshot === undefined) {
+              assert.fail("Expected pending outbox batch snapshot");
+            }
+            for (const tid of [
+              turnNormal.turn.turnId,
+              turnDeferred.turn.turnId,
+            ]) {
+              const turnSnapshots: typeof batchSnapshot.request.turns =
+                batchSnapshot.request.turns.filter(
+                  (t) => t.turn.turnId === tid,
+                );
+              const firstDivergedIdx = turnSnapshots.findIndex(
+                (item) => item.turn.targetDivergence !== undefined,
+              );
+              assert.ok(turnSnapshots.length >= 2);
+              assert.ok(firstDivergedIdx >= 0);
+              assert.equal(turnSnapshots.at(-1)?.turn.status, "failed");
+              assert.ok(
+                turnSnapshots
+                  .slice(firstDivergedIdx)
+                  .every((item) => item.turn.targetDivergence !== undefined),
+              );
+            }
+
+            // Deliver via OutboxSyncer, then replay identical batch directly: zero 409 conflicts!
+            const syncer = makeSyncer(reopened);
+            await syncer.flushOnce({
+              includeTelemetry: false,
+              respectBackoff: false,
+            });
+            await syncer.stop();
+            const outboxStats = reopened.getStorageAndOutboxStats().outbox;
+            assert.equal(outboxStats.lastSyncError, undefined);
+            assert.equal(outboxStats.pendingCount, 0);
+
+            const replayRes = await fetch(`${hubUrl}/api/v1/ingest/batch`, {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${ingestToken}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(batchSnapshot.request),
+            });
+            assert.equal(replayRes.status, 200);
+            const replayBody = (await replayRes.json()) as {
+              readonly conflicts: readonly unknown[];
+            };
+            assert.deepStrictEqual(replayBody.conflicts, []);
+
+            for (const tid of [
+              turnNormal.turn.turnId,
+              turnDeferred.turn.turnId,
+            ]) {
+              const hubRes = await fetch(
+                `${hubUrl}/api/v1/turns/${encodeURIComponent(tid)}`,
+                { headers: { authorization: `Bearer ${readToken}` } },
+              );
+              assert.equal(hubRes.status, 200);
+              const hubBody = (await hubRes.json()) as {
+                readonly turn: { readonly targetDivergence?: unknown };
+              };
+              assert.deepStrictEqual(hubBody.turn.targetDivergence, divergence);
+            }
+          } finally {
+            reopened.close();
+          }
+        } finally {
+          storage.close();
+        }
+      } finally {
+        hubProc.kill("SIGTERM");
+        await new Promise((r) => hubProc.once("close", r));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

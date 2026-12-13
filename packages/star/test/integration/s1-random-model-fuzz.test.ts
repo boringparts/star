@@ -336,7 +336,10 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
               ) {
                 if (
                   detail.latestTurn.status === "completed" ||
-                  detail.latestTurn.status === "interrupted"
+                  (detail.latestTurn.status === "interrupted" &&
+                    detail.session.nativeContextRecoverable &&
+                    detail.session.observedTarget?.nativeSessionId !==
+                      undefined)
                 ) {
                   ref.definitelyRecoverable = true;
                 } else {
@@ -650,12 +653,18 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
                         waitedTurn.turnSeq === 1 &&
                         !ref.definitelyUnrecoverable
                       ) {
+                        const waitedDetail = coordinator.getSessionDetail(sid);
                         if (
                           waitedTurn.status === "completed" ||
-                          waitedTurn.status === "interrupted"
+                          (waitedTurn.status === "interrupted" &&
+                            waitedDetail?.session.nativeContextRecoverable ===
+                              true &&
+                            waitedDetail.session.observedTarget
+                              ?.nativeSessionId !== undefined)
                         ) {
                           ref.definitelyRecoverable = true;
                         } else if (
+                          waitedTurn.status === "interrupted" ||
                           waitedTurn.status === "failed" ||
                           waitedTurn.status === "lost"
                         ) {

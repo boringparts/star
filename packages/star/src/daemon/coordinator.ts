@@ -1772,12 +1772,14 @@ export class DaemonCoordinator {
     const toolStartedAt = new Map<string, number>();
     const turnRuntime: {
       observedTarget: ObservedTarget | undefined;
+      confirmedDivergence: TargetDivergence | undefined;
       lastReportedDivergenceKey: string | undefined;
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
     } = {
       observedTarget: undefined,
+      confirmedDivergence: undefined,
       lastReportedDivergenceKey: undefined,
       workerHarnessVersion: undefined,
       latestQuotaSnapshotId: undefined,
@@ -1860,10 +1862,9 @@ export class DaemonCoordinator {
                 )
               : outcome.observedTarget
             : turnRuntime.observedTarget;
-        const finalDivergence = detectTargetDivergence(
-          turn.requestedTarget,
-          settledObserved,
-        );
+        const finalDivergence =
+          detectTargetDivergence(turn.requestedTarget, settledObserved) ??
+          turnRuntime.confirmedDivergence;
         if (finalDivergence !== undefined) {
           this.#recordAndEmitDivergence(
             session.sessionId,
@@ -1907,9 +1908,27 @@ export class DaemonCoordinator {
       })
       .catch((error: unknown) => {
         this.#pendingInterruptTurnIds.delete(turn.turnId);
+        const settledObserved = turnRuntime.observedTarget;
+        const finalDivergence =
+          detectTargetDivergence(turn.requestedTarget, settledObserved) ??
+          turnRuntime.confirmedDivergence;
+        if (finalDivergence !== undefined) {
+          this.#recordAndEmitDivergence(
+            session.sessionId,
+            turn.turnId,
+            finalDivergence,
+            turnRuntime,
+          );
+        }
         const settled = this.#storage.settleTurn({
           turnId: turn.turnId,
           status: "failed",
+          ...(settledObserved !== undefined
+            ? { observedTarget: settledObserved }
+            : {}),
+          ...(finalDivergence !== undefined
+            ? { targetDivergence: finalDivergence }
+            : {}),
           error: {
             code: "unknown",
             message: error instanceof Error ? error.message : String(error),
@@ -1938,6 +1957,7 @@ export class DaemonCoordinator {
     toolStartedAt: Map<string, number>,
     turnRuntime: {
       observedTarget: ObservedTarget | undefined;
+      confirmedDivergence: TargetDivergence | undefined;
       lastReportedDivergenceKey: string | undefined;
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
@@ -2366,6 +2386,7 @@ export class DaemonCoordinator {
         turnRuntime.observedTarget,
       );
       if (divergence !== undefined) {
+        turnRuntime.confirmedDivergence = divergence;
         try {
           this.#storage.updateObservedTarget(
             session.sessionId,

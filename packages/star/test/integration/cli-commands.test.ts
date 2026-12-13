@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
+import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
   packageRoot,
   runSourceCliCommand,
@@ -1806,7 +1817,7 @@ rl.on("line", (line) => {
 
   void it(
     "isolates per-turn observedTarget across multi-turn sessions when Turn 1 diverges and Turn 2 handshakes minimal identity or omits model/effort",
-    { timeout: 60_000 },
+    { timeout: 90_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         const mockOcPath = path.join(envCtx.binDir, "opencode");
@@ -1960,6 +1971,34 @@ const server = http.createServer(async (req, res) => {
         data: { sessionID: sid, assistantMessageID: msgId, model: { providerID: "fallback", id: "fallback-model", variant: "low" } },
       });
       emitSse({ id: "e4", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: msgId, ordinal: 0, text: "turn1 diverged" } });
+      emitSse({ id: "e5", type: "session.execution.succeeded", data: { sessionID: sid } });
+    } else if (text === "step1-diverge-then-step2-revert") {
+      emitSse({
+        id: "e3_s1",
+        type: "session.step.started",
+        data: { sessionID: sid, assistantMessageID: msgId + "_s1", model: { providerID: "fallback", id: "fallback-model", variant: "low" } },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      emitSse({
+        id: "e3_s2",
+        type: "session.step.started",
+        data: { sessionID: sid, assistantMessageID: msgId + "_s2", model: { providerID: "acme", id: "shared-model", variant: "high" } },
+      });
+      emitSse({ id: "e4", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: msgId + "_s2", ordinal: 0, text: "step2 reverted" } });
+      emitSse({ id: "e5", type: "session.execution.succeeded", data: { sessionID: sid } });
+    } else if (text === "step1-diverge-then-revert-fail") {
+      emitSse({
+        id: "e3_f1",
+        type: "session.step.started",
+        data: { sessionID: sid, assistantMessageID: msgId + "_f1", model: { providerID: "fallback", id: "fallback-model", variant: "low" } },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      emitSse({
+        id: "e3_f2",
+        type: "session.step.started",
+        data: { sessionID: sid, assistantMessageID: msgId + "_f2", model: { providerID: "acme", id: "shared-model", variant: "high" } },
+      });
+      emitSse({ id: "e5", type: "session.execution.failed", data: { sessionID: sid, error: { name: "RuntimeError", message: "step2 failure after step1 divergence" } } });
     } else if (text === "turn2-handshake-then-requested") {
       emitSse({
         id: "e3",
@@ -1967,10 +2006,11 @@ const server = http.createServer(async (req, res) => {
         data: { sessionID: sid, assistantMessageID: msgId, model: { providerID: "acme", id: "shared-model", variant: "high" } },
       });
       emitSse({ id: "e4", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: msgId, ordinal: 0, text: "turn2 matched" } });
+      emitSse({ id: "e5", type: "session.execution.succeeded", data: { sessionID: sid } });
     } else {
       emitSse({ id: "e4", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: msgId, ordinal: 0, text: "turn2 omitted target" } });
+      emitSse({ id: "e5", type: "session.execution.succeeded", data: { sessionID: sid } });
     }
-    emitSse({ id: "e5", type: "session.execution.succeeded", data: { sessionID: sid } });
     return;
   }
   res.statusCode = 404;
@@ -2155,6 +2195,295 @@ process.stdin.on("end", () => {
             env: envCtx.env,
           });
           assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+        }
+
+        // Case C: Within a single turn, Step 1 diverges explicitly (writing targetDivergence + target_diverged milestone + running outbox row),
+        // then Step 2 reverts to the requested target before completing OR failing. Terminal Turn MUST retain targetDivergence and
+        // idempotent Hub replay MUST yield zero 409 conflicts.
+        await envCtx.stopDaemonGracefully();
+        const holdProxy = http.createServer((_req, res) => {
+          res.statusCode = 503;
+          res.end();
+        });
+        await new Promise<void>((resolve) =>
+          holdProxy.listen(0, "127.0.0.1", resolve),
+        );
+        const holdAddr = holdProxy.address();
+        assert.ok(holdAddr !== null && typeof holdAddr !== "string");
+        const holdHubUrl = `http://127.0.0.1:${String(holdAddr.port)}`;
+        const hubTempDir = mkdtempSync(
+          path.join(tmpdir(), "star-mono-div-hub-"),
+        );
+        const hubEntry = fileURLToPath(import.meta.resolve("@star/api/server"));
+        const hubProc = spawn(
+          process.execPath,
+          ["--disable-warning=ExperimentalWarning", hubEntry],
+          {
+            env: {
+              ...process.env,
+              PORT: "0",
+              HOST: "127.0.0.1",
+              STAR_HUB_DB_PATH: path.join(hubTempDir, "hub.sqlite"),
+              STAR_HUB_INGEST_TOKEN: "mono-ingest-token",
+              STAR_HUB_READ_TOKEN: "mono-read-token",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        try {
+          const realHubUrl = await new Promise<string>((resolve, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error("Hub start timeout")),
+              10_000,
+            );
+            const rl = createInterface({ input: hubProc.stdout });
+            rl.on("line", (line) => {
+              const match = /Hub API listening on (https?:\/\/[^\s]+)/u.exec(
+                line,
+              );
+              if (match?.[1] !== undefined) {
+                clearTimeout(timer);
+                rl.close();
+                resolve(match[1]);
+              }
+            });
+          });
+
+          const heldHubEnv: Record<string, string> = {
+            ...envCtx.env,
+            STAR_HUB_URL: holdHubUrl,
+            STAR_HUB_INGEST_TOKEN: "mono-ingest-token",
+          };
+
+          const revertCompleteRes = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "opencode",
+              "--model",
+              "acme/shared-model",
+              "--effort",
+              "high",
+              "--workspace",
+              "inherit",
+              "-p",
+              "step1-diverge-then-step2-revert",
+              "--json",
+            ],
+            cwd: envCtx.repoDir,
+            env: heldHubEnv,
+          });
+          assert.equal(revertCompleteRes.exitCode, 0, revertCompleteRes.stderr);
+          const revertCompleteData = parseStructuredData<{
+            readonly sessionId: string;
+            readonly turnId: string;
+            readonly observedTarget?: {
+              readonly provider?: string;
+              readonly model?: string;
+              readonly effort?: string;
+            };
+            readonly targetDivergence?: {
+              readonly observed: {
+                readonly provider?: string;
+                readonly model?: string;
+                readonly effort?: string;
+              };
+            };
+          }>(revertCompleteRes.stdout).data;
+          assert.equal(
+            revertCompleteData.observedTarget?.model,
+            "acme/shared-model",
+          );
+          assert.equal(revertCompleteData.observedTarget?.effort, "high");
+          assert.equal(
+            revertCompleteData.targetDivergence?.observed.model,
+            "fallback/fallback-model",
+          );
+          assert.equal(
+            revertCompleteData.targetDivergence?.observed.effort,
+            "low",
+          );
+
+          const revertCompleteStatus = await runSourceCliCommand({
+            args: ["status", revertCompleteData.sessionId, "--json"],
+            cwd: envCtx.repoDir,
+            env: heldHubEnv,
+          });
+          assert.equal(revertCompleteStatus.exitCode, 0);
+          assert.deepStrictEqual(
+            parseStructuredData<{
+              readonly latestTurn?: { readonly targetDivergence?: unknown };
+            }>(revertCompleteStatus.stdout).data.latestTurn?.targetDivergence,
+            revertCompleteData.targetDivergence,
+          );
+
+          const revertCompleteLogs = await runSourceCliCommand({
+            args: [
+              "logs",
+              revertCompleteData.sessionId,
+              "--tail",
+              "50",
+              "--json",
+            ],
+            cwd: envCtx.repoDir,
+            env: heldHubEnv,
+          });
+          assert.equal(revertCompleteLogs.exitCode, 0);
+          const completeMilestones = parseDivergedMilestones(
+            revertCompleteLogs.stdout,
+          );
+          assert.equal(completeMilestones.length, 1);
+          assert.equal(
+            completeMilestones[0]?.data?.turnId,
+            revertCompleteData.turnId,
+          );
+
+          const revertFailRes = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "opencode",
+              "--model",
+              "acme/shared-model",
+              "--effort",
+              "high",
+              "--workspace",
+              "inherit",
+              "-p",
+              "step1-diverge-then-revert-fail",
+              "--json",
+            ],
+            cwd: envCtx.repoDir,
+            env: heldHubEnv,
+          });
+          assert.notEqual(revertFailRes.exitCode, 0);
+          const failListRes = await runSourceCliCommand({
+            args: ["list", "--json"],
+            cwd: envCtx.repoDir,
+            env: heldHubEnv,
+          });
+          assert.equal(failListRes.exitCode, 0);
+          const failedSess = parseStructuredData<{
+            readonly items: readonly {
+              readonly sessionId: string;
+              readonly createdAt: string;
+            }[];
+          }>(failListRes.stdout).data.items.find(
+            (s) =>
+              s.sessionId !== t1B1Data.sessionId &&
+              s.sessionId !== t1B2Data.sessionId &&
+              s.sessionId !== revertCompleteData.sessionId,
+          );
+          assert.ok(failedSess !== undefined);
+          const revertFailStatus = await runSourceCliCommand({
+            args: ["status", failedSess.sessionId, "--json"],
+            cwd: envCtx.repoDir,
+            env: heldHubEnv,
+          });
+          assert.equal(revertFailStatus.exitCode, 0);
+          const failLastTurn = parseStructuredData<{
+            readonly latestTurn?: {
+              readonly turnId: string;
+              readonly status: string;
+              readonly targetDivergence?: {
+                readonly observed: {
+                  readonly model?: string;
+                  readonly effort?: string;
+                };
+              };
+            };
+          }>(revertFailStatus.stdout).data.latestTurn;
+          assert.equal(failLastTurn?.status, "failed");
+          assert.equal(
+            failLastTurn?.targetDivergence?.observed.model,
+            "fallback/fallback-model",
+          );
+          assert.equal(failLastTurn?.targetDivergence?.observed.effort, "low");
+
+          for (const sid of [
+            revertCompleteData.sessionId,
+            failedSess.sessionId,
+          ]) {
+            const closeRes = await runSourceCliCommand({
+              args: ["close", sid],
+              cwd: envCtx.repoDir,
+              env: heldHubEnv,
+            });
+            assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+          }
+
+          await envCtx.stopDaemonGracefully();
+          const localStorage = new StarStorage({
+            dbPath: path.join(envCtx.stateDir, "star.sqlite"),
+            stateDir: envCtx.stateDir,
+            nodeId: "inspect-mono-div",
+          });
+          try {
+            const batchSnapshot = localStorage.readPendingOutboxBatch({
+              targetHubUrl: holdHubUrl,
+            });
+            assert.ok(batchSnapshot !== undefined);
+            for (const targetTurnId of [
+              revertCompleteData.turnId,
+              failLastTurn.turnId,
+            ]) {
+              const turnRows = batchSnapshot.request.turns.filter(
+                (t) => t.turn.turnId === targetTurnId,
+              );
+              const firstDivergedIdx = turnRows.findIndex(
+                (t) => t.turn.targetDivergence !== undefined,
+              );
+              assert.ok(turnRows.length >= 2);
+              assert.ok(firstDivergedIdx >= 0);
+              assert.notEqual(turnRows.at(-1)?.turn.status, "running");
+              assert.ok(
+                turnRows
+                  .slice(firstDivergedIdx)
+                  .every((t) => t.turn.targetDivergence !== undefined),
+                `expected all post-divergence outbox turn snapshots for ${targetTurnId} to preserve targetDivergence`,
+              );
+            }
+
+            // Deliver once AND replay identically (simulating dropped ACK): HubStorage.ingestBatch must return ZERO 409 conflicts!
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              const ingestRes = await fetch(
+                `${realHubUrl}/api/v1/ingest/batch`,
+                {
+                  method: "POST",
+                  headers: {
+                    authorization: "Bearer mono-ingest-token",
+                    "content-type": "application/json",
+                  },
+                  body: JSON.stringify(batchSnapshot.request),
+                },
+              );
+              assert.equal(ingestRes.status, 200);
+              const ingestBody = (await ingestRes.json()) as {
+                readonly conflicts: readonly unknown[];
+              };
+              assert.deepStrictEqual(ingestBody.conflicts, []);
+            }
+
+            const hubTurnRes = await fetch(
+              `${realHubUrl}/api/v1/turns/${encodeURIComponent(revertCompleteData.turnId)}`,
+              { headers: { authorization: "Bearer mono-read-token" } },
+            );
+            assert.equal(hubTurnRes.status, 200);
+            const hubTurnBody = (await hubTurnRes.json()) as {
+              readonly turn: { readonly targetDivergence?: unknown };
+            };
+            assert.deepStrictEqual(
+              hubTurnBody.turn.targetDivergence,
+              revertCompleteData.targetDivergence,
+            );
+          } finally {
+            localStorage.close();
+          }
+        } finally {
+          holdProxy.close();
+          hubProc.kill("SIGTERM");
+          await new Promise((r) => hubProc.once("close", r));
+          rmSync(hubTempDir, { recursive: true, force: true });
         }
       });
     },
