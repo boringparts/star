@@ -1,0 +1,94 @@
+{
+  "globalDependencies": [
+    "oxfmt.config.ts",
+    "oxlint.config.ts",
+    "packages/tooling-config/oxfmt.config.ts",
+    "packages/tooling-config/oxlint.config.ts",
+    "verule.config.ts"
+  ],
+  "tasks": {
+    "//#check": {
+      "tags": ["quality:entry"]
+    },
+    "//#check:heavy": {
+      "tags": ["quality:entry"]
+    },
+    "//#check:full": {
+      "tags": ["quality:entry"]
+    },
+    "//#fix": {
+      "tags": ["work:repair"]
+    },
+    "//#boundaries": {
+      "tags": ["quality:light"]
+    },
+    "//#format:check": {
+      "outputs": [],
+      "tags": ["quality:light"]
+    },
+    "//#format:write": {
+      "cache": false,
+      "dependsOn": ["//#lint:fix"],
+      "outputs": [],
+      "tags": ["work:repair"]
+    },
+    "//#lint": {
+      "dependsOn": ["^lint"],
+      "outputs": [],
+      "tags": ["quality:light"]
+    },
+    "//#lint:fix": {
+      "cache": false,
+      "outputs": [],
+      "tags": ["work:repair"]
+    },
+    "//#typecheck": {
+      "dependsOn": ["^typecheck"],
+      "outputs": [],
+      "inputs": ["$TURBO_DEFAULT$"],
+      "tags": ["quality:light"]
+    },
+    "//#verule": {
+      "dependsOn": [
+        "@star/api#build",
+        "@star/protocol#build",
+        "@star/star#build",
+        "@star/star-hub#build"
+      ],
+      "outputs": [],
+      "tags": ["quality:light"]
+    },
+    "//#dev": {
+      "cache": false,
+      "persistent": true,
+      "tags": ["work:development"]
+    },
+    "//#publication:pack": {
+      "tags": ["work:release"],
+      "cache": false
+    },
+    "//#publication:publish": {
+      "tags": ["work:release"],
+      "cache": false
+    }
+  },
+  "boundaries": {
+    "tags": {
+      "app": {
+        "dependencies": {
+          "allow": ["app", "library"]
+        }
+      },
+      "library": {
+        "dependencies": {
+          "allow": ["library"]
+        }
+      },
+      "native": {
+        "dependencies": {
+          "allow": ["library"]
+        }
+      }
+    }
+  }
+}

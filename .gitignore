@@ -1,0 +1,17 @@
+node_modules/
+.pnpm-store/
+dist/
+target/
+.turbo/
+coverage/
+.env
+.local/
+test-results/
+*.tsbuildinfo
+
+/.scratch
+/docs
+/.agents
+/AGENTS.md
+/skills-lock.json
+GLOSSARY*.md

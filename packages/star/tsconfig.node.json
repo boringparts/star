@@ -1,0 +1,9 @@
+{
+  "extends": "@star/tooling-config/node.json",
+  "compilerOptions": {
+    "lib": ["es2024"],
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "*.config.ts"]
+}

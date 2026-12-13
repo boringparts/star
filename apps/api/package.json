@@ -1,0 +1,43 @@
+{
+  "name": "@star/api",
+  "version": "0.0.0",
+  "private": true,
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "imports": {
+    "#/*": {
+      "source": "./src/*.ts",
+      "types": "./src/*.ts",
+      "default": "./dist/*.js"
+    }
+  },
+  "exports": {
+    "./server": "./dist/server.js"
+  },
+  "scripts": {
+    "format:check": "oxfmt --list-different .",
+    "format:write": "oxfmt --write .",
+    "lint": "oxlint --quiet --format=unix .",
+    "lint:fix": "oxlint --format=unix . --fix",
+    "typecheck": "tsc -p tsconfig.json --noEmit --pretty false",
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "node --conditions=source --watch src/server.ts",
+    "start": "node dist/server.js",
+    "test": "node --conditions=source --test --test-reporter=spec 'test/**/*.test.ts'"
+  },
+  "dependencies": {
+    "@hono/node-server": "catalog:",
+    "@star/protocol": "workspace:*",
+    "hono": "catalog:"
+  },
+  "devDependencies": {
+    "@star/tooling-config": "workspace:*",
+    "@types/node": "catalog:",
+    "oxfmt": "catalog:",
+    "oxlint": "catalog:",
+    "tsrs": "catalog:",
+    "typescript-7": "catalog:"
+  }
+}

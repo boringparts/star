@@ -1,0 +1,9 @@
+{
+  "extends": "@star/tooling-config/node.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "noEmit": true,
+    "declarationMap": false
+  },
+  "include": ["*.config.ts", "verule.ts", "scripts/**/*.ts", "rules/**/*.ts"]
+}
