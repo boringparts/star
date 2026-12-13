@@ -9,6 +9,7 @@
     "./oxfmt": "./oxfmt.config.ts",
     "./oxlint": "./oxlint.config.ts",
     "./verule": "./verule.ts",
+    "./harness-versions": "./harness-versions.ts",
     "./rules/cli-no-global-output": "./rules/cli-no-global-output.ts",
     "./rules/cli-no-process-exit": "./rules/cli-no-process-exit.ts",
     "./rules/package-fs-boundary": "./rules/package-fs-boundary.ts"

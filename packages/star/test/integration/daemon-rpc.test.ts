@@ -8,11 +8,16 @@ import { describe, it } from "node:test";
 
 import { hc } from "hono/client";
 
+import { FakeHarnessAdapter } from "../../src/adapters/fake-harness.ts";
+import { StdioWorkerPool } from "../../src/adapters/jsonrpc-stdio.ts";
 import type { DaemonApi } from "../../src/daemon/app.ts";
 import { ensureDaemonClient } from "../../src/rpc/ensure-daemon.ts";
 import { createIpcFetch } from "../../src/rpc/ipc-fetch.ts";
 import { parseSseStream } from "../../src/rpc/sse.ts";
-import { runMinimalAdapterBehaviorSuite } from "../support/adapter-behavior-suite.ts";
+import {
+  runMinimalAdapterBehaviorSuite,
+  runSharedAdapterContractSuite,
+} from "../support/adapter-behavior-suite.ts";
 import {
   packageRoot,
   spawnCliProcess,
@@ -456,6 +461,184 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           hangPrompt: "hang-for-interrupt",
           simplePrompt: "simple",
         },
+      });
+    });
+  });
+
+  void it("passes the shared S1/S2 adapter contract suite on fake-harness", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      const fakeBin = path.join(
+        packageRoot,
+        "test/support/fake-harness-bin.ts",
+      );
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["low", "high"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "contract-shell-write",
+            writeFile: {
+              relativePath: "shared-contract/file.txt",
+              content: "shared-s1-s2\n",
+            },
+            events: [
+              {
+                method: "tool/event",
+                event: {
+                  kind: "tool_call",
+                  toolCallId: "tc_contract_1",
+                  toolName: "exec_command",
+                  status: "started",
+                  completeness: "unknown",
+                  inputPayload: { command: "write file" },
+                },
+              },
+              {
+                method: "tool/event",
+                event: {
+                  kind: "tool_call",
+                  toolCallId: "tc_contract_1",
+                  toolName: "exec_command",
+                  status: "completed",
+                  completeness: "complete",
+                  outputPayload: { exitCode: 0 },
+                },
+              },
+              {
+                method: "item/event",
+                event: {
+                  kind: "transcript_item",
+                  itemKind: "assistant_message",
+                  role: "final",
+                  nativeItemId: "msg_contract_1",
+                  contentText: "Shell write completed",
+                  completeness: "complete",
+                },
+              },
+              {
+                method: "turn/usage",
+                event: {
+                  kind: "usage",
+                  observedAt: new Date().toISOString(),
+                  model: "acme/shared-model",
+                  tokens: {
+                    inputTokens: 100,
+                    cachedInputTokens: 20,
+                    cacheWriteInputTokens: 5,
+                    outputTokens: 15,
+                    reasoningOutputTokens: 3,
+                    totalTokens: 120,
+                  },
+                },
+              },
+            ],
+            resultText: "Shell write completed",
+          },
+          {
+            matchPrompt: "contract-will-retry",
+            events: [
+              {
+                method: "item/event",
+                event: {
+                  kind: "transcript_item",
+                  itemKind: "native_other",
+                  role: "standalone",
+                  nativeType: "error",
+                  contentText: "Transient error; retrying...",
+                  completeness: "complete",
+                  extraFields: { willRetry: true },
+                },
+              },
+              {
+                method: "item/event",
+                event: {
+                  kind: "transcript_item",
+                  itemKind: "assistant_message",
+                  role: "final",
+                  nativeItemId: "msg_retry_1",
+                  contentText: "Recovered after transient retry",
+                  completeness: "complete",
+                },
+              },
+            ],
+            resultText: "Recovered after transient retry",
+          },
+          {
+            matchPrompt: "contract-hang-interrupt",
+            hangUntilInterrupt: true,
+            interruptDelayMs: 50,
+          },
+          {
+            matchPrompt: "contract-cold-resume",
+            events: [
+              {
+                method: "item/event",
+                event: {
+                  kind: "transcript_item",
+                  itemKind: "assistant_message",
+                  role: "final",
+                  nativeItemId: "msg_resume_1",
+                  contentText: "Resumed session cleanly",
+                  completeness: "complete",
+                },
+              },
+              {
+                method: "turn/usage",
+                event: {
+                  kind: "usage",
+                  observedAt: new Date().toISOString(),
+                  model: "acme/shared-model",
+                  tokens: {
+                    inputTokens: 40,
+                    cachedInputTokens: 5,
+                    cacheWriteInputTokens: 1,
+                    outputTokens: 10,
+                    reasoningOutputTokens: 2,
+                    totalTokens: 52,
+                  },
+                },
+              },
+            ],
+            resultText: "Resumed session cleanly",
+          },
+        ],
+      });
+
+      await runSharedAdapterContractSuite({
+        harness: "fake",
+        model: "acme/shared-model",
+        cwd: envCtx.repoDir,
+        createAdapterInstance: async () => {
+          const pool = new StdioWorkerPool();
+          const adapter = new FakeHarnessAdapter({
+            scriptOrCommand: fakeBin,
+            daemonEnv: envCtx.env,
+            pool,
+          });
+          return {
+            adapter,
+            shutdown: async () => {
+              await pool.shutdownAll();
+            },
+          };
+        },
+        shellWriteCheck: {
+          prompt: "contract-shell-write",
+          relativePath: "shared-contract/file.txt",
+          expectedContent: "shared-s1-s2\n",
+        },
+        willRetryPrompt: "contract-will-retry",
+        interruptPrompt: "contract-hang-interrupt",
+        resumePrompt: "contract-cold-resume",
       });
     });
   });

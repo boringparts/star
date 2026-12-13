@@ -23,6 +23,7 @@ import {
   type StdioWorkerPool,
 } from "./jsonrpc-stdio.ts";
 import type {
+  HarnessAdapter,
   HarnessProbeOutcome,
   HarnessStreamEvent,
   HarnessTurnOutcome,
@@ -170,7 +171,7 @@ function resolveCommandSpec(
   return { kind: "ok", command: found, args: [] };
 }
 
-export class FakeHarnessAdapter {
+export class FakeHarnessAdapter implements HarnessAdapter {
   readonly harness = "fake";
   readonly #scriptOrCommand: string;
   readonly #daemonEnv: Readonly<Record<string, string | undefined>>;

@@ -9,7 +9,7 @@ import {
 } from "@star/protocol";
 
 import { buildManagedHarnessEnv, resolveExecutableOnPath } from "./env.ts";
-import type { FakeHarnessAdapter } from "./fake-harness.ts";
+import type { HarnessAdapter, HarnessProbeOutcome } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -56,6 +56,29 @@ async function probeCliBinaryVersion(
 }
 
 /**
+ * Probes a single harness (using its registered adapter when wired, or falling
+ * back to CLI presence/version check for unimplemented known harnesses).
+ */
+export async function probeSingleHarness(options: {
+  readonly harness: string;
+  readonly cwd: string;
+  readonly daemonEnv: Readonly<Record<string, string | undefined>>;
+  readonly adapters: ReadonlyMap<string, HarnessAdapter>;
+}): Promise<HarnessProbeOutcome | undefined> {
+  const registered = options.adapters.get(options.harness);
+  if (registered !== undefined) {
+    return await registered.probe(options.cwd);
+  }
+  if ((knownHarnessValues as readonly string[]).includes(options.harness)) {
+    return {
+      health: await probeCliBinaryVersion(options.harness, options.daemonEnv),
+      models: [],
+    };
+  }
+  return undefined;
+}
+
+/**
  * Discovers installed harnesses and model catalog strictly from the `daemon`'s
  * own process environment.
  */
@@ -63,23 +86,35 @@ export async function probeCatalog(options: {
   readonly nodeId: string;
   readonly cwd: string;
   readonly daemonEnv: Readonly<Record<string, string | undefined>>;
-  readonly fakeAdapter?: FakeHarnessAdapter;
+  readonly adapters: ReadonlyMap<string, HarnessAdapter>;
 }): Promise<RawCatalog> {
   const observedAt = new Date().toISOString();
-  const harnesses: HarnessHealth[] = [];
-  const models: CatalogModel[] = [];
+  const harnessNames: string[] = [...knownHarnessValues];
+  for (const extra of options.adapters.keys()) {
+    if (!harnessNames.includes(extra)) {
+      harnessNames.push(extra);
+    }
+  }
 
-  const knownProbes = await Promise.all(
-    knownHarnessValues.map((harness) =>
-      probeCliBinaryVersion(harness, options.daemonEnv),
+  const outcomes = await Promise.all(
+    harnessNames.map((harness) =>
+      probeSingleHarness({
+        harness,
+        cwd: options.cwd,
+        daemonEnv: options.daemonEnv,
+        adapters: options.adapters,
+      }),
     ),
   );
-  harnesses.push(...knownProbes);
 
-  if (options.fakeAdapter !== undefined) {
-    const fakeOutcome = await options.fakeAdapter.probe(options.cwd);
-    harnesses.push(fakeOutcome.health);
-    models.push(...fakeOutcome.models);
+  const harnesses: HarnessHealth[] = [];
+  const models: CatalogModel[] = [];
+  for (const outcome of outcomes) {
+    if (outcome === undefined) {
+      continue;
+    }
+    harnesses.push(outcome.health);
+    models.push(...outcome.models);
   }
 
   return {

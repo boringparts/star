@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
+import type { PooledWorker } from "../../src/adapters/jsonrpc-stdio.ts";
+import type {
+  HarnessAdapter,
+  HarnessStreamEvent,
+  HarnessTurnOutcome,
+} from "../../src/adapters/types.ts";
 import type { DaemonClient } from "../../src/rpc/ensure-daemon.ts";
 
 export type AdapterBehaviorTarget = {
@@ -153,4 +159,233 @@ export async function runMinimalAdapterBehaviorSuite(options: {
   assert.equal(diagAfterCloseRes.status, 200);
   const diagAfterClose = await diagAfterCloseRes.json();
   assert.deepStrictEqual(diagAfterClose.workerPool.managedProcesses, []);
+}
+
+export type SharedAdapterContractOptions = {
+  readonly harness: string;
+  readonly model: string;
+  readonly cwd: string;
+  readonly createAdapterInstance: () => Promise<{
+    readonly adapter: HarnessAdapter;
+    readonly shutdown: () => Promise<void>;
+  }>;
+  readonly shellWriteCheck: {
+    readonly prompt: string;
+    readonly relativePath: string;
+    readonly expectedContent: string;
+  };
+  readonly willRetryPrompt: string;
+  readonly interruptPrompt: string;
+  readonly resumePrompt: string;
+  readonly assertResumeWorked?: (
+    outcome: HarnessTurnOutcome,
+    events: readonly HarnessStreamEvent[],
+  ) => void;
+};
+
+/**
+ * Shared S1/S2 adapter contract suite driving `HarnessAdapter` directly.
+ * Verifies session creation, real shell/tool execution, `turn/interrupt` receipt
+ * non-terminality (settling only via `turn/completed`), `willRetry` non-redispatch,
+ * cold `thread/resume` in a new worker pool, and 5-dimensional native token usage.
+ */
+export async function runSharedAdapterContractSuite(
+  options: SharedAdapterContractOptions,
+): Promise<void> {
+  const {
+    harness,
+    model,
+    cwd,
+    createAdapterInstance,
+    shellWriteCheck,
+    willRetryPrompt,
+    interruptPrompt,
+    resumePrompt,
+    assertResumeWorked,
+  } = options;
+
+  let nativeSessionId: string | undefined;
+  const sessionId = `sess_shared_${harness}`;
+
+  // Phase 1: Adapter instance #1 (session create, shell tool, willRetry, interrupt)
+  const instance1 = await createAdapterInstance();
+  try {
+    // 1. Session creation + real tool execution writing file on disk + 5-dim usage.
+    const events1: HarnessStreamEvent[] = [];
+    const outcome1 = await instance1.adapter.runTurn(
+      {
+        sessionId,
+        turnId: "turn_contract_1",
+        target: { harness, model },
+        prompt: shellWriteCheck.prompt,
+        cwd,
+        tracingEnabled: true,
+      },
+      (ev) => {
+        events1.push(ev);
+      },
+    );
+    assert.equal(outcome1.status, "completed");
+    nativeSessionId = outcome1.observedTarget?.nativeSessionId;
+    assert.ok(
+      nativeSessionId !== undefined && nativeSessionId.length > 0,
+      "Expected adapter to observe nativeSessionId on initial turn",
+    );
+
+    const writtenPath = path.join(cwd, shellWriteCheck.relativePath);
+    assert.ok(
+      existsSync(writtenPath),
+      `Expected shell tool to create ${writtenPath}`,
+    );
+    assert.equal(
+      readFileSync(writtenPath, "utf8"),
+      shellWriteCheck.expectedContent,
+    );
+
+    const completedTool = events1.find(
+      (ev): ev is Extract<HarnessStreamEvent, { readonly kind: "tool_call" }> =>
+        ev.kind === "tool_call" && ev.status === "completed",
+    );
+    assert.ok(
+      completedTool !== undefined,
+      "Expected completed tool_call event",
+    );
+
+    const usage1 = events1.find(
+      (ev): ev is Extract<HarnessStreamEvent, { readonly kind: "usage" }> =>
+        ev.kind === "usage",
+    );
+    assert.ok(
+      usage1?.tokens !== undefined,
+      "Expected 5-dim native usage on turn 1",
+    );
+    assert.equal(typeof usage1.tokens.inputTokens, "number");
+    assert.equal(typeof usage1.tokens.cachedInputTokens, "number");
+    assert.equal(typeof usage1.tokens.cacheWriteInputTokens, "number");
+    assert.equal(typeof usage1.tokens.outputTokens, "number");
+    assert.equal(typeof usage1.tokens.reasoningOutputTokens, "number");
+    assert.equal(typeof usage1.tokens.totalTokens, "number");
+
+    // 2. willRetry notification is recorded without adapter-level re-dispatch.
+    const eventsRetry: HarnessStreamEvent[] = [];
+    let workerAttachCount = 0;
+    let turnDispatchCount = 0;
+    const outcomeRetry = await instance1.adapter.runTurn(
+      {
+        sessionId,
+        turnId: "turn_contract_retry",
+        nativeSessionId,
+        target: { harness, model },
+        prompt: willRetryPrompt,
+        cwd,
+        tracingEnabled: true,
+      },
+      (ev) => {
+        eventsRetry.push(ev);
+      },
+      () => {
+        workerAttachCount += 1;
+      },
+      () => {
+        turnDispatchCount += 1;
+      },
+    );
+    assert.equal(outcomeRetry.status, "completed");
+    assert.equal(workerAttachCount, 1);
+    assert.equal(turnDispatchCount, 1);
+    assert.ok(
+      eventsRetry.some(
+        (ev) =>
+          ev.kind === "transcript_item" &&
+          ev.nativeType === "error" &&
+          ev.extraFields?.willRetry === true,
+      ),
+      "Expected transient error with willRetry=true to be preserved in transcript",
+    );
+
+    // 3. turn/interrupt receipt is non-terminal; settles only on turn/completed.
+    let workerForInterrupt: PooledWorker | undefined;
+    let dispatchedResolve: (() => void) | undefined;
+    const dispatchedPromise = new Promise<void>((resolve) => {
+      dispatchedResolve = resolve;
+    });
+    let turn3Settled = false;
+    const turn3Promise = instance1.adapter
+      .runTurn(
+        {
+          sessionId,
+          turnId: "turn_contract_interrupt",
+          nativeSessionId,
+          target: { harness, model },
+          prompt: interruptPrompt,
+          cwd,
+          tracingEnabled: true,
+        },
+        () => {},
+        (worker) => {
+          workerForInterrupt = worker;
+        },
+        () => {
+          dispatchedResolve?.();
+        },
+      )
+      .then((res) => {
+        turn3Settled = true;
+        return res;
+      });
+
+    await dispatchedPromise;
+    assert.ok(workerForInterrupt !== undefined);
+    await instance1.adapter.interruptTurn(
+      workerForInterrupt,
+      "turn_contract_interrupt",
+    );
+    const settledAtInterruptReceipt = turn3Settled;
+    const outcome3 = await turn3Promise;
+    assert.equal(
+      settledAtInterruptReceipt,
+      false,
+      "interruptTurn RPC receipt must not prematurely settle runTurn before turn/completed",
+    );
+    assert.equal(outcome3.status, "interrupted");
+  } finally {
+    await instance1.shutdown();
+  }
+
+  // Phase 2: Cold resume in a brand-new adapter + worker pool instance.
+  const instance2 = await createAdapterInstance();
+  try {
+    assert.ok(nativeSessionId !== undefined);
+    const resumeEvents: HarnessStreamEvent[] = [];
+    const outcomeResume = await instance2.adapter.runTurn(
+      {
+        sessionId,
+        turnId: "turn_contract_resume",
+        nativeSessionId,
+        target: { harness, model },
+        prompt: resumePrompt,
+        cwd,
+        tracingEnabled: true,
+      },
+      (ev) => {
+        resumeEvents.push(ev);
+      },
+    );
+    assert.equal(outcomeResume.status, "completed");
+    assert.equal(
+      outcomeResume.observedTarget?.nativeSessionId,
+      nativeSessionId,
+    );
+
+    const resumeUsage = resumeEvents.find(
+      (ev): ev is Extract<HarnessStreamEvent, { readonly kind: "usage" }> =>
+        ev.kind === "usage",
+    );
+    assert.ok(resumeUsage?.tokens !== undefined);
+    assert.equal(typeof resumeUsage.tokens.inputTokens, "number");
+    assert.equal(typeof resumeUsage.tokens.cacheWriteInputTokens, "number");
+    assertResumeWorked?.(outcomeResume, resumeEvents);
+  } finally {
+    await instance2.shutdown();
+  }
 }

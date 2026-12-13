@@ -8,6 +8,12 @@ export type JsonRpcNotification = {
   readonly params: unknown;
 };
 
+export type JsonRpcServerRequest = {
+  readonly id: string | number;
+  readonly method: string;
+  readonly params: unknown;
+};
+
 export type JsonRpcSpawnOptions = {
   readonly command: string;
   readonly args: readonly string[];
@@ -60,6 +66,9 @@ export class JsonRpcStdioClient {
   readonly #notificationListeners = new Set<
     (notification: JsonRpcNotification) => void
   >();
+  #serverRequestHandler:
+    | ((request: JsonRpcServerRequest) => unknown)
+    | undefined;
   readonly #exitListeners = new Set<
     (info: {
       readonly code: number | null;
@@ -89,6 +98,10 @@ export class JsonRpcStdioClient {
       process.platform !== "win32" && this.#child.pid !== undefined
         ? this.#child.pid
         : undefined;
+
+    this.#child.stdin.on("error", () => {
+      // Closed/broken stdin pipes are reported through child exit or request write callbacks.
+    });
 
     this.#child.stderr.setEncoding("utf8");
     this.#child.stderr.on("data", (chunk: string) => {
@@ -159,6 +172,17 @@ export class JsonRpcStdioClient {
     };
   }
 
+  onServerRequest(
+    handler: (request: JsonRpcServerRequest) => unknown,
+  ): () => void {
+    this.#serverRequestHandler = handler;
+    return () => {
+      if (this.#serverRequestHandler === handler) {
+        this.#serverRequestHandler = undefined;
+      }
+    };
+  }
+
   onExit(
     listener: (info: {
       readonly code: number | null;
@@ -192,9 +216,22 @@ export class JsonRpcStdioClient {
 
     const id = this.#nextId;
     this.#nextId += 1;
-    const payload = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
+    const envelope =
+      params === undefined
+        ? { jsonrpc: "2.0", id, method }
+        : { jsonrpc: "2.0", id, method, params };
+    const payload = `${JSON.stringify(envelope)}\n`;
 
     return await new Promise<unknown>((resolve, reject) => {
+      const rejectWriteFailure = (message: string): void => {
+        const pending = this.#pending.get(id);
+        if (pending !== undefined) {
+          clearTimeout(pending.timer);
+          this.#pending.delete(id);
+          pending.reject(new JsonRpcProtocolError("PROCESS_EXITED", message));
+        }
+      };
+
       const timer = setTimeout(() => {
         this.#pending.delete(id);
         reject(
@@ -211,27 +248,57 @@ export class JsonRpcStdioClient {
         timer,
       });
 
-      this.#child.stdin.write(payload, (error) => {
-        if (error !== undefined && error !== null) {
-          const pending = this.#pending.get(id);
-          if (pending !== undefined) {
-            clearTimeout(pending.timer);
-            this.#pending.delete(id);
-            pending.reject(
-              new JsonRpcProtocolError("PROCESS_EXITED", error.message),
-            );
+      try {
+        this.#child.stdin.write(payload, (error) => {
+          if (error !== undefined && error !== null) {
+            rejectWriteFailure(error.message);
           }
-        }
-      });
+        });
+      } catch (error) {
+        rejectWriteFailure(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     });
   }
 
-  notify(method: string, params: unknown): void {
+  notify(method: string, params?: unknown): void {
     if (this.#closed || this.#spawnError !== undefined) {
       return;
     }
-    const payload = `${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`;
-    this.#child.stdin.write(payload);
+    const envelope =
+      params === undefined
+        ? { jsonrpc: "2.0", method }
+        : { jsonrpc: "2.0", method, params };
+    const payload = `${JSON.stringify(envelope)}\n`;
+    try {
+      this.#child.stdin.write(payload);
+    } catch {
+      // Ignore broken-pipe writes; exit handler settles active calls.
+    }
+  }
+
+  #writeServerReply(
+    id: string | number,
+    reply:
+      | { readonly ok: true; readonly result: unknown }
+      | { readonly ok: false; readonly code: number; readonly message: string },
+  ): void {
+    if (this.#closed || this.#spawnError !== undefined) {
+      return;
+    }
+    const body = reply.ok
+      ? { jsonrpc: "2.0", id, result: reply.result ?? null }
+      : {
+          jsonrpc: "2.0",
+          id,
+          error: { code: reply.code, message: reply.message },
+        };
+    try {
+      this.#child.stdin.write(`${JSON.stringify(body)}\n`);
+    } catch {
+      // Ignore broken-pipe writes on terminating children.
+    }
   }
 
   async terminate(): Promise<void> {
@@ -316,7 +383,39 @@ export class JsonRpcStdioClient {
       if (!isObjectRecord(message)) {
         continue;
       }
-      if (typeof message.id === "number") {
+      if (
+        typeof message.method === "string" &&
+        (typeof message.id === "number" || typeof message.id === "string")
+      ) {
+        const requestId = message.id;
+        const handler = this.#serverRequestHandler;
+        if (handler === undefined) {
+          this.#writeServerReply(requestId, {
+            ok: false,
+            code: -32601,
+            message: `Unsupported server request '${message.method}' in headless client.`,
+          });
+        } else {
+          void Promise.resolve(
+            handler({
+              id: requestId,
+              method: message.method,
+              params: message.params,
+            }),
+          ).then(
+            (result) => {
+              this.#writeServerReply(requestId, { ok: true, result });
+            },
+            (error: unknown) => {
+              this.#writeServerReply(requestId, {
+                ok: false,
+                code: -32000,
+                message: error instanceof Error ? error.message : String(error),
+              });
+            },
+          );
+        }
+      } else if (typeof message.id === "number") {
         const pending = this.#pending.get(message.id);
         if (pending === undefined) {
           continue;

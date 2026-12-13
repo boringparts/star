@@ -6,6 +6,7 @@ import {
   invokeRequestSchema,
   milestonesQuerySchema,
   modelsQuerySchema,
+  quotaQuerySchema,
   sessionIdParamSchema,
   sessionListQuerySchema,
   sessionTranscriptQuerySchema,
@@ -55,6 +56,13 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         refresh: query.refresh === "true",
       });
       return c.json(catalog, 200);
+    })
+    .get("/v1/quota", zValidator("query", quotaQuerySchema), async (c) => {
+      const query = c.req.valid("query");
+      const quota = await coordinator.getQuota({
+        refresh: query.refresh === "true",
+      });
+      return c.json(quota, 200);
     })
     .post(
       "/v1/sessions/invoke",

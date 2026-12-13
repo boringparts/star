@@ -5,5 +5,11 @@
     "noEmit": true,
     "declarationMap": false
   },
-  "include": ["*.config.ts", "verule.ts", "scripts/**/*.ts", "rules/**/*.ts"]
+  "include": [
+    "*.config.ts",
+    "verule.ts",
+    "harness-versions.ts",
+    "scripts/**/*.ts",
+    "rules/**/*.ts"
+  ]
 }
