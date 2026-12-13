@@ -1097,13 +1097,31 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         // Start `star wait --all <slowSid> <otherSid>` concurrently; while it is waiting,
         // actually dispatch a NEW slow turn on `otherSid` (`otherTurn2`) blocked on `otherGate2`.
         // Releasing `slowGate` alone MUST settle `wait --all` for `(slowTurn1, otherT1)` without waiting for `otherTurn2`!
+        const daemonClient = await ctx.getDaemonClient();
+        const waitForWaiterRegistered = async (
+          turnId: string,
+        ): Promise<void> => {
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const res = await daemonClient.v1.turns.waiters.$get();
+            if (res.status === 200) {
+              const payload = await res.json();
+              if (payload.turnIds.includes(turnId)) {
+                return;
+              }
+            }
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          throw new Error(`Timed out waiting for waiter on ${turnId}`);
+        };
+
         const waitAllPromise = runSourceCliCommand({
           args: ["wait", "--all", slowSid, otherSid],
           cwd: ctx.repoDir,
           env: ctx.env,
           waitTimeoutMs: 5000,
         });
-        await new Promise((r) => setTimeout(r, 100));
+        await waitForWaiterRegistered(slowTurn1);
 
         const otherT2 = await runSourceCliCommand({
           args: ["send", otherSid, "-p", "gated-other2", "--detach"],
@@ -1114,7 +1132,6 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         const otherTurn2Id = parseJsonData<{ readonly turnId: string }>(
           otherT2.stdout,
         ).data.turnId;
-        await new Promise((r) => setTimeout(r, 60));
 
         writeFileSync(slowGate, "go\n", "utf8");
         const waitAllRes = await waitAllPromise;
@@ -1176,7 +1193,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           env: ctx.env,
           waitTimeoutMs: 5000,
         });
-        await new Promise((r) => setTimeout(r, 80));
+        await waitForWaiterRegistered(anyData.turnId);
         writeFileSync(anyGate, "go-any\n", "utf8");
         const waitAnyRes = await waitAnyPromise;
         assert.equal(waitAnyRes.exitCode, 0, waitAnyRes.stderr);

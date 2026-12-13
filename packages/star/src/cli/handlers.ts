@@ -10,6 +10,7 @@ import {
   type GcResponse,
   type InterruptResponse,
   type MilestoneEvent,
+  type QuotaResponse,
   type RawCatalog,
   type Turn,
   type WaitResponse,
@@ -443,6 +444,16 @@ export async function executeInvokeCommand(
   });
 }
 
+export type ArchiveSyncSummary = {
+  readonly archiveMode: "local_only" | "hub";
+  readonly archiveHubUrl?: string;
+  readonly state: "local_only" | "pending" | "confirmed";
+  readonly pendingCount: number;
+  readonly pendingBytes: number;
+  readonly lastSyncAt?: string;
+  readonly lastSyncError?: string;
+};
+
 export type StatusCommandResult =
   | {
       readonly kind: "session";
@@ -450,12 +461,14 @@ export type StatusCommandResult =
       readonly latestTurn?: Turn;
       readonly toolCallsCount: number;
       readonly transcriptGapsCount: number;
+      readonly archiveSync?: ArchiveSyncSummary;
     }
   | {
       readonly kind: "turn";
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly toolCallsCount: number;
+      readonly archiveSync?: ArchiveSyncSummary;
     }
   | { readonly kind: "not_found" };
 
@@ -476,6 +489,9 @@ export async function executeStatusCommand(
         session: detail.session,
         turn: detail.turn,
         toolCallsCount: detail.toolCalls.length,
+        ...(detail.archiveSync !== undefined
+          ? { archiveSync: detail.archiveSync }
+          : {}),
       };
     }
     return { kind: "not_found" };
@@ -494,6 +510,9 @@ export async function executeStatusCommand(
         : {}),
       toolCallsCount: detail.toolCalls.length,
       transcriptGapsCount: detail.transcriptGapsCount,
+      ...(detail.archiveSync !== undefined
+        ? { archiveSync: detail.archiveSync }
+        : {}),
     };
   }
 
@@ -507,6 +526,9 @@ export async function executeStatusCommand(
       session: detail.session,
       turn: detail.turn,
       toolCallsCount: detail.toolCalls.length,
+      ...(detail.archiveSync !== undefined
+        ? { archiveSync: detail.archiveSync }
+        : {}),
     };
   }
 
@@ -904,6 +926,19 @@ export async function executeDoctorCommand(
     json: {
       cwd: resolvedCwd,
       refresh: input.refresh ?? true,
+    },
+  });
+  return await res.json();
+}
+
+export async function executeQuotaCommand(
+  deps: StarCliDependencies,
+  input: { readonly refresh?: boolean | undefined },
+): Promise<QuotaResponse> {
+  const client = await connectDaemon(deps);
+  const res = await client.v1.quota.$get({
+    query: {
+      refresh: input.refresh === true ? "true" : "false",
     },
   });
   return await res.json();

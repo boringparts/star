@@ -58,6 +58,10 @@ import {
 import { resolveStarPaths } from "../shared/paths.ts";
 import { isWorkerProcessOrGroupAlive, StarStorage } from "../storage/sqlite.ts";
 import {
+  OutboxSyncer,
+  type OutboxTelemetryPayload,
+} from "../sync/outbox-syncer.ts";
+import {
   inspectWorkspaceLiveState,
   prepareWorkspace,
   reclaimOrphanWorktrees,
@@ -230,6 +234,7 @@ export class DaemonCoordinator {
   readonly #sessionLocks = new Map<string, Promise<void>>();
   readonly #closingSessionIds = new Set<string>();
   readonly #creatingSessionIds = new Set<string>();
+  readonly #syncer: OutboxSyncer;
 
   readonly #cachedCatalogByCwd = new Map<
     string,
@@ -289,7 +294,13 @@ export class DaemonCoordinator {
         pool: this.#pool,
         onBackgroundQuotaSnapshot: (snapshot) => {
           if (!this.#shuttingDown) {
-            this.#storage.saveQuotaSnapshot(snapshot);
+            const archive = this.getArchiveConfig();
+            this.#storage.saveQuotaSnapshot(
+              snapshot,
+              archive.ok && archive.archiveMode === "hub"
+                ? { targetHubUrl: archive.archiveHubUrl }
+                : undefined,
+            );
           }
         },
       }),
@@ -311,9 +322,151 @@ export class DaemonCoordinator {
           scriptOrCommand: fakeSpec,
           daemonEnv: options.daemonEnv,
           pool: this.#pool,
+          onBackgroundQuotaSnapshot: (snapshot) => {
+            if (!this.#shuttingDown) {
+              const archive = this.getArchiveConfig();
+              this.#storage.saveQuotaSnapshot(
+                snapshot,
+                archive.ok && archive.archiveMode === "hub"
+                  ? { targetHubUrl: archive.archiveHubUrl }
+                  : undefined,
+              );
+            }
+          },
         }),
       );
     }
+
+    const syncIntervalRaw = Number.parseInt(
+      options.daemonEnv.STAR_HUB_SYNC_INTERVAL_MS ?? "",
+      10,
+    );
+    const hasCustomSyncInterval =
+      Number.isFinite(syncIntervalRaw) && syncIntervalRaw >= 50;
+    const heartbeatIntervalMs = hasCustomSyncInterval
+      ? syncIntervalRaw
+      : 15_000;
+    const retryBaseDelayMs = Math.min(250, heartbeatIntervalMs);
+    const retryMaxDelayMs = hasCustomSyncInterval
+      ? Math.min(10_000, Math.max(heartbeatIntervalMs * 2, 250))
+      : 10_000;
+
+    this.#syncer = new OutboxSyncer({
+      storage: this.#storage,
+      getArchiveConfig: () => this.getArchiveConfig(),
+      getIngestToken: () => this.#daemonEnv.STAR_HUB_INGEST_TOKEN,
+      getTelemetrySnapshot: () => this.#collectCachedSyncTelemetry(),
+      warmTelemetry: async () => {
+        await this.getModels({
+          cwd: process.cwd(),
+          refresh: false,
+        });
+      },
+      heartbeatIntervalMs,
+      retryBaseDelayMs,
+      retryMaxDelayMs,
+      onBatchSynced: () => {
+        this.#recordTrace("hub_sync", "batch_acked");
+      },
+    });
+    this.#storage.setOnOutboxEnqueued(() => {
+      if (!this.#shuttingDown) {
+        const archive = this.getArchiveConfig();
+        this.#syncer.kick({
+          telemetryDirty: archive.ok && archive.archiveMode === "hub",
+        });
+      }
+    });
+    this.#syncer.start();
+  }
+
+  #collectCachedSyncTelemetry(): OutboxTelemetryPayload {
+    const resolvedCwd =
+      resolveExistingDirectory(process.cwd()) ?? process.cwd();
+    const dirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
+    const harnesses: HarnessHealth[] = [];
+    const models: CatalogModel[] = [];
+    if (dirCache !== undefined) {
+      for (const cached of dirCache.values()) {
+        harnesses.push(cached.outcome.health);
+        models.push(...cached.outcome.models);
+      }
+    }
+    const catalog: RawCatalog | undefined =
+      dirCache !== undefined
+        ? {
+            nodeId: this.#storage.nodeId,
+            observedAt: new Date().toISOString(),
+            harnesses,
+            models,
+          }
+        : undefined;
+    const diagnostics = this.#buildDiagnostics(
+      catalog ?? {
+        nodeId: this.#storage.nodeId,
+        observedAt: new Date().toISOString(),
+        harnesses: [],
+        models: [],
+      },
+    );
+    const quotaSnapshots = this.#storage.getLatestQuotaSnapshots();
+    return {
+      ...(catalog !== undefined ? { catalog } : {}),
+      diagnostics,
+      quotaSnapshots,
+    };
+  }
+
+  #buildDiagnostics(catalog: RawCatalog): DaemonDiagnostics {
+    const storageStats = this.#storage.getStorageAndOutboxStats();
+    let hits = 0;
+    let misses = 0;
+    let evictions = 0;
+    const managedProcesses: DaemonDiagnostics["workerPool"]["managedProcesses"][number][] =
+      [];
+    for (const adapter of this.#adapters.values()) {
+      const adapterStats = adapter.getWorkerPoolStats?.();
+      if (adapterStats === undefined) {
+        continue;
+      }
+      hits += adapterStats.hits;
+      misses += adapterStats.misses;
+      evictions += adapterStats.evictions;
+      managedProcesses.push(...adapterStats.managedProcesses);
+    }
+    const archive = this.getArchiveConfig();
+    const lastSyncError = !archive.ok
+      ? storageStats.outbox.lastSyncError !== undefined
+        ? `${archive.message}; ${storageStats.outbox.lastSyncError}`
+        : archive.message
+      : storageStats.outbox.lastSyncError;
+
+    return {
+      nodeId: this.#storage.nodeId,
+      pid: process.pid,
+      startedAt: this.#startedAt,
+      observedAt: new Date().toISOString(),
+      tracingEnabled: this.#tracingEnabled,
+      traceEventCount: this.#traceEvents.length,
+      activeLogSubscribers: this.activeLogSubscribersCount,
+      workerPool: {
+        hits,
+        misses,
+        evictions,
+        managedProcesses,
+      },
+      phaseTimingsMs: { ...this.#phaseTimingsMs },
+      storage: storageStats.storage,
+      outbox: {
+        ...storageStats.outbox,
+        ...(archive.ok && archive.archiveMode === "hub"
+          ? { configuredHubUrl: archive.archiveHubUrl }
+          : {}),
+        ...(lastSyncError !== undefined ? { lastSyncError } : {}),
+      },
+      harnesses: [...catalog.harnesses],
+      transcriptGapsCount: storageStats.transcriptGapsCount,
+    };
   }
 
   get nodeId(): string {
@@ -455,50 +608,7 @@ export class DaemonCoordinator {
       cwd: options?.cwd ?? process.cwd(),
       refresh: options?.refreshHarnesses ?? false,
     });
-    const storageStats = this.#storage.getStorageAndOutboxStats();
-    let hits = 0;
-    let misses = 0;
-    let evictions = 0;
-    const managedProcesses: DaemonDiagnostics["workerPool"]["managedProcesses"][number][] =
-      [];
-    for (const adapter of this.#adapters.values()) {
-      const adapterStats = adapter.getWorkerPoolStats?.();
-      if (adapterStats === undefined) {
-        continue;
-      }
-      hits += adapterStats.hits;
-      misses += adapterStats.misses;
-      evictions += adapterStats.evictions;
-      managedProcesses.push(...adapterStats.managedProcesses);
-    }
-    const archive = this.getArchiveConfig();
-
-    return {
-      nodeId: this.#storage.nodeId,
-      pid: process.pid,
-      startedAt: this.#startedAt,
-      observedAt: new Date().toISOString(),
-      tracingEnabled: this.#tracingEnabled,
-      traceEventCount: this.#traceEvents.length,
-      activeLogSubscribers: this.activeLogSubscribersCount,
-      workerPool: {
-        hits,
-        misses,
-        evictions,
-        managedProcesses,
-      },
-      phaseTimingsMs: { ...this.#phaseTimingsMs },
-      storage: storageStats.storage,
-      outbox: {
-        ...storageStats.outbox,
-        ...(archive.ok && archive.archiveMode === "hub"
-          ? { configuredHubUrl: archive.archiveHubUrl }
-          : {}),
-        ...(!archive.ok ? { lastSyncError: archive.message } : {}),
-      },
-      harnesses: [...catalog.harnesses],
-      transcriptGapsCount: storageStats.transcriptGapsCount,
-    };
+    return this.#buildDiagnostics(catalog);
   }
 
   async doctor(options: {
@@ -524,9 +634,17 @@ export class DaemonCoordinator {
             : undefined,
         ),
       );
+      const archive = this.getArchiveConfig();
+      const targetHubUrl =
+        archive.ok && archive.archiveMode === "hub"
+          ? archive.archiveHubUrl
+          : undefined;
       for (const snapshot of results) {
         if (snapshot !== undefined) {
-          this.#storage.saveQuotaSnapshot(snapshot);
+          this.#storage.saveQuotaSnapshot(
+            snapshot,
+            targetHubUrl !== undefined ? { targetHubUrl } : undefined,
+          );
         }
       }
     }
@@ -748,7 +866,7 @@ export class DaemonCoordinator {
         error: {
           status: 507,
           body: {
-            code: "INSUFFICIENT_STORAGE",
+            code: "CAPACITY_EXCEEDED",
             message: `Insufficient free disk space (${String(disk.availableDiskBytes)} bytes available).`,
           },
         },
@@ -827,7 +945,7 @@ export class DaemonCoordinator {
             error: {
               status: 507,
               body: {
-                code: "INSUFFICIENT_STORAGE",
+                code: "CAPACITY_EXCEEDED",
                 message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
               },
             },
@@ -994,21 +1112,9 @@ export class DaemonCoordinator {
       }
 
       if (existing.turnCount === 0) {
-        // First turn validates strictly against the target fixed at `create`.
-        const archiveConfig = this.getArchiveConfig();
-        if (!archiveConfig.ok) {
-          return {
-            ok: false,
-            error: {
-              status: 422,
-              body: {
-                code: archiveConfig.code,
-                message: archiveConfig.message,
-              },
-            },
-          };
-        }
-
+        // First turn validates strictly against the target fixed at `create`,
+        // preserving the session's frozen archiveMode / archiveHubUrl even if
+        // node STAR_HUB_URL later changes or becomes invalid.
         const validTarget = await this.#validateTargetForDirectory({
           harness: existing.executionTarget.harness,
           model: existing.executionTarget.model,
@@ -1106,7 +1212,7 @@ export class DaemonCoordinator {
           error: {
             status: 507,
             body: {
-              code: "INSUFFICIENT_STORAGE",
+              code: "CAPACITY_EXCEEDED",
               message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
             },
           },
@@ -1265,7 +1371,7 @@ export class DaemonCoordinator {
         error: {
           status: 507,
           body: {
-            code: "INSUFFICIENT_STORAGE",
+            code: "CAPACITY_EXCEEDED",
             message: `Insufficient free disk space (${String(disk.availableDiskBytes)} bytes available).`,
           },
         },
@@ -1349,7 +1455,7 @@ export class DaemonCoordinator {
           error: {
             status: 507,
             body: {
-              code: "INSUFFICIENT_STORAGE",
+              code: "CAPACITY_EXCEEDED",
               message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
             },
           },
@@ -1435,10 +1541,12 @@ export class DaemonCoordinator {
       observedTarget: ObservedTarget | undefined;
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
+      hasTranscriptGap: boolean;
     } = {
       observedTarget: session.observedTarget,
       workerHarnessVersion: undefined,
       latestQuotaSnapshotId: undefined,
+      hasTranscriptGap: false,
     };
 
     const promise = adapter
@@ -1507,8 +1615,8 @@ export class DaemonCoordinator {
             : {}),
           ...(outcome.error !== undefined ? { error: outcome.error } : {}),
           nativeContextRecoverable: outcome.nativeContextRecoverable,
-          ...(outcome.hasTranscriptGap !== undefined
-            ? { hasTranscriptGap: outcome.hasTranscriptGap }
+          ...(outcome.hasTranscriptGap === true || turnRuntime.hasTranscriptGap
+            ? { hasTranscriptGap: true }
             : {}),
         });
         if (
@@ -1560,6 +1668,7 @@ export class DaemonCoordinator {
       observedTarget: ObservedTarget | undefined;
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
+      hasTranscriptGap: boolean;
     },
   ): void {
     if (event.kind === "trace") {
@@ -1568,7 +1677,13 @@ export class DaemonCoordinator {
     }
 
     if (event.kind === "quota_snapshot") {
-      const saved = this.#storage.saveQuotaSnapshot(event.snapshot);
+      const archive = this.getArchiveConfig();
+      const saved = this.#storage.saveQuotaSnapshot(
+        event.snapshot,
+        archive.ok && archive.archiveMode === "hub"
+          ? { targetHubUrl: archive.archiveHubUrl }
+          : undefined,
+      );
       turnRuntime.latestQuotaSnapshotId = saved.snapshotId;
       return;
     }
@@ -1669,6 +1784,7 @@ export class DaemonCoordinator {
         event.status === "failed" ||
         event.status === "interrupted";
 
+      let toolHadGap = false;
       const appendToolPayloadEntry = (
         payload: unknown,
         phase: "input" | "output",
@@ -1702,7 +1818,7 @@ export class DaemonCoordinator {
             : event.completeness;
         const entryOmittedBytes =
           phase === "output" ? event.omittedBytes : undefined;
-        return this.#storage.appendTranscriptEntry({
+        const appended = this.#storage.appendTranscriptEntry({
           sessionId: session.sessionId,
           turnId: turn.turnId,
           observedAt,
@@ -1732,7 +1848,13 @@ export class DaemonCoordinator {
           ...(event.nativePayload !== undefined
             ? { nativePayload: event.nativePayload }
             : {}),
-        }).entryId;
+        });
+        if (appended.degradedToGap) {
+          toolHadGap = true;
+          turnRuntime.hasTranscriptGap = true;
+          return undefined;
+        }
+        return appended.entryId;
       };
 
       const prevInput = toolInputEntries.get(event.toolCallId);
@@ -1808,6 +1930,9 @@ export class DaemonCoordinator {
           ? Math.max(0, nowMs - startMs)
           : undefined);
 
+      const effectiveToolCompleteness = toolHadGap
+        ? ("missing_gap" as const)
+        : event.completeness;
       this.#storage.upsertToolCall({
         sessionId: session.sessionId,
         turnId: turn.turnId,
@@ -1822,7 +1947,7 @@ export class DaemonCoordinator {
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(inputEntryId !== undefined ? { inputEntryId } : {}),
         ...(outputEntryId !== undefined ? { outputEntryId } : {}),
-        completeness: event.completeness,
+        completeness: effectiveToolCompleteness,
       });
 
       if (event.status === "started") {
@@ -1850,12 +1975,25 @@ export class DaemonCoordinator {
           observedAt,
           toolCallId: event.toolCallId,
           toolName: event.toolName,
-          completeness: event.completeness,
+          completeness: effectiveToolCompleteness,
           ...(durationMs !== undefined ? { durationMs } : {}),
           ...(outputLen !== undefined ? { byteLength: outputLen } : {}),
-          summary: `Tool ${event.toolName} ${event.status} (${event.completeness})`,
+          summary: `Tool ${event.toolName} ${event.status} (${effectiveToolCompleteness})`,
         });
         this.#emitMilestone(milestone);
+      }
+      if (toolHadGap) {
+        const gapMilestone = this.#storage.appendMilestone({
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          kind: "transcript.gap_detected",
+          observedAt,
+          completeness: "missing_gap",
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          summary: `Tool ${event.toolName} output omitted due to insufficient storage capacity`,
+        });
+        this.#emitMilestone(gapMilestone);
       }
       return;
     }
@@ -1868,7 +2006,7 @@ export class DaemonCoordinator {
         ? Buffer.from(event.attachment.bytesBase64, "base64")
         : undefined;
 
-    this.#storage.appendTranscriptEntry({
+    const appended = this.#storage.appendTranscriptEntry({
       sessionId: session.sessionId,
       turnId: turn.turnId,
       observedAt,
@@ -1929,14 +2067,17 @@ export class DaemonCoordinator {
         : {}),
     });
 
-    if (event.itemKind === "gap") {
+    if (event.itemKind === "gap" || appended.degradedToGap) {
+      turnRuntime.hasTranscriptGap = true;
       const milestone = this.#storage.appendMilestone({
         sessionId: session.sessionId,
         turnId: turn.turnId,
         kind: "transcript.gap_detected",
         observedAt,
-        completeness: event.completeness,
-        summary: event.summary ?? "Transcript gap detected",
+        completeness: "missing_gap",
+        summary: appended.degradedToGap
+          ? "Transcript content omitted due to insufficient storage capacity"
+          : (event.summary ?? "Transcript gap detected"),
       });
       this.#emitMilestone(milestone);
     } else if (
@@ -1986,7 +2127,13 @@ export class DaemonCoordinator {
     return { items: [...items] };
   }
 
-  getSessionDetail(sessionId: string): SessionDetailResponse | undefined {
+  getSessionDetail(sessionId: string):
+    | (SessionDetailResponse & {
+        readonly archiveSync: ReturnType<
+          StarStorage["getSessionArchiveSyncStatus"]
+        >;
+      })
+    | undefined {
     const detail = this.#storage.getSessionDetail(sessionId);
     if (detail === undefined) {
       return undefined;
@@ -2000,10 +2147,17 @@ export class DaemonCoordinator {
       toolCalls: [...detail.toolCalls],
       transcriptEntries: [...detail.transcriptEntries],
       transcriptGapsCount: detail.transcriptGapsCount,
+      archiveSync: this.#storage.getSessionArchiveSyncStatus(sessionId),
     };
   }
 
-  getTurnDetail(turnId: string): TurnDetailResponse | undefined {
+  getTurnDetail(turnId: string):
+    | (TurnDetailResponse & {
+        readonly archiveSync: ReturnType<
+          StarStorage["getSessionArchiveSyncStatus"]
+        >;
+      })
+    | undefined {
     const detail = this.#storage.getTurnDetail(turnId);
     if (detail === undefined) {
       return undefined;
@@ -2013,6 +2167,9 @@ export class DaemonCoordinator {
       turn: detail.turn,
       toolCalls: [...detail.toolCalls],
       transcriptEntries: [...detail.transcriptEntries],
+      archiveSync: this.#storage.getSessionArchiveSyncStatus(
+        detail.session.sessionId,
+      ),
     };
   }
 
@@ -2074,9 +2231,14 @@ export class DaemonCoordinator {
     });
   }
 
-  async getSessionDetailLive(
-    sessionId: string,
-  ): Promise<SessionDetailResponse | undefined> {
+  async getSessionDetailLive(sessionId: string): Promise<
+    | (SessionDetailResponse & {
+        readonly archiveSync: ReturnType<
+          StarStorage["getSessionArchiveSyncStatus"]
+        >;
+      })
+    | undefined
+  > {
     const existing = this.#storage.getSessionDetail(sessionId);
     if (existing === undefined) {
       return undefined;
@@ -2087,9 +2249,14 @@ export class DaemonCoordinator {
     return this.getSessionDetail(sessionId);
   }
 
-  async getTurnDetailLive(
-    turnId: string,
-  ): Promise<TurnDetailResponse | undefined> {
+  async getTurnDetailLive(turnId: string): Promise<
+    | (TurnDetailResponse & {
+        readonly archiveSync: ReturnType<
+          StarStorage["getSessionArchiveSyncStatus"]
+        >;
+      })
+    | undefined
+  > {
     const existing = this.#storage.getTurnDetail(turnId);
     if (existing === undefined) {
       return undefined;
@@ -2098,6 +2265,16 @@ export class DaemonCoordinator {
       await this.#refreshWorkspaceLive(existing.session);
     }
     return this.getTurnDetail(turnId);
+  }
+
+  getActiveWaiterTurnIds(): readonly string[] {
+    const active: string[] = [];
+    for (const [turnId, waiters] of this.#turnWaiters.entries()) {
+      if (waiters.size > 0) {
+        active.push(turnId);
+      }
+    }
+    return active;
   }
 
   async waitForTurns(
@@ -2752,6 +2929,7 @@ export class DaemonCoordinator {
       await Promise.allSettled(this.#inflightTurnPromises);
     }
     await this.#pool.shutdownAll();
+    await this.#syncer.stop();
     this.#storage.close();
   }
 }

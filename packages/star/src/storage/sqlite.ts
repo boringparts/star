@@ -1,21 +1,36 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, statfsSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statfsSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 import {
+  agentSessionSchema,
   deriveAgentSessionSummary,
+  hubIngestAttachmentSchema,
+  milestoneEventSchema,
   milestoneKindSchema,
+  observedTargetSchema,
   planTranscriptFinalFold,
+  quotaSnapshotSchema,
   quotaWindowSchema,
   tokenUsageSchema,
+  toolCallSchema,
   toolCallStatusSchema,
   transcriptCompletenessSchema,
   transcriptEntryKindSchema,
   transcriptEntryRoleSchema,
+  transcriptRecordSchema,
   turnErrorSchema,
+  turnSchema,
   turnStatusSchema,
   usageCostSchema,
+  usageLedgerEntrySchema,
   workspaceDirtyStateSchema,
   type AgentSession,
   type AgentSessionLifecycle,
@@ -23,6 +38,11 @@ import {
   type DaemonDiagnostics,
   type EffortSelection,
   type ExecutionTarget,
+  type HubIngestAttachment,
+  type HubIngestBatchAck,
+  type HubIngestBatchRequest,
+  type HubIngestBlob,
+  type HubIngestFactKind,
   type MilestoneEvent,
   type MilestoneKind,
   type ObservedTarget,
@@ -50,6 +70,8 @@ export type StarStorageOptions = {
   readonly stateDir: string;
   readonly nodeId: string;
   readonly minFreeDiskBytes?: number;
+  readonly testFreeBytesFile?: string;
+  readonly onOutboxEnqueued?: () => void;
 };
 
 export type AcceptInvokeInput = {
@@ -206,9 +228,38 @@ export type AppendTranscriptEntryInput = {
     readonly delivery: "inline_bytes" | "external_reference";
     readonly mediaType?: string;
     readonly originalName?: string;
+    readonly relativeExportPath?: string;
     readonly bytes?: Uint8Array;
     readonly externalUri?: string;
   };
+};
+
+export type OutboxQueuedEntry = {
+  readonly outboxSeq: number;
+  readonly targetHubUrl: string;
+  readonly sessionId?: string;
+  readonly factKind: HubIngestFactKind;
+  readonly factId: string;
+  readonly factHash: string;
+  readonly payloadJson: string;
+  readonly createdAt: string;
+};
+
+export type OutboxBatchPayload = {
+  readonly targetHubUrl: string;
+  readonly request: HubIngestBatchRequest;
+  readonly sentSeqsByFactKey: ReadonlyMap<string, readonly number[]>;
+  readonly sentRows: readonly OutboxQueuedEntry[];
+};
+
+export type SessionArchiveSyncStatus = {
+  readonly archiveMode: ArchiveMode;
+  readonly archiveHubUrl?: string;
+  readonly state: "local_only" | "pending" | "confirmed";
+  readonly pendingCount: number;
+  readonly pendingBytes: number;
+  readonly lastSyncAt?: string;
+  readonly lastSyncError?: string;
 };
 
 export type UpsertToolCallInput = {
@@ -240,6 +291,99 @@ type SqlRow = Record<string, unknown>;
 
 function sha256Buffer(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item));
+  }
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    const entries = Object.entries(value).toSorted(([left], [right]) =>
+      left.localeCompare(right),
+    );
+    for (const [key, prop] of entries) {
+      if (prop !== undefined && key !== "__proto__" && key !== "constructor") {
+        Object.defineProperty(out, key, {
+          value: canonicalizeValue(prop),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function canonicalSha256(value: unknown): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalizeValue(value)), "utf8")
+    .digest("hex");
+}
+
+function sanitizeExportSegment(name: string): string {
+  const base = path.posix.basename(name.replaceAll("\\", "/"));
+  const cleaned = base
+    .replaceAll(/[^A-Za-z0-9._-]/gu, "_")
+    .replace(/^[.-]+/u, "");
+  return cleaned.slice(0, 64);
+}
+
+function buildRelativeExportPath(
+  attachmentId: string,
+  originalName: string | undefined,
+  mediaType: string | undefined,
+): string {
+  if (originalName !== undefined) {
+    const safeName = sanitizeExportSegment(originalName);
+    if (safeName.length > 0) {
+      return `attachments/${attachmentId}-${safeName}`;
+    }
+  }
+  let ext = ".bin";
+  if (mediaType === "image/png") {
+    ext = ".png";
+  } else if (mediaType === "image/jpeg") {
+    ext = ".jpg";
+  } else if (mediaType === "application/json") {
+    ext = ".json";
+  } else if (mediaType === "text/plain") {
+    ext = ".txt";
+  }
+  return `attachments/${attachmentId}${ext}`;
+}
+
+function makeOutboxFactKey(
+  factKind: HubIngestFactKind,
+  factId: string,
+): string {
+  return `${factKind}:${factId}`;
+}
+
+function isDiskFullError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null) {
+    const record = error as {
+      readonly code?: unknown;
+      readonly errcode?: unknown;
+      readonly message?: unknown;
+    };
+    if (
+      record.code === "ENOSPC" ||
+      record.code === "EDQUOT" ||
+      record.errcode === 13
+    ) {
+      return true;
+    }
+    if (
+      typeof record.message === "string" &&
+      /SQLITE_FULL|ENOSPC|database or disk is full/iu.test(record.message)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function nowIso(): string {
@@ -325,6 +469,14 @@ function parseJsonUnknown(raw: string | undefined): unknown {
 
 const extraRecordSchema = z.record(z.string(), z.unknown());
 const stringArraySchema = z.array(z.string());
+const outboxBlobRefSchema = z.strictObject({
+  blobHash: z.string().min(1),
+  byteLength: z.number().int().nonnegative(),
+});
+const outboxTurnPayloadSchema = z.strictObject({
+  turn: z.unknown(),
+  observedTarget: z.unknown().optional(),
+});
 
 function parseWorkspaceMode(raw: string): WorkspaceMode {
   return raw === "worktree" ? "worktree" : "inherit";
@@ -400,18 +552,33 @@ export class StarStorage {
   readonly #stateDir: string;
   readonly #nodeId: string;
   readonly #minFreeDiskBytes: number;
+  readonly #testFreeBytesFile: string | undefined;
+  readonly #pendingDeferredGaps: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly observedAt: string;
+    readonly omittedBytes?: number;
+    readonly summary: string;
+  }[] = [];
+  readonly #deferredGapTurnIds = new Set<string>();
+  #onOutboxEnqueued: (() => void) | undefined;
+  #enqueuedInCurrentTx = false;
 
   constructor(options: StarStorageOptions) {
     this.#dbPath = options.dbPath;
     this.#stateDir = options.stateDir;
     this.#minFreeDiskBytes = options.minFreeDiskBytes ?? 1_048_576;
+    this.#testFreeBytesFile = options.testFreeBytesFile;
+    this.#onOutboxEnqueued = options.onOutboxEnqueued;
 
+    const isNewDb = !existsSync(this.#dbPath);
     mkdirSync(path.dirname(this.#dbPath), { recursive: true });
     this.#db = new DatabaseSync(this.#dbPath, {
       enableForeignKeyConstraints: true,
       timeout: 5000,
     });
     this.#db.exec(`
+      ${isNewDb ? "PRAGMA auto_vacuum = INCREMENTAL;" : ""}
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
@@ -423,6 +590,10 @@ export class StarStorage {
 
   get nodeId(): string {
     return this.#nodeId;
+  }
+
+  setOnOutboxEnqueued(listener: (() => void) | undefined): void {
+    this.#onOutboxEnqueued = listener;
   }
 
   close(): void {
@@ -531,6 +702,7 @@ export class StarStorage {
         original_name TEXT,
         byte_length INTEGER,
         sha256 TEXT,
+        relative_export_path TEXT,
         blob_hash TEXT REFERENCES transcript_blobs(blob_hash),
         external_uri TEXT,
         created_at TEXT NOT NULL
@@ -639,14 +811,53 @@ export class StarStorage {
       CREATE TABLE IF NOT EXISTS outbox (
         outbox_seq INTEGER PRIMARY KEY AUTOINCREMENT,
         target_hub_url TEXT NOT NULL,
+        session_id TEXT,
         fact_kind TEXT NOT NULL,
         fact_id TEXT NOT NULL,
         fact_hash TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
+        conflict_error TEXT,
         UNIQUE(target_hub_url, fact_kind, fact_id, fact_hash)
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS hub_sync_state (
+        target_hub_url TEXT PRIMARY KEY,
+        acked_count INTEGER NOT NULL DEFAULT 0,
+        last_sync_at TEXT,
+        last_sync_error TEXT
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS hub_acked_blobs (
+        target_hub_url TEXT NOT NULL,
+        blob_hash TEXT NOT NULL,
+        acked_at TEXT NOT NULL,
+        PRIMARY KEY (target_hub_url, blob_hash)
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_outbox_hub_seq
+        ON outbox (target_hub_url, outbox_seq);
+
+      CREATE INDEX IF NOT EXISTS idx_outbox_session
+        ON outbox (session_id, conflict_error);
     `);
+    this.#ensureColumn(
+      "transcript_attachments",
+      "relative_export_path",
+      "TEXT",
+    );
+    this.#ensureColumn("outbox", "session_id", "TEXT");
+    this.#ensureColumn("outbox", "conflict_error", "TEXT");
+  }
+
+  #ensureColumn(table: string, column: string, definition: string): void {
+    const columns = this.#db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all()
+      .map((row) => optStr(asPlainRow(row), "name"));
+    if (!columns.includes(column)) {
+      this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   #resolveOrPersistNodeId(preferredNodeId: string): string {
@@ -673,12 +884,18 @@ export class StarStorage {
   }
 
   #inImmediateTransaction<T>(fn: () => T): T {
+    this.#enqueuedInCurrentTx = false;
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       const result = fn();
       this.#db.exec("COMMIT");
+      if (this.#enqueuedInCurrentTx) {
+        this.#enqueuedInCurrentTx = false;
+        this.#onOutboxEnqueued?.();
+      }
       return result;
     } catch (error) {
+      this.#enqueuedInCurrentTx = false;
       if (this.#db.isTransaction) {
         this.#db.exec("ROLLBACK");
       }
@@ -686,22 +903,254 @@ export class StarStorage {
     }
   }
 
-  #checkAvailableDiskBytes(): {
+  #getSessionHubUrlInTx(sessionId: string): string | undefined {
+    const raw = this.#db
+      .prepare(
+        "SELECT archive_mode, archive_hub_url FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    if (optStr(row, "archive_mode") !== "hub") {
+      return undefined;
+    }
+    const url = optStr(row, "archive_hub_url");
+    return url !== undefined && url.length > 0 ? url : undefined;
+  }
+
+  #enqueueOutboxFactInTx(options: {
+    readonly targetHubUrl: string;
+    readonly sessionId?: string;
+    readonly factKind: HubIngestFactKind;
+    readonly factId: string;
+    readonly payload: unknown;
+    readonly factHash?: string;
+    readonly createdAt: string;
+    readonly skipAckedBlobCheck?: boolean;
+  }): void {
+    if (options.factKind === "blob" && options.skipAckedBlobCheck !== true) {
+      const alreadyAcked = this.#db
+        .prepare(
+          "SELECT 1 FROM hub_acked_blobs WHERE target_hub_url = ? AND blob_hash = ?",
+        )
+        .get(options.targetHubUrl, options.factId);
+      if (alreadyAcked !== undefined) {
+        return;
+      }
+    }
+    const factHash = options.factHash ?? canonicalSha256(options.payload);
+    const payloadJson = JSON.stringify(canonicalizeValue(options.payload));
+    const res = this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO outbox (
+          target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        options.targetHubUrl,
+        options.sessionId ?? null,
+        options.factKind,
+        options.factId,
+        factHash,
+        payloadJson,
+        options.createdAt,
+      );
+    if (res.changes > 0) {
+      this.#enqueuedInCurrentTx = true;
+    }
+  }
+
+  #enqueueBlobInTx(
+    targetHubUrl: string,
+    blobHash: string,
+    createdAt: string,
+    sessionId?: string,
+    skipAckedBlobCheck = false,
+  ): void {
+    const blobRaw = this.#db
+      .prepare("SELECT byte_length FROM transcript_blobs WHERE blob_hash = ?")
+      .get(blobHash);
+    if (blobRaw === undefined) {
+      return;
+    }
+    const byteLength = reqNum(asPlainRow(blobRaw), "byte_length");
+    this.#enqueueOutboxFactInTx({
+      targetHubUrl,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      factKind: "blob",
+      factId: blobHash,
+      factHash: blobHash,
+      payload: { blobHash, byteLength },
+      createdAt,
+      skipAckedBlobCheck,
+    });
+  }
+
+  #enqueueSessionByIdInTx(sessionId: string, createdAt: string): void {
+    const targetHubUrl = this.#getSessionHubUrlInTx(sessionId);
+    if (targetHubUrl === undefined) {
+      return;
+    }
+    const rowRaw = this.#db
+      .prepare("SELECT * FROM sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rowRaw === undefined) {
+      return;
+    }
+    const session = this.#projectSession(asPlainRow(rowRaw));
+    this.#enqueueOutboxFactInTx({
+      targetHubUrl,
+      sessionId,
+      factKind: "session",
+      factId: session.sessionId,
+      payload: session,
+      createdAt,
+    });
+  }
+
+  #enqueueTurnByIdInTx(turnId: string, createdAt: string): void {
+    const rowRaw = this.#db
+      .prepare("SELECT * FROM turns WHERE turn_id = ?")
+      .get(turnId);
+    if (rowRaw === undefined) {
+      return;
+    }
+    const turn = this.#projectTurn(asPlainRow(rowRaw));
+    const targetHubUrl = this.#getSessionHubUrlInTx(turn.sessionId);
+    if (targetHubUrl === undefined) {
+      return;
+    }
+    this.#enqueueOutboxFactInTx({
+      targetHubUrl,
+      sessionId: turn.sessionId,
+      factKind: "turn",
+      factId: turn.turnId,
+      factHash: canonicalSha256(turn),
+      payload: {
+        turn,
+        ...(turn.observedTarget !== undefined
+          ? { observedTarget: turn.observedTarget }
+          : {}),
+      },
+      createdAt,
+    });
+  }
+
+  #enqueueAttachmentByIdInTx(
+    targetHubUrl: string,
+    attachmentId: string,
+    createdAt: string,
+  ): void {
+    const attRaw = this.#db
+      .prepare("SELECT * FROM transcript_attachments WHERE attachment_id = ?")
+      .get(attachmentId);
+    if (attRaw === undefined) {
+      return;
+    }
+    const row = asPlainRow(attRaw);
+    const sessionId = reqStr(row, "session_id");
+    const turnId = optStr(row, "turn_id");
+    const blobHash = optStr(row, "blob_hash");
+    const ref = this.#projectAttachmentRow(row);
+    const payload: HubIngestAttachment = {
+      ...ref,
+      sessionId,
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(blobHash !== undefined ? { blobHash } : {}),
+    };
+    this.#enqueueOutboxFactInTx({
+      targetHubUrl,
+      sessionId,
+      factKind: "attachment",
+      factId: attachmentId,
+      payload,
+      createdAt,
+    });
+  }
+
+  #checkAvailableDiskBytes(additionalBytes = 0): {
     readonly availableDiskBytes: number | undefined;
     readonly capacityBlocked: boolean;
   } {
+    if (this.#testFreeBytesFile !== undefined) {
+      try {
+        const raw = readFileSync(this.#testFreeBytesFile, "utf8").trim();
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          return {
+            availableDiskBytes: parsed,
+            capacityBlocked: parsed - additionalBytes < this.#minFreeDiskBytes,
+          };
+        }
+      } catch {
+        // Fall through to real filesystem check if override file disappears.
+      }
+    }
     try {
       const stats = statfsSync(this.#stateDir);
       const available = stats.bavail * stats.bsize;
       return {
         availableDiskBytes: available,
-        capacityBlocked: available < this.#minFreeDiskBytes,
+        capacityBlocked: available - additionalBytes < this.#minFreeDiskBytes,
       };
     } catch {
       return {
         availableDiskBytes: undefined,
         capacityBlocked: false,
       };
+    }
+  }
+
+  flushDeferredGapsIfSpaceAvailable(): void {
+    if (this.#pendingDeferredGaps.length === 0) {
+      return;
+    }
+    if (this.#checkAvailableDiskBytes().capacityBlocked) {
+      return;
+    }
+    try {
+      this.#inImmediateTransaction(() => {
+        for (const gap of this.#pendingDeferredGaps) {
+          if (gap.turnId !== undefined) {
+            this.#db
+              .prepare(
+                "UPDATE turns SET has_transcript_gap = 1 WHERE turn_id = ?",
+              )
+              .run(gap.turnId);
+            this.#enqueueTurnByIdInTx(gap.turnId, gap.observedAt);
+          }
+          this.#insertTranscriptEntryRowInTx({
+            sessionId: gap.sessionId,
+            ...(gap.turnId !== undefined ? { turnId: gap.turnId } : {}),
+            observedAt: gap.observedAt,
+            source: "star",
+            kind: "gap",
+            role: "gap",
+            byteLength: 0,
+            completeness: "missing_gap",
+            ...(gap.omittedBytes !== undefined
+              ? { omittedBytes: gap.omittedBytes }
+              : {}),
+            summary: gap.summary,
+          });
+          this.#insertMilestoneInTx({
+            sessionId: gap.sessionId,
+            ...(gap.turnId !== undefined ? { turnId: gap.turnId } : {}),
+            kind: "transcript.gap_detected",
+            observedAt: gap.observedAt,
+            completeness: "missing_gap",
+            summary: gap.summary,
+          });
+        }
+      });
+      this.#pendingDeferredGaps.length = 0;
+      this.#deferredGapTurnIds.clear();
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
     }
   }
 
@@ -723,6 +1172,7 @@ export class StarStorage {
         AND NOT EXISTS (SELECT 1 FROM transcript_entries WHERE blob_hash = transcript_blobs.blob_hash)
         AND NOT EXISTS (SELECT 1 FROM transcript_attachments WHERE blob_hash = transcript_blobs.blob_hash)
         AND NOT EXISTS (SELECT 1 FROM turns WHERE prompt_blob_hash = transcript_blobs.blob_hash OR result_blob_hash = transcript_blobs.blob_hash)
+        AND NOT EXISTS (SELECT 1 FROM outbox WHERE fact_kind = 'blob' AND fact_id = transcript_blobs.blob_hash)
     `);
     for (const hash of unique) {
       stmt.run(hash);
@@ -817,7 +1267,9 @@ export class StarStorage {
       ...(promptText !== undefined ? { promptText } : {}),
       ...(resultText !== undefined ? { resultText } : {}),
       ...(error !== undefined ? { error } : {}),
-      hasTranscriptGap: reqBool(row, "has_transcript_gap"),
+      hasTranscriptGap:
+        reqBool(row, "has_transcript_gap") ||
+        this.#deferredGapTurnIds.has(reqStr(row, "turn_id")),
       startedAt: reqStr(row, "started_at"),
       ...(endedAt !== undefined ? { endedAt } : {}),
     };
@@ -955,7 +1407,7 @@ export class StarStorage {
         options.errorCode ?? null,
       );
 
-    return {
+    const milestone: MilestoneEvent = {
       milestoneId,
       sessionId: options.sessionId,
       sequence,
@@ -983,6 +1435,18 @@ export class StarStorage {
         ? { errorCode: options.errorCode }
         : {}),
     };
+    const targetHubUrl = this.#getSessionHubUrlInTx(options.sessionId);
+    if (targetHubUrl !== undefined) {
+      this.#enqueueOutboxFactInTx({
+        targetHubUrl,
+        sessionId: options.sessionId,
+        factKind: "milestone",
+        factId: milestone.milestoneId,
+        payload: milestone,
+        createdAt: options.observedAt,
+      });
+    }
+    return milestone;
   }
 
   #insertTranscriptEntryRowInTx(options: {
@@ -1017,6 +1481,16 @@ export class StarStorage {
     );
     const sequence = reqNum(seqRow, "transcript_seq_counter");
     const entryId = makeId("ent");
+    const targetHubUrl = this.#getSessionHubUrlInTx(options.sessionId);
+
+    if (targetHubUrl !== undefined && options.blobHash !== undefined) {
+      this.#enqueueBlobInTx(
+        targetHubUrl,
+        options.blobHash,
+        options.observedAt,
+        options.sessionId,
+      );
+    }
 
     this.#db
       .prepare(
@@ -1026,7 +1500,7 @@ export class StarStorage {
           parent_tool_call_id, role, blob_hash, replaces_entry_ids_json,
           byte_length, completeness, omitted_bytes, summary, attachment_id,
           native_payload_json, extra_json, outbox_locked, hub_confirmed
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       )
       .run(
         entryId,
@@ -1058,7 +1532,85 @@ export class StarStorage {
         options.extraFields !== undefined
           ? JSON.stringify(options.extraFields)
           : null,
+        targetHubUrl !== undefined ? 1 : 0,
       );
+
+    if (targetHubUrl !== undefined) {
+      let attachment: TranscriptAttachmentRef | undefined;
+      if (options.attachmentId !== undefined) {
+        const attRaw = this.#db
+          .prepare(
+            "SELECT * FROM transcript_attachments WHERE attachment_id = ?",
+          )
+          .get(options.attachmentId);
+        if (attRaw !== undefined) {
+          attachment = this.#projectAttachmentRow(asPlainRow(attRaw));
+        }
+      }
+      const sanitizedExtra: Record<string, unknown> = {};
+      if (options.extraFields !== undefined) {
+        for (const [k, v] of Object.entries(options.extraFields)) {
+          if (k !== "__proto__" && k !== "constructor" && v !== undefined) {
+            sanitizedExtra[k] = v;
+          }
+        }
+      }
+      const outboxRecord: TranscriptRecord = {
+        ...sanitizedExtra,
+        entryId,
+        sessionId: options.sessionId,
+        sequence,
+        ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+        observedAt: options.observedAt,
+        source: options.source,
+        ...(options.harness !== undefined ? { harness: options.harness } : {}),
+        ...(options.harnessVersion !== undefined
+          ? { harnessVersion: options.harnessVersion }
+          : {}),
+        kind: options.kind,
+        ...(options.nativeType !== undefined
+          ? { nativeType: options.nativeType }
+          : {}),
+        ...(options.nativeItemId !== undefined
+          ? { nativeItemId: options.nativeItemId }
+          : {}),
+        ...(options.toolCallId !== undefined
+          ? { toolCallId: options.toolCallId }
+          : {}),
+        ...(options.parentToolCallId !== undefined
+          ? { parentToolCallId: options.parentToolCallId }
+          : {}),
+        role: options.role,
+        ...(options.blobHash !== undefined
+          ? { contentBlobHash: options.blobHash }
+          : {}),
+        ...(options.replacesEquivalentEntryIds !== undefined
+          ? {
+              replacesEquivalentEntryIds: [
+                ...options.replacesEquivalentEntryIds,
+              ],
+            }
+          : {}),
+        byteLength: options.byteLength,
+        completeness: options.completeness,
+        ...(options.omittedBytes !== undefined
+          ? { omittedBytes: options.omittedBytes }
+          : {}),
+        ...(options.summary !== undefined ? { summary: options.summary } : {}),
+        ...(attachment !== undefined ? { attachment } : {}),
+        ...(options.nativePayload !== undefined
+          ? { nativePayload: options.nativePayload }
+          : {}),
+      };
+      this.#enqueueOutboxFactInTx({
+        targetHubUrl,
+        sessionId: options.sessionId,
+        factKind: "transcript_entry",
+        factId: entryId,
+        payload: outboxRecord,
+        createdAt: options.observedAt,
+      });
+    }
 
     return entryId;
   }
@@ -1140,6 +1692,7 @@ export class StarStorage {
     readonly availableDiskBytes?: number | undefined;
     readonly requiredDiskBytes: number;
   } {
+    this.flushDeferredGapsIfSpaceAvailable();
     const disk = this.#checkAvailableDiskBytes();
     return {
       capacityBlocked: disk.capacityBlocked,
@@ -1287,6 +1840,7 @@ export class StarStorage {
         options.timestamp,
         options.timestamp,
       );
+    this.#enqueueSessionByIdInTx(options.sessionId, options.timestamp);
   }
 
   #insertAcceptedTurnInTx(options: {
@@ -1341,6 +1895,9 @@ export class StarStorage {
           options.timestamp,
         );
     }
+
+    this.#enqueueSessionByIdInTx(options.sessionId, options.timestamp);
+    this.#enqueueTurnByIdInTx(options.turnId, options.timestamp);
 
     this.#insertTranscriptEntryRowInTx({
       sessionId: options.sessionId,
@@ -1548,6 +2105,8 @@ export class StarStorage {
       const turnRow = asPlainRow(
         this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
       );
+      this.#enqueueSessionByIdInTx(input.sessionId, timestamp);
+      this.#enqueueTurnByIdInTx(turnId, timestamp);
       return {
         kind: "accepted",
         session: this.#projectSession(updatedSessionRow),
@@ -1715,6 +2274,8 @@ export class StarStorage {
           updatedAt,
           sessionId,
         );
+      this.#enqueueSessionByIdInTx(sessionId, updatedAt);
+      this.#enqueueTurnByIdInTx(turnId, updatedAt);
     });
   }
 
@@ -1744,217 +2305,346 @@ export class StarStorage {
     readonly entryId: string;
     readonly attachmentId?: string;
     readonly collapsed: boolean;
+    readonly degradedToGap: boolean;
   } {
-    return this.#inImmediateTransaction(() => {
-      const observedAt = input.observedAt ?? nowIso();
+    const observedAt = input.observedAt ?? nowIso();
+    const estimatedBytes = this.#estimateEntryPayloadBytes(input);
+    const shouldDegradeForCapacity =
+      input.kind !== "gap" &&
+      (estimatedBytes > 0 || input.attachment !== undefined) &&
+      this.#checkAvailableDiskBytes(estimatedBytes).capacityBlocked;
 
-      let blobHash: string | undefined;
-      let byteLength = 0;
+    if (shouldDegradeForCapacity) {
+      const gapEntryId = this.#recordCapacityGapOrDefer({
+        sessionId: input.sessionId,
+        ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+        observedAt,
+        ...(estimatedBytes > 0 ? { omittedBytes: estimatedBytes } : {}),
+        summary: `Transcript ${input.kind} omitted (${String(estimatedBytes)} bytes) due to insufficient disk space.`,
+      });
+      return {
+        entryId: gapEntryId,
+        collapsed: false,
+        degradedToGap: true,
+      };
+    }
 
-      if (input.attachment !== undefined) {
-        if (
-          input.attachment.delivery === "inline_bytes" &&
-          input.attachment.bytes !== undefined
-        ) {
-          blobHash = this.#insertBlobIfMissing(
-            input.attachment.bytes,
-            "binary",
-          );
-          byteLength = input.attachment.bytes.byteLength;
+    try {
+      return this.#inImmediateTransaction(() => {
+        let blobHash: string | undefined;
+        let byteLength = 0;
+
+        if (input.attachment !== undefined) {
+          if (
+            input.attachment.delivery === "inline_bytes" &&
+            input.attachment.bytes !== undefined
+          ) {
+            blobHash = this.#insertBlobIfMissing(
+              input.attachment.bytes,
+              "binary",
+            );
+            byteLength = input.attachment.bytes.byteLength;
+          }
+        } else if (input.contentBytes !== undefined) {
+          blobHash = this.#insertBlobIfMissing(input.contentBytes, "binary");
+          byteLength = input.contentBytes.byteLength;
+        } else if (input.contentText !== undefined) {
+          const buf = Buffer.from(input.contentText, "utf8");
+          blobHash = this.#insertBlobIfMissing(buf, "utf8");
+          byteLength = buf.byteLength;
         }
-      } else if (input.contentBytes !== undefined) {
-        blobHash = this.#insertBlobIfMissing(input.contentBytes, "binary");
-        byteLength = input.contentBytes.byteLength;
-      } else if (input.contentText !== undefined) {
-        const buf = Buffer.from(input.contentText, "utf8");
-        blobHash = this.#insertBlobIfMissing(buf, "utf8");
-        byteLength = buf.byteLength;
-      }
 
-      let attachmentId: string | undefined;
-      if (input.attachment !== undefined) {
-        attachmentId = input.attachment.attachmentId ?? makeId("att");
-        const attSha256 =
-          input.attachment.delivery === "inline_bytes" &&
-          input.attachment.bytes !== undefined
-            ? sha256Buffer(input.attachment.bytes)
-            : undefined;
-        this.#db
-          .prepare(
-            `INSERT INTO transcript_attachments (
-              attachment_id, session_id, turn_id, delivery, media_type, original_name,
-              byte_length, sha256, blob_hash, external_uri, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            attachmentId,
-            input.sessionId,
-            input.turnId ?? null,
-            input.attachment.delivery,
-            input.attachment.mediaType ?? null,
-            input.attachment.originalName ?? null,
-            input.attachment.delivery === "inline_bytes" ? byteLength : null,
-            attSha256 ?? null,
-            blobHash ?? null,
-            input.attachment.externalUri ?? null,
+        let attachmentId: string | undefined;
+        const targetHubUrl = this.#getSessionHubUrlInTx(input.sessionId);
+        if (targetHubUrl !== undefined && blobHash !== undefined) {
+          this.#enqueueBlobInTx(
+            targetHubUrl,
+            blobHash,
             observedAt,
+            input.sessionId,
           );
-      }
+        }
 
-      if (input.kind === "gap") {
-        if (input.turnId !== undefined) {
+        if (input.attachment !== undefined) {
+          attachmentId = input.attachment.attachmentId ?? makeId("att");
+          const attSha256 =
+            input.attachment.delivery === "inline_bytes" &&
+            input.attachment.bytes !== undefined
+              ? sha256Buffer(input.attachment.bytes)
+              : undefined;
+          const relativeExportPath =
+            input.attachment.relativeExportPath ??
+            (input.attachment.delivery === "inline_bytes"
+              ? buildRelativeExportPath(
+                  attachmentId,
+                  input.attachment.originalName,
+                  input.attachment.mediaType,
+                )
+              : undefined);
+          this.#db
+            .prepare(
+              `INSERT INTO transcript_attachments (
+                attachment_id, session_id, turn_id, delivery, media_type, original_name,
+                byte_length, sha256, relative_export_path, blob_hash, external_uri, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              attachmentId,
+              input.sessionId,
+              input.turnId ?? null,
+              input.attachment.delivery,
+              input.attachment.mediaType ?? null,
+              input.attachment.originalName ?? null,
+              input.attachment.delivery === "inline_bytes" ? byteLength : null,
+              attSha256 ?? null,
+              relativeExportPath ?? null,
+              blobHash ?? null,
+              input.attachment.externalUri ?? null,
+              observedAt,
+            );
+          if (targetHubUrl !== undefined) {
+            this.#enqueueAttachmentByIdInTx(
+              targetHubUrl,
+              attachmentId,
+              observedAt,
+            );
+          }
+        }
+
+        if (input.kind === "gap") {
+          if (input.turnId !== undefined) {
+            this.#db
+              .prepare(
+                "UPDATE turns SET has_transcript_gap = 1 WHERE turn_id = ?",
+              )
+              .run(input.turnId);
+            this.#enqueueTurnByIdInTx(input.turnId, observedAt);
+          }
+        }
+
+        let replacesEquivalentEntryIds: readonly string[] | undefined;
+        let mergedExtraFields: Readonly<Record<string, unknown>> | undefined =
+          input.extraFields;
+        let collapsed = false;
+
+        if (
+          input.role === "final" &&
+          input.nativeItemId !== undefined &&
+          input.turnId !== undefined &&
+          input.harness !== undefined &&
+          blobHash !== undefined
+        ) {
+          const groupRows = this.#db
+            .prepare(
+              `SELECT entry_id, sequence, observed_at, role, blob_hash, byte_length, outbox_locked, hub_confirmed
+               FROM transcript_entries
+               WHERE session_id = ? AND turn_id = ? AND harness = ? AND native_item_id = ? AND kind = ?
+               ORDER BY sequence ASC`,
+            )
+            .all(
+              input.sessionId,
+              input.turnId,
+              input.harness,
+              input.nativeItemId,
+              input.kind,
+            )
+            .map(asPlainRow);
+
+          const trailingDeltas: SqlRow[] = [];
+          for (let idx = groupRows.length - 1; idx >= 0; idx -= 1) {
+            const row = groupRows[idx]!;
+            if (reqStr(row, "role") !== "delta") {
+              break;
+            }
+            trailingDeltas.unshift(row);
+          }
+
+          if (trailingDeltas.length > 0) {
+            const deltaChunks: Uint8Array[] = [];
+            const deltaCandidates = trailingDeltas.map((row) => {
+              const deltaHash = optStr(row, "blob_hash");
+              const chunkBytes = this.#readBlobBytes(deltaHash);
+              if (chunkBytes !== undefined) {
+                deltaChunks.push(chunkBytes);
+              }
+              return {
+                entryId: reqStr(row, "entry_id"),
+                sequence: reqNum(row, "sequence"),
+                observedAt: reqStr(row, "observed_at"),
+                contentBlobHash: deltaHash ?? "",
+                lockedInOutboxOrHub:
+                  reqBool(row, "outbox_locked") ||
+                  reqBool(row, "hub_confirmed"),
+                byteLength: reqNum(row, "byte_length"),
+              };
+            });
+
+            const combinedDeltasBlobHash =
+              deltaChunks.length === trailingDeltas.length
+                ? sha256Buffer(Buffer.concat(deltaChunks))
+                : undefined;
+
+            const plan = planTranscriptFinalFold({
+              nativeItemId: input.nativeItemId,
+              finalBlobHash: blobHash,
+              combinedDeltasBlobHash,
+              deltas: deltaCandidates,
+            });
+
+            if (plan.action === "collapse_into_final") {
+              const deleteStmt = this.#db.prepare(
+                "DELETE FROM transcript_entries WHERE entry_id = ?",
+              );
+              const removedBlobHashes: string[] = [];
+              for (const row of trailingDeltas) {
+                deleteStmt.run(reqStr(row, "entry_id"));
+                const oldHash = optStr(row, "blob_hash");
+                if (oldHash !== undefined) {
+                  removedBlobHashes.push(oldHash);
+                }
+              }
+              this.#pruneUnreferencedBlobs(removedBlobHashes);
+              mergedExtraFields = {
+                ...input.extraFields,
+                starFoldMetadata: plan.metadata,
+              };
+              collapsed = true;
+            } else if (plan.action === "append_referencing_deltas") {
+              replacesEquivalentEntryIds = plan.replacesEquivalentEntryIds;
+              mergedExtraFields = {
+                ...input.extraFields,
+                starFoldMetadata: plan.metadata,
+              };
+            }
+          }
+        }
+
+        const entryId = this.#insertTranscriptEntryRowInTx({
+          sessionId: input.sessionId,
+          ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+          observedAt,
+          source: input.source,
+          ...(input.harness !== undefined ? { harness: input.harness } : {}),
+          ...(input.harnessVersion !== undefined
+            ? { harnessVersion: input.harnessVersion }
+            : {}),
+          kind: input.kind,
+          ...(input.nativeType !== undefined
+            ? { nativeType: input.nativeType }
+            : {}),
+          ...(input.nativeItemId !== undefined
+            ? { nativeItemId: input.nativeItemId }
+            : {}),
+          ...(input.toolCallId !== undefined
+            ? { toolCallId: input.toolCallId }
+            : {}),
+          ...(input.parentToolCallId !== undefined
+            ? { parentToolCallId: input.parentToolCallId }
+            : {}),
+          role: input.role,
+          ...(blobHash !== undefined ? { blobHash } : {}),
+          ...(replacesEquivalentEntryIds !== undefined
+            ? { replacesEquivalentEntryIds }
+            : {}),
+          byteLength,
+          completeness: input.completeness,
+          ...(input.omittedBytes !== undefined
+            ? { omittedBytes: input.omittedBytes }
+            : {}),
+          ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          ...(attachmentId !== undefined ? { attachmentId } : {}),
+          ...(input.nativePayload !== undefined
+            ? { nativePayload: input.nativePayload }
+            : {}),
+          ...(mergedExtraFields !== undefined
+            ? { extraFields: mergedExtraFields }
+            : {}),
+        });
+
+        return {
+          entryId,
+          ...(attachmentId !== undefined ? { attachmentId } : {}),
+          collapsed,
+          degradedToGap: false,
+        };
+      });
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+      const gapEntryId = this.#recordCapacityGapOrDefer({
+        sessionId: input.sessionId,
+        ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+        observedAt,
+        ...(estimatedBytes > 0 ? { omittedBytes: estimatedBytes } : {}),
+        summary: `Transcript ${input.kind} omitted after disk write failure.`,
+      });
+      return {
+        entryId: gapEntryId,
+        collapsed: false,
+        degradedToGap: true,
+      };
+    }
+  }
+
+  #estimateEntryPayloadBytes(input: AppendTranscriptEntryInput): number {
+    if (input.attachment !== undefined) {
+      return input.attachment.delivery === "inline_bytes" &&
+        input.attachment.bytes !== undefined
+        ? input.attachment.bytes.byteLength
+        : 0;
+    }
+    if (input.contentBytes !== undefined) {
+      return input.contentBytes.byteLength;
+    }
+    if (input.contentText !== undefined) {
+      return Buffer.byteLength(input.contentText, "utf8");
+    }
+    return 0;
+  }
+
+  #recordCapacityGapOrDefer(options: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly observedAt: string;
+    readonly omittedBytes?: number;
+    readonly summary: string;
+  }): string {
+    try {
+      return this.#inImmediateTransaction(() => {
+        if (options.turnId !== undefined) {
           this.#db
             .prepare(
               "UPDATE turns SET has_transcript_gap = 1 WHERE turn_id = ?",
             )
-            .run(input.turnId);
+            .run(options.turnId);
+          this.#enqueueTurnByIdInTx(options.turnId, options.observedAt);
         }
-      }
-
-      let replacesEquivalentEntryIds: readonly string[] | undefined;
-      let mergedExtraFields: Readonly<Record<string, unknown>> | undefined =
-        input.extraFields;
-      let collapsed = false;
-
-      if (
-        input.role === "final" &&
-        input.nativeItemId !== undefined &&
-        input.turnId !== undefined &&
-        input.harness !== undefined &&
-        blobHash !== undefined
-      ) {
-        const groupRows = this.#db
-          .prepare(
-            `SELECT entry_id, sequence, observed_at, role, blob_hash, byte_length, outbox_locked, hub_confirmed
-             FROM transcript_entries
-             WHERE session_id = ? AND turn_id = ? AND harness = ? AND native_item_id = ? AND kind = ?
-             ORDER BY sequence ASC`,
-          )
-          .all(
-            input.sessionId,
-            input.turnId,
-            input.harness,
-            input.nativeItemId,
-            input.kind,
-          )
-          .map(asPlainRow);
-
-        const trailingDeltas: SqlRow[] = [];
-        for (let idx = groupRows.length - 1; idx >= 0; idx -= 1) {
-          const row = groupRows[idx]!;
-          if (reqStr(row, "role") !== "delta") {
-            break;
-          }
-          trailingDeltas.unshift(row);
-        }
-
-        if (trailingDeltas.length > 0) {
-          const deltaChunks: Uint8Array[] = [];
-          const deltaCandidates = trailingDeltas.map((row) => {
-            const deltaHash = optStr(row, "blob_hash");
-            const chunkBytes = this.#readBlobBytes(deltaHash);
-            if (chunkBytes !== undefined) {
-              deltaChunks.push(chunkBytes);
-            }
-            return {
-              entryId: reqStr(row, "entry_id"),
-              sequence: reqNum(row, "sequence"),
-              observedAt: reqStr(row, "observed_at"),
-              contentBlobHash: deltaHash ?? "",
-              lockedInOutboxOrHub:
-                reqBool(row, "outbox_locked") || reqBool(row, "hub_confirmed"),
-              byteLength: reqNum(row, "byte_length"),
-            };
-          });
-
-          const combinedDeltasBlobHash =
-            deltaChunks.length === trailingDeltas.length
-              ? sha256Buffer(Buffer.concat(deltaChunks))
-              : undefined;
-
-          const plan = planTranscriptFinalFold({
-            nativeItemId: input.nativeItemId,
-            finalBlobHash: blobHash,
-            combinedDeltasBlobHash,
-            deltas: deltaCandidates,
-          });
-
-          if (plan.action === "collapse_into_final") {
-            const deleteStmt = this.#db.prepare(
-              "DELETE FROM transcript_entries WHERE entry_id = ?",
-            );
-            const removedBlobHashes: string[] = [];
-            for (const row of trailingDeltas) {
-              deleteStmt.run(reqStr(row, "entry_id"));
-              const oldHash = optStr(row, "blob_hash");
-              if (oldHash !== undefined) {
-                removedBlobHashes.push(oldHash);
-              }
-            }
-            this.#pruneUnreferencedBlobs(removedBlobHashes);
-            mergedExtraFields = {
-              ...input.extraFields,
-              starFoldMetadata: plan.metadata,
-            };
-            collapsed = true;
-          } else if (plan.action === "append_referencing_deltas") {
-            replacesEquivalentEntryIds = plan.replacesEquivalentEntryIds;
-            mergedExtraFields = {
-              ...input.extraFields,
-              starFoldMetadata: plan.metadata,
-            };
-          }
-        }
-      }
-
-      const entryId = this.#insertTranscriptEntryRowInTx({
-        sessionId: input.sessionId,
-        ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
-        observedAt,
-        source: input.source,
-        ...(input.harness !== undefined ? { harness: input.harness } : {}),
-        ...(input.harnessVersion !== undefined
-          ? { harnessVersion: input.harnessVersion }
-          : {}),
-        kind: input.kind,
-        ...(input.nativeType !== undefined
-          ? { nativeType: input.nativeType }
-          : {}),
-        ...(input.nativeItemId !== undefined
-          ? { nativeItemId: input.nativeItemId }
-          : {}),
-        ...(input.toolCallId !== undefined
-          ? { toolCallId: input.toolCallId }
-          : {}),
-        ...(input.parentToolCallId !== undefined
-          ? { parentToolCallId: input.parentToolCallId }
-          : {}),
-        role: input.role,
-        ...(blobHash !== undefined ? { blobHash } : {}),
-        ...(replacesEquivalentEntryIds !== undefined
-          ? { replacesEquivalentEntryIds }
-          : {}),
-        byteLength,
-        completeness: input.completeness,
-        ...(input.omittedBytes !== undefined
-          ? { omittedBytes: input.omittedBytes }
-          : {}),
-        ...(input.summary !== undefined ? { summary: input.summary } : {}),
-        ...(attachmentId !== undefined ? { attachmentId } : {}),
-        ...(input.nativePayload !== undefined
-          ? { nativePayload: input.nativePayload }
-          : {}),
-        ...(mergedExtraFields !== undefined
-          ? { extraFields: mergedExtraFields }
-          : {}),
+        return this.#insertTranscriptEntryRowInTx({
+          sessionId: options.sessionId,
+          ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+          observedAt: options.observedAt,
+          source: "star",
+          kind: "gap",
+          role: "gap",
+          byteLength: 0,
+          completeness: "missing_gap",
+          ...(options.omittedBytes !== undefined && options.omittedBytes > 0
+            ? { omittedBytes: options.omittedBytes }
+            : {}),
+          summary: options.summary,
+        });
       });
-
-      return {
-        entryId,
-        ...(attachmentId !== undefined ? { attachmentId } : {}),
-        collapsed,
-      };
-    });
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+      this.#pendingDeferredGaps.push(options);
+      if (options.turnId !== undefined) {
+        this.#deferredGapTurnIds.add(options.turnId);
+      }
+      return makeId("gap");
+    }
   }
 
   /** Test/sync helper for locking transcript entries when queued for Hub sync. */
@@ -2038,7 +2728,19 @@ export class StarStorage {
           )
           .get(input.sessionId, input.toolCallId),
       );
-      return this.#projectToolCall(row);
+      const projected = this.#projectToolCall(row);
+      const targetHubUrl = this.#getSessionHubUrlInTx(input.sessionId);
+      if (targetHubUrl !== undefined) {
+        this.#enqueueOutboxFactInTx({
+          targetHubUrl,
+          sessionId: input.sessionId,
+          factKind: "tool_call",
+          factId: projected.toolCallId,
+          payload: projected,
+          createdAt: input.endedAt ?? startedAt,
+        });
+      }
+      return projected;
     });
   }
 
@@ -2079,16 +2781,29 @@ export class StarStorage {
             : null,
         );
 
-      return {
+      const saved: UsageLedgerEntry = {
         ledgerId,
         nodeId: this.#nodeId,
         ...entry,
       };
+      const targetHubUrl = this.#getSessionHubUrlInTx(entry.sessionId);
+      if (targetHubUrl !== undefined) {
+        this.#enqueueOutboxFactInTx({
+          targetHubUrl,
+          sessionId: entry.sessionId,
+          factKind: "usage_ledger",
+          factId: saved.ledgerId,
+          payload: saved,
+          createdAt: entry.observedAt,
+        });
+      }
+      return saved;
     });
   }
 
   saveQuotaSnapshot(
     snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">,
+    options?: { readonly targetHubUrl?: string },
   ): QuotaSnapshot {
     return this.#inImmediateTransaction(() => {
       const snapshotId = makeId("qta");
@@ -2107,11 +2822,24 @@ export class StarStorage {
           snapshot.rateLimitError ?? null,
           JSON.stringify(snapshot.windows),
         );
-      return {
+      const saved: QuotaSnapshot = {
         snapshotId,
         nodeId: this.#nodeId,
         ...snapshot,
       };
+      if (
+        options?.targetHubUrl !== undefined &&
+        options.targetHubUrl.length > 0
+      ) {
+        this.#enqueueOutboxFactInTx({
+          targetHubUrl: options.targetHubUrl,
+          factKind: "quota_snapshot",
+          factId: saved.snapshotId,
+          payload: saved,
+          createdAt: snapshot.observedAt,
+        });
+      }
+      return saved;
     });
   }
 
@@ -2145,6 +2873,8 @@ export class StarStorage {
       const updated = asPlainRow(
         this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
       );
+      this.#enqueueSessionByIdInTx(sessionId, observedAt);
+      this.#enqueueTurnByIdInTx(turnId, observedAt);
       return this.#projectTurn(updated);
     });
   }
@@ -2186,11 +2916,36 @@ export class StarStorage {
 
       const endedAt = nowIso();
       let resultBlobHash: string | undefined;
+      let capacityGapDetected = false;
+      const resultBytes =
+        input.resultText !== undefined
+          ? Buffer.byteLength(input.resultText, "utf8")
+          : 0;
       if (input.resultText !== undefined) {
-        resultBlobHash = this.#insertBlobIfMissing(
-          Buffer.from(input.resultText, "utf8"),
-          "utf8",
-        );
+        if (
+          resultBytes > 0 &&
+          this.#checkAvailableDiskBytes(resultBytes).capacityBlocked
+        ) {
+          capacityGapDetected = true;
+          this.#insertTranscriptEntryRowInTx({
+            sessionId,
+            turnId: input.turnId,
+            observedAt: endedAt,
+            source: "star",
+            kind: "gap",
+            role: "gap",
+            byteLength: 0,
+            completeness: "missing_gap",
+            omittedBytes: resultBytes,
+            summary:
+              "Turn final result text omitted due to insufficient storage capacity.",
+          });
+        } else {
+          resultBlobHash = this.#insertBlobIfMissing(
+            Buffer.from(input.resultText, "utf8"),
+            "utf8",
+          );
+        }
       }
 
       this.#db
@@ -2217,7 +2972,7 @@ export class StarStorage {
           input.observedTarget?.nativeSessionId ?? null,
           resultBlobHash ?? null,
           input.error !== undefined ? JSON.stringify(input.error) : null,
-          input.hasTranscriptGap === true ? 1 : 0,
+          input.hasTranscriptGap === true || capacityGapDetected ? 1 : 0,
           endedAt,
           input.turnId,
         );
@@ -2275,6 +3030,8 @@ export class StarStorage {
           .prepare("SELECT * FROM sessions WHERE session_id = ?")
           .get(sessionId),
       );
+      this.#enqueueSessionByIdInTx(sessionId, endedAt);
+      this.#enqueueTurnByIdInTx(input.turnId, endedAt);
       return {
         turn: this.#projectTurn(updatedTurn),
         session: this.#projectSession(updatedSession),
@@ -2406,6 +3163,8 @@ export class StarStorage {
         const reloaded = asPlainRow(
           this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
         );
+        this.#enqueueSessionByIdInTx(sessionId, observedAt);
+        this.#enqueueTurnByIdInTx(turnId, observedAt);
         updated.push(this.#projectTurn(reloaded));
       }
 
@@ -2487,6 +3246,7 @@ export class StarStorage {
           .prepare("SELECT * FROM sessions WHERE session_id = ?")
           .get(sessionId),
       );
+      this.#enqueueSessionByIdInTx(sessionId, closedAt);
       return {
         kind: "closed",
         session: this.#projectSession(updatedRaw),
@@ -2544,6 +3304,7 @@ export class StarStorage {
             .prepare("SELECT * FROM sessions WHERE session_id = ?")
             .get(input.sessionId),
         );
+        this.#enqueueSessionByIdInTx(input.sessionId, observedAt);
         return {
           kind: "closed",
           session: this.#projectSession(refreshed),
@@ -2577,6 +3338,7 @@ export class StarStorage {
             )
             .run(observedAt, JSON.stringify(abortedError), unkTurnId);
           settledUnknownTurnIds.push(unkTurnId);
+          this.#enqueueTurnByIdInTx(unkTurnId, observedAt);
           turnMilestones.push(
             this.#insertMilestoneInTx({
               sessionId: input.sessionId,
@@ -2643,6 +3405,7 @@ export class StarStorage {
           .prepare("SELECT * FROM sessions WHERE session_id = ?")
           .get(input.sessionId),
       );
+      this.#enqueueSessionByIdInTx(input.sessionId, observedAt);
       return {
         kind: "closed",
         session: this.#projectSession(updatedRaw),
@@ -2708,34 +3471,67 @@ export class StarStorage {
         return undefined;
       }
       const existing = asPlainRow(existingRaw);
+      const nextHeadCommit =
+        patch.headCommit !== undefined
+          ? patch.headCommit
+          : (optStr(existing, "head_commit") ?? null);
+      const prevHeadCommit = optStr(existing, "head_commit") ?? null;
+      const prevDirtyJson = optStr(existing, "dirty_json") ?? null;
       const nextDirtyJson =
         patch.dirty === undefined
-          ? (optStr(existing, "dirty_json") ?? null)
+          ? prevDirtyJson
           : patch.dirty === null
             ? null
             : JSON.stringify(patch.dirty);
+      const prevKeepWorktree = reqNum(existing, "keep_worktree");
+      const nextKeepWorktree =
+        patch.keepWorktree === undefined
+          ? prevKeepWorktree
+          : patch.keepWorktree
+            ? 1
+            : 0;
+      const prevWorktreeRetained = reqNum(existing, "worktree_retained");
+      const nextWorktreeRetained =
+        patch.worktreeRetained === undefined
+          ? prevWorktreeRetained
+          : patch.worktreeRetained
+            ? 1
+            : 0;
+      const prevPreservedGitRef = optStr(existing, "preserved_git_ref") ?? null;
+      const nextPreservedGitRef =
+        patch.preservedGitRef !== undefined
+          ? patch.preservedGitRef
+          : prevPreservedGitRef;
+
+      if (
+        nextHeadCommit === prevHeadCommit &&
+        nextDirtyJson === prevDirtyJson &&
+        nextKeepWorktree === prevKeepWorktree &&
+        nextWorktreeRetained === prevWorktreeRetained &&
+        nextPreservedGitRef === prevPreservedGitRef
+      ) {
+        return this.#projectSession(existing);
+      }
+
+      const updatedAt = nowIso();
       this.#db
         .prepare(
           `UPDATE sessions SET
-            head_commit = COALESCE(?, head_commit),
+            head_commit = ?,
             dirty_json = ?,
-            keep_worktree = COALESCE(?, keep_worktree),
-            worktree_retained = COALESCE(?, worktree_retained),
-            preserved_git_ref = COALESCE(?, preserved_git_ref),
+            keep_worktree = ?,
+            worktree_retained = ?,
+            preserved_git_ref = ?,
             updated_at = ?
            WHERE session_id = ?`,
         )
         .run(
-          patch.headCommit ?? null,
+          nextHeadCommit,
           nextDirtyJson,
-          patch.keepWorktree === undefined ? null : patch.keepWorktree ? 1 : 0,
-          patch.worktreeRetained === undefined
-            ? null
-            : patch.worktreeRetained
-              ? 1
-              : 0,
-          patch.preservedGitRef ?? null,
-          nowIso(),
+          nextKeepWorktree,
+          nextWorktreeRetained,
+          nextPreservedGitRef,
+          updatedAt,
           sessionId,
         );
       const updated = asPlainRow(
@@ -2743,6 +3539,7 @@ export class StarStorage {
           .prepare("SELECT * FROM sessions WHERE session_id = ?")
           .get(sessionId),
       );
+      this.#enqueueSessionByIdInTx(sessionId, updatedAt);
       return this.#projectSession(updated);
     });
   }
@@ -2852,9 +3649,13 @@ export class StarStorage {
       )
       .all(sessionId)
       .map((row) => this.#projectTranscriptEntryIndex(asPlainRow(row)));
-    const transcriptGapsCount = transcriptEntries.filter(
-      (entry) => entry.kind === "gap" || entry.completeness === "missing_gap",
+    const deferredCount = this.#pendingDeferredGaps.filter(
+      (g) => g.sessionId === sessionId,
     ).length;
+    const transcriptGapsCount =
+      transcriptEntries.filter(
+        (entry) => entry.kind === "gap" || entry.completeness === "missing_gap",
+      ).length + deferredCount;
 
     return {
       session,
@@ -3121,6 +3922,7 @@ export class StarStorage {
     readonly outbox: DaemonDiagnostics["outbox"];
     readonly transcriptGapsCount: number;
   } {
+    this.flushDeferredGapsIfSpaceAvailable();
     let dbBytes = 0;
     try {
       dbBytes = statSync(this.#dbPath).size;
@@ -3144,10 +3946,43 @@ export class StarStorage {
     const outboxRow = asPlainRow(
       this.#db
         .prepare(
-          "SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(payload_json)), 0) AS bytes FROM outbox",
+          `SELECT
+            COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(o.payload_json) + COALESCE(b.byte_length, 0)), 0) AS bytes
+           FROM outbox o
+           LEFT JOIN transcript_blobs b
+             ON o.fact_kind = 'blob' AND b.blob_hash = o.fact_id`,
         )
         .get(),
     );
+    const syncRow = asPlainRow(
+      this.#db
+        .prepare(
+          `SELECT
+            COALESCE(SUM(acked_count), 0) AS acked_count,
+            MAX(last_sync_at) AS last_sync_at
+           FROM hub_sync_state`,
+        )
+        .get(),
+    );
+    const conflictRow = this.#db
+      .prepare(
+        "SELECT conflict_error FROM outbox WHERE conflict_error IS NOT NULL ORDER BY outbox_seq DESC LIMIT 1",
+      )
+      .get();
+    const errorStateRow = this.#db
+      .prepare(
+        "SELECT last_sync_error FROM hub_sync_state WHERE last_sync_error IS NOT NULL ORDER BY COALESCE(last_sync_at, '') DESC LIMIT 1",
+      )
+      .get();
+    const lastSyncError =
+      (conflictRow !== undefined
+        ? optStr(asPlainRow(conflictRow), "conflict_error")
+        : undefined) ??
+      (errorStateRow !== undefined
+        ? optStr(asPlainRow(errorStateRow), "last_sync_error")
+        : undefined);
+    const lastSyncAt = optStr(syncRow, "last_sync_at");
     const disk = this.#checkAvailableDiskBytes();
 
     return {
@@ -3162,9 +3997,686 @@ export class StarStorage {
       outbox: {
         pendingCount: reqNum(outboxRow, "cnt"),
         pendingBytes: reqNum(outboxRow, "bytes"),
-        ackedCount: 0,
+        ackedCount: reqNum(syncRow, "acked_count"),
+        ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
+        ...(lastSyncError !== undefined ? { lastSyncError } : {}),
       },
-      transcriptGapsCount: reqNum(gapRow, "cnt"),
+      transcriptGapsCount:
+        reqNum(gapRow, "cnt") + this.#pendingDeferredGaps.length,
+    };
+  }
+
+  listPendingHubUrls(): readonly string[] {
+    return this.#db
+      .prepare(
+        `SELECT target_hub_url
+         FROM outbox
+         WHERE conflict_error IS NULL
+         GROUP BY target_hub_url
+         ORDER BY MIN(outbox_seq) ASC`,
+      )
+      .all()
+      .map((row) => reqStr(asPlainRow(row), "target_hub_url"));
+  }
+
+  readPendingOutboxBatch(options: {
+    readonly targetHubUrl: string;
+    readonly maxItems?: number;
+    readonly maxBlobBytes?: number;
+    readonly catalog?: DaemonDiagnostics["harnesses"] extends readonly (infer _)[]
+      ? HubIngestBatchRequest["catalog"]
+      : never;
+    readonly diagnostics?: HubIngestBatchRequest["diagnostics"];
+    readonly extraQuotaSnapshots?: readonly QuotaSnapshot[];
+  }): OutboxBatchPayload | undefined {
+    const maxItems = options.maxItems ?? 200;
+    const maxBlobBytes = options.maxBlobBytes ?? 4 * 1024 * 1024;
+    const rows = this.#db
+      .prepare(
+        `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
+         FROM outbox
+         WHERE target_hub_url = ? AND conflict_error IS NULL
+         ORDER BY outbox_seq ASC
+         LIMIT ?`,
+      )
+      .all(options.targetHubUrl, maxItems + 64)
+      .map((raw): OutboxQueuedEntry => {
+        const plain = asPlainRow(raw);
+        const sessionId = optStr(plain, "session_id");
+        return {
+          outboxSeq: reqNum(plain, "outbox_seq"),
+          targetHubUrl: reqStr(plain, "target_hub_url"),
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          factKind: reqStr(plain, "fact_kind") as HubIngestFactKind,
+          factId: reqStr(plain, "fact_id"),
+          factHash: reqStr(plain, "fact_hash"),
+          payloadJson: reqStr(plain, "payload_json"),
+          createdAt: reqStr(plain, "created_at"),
+        };
+      });
+
+    if (
+      rows.length === 0 &&
+      options.catalog === undefined &&
+      options.diagnostics === undefined &&
+      (options.extraQuotaSnapshots?.length ?? 0) === 0
+    ) {
+      return undefined;
+    }
+
+    const blobs: HubIngestBlob[] = [];
+    const attachments: HubIngestAttachment[] = [];
+    const sessions: HubIngestBatchRequest["sessions"][number][] = [];
+    const turns: HubIngestBatchRequest["turns"][number][] = [];
+    const transcriptEntries: HubIngestBatchRequest["transcriptEntries"][number][] =
+      [];
+    const toolCalls: HubIngestBatchRequest["toolCalls"][number][] = [];
+    const milestones: HubIngestBatchRequest["milestones"][number][] = [];
+    const usageLedger: HubIngestBatchRequest["usageLedger"][number][] = [];
+    const quotaSnapshots: QuotaSnapshot[] = [];
+    const seenQuotaIds = new Set<string>();
+
+    const sentRows: OutboxQueuedEntry[] = [];
+    const sentSeqsByFactKey = new Map<string, number[]>();
+    const includedBlobs = new Set<string>();
+    const includedAttachments = new Set<string>();
+    let accumulatedBlobBytes = 0;
+
+    const recordSent = (row: OutboxQueuedEntry): void => {
+      sentRows.push(row);
+      const key = makeOutboxFactKey(row.factKind, row.factId);
+      const list = sentSeqsByFactKey.get(key) ?? [];
+      list.push(row.outboxSeq);
+      sentSeqsByFactKey.set(key, list);
+    };
+
+    const hasPendingUnincludedBlob = (blobHash: string): boolean => {
+      if (includedBlobs.has(blobHash)) {
+        return false;
+      }
+      const acked = this.#db
+        .prepare(
+          "SELECT 1 FROM hub_acked_blobs WHERE target_hub_url = ? AND blob_hash = ?",
+        )
+        .get(options.targetHubUrl, blobHash);
+      if (acked !== undefined) {
+        return false;
+      }
+      return (
+        this.#db
+          .prepare(
+            "SELECT 1 FROM outbox WHERE target_hub_url = ? AND fact_kind = 'blob' AND fact_id = ? AND conflict_error IS NULL LIMIT 1",
+          )
+          .get(options.targetHubUrl, blobHash) !== undefined
+      );
+    };
+
+    const hasPendingUnincludedAttachment = (attachmentId: string): boolean => {
+      if (includedAttachments.has(attachmentId)) {
+        return false;
+      }
+      return (
+        this.#db
+          .prepare(
+            "SELECT 1 FROM outbox WHERE target_hub_url = ? AND fact_kind = 'attachment' AND fact_id = ? AND conflict_error IS NULL LIMIT 1",
+          )
+          .get(options.targetHubUrl, attachmentId) !== undefined
+      );
+    };
+
+    for (const row of rows) {
+      if (sentRows.length >= maxItems) {
+        break;
+      }
+
+      if (row.factKind === "blob") {
+        const ref = outboxBlobRefSchema.parse(JSON.parse(row.payloadJson));
+        if (
+          blobs.length > 0 &&
+          accumulatedBlobBytes + ref.byteLength > maxBlobBytes
+        ) {
+          break;
+        }
+        const bytes = this.#readBlobBytes(ref.blobHash);
+        if (bytes === undefined) {
+          continue;
+        }
+        blobs.push({
+          blobHash: ref.blobHash,
+          byteLength: bytes.byteLength,
+          encoding: "base64",
+          contentBase64:
+            bytes.byteLength === 0 ? "" : Buffer.from(bytes).toString("base64"),
+        });
+        includedBlobs.add(ref.blobHash);
+        accumulatedBlobBytes += bytes.byteLength;
+        recordSent(row);
+        continue;
+      }
+
+      if (row.factKind === "attachment") {
+        const attachment = hubIngestAttachmentSchema.parse(
+          JSON.parse(row.payloadJson),
+        );
+        if (
+          attachment.delivery === "inline_bytes" &&
+          attachment.blobHash !== undefined &&
+          hasPendingUnincludedBlob(attachment.blobHash)
+        ) {
+          break;
+        }
+        attachments.push(attachment);
+        includedAttachments.add(attachment.attachmentId);
+        recordSent(row);
+        continue;
+      }
+
+      if (row.factKind === "session") {
+        sessions.push({
+          factHash: row.factHash,
+          session: agentSessionSchema.parse(JSON.parse(row.payloadJson)),
+        });
+        recordSent(row);
+        continue;
+      }
+
+      if (row.factKind === "turn") {
+        const parsed = outboxTurnPayloadSchema.parse(
+          JSON.parse(row.payloadJson),
+        );
+        const turn = turnSchema.parse(parsed.turn);
+        const observedTarget =
+          parsed.observedTarget !== undefined
+            ? observedTargetSchema.parse(parsed.observedTarget)
+            : undefined;
+        turns.push({
+          factHash: row.factHash,
+          turn,
+          ...(observedTarget !== undefined ? { observedTarget } : {}),
+        });
+        recordSent(row);
+        continue;
+      }
+
+      if (row.factKind === "transcript_entry") {
+        const entry = transcriptRecordSchema.parse(JSON.parse(row.payloadJson));
+        if (
+          entry.contentBlobHash !== undefined &&
+          hasPendingUnincludedBlob(entry.contentBlobHash)
+        ) {
+          break;
+        }
+        if (
+          entry.attachment !== undefined &&
+          hasPendingUnincludedAttachment(entry.attachment.attachmentId)
+        ) {
+          break;
+        }
+        transcriptEntries.push({
+          factHash: row.factHash,
+          entry,
+        });
+        recordSent(row);
+        continue;
+      }
+
+      if (row.factKind === "tool_call") {
+        toolCalls.push({
+          factHash: row.factHash,
+          toolCall: toolCallSchema.parse(JSON.parse(row.payloadJson)),
+        });
+        recordSent(row);
+        continue;
+      }
+
+      if (row.factKind === "milestone") {
+        milestones.push({
+          factHash: row.factHash,
+          milestone: milestoneEventSchema.parse(JSON.parse(row.payloadJson)),
+        });
+        recordSent(row);
+        continue;
+      }
+
+      if (row.factKind === "usage_ledger") {
+        usageLedger.push({
+          factHash: row.factHash,
+          entry: usageLedgerEntrySchema.parse(JSON.parse(row.payloadJson)),
+        });
+        recordSent(row);
+        continue;
+      }
+
+      if (row.factKind === "quota_snapshot") {
+        const snap = quotaSnapshotSchema.parse(JSON.parse(row.payloadJson));
+        if (!seenQuotaIds.has(snap.snapshotId)) {
+          seenQuotaIds.add(snap.snapshotId);
+          quotaSnapshots.push(snap);
+        }
+        recordSent(row);
+      }
+    }
+
+    if (options.extraQuotaSnapshots !== undefined) {
+      for (const snap of options.extraQuotaSnapshots) {
+        if (!seenQuotaIds.has(snap.snapshotId)) {
+          seenQuotaIds.add(snap.snapshotId);
+          quotaSnapshots.push(snap);
+        }
+      }
+    }
+
+    if (
+      sentRows.length === 0 &&
+      options.catalog === undefined &&
+      options.diagnostics === undefined &&
+      quotaSnapshots.length === 0
+    ) {
+      return undefined;
+    }
+
+    const request: HubIngestBatchRequest = {
+      nodeId: this.#nodeId,
+      sentAt: nowIso(),
+      blobs,
+      attachments,
+      sessions,
+      turns,
+      transcriptEntries,
+      toolCalls,
+      milestones,
+      usageLedger,
+      quotaSnapshots,
+      ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
+      ...(options.diagnostics !== undefined
+        ? { diagnostics: options.diagnostics }
+        : {}),
+    };
+
+    return {
+      targetHubUrl: options.targetHubUrl,
+      request,
+      sentSeqsByFactKey,
+      sentRows,
+    };
+  }
+
+  applyHubBatchAck(options: {
+    readonly targetHubUrl: string;
+    readonly sentRows: readonly OutboxQueuedEntry[];
+    readonly ack: HubIngestBatchAck;
+    readonly syncedAt: string;
+  }): {
+    readonly deletedCount: number;
+    readonly unconfirmedCount: number;
+    readonly requeuedCount: number;
+  } {
+    const result = this.#inImmediateTransaction(() => {
+      const ackedKeys = new Set(
+        options.ack.acked.map((item) =>
+          makeOutboxFactKey(item.factKind, item.factId),
+        ),
+      );
+      const blockedKeys = new Set([
+        ...options.ack.unconfirmed.map((item) =>
+          makeOutboxFactKey(item.factKind, item.factId),
+        ),
+        ...options.ack.conflicts.map((item) =>
+          makeOutboxFactKey(item.factKind, item.factId),
+        ),
+      ]);
+
+      const deleteStmt = this.#db.prepare(
+        "DELETE FROM outbox WHERE outbox_seq = ?",
+      );
+      const recordBlobStmt = this.#db.prepare(
+        "INSERT OR IGNORE INTO hub_acked_blobs (target_hub_url, blob_hash, acked_at) VALUES (?, ?, ?)",
+      );
+      const confirmEntryStmt = this.#db.prepare(
+        "UPDATE transcript_entries SET hub_confirmed = 1 WHERE entry_id = ?",
+      );
+
+      let deletedCount = 0;
+      for (const row of options.sentRows) {
+        const key = makeOutboxFactKey(row.factKind, row.factId);
+        if (!ackedKeys.has(key) || blockedKeys.has(key)) {
+          continue;
+        }
+        const res = deleteStmt.run(row.outboxSeq);
+        if (res.changes > 0) {
+          deletedCount += 1;
+        }
+        if (row.factKind === "blob") {
+          recordBlobStmt.run(
+            options.targetHubUrl,
+            row.factId,
+            options.syncedAt,
+          );
+        } else if (row.factKind === "transcript_entry") {
+          confirmEntryStmt.run(row.factId);
+        }
+      }
+
+      let requeuedCount = 0;
+      if (options.ack.unconfirmed.length > 0) {
+        requeuedCount = this.#requeueMissingDependenciesInTx(
+          options.targetHubUrl,
+          options.ack.unconfirmed,
+          options.syncedAt,
+        );
+      }
+
+      const nextError =
+        options.ack.unconfirmed.length > 0
+          ? `Unconfirmed facts waiting for blobs/attachments (${options.ack.unconfirmed.map((u) => `${u.factKind}:${u.factId}`).join(", ")})`
+          : null;
+
+      this.#db
+        .prepare(
+          `INSERT INTO hub_sync_state (target_hub_url, acked_count, last_sync_at, last_sync_error)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(target_hub_url) DO UPDATE SET
+             acked_count = hub_sync_state.acked_count + excluded.acked_count,
+             last_sync_at = excluded.last_sync_at,
+             last_sync_error = excluded.last_sync_error`,
+        )
+        .run(options.targetHubUrl, deletedCount, options.syncedAt, nextError);
+
+      return {
+        deletedCount,
+        unconfirmedCount: options.ack.unconfirmed.length,
+        requeuedCount,
+      };
+    });
+
+    if (result.deletedCount > 0) {
+      this.#reclaimFreedDatabasePagesBestEffort();
+    }
+    return result;
+  }
+
+  #requeueMissingDependenciesInTx(
+    targetHubUrl: string,
+    unconfirmed: HubIngestBatchAck["unconfirmed"],
+    createdAt: string,
+  ): number {
+    let requeuedCount = 0;
+    const findOutboxRow = this.#db.prepare(
+      "SELECT session_id, payload_json FROM outbox WHERE target_hub_url = ? AND fact_kind = ? AND fact_id = ? LIMIT 1",
+    );
+    const hasConflict = this.#db.prepare(
+      "SELECT conflict_error FROM outbox WHERE target_hub_url = ? AND fact_kind = ? AND fact_id = ? AND conflict_error IS NOT NULL LIMIT 1",
+    );
+    const markDepConflict = this.#db.prepare(
+      "UPDATE outbox SET conflict_error = ? WHERE target_hub_url = ? AND fact_kind = ? AND fact_id = ?",
+    );
+    const deleteAckedBlob = this.#db.prepare(
+      "DELETE FROM hub_acked_blobs WHERE target_hub_url = ? AND blob_hash = ?",
+    );
+
+    for (const item of unconfirmed) {
+      const raw = findOutboxRow.get(targetHubUrl, item.factKind, item.factId);
+      if (raw === undefined) {
+        continue;
+      }
+      const plain = asPlainRow(raw);
+      const sessionId = optStr(plain, "session_id");
+      const payloadJson = reqStr(plain, "payload_json");
+
+      const requeueBlobHash = (blobHash: string): boolean => {
+        const conflictRow = hasConflict.get(targetHubUrl, "blob", blobHash);
+        if (conflictRow !== undefined) {
+          markDepConflict.run(
+            `Dependency blob '${blobHash}' has a permanent conflict on Hub.`,
+            targetHubUrl,
+            item.factKind,
+            item.factId,
+          );
+          return false;
+        }
+        const ackedDeleted = deleteAckedBlob.run(targetHubUrl, blobHash);
+        const existingPendingBlob = findOutboxRow.get(
+          targetHubUrl,
+          "blob",
+          blobHash,
+        );
+        if (ackedDeleted.changes > 0 || existingPendingBlob === undefined) {
+          requeuedCount += 1;
+        }
+        this.#enqueueBlobInTx(
+          targetHubUrl,
+          blobHash,
+          createdAt,
+          sessionId,
+          true,
+        );
+        return true;
+      };
+
+      if (item.factKind === "attachment") {
+        const att = hubIngestAttachmentSchema.parse(JSON.parse(payloadJson));
+        if (att.delivery === "inline_bytes" && att.blobHash !== undefined) {
+          requeueBlobHash(att.blobHash);
+        }
+        continue;
+      }
+
+      if (item.factKind === "transcript_entry") {
+        const entry = transcriptRecordSchema.parse(JSON.parse(payloadJson));
+        if (entry.contentBlobHash !== undefined) {
+          requeueBlobHash(entry.contentBlobHash);
+        }
+        if (entry.attachment !== undefined) {
+          const attConflict = hasConflict.get(
+            targetHubUrl,
+            "attachment",
+            entry.attachment.attachmentId,
+          );
+          if (attConflict !== undefined) {
+            markDepConflict.run(
+              `Dependency attachment '${entry.attachment.attachmentId}' has a permanent conflict on Hub.`,
+              targetHubUrl,
+              item.factKind,
+              item.factId,
+            );
+            continue;
+          }
+          const attInOutbox = findOutboxRow.get(
+            targetHubUrl,
+            "attachment",
+            entry.attachment.attachmentId,
+          );
+          if (attInOutbox === undefined) {
+            requeuedCount += 1;
+            this.#enqueueAttachmentByIdInTx(
+              targetHubUrl,
+              entry.attachment.attachmentId,
+              createdAt,
+            );
+          }
+          if (entry.attachment.delivery === "inline_bytes") {
+            const attRow = this.#db
+              .prepare(
+                "SELECT blob_hash FROM transcript_attachments WHERE attachment_id = ?",
+              )
+              .get(entry.attachment.attachmentId);
+            const attBlobHash =
+              attRow !== undefined
+                ? optStr(asPlainRow(attRow), "blob_hash")
+                : undefined;
+            if (attBlobHash !== undefined) {
+              requeueBlobHash(attBlobHash);
+            }
+          }
+        }
+      }
+    }
+    return requeuedCount;
+  }
+
+  recordHubBatchConflicts(options: {
+    readonly targetHubUrl: string;
+    readonly sentRows: readonly OutboxQueuedEntry[];
+    readonly conflicts: HubIngestBatchAck["conflicts"];
+    readonly errorMessage: string;
+    readonly syncedAt: string;
+  }): number {
+    return this.#inImmediateTransaction(() => {
+      const updateConflict = this.#db.prepare(
+        "UPDATE outbox SET conflict_error = ? WHERE outbox_seq = ?",
+      );
+      let marked = 0;
+      for (const conflict of options.conflicts) {
+        const msg = `Hub 409 conflict on ${conflict.factKind} '${conflict.factId}' (existing=${conflict.existingFactHash}, incoming=${conflict.incomingFactHash})`;
+        const exactMatches = options.sentRows.filter(
+          (row) =>
+            row.factKind === conflict.factKind &&
+            row.factId === conflict.factId &&
+            row.factHash === conflict.incomingFactHash,
+        );
+        const matches =
+          exactMatches.length > 0
+            ? exactMatches
+            : options.sentRows.filter(
+                (row) =>
+                  row.factKind === conflict.factKind &&
+                  row.factId === conflict.factId,
+              );
+        for (const row of matches) {
+          const res = updateConflict.run(msg, row.outboxSeq);
+          if (res.changes > 0) {
+            marked += 1;
+          }
+        }
+      }
+
+      this.#db
+        .prepare(
+          `INSERT INTO hub_sync_state (target_hub_url, acked_count, last_sync_at, last_sync_error)
+           VALUES (?, 0, ?, ?)
+           ON CONFLICT(target_hub_url) DO UPDATE SET
+             last_sync_at = excluded.last_sync_at,
+             last_sync_error = excluded.last_sync_error`,
+        )
+        .run(options.targetHubUrl, options.syncedAt, options.errorMessage);
+      return marked;
+    });
+  }
+
+  recordHubSyncError(targetHubUrl: string, errorMessage: string): void {
+    this.#inImmediateTransaction(() => {
+      this.#db
+        .prepare(
+          `INSERT INTO hub_sync_state (target_hub_url, acked_count, last_sync_at, last_sync_error)
+           VALUES (?, 0, NULL, ?)
+           ON CONFLICT(target_hub_url) DO UPDATE SET
+             last_sync_error = excluded.last_sync_error`,
+        )
+        .run(targetHubUrl, errorMessage);
+    });
+  }
+
+  recordHubTelemetrySynced(targetHubUrl: string, syncedAt: string): void {
+    this.#inImmediateTransaction(() => {
+      this.#db
+        .prepare(
+          `INSERT INTO hub_sync_state (target_hub_url, acked_count, last_sync_at, last_sync_error)
+           VALUES (?, 0, ?, NULL)
+           ON CONFLICT(target_hub_url) DO UPDATE SET
+             last_sync_at = excluded.last_sync_at,
+             last_sync_error = NULL`,
+        )
+        .run(targetHubUrl, syncedAt);
+    });
+  }
+
+  #reclaimFreedDatabasePagesBestEffort(): void {
+    try {
+      this.#db.exec("PRAGMA incremental_vacuum(64)");
+      this.#db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // Best-effort space reclamation; never fail sync acknowledgement.
+    }
+  }
+
+  isTranscriptEntryHubConfirmed(entryId: string): boolean {
+    const raw = this.#db
+      .prepare(
+        "SELECT hub_confirmed FROM transcript_entries WHERE entry_id = ?",
+      )
+      .get(entryId);
+    if (raw === undefined) {
+      return false;
+    }
+    return reqBool(asPlainRow(raw), "hub_confirmed");
+  }
+
+  getSessionArchiveSyncStatus(
+    sessionId: string,
+    activeHubError?: string,
+  ): SessionArchiveSyncStatus {
+    const session = this.getSession(sessionId);
+    if (session === undefined || session.archiveMode === "local_only") {
+      return {
+        archiveMode: "local_only",
+        state: "local_only",
+        pendingCount: 0,
+        pendingBytes: 0,
+      };
+    }
+
+    const outboxRow = asPlainRow(
+      this.#db
+        .prepare(
+          `SELECT
+            COUNT(*) AS cnt,
+            COALESCE(SUM(LENGTH(o.payload_json) + COALESCE(b.byte_length, 0)), 0) AS bytes
+           FROM outbox o
+           LEFT JOIN transcript_blobs b
+             ON o.fact_kind = 'blob' AND b.blob_hash = o.fact_id
+           WHERE o.session_id = ?`,
+        )
+        .get(sessionId),
+    );
+    const pendingCount = reqNum(outboxRow, "cnt");
+    const pendingBytes = reqNum(outboxRow, "bytes");
+
+    const sessionConflictRaw = this.#db
+      .prepare(
+        "SELECT conflict_error FROM outbox WHERE session_id = ? AND conflict_error IS NOT NULL ORDER BY outbox_seq DESC LIMIT 1",
+      )
+      .get(sessionId);
+    const sessionConflict =
+      sessionConflictRaw !== undefined
+        ? optStr(asPlainRow(sessionConflictRaw), "conflict_error")
+        : undefined;
+
+    let lastSyncAt: string | undefined;
+    let hubError: string | undefined;
+    if (session.archiveHubUrl !== undefined) {
+      const stateRaw = this.#db
+        .prepare(
+          "SELECT last_sync_at, last_sync_error FROM hub_sync_state WHERE target_hub_url = ?",
+        )
+        .get(session.archiveHubUrl);
+      if (stateRaw !== undefined) {
+        const plain = asPlainRow(stateRaw);
+        lastSyncAt = optStr(plain, "last_sync_at");
+        hubError = optStr(plain, "last_sync_error");
+      }
+    }
+
+    const lastSyncError = sessionConflict ?? hubError ?? activeHubError;
+    return {
+      archiveMode: "hub",
+      ...(session.archiveHubUrl !== undefined
+        ? { archiveHubUrl: session.archiveHubUrl }
+        : {}),
+      state: pendingCount > 0 ? "pending" : "confirmed",
+      pendingCount,
+      pendingBytes,
+      ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
+      ...(lastSyncError !== undefined ? { lastSyncError } : {}),
     };
   }
 
@@ -3236,6 +4748,7 @@ export class StarStorage {
     const originalName = optStr(row, "original_name");
     const byteLength = optNum(row, "byte_length");
     const sha256 = optStr(row, "sha256");
+    const relativeExportPath = optStr(row, "relative_export_path");
     const externalUri = optStr(row, "external_uri");
     return {
       attachmentId: reqStr(row, "attachment_id"),
@@ -3244,6 +4757,7 @@ export class StarStorage {
       ...(originalName !== undefined ? { originalName } : {}),
       ...(byteLength !== undefined ? { byteLength } : {}),
       ...(sha256 !== undefined ? { sha256 } : {}),
+      ...(relativeExportPath !== undefined ? { relativeExportPath } : {}),
       ...(externalUri !== undefined ? { externalUri } : {}),
     };
   }

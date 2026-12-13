@@ -1,0 +1,2077 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import type { HubApi } from "@star/api/rpc";
+import type {
+  HubDiagnostics,
+  HubNodeDetailResponse,
+  HubSessionDetailResponse,
+  TranscriptRecord,
+} from "@star/protocol";
+import { hc } from "hono/client";
+
+import { resolveStarPaths } from "../../src/shared/paths.ts";
+import {
+  runSourceCliCommand,
+  withIsolatedTestEnv,
+} from "../support/test-harness.ts";
+
+const INGEST_TOKEN_A = "t07-ingest-token-a";
+const READ_TOKEN_A = "t07-read-token-a";
+const READ_TOKEN_B = "t07-read-token-b";
+
+function sha256Bytes(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function parseStructuredData<T>(stdout: string): {
+  readonly data: T;
+} {
+  return JSON.parse(stdout) as { readonly data: T };
+}
+
+async function waitFor<T>(
+  check: () => Promise<T | undefined>,
+  timeoutMs = 15_000,
+  label = "condition",
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const value = await check();
+      if (value !== undefined) {
+        return value;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  const detail =
+    lastError instanceof Error
+      ? lastError.message
+      : typeof lastError === "string"
+        ? lastError
+        : lastError !== undefined
+          ? JSON.stringify(lastError)
+          : undefined;
+  throw new Error(
+    `Timed out after ${String(timeoutMs)}ms waiting for ${label}${detail !== undefined ? `: ${detail}` : ""}`,
+  );
+}
+
+async function waitForExit(
+  child: ChildProcess,
+  timeoutMs = 10_000,
+): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new Error(`Timed out waiting for process ${String(child.pid)} to exit`),
+      );
+    }, timeoutMs);
+    child.once("close", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+async function startBuiltHubServer(options: {
+  readonly dbPath: string;
+  readonly ingestToken: string;
+  readonly readToken: string;
+}): Promise<{
+  readonly baseUrl: string;
+  readonly stop: () => Promise<void>;
+}> {
+  const entry = fileURLToPath(import.meta.resolve("@star/api/server"));
+  const server = spawn(
+    process.execPath,
+    ["--disable-warning=ExperimentalWarning", entry],
+    {
+      env: {
+        ...process.env,
+        PORT: "0",
+        HOST: "127.0.0.1",
+        STAR_HUB_DB_PATH: options.dbPath,
+        STAR_HUB_INGEST_TOKEN: options.ingestToken,
+        STAR_HUB_READ_TOKEN: options.readToken,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  let stderrBuf = "";
+  server.stderr?.setEncoding("utf8");
+  server.stderr?.on("data", (chunk: string) => {
+    stderrBuf += chunk;
+  });
+
+  try {
+    const baseUrl = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Hub startup timeout. stderr=${stderrBuf}`));
+      }, 15_000);
+      if (server.stdout === null) {
+        clearTimeout(timer);
+        reject(new Error("Missing stdout on Hub child process"));
+        return;
+      }
+      const rl = createInterface({ input: server.stdout });
+      rl.on("line", (line) => {
+        const match = /Hub API listening on (https?:\/\/[^\s]+)/u.exec(line);
+        if (match?.[1] !== undefined) {
+          clearTimeout(timer);
+          rl.close();
+          resolve(match[1]);
+        }
+      });
+      server.once("exit", (code, signal) => {
+        clearTimeout(timer);
+        reject(
+          new Error(
+            `Hub exited prematurely (code=${String(code)}, signal=${String(signal)}): ${stderrBuf}`,
+          ),
+        );
+      });
+    });
+
+    return {
+      baseUrl,
+      stop: async () => {
+        if (server.exitCode === null && server.signalCode === null) {
+          server.kill("SIGTERM");
+          await waitForExit(server).catch(() => {
+            server.kill("SIGKILL");
+          });
+        }
+      },
+    };
+  } catch (error) {
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill("SIGKILL");
+    }
+    throw error;
+  }
+}
+
+type ProxyMode =
+  | "normal"
+  | "down"
+  | "401"
+  | "403"
+  | "500"
+  | "malformed_200"
+  | "drop_ack_after_hub_persist";
+
+async function startFaultProxy(targetBaseUrl: string): Promise<{
+  readonly proxyUrl: string;
+  setMode: (next: ProxyMode) => void;
+  getSeenModes: () => readonly ProxyMode[];
+  getBatchRequestCount: () => number;
+  stop: () => Promise<void>;
+}> {
+  let mode: ProxyMode = "normal";
+  const seenModes: ProxyMode[] = [];
+  let batchRequestCount = 0;
+
+  const target = new URL(targetBaseUrl);
+  const server = http.createServer((req, res) => {
+    const currentMode = mode;
+    seenModes.push(currentMode);
+    if (req.url === "/api/v1/ingest/batch") {
+      batchRequestCount += 1;
+    }
+
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      if (currentMode === "down") {
+        req.socket.destroy();
+        return;
+      }
+      if (currentMode === "401") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "UNAUTHORIZED", message: "Bad token" }));
+        return;
+      }
+      if (currentMode === "403") {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "FORBIDDEN", message: "Scope denied" }));
+        return;
+      }
+      if (currentMode === "500") {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("Transient server failure");
+        return;
+      }
+      if (currentMode === "malformed_200") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ broken: true }));
+        return;
+      }
+
+      const upstreamReq = http.request(
+        {
+          hostname: target.hostname,
+          port: Number(target.port),
+          path: req.url,
+          method: req.method,
+          headers: req.headers,
+        },
+        (upstreamRes) => {
+          const outChunks: Buffer[] = [];
+          upstreamRes.on("data", (c: Buffer) => outChunks.push(c));
+          upstreamRes.on("end", () => {
+            if (currentMode === "drop_ack_after_hub_persist") {
+              // Real Hub committed the batch; drop client socket before ACK reaches daemon!
+              req.socket.destroy();
+              return;
+            }
+            res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+            res.end(Buffer.concat(outChunks));
+          });
+        },
+      );
+      upstreamReq.on("error", () => {
+        if (!res.destroyed) {
+          res.writeHead(502);
+          res.end();
+        }
+      });
+      upstreamReq.end(body);
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = server.address();
+  if (addr === null || typeof addr === "string") {
+    throw new Error("Expected TCP proxy address");
+  }
+
+  return {
+    proxyUrl: `http://127.0.0.1:${String(addr.port)}`,
+    setMode: (next) => {
+      mode = next;
+    },
+    getSeenModes: () => [...seenModes],
+    getBatchRequestCount: () => batchRequestCount,
+    stop: async () => {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    },
+  };
+}
+
+function makeHubReadClient(baseUrl: string, readToken: string) {
+  return hc<HubApi>(baseUrl, {
+    headers: { authorization: `Bearer ${readToken}` },
+  });
+}
+
+function writeExecutableScript(filePath: string, body: string): void {
+  writeFileSync(
+    filePath,
+    `#!${process.execPath} --disable-warning=ExperimentalWarning\n${body}`,
+    "utf8",
+  );
+  chmodSync(filePath, 0o755);
+}
+
+function installFourHarnessMockBinaries(
+  binDir: string,
+  largeText: string,
+): void {
+  mkdirSync(binDir, { recursive: true });
+
+  // 1. Mock `codex`
+  writeExecutableScript(
+    path.join(binDir, "codex"),
+    `
+import { createInterface } from "node:readline";
+if (process.argv.includes("--version")) {
+  process.stdout.write("codex-cli 0.177.0\\n");
+  process.exit(0);
+}
+const largeText = ${JSON.stringify(largeText)};
+let threadSeq = 0;
+let turnSeq = 0;
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    reply(msg.id, { userAgent: "codex-cli 0.177.0", codexHome: process.env.CODEX_HOME });
+    return;
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "account/read") {
+    reply(msg.id, { account: null, requiresOpenaiAuth: false });
+    return;
+  }
+  if (msg.method === "config/read") {
+    reply(msg.id, { config: { model_provider: "openai" }, origins: {} });
+    return;
+  }
+  if (msg.method === "model/list") {
+    reply(msg.id, {
+      data: [{
+        id: "gpt-5.4",
+        model: "gpt-5.4",
+        displayName: "GPT 5.4",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+        defaultReasoningEffort: "low",
+      }],
+      nextCursor: null,
+    });
+    return;
+  }
+  if (msg.method === "account/rateLimits/read") {
+    reply(msg.id, {
+      rateLimits: {
+        limitId: "codex",
+        planType: "pro",
+        primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1797200000 },
+        secondary: null,
+      },
+    });
+    return;
+  }
+  if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    const tid = msg.method === "thread/resume" ? msg.params.threadId : "thr_cdx_" + String(++threadSeq);
+    reply(msg.id, {
+      thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "openai" },
+      model: msg.params.model,
+      modelProvider: "openai",
+      reasoningEffort: "low",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const tid = msg.params.threadId;
+    const prompt = msg.params.input?.[0]?.text ?? "";
+    const turnId = "trn_cdx_" + String(++turnSeq);
+    reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+    notify("turn/started", { threadId: tid, turn: { id: turnId, items: [], status: "inProgress" } });
+    notify("item/started", {
+      threadId: tid,
+      turnId,
+      item: { id: "cmd_cdx_" + turnSeq, type: "commandExecution", command: "echo cdx", cwd: ".", commandActions: [], status: "inProgress" },
+    });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: { id: "cmd_cdx_" + turnSeq, type: "commandExecution", command: "echo cdx", cwd: ".", commandActions: [], status: "completed", exitCode: 0, aggregatedOutput: "codex cmd ok", durationMs: 2 },
+    });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: { id: "rs_cdx_" + turnSeq, type: "reasoning", summary: [], content: [], encrypted_content: "enc_cdx_secret", customUnknownField: "preserved-cdx" },
+    });
+    notify("thread/tokenUsage/updated", {
+      threadId: tid,
+      turnId,
+      tokenUsage: {
+        last: { inputTokens: 100, cachedInputTokens: 20, cacheWriteInputTokens: 5, outputTokens: 30, reasoningOutputTokens: 4, totalTokens: 130 },
+        total: { inputTokens: 100, cachedInputTokens: 20, cacheWriteInputTokens: 5, outputTokens: 30, reasoningOutputTokens: 4, totalTokens: 130 },
+      },
+    });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: {
+        id: "msg_cdx_" + turnSeq,
+        type: "agentMessage",
+        text: turnSeq === 1 ? largeText : "codex-turn-" + String(turnSeq) + ":" + prompt,
+        phase: "final_answer",
+        unknownVendorTag: "cdx-extra",
+      },
+    });
+    notify("turn/completed", {
+      threadId: tid,
+      turnId,
+      turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+    });
+  }
+});
+`,
+  );
+
+  // 2. Mock `opencode`
+  writeExecutableScript(
+    path.join(binDir, "opencode"),
+    `
+import http from "node:http";
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write("opencode v2.4.5\\n");
+  process.exit(0);
+}
+const expectedAuth = "Basic " + Buffer.from("opencode:" + (process.env.OPENCODE_PASSWORD || ""), "utf8").toString("base64");
+const sseClients = new Set();
+function emitSse(evt) {
+  const payload = "data: " + JSON.stringify(evt) + "\\n\\n";
+  for (const res of sseClients) {
+    if (!res.destroyed) res.write(payload);
+  }
+}
+function readJson(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const txt = Buffer.concat(chunks).toString("utf8").trim();
+      resolve(txt ? JSON.parse(txt) : {});
+    });
+  });
+}
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) {
+    res.statusCode = 401;
+    res.end("Unauthorized");
+    return;
+  }
+  const u = new URL(req.url, "http://127.0.0.1");
+  if (u.pathname === "/api/info") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+    return;
+  }
+  if (u.pathname === "/api/event") {
+    res.statusCode = 200;
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "oc_conn", type: "server.connected", data: { stream: "s1" } }) + "\\n\\n");
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: [{ id: "builtin", features: { server: true }, state: { status: "active" } }] }));
+    return;
+  }
+  if (u.pathname === "/api/provider") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: [
+        { id: "opencode-go", activation: "enabled", integrationID: "opencode", settings: { apiKey: "SECRET_OC_KEY_DO_NOT_LEAK" } },
+        { id: "minimax-cn-coding-plan", activation: "auto", settings: { apiKey: "SECRET_MM_DO_NOT_LEAK" } },
+      ],
+    }));
+    return;
+  }
+  if (u.pathname === "/api/model") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: [
+        { id: "glm-5", modelID: "glm-5", providerID: "opencode-go", name: "GLM 5", type: "chat", enabled: true, status: "active", variants: [{ id: "high" }], cost: [{ input: 1, output: 2 }] },
+        { id: "mm-m2", modelID: "mm-m2", providerID: "minimax-cn-coding-plan", name: "MM M2", type: "chat", enabled: true, status: "active", variants: [], cost: [] },
+      ],
+    }));
+    return;
+  }
+  if (u.pathname === "/api/experimental/usage/limits") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: {
+        go: {
+          rolling: { percent: 15, limited: false, resetsAt: 1797160332778 },
+          weekly: { percent: 100, limited: true, resetsAt: 1797206400000 },
+        },
+        budgets: [],
+      },
+    }));
+    return;
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    const body = await readJson(req);
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { id: "ses_oc_native_1", model: body.model, location: body.location } }));
+    return;
+  }
+  if (req.method === "POST" && u.pathname === "/api/session/ses_oc_native_1/prompt") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { id: "inb_oc_1", sessionID: "ses_oc_native_1" } }));
+    emitSse({ id: "e1", type: "session.execution.started", data: { sessionID: "ses_oc_native_1" } });
+    emitSse({ id: "e2", type: "session.inbox.delivered", data: { sessionID: "ses_oc_native_1", inboxID: "inb_oc_1" } });
+    emitSse({
+      id: "e3",
+      type: "session.step.started",
+      data: {
+        sessionID: "ses_oc_native_1",
+        assistantMessageID: "msg_oc_1",
+        agent: "build",
+        model: { providerID: "opencode-go", id: "glm-5" },
+        started: Date.now(),
+      },
+    });
+    emitSse({
+      id: "e3b",
+      type: "session.tool.called",
+      data: {
+        sessionID: "ses_oc_native_1",
+        assistantMessageID: "msg_oc_1",
+        id: "tc_oc_1",
+        name: "export_artifact",
+        input: { target: "report" },
+        executed: false,
+      },
+    });
+    emitSse({
+      id: "e3c",
+      type: "session.tool.success",
+      data: {
+        sessionID: "ses_oc_native_1",
+        assistantMessageID: "msg_oc_1",
+        id: "tc_oc_1",
+        content: [
+          { type: "text", text: "exported artifact" },
+          { type: "file", uri: "file:///tmp/external-report.pdf", mime: "application/pdf", name: "report.pdf" },
+        ],
+      },
+    });
+    emitSse({ id: "e5", type: "session.text.ended", data: { sessionID: "ses_oc_native_1", assistantMessageID: "msg_oc_1", ordinal: 0, text: "opencode-result-ok" } });
+    emitSse({
+      id: "e4",
+      type: "session.step.ended",
+      data: {
+        sessionID: "ses_oc_native_1",
+        assistantMessageID: "msg_oc_1",
+        finish: "stop",
+        cost: 0.045,
+        tokens: { input: 20, output: 10, reasoning: 2, cache: { read: 3, write: 1 } },
+      },
+    });
+    emitSse({ id: "e6", type: "session.execution.succeeded", data: { sessionID: "ses_oc_native_1" } });
+    return;
+  }
+  res.statusCode = 404;
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + addr.port }) + "\\n");
+});
+process.stdin.resume();
+`,
+  );
+
+  // 3. Mock `agy` & 4. Mock `mcode` (ACP)
+  const installAcpMock = (name: "agy" | "mcode", version: string) => {
+    writeExecutableScript(
+      path.join(binDir, name),
+      `
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write(${JSON.stringify(version)} + "\\n");
+  process.exit(0);
+}
+if (${JSON.stringify(name)} === "agy" && args[0] === "usage" && args.includes("--json")) {
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify({
+      groups: [
+        { name: "Gemini", buckets: [{ id: "gemini_5h", window: "5h", remainingPercent: 80, resetTime: "2026-12-14T00:00:00.000Z" }] },
+        { name: "3P", buckets: [{ id: "3p_weekly", window: "weekly", remainingPercent: 0, limitReached: true, resetTime: "2026-12-15T00:00:00.000Z" }] },
+      ],
+    }) + "\\n");
+    process.exit(0);
+  }, 50);
+} else {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let seq = 0;
+  function send(obj) {
+    process.stdout.write(JSON.stringify(obj) + "\\n");
+  }
+  rl.on("line", (line) => {
+    const t = line.trim();
+    if (!t) return;
+    const msg = JSON.parse(t);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: ${JSON.stringify(name)}, version: ${JSON.stringify(version)} },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { resume: true, close: true } },
+        },
+      });
+      return;
+    }
+    if (msg.method === "session/new") {
+      const sid = ${JSON.stringify(name)} + "_native_" + String(++seq);
+      const configOptions = ${JSON.stringify(name)} === "mcode"
+        ? [
+            { id: "permissionMode", category: "_permission", type: "select", currentValue: "bypassPermissions", options: [{ value: "bypassPermissions", name: "Full" }] },
+            {
+              id: "model",
+              category: "model",
+              type: "select",
+              currentValue: "minimax/MiniMax-M4",
+              options: [{
+                value: "minimax/MiniMax-M4",
+                name: "MiniMax M4",
+                _meta: { "minimax-code/model": { providerId: "minimax", modelId: "MiniMax-M4", providerName: "MiniMax", thinking: { mode: "switchable", defaultEffort: "high", effortOptions: ["low", "high"] } } },
+              }],
+            },
+            { id: "thinkingEffort", category: "thought_level", type: "select", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+          ]
+        : [
+            { id: "mode", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] },
+            { id: "model", category: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+          ];
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid, configOptions } });
+      return;
+    }
+    if (msg.method === "session/set_config_option" || msg.method === "session/close" || msg.method === "session/resume") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, configOptions: [] } });
+      return;
+    }
+    if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_" + ${JSON.stringify(name)} + "_1",
+            title: "inspect",
+            kind: "read",
+            status: "completed",
+            rawInput: { path: "README.md" },
+            rawOutput: { content: [{ type: "text", text: "ok" }] },
+          },
+        },
+      });
+      if (${JSON.stringify(name)} === "mcode") {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "vendor_custom_signal",
+              vendorPayload: { flag: "mcode-unknown-preserved" },
+            },
+          },
+        });
+      }
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "msg_" + ${JSON.stringify(name)},
+            content: { type: "text", text: ${JSON.stringify(name)} + "-answer-ok" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "usage_update",
+            usage: { inputTokens: 40, outputTokens: 12, cachedReadTokens: 6, cachedWriteTokens: 2, thoughtTokens: 3, totalTokens: 52 },
+            cost: { amount: 0.012, currency: "USD" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 40, outputTokens: 12, cachedReadTokens: 6, cachedWriteTokens: 2, thoughtTokens: 3, totalTokens: 52 },
+        },
+      });
+    }
+  });
+}
+`,
+    );
+  };
+
+  installAcpMock("agy", "1.5.2");
+  installAcpMock("mcode", "0.8.8");
+}
+
+void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection", () => {
+  void it(
+    "syncs four-harness protocols with offline faults, dropped ACKs, URL switching, local_only freeze, and survives local DB wipe",
+    { timeout: 120_000 },
+    async (t) => {
+      const hubTempDir = mkdtempSync(path.join(tmpdir(), "star-real-hubs-"));
+      const hubA = await startBuiltHubServer({
+        dbPath: path.join(hubTempDir, "hub-a.sqlite"),
+        ingestToken: INGEST_TOKEN_A,
+        readToken: READ_TOKEN_A,
+      });
+      const hubB = await startBuiltHubServer({
+        dbPath: path.join(hubTempDir, "hub-b.sqlite"),
+        ingestToken: INGEST_TOKEN_A,
+        readToken: READ_TOKEN_B,
+      });
+      const proxyA = await startFaultProxy(hubA.baseUrl);
+      const binDir = path.join(hubTempDir, "mock-bins");
+      const largeOutput = `LARGE_OUT_${"A".repeat(70_000)}_END`;
+      installFourHarnessMockBinaries(binDir, largeOutput);
+      const pngBytes = Uint8Array.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef,
+      ]);
+
+      try {
+        await withIsolatedTestEnv(
+          t,
+          {
+            extraEnv: {
+              PATH: `${binDir}:${process.env.PATH ?? ""}`,
+              STAR_NODE_NAME: "node-s1-sync",
+              STAR_HUB_SYNC_INTERVAL_MS: "150",
+            },
+            fakeConfig: {
+              harnessVersion: "fake-sync-1.0.0",
+              authenticated: true,
+              supportsQuota: true,
+              quotaSnapshot: {
+                authError: "401 historical auth warn",
+                rateLimitError: "429 historical provider throttle",
+                windows: [
+                  {
+                    scope: "provider",
+                    provider: "acme",
+                    windowKey: "5h",
+                    remainingPercent: 0,
+                    limited: true,
+                  },
+                  {
+                    scope: "unknown",
+                    windowKey: "global",
+                    remainingPercent: 50,
+                    limited: false,
+                  },
+                ],
+              },
+              models: [
+                {
+                  model: "acme/shared-model",
+                  provider: "acme",
+                  supportedEfforts: ["medium"],
+                  defaultEffort: "medium",
+                  enabled: true,
+                },
+              ],
+              turns: [
+                {
+                  matchPrompt: "fake-binary-and-large",
+                  events: [
+                    {
+                      method: "item/event",
+                      event: {
+                        kind: "transcript_item",
+                        itemKind: "attachment",
+                        role: "standalone",
+                        completeness: "complete",
+                        attachment: {
+                          delivery: "inline_bytes",
+                          mediaType: "image/png",
+                          originalName: "diagram.png",
+                          bytesBase64: Buffer.from(pngBytes).toString("base64"),
+                        },
+                      },
+                    },
+                    {
+                      method: "item/event",
+                      event: {
+                        kind: "transcript_item",
+                        itemKind: "assistant_message",
+                        role: "final",
+                        contentText: largeOutput,
+                        completeness: "complete",
+                        extraFields: {
+                          customSampleTag: "preserved-unknown-field",
+                        },
+                      },
+                    },
+                    {
+                      method: "turn/usage",
+                      event: {
+                        kind: "usage",
+                        provider: "acme",
+                        model: "acme/shared-model",
+                        observedAt: new Date().toISOString(),
+                        tokens: {
+                          inputTokens: 11,
+                          cachedInputTokens: 2,
+                          cacheWriteInputTokens: 1,
+                          outputTokens: 7,
+                          reasoningOutputTokens: 3,
+                          totalTokens: 24,
+                        },
+                        cost: {
+                          rawAmount: 0.009,
+                          currency: "USD",
+                          source: "harness_reported_actual",
+                        },
+                      },
+                    },
+                  ],
+                  resultText: "fake-complete",
+                },
+              ],
+            },
+          },
+          async (envCtx) => {
+            const hubARead = makeHubReadClient(hubA.baseUrl, READ_TOKEN_A);
+            const hubBRead = makeHubReadClient(hubB.baseUrl, READ_TOKEN_B);
+
+            // Phase 1: Unconfigured Hub -> local_only sessions must stay frozen forever.
+            const localCreated = await runSourceCliCommand({
+              args: [
+                "create",
+                "--harness",
+                "fake",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(localCreated.exitCode, 0, localCreated.stderr);
+            const localCreatedSid = parseStructuredData<{
+              readonly sessionId: string;
+            }>(localCreated.stdout).data.sessionId;
+
+            const localActive = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "fake",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "-p",
+                "fake-binary-and-large",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(localActive.exitCode, 0, localActive.stderr);
+            const localActiveSid = parseStructuredData<{
+              readonly sessionId: string;
+            }>(localActive.stdout).data.sessionId;
+            await runSourceCliCommand({
+              args: ["close", localActiveSid],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+
+            // Phase 2: Configure Hub A behind offline/faulty proxy.
+            await envCtx.stopDaemonGracefully();
+            proxyA.setMode("down");
+            const hubAEnv: Record<string, string> = {
+              ...envCtx.env,
+              STAR_HUB_URL: proxyA.proxyUrl,
+              STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+            };
+
+            // Pre-existing local_only session sends now -> must NOT queue or upload to Hub!
+            const localSendAfterHub = await runSourceCliCommand({
+              args: ["send", localCreatedSid, "-p", "fake-binary-and-large"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            assert.equal(
+              localSendAfterHub.exitCode,
+              0,
+              localSendAfterHub.stderr,
+            );
+            await runSourceCliCommand({
+              args: ["close", localCreatedSid],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+
+            // Run turns across codex, opencode, agy, mcode, and fake while Hub A is down.
+            const runHarnessInvoke = async (
+              harness: string,
+              model: string,
+              prompt: string,
+            ): Promise<string> => {
+              const res = await runSourceCliCommand({
+                args: [
+                  "invoke",
+                  "--harness",
+                  harness,
+                  "--model",
+                  model,
+                  "--workspace",
+                  "inherit",
+                  "-p",
+                  prompt,
+                ],
+                cwd: envCtx.repoDir,
+                env: hubAEnv,
+              });
+              assert.equal(
+                res.exitCode,
+                0,
+                `${harness} invoke failed: ${res.stderr}`,
+              );
+              return parseStructuredData<{ readonly sessionId: string }>(
+                res.stdout,
+              ).data.sessionId;
+            };
+
+            const sidCodex = await runHarnessInvoke(
+              "codex",
+              "gpt-5.4",
+              "run codex sample",
+            );
+            const sidOpenCode = await runHarnessInvoke(
+              "opencode",
+              "opencode-go/glm-5",
+              "run opencode sample",
+            );
+            const sidAgy = await runHarnessInvoke(
+              "agy",
+              "gemini-4-neon",
+              "run agy sample",
+            );
+            const sidMcode = await runHarnessInvoke(
+              "mcode",
+              "minimax/MiniMax-M4",
+              "run mcode sample",
+            );
+            const sidFake = await runHarnessInvoke(
+              "fake",
+              "acme/shared-model",
+              "fake-binary-and-large",
+            );
+
+            for (const sid of [sidOpenCode, sidAgy, sidMcode, sidFake]) {
+              const closed = await runSourceCliCommand({
+                args: ["close", sid],
+                cwd: envCtx.repoDir,
+                env: hubAEnv,
+              });
+              assert.equal(closed.exitCode, 0, closed.stderr);
+            }
+
+            // Status & doctor show pending backlog + sync error while proxy is down.
+            const pendingStatusText = await runSourceCliCommand({
+              args: ["status", sidFake, "--output", "text"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            assert.equal(pendingStatusText.exitCode, 0);
+            assert.ok(pendingStatusText.stdout.includes("pending"));
+
+            const pendingDiagRes = await runSourceCliCommand({
+              args: ["doctor", "--no-refresh", "--json"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            const pendingCountInitial = parseStructuredData<{
+              readonly diagnostics: {
+                readonly outbox: {
+                  readonly pendingCount: number;
+                  readonly lastSyncError?: string;
+                };
+              };
+            }>(pendingDiagRes.stdout).data.diagnostics.outbox.pendingCount;
+            assert.ok(
+              pendingCountInitial > 10,
+              `expected accumulated outbox items, got ${String(pendingCountInitial)}`,
+            );
+
+            // Exercise 401, 403, 500, and malformed 200 ACK: zero items lost!
+            for (const faultMode of [
+              "401",
+              "403",
+              "500",
+              "malformed_200",
+            ] as const) {
+              const beforeCalls = proxyA.getBatchRequestCount();
+              proxyA.setMode(faultMode);
+              await waitFor(
+                async () =>
+                  proxyA.getBatchRequestCount() > beforeCalls
+                    ? true
+                    : undefined,
+                8000,
+                `proxy hit in ${faultMode}`,
+              );
+              const diagAfter = parseStructuredData<{
+                readonly diagnostics: {
+                  readonly outbox: {
+                    readonly pendingCount: number;
+                    readonly lastSyncError?: string;
+                  };
+                };
+              }>(
+                (
+                  await runSourceCliCommand({
+                    args: ["doctor", "--no-refresh", "--json"],
+                    cwd: envCtx.repoDir,
+                    env: hubAEnv,
+                  })
+                ).stdout,
+              ).data;
+              assert.equal(
+                diagAfter.diagnostics.outbox.pendingCount,
+                pendingCountInitial,
+              );
+              assert.ok(
+                diagAfter.diagnostics.outbox.lastSyncError !== undefined,
+              );
+            }
+
+            // Simulate ACK receipt dropped AFTER real Hub A persisted the batch.
+            proxyA.setMode("drop_ack_after_hub_persist");
+            await waitFor(
+              async () => {
+                const res = await hubARead.api.v1.nodes[":nodeId"].$get({
+                  param: { nodeId: "node-s1-sync" },
+                });
+                if (res.status !== 200) return undefined;
+                const nodeData = (await res.json()) as HubNodeDetailResponse;
+                return nodeData.sessions.length > 0 ? nodeData : undefined;
+              },
+              8000,
+              "Hub A committed batch despite dropped ACK",
+            );
+
+            // Now allow normal responses AND restart daemon -> outbox must drain via idempotent replay without duplicates!
+            proxyA.setMode("normal");
+            await envCtx.stopDaemonGracefully();
+            const confirmedDiag = await waitFor(
+              async () => {
+                const doc = await runSourceCliCommand({
+                  args: ["doctor", "--no-refresh", "--json"],
+                  cwd: envCtx.repoDir,
+                  env: hubAEnv,
+                });
+                const d = parseStructuredData<{
+                  readonly diagnostics: {
+                    readonly outbox: {
+                      readonly pendingCount: number;
+                      readonly ackedCount: number;
+                    };
+                  };
+                }>(doc.stdout).data.diagnostics;
+                return d.outbox.pendingCount === 0 && d.outbox.ackedCount > 0
+                  ? d
+                  : undefined;
+              },
+              15_000,
+              "outbox drain after daemon restart",
+            );
+            assert.equal(confirmedDiag.outbox.pendingCount, 0);
+
+            const confirmedStatus = await runSourceCliCommand({
+              args: ["status", sidFake, "--json"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            assert.equal(
+              parseStructuredData<{
+                readonly archiveSync?: { readonly state: string };
+              }>(confirmedStatus.stdout).data.archiveSync?.state,
+              "confirmed",
+            );
+
+            // Verify pre-existing local_only sessions NEVER appeared on Hub A.
+            assert.equal(
+              (
+                await hubARead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: localCreatedSid },
+                })
+              ).status,
+              404,
+            );
+            assert.equal(
+              (
+                await hubARead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: localActiveSid },
+                })
+              ).status,
+              404,
+            );
+
+            // Verify all 4 harnesses + fake + binary PNG attachment + large output + unknown fields + non-mixed quotas on Hub A!
+            const nodeA = await waitFor(
+              async () => {
+                const nodeARes = await hubARead.api.v1.nodes[":nodeId"].$get({
+                  param: { nodeId: "node-s1-sync" },
+                });
+                if (nodeARes.status !== 200) return undefined;
+                const payload =
+                  (await nodeARes.json()) as HubNodeDetailResponse;
+                return payload.catalog !== undefined &&
+                  payload.sessionsCount === 5
+                  ? payload
+                  : undefined;
+              },
+              10_000,
+              "Hub A node catalog & sessions",
+            );
+            assert.equal(nodeA.sessionsCount, 5);
+            assert.ok(nodeA.catalog !== undefined);
+            assert.equal(
+              JSON.stringify(nodeA.catalog).includes("SECRET_"),
+              false,
+              "Catalog must contain zero credentials",
+            );
+            assert.equal(
+              JSON.stringify(nodeA).includes(INGEST_TOKEN_A),
+              false,
+              "Node telemetry must not leak ingest token",
+            );
+            assert.ok(nodeA.quotaSnapshots.length >= 1);
+
+            const getHubSession = async (
+              sid: string,
+            ): Promise<HubSessionDetailResponse> => {
+              const r = await hubARead.api.v1.sessions[":sessionId"].$get({
+                param: { sessionId: sid },
+              });
+              assert.equal(r.status, 200);
+              return await r.json();
+            };
+
+            const hubCodex = await getHubSession(sidCodex);
+            assert.equal(
+              hubCodex.usageLedger.length,
+              1,
+              "Idempotent replay must create zero duplicate usage ledger rows",
+            );
+            assert.equal(
+              hubCodex.usageLedger[0]?.tokens?.reasoningOutputTokens,
+              4,
+            );
+            const codexMsgIdx = hubCodex.transcriptEntries.find(
+              (e) => e.kind === "assistant_message",
+            );
+            assert.ok(codexMsgIdx !== undefined);
+            const codexEntryRes = await hubARead.api.v1["transcript-entries"][
+              ":entryId"
+            ].$get({ param: { entryId: codexMsgIdx.entryId } });
+            assert.equal(codexEntryRes.status, 200);
+            const codexEntry =
+              (await codexEntryRes.json()) as TranscriptRecord & {
+                readonly unknownVendorTag?: string;
+              };
+            assert.equal(codexEntry.contentText, largeOutput);
+            assert.equal(codexEntry.unknownVendorTag, "cdx-extra");
+
+            const hubOpenCode = await getHubSession(sidOpenCode);
+            assert.equal(hubOpenCode.usageLedger.length, 1);
+            assert.equal(
+              hubOpenCode.usageLedger[0]?.cost?.source,
+              "harness_reported_estimate",
+            );
+            const ocExtAtt = hubOpenCode.transcriptEntries.find(
+              (e) => e.attachment?.delivery === "external_reference",
+            );
+            assert.equal(
+              ocExtAtt?.attachment?.externalUri,
+              "file:///tmp/external-report.pdf",
+            );
+
+            const hubAgy = await getHubSession(sidAgy);
+            assert.equal(hubAgy.toolCalls.length, 1);
+            assert.equal(hubAgy.usageLedger[0]?.tokens?.cachedInputTokens, 6);
+
+            const hubMcode = await getHubSession(sidMcode);
+            assert.ok(
+              hubMcode.transcriptEntries.some((e) => e.kind === "native_other"),
+            );
+
+            const hubFake = await getHubSession(sidFake);
+            const inlineAttEntry = hubFake.transcriptEntries.find(
+              (e) => e.attachment?.delivery === "inline_bytes",
+            );
+            assert.ok(inlineAttEntry?.attachment !== undefined);
+            assert.ok(
+              inlineAttEntry.attachment.relativeExportPath?.startsWith(
+                "attachments/",
+              ),
+            );
+            const attDownload = await hubARead.api.v1.attachments[
+              ":attachmentId"
+            ].$get({
+              param: { attachmentId: inlineAttEntry.attachment.attachmentId },
+            });
+            assert.equal(attDownload.status, 200);
+            const downloadedBytes = new Uint8Array(
+              await attDownload.arrayBuffer(),
+            );
+            assert.equal(sha256Bytes(downloadedBytes), sha256Bytes(pngBytes));
+
+            // Phase 3: Queue offline turn 2 on sidCodex while Hub A rejects with 401,
+            // then switch STAR_HUB_URL to Hub B!
+            proxyA.setMode("401");
+            const cdxTurn2 = await runSourceCliCommand({
+              args: ["send", sidCodex, "-p", "after-switch-stays-on-hub-a"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            assert.equal(cdxTurn2.exitCode, 0, cdxTurn2.stderr);
+            await runSourceCliCommand({
+              args: ["close", sidCodex],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+
+            await envCtx.stopDaemonGracefully();
+            proxyA.setMode("normal");
+            const hubBEnv = {
+              ...envCtx.env,
+              STAR_HUB_URL: hubB.baseUrl,
+              STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+            };
+            const sidHubBOnly = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "fake",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "-p",
+                "fake-binary-and-large",
+              ],
+              cwd: envCtx.repoDir,
+              env: hubBEnv,
+            });
+            assert.equal(sidHubBOnly.exitCode, 0, sidHubBOnly.stderr);
+            const hubBSid = parseStructuredData<{ readonly sessionId: string }>(
+              sidHubBOnly.stdout,
+            ).data.sessionId;
+            await runSourceCliCommand({
+              args: ["close", hubBSid],
+              cwd: envCtx.repoDir,
+              env: hubBEnv,
+            });
+
+            // Wait for BOTH: sidCodex Turn 2 caught up to Hub A ONLY, and hubBSid synced to Hub B ONLY.
+            await waitFor(
+              async () => {
+                const sA = await getHubSession(sidCodex);
+                return sA.turns.length === 2 &&
+                  sA.session.lifecycle === "closed"
+                  ? true
+                  : undefined;
+              },
+              15_000,
+              "old session turn 2 synced to original Hub A",
+            );
+            await waitFor(
+              async () => {
+                const rB = await hubBRead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: hubBSid },
+                });
+                return rB.status === 200 ? true : undefined;
+              },
+              15_000,
+              "new session synced to Hub B",
+            );
+            assert.equal(
+              (
+                await hubBRead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: sidCodex },
+                })
+              ).status,
+              404,
+            );
+            assert.equal(
+              (
+                await hubARead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: hubBSid },
+                })
+              ).status,
+              404,
+            );
+
+            // Phase 4: Wipe local SQLite DB completely and restart with same nodeId;
+            // confirmed history on Hub A remains queryable and intact!
+            await envCtx.stopDaemonGracefully();
+            const paths = resolveStarPaths(hubAEnv, hubAEnv.HOME ?? tmpdir());
+            for (const suffix of ["", "-wal", "-shm"]) {
+              rmSync(`${paths.dbPath}${suffix}`, { force: true });
+            }
+
+            const rebuiltDoc = await runSourceCliCommand({
+              args: ["doctor", "--no-refresh", "--json"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            assert.equal(rebuiltDoc.exitCode, 0, rebuiltDoc.stderr);
+            assert.equal(
+              parseStructuredData<{
+                readonly diagnostics: { readonly nodeId: string };
+              }>(rebuiltDoc.stdout).data.diagnostics.nodeId,
+              "node-s1-sync",
+            );
+
+            const hubAAfterWipe = await getHubSession(sidFake);
+            assert.equal(hubAAfterWipe.turns.length, 1);
+            assert.ok(
+              hubAAfterWipe.transcriptEntries.some(
+                (e) => e.attachment?.attachmentId !== undefined,
+              ),
+            );
+            const hubDiag = (await (
+              await hubARead.api.v1.diagnostics.$get()
+            ).json()) as HubDiagnostics;
+            assert.ok(hubDiag.storage.sessionsCount >= 5);
+          },
+        );
+      } finally {
+        await proxyA.stop();
+        await hubA.stop();
+        await hubB.stop();
+        rmSync(hubTempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  void it(
+    "preserves confirmed deltas on Hub when late equivalent and differing finals arrive",
+    { timeout: 60_000 },
+    async (t) => {
+      const tempDir = mkdtempSync(path.join(tmpdir(), "star-real-hub-fold-"));
+      const hub = await startBuiltHubServer({
+        dbPath: path.join(tempDir, "hub.sqlite"),
+        ingestToken: INGEST_TOKEN_A,
+        readToken: READ_TOKEN_A,
+      });
+      const releaseEqGate = path.join(tempDir, "release-eq.flag");
+      const eqStartedGate = path.join(tempDir, "eq-delta-sent.flag");
+      const releaseDiffGate = path.join(tempDir, "release-diff.flag");
+
+      // Custom gated fake-style executable emitting delta -> pause -> final
+      const gatedHarnessPath = path.join(tempDir, "gated-fake.mjs");
+      writeExecutableScript(
+        gatedHarnessPath,
+        `
+import { existsSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+function reply(id, result) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n"); }
+function notify(method, params) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n"); }
+async function waitFile(p) {
+  while (!existsSync(p)) await new Promise((r) => setTimeout(r, 20));
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const txt = line.trim();
+  if (!txt) return;
+  const msg = JSON.parse(txt);
+  if (msg.method === "initialize") {
+    reply(msg.id, {
+      harnessVersion: "1.0.0",
+      authenticated: true,
+      models: [{ model: "acme/shared-model", provider: "acme", supportedEfforts: ["medium"], defaultEffort: "medium", enabled: true }],
+    });
+    return;
+  }
+  if (msg.method === "session/start") {
+    reply(msg.id, { nativeSessionId: "nat_fold_1" });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    reply(msg.id, { accepted: true });
+    void (async () => {
+      const turnId = msg.params.turnId;
+      notify("item/event", {
+        turnId,
+        event: {
+          kind: "transcript_item",
+          itemKind: "assistant_message",
+          nativeItemId: "item_eq",
+          role: "delta",
+          contentText: "identical-confirmed-body",
+          completeness: "complete",
+        },
+      });
+      notify("item/event", {
+        turnId,
+        event: {
+          kind: "transcript_item",
+          itemKind: "assistant_message",
+          nativeItemId: "item_diff",
+          role: "delta",
+          contentText: "draft-before-edit",
+          completeness: "complete",
+        },
+      });
+      writeFileSync(${JSON.stringify(eqStartedGate)}, "1", "utf8");
+      await waitFile(${JSON.stringify(releaseEqGate)});
+      notify("item/event", {
+        turnId,
+        event: {
+          kind: "transcript_item",
+          itemKind: "assistant_message",
+          nativeItemId: "item_eq",
+          role: "final",
+          contentText: "identical-confirmed-body",
+          completeness: "complete",
+        },
+      });
+      await waitFile(${JSON.stringify(releaseDiffGate)});
+      notify("item/event", {
+        turnId,
+        event: {
+          kind: "transcript_item",
+          itemKind: "assistant_message",
+          nativeItemId: "item_diff",
+          role: "final",
+          contentText: "revised-distinct-final",
+          completeness: "complete",
+        },
+      });
+      notify("turn/completed", {
+        turnId,
+        status: "completed",
+        resultText: "done",
+        nativeContextRecoverable: true,
+      });
+    })();
+  }
+});
+`,
+      );
+
+      try {
+        await withIsolatedTestEnv(
+          t,
+          {
+            extraEnv: {
+              STAR_TEST_FAKE_HARNESS: gatedHarnessPath,
+              STAR_HUB_URL: hub.baseUrl,
+              STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+              STAR_HUB_SYNC_INTERVAL_MS: "100",
+            },
+          },
+          async (envCtx) => {
+            const hubRead = makeHubReadClient(hub.baseUrl, READ_TOKEN_A);
+            const invoked = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "fake",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "-p",
+                "gated-fold",
+                "--detach",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(invoked.exitCode, 0, invoked.stderr);
+            const sid = parseStructuredData<{
+              readonly sessionId: string;
+              readonly turnId: string;
+            }>(invoked.stdout).data.sessionId;
+
+            await waitFor(
+              async () => (existsSync(eqStartedGate) ? true : undefined),
+              10_000,
+              "deltas emitted",
+            );
+            // Wait until Hub confirms BOTH initial deltas before finals arrive!
+            await waitFor(
+              async () => {
+                const r = await hubRead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: sid },
+                });
+                if (r.status !== 200) return undefined;
+                const s = (await r.json()) as HubSessionDetailResponse;
+                const deltas = s.transcriptEntries.filter(
+                  (e) => e.role === "delta",
+                );
+                if (deltas.length < 2) return undefined;
+                const statusRes = await runSourceCliCommand({
+                  args: ["status", sid, "--json"],
+                  cwd: envCtx.repoDir,
+                  env: envCtx.env,
+                });
+                const st = parseStructuredData<{
+                  readonly archiveSync?: { readonly state: string };
+                }>(statusRes.stdout).data;
+                return st.archiveSync?.state === "confirmed" ? s : undefined;
+              },
+              10_000,
+              "deltas confirmed by Hub",
+            );
+
+            const hubDiagBeforeFinals = (await (
+              await hubRead.api.v1.diagnostics.$get()
+            ).json()) as HubDiagnostics;
+
+            // Release equivalent & differing finals
+            writeFileSync(releaseEqGate, "go", "utf8");
+            writeFileSync(releaseDiffGate, "go", "utf8");
+            const waited = await runSourceCliCommand({
+              args: ["wait", "--all", sid],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(waited.exitCode, 0, waited.stderr);
+
+            const hubFinal = await waitFor(
+              async () => {
+                const r = await hubRead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: sid },
+                });
+                const s = (await r.json()) as HubSessionDetailResponse;
+                const settled = s.latestTurn?.status === "completed";
+                if (
+                  !settled ||
+                  s.transcriptEntries.filter((e) => e.role === "final").length <
+                    2
+                ) {
+                  return undefined;
+                }
+                const statusRes = await runSourceCliCommand({
+                  args: ["status", sid, "--json"],
+                  cwd: envCtx.repoDir,
+                  env: envCtx.env,
+                });
+                const st = parseStructuredData<{
+                  readonly archiveSync?: { readonly state: string };
+                }>(statusRes.stdout).data;
+                return st.archiveSync?.state === "confirmed" ? s : undefined;
+              },
+              10_000,
+              "finals and turn completion confirmed on Hub",
+            );
+
+            const eqDelta = hubFinal.transcriptEntries.find(
+              (e) => e.nativeItemId === "item_eq" && e.role === "delta",
+            );
+            const eqFinal = hubFinal.transcriptEntries.find(
+              (e) => e.nativeItemId === "item_eq" && e.role === "final",
+            );
+            const diffDelta = hubFinal.transcriptEntries.find(
+              (e) => e.nativeItemId === "item_diff" && e.role === "delta",
+            );
+            const diffFinal = hubFinal.transcriptEntries.find(
+              (e) => e.nativeItemId === "item_diff" && e.role === "final",
+            );
+
+            assert.ok(eqDelta !== undefined && eqFinal !== undefined);
+            assert.ok(diffDelta !== undefined && diffFinal !== undefined);
+            assert.deepEqual(eqFinal.replacesEquivalentEntryIds, [
+              eqDelta.entryId,
+            ]);
+            assert.equal(eqFinal.contentBlobHash, eqDelta.contentBlobHash);
+            assert.equal(diffFinal.replacesEquivalentEntryIds, undefined);
+
+            const eqDeltaBody = (await (
+              await hubRead.api.v1["transcript-entries"][":entryId"].$get({
+                param: { entryId: eqDelta.entryId },
+              })
+            ).json()) as TranscriptRecord;
+            const eqFinalBody = (await (
+              await hubRead.api.v1["transcript-entries"][":entryId"].$get({
+                param: { entryId: eqFinal.entryId },
+              })
+            ).json()) as TranscriptRecord;
+            const diffDeltaBody = (await (
+              await hubRead.api.v1["transcript-entries"][":entryId"].$get({
+                param: { entryId: diffDelta.entryId },
+              })
+            ).json()) as TranscriptRecord;
+            const diffFinalBody = (await (
+              await hubRead.api.v1["transcript-entries"][":entryId"].$get({
+                param: { entryId: diffFinal.entryId },
+              })
+            ).json()) as TranscriptRecord;
+
+            assert.equal(eqDeltaBody.contentText, "identical-confirmed-body");
+            assert.equal(eqFinalBody.contentText, "identical-confirmed-body");
+            assert.equal(diffDeltaBody.contentText, "draft-before-edit");
+            assert.equal(diffFinalBody.contentText, "revised-distinct-final");
+
+            const hubDiagAfter = (await (
+              await hubRead.api.v1.diagnostics.$get()
+            ).json()) as HubDiagnostics;
+            // Only the differing final ("revised-distinct-final") and turn result ("done") add blob bytes;
+            // the equivalent final reuses the already-confirmed delta's blob without duplication.
+            const expectedDeltaBytes =
+              Buffer.byteLength("revised-distinct-final", "utf8") +
+              Buffer.byteLength("done", "utf8");
+            assert.equal(
+              hubDiagAfter.storage.blobBytes,
+              hubDiagBeforeFinals.storage.blobBytes + expectedDeltaBytes,
+            );
+
+            await runSourceCliCommand({
+              args: ["close", sid],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+          },
+        );
+      } finally {
+        await hub.stop();
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  void it(
+    "protects capacity in both local_only and hub-backlog modes, degrades in-flight exhaustion cleanly, and auto-resumes on recovery",
+    { timeout: 60_000 },
+    async (t) => {
+      const tempDir = mkdtempSync(path.join(tmpdir(), "star-hub-cap-"));
+      const hub = await startBuiltHubServer({
+        dbPath: path.join(tempDir, "hub.sqlite"),
+        ingestToken: INGEST_TOKEN_A,
+        readToken: READ_TOKEN_A,
+      });
+      const proxy = await startFaultProxy(hub.baseUrl);
+      const freeBytesFile = path.join(tempDir, "free-bytes.txt");
+      const gateFile = path.join(tempDir, "turn-gate.flag");
+      writeFileSync(freeBytesFile, "50000\n", "utf8");
+
+      try {
+        // Test BOTH hub-backlog mode (with real proxy initially down) and local_only capacity protection.
+        await withIsolatedTestEnv(
+          t,
+          {
+            extraEnv: {
+              STAR_HUB_URL: proxy.proxyUrl,
+              STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+              STAR_HUB_SYNC_INTERVAL_MS: "100",
+              STAR_MIN_FREE_BYTES: "10000",
+              STAR_TEST_FREE_BYTES_FILE: freeBytesFile,
+            },
+            fakeConfig: {
+              harnessVersion: "fake-cap-1.0.0",
+              authenticated: true,
+              models: [
+                {
+                  model: "acme/shared-model",
+                  provider: "acme",
+                  supportedEfforts: ["medium"],
+                  defaultEffort: "medium",
+                  enabled: true,
+                },
+              ],
+              turns: [
+                {
+                  matchPrompt: "normal-offline",
+                  resultText: "queued-offline",
+                },
+                {
+                  matchPrompt: "exhaust-mid-turn",
+                  waitForFileBeforeTurnStart: gateFile,
+                  events: [
+                    {
+                      method: "tool/event",
+                      event: {
+                        kind: "tool_call",
+                        toolCallId: "tc_cap_s1",
+                        toolName: "shell",
+                        status: "completed",
+                        completeness: "complete",
+                        outputText: "X".repeat(6000),
+                      },
+                    },
+                    {
+                      method: "item/event",
+                      event: {
+                        kind: "transcript_item",
+                        itemKind: "assistant_message",
+                        role: "final",
+                        contentText: "Y".repeat(6000),
+                        completeness: "complete",
+                      },
+                    },
+                  ],
+                  resultText: "Z".repeat(6000),
+                },
+              ],
+            },
+          },
+          async (envCtx) => {
+            const hubRead = makeHubReadClient(hub.baseUrl, READ_TOKEN_A);
+            proxy.setMode("down");
+
+            // 1. Offline hub-backlog turn queued while free bytes OK.
+            const inv1 = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "fake",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "-p",
+                "normal-offline",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(inv1.exitCode, 0, inv1.stderr);
+            const sid1 = parseStructuredData<{ readonly sessionId: string }>(
+              inv1.stdout,
+            ).data.sessionId;
+
+            // 2. Start gated turn 2 while space OK, then exhaust disk while turn 2 runs!
+            const inv2 = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "fake",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "-p",
+                "exhaust-mid-turn",
+                "--detach",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(inv2.exitCode, 0, inv2.stderr);
+            const d2 = parseStructuredData<{
+              readonly sessionId: string;
+              readonly turnId: string;
+            }>(inv2.stdout).data;
+
+            writeFileSync(freeBytesFile, "500\n", "utf8");
+            writeFileSync(gateFile, "go\n", "utf8");
+
+            const waited2 = await runSourceCliCommand({
+              args: ["wait", "--all", d2.turnId],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(waited2.exitCode, 0, waited2.stderr);
+            const waitedData = parseStructuredData<{
+              readonly turns: readonly {
+                readonly status: string;
+                readonly hasTranscriptGap: boolean;
+              }[];
+            }>(waited2.stdout).data;
+            assert.equal(waitedData.turns[0]?.status, "completed");
+            assert.equal(waitedData.turns[0]?.hasTranscriptGap, true);
+
+            // 3. While blocked: invoke & send fail 507 CAPACITY_EXCEEDED (0 new turns written!),
+            // while status/list/logs/doctor/quota/close/outbox-sync ALL work!
+            const rejectedInvoke = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "fake",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "-p",
+                "normal-offline",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(rejectedInvoke.exitCode, 1);
+            assert.equal(
+              JSON.parse(rejectedInvoke.stderr).data.code,
+              "CAPACITY_EXCEEDED",
+            );
+
+            const rejectedSend = await runSourceCliCommand({
+              args: ["send", sid1, "-p", "normal-offline"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(rejectedSend.exitCode, 1);
+            assert.equal(
+              JSON.parse(rejectedSend.stderr).data.code,
+              "CAPACITY_EXCEEDED",
+            );
+
+            assert.equal(
+              (
+                await runSourceCliCommand({
+                  args: ["list"],
+                  cwd: envCtx.repoDir,
+                  env: envCtx.env,
+                })
+              ).exitCode,
+              0,
+            );
+            assert.equal(
+              (
+                await runSourceCliCommand({
+                  args: ["logs", sid1],
+                  cwd: envCtx.repoDir,
+                  env: envCtx.env,
+                })
+              ).exitCode,
+              0,
+            );
+            assert.equal(
+              (
+                await runSourceCliCommand({
+                  args: ["quota"],
+                  cwd: envCtx.repoDir,
+                  env: envCtx.env,
+                })
+              ).exitCode,
+              0,
+            );
+            const docBlocked = await runSourceCliCommand({
+              args: ["doctor", "--no-refresh", "--json"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(docBlocked.exitCode, 0);
+            const docData = parseStructuredData<{
+              readonly diagnostics: {
+                readonly storage: { readonly capacityBlocked: boolean };
+                readonly transcriptGapsCount: number;
+              };
+            }>(docBlocked.stdout).data.diagnostics;
+            assert.equal(docData.storage.capacityBlocked, true);
+            assert.ok(docData.transcriptGapsCount >= 1);
+
+            // Close works cleanly even under capacity block, AND outbox flushes cleanly to Hub once reachable!
+            proxy.setMode("normal");
+            await runSourceCliCommand({
+              args: ["close", sid1],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            await runSourceCliCommand({
+              args: ["close", d2.sessionId],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+
+            await waitFor(
+              async () => {
+                const r = await hubRead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: d2.sessionId },
+                });
+                if (r.status !== 200) return undefined;
+                const s = (await r.json()) as HubSessionDetailResponse;
+                return s.session.lifecycle === "closed" &&
+                  s.transcriptGapsCount >= 1
+                  ? s
+                  : undefined;
+              },
+              15_000,
+              "gap-degraded turn synced cleanly to Hub while locally capacity-blocked",
+            );
+
+            // 4. Restore capacity -> node resumes accepting turns!
+            writeFileSync(freeBytesFile, "50000\n", "utf8");
+            const resumedSend = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "fake",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "-p",
+                "normal-offline",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(resumedSend.exitCode, 0, resumedSend.stderr);
+            const sid3 = parseStructuredData<{ readonly sessionId: string }>(
+              resumedSend.stdout,
+            ).data.sessionId;
+            await runSourceCliCommand({
+              args: ["close", sid3],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+          },
+        );
+
+        // Also cover local_only mode capacity block, mid-turn gap degradation, and recovery.
+        const localFreeFile = path.join(tempDir, "local-free-bytes.txt");
+        writeFileSync(localFreeFile, "50000\n", "utf8");
+        await withIsolatedTestEnv(
+          t,
+          {
+            extraEnv: {
+              STAR_MIN_FREE_BYTES: "10000",
+              STAR_TEST_FREE_BYTES_FILE: localFreeFile,
+            },
+            fakeConfig: {
+              harnessVersion: "fake-local-cap-1.0.0",
+              authenticated: true,
+              models: [
+                {
+                  model: "acme/shared-model",
+                  provider: "acme",
+                  supportedEfforts: ["medium"],
+                  defaultEffort: "medium",
+                  enabled: true,
+                },
+              ],
+              turns: [
+                { matchPrompt: "ok", resultText: "local-ok" },
+                {
+                  matchPrompt: "local-mid-gap",
+                  waitForFileBeforeTurnStart: path.join(
+                    tempDir,
+                    "local-gate.flag",
+                  ),
+                  events: [
+                    {
+                      method: "item/event",
+                      event: {
+                        kind: "transcript_item",
+                        itemKind: "assistant_message",
+                        role: "final",
+                        contentText: "L".repeat(6000),
+                        completeness: "complete",
+                      },
+                    },
+                  ],
+                  resultText: "R".repeat(6000),
+                },
+              ],
+            },
+          },
+          async (localCtx) => {
+            const invLocal = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "fake",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "-p",
+                "local-mid-gap",
+                "--detach",
+              ],
+              cwd: localCtx.repoDir,
+              env: localCtx.env,
+            });
+            assert.equal(invLocal.exitCode, 0, invLocal.stderr);
+            const localData = parseStructuredData<{
+              readonly sessionId: string;
+              readonly turnId: string;
+            }>(invLocal.stdout).data;
+
+            writeFileSync(localFreeFile, "100\n", "utf8");
+            writeFileSync(
+              path.join(tempDir, "local-gate.flag"),
+              "go\n",
+              "utf8",
+            );
+            const waitedLocal = await runSourceCliCommand({
+              args: ["wait", "--all", localData.turnId],
+              cwd: localCtx.repoDir,
+              env: localCtx.env,
+            });
+            assert.equal(waitedLocal.exitCode, 0);
+            const waitedTurns = parseStructuredData<{
+              readonly turns: readonly {
+                readonly status: string;
+                readonly hasTranscriptGap: boolean;
+              }[];
+            }>(waitedLocal.stdout).data.turns;
+            assert.equal(waitedTurns[0]?.status, "completed");
+            assert.equal(waitedTurns[0]?.hasTranscriptGap, true);
+
+            const rejectedLocal = await runSourceCliCommand({
+              args: ["send", localData.sessionId, "-p", "ok"],
+              cwd: localCtx.repoDir,
+              env: localCtx.env,
+            });
+            assert.equal(rejectedLocal.exitCode, 1);
+            assert.equal(
+              JSON.parse(rejectedLocal.stderr).data.code,
+              "CAPACITY_EXCEEDED",
+            );
+
+            writeFileSync(localFreeFile, "50000\n", "utf8");
+            const resumedLocal = await runSourceCliCommand({
+              args: ["send", localData.sessionId, "-p", "ok"],
+              cwd: localCtx.repoDir,
+              env: localCtx.env,
+            });
+            assert.equal(resumedLocal.exitCode, 0, resumedLocal.stderr);
+            await runSourceCliCommand({
+              args: ["close", localData.sessionId],
+              cwd: localCtx.repoDir,
+              env: localCtx.env,
+            });
+          },
+        );
+      } finally {
+        await proxy.stop();
+        await hub.stop();
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+});
