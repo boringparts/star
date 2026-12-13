@@ -133,7 +133,11 @@ export async function runJourneys(options: {
       await journey.assertions({ context, results });
       passed.push(`${options.mode}:${journey.name}:passed`);
     } finally {
-      await rm(workDir, { recursive: true, force: true });
+      try {
+        await journey.teardown?.(context);
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
     }
   }
   return passed;

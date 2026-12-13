@@ -28,4 +28,5 @@ export type CliJourney = {
     readonly context: CliJourneyContext;
     readonly results: readonly CliJourneyResult[];
   }): Promise<void>;
+  teardown?(context: CliJourneyContext): Promise<void>;
 };

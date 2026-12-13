@@ -1,0 +1,450 @@
+import { text } from "@boringparts/cli-contract";
+import {
+  transcriptRecordSchema,
+  type HarnessHealth,
+  type HubDiagnostics,
+  type HubModelsResponse,
+  type HubNodeDetailResponse,
+  type HubNodesResponse,
+  type HubSessionDetailResponse,
+  type HubSessionsResponse,
+  type HubTurnDetailResponse,
+  type QuotaSnapshot,
+  type ToolCall,
+  type TranscriptEntryIndex,
+  type TranscriptRecord,
+  type Turn,
+  type UsageLedgerEntry,
+  type Workspace,
+} from "@star/protocol";
+
+import type { ExportCommandData } from "./handlers.ts";
+import { toSafeTextLines, toSingleSafeLine } from "./text-helpers.ts";
+
+const KNOWN_TRANSCRIPT_KEYS = new Set<string>(
+  Object.keys(transcriptRecordSchema.shape),
+);
+
+function formatHarnessLine(harness: HarnessHealth): string {
+  const version =
+    harness.version !== undefined ? ` version=${harness.version}` : "";
+  const msg =
+    harness.message !== undefined
+      ? ` message=${toSingleSafeLine(harness.message, "")}`
+      : "";
+  return `  Harness ${harness.harness}: status=${harness.status}${version} observedAt=${harness.observedAt}${msg}`;
+}
+
+function formatQuotaSnapshotLines(snapshot: QuotaSnapshot): string[] {
+  const auth =
+    snapshot.authError !== undefined
+      ? ` authError=${toSingleSafeLine(snapshot.authError, "")}`
+      : "";
+  const rate =
+    snapshot.rateLimitError !== undefined
+      ? ` rateLimitError=${toSingleSafeLine(snapshot.rateLimitError, "")}`
+      : "";
+  const lines: string[] = [
+    `  Quota ${snapshot.harness} (${snapshot.snapshotId}): observedAt=${snapshot.observedAt}${auth}${rate} [advisory only; does not imply dispatch permission]`,
+  ];
+  if (snapshot.windows.length === 0) {
+    lines.push("    (no quota windows reported)");
+    return lines;
+  }
+  for (const w of snapshot.windows) {
+    const parts: string[] = [
+      `scope=${w.scope}`,
+      `window=${w.windowKey}`,
+      ...(w.provider !== undefined ? [`provider=${w.provider}`] : []),
+      ...(w.pool !== undefined ? [`pool=${w.pool}`] : []),
+      ...(w.windowDurationMins !== undefined
+        ? [`durationMins=${String(w.windowDurationMins)}`]
+        : []),
+      ...(w.usedPercent !== undefined
+        ? [`used=${String(w.usedPercent)}%`]
+        : []),
+      ...(w.remainingPercent !== undefined
+        ? [`remaining=${String(w.remainingPercent)}%`]
+        : []),
+      ...(w.limited !== undefined ? [`limited=${String(w.limited)}`] : []),
+      ...(w.resetsAt !== undefined ? [`resetsAt=${w.resetsAt}`] : []),
+    ];
+    lines.push(`    Window: ${parts.join(" ")}`);
+  }
+  return lines;
+}
+
+function formatWorkspaceLines(ws: Workspace): string[] {
+  const lines: string[] = [
+    `Workspace: mode=${ws.mode} effectiveCwd=${toSingleSafeLine(ws.effectiveCwd, "-")} worktreeRetained=${String(ws.worktreeRetained)} keepWorktree=${String(ws.keepWorktree)}`,
+  ];
+  if (ws.worktreePath !== undefined) {
+    lines.push(`WorktreePath: ${toSingleSafeLine(ws.worktreePath, "-")}`);
+  }
+  if (ws.baseCommit !== undefined || ws.headCommit !== undefined) {
+    lines.push(
+      `Commits: baseCommit=${ws.baseCommit ?? "-"} headCommit=${ws.headCommit ?? "-"}`,
+    );
+  }
+  if (ws.preservedGitRef !== undefined) {
+    lines.push(`PreservedGitRef: ${ws.preservedGitRef}`);
+  }
+  return lines;
+}
+
+function formatTurnLines(turn: Turn): string[] {
+  const obs = turn.observedTarget;
+  const reqTarget = `${turn.requestedTarget.harness}/${turn.requestedTarget.model}${turn.requestedTarget.effort !== undefined ? ` effort=${turn.requestedTarget.effort}` : ""}`;
+  const obsTarget =
+    obs !== undefined
+      ? `provider=${obs.provider ?? "-"} model=${obs.model ?? "-"} effort=${obs.effort ?? "-"} version=${obs.harnessVersion ?? "-"} nativeSession=${obs.nativeSessionId ?? "-"}`
+      : "(none reported)";
+  const lines: string[] = [
+    `Turn #${String(turn.turnSeq)} (${turn.turnId}): status=${turn.status} gap=${String(turn.hasTranscriptGap)} startedAt=${turn.startedAt} endedAt=${turn.endedAt ?? "-"}`,
+    `  RequestedTarget: ${toSingleSafeLine(reqTarget, "-")} (${turn.effortSelection})`,
+    `  ObservedTarget: ${toSingleSafeLine(obsTarget, "-")}`,
+  ];
+  if (turn.status === "unknown") {
+    lines.push("  StatusNote: turn stop state is unconfirmed (unknown).");
+  } else if (turn.status === "lost") {
+    lines.push(
+      "  StatusNote: turn execution stopped but output was lost (lost).",
+    );
+  }
+  if (turn.error !== undefined) {
+    lines.push(
+      `  Error: code=${turn.error.code} message=${toSingleSafeLine(turn.error.message, "error")}`,
+    );
+  }
+  if (turn.promptText !== undefined) {
+    for (const line of toSafeTextLines(turn.promptText, "(empty prompt)")) {
+      lines.push(`  Prompt: ${line}`);
+    }
+  }
+  if (turn.resultText !== undefined) {
+    for (const line of toSafeTextLines(turn.resultText, "(empty result)")) {
+      lines.push(`  Result: ${line}`);
+    }
+  }
+  return lines;
+}
+
+function formatToolCallLines(toolCalls: readonly ToolCall[]): string[] {
+  if (toolCalls.length === 0) {
+    return [];
+  }
+  return toolCalls.map(
+    (tc) =>
+      `  ToolCall ${tc.toolCallId} (turn=${tc.turnId} parent=${tc.parentToolCallId ?? "root"}): name=${toSingleSafeLine(tc.toolName, "tool")} status=${tc.status} completeness=${tc.completeness} durationMs=${tc.durationMs !== undefined ? String(tc.durationMs) : "-"} inputEntry=${tc.inputEntryId ?? "-"} outputEntry=${tc.outputEntryId ?? "-"}`,
+  );
+}
+
+function formatUsageLedgerLines(
+  entries: readonly UsageLedgerEntry[],
+): string[] {
+  if (entries.length === 0) {
+    return [];
+  }
+  return entries.map((u) => {
+    const t = u.tokens;
+    const tokenSummary =
+      t !== undefined
+        ? `in=${t.inputTokens !== undefined ? String(t.inputTokens) : "-"} cached=${t.cachedInputTokens !== undefined ? String(t.cachedInputTokens) : "-"} cacheWrite=${t.cacheWriteInputTokens !== undefined ? String(t.cacheWriteInputTokens) : "-"} out=${t.outputTokens !== undefined ? String(t.outputTokens) : "-"} reasoning=${t.reasoningOutputTokens !== undefined ? String(t.reasoningOutputTokens) : "-"} total=${t.totalTokens !== undefined ? String(t.totalTokens) : "-"}`
+        : "none";
+    const costSummary =
+      u.cost !== undefined
+        ? `${String(u.cost.rawAmount)} ${u.cost.currency} (${u.cost.source})`
+        : "-";
+    return `  Usage ${u.ledgerId} (turn=${u.turnId}): harness=${u.harness} provider=${u.provider ?? "-"} model=${u.model ?? "-"} tokens=[${tokenSummary}] incomplete=${u.usageIncomplete !== undefined ? String(u.usageIncomplete) : "-"} cost=${costSummary} quotaSnapshot=${u.quotaSnapshotId ?? "-"}`;
+  });
+}
+
+function classifyThoughtPresentation(entry: TranscriptEntryIndex): string {
+  if (entry.kind === "thought") {
+    return entry.byteLength === 0 && entry.contentBlobHash === undefined
+      ? "thought (counts-only/no-text)"
+      : "thought (full-text)";
+  }
+  if (entry.kind === "thought_summary") {
+    return entry.byteLength === 0 && entry.contentBlobHash === undefined
+      ? "thought_summary (counts-only/no-text)"
+      : "thought_summary (summary-only)";
+  }
+  return entry.kind;
+}
+
+function formatTranscriptIndexLines(
+  entries: readonly TranscriptEntryIndex[],
+  totalCount: number,
+  nextCursor: string | undefined,
+): string[] {
+  const header = `TranscriptEntries: showing=${String(entries.length)} total=${String(totalCount)}${nextCursor !== undefined ? ` nextCursor=${nextCursor}` : ""}`;
+  const lines: string[] = [header];
+  for (const entry of entries) {
+    const kindLabel = classifyThoughtPresentation(entry);
+    const omitted =
+      entry.omittedBytes !== undefined
+        ? ` omittedBytes=${String(entry.omittedBytes)}`
+        : "";
+    const tool =
+      entry.toolCallId !== undefined
+        ? ` toolCall=${entry.toolCallId} parentToolCall=${entry.parentToolCallId ?? "root"}`
+        : "";
+    const nativeInfo =
+      entry.nativeType !== undefined
+        ? ` nativeType=${toSingleSafeLine(entry.nativeType, "-")}`
+        : "";
+    const attInfo =
+      entry.attachment !== undefined
+        ? ` attachment=${entry.attachment.attachmentId}(${entry.attachment.delivery}${entry.attachment.externalUri !== undefined ? ` uri=${toSingleSafeLine(entry.attachment.externalUri, "-")}` : ""})`
+        : "";
+    const summaryInfo =
+      entry.summary !== undefined
+        ? ` summary=${toSingleSafeLine(entry.summary, "-")}`
+        : "";
+    lines.push(
+      `  [#${String(entry.sequence)}] ${entry.entryId} turn=${entry.turnId ?? "-"} source=${entry.source} harness=${entry.harness ?? "-"}(${entry.harnessVersion ?? "-"}) kind=${kindLabel} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${nativeInfo}${tool}${attInfo}${summaryInfo}`,
+    );
+  }
+  return lines;
+}
+
+export function formatFailureLine(payload: {
+  readonly code: string;
+  readonly message: string;
+}): ReturnType<typeof text.line> {
+  return text.line(
+    toSingleSafeLine(`[${payload.code}] ${payload.message}`, "Command failed."),
+  );
+}
+
+export function presentNodesText(payload: HubNodesResponse) {
+  const lines: [string, ...string[]] = [
+    `Nodes: count=${String(payload.items.length)} total=${String(payload.totalCount)}${payload.nextCursor !== undefined ? ` nextCursor=${payload.nextCursor}` : ""}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("No matching nodes found.");
+    return text.lines(lines);
+  }
+  for (const node of payload.items) {
+    const cap =
+      node.capacityBlocked !== undefined
+        ? ` capacityBlocked=${String(node.capacityBlocked)}`
+        : "";
+    lines.push(
+      `Node ${node.nodeId}: lastHeartbeatAt=${node.lastHeartbeatAt} catalogObservedAt=${node.catalogObservedAt ?? "-"} diagnosticsObservedAt=${node.diagnosticsObservedAt ?? "-"} sessions=${String(node.sessionsCount)} models=${String(node.modelsCount)} gaps=${String(node.transcriptGapsCount)}${cap}`,
+    );
+    for (const h of node.harnesses) {
+      lines.push(formatHarnessLine(h));
+    }
+    for (const q of node.quotaSnapshots) {
+      lines.push(...formatQuotaSnapshotLines(q));
+    }
+  }
+  return text.lines(lines);
+}
+
+export function presentNodeDetailText(payload: HubNodeDetailResponse) {
+  const lines: [string, ...string[]] = [
+    `Node ${payload.nodeId}: lastHeartbeatAt=${payload.lastHeartbeatAt} catalogObservedAt=${payload.catalogObservedAt ?? "-"} diagnosticsObservedAt=${payload.diagnosticsObservedAt ?? "-"} sessions=${String(payload.sessionsCount)}`,
+  ];
+  if (payload.catalog !== undefined) {
+    lines.push(`Catalog models=${String(payload.catalog.models.length)}:`);
+    for (const h of payload.catalog.harnesses) {
+      lines.push(formatHarnessLine(h));
+    }
+  }
+  for (const q of payload.quotaSnapshots) {
+    lines.push(...formatQuotaSnapshotLines(q));
+  }
+  for (const s of payload.sessions) {
+    lines.push(
+      `  Session ${s.sessionId}: status=${s.summaryStatus} target=${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} turns=${String(s.turnCount)}`,
+    );
+  }
+  return text.lines(lines);
+}
+
+export function presentModelsText(payload: HubModelsResponse) {
+  const lines: [string, ...string[]] = [
+    `Models: count=${String(payload.items.length)} total=${String(payload.totalCount)}${payload.nextCursor !== undefined ? ` nextCursor=${payload.nextCursor}` : ""}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("No matching models found.");
+    return text.lines(lines);
+  }
+  for (const item of payload.items) {
+    const efforts =
+      item.supportedEfforts.length > 0
+        ? item.supportedEfforts.join(",")
+        : "harness-default";
+    lines.push(
+      `  node=${item.nodeId} harness=${item.harness} model=${toSingleSafeLine(item.model, "-")} provider=${item.provider ?? "-"} efforts=[${efforts}] defaultEffort=${item.defaultEffort ?? "-"} enabled=${String(item.enabled)} observedAt=${item.observedAt}`,
+    );
+  }
+  return text.lines(lines);
+}
+
+export function presentSessionsText(payload: HubSessionsResponse) {
+  const lines: [string, ...string[]] = [
+    `Sessions: count=${String(payload.items.length)} total=${String(payload.totalCount)}${payload.nextCursor !== undefined ? ` nextCursor=${payload.nextCursor}` : ""}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("No matching sessions found.");
+    return text.lines(lines);
+  }
+  for (const s of payload.items) {
+    const obs = s.observedTarget;
+    lines.push(
+      `  ${s.sessionId} node=${s.nodeId} status=${s.summaryStatus} (lifecycle=${s.lifecycle}) target=${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} effort=${s.executionTarget.effort ?? s.effortSelection} observedProvider=${obs?.provider ?? "-"} observedModel=${toSingleSafeLine(obs?.model, "-")} observedEffort=${obs?.effort ?? "-"} turns=${String(s.turnCount)} gaps=${String(s.transcriptGapsCount)} updatedAt=${s.updatedAt}`,
+    );
+  }
+  return text.lines(lines);
+}
+
+export function presentSessionDetailText(payload: HubSessionDetailResponse) {
+  const s = payload.session;
+  const obs = s.observedTarget;
+  const lines: [string, ...string[]] = [
+    `Session ${s.sessionId}: node=${s.nodeId} status=${s.summaryStatus} (lifecycle=${s.lifecycle}) turns=${String(s.turnCount)} gaps=${String(payload.transcriptGapsCount)}`,
+    `RequestedTarget: ${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} effort=${s.executionTarget.effort ?? "-"} (${s.effortSelection})`,
+    `ObservedTarget: provider=${obs?.provider ?? "-"} model=${toSingleSafeLine(obs?.model, "-")} effort=${obs?.effort ?? "-"} version=${obs?.harnessVersion ?? "-"} nativeSession=${obs?.nativeSessionId ?? "-"}`,
+  ];
+  lines.push(...formatWorkspaceLines(s.workspace));
+  for (const turn of payload.turns) {
+    lines.push(...formatTurnLines(turn));
+  }
+  lines.push(...formatToolCallLines(payload.toolCalls));
+  lines.push(...formatUsageLedgerLines(payload.usageLedger));
+  lines.push(
+    ...formatTranscriptIndexLines(
+      payload.transcriptEntries,
+      payload.transcriptEntriesTotalCount,
+      payload.nextTranscriptCursor,
+    ),
+  );
+  return text.lines(lines);
+}
+
+export function presentTurnDetailText(payload: HubTurnDetailResponse) {
+  const s = payload.session;
+  const lines: [string, ...string[]] = [
+    `Session ${s.sessionId}: node=${s.nodeId} status=${s.summaryStatus} (lifecycle=${s.lifecycle})`,
+  ];
+  lines.push(...formatWorkspaceLines(s.workspace));
+  lines.push(...formatTurnLines(payload.turn));
+  lines.push(...formatToolCallLines(payload.toolCalls));
+  lines.push(...formatUsageLedgerLines(payload.usageLedger));
+  lines.push(
+    ...formatTranscriptIndexLines(
+      payload.transcriptEntries,
+      payload.transcriptEntriesTotalCount,
+      payload.nextTranscriptCursor,
+    ),
+  );
+  return text.lines(lines);
+}
+
+export function presentEntryDetailText(record: TranscriptRecord) {
+  const kindLabel = classifyThoughtPresentation(record);
+  const lines: [string, ...string[]] = [
+    `Entry ${record.entryId}: session=${record.sessionId} seq=${String(record.sequence)} turn=${record.turnId ?? "-"} observedAt=${record.observedAt}`,
+    `Origin: source=${record.source} harness=${record.harness ?? "-"} version=${record.harnessVersion ?? "-"} kind=${kindLabel} role=${record.role} nativeType=${toSingleSafeLine(record.nativeType, "-")} nativeItemId=${record.nativeItemId ?? "-"}`,
+    `Completeness: ${record.completeness} byteLength=${String(record.byteLength)}${record.omittedBytes !== undefined ? ` omittedBytes=${String(record.omittedBytes)}` : ""}`,
+  ];
+  if (
+    record.toolCallId !== undefined ||
+    record.parentToolCallId !== undefined
+  ) {
+    lines.push(
+      `ToolCall: id=${record.toolCallId ?? "-"} parent=${record.parentToolCallId ?? "root"}`,
+    );
+  }
+  if (record.replacesEquivalentEntryIds !== undefined) {
+    lines.push(
+      `ReplacesEquivalentEntries: ${record.replacesEquivalentEntryIds.join(",")}`,
+    );
+  }
+  if (record.attachment !== undefined) {
+    const att = record.attachment;
+    lines.push(
+      `Attachment: id=${att.attachmentId} delivery=${att.delivery} mediaType=${att.mediaType ?? "-"} name=${toSingleSafeLine(att.originalName, "-")} byteLength=${att.byteLength !== undefined ? String(att.byteLength) : "-"} sha256=${att.sha256 ?? "-"} relativeExportPath=${att.relativeExportPath ?? "-"} externalUri=${toSingleSafeLine(att.externalUri, "-")}`,
+    );
+  }
+  if (record.contentText !== undefined) {
+    for (const line of toSafeTextLines(record.contentText, "(empty content)")) {
+      lines.push(`Content: ${line}`);
+    }
+  } else {
+    lines.push("Content: (none)");
+  }
+  if (record.nativePayload !== undefined) {
+    for (const line of toSafeTextLines(
+      JSON.stringify(record.nativePayload),
+      "{}",
+    )) {
+      lines.push(`NativePayload: ${line}`);
+    }
+  }
+  const extraEntries = Object.entries(record).filter(
+    ([key, val]) => !KNOWN_TRANSCRIPT_KEYS.has(key) && val !== undefined,
+  );
+  for (const [key, val] of extraEntries) {
+    lines.push(
+      `Extension[${key}]: ${toSingleSafeLine(JSON.stringify(val), "-")}`,
+    );
+  }
+  return text.lines(lines);
+}
+
+export function presentDiagnosticsText(payload: HubDiagnostics) {
+  const s = payload.storage;
+  const lines: [string, ...string[]] = [
+    `HubDiagnostics: observedAt=${payload.observedAt} nodes=${String(payload.nodes.length)}`,
+    `HubStorage: dbBytes=${String(s.dbBytes)} blobBytes=${String(s.blobBytes)} compressedBlobBytes=${s.compressedBlobBytes !== undefined ? String(s.compressedBlobBytes) : "-"} attachmentBytes=${String(s.attachmentBytes)} sessions=${String(s.sessionsCount)} turns=${String(s.turnsCount)} entries=${String(s.transcriptEntriesCount)} gaps=${String(s.transcriptGapsCount)} usageLedger=${s.usageLedgerCount !== undefined ? String(s.usageLedgerCount) : "-"}`,
+  ];
+  for (const node of payload.nodes) {
+    lines.push(
+      `Node ${node.nodeId}: lastHeartbeatAt=${node.lastHeartbeatAt} diagnosticsObservedAt=${node.diagnosticsObservedAt ?? "-"} catalogObservedAt=${node.catalogObservedAt ?? "-"}`,
+    );
+    const diag = node.diagnostics;
+    if (diag === undefined) {
+      lines.push("  (no node diagnostics reported yet)");
+      continue;
+    }
+    lines.push(
+      `  WorkerPool: hits=${String(diag.workerPool.hits)} misses=${String(diag.workerPool.misses)} evictions=${String(diag.workerPool.evictions)} managedProcesses=${String(diag.workerPool.managedProcesses.length)}`,
+    );
+    for (const proc of diag.workerPool.managedProcesses) {
+      lines.push(
+        `    Process pid=${String(proc.pid)} harness=${proc.harness} activeSessions=${String(proc.activeSessions)} idleSince=${proc.idleSince ?? "-"}`,
+      );
+    }
+    const timings = Object.entries(diag.phaseTimingsMs)
+      .map(([k, v]) => `${k}=${String(v)}`)
+      .join(", ");
+    lines.push(`  PhaseTimingsMs: ${timings || "(none)"}`);
+    lines.push(
+      `  NodeStorage: dbBytes=${String(diag.storage.dbBytes)} blobBytes=${String(diag.storage.blobBytes)} availableDiskBytes=${diag.storage.availableDiskBytes !== undefined ? String(diag.storage.availableDiskBytes) : "-"} capacityBlocked=${String(diag.storage.capacityBlocked)} transcriptGaps=${String(diag.transcriptGapsCount)}`,
+    );
+    lines.push(
+      `  Outbox: pendingCount=${String(diag.outbox.pendingCount)} pendingBytes=${String(diag.outbox.pendingBytes)} ackedCount=${String(diag.outbox.ackedCount)} configuredHubUrl=${toSingleSafeLine(diag.outbox.configuredHubUrl, "-")} lastSyncAt=${diag.outbox.lastSyncAt ?? "-"} lastSyncError=${toSingleSafeLine(diag.outbox.lastSyncError, "-")}`,
+    );
+    for (const h of diag.harnesses) {
+      lines.push(formatHarnessLine(h));
+    }
+  }
+  return text.lines(lines);
+}
+
+export function presentExportText(payload: ExportCommandData) {
+  const lines: [string, ...string[]] = [
+    `Export completed: outDir=${toSingleSafeLine(payload.outDir, ".")}`,
+    `Transcript: ${toSingleSafeLine(payload.transcriptPath, "transcript.jsonl")} records=${String(payload.recordsCount)} gaps=${String(payload.gapsCount)}`,
+    `Attachments: downloaded=${String(payload.inlineAttachmentsDownloaded)} externalReferences=${String(payload.externalReferencesCount)} totalBytes=${String(payload.totalAttachmentBytes)}`,
+  ];
+  for (const relPath of payload.attachmentPaths) {
+    lines.push(`  File: ${toSingleSafeLine(relPath, "-")}`);
+  }
+  return text.lines(lines);
+}

@@ -59,6 +59,57 @@ export type TranscriptAttachmentRef = z.output<
   typeof transcriptAttachmentRefSchema
 >;
 
+const SAFE_PATH_SEGMENT_CHARS = /[^A-Za-z0-9._-]/gu;
+
+function sanitizeFilenameSegment(
+  raw: string | undefined,
+  fallback: string,
+): string {
+  if (raw === undefined) {
+    return fallback;
+  }
+  const normalized = raw.replaceAll("\\", "/");
+  const base = normalized.split("/").at(-1) ?? "";
+  const cleaned = base
+    .replace(SAFE_PATH_SEGMENT_CHARS, "_")
+    .replace(/^\.+/u, "")
+    .slice(0, 80);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+/**
+ * Builds a deterministic, traversal-safe relative export path for an inline
+ * attachment under `attachments/<attachmentId>-<safeName>`.
+ */
+export function buildSafeAttachmentExportPath(
+  attachmentId: string,
+  originalName?: string,
+): string {
+  const safeId = sanitizeFilenameSegment(attachmentId, "attachment");
+  const safeName = sanitizeFilenameSegment(originalName, "attachment.bin");
+  return `attachments/${safeId}-${safeName}`;
+}
+
+/**
+ * Validates that a relative export path cannot escape the target export
+ * directory via leading slashes, drive prefixes, backslashes, NUL bytes, or `..`.
+ */
+export function isSafeRelativeExportPath(relativePath: string): boolean {
+  if (
+    relativePath.length === 0 ||
+    relativePath.includes("\0") ||
+    relativePath.includes("\\") ||
+    relativePath.includes(":") ||
+    relativePath.startsWith("/")
+  ) {
+    return false;
+  }
+  const segments = relativePath.split("/");
+  return segments.every(
+    (segment) => segment.length > 0 && segment !== "." && segment !== "..",
+  );
+}
+
 export const transcriptEntryIndexSchema = z.object({
   entryId: entryIdSchema,
   sessionId: sessionIdSchema,

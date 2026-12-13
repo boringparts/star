@@ -1,17 +1,23 @@
 import {
   attachmentIdParamSchema,
   entryIdParamSchema,
+  hubExportJsonlQuerySchema,
   hubIngestBatchRequestSchema,
+  hubModelsQuerySchema,
+  hubNodesQuerySchema,
+  hubSessionsQuerySchema,
   hubTranscriptSliceQuerySchema,
   nodeIdParamSchema,
   sessionIdParamSchema,
   turnIdParamSchema,
+  type HubExportRecord,
 } from "@star/protocol";
+import type { Context } from "hono";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 
 import { createTokenAuthMiddleware } from "./auth.ts";
-import type { HubStorage } from "./storage.ts";
+import { InvalidCursorError, type HubStorage } from "./storage.ts";
 import { zValidator } from "./z-validator.ts";
 
 export type HubAppOptions = {
@@ -36,6 +42,50 @@ function createAttachmentByteStream(
       offset = end;
     },
   });
+}
+
+function createNdjsonExportStream(
+  iterator: Generator<HubExportRecord, void, void>,
+): ReadableStream<Uint8Array<ArrayBuffer>> {
+  const encoder = new TextEncoder();
+  const linesPerChunk = 32;
+  return new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      const lines: string[] = [];
+      for (let i = 0; i < linesPerChunk; i += 1) {
+        const next = iterator.next();
+        if (next.done) {
+          if (lines.length > 0) {
+            controller.enqueue(Uint8Array.from(encoder.encode(lines.join(""))));
+          }
+          controller.close();
+          return;
+        }
+        lines.push(`${JSON.stringify(next.value)}\n`);
+      }
+      controller.enqueue(Uint8Array.from(encoder.encode(lines.join(""))));
+    },
+    cancel() {
+      iterator.return(undefined);
+    },
+  });
+}
+
+function jsonWithCursorGuard<T>(context: Context, load: () => T) {
+  try {
+    return context.json(load(), 200);
+  } catch (error) {
+    if (error instanceof InvalidCursorError) {
+      return context.json(
+        {
+          code: "VALIDATION_ERROR" as const,
+          message: error.message,
+        },
+        400,
+      );
+    }
+    throw error;
+  }
 }
 
 /**
@@ -112,6 +162,48 @@ export function createHubApp(options: HubAppOptions) {
     )
     .get("/api/v1/diagnostics", requireReadAuth, (context) =>
       context.json(storage.getDiagnostics(), 200),
+    )
+    .get(
+      "/api/v1/nodes",
+      requireReadAuth,
+      zValidator("query", hubNodesQuerySchema),
+      (context) => {
+        const query = context.req.valid("query");
+        return jsonWithCursorGuard(context, () => storage.listNodes(query));
+      },
+    )
+    .get(
+      "/api/v1/models",
+      requireReadAuth,
+      zValidator("query", hubModelsQuerySchema),
+      (context) => {
+        const query = context.req.valid("query");
+        return jsonWithCursorGuard(context, () => storage.listModels(query));
+      },
+    )
+    .get(
+      "/api/v1/sessions",
+      requireReadAuth,
+      zValidator("query", hubSessionsQuerySchema),
+      (context) => {
+        const query = context.req.valid("query");
+        return jsonWithCursorGuard(context, () => storage.listSessions(query));
+      },
+    )
+    .get(
+      "/api/v1/export/jsonl",
+      requireReadAuth,
+      zValidator("query", hubExportJsonlQuerySchema),
+      (context) => {
+        const query = context.req.valid("query");
+        const stream = createNdjsonExportStream(
+          storage.iterateExportRecords(query),
+        );
+        return context.body(stream, 200, {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "cache-control": "no-store",
+        });
+      },
     )
     .get(
       "/api/v1/nodes/:nodeId",
