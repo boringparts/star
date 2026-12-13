@@ -48,10 +48,13 @@ void describe("S2 OpenCodeAdapter driving real opencode v2.4.5", () => {
 
         await withIsolatedOpenCodeTestEnv(
           t,
-          { configContent, dbMode: "file" },
+          { configContent, dbMode: "memory" },
           async (envCtx) => {
             let sawRetryOnce = false;
             let capturedServerPid: number | undefined;
+            let capturedTermination:
+              | ReturnType<OpenCodeAdapter["getLastLeaseTermination"]>
+              | undefined;
 
             fakeServer.setHandler((ctx) => {
               if (ctx.request.messages.at(-1)?.role === "tool") {
@@ -157,9 +160,11 @@ void describe("S2 OpenCodeAdapter driving real opencode v2.4.5", () => {
                       capturedServerPid = stats.managedProcesses[0].pid;
                     }
                     await adapter.shutdown();
+                    capturedTermination = adapter.getLastLeaseTermination();
                   },
                 };
               },
+              skipColdResume: true,
               shellWriteCheck: {
                 prompt: "contract-shell-write",
                 relativePath: "shared-contract/file.txt",
@@ -182,6 +187,14 @@ void describe("S2 OpenCodeAdapter driving real opencode v2.4.5", () => {
                 `Expected opencode serve PID ${String(capturedServerPid)} to exit cleanly on stdin close`,
               );
             }
+            assert.ok(capturedTermination !== undefined);
+            assert.equal(capturedTermination.code, 0);
+            assert.equal(capturedTermination.signal, null);
+            assert.equal(
+              capturedTermination.forcedKill,
+              false,
+              "Expected resident opencode serve to exit cleanly via stdin EOF without SIGKILL fallback",
+            );
           },
         );
       } finally {
@@ -398,6 +411,10 @@ void describe("S2 OpenCodeAdapter driving real opencode v2.4.5", () => {
               assert.equal(oneUsage?.cost?.source, "harness_reported_unknown");
             } finally {
               await adapter.shutdown();
+              const memoryTerm = adapter.getLastLeaseTermination();
+              assert.equal(memoryTerm?.code, 0);
+              assert.equal(memoryTerm?.signal, null);
+              assert.equal(memoryTerm?.forcedKill, false);
               if (memoryServerPid !== undefined) {
                 assert.equal(
                   isPidAlive(memoryServerPid),
@@ -613,6 +630,10 @@ void describe("S2 OpenCodeAdapter driving real opencode v2.4.5", () => {
               assert.ok(nativeSessionId !== undefined);
             } finally {
               await adapter1.shutdown();
+              const fileTerm1 = adapter1.getLastLeaseTermination();
+              assert.equal(fileTerm1?.code, 0);
+              assert.equal(fileTerm1?.signal, null);
+              assert.equal(fileTerm1?.forcedKill, false);
             }
 
             // Brand new OpenCodeAdapter & child `opencode serve` process booting strictly from persistent SQLite DB.

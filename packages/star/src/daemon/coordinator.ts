@@ -3,9 +3,11 @@ import { performance } from "node:perf_hooks";
 
 import type {
   AgentSession,
+  CatalogModel,
   CloseReceipt,
   DaemonDiagnostics,
   DoctorResponse,
+  HarnessHealth,
   InterruptResponse,
   InvokeRequest,
   InvokeResponse,
@@ -25,14 +27,19 @@ import type {
   WaitRequest,
   WaitResponse,
 } from "@star/protocol";
+import { knownHarnessValues } from "@star/protocol";
 import { isTerminalTurnStatus } from "@star/protocol";
 
 import { CodexAdapter } from "../adapters/codex-adapter.ts";
 import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
 import { OpenCodeAdapter } from "../adapters/opencode-adapter.ts";
-import { probeCatalog, probeSingleHarness } from "../adapters/probe.ts";
-import type { HarnessAdapter, HarnessStreamEvent } from "../adapters/types.ts";
+import { probeSingleHarness } from "../adapters/probe.ts";
+import type {
+  HarnessAdapter,
+  HarnessProbeOutcome,
+  HarnessStreamEvent,
+} from "../adapters/types.ts";
 import { StarStorage } from "../storage/sqlite.ts";
 import {
   resolveExistingDirectory,
@@ -125,10 +132,13 @@ export class DaemonCoordinator {
 
   readonly #cachedCatalogByCwd = new Map<
     string,
-    {
-      readonly catalog: RawCatalog;
-      readonly revisions: readonly number[];
-    }
+    Map<
+      string,
+      {
+        readonly outcome: HarnessProbeOutcome;
+        readonly revision: number;
+      }
+    >
   >();
 
   constructor(options: {
@@ -217,35 +227,79 @@ export class DaemonCoordinator {
     }
   }
 
-  #getAdapterCatalogRevisions(): number[] {
-    return [...this.#adapters.values()].map(
-      (adapter) => adapter.getCatalogRevision?.() ?? 0,
-    );
-  }
-
   async getModels(options: {
     readonly cwd: string;
     readonly refresh: boolean;
   }): Promise<RawCatalog> {
     const start = performance.now();
     const resolvedCwd = resolveExistingDirectory(options.cwd) ?? process.cwd();
-    const currentRevisions = this.#getAdapterCatalogRevisions();
-    const cached = this.#cachedCatalogByCwd.get(resolvedCwd);
-    if (
-      !options.refresh &&
-      cached !== undefined &&
-      cached.revisions.length === currentRevisions.length &&
-      cached.revisions.every((rev, idx) => rev === currentRevisions[idx])
-    ) {
-      return cached.catalog;
+    const harnessNames: string[] = [...knownHarnessValues];
+    for (const extra of this.#adapters.keys()) {
+      if (!harnessNames.includes(extra)) {
+        harnessNames.push(extra);
+      }
     }
-    const catalog = await probeCatalog({
+
+    let dirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
+    if (dirCache === undefined) {
+      dirCache = new Map();
+      this.#cachedCatalogByCwd.set(resolvedCwd, dirCache);
+    }
+
+    const outcomes = await Promise.all(
+      harnessNames.map(async (harness) => {
+        const adapter = this.#adapters.get(harness);
+        const monitored = adapter?.isCatalogMonitored?.() ?? true;
+        const rev = adapter?.getCatalogRevision?.() ?? 0;
+        const cached = dirCache.get(harness);
+        if (
+          !options.refresh &&
+          monitored &&
+          cached !== undefined &&
+          cached.revision === rev
+        ) {
+          return cached.outcome;
+        }
+        const outcome = await probeSingleHarness({
+          harness,
+          cwd: resolvedCwd,
+          refresh: options.refresh,
+          daemonEnv: this.#daemonEnv,
+          adapters: this.#adapters,
+        });
+        if (outcome === undefined) {
+          dirCache.delete(harness);
+          return undefined;
+        }
+        const postMonitored = adapter?.isCatalogMonitored?.() ?? true;
+        if (postMonitored) {
+          dirCache.set(harness, {
+            outcome,
+            revision: adapter?.getCatalogRevision?.() ?? 0,
+          });
+        } else {
+          dirCache.delete(harness);
+        }
+        return outcome;
+      }),
+    );
+
+    const harnesses: HarnessHealth[] = [];
+    const models: CatalogModel[] = [];
+    for (const outcome of outcomes) {
+      if (outcome === undefined) {
+        continue;
+      }
+      harnesses.push(outcome.health);
+      models.push(...outcome.models);
+    }
+
+    const catalog: RawCatalog = {
       nodeId: this.#storage.nodeId,
-      cwd: resolvedCwd,
-      refresh: options.refresh,
-      daemonEnv: this.#daemonEnv,
-      adapters: this.#adapters,
-    });
+      observedAt: new Date().toISOString(),
+      harnesses,
+      models,
+    };
     this.#phaseTimingsMs.lastCatalogProbeMs = Number(
       (performance.now() - start).toFixed(2),
     );
@@ -253,10 +307,6 @@ export class DaemonCoordinator {
       "catalog_probe",
       `harnesses=${String(catalog.harnesses.length)}`,
     );
-    this.#cachedCatalogByCwd.set(resolvedCwd, {
-      catalog,
-      revisions: this.#getAdapterCatalogRevisions(),
-    });
     return catalog;
   }
 

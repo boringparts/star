@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
@@ -26,6 +27,7 @@ import {
   openCodeAssistantMessageSchema,
   openCodeInboxListResponseSchema,
   openCodeInterruptResponseSchema,
+  openCodeJobInfoSchema,
   openCodeJobListResponseSchema,
   openCodeMessageListResponseSchema,
   openCodeModelListResponseSchema,
@@ -41,6 +43,7 @@ import {
   parseOpenCodeModelRef,
   parseOpenCodeUsageLimits,
   sanitizeOpenCodeRawEvent,
+  sanitizeOpenCodeToolPayload,
   sha256Text,
   type OpenCodeCatalogLookupEntry,
 } from "./opencode-protocol.ts";
@@ -121,21 +124,69 @@ type ActiveOpenCodeTurn = {
     string,
     { readonly toolName: string; readonly nativeItemId: string }
   >;
+  readonly settledToolIds: Set<string>;
   readonly finalizedPartHashes: Map<string, string>;
   readonly recordedStepUsageIds: Set<string>;
   readonly emittedDivergences: Set<string>;
   nativeSessionId: string;
+  promptPosted: boolean;
   inboxID: string | undefined;
   inboxDelivered: boolean;
   executionStarted: boolean;
   hasStreamedTranscript: boolean;
   hasTranscriptGap: boolean;
   interruptRequested: boolean;
-  interruptDispatched: boolean;
+  interruptCascadePromise: Promise<void> | undefined;
+  interruptCascadePending: boolean;
   resultText: string | undefined;
   observedTarget: ObservedTarget;
   finish: (outcome: HarnessTurnOutcome) => void;
 };
+
+export type OpenCodeLeaseTerminationInfo = {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly forcedKill: boolean;
+};
+
+function normalizeWorkspaceDir(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { readonly code?: unknown }).code
+        : undefined;
+    return code !== "ESRCH";
+  }
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted === true) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 class OpenCodeHttpError extends Error {
   readonly status: number;
@@ -180,6 +231,8 @@ class OpenCodeServerLease {
   readonly baseUrl: string;
   readonly authHeader: string;
   readonly child: ChildProcess;
+  readonly pgid: number | undefined;
+  readonly isMemoryDb: boolean;
   readonly openSessionIds = new Set<string>();
   readonly activeTurnIds = new Set<string>();
   readonly activeTurnsByTurnId = new Map<string, ActiveOpenCodeTurn>();
@@ -193,6 +246,9 @@ class OpenCodeServerLease {
   terminating = false;
 
   #isAlive = true;
+  #activeBorrows = 0;
+  #forcedKillUsed = false;
+  #exitInfo: OpenCodeLeaseTerminationInfo | undefined;
   #stderrTail = "";
   #sseController = new AbortController();
   #sseConnectedOnce = false;
@@ -213,6 +269,8 @@ class OpenCodeServerLease {
     readonly baseUrl: string;
     readonly authHeader: string;
     readonly child: ChildProcess;
+    readonly pgid: number | undefined;
+    readonly isMemoryDb: boolean;
     readonly onCatalogEvent: (dir: string | undefined) => void;
     readonly onEventPayload: (
       envelope: z.output<typeof rawSseEnvelopeSchema>,
@@ -227,6 +285,8 @@ class OpenCodeServerLease {
     this.baseUrl = options.baseUrl;
     this.authHeader = options.authHeader;
     this.child = options.child;
+    this.pgid = options.pgid;
+    this.isMemoryDb = options.isMemoryDb;
     this.#onCatalogEvent = options.onCatalogEvent;
     this.#onEventPayload = options.onEventPayload;
     this.#onSseDisconnected = options.onSseDisconnected;
@@ -241,8 +301,13 @@ class OpenCodeServerLease {
       }
     });
 
-    this.child.once("exit", () => {
+    this.child.once("exit", (code, signal) => {
       this.#isAlive = false;
+      this.#exitInfo = {
+        code,
+        signal,
+        forcedKill: this.#forcedKillUsed,
+      };
       this.#sseController.abort();
       for (const wake of this.#catalogWaiters) {
         wake();
@@ -274,11 +339,20 @@ class OpenCodeServerLease {
     const env = buildManagedHarnessEnv(options.daemonEnv);
     env.OPENCODE_DISABLE_AUTOUPDATE = "1";
     env.OPENCODE_PASSWORD = password;
+    const isMemoryDb = (env.OPENCODE_DB ?? "").trim() === ":memory:";
 
     const child = spawn(options.command, ["serve", "--stdio", "--port", "0"], {
       cwd: options.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+    const pgid =
+      process.platform !== "win32" && child.pid !== undefined
+        ? child.pid
+        : undefined;
+    child.stdin.on("error", () => {
+      // Ignore broken-pipe writes if child crashes concurrently.
     });
 
     const earlyStderr: string[] = [];
@@ -289,12 +363,14 @@ class OpenCodeServerLease {
 
     const baseUrl = await new Promise<string>((resolve, reject) => {
       let settled = false;
+      const rl = createInterface({ input: child.stdout });
       const fail = (error: Error) => {
         if (settled) {
           return;
         }
         settled = true;
         clearTimeout(timer);
+        rl.close();
         reject(error);
       };
 
@@ -306,7 +382,6 @@ class OpenCodeServerLease {
         );
       }, 15_000);
 
-      const rl = createInterface({ input: child.stdout });
       rl.on("line", (line) => {
         if (!settled) {
           const trimmed = line.trim();
@@ -317,6 +392,7 @@ class OpenCodeServerLease {
             const parsed = openCodeServeBannerSchema.parse(JSON.parse(trimmed));
             settled = true;
             clearTimeout(timer);
+            rl.close();
             resolve(parsed.url.replace(/\/+$/u, ""));
           } catch (error) {
             fail(
@@ -336,9 +412,29 @@ class OpenCodeServerLease {
           ),
         );
       });
-    }).catch(async (error: unknown) => {
-      child.stdin.end();
-      child.kill("SIGKILL");
+    }).catch((error: unknown) => {
+      try {
+        child.stdin.end();
+      } catch {
+        // Ignore already closed stdin.
+      }
+      if (pgid !== undefined) {
+        try {
+          process.kill(-pgid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore exited child.
+          }
+        }
+      } else {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore exited child.
+        }
+      }
       throw error;
     });
 
@@ -352,6 +448,8 @@ class OpenCodeServerLease {
       baseUrl,
       authHeader,
       child,
+      pgid,
+      isMemoryDb,
       onCatalogEvent: options.onCatalogEvent,
       onEventPayload: options.onEventPayload,
       onSseDisconnected: options.onSseDisconnected,
@@ -359,16 +457,19 @@ class OpenCodeServerLease {
       onExitCallback: options.onExitCallback,
     });
 
-    await lease.#startEventPump();
-    const info = await lease.getJson("/api/info", openCodeServerInfoSchema);
-    if (!info.version.startsWith("2.")) {
+    try {
+      await lease.#startEventPump();
+      const info = await lease.getJson("/api/info", openCodeServerInfoSchema);
+      if (!info.version.startsWith("2.")) {
+        throw new Error(
+          `opencode serve reported incompatible server version '${info.version}'.`,
+        );
+      }
+      return lease;
+    } catch (error) {
       await lease.terminate();
-      throw new Error(
-        `opencode serve reported incompatible server version '${info.version}'.`,
-      );
+      throw error;
     }
-
-    return lease;
   }
 
   get isAlive(): boolean {
@@ -377,6 +478,24 @@ class OpenCodeServerLease {
 
   get pid(): number | undefined {
     return this.child.pid;
+  }
+
+  get activeBorrows(): number {
+    return this.#activeBorrows;
+  }
+
+  get exitInfo(): OpenCodeLeaseTerminationInfo | undefined {
+    return this.#exitInfo;
+  }
+
+  acquireBorrow(): void {
+    this.#activeBorrows += 1;
+  }
+
+  releaseBorrow(): void {
+    if (this.#activeBorrows > 0) {
+      this.#activeBorrows -= 1;
+    }
   }
 
   get stderrTail(): string {
@@ -389,6 +508,7 @@ class OpenCodeServerLease {
       harness: this.harness,
       harnessVersion: this.harnessVersion,
       ...(this.child.pid !== undefined ? { pid: this.child.pid } : {}),
+      ...(this.pgid !== undefined ? { pgid: this.pgid } : {}),
     };
   }
 
@@ -485,19 +605,26 @@ class OpenCodeServerLease {
         }
 
         if (this.#isAlive && !this.terminating) {
-          await new Promise((resolve) => setTimeout(resolve, 40));
+          await abortableDelay(40, this.#sseController.signal);
         }
       }
     })();
 
-    const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => {
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      connectTimer = setTimeout(() => {
         reject(
           new Error("Timed out waiting for OpenCode SSE server.connected"),
         );
-      }, 10_000),
-    );
-    await Promise.race([initialConnected, timeout]);
+      }, 10_000);
+    });
+    try {
+      await Promise.race([initialConnected, timeout]);
+    } finally {
+      if (connectTimer !== undefined) {
+        clearTimeout(connectTimer);
+      }
+    }
   }
 
   #handleRawSseData(
@@ -530,7 +657,7 @@ class OpenCodeServerLease {
     if (CATALOG_REFRESH_EVENT_TYPES.has(envelope.type)) {
       const dir =
         envelope.location?.directory !== undefined
-          ? path.resolve(envelope.location.directory)
+          ? normalizeWorkspaceDir(envelope.location.directory)
           : undefined;
       this.notifyCatalogChanged(dir);
     }
@@ -609,6 +736,50 @@ class OpenCodeServerLease {
     return schema.parse(json);
   }
 
+  #signalProcessGroup(signal: NodeJS.Signals): void {
+    if (this.pgid !== undefined) {
+      try {
+        process.kill(-this.pgid, signal);
+        return;
+      } catch {
+        // Fall back to direct child kill if process group already disappeared.
+      }
+    }
+    try {
+      this.child.kill(signal);
+    } catch {
+      // Ignore already exited child.
+    }
+  }
+
+  async ensureProcessGroupStopped(): Promise<void> {
+    if (process.platform === "win32" || this.pgid === undefined) {
+      return;
+    }
+    if (!isProcessGroupAlive(this.pgid)) {
+      return;
+    }
+    this.#signalProcessGroup("SIGTERM");
+    const termDeadline = Date.now() + 300;
+    while (Date.now() < termDeadline) {
+      if (!isProcessGroupAlive(this.pgid)) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    if (isProcessGroupAlive(this.pgid)) {
+      this.#forcedKillUsed = true;
+      this.#signalProcessGroup("SIGKILL");
+      const killDeadline = Date.now() + 1000;
+      while (Date.now() < killDeadline) {
+        if (!isProcessGroupAlive(this.pgid)) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+  }
+
   async terminate(): Promise<void> {
     if (this.terminating) {
       return;
@@ -628,20 +799,32 @@ class OpenCodeServerLease {
         // Ignore already closed stdin.
       }
 
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
       const settledCleanly = await Promise.race([
         exited.then(() => true),
-        new Promise<boolean>((resolve) =>
-          setTimeout(() => resolve(false), PROCESS_EXIT_GRACE_MS),
-        ),
+        new Promise<boolean>((resolve) => {
+          graceTimer = setTimeout(() => resolve(false), PROCESS_EXIT_GRACE_MS);
+        }),
       ]);
+      if (graceTimer !== undefined) {
+        clearTimeout(graceTimer);
+      }
       if (!settledCleanly && this.child.exitCode === null) {
-        this.child.kill("SIGKILL");
+        this.#forcedKillUsed = true;
+        this.#signalProcessGroup("SIGKILL");
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           exited,
-          new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+          new Promise<void>((resolve) => {
+            killTimer = setTimeout(resolve, 1000);
+          }),
         ]);
+        if (killTimer !== undefined) {
+          clearTimeout(killTimer);
+        }
       }
     }
+    await this.ensureProcessGroupStopped();
     this.#isAlive = false;
   }
 }
@@ -665,6 +848,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
   #misses = 0;
   #evictions = 0;
   #catalogRevision = 0;
+  #lastLeaseTermination: OpenCodeLeaseTerminationInfo | undefined;
 
   readonly #catalogCacheByDir = new Map<string, CachedWorkspaceCatalog>();
   readonly #modelHasCostByDirAndModel = new Map<string, boolean>();
@@ -679,6 +863,26 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
   getCatalogRevision(): number {
     return this.#catalogRevision;
+  }
+
+  isCatalogMonitored(): boolean {
+    return this.#residentLease?.isAlive === true;
+  }
+
+  getLastLeaseTermination(): OpenCodeLeaseTerminationInfo | undefined {
+    return this.#lastLeaseTermination;
+  }
+
+  #invalidateCatalogCache(): void {
+    this.#catalogCacheByDir.clear();
+    this.#catalogRevision += 1;
+  }
+
+  async #terminateAndRecord(lease: OpenCodeServerLease): Promise<void> {
+    await lease.terminate();
+    if (lease.exitInfo !== undefined) {
+      this.#lastLeaseTermination = lease.exitInfo;
+    }
   }
 
   getWorkerPoolStats(): HarnessWorkerPoolStats {
@@ -754,7 +958,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
   }
 
-  async #ensureResidentLease(
+  async #acquireBorrowedLease(
     cwd: string,
     mode: "session" | "ephemeral",
   ): Promise<{
@@ -762,120 +966,149 @@ export class OpenCodeAdapter implements HarnessAdapter {
     readonly spawnedForCall: boolean;
     readonly cacheHit: boolean;
   }> {
-    if (this.#residentLease?.isAlive) {
-      const lease = this.#residentLease;
-      if (mode === "session") {
-        this.#hits += 1;
+    while (true) {
+      if (this.#residentLease?.isAlive) {
+        const lease = this.#residentLease;
+        lease.acquireBorrow();
+        if (mode === "session") {
+          this.#hits += 1;
+        }
+        return { lease, spawnedForCall: false, cacheHit: true };
       }
-      return { lease, spawnedForCall: false, cacheHit: true };
-    }
 
-    if (this.#spawnInFlight !== undefined) {
-      const lease = await this.#spawnInFlight;
-      if (mode === "session") {
-        this.#hits += 1;
+      if (this.#spawnInFlight !== undefined) {
+        await this.#spawnInFlight;
+        continue;
       }
-      return { lease, spawnedForCall: false, cacheHit: true };
-    }
 
-    const preflight = await this.#preflightBinary();
-    if (preflight.kind !== "ok") {
-      throw new OpenCodeHttpError(
-        preflight.status === "not_found" ? 404 : 500,
-        preflight.message,
-      );
-    }
+      const spawnPromise = (async () => {
+        const preflight = await this.#preflightBinary();
+        if (preflight.kind !== "ok") {
+          throw new OpenCodeHttpError(
+            preflight.status === "not_found" ? 404 : 500,
+            preflight.message,
+          );
+        }
 
-    const spawnPromise = (async () => {
-      this.#workerSeq += 1;
-      const workerId = `oc_wrk_${String(this.#workerSeq)}`;
-      let leaseRef: OpenCodeServerLease | undefined;
-      const lease = await OpenCodeServerLease.spawnNew({
-        workerId,
-        command: preflight.command,
-        harnessVersion: preflight.version,
-        cwd,
-        daemonEnv: this.#daemonEnv,
-        onCatalogEvent: (dir) => {
-          this.#catalogRevision += 1;
-          if (dir === undefined) {
-            this.#catalogCacheByDir.clear();
-          } else {
-            this.#catalogCacheByDir.delete(dir);
-          }
-        },
-        onEventPayload: (envelope) => {
-          if (leaseRef !== undefined) {
-            this.#handleSseEvent(leaseRef, envelope);
-          }
-        },
-        onSseDisconnected: () => {
-          if (leaseRef !== undefined) {
-            this.#markActiveTurnTranscriptGaps(leaseRef);
-          }
-        },
-        onSseReconnected: async () => {
-          if (leaseRef !== undefined) {
-            await this.#reconcileActiveTurnsAfterReconnect(leaseRef);
-          }
-        },
-        onExitCallback: () => {
-          if (leaseRef !== undefined) {
-            this.#handleLeaseExit(leaseRef);
-          }
-        },
-      });
-      leaseRef = lease;
-      this.#residentLease = lease;
-      if (mode === "session") {
-        this.#misses += 1;
+        this.#workerSeq += 1;
+        const workerId = `oc_wrk_${String(this.#workerSeq)}`;
+        let leaseRef: OpenCodeServerLease | undefined;
+        const lease = await OpenCodeServerLease.spawnNew({
+          workerId,
+          command: preflight.command,
+          harnessVersion: preflight.version,
+          cwd,
+          daemonEnv: this.#daemonEnv,
+          onCatalogEvent: (dir) => {
+            this.#catalogRevision += 1;
+            if (dir === undefined) {
+              this.#catalogCacheByDir.clear();
+              leaseRef?.readyDirs.clear();
+            } else {
+              const normalized = normalizeWorkspaceDir(dir);
+              this.#catalogCacheByDir.delete(normalized);
+              leaseRef?.readyDirs.delete(normalized);
+            }
+          },
+          onEventPayload: (envelope) => {
+            if (leaseRef !== undefined) {
+              this.#handleSseEvent(leaseRef, envelope);
+            }
+          },
+          onSseDisconnected: () => {
+            if (leaseRef !== undefined) {
+              leaseRef.readyDirs.clear();
+              this.#invalidateCatalogCache();
+              this.#markActiveTurnTranscriptGaps(leaseRef);
+            }
+          },
+          onSseReconnected: async () => {
+            if (leaseRef !== undefined) {
+              await this.#reconcileActiveTurnsAfterReconnect(leaseRef);
+            }
+          },
+          onExitCallback: () => {
+            if (leaseRef !== undefined) {
+              this.#handleLeaseExit(leaseRef);
+            }
+          },
+        });
+        leaseRef = lease;
+        lease.acquireBorrow();
+        this.#residentLease = lease;
+        if (mode === "session") {
+          this.#misses += 1;
+        }
+        return lease;
+      })();
+
+      this.#spawnInFlight = spawnPromise;
+      try {
+        const lease = await spawnPromise;
+        return { lease, spawnedForCall: true, cacheHit: false };
+      } finally {
+        this.#spawnInFlight = undefined;
       }
-      return lease;
-    })();
-
-    this.#spawnInFlight = spawnPromise;
-    try {
-      const lease = await spawnPromise;
-      return { lease, spawnedForCall: true, cacheHit: false };
-    } finally {
-      this.#spawnInFlight = undefined;
     }
   }
 
   #handleLeaseExit(lease: OpenCodeServerLease): void {
     if (this.#residentLease === lease) {
       this.#residentLease = undefined;
+      this.#invalidateCatalogCache();
+    } else if (!lease.terminating) {
+      this.#invalidateCatalogCache();
+    }
+    if (lease.exitInfo !== undefined) {
+      this.#lastLeaseTermination = lease.exitInfo;
+    }
+    const active = [...lease.activeTurnsByTurnId.values()];
+    if (active.length === 0) {
+      return;
     }
     const detail =
       lease.stderrTail.trim().length > 0
         ? ` (${lease.stderrTail.trim().slice(-400)})`
         : "";
-    const active = [...lease.activeTurnsByTurnId.values()];
-    for (const turn of active) {
-      this.#closeDanglingTools(turn, "failed", "unknown");
-      turn.finish({
-        status: "failed",
-        observedTarget: turn.observedTarget,
-        error: {
-          code: "harness_error",
-          message: `OpenCode server exited unexpectedly while turn '${turn.request.turnId}' was running${detail}.`,
-        },
-        nativeContextRecoverable: turn.hasStreamedTranscript,
-        ...(turn.hasStreamedTranscript ? { hasTranscriptGap: true } : {}),
-      });
-    }
+    void lease.ensureProcessGroupStopped().then(() => {
+      if (lease.exitInfo !== undefined) {
+        this.#lastLeaseTermination = lease.exitInfo;
+      }
+      for (const turn of active) {
+        this.#closeDanglingTools(turn, "failed", "unknown");
+        const recoverable = lease.isMemoryDb
+          ? false
+          : turn.request.nativeSessionId !== undefined ||
+            turn.hasStreamedTranscript;
+        turn.finish({
+          status: "lost",
+          observedTarget: turn.observedTarget,
+          error: {
+            code: "process_crashed",
+            message: `OpenCode server exited unexpectedly while turn '${turn.request.turnId}' was running${detail}.`,
+          },
+          nativeContextRecoverable: recoverable,
+          hasTranscriptGap: true,
+        });
+      }
+    });
   }
 
   async #fetchWorkspaceCatalogReady(
     lease: OpenCodeServerLease,
     cwd: string,
   ): Promise<CachedWorkspaceCatalog> {
-    const resolvedDir = path.resolve(cwd);
+    const resolvedDir = normalizeWorkspaceDir(cwd);
     const query = new URLSearchParams();
     query.set("location[directory]", resolvedDir);
     const deadline = Date.now() + this.#catalogSettleTimeoutMs;
 
     while (true) {
+      if (!lease.isAlive) {
+        throw new Error(
+          `OpenCode server exited while waiting for workspace catalog '${resolvedDir}'.`,
+        );
+      }
       const eventRevBefore = lease.catalogEventVersion;
       const [pluginsRes, providersRes, modelsRes] = await Promise.all([
         lease.getJson("/api/plugin", openCodePluginListResponseSchema, query),
@@ -936,7 +1169,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
     options?: { readonly refresh?: boolean | undefined },
   ): Promise<HarnessProbeOutcome> {
     const observedAt = new Date().toISOString();
-    const resolvedDir = path.resolve(cwd);
+    const resolvedDir = normalizeWorkspaceDir(cwd);
 
     const preflight = await this.#preflightBinary();
     if (preflight.kind !== "ok") {
@@ -957,6 +1190,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
     const cached = this.#catalogCacheByDir.get(resolvedDir);
     if (
       options?.refresh !== true &&
+      this.#residentLease?.isAlive === true &&
+      this.#residentLease.readyDirs.has(resolvedDir) &&
       cached !== undefined &&
       cached.revision === this.#catalogRevision
     ) {
@@ -974,7 +1209,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
     let lease: OpenCodeServerLease | undefined;
     try {
-      const acquired = await this.#ensureResidentLease(
+      const acquired = await this.#acquireBorrowedLease(
         resolvedDir,
         "ephemeral",
       );
@@ -1010,12 +1245,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
         models: [],
       };
     } finally {
-      if (
-        lease !== undefined &&
-        lease.openSessionIds.size === 0 &&
-        lease.activeTurnIds.size === 0 &&
-        this.#sessionIdsOpen.size === 0
-      ) {
+      if (lease !== undefined) {
+        lease.releaseBorrow();
         await this.#releaseLeaseIfIdle(lease);
       }
     }
@@ -1032,7 +1263,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
     let lease: OpenCodeServerLease | undefined;
     try {
-      const acquired = await this.#ensureResidentLease(
+      const acquired = await this.#acquireBorrowedLease(
         process.cwd(),
         "ephemeral",
       );
@@ -1057,12 +1288,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
       }
       return undefined;
     } finally {
-      if (
-        lease !== undefined &&
-        lease.openSessionIds.size === 0 &&
-        lease.activeTurnIds.size === 0 &&
-        this.#sessionIdsOpen.size === 0
-      ) {
+      if (lease !== undefined) {
+        lease.releaseBorrow();
         await this.#releaseLeaseIfIdle(lease);
       }
     }
@@ -1070,12 +1297,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
   async #releaseLeaseIfIdle(lease: OpenCodeServerLease): Promise<void> {
     if (
+      lease.activeBorrows === 0 &&
       lease.openSessionIds.size === 0 &&
       lease.activeTurnIds.size === 0 &&
       this.#residentLease === lease
     ) {
       this.#residentLease = undefined;
-      await lease.terminate();
+      this.#invalidateCatalogCache();
+      await this.#terminateAndRecord(lease);
     }
   }
 
@@ -1217,8 +1446,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
   async #reconcileActiveTurnsAfterReconnect(
     lease: OpenCodeServerLease,
   ): Promise<void> {
+    const isTurnStillActive = (turn: ActiveOpenCodeTurn): boolean =>
+      lease.activeTurnsByTurnId.get(turn.request.turnId) === turn;
+
     const turns = [...lease.activeTurnsByTurnId.values()];
     for (const turn of turns) {
+      if (!isTurnStillActive(turn)) {
+        continue;
+      }
       try {
         const [sessionRes, msgRes] = await Promise.all([
           lease.getJson(
@@ -1231,7 +1466,21 @@ export class OpenCodeAdapter implements HarnessAdapter {
           ),
         ]);
 
+        if (!isTurnStillActive(turn)) {
+          continue;
+        }
+
+        const outcome = sessionRes.data.outcome;
+        const isTurnTerminal =
+          outcome === "succeeded" ||
+          outcome === "failed" ||
+          outcome === "interrupted";
+        const normalizedDir = normalizeWorkspaceDir(turn.request.cwd);
+
         for (const rawMsg of msgRes.data) {
+          if (!isTurnStillActive(turn)) {
+            break;
+          }
           if (
             rawMsg.type !== "assistant" ||
             turn.baselineAssistantMessageIds.has(rawMsg.id)
@@ -1243,13 +1492,21 @@ export class OpenCodeAdapter implements HarnessAdapter {
             continue;
           }
           const msg = parsedMsg.data;
+          const isMsgFinished = msg.finish !== undefined;
           let textOrd = 0;
           let reasonOrd = 0;
+
           for (const part of msg.content) {
+            if (!isTurnStillActive(turn)) {
+              break;
+            }
             if (part.type === "text") {
               const text = part.text ?? "";
               const itemId = `${msg.id}:text:${String(textOrd)}`;
               textOrd += 1;
+              if (!isMsgFinished && !isTurnTerminal) {
+                continue;
+              }
               const hash = sha256Text(text);
               if (turn.finalizedPartHashes.get(itemId) !== hash) {
                 turn.finalizedPartHashes.set(itemId, hash);
@@ -1257,44 +1514,201 @@ export class OpenCodeAdapter implements HarnessAdapter {
                 if (text.length > 0) {
                   turn.resultText = text;
                 }
+                const completeness: TranscriptCompleteness =
+                  outcome === "interrupted"
+                    ? "partial_interrupted"
+                    : !isMsgFinished ||
+                        msg.finish === "error" ||
+                        msg.finish === "unknown" ||
+                        outcome === "failed"
+                      ? "unknown"
+                      : msg.finish === "length"
+                        ? "truncated_by_harness"
+                        : text.length > 0
+                          ? "complete"
+                          : "empty";
                 turn.onEvent({
                   kind: "transcript_item",
                   harnessVersion: lease.harnessVersion,
                   itemKind: "assistant_message",
-                  role: "final",
+                  role: isMsgFinished ? "final" : "standalone",
                   observedAt: new Date().toISOString(),
                   nativeType: "session.text.ended",
                   nativeItemId: itemId,
                   contentText: text,
-                  completeness: text.length > 0 ? "complete" : "empty",
+                  completeness,
+                  nativePayload: sanitizeOpenCodeRawEvent({
+                    reconciledAfterReconnect: true,
+                    ...(msg.finish !== undefined ? { finish: msg.finish } : {}),
+                    part,
+                  }),
                 });
               }
             } else if (part.type === "reasoning") {
               const text = part.text ?? "";
               const itemId = `${msg.id}:reasoning:${String(reasonOrd)}`;
               reasonOrd += 1;
+              if (!isMsgFinished && !isTurnTerminal) {
+                continue;
+              }
               const hash = sha256Text(text);
               if (turn.finalizedPartHashes.get(itemId) !== hash) {
                 turn.finalizedPartHashes.set(itemId, hash);
                 turn.hasStreamedTranscript = true;
+                const completeness: TranscriptCompleteness =
+                  outcome === "interrupted"
+                    ? "partial_interrupted"
+                    : !isMsgFinished ||
+                        msg.finish === "error" ||
+                        msg.finish === "unknown" ||
+                        outcome === "failed"
+                      ? "unknown"
+                      : msg.finish === "length"
+                        ? "truncated_by_harness"
+                        : text.length > 0
+                          ? "complete"
+                          : "empty";
                 turn.onEvent({
                   kind: "transcript_item",
                   harnessVersion: lease.harnessVersion,
                   itemKind: "thought",
-                  role: "final",
+                  role: isMsgFinished ? "final" : "standalone",
                   observedAt: new Date().toISOString(),
                   nativeType: "session.reasoning.ended",
                   nativeItemId: itemId,
                   contentText: text,
-                  completeness: text.length > 0 ? "complete" : "empty",
+                  completeness,
+                  nativePayload: sanitizeOpenCodeRawEvent({
+                    reconciledAfterReconnect: true,
+                    ...(msg.finish !== undefined ? { finish: msg.finish } : {}),
+                    part,
+                  }),
+                });
+              }
+            } else if (part.type === "tool" && part.id !== undefined) {
+              const toolCallId = part.id;
+              const toolStateStatus = part.state?.status ?? part.status;
+              const existingMeta = turn.activeTools.get(toolCallId);
+              const toolName = part.name ?? existingMeta?.toolName ?? "tool";
+              const nativeItemId =
+                existingMeta?.nativeItemId ?? `${msg.id}:tool:${toolCallId}`;
+
+              if (
+                toolStateStatus === "running" &&
+                !turn.activeTools.has(toolCallId) &&
+                !turn.settledToolIds.has(toolCallId)
+              ) {
+                turn.activeTools.set(toolCallId, { toolName, nativeItemId });
+                turn.hasStreamedTranscript = true;
+                turn.onEvent({
+                  kind: "tool_call",
+                  harnessVersion: lease.harnessVersion,
+                  toolCallId,
+                  nativeType: "session.tool.called",
+                  nativeItemId,
+                  toolName,
+                  status: "started",
+                  observedAt: new Date().toISOString(),
+                  completeness: "unknown",
+                  inputPayload: sanitizeOpenCodeToolPayload(
+                    part.state?.input ?? part.input ?? {},
+                  ),
+                  nativePayload: sanitizeOpenCodeRawEvent({
+                    reconciledAfterReconnect: true,
+                    part,
+                  }),
+                });
+              } else if (
+                (toolStateStatus === "completed" ||
+                  toolStateStatus === "error") &&
+                !turn.settledToolIds.has(toolCallId)
+              ) {
+                const wasActive = turn.activeTools.has(toolCallId);
+                turn.settledToolIds.add(toolCallId);
+                turn.activeTools.delete(toolCallId);
+                turn.hasStreamedTranscript = true;
+                const isSuccess = toolStateStatus === "completed";
+                const contentArr = Array.isArray(part.state?.content)
+                  ? part.state.content
+                  : [];
+                const extracted = extractOpenCodeToolContent(contentArr);
+                const outputText =
+                  extracted.outputText.length > 0
+                    ? extracted.outputText
+                    : (part.state?.error?.message ?? "");
+                const inputObj = part.state?.input ?? part.input;
+
+                if (!wasActive && inputObj !== undefined) {
+                  turn.onEvent({
+                    kind: "tool_call",
+                    harnessVersion: lease.harnessVersion,
+                    toolCallId,
+                    nativeType: "session.tool.called",
+                    nativeItemId,
+                    toolName,
+                    status: "started",
+                    observedAt: new Date().toISOString(),
+                    completeness: "complete",
+                    inputPayload: sanitizeOpenCodeToolPayload(inputObj),
+                  });
+                }
+
+                for (const [attIdx, att] of extracted.attachments.entries()) {
+                  turn.onEvent({
+                    kind: "transcript_item",
+                    harnessVersion: lease.harnessVersion,
+                    itemKind: "attachment",
+                    role: "standalone",
+                    observedAt: new Date().toISOString(),
+                    nativeType: isSuccess
+                      ? "session.tool.success"
+                      : "session.tool.failed",
+                    nativeItemId:
+                      attIdx === 0
+                        ? `${nativeItemId}:attachment`
+                        : `${nativeItemId}:attachment:${String(attIdx)}`,
+                    toolCallId,
+                    completeness: "complete",
+                    attachment: att,
+                  });
+                }
+
+                turn.onEvent({
+                  kind: "tool_call",
+                  harnessVersion: lease.harnessVersion,
+                  toolCallId,
+                  nativeType: isSuccess
+                    ? "session.tool.success"
+                    : "session.tool.failed",
+                  nativeItemId,
+                  toolName,
+                  status: isSuccess ? "completed" : "failed",
+                  observedAt: new Date().toISOString(),
+                  completeness: "complete",
+                  ...(outputText.length > 0 ? { outputText } : {}),
+                  outputPayload: sanitizeOpenCodeToolPayload({
+                    content: contentArr,
+                    ...(part.state?.metadata !== undefined
+                      ? { metadata: part.state.metadata }
+                      : {}),
+                    ...(part.state?.error !== undefined
+                      ? { error: part.state.error }
+                      : {}),
+                  }),
+                  nativePayload: sanitizeOpenCodeRawEvent({
+                    reconciledAfterReconnect: true,
+                    part,
+                  }),
                 });
               }
             }
           }
 
           if (
+            isTurnStillActive(turn) &&
             msg.tokens !== undefined &&
-            !turn.recordedStepUsageIds.has(msg.id)
+            !turn.recordedStepUsageIds.has(msg.id) &&
+            (isMsgFinished || isTurnTerminal)
           ) {
             turn.recordedStepUsageIds.add(msg.id);
             const providerID = msg.model?.providerID;
@@ -1302,11 +1716,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
             const qualifiedModel =
               providerID !== undefined && modelRefId !== undefined
                 ? formatOpenCodeModelRef(providerID, modelRefId)
-                : turn.request.target.model;
+                : undefined;
             const hasCostTable =
-              this.#modelHasCostByDirAndModel.get(
-                `${path.resolve(turn.request.cwd)}\0${qualifiedModel}`,
-              ) ?? false;
+              qualifiedModel !== undefined
+                ? (this.#modelHasCostByDirAndModel.get(
+                    `${normalizedDir}\0${qualifiedModel}`,
+                  ) ?? false)
+                : false;
             const cost = classifyOpenCodeStepCost({
               cost: msg.cost,
               modelHasCostTable: hasCostTable,
@@ -1316,7 +1732,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
               harnessVersion: lease.harnessVersion,
               observedAt: new Date().toISOString(),
               ...(providerID !== undefined ? { provider: providerID } : {}),
-              model: qualifiedModel,
+              ...(qualifiedModel !== undefined
+                ? { model: qualifiedModel }
+                : {}),
               nativeStepId: msg.id,
               tokens: mapOpenCodeStepTokens(msg.tokens),
               ...(cost !== undefined ? { cost } : {}),
@@ -1325,15 +1743,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
           }
         }
 
-        const outcome = sessionRes.data.outcome;
-        if (
-          outcome === "succeeded" ||
-          outcome === "failed" ||
-          outcome === "interrupted"
-        ) {
+        if (!isTurnStillActive(turn)) {
+          continue;
+        }
+        if (isTurnTerminal) {
           if (outcome === "succeeded") {
             turn.finish({
-              status: turn.interruptRequested ? "interrupted" : "completed",
+              status: "completed",
               observedTarget: turn.observedTarget,
               ...(turn.resultText !== undefined
                 ? { resultText: turn.resultText }
@@ -1432,7 +1848,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         sessionID !== undefined &&
         lease.ownedNativeSessionIds.has(sessionID)
       ) {
-        const decision = action === "question" ? "reject" : "always";
+        const decision = action === "question" ? "reject" : "once";
         void lease
           .requestRaw(
             `/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(permId)}/reply`,
@@ -1527,9 +1943,11 @@ export class OpenCodeAdapter implements HarnessAdapter {
       const inboxID =
         typeof data.inboxID === "string" ? data.inboxID : undefined;
       if (
+        turn.promptPosted &&
         inboxID !== undefined &&
         inboxID === turn.inboxID &&
         !turn.executionStarted &&
+        !turn.inboxDelivered &&
         turn.interruptRequested
       ) {
         turn.finish({
@@ -1629,7 +2047,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
           nativeType: envelope.type,
           nativeItemId: `${assistantMessageID}:${kindTag}:${String(ordinal)}`,
           contentText: delta,
-          completeness: "complete",
+          completeness: "unknown",
+          nativePayload: sanitizeOpenCodeRawEvent(envelope),
         });
       }
       return;
@@ -1687,6 +2106,64 @@ export class OpenCodeAdapter implements HarnessAdapter {
       return;
     }
 
+    if (envelope.type === "session.tool.input.delta") {
+      const assistantMessageID =
+        typeof data.assistantMessageID === "string"
+          ? data.assistantMessageID
+          : "step";
+      const toolCallId = typeof data.id === "string" ? data.id : undefined;
+      const delta = typeof data.delta === "string" ? data.delta : undefined;
+      if (toolCallId !== undefined && delta !== undefined) {
+        const meta = turn.activeTools.get(toolCallId);
+        const baseItemId =
+          meta?.nativeItemId ?? `${assistantMessageID}:tool:${toolCallId}`;
+        turn.hasStreamedTranscript = true;
+        turn.onEvent({
+          kind: "transcript_item",
+          harnessVersion: lease.harnessVersion,
+          itemKind: "tool_call",
+          role: "delta",
+          observedAt,
+          nativeType: envelope.type,
+          nativeItemId: `${baseItemId}:input`,
+          toolCallId,
+          contentText: delta,
+          completeness: "unknown",
+          nativePayload: sanitizeOpenCodeRawEvent(envelope),
+        });
+      }
+      return;
+    }
+
+    if (envelope.type === "session.tool.input.ended") {
+      const assistantMessageID =
+        typeof data.assistantMessageID === "string"
+          ? data.assistantMessageID
+          : "step";
+      const toolCallId = typeof data.id === "string" ? data.id : undefined;
+      const text = typeof data.text === "string" ? data.text : "";
+      if (toolCallId !== undefined) {
+        const meta = turn.activeTools.get(toolCallId);
+        const baseItemId =
+          meta?.nativeItemId ?? `${assistantMessageID}:tool:${toolCallId}`;
+        turn.hasStreamedTranscript = true;
+        turn.onEvent({
+          kind: "transcript_item",
+          harnessVersion: lease.harnessVersion,
+          itemKind: "tool_call",
+          role: "final",
+          observedAt,
+          nativeType: envelope.type,
+          nativeItemId: `${baseItemId}:input`,
+          toolCallId,
+          contentText: text,
+          completeness: text.length > 0 ? "complete" : "empty",
+          nativePayload: sanitizeOpenCodeRawEvent(envelope),
+        });
+      }
+      return;
+    }
+
     if (envelope.type === "session.tool.called") {
       const assistantMessageID =
         typeof data.assistantMessageID === "string"
@@ -1713,7 +2190,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         status: "started",
         observedAt,
         completeness: "complete",
-        inputPayload: sanitizeOpenCodeRawEvent(data.input ?? {}),
+        inputPayload: sanitizeOpenCodeToolPayload(data.input ?? {}),
         nativePayload: sanitizeOpenCodeRawEvent(envelope),
       });
       return;
@@ -1742,7 +2219,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         status: "in_progress" satisfies ToolCallStatus,
         observedAt,
         completeness: "complete",
-        outputPayload: sanitizeOpenCodeRawEvent(data.metadata ?? {}),
+        outputPayload: sanitizeOpenCodeToolPayload(data.metadata ?? {}),
         summary: `${toolName} progress`,
         nativePayload: sanitizeOpenCodeRawEvent(envelope),
       });
@@ -1763,6 +2240,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       }
       const meta = turn.activeTools.get(toolCallId);
       turn.activeTools.delete(toolCallId);
+      turn.settledToolIds.add(toolCallId);
       const toolName = meta?.toolName ?? "tool";
       const nativeItemId =
         meta?.nativeItemId ?? `${assistantMessageID}:tool:${toolCallId}`;
@@ -1779,7 +2257,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
             ? structuredErr.data.message
             : "";
 
-      if (extracted.attachment !== undefined) {
+      for (const [attIdx, att] of extracted.attachments.entries()) {
         turn.onEvent({
           kind: "transcript_item",
           harnessVersion: lease.harnessVersion,
@@ -1787,10 +2265,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
           role: "standalone",
           observedAt,
           nativeType: envelope.type,
-          nativeItemId: `${nativeItemId}:attachment`,
+          nativeItemId:
+            attIdx === 0
+              ? `${nativeItemId}:attachment`
+              : `${nativeItemId}:attachment:${String(attIdx)}`,
           toolCallId,
           completeness: "complete",
-          attachment: extracted.attachment,
+          attachment: att,
         });
       }
 
@@ -1805,7 +2286,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         observedAt,
         completeness: "complete",
         ...(outputText.length > 0 ? { outputText } : {}),
-        outputPayload: sanitizeOpenCodeRawEvent({
+        outputPayload: sanitizeOpenCodeToolPayload({
           content: contentArr,
           ...(data.metadata !== undefined ? { metadata: data.metadata } : {}),
           ...(data.error !== undefined ? { error: data.error } : {}),
@@ -1865,11 +2346,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
       const qualifiedModel =
         providerID !== undefined && modelId !== undefined
           ? formatOpenCodeModelRef(providerID, modelId)
-          : turn.request.target.model;
+          : undefined;
       const hasCostTable =
-        this.#modelHasCostByDirAndModel.get(
-          `${path.resolve(turn.request.cwd)}\0${qualifiedModel}`,
-        ) ?? false;
+        qualifiedModel !== undefined
+          ? (this.#modelHasCostByDirAndModel.get(
+              `${normalizeWorkspaceDir(turn.request.cwd)}\0${qualifiedModel}`,
+            ) ?? false)
+          : false;
 
       const tokensParsed = openCodeTokenUsageSchema.safeParse(data.tokens);
       const rawCost = typeof data.cost === "number" ? data.cost : undefined;
@@ -1886,7 +2369,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
           harnessVersion: lease.harnessVersion,
           observedAt,
           ...(providerID !== undefined ? { provider: providerID } : {}),
-          model: qualifiedModel,
+          ...(qualifiedModel !== undefined ? { model: qualifiedModel } : {}),
           nativeStepId: assistantMessageID,
           ...(tokensParsed.success
             ? { tokens: mapOpenCodeStepTokens(tokensParsed.data) }
@@ -1913,7 +2396,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       }
       if (envelope.type === "session.execution.succeeded") {
         turn.finish({
-          status: turn.interruptRequested ? "interrupted" : "completed",
+          status: "completed",
           observedTarget: turn.observedTarget,
           ...(turn.resultText !== undefined
             ? { resultText: turn.resultText }
@@ -1957,19 +2440,15 @@ export class OpenCodeAdapter implements HarnessAdapter {
       }
       this.#closeDanglingTools(turn, "failed", "unknown");
       turn.finish({
-        status: turn.interruptRequested ? "interrupted" : "failed",
+        status: "failed",
         observedTarget: turn.observedTarget,
         ...(turn.resultText !== undefined
           ? { resultText: turn.resultText }
           : {}),
-        ...(!turn.interruptRequested
-          ? {
-              error: {
-                code: classified.code,
-                message: classified.message,
-              },
-            }
-          : {}),
+        error: {
+          code: classified.code,
+          message: classified.message,
+        },
         nativeContextRecoverable: true,
         ...(turn.hasTranscriptGap ? { hasTranscriptGap: true } : {}),
       });
@@ -1982,7 +2461,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
     onWorkerAttached?: (worker: HarnessWorkerHandle) => void,
     onTurnDispatched?: (worker: HarnessWorkerHandle) => void,
   ): Promise<HarnessTurnOutcome> {
-    const resolvedDir = path.resolve(request.cwd);
+    const resolvedDir = normalizeWorkspaceDir(request.cwd);
+    const resumedFromNative = request.nativeSessionId !== undefined;
     const parsedRef = parseOpenCodeModelRef(request.target.model);
     if (parsedRef === undefined) {
       return {
@@ -1991,14 +2471,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
           code: "harness_error",
           message: `Invalid OpenCode model identifier '${request.target.model}'; expected '<providerID>/<id>'.`,
         },
-        nativeContextRecoverable: false,
+        nativeContextRecoverable: resumedFromNative,
       };
     }
 
     let lease: OpenCodeServerLease;
     let cacheHit = false;
     try {
-      const acquired = await this.#ensureResidentLease(resolvedDir, "session");
+      const acquired = await this.#acquireBorrowedLease(resolvedDir, "session");
       lease = acquired.lease;
       cacheHit = acquired.cacheHit;
     } catch (error) {
@@ -2015,12 +2495,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
           code,
           message: error instanceof Error ? error.message : String(error),
         },
-        nativeContextRecoverable: false,
+        nativeContextRecoverable: resumedFromNative,
       };
     }
 
-    this.#sessionIdsOpen.add(request.sessionId);
-    lease.openSessionIds.add(request.sessionId);
     lease.activeTurnIds.add(request.turnId);
     lease.idleSince = undefined;
 
@@ -2035,9 +2513,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
 
     try {
-      let catalog = lease.readyDirs.has(resolvedDir)
-        ? this.#catalogCacheByDir.get(resolvedDir)
-        : undefined;
+      const cachedCatalog = this.#catalogCacheByDir.get(resolvedDir);
+      let catalog =
+        lease.readyDirs.has(resolvedDir) &&
+        cachedCatalog !== undefined &&
+        cachedCatalog.revision === this.#catalogRevision
+          ? cachedCatalog
+          : undefined;
       if (catalog === undefined) {
         catalog = await this.#fetchWorkspaceCatalogReady(lease, resolvedDir);
       }
@@ -2051,7 +2533,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
             code: "harness_error",
             message: `Model '${request.target.model}' is not available or enabled in OpenCode workspace '${resolvedDir}'.`,
           },
-          nativeContextRecoverable: false,
+          nativeContextRecoverable: resumedFromNative,
         };
       }
 
@@ -2066,14 +2548,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
             code: "harness_error",
             message: `Effort variant '${request.target.effort}' is not supported by '${request.target.model}' (supported: ${modelEntry.supportedVariants.join(", ") || "none"}).`,
           },
-          nativeContextRecoverable: false,
+          nativeContextRecoverable: resumedFromNative,
         };
       }
 
       let sessionInfo: z.output<typeof openCodeSessionInfoSchema>;
       const baselineIds = new Set<string>();
-      const resumedFromNative = request.nativeSessionId !== undefined;
-      if (resumedFromNative) {
+      if (request.nativeSessionId !== undefined) {
         const res = await lease.getJson(
           `/api/session/${encodeURIComponent(request.nativeSessionId)}`,
           openCodeSessionResponseSchema,
@@ -2093,8 +2574,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
           "/api/session",
           {
             model: {
-              providerID: parsedRef.providerID,
-              id: parsedRef.id,
+              providerID: modelEntry.providerID,
+              id: modelEntry.id,
               ...(request.target.effort !== undefined
                 ? { variant: request.target.effort }
                 : {}),
@@ -2111,6 +2592,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
       }
 
       const nativeSessionId = sessionInfo.id;
+      this.#sessionIdsOpen.add(request.sessionId);
+      lease.openSessionIds.add(request.sessionId);
       lease.ownedNativeSessionIds.add(nativeSessionId);
 
       const sessionModelProvider = sessionInfo.model?.providerID;
@@ -2122,8 +2605,12 @@ export class OpenCodeAdapter implements HarnessAdapter {
           : undefined;
       const initialObserved: ObservedTarget = {
         harnessVersion: lease.harnessVersion,
-        provider: sessionModelProvider ?? parsedRef.providerID,
-        model: sessionQualifiedModel ?? request.target.model,
+        ...(sessionModelProvider !== undefined
+          ? { provider: sessionModelProvider }
+          : {}),
+        ...(sessionQualifiedModel !== undefined
+          ? { model: sessionQualifiedModel }
+          : {}),
         ...(sessionVariant !== undefined &&
         (request.target.effort !== undefined || sessionVariant !== "default")
           ? { effort: sessionVariant }
@@ -2140,17 +2627,20 @@ export class OpenCodeAdapter implements HarnessAdapter {
           baselineAssistantMessageIds: baselineIds,
           stepModels: new Map(),
           activeTools: new Map(),
+          settledToolIds: new Set(),
           finalizedPartHashes: new Map(),
           recordedStepUsageIds: new Set(),
           emittedDivergences: new Set(),
           nativeSessionId,
+          promptPosted: false,
           inboxID: undefined,
           inboxDelivered: false,
           executionStarted: false,
           hasStreamedTranscript: false,
           hasTranscriptGap: false,
           interruptRequested: false,
-          interruptDispatched: false,
+          interruptCascadePromise: undefined,
+          interruptCascadePending: false,
           resultText: undefined,
           observedTarget: initialObserved,
           finish: (outcome) => {
@@ -2187,19 +2677,32 @@ export class OpenCodeAdapter implements HarnessAdapter {
           )
           .then((promptRes) => {
             turnState.inboxID = promptRes.data.id;
+            turnState.promptPosted = true;
             onTurnDispatched?.(workerHandle);
             if (turnState.interruptRequested && !settled) {
               void this.#performInterruptCascade(lease, turnState);
             }
           })
           .catch((error: unknown) => {
+            if (
+              !lease.isAlive ||
+              lease.terminating ||
+              lease.child.exitCode !== null
+            ) {
+              // Let #handleLeaseExit wait for process group exit and settle as `lost`.
+              return;
+            }
             const errCode: TurnError["code"] =
-              error instanceof OpenCodeHttpError &&
-              (error.status === 401 || error.status === 403)
-                ? "auth_failed"
-                : error instanceof OpenCodeHttpError && error.status === 429
-                  ? "rate_limited"
-                  : "harness_error";
+              error instanceof OpenCodeHttpError && error.status === 404
+                ? "not_found"
+                : error instanceof OpenCodeHttpError &&
+                    (error.status === 401 || error.status === 403)
+                  ? "auth_failed"
+                  : error instanceof OpenCodeHttpError && error.status === 429
+                    ? "rate_limited"
+                    : "harness_error";
+            const is404 =
+              error instanceof OpenCodeHttpError && error.status === 404;
             turnState.finish({
               status: "failed",
               observedTarget: turnState.observedTarget,
@@ -2207,30 +2710,36 @@ export class OpenCodeAdapter implements HarnessAdapter {
                 code: errCode,
                 message: error instanceof Error ? error.message : String(error),
               },
-              nativeContextRecoverable: resumedFromNative,
+              nativeContextRecoverable: is404 ? false : resumedFromNative,
             });
           });
       });
     } catch (error) {
+      const is404 = error instanceof OpenCodeHttpError && error.status === 404;
+      const recoverable =
+        !is404 && resumedFromNative && (lease.isAlive || !lease.isMemoryDb);
       return {
         status: "failed",
         observedTarget: { harnessVersion: lease.harnessVersion },
         error: {
-          code:
-            error instanceof OpenCodeHttpError &&
-            (error.status === 401 || error.status === 403)
+          code: is404
+            ? "not_found"
+            : error instanceof OpenCodeHttpError &&
+                (error.status === 401 || error.status === 403)
               ? "auth_failed"
               : "harness_error",
           message: error instanceof Error ? error.message : String(error),
         },
-        nativeContextRecoverable: request.nativeSessionId !== undefined,
+        nativeContextRecoverable: recoverable,
       };
     } finally {
       lease.activeTurnsByTurnId.delete(request.turnId);
       lease.activeTurnIds.delete(request.turnId);
+      lease.releaseBorrow();
       if (lease.activeTurnIds.size === 0) {
         lease.idleSince = new Date().toISOString();
       }
+      await this.#releaseLeaseIfIdle(lease);
     }
   }
 
@@ -2238,7 +2747,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
     lease: OpenCodeServerLease,
     nativeSessionId: string,
     preferInboxId?: string,
-  ): Promise<void> {
+  ): Promise<
+    | { readonly ok: true; readonly remainingCount: number }
+    | { readonly ok: false; readonly error: string }
+  > {
     if (preferInboxId !== undefined) {
       await lease
         .requestRaw(
@@ -2247,19 +2759,28 @@ export class OpenCodeAdapter implements HarnessAdapter {
         )
         .catch(() => {});
     }
-    const inboxRes = await lease
-      .getJson(
+    try {
+      const inboxRes = await lease.getJson(
         `/api/session/${encodeURIComponent(nativeSessionId)}/inbox`,
         openCodeInboxListResponseSchema,
-      )
-      .catch(() => undefined);
-    for (const item of inboxRes?.data ?? []) {
-      await lease
-        .requestRaw(
-          `/api/session/${encodeURIComponent(nativeSessionId)}/inbox/${encodeURIComponent(item.id)}`,
-          { method: "DELETE" },
-        )
-        .catch(() => {});
+      );
+      let remaining = 0;
+      for (const item of inboxRes.data) {
+        try {
+          await lease.requestRaw(
+            `/api/session/${encodeURIComponent(nativeSessionId)}/inbox/${encodeURIComponent(item.id)}`,
+            { method: "DELETE" },
+          );
+        } catch {
+          remaining += 1;
+        }
+      }
+      return { ok: true, remainingCount: remaining };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
   }
 
@@ -2267,94 +2788,138 @@ export class OpenCodeAdapter implements HarnessAdapter {
     lease: OpenCodeServerLease,
     turn: ActiveOpenCodeTurn,
   ): Promise<void> {
-    if (!lease.isAlive || turn.interruptDispatched) {
+    if (!lease.isAlive || !turn.promptPosted) {
       return;
     }
-    turn.interruptDispatched = true;
-    const nativeSessionId = turn.nativeSessionId;
+    if (turn.interruptCascadePromise !== undefined) {
+      turn.interruptCascadePending = true;
+      await turn.interruptCascadePromise;
+      return;
+    }
 
-    // 1. Withdraw undelivered prompt & queued items before interrupting active work.
-    await this.#withdrawInboxItems(lease, nativeSessionId, turn.inboxID);
+    const runner = (async () => {
+      do {
+        turn.interruptCascadePending = false;
+        if (
+          !lease.isAlive ||
+          !lease.activeTurnsByTurnId.has(turn.request.turnId)
+        ) {
+          break;
+        }
+        const nativeSessionId = turn.nativeSessionId;
 
-    // 2. Cascade interrupt/cancel across all running descendant jobs BEFORE interrupting
-    // the parent so job cancellation's synthetic wakeup can be swept before parent idles.
-    const jobQuery = new URLSearchParams();
-    jobQuery.set("sessionID", nativeSessionId);
-    jobQuery.set("descendants", "true");
-    jobQuery.set("status", "running");
-    const jobsRes = await lease
-      .getJson("/api/experimental/job", openCodeJobListResponseSchema, jobQuery)
-      .catch(() => undefined);
+        // 1. Withdraw undelivered prompt & queued items before interrupting active work.
+        await this.#withdrawInboxItems(lease, nativeSessionId, turn.inboxID);
 
-    for (const job of jobsRes?.data ?? []) {
-      if (job.kind === "subagent" && job.childSessionID !== undefined) {
-        await lease
-          .requestRaw(
-            `/api/session/${encodeURIComponent(job.childSessionID)}/interrupt`,
-            { method: "POST" },
+        // 2. Cascade interrupt/cancel across all running descendant jobs BEFORE interrupting
+        // the parent so job cancellation's synthetic wakeup can be swept before parent idles.
+        const jobQuery = new URLSearchParams();
+        jobQuery.set("sessionID", nativeSessionId);
+        jobQuery.set("descendants", "true");
+        jobQuery.set("status", "running");
+        let jobsOk = false;
+        let jobsList: readonly z.output<typeof openCodeJobInfoSchema>[] = [];
+        try {
+          const jobsRes = await lease.getJson(
+            "/api/experimental/job",
+            openCodeJobListResponseSchema,
+            jobQuery,
+          );
+          jobsOk = true;
+          jobsList = jobsRes.data;
+        } catch (error) {
+          if (turn.request.tracingEnabled) {
+            turn.onEvent({
+              kind: "trace",
+              phase: "turn_interrupt_job_query_failed",
+              detail: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+
+        for (const job of jobsList) {
+          if (job.kind === "subagent" && job.childSessionID !== undefined) {
+            await lease
+              .requestRaw(
+                `/api/session/${encodeURIComponent(job.childSessionID)}/interrupt`,
+                { method: "POST" },
+              )
+              .catch(() => {});
+          }
+          await lease
+            .requestRaw(
+              `/api/experimental/job/${encodeURIComponent(job.id)}/cancel`,
+              { method: "POST" },
+            )
+            .catch(() => {});
+          if (job.kind === "shell" && job.shellID !== undefined) {
+            await lease
+              .requestRaw(`/api/shell/${encodeURIComponent(job.shellID)}`, {
+                method: "DELETE",
+              })
+              .catch(() => {});
+          }
+        }
+
+        // 3. Sweep any synthetic `<background-result state="cancelled">` inbox items
+        // enqueued by job cancellation, then interrupt the parent session cleanly.
+        await this.#withdrawInboxItems(lease, nativeSessionId);
+
+        const interruptRes = await lease
+          .postJson(
+            `/api/session/${encodeURIComponent(nativeSessionId)}/interrupt`,
+            {},
+            openCodeInterruptResponseSchema,
           )
-          .catch(() => {});
-      }
-      await lease
-        .requestRaw(
-          `/api/experimental/job/${encodeURIComponent(job.id)}/cancel`,
-          { method: "POST" },
-        )
-        .catch(() => {});
-      if (job.kind === "shell" && job.shellID !== undefined) {
-        await lease
-          .requestRaw(`/api/shell/${encodeURIComponent(job.shellID)}`, {
-            method: "DELETE",
-          })
-          .catch(() => {});
-      }
-    }
+          .catch(() => undefined);
 
-    // 3. Sweep any synthetic `<background-result state="cancelled">` inbox items
-    // enqueued by job cancellation, then interrupt the parent session cleanly.
-    await this.#withdrawInboxItems(lease, nativeSessionId);
+        if (turn.request.tracingEnabled) {
+          turn.onEvent({
+            kind: "trace",
+            phase: "turn_interrupt_receipt",
+            detail: `${nativeSessionId} interrupted=${String(interruptRes?.interrupted ?? false)}`,
+          });
+        }
 
-    const interruptRes = await lease
-      .postJson(
-        `/api/session/${encodeURIComponent(nativeSessionId)}/interrupt`,
-        {},
-        openCodeInterruptResponseSchema,
-      )
-      .catch(() => undefined);
+        // 4. Final sweep in case a late synthetic item raced with parent interrupt.
+        const finalInbox = await this.#withdrawInboxItems(
+          lease,
+          nativeSessionId,
+        );
+        if (!finalInbox.ok && turn.request.tracingEnabled) {
+          turn.onEvent({
+            kind: "trace",
+            phase: "turn_interrupt_inbox_query_failed",
+            detail: finalInbox.error,
+          });
+        }
 
-    if (turn.request.tracingEnabled) {
-      turn.onEvent({
-        kind: "trace",
-        phase: "turn_interrupt_receipt",
-        detail: `${nativeSessionId} interrupted=${String(interruptRes?.interrupted ?? false)}`,
-      });
-    }
+        // Only synthesize `interrupted` when ALL checks succeeded and proved zero queued
+        // inbox items, zero active descendant jobs, and no execution ever started.
+        if (
+          !turn.executionStarted &&
+          !turn.inboxDelivered &&
+          interruptRes?.interrupted === false &&
+          jobsOk &&
+          jobsList.length === 0 &&
+          finalInbox.ok &&
+          finalInbox.remainingCount === 0
+        ) {
+          turn.finish({
+            status: "interrupted",
+            observedTarget: turn.observedTarget,
+            nativeContextRecoverable: true,
+            ...(turn.hasTranscriptGap ? { hasTranscriptGap: true } : {}),
+          });
+          break;
+        }
+      } while (turn.interruptCascadePending);
+    })().finally(() => {
+      turn.interruptCascadePromise = undefined;
+    });
 
-    // 4. Final sweep in case a late synthetic item raced with parent interrupt.
-    await this.#withdrawInboxItems(lease, nativeSessionId);
-
-    // If the prompt was withdrawn before execution ever started and nothing is left running,
-    // verify session status cleanly rather than stalling indefinitely.
-    if (
-      !turn.executionStarted &&
-      interruptRes?.interrupted === false &&
-      (jobsRes?.data.length ?? 0) === 0
-    ) {
-      const remainingInbox = await lease
-        .getJson(
-          `/api/session/${encodeURIComponent(nativeSessionId)}/inbox`,
-          openCodeInboxListResponseSchema,
-        )
-        .catch(() => undefined);
-      if ((remainingInbox?.data.length ?? 0) === 0) {
-        turn.finish({
-          status: "interrupted",
-          observedTarget: turn.observedTarget,
-          nativeContextRecoverable: true,
-          ...(turn.hasTranscriptGap ? { hasTranscriptGap: true } : {}),
-        });
-      }
-    }
+    turn.interruptCascadePromise = runner;
+    await runner;
   }
 
   async interruptTurn(turnId: string): Promise<void> {
@@ -2367,6 +2932,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
       return;
     }
     turn.interruptRequested = true;
+    if (!turn.promptPosted) {
+      return;
+    }
     await this.#performInterruptCascade(lease, turn);
   }
 
@@ -2375,9 +2943,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
     const lease = this.#residentLease;
     if (lease !== undefined) {
       lease.openSessionIds.delete(sessionId);
-      if (lease.openSessionIds.size === 0 && lease.activeTurnIds.size === 0) {
-        await this.#releaseLeaseIfIdle(lease);
-      }
+      await this.#releaseLeaseIfIdle(lease);
     }
   }
 
@@ -2385,6 +2951,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
     const lease = this.#residentLease;
     if (
       lease !== undefined &&
+      lease.activeBorrows === 0 &&
       lease.openSessionIds.size === 0 &&
       lease.activeTurnIds.size === 0
     ) {
@@ -2399,8 +2966,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
     this.#sessionIdsOpen.clear();
     const lease = this.#residentLease;
     this.#residentLease = undefined;
+    this.#invalidateCatalogCache();
     if (lease !== undefined) {
-      await lease.terminate();
+      await this.#terminateAndRecord(lease);
     }
   }
 }

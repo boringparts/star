@@ -130,12 +130,17 @@ export class JsonRpcStdioClient {
             `Failed to spawn child process: ${error.message}`,
           ),
         );
+        void (this.#drainPromise ?? Promise.resolve())
+          .catch(() => {})
+          .then(() => {
+            resolve();
+          });
       });
 
       this.#child.once("close", (code, signal) => {
         void (async () => {
           if (this.#drainPromise !== undefined) {
-            await this.#drainPromise;
+            await this.#drainPromise.catch(() => {});
           }
           this.#closed = true;
           this.#exitInfo = { code, signal };
@@ -146,7 +151,11 @@ export class JsonRpcStdioClient {
             ),
           );
           for (const listener of this.#exitListeners) {
-            listener({ code, signal });
+            try {
+              listener({ code, signal });
+            } catch {
+              // Ignore listener errors during process exit teardown.
+            }
           }
           resolve();
         })();
@@ -322,23 +331,31 @@ export class JsonRpcStdioClient {
       // Ignore write-end close failures on already terminating child.
     }
 
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
     const graceDone = await Promise.race([
       this.#closePromise.then(() => true),
       new Promise<boolean>((resolve) => {
-        setTimeout(() => resolve(false), 300);
+        graceTimer = setTimeout(() => resolve(false), 300);
       }),
     ]);
+    if (graceTimer !== undefined) {
+      clearTimeout(graceTimer);
+    }
     if (graceDone) {
       return;
     }
 
     this.#signalProcessGroup("SIGTERM");
+    let termTimer: ReturnType<typeof setTimeout> | undefined;
     const termDone = await Promise.race([
       this.#closePromise.then(() => true),
       new Promise<boolean>((resolve) => {
-        setTimeout(() => resolve(false), 1500);
+        termTimer = setTimeout(() => resolve(false), 1500);
       }),
     ]);
+    if (termTimer !== undefined) {
+      clearTimeout(termTimer);
+    }
     if (termDone) {
       return;
     }
@@ -386,7 +403,12 @@ export class JsonRpcStdioClient {
   async #drainLineQueue(): Promise<void> {
     while (this.#lineQueue.length > 0) {
       const line = this.#lineQueue.shift()!;
-      const resolvedPending = this.#dispatchStdoutLine(line);
+      let resolvedPending = false;
+      try {
+        resolvedPending = this.#dispatchStdoutLine(line);
+      } catch {
+        // Isolate listener/parse exceptions so remaining lines and close teardown never deadlock.
+      }
       // Let awaiters on an RPC response run before any subsequent notification
       // coalesced into the same OS pipe read.
       if (resolvedPending && this.#lineQueue.length > 0) {
@@ -471,7 +493,11 @@ export class JsonRpcStdioClient {
     }
     if (typeof message.method === "string") {
       for (const listener of this.#notificationListeners) {
-        listener({ method: message.method, params: message.params });
+        try {
+          listener({ method: message.method, params: message.params });
+        } catch {
+          // Isolate notification handler errors per listener.
+        }
       }
     }
     return false;

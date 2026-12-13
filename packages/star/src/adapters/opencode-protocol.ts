@@ -10,21 +10,20 @@ import type {
 } from "@star/protocol";
 import { z } from "zod";
 
-const SECRET_FIELD_KEYS = new Set([
-  "settings",
-  "headers",
-  "body",
-  "apiKey",
+const CREDENTIAL_FIELD_KEYS_LOWER = new Set([
   "apikey",
   "token",
-  "accessToken",
-  "refreshToken",
+  "accesstoken",
+  "refreshtoken",
   "password",
   "secret",
   "authorization",
-  "Authorization",
   "x-api-key",
 ]);
+
+const CATALOG_METADATA_BLOCK_KEYS = new Set(["settings", "headers", "body"]);
+
+const TOOL_PAYLOAD_EVENT_DATA_KEYS = new Set(["input", "metadata", "content"]);
 
 export const openCodeServerInfoSchema = z.looseObject({
   version: z.string().min(1),
@@ -100,6 +99,7 @@ export const openCodeSessionInfoSchema = z.looseObject({
   id: z.string().min(1),
   parentID: z.string().optional(),
   model: openCodeModelRefSchema.optional(),
+  outcome: z.enum(["succeeded", "failed", "interrupted"]).optional(),
   location: z
     .looseObject({
       directory: z.string().optional(),
@@ -187,6 +187,15 @@ export const openCodeUsageLimitsResponseSchema = z.object({
   data: openCodeUsageLimitsDataSchema.nullable(),
 });
 
+export const openCodeToolStateSchema = z.looseObject({
+  status: z.string(),
+  input: z.unknown().optional(),
+  content: z.array(z.unknown()).optional(),
+  error: openCodeStructuredErrorSchema.optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  data: z.unknown().optional(),
+});
+
 export const openCodeAssistantMessageSchema = z.looseObject({
   id: z.string().min(1),
   type: z.literal("assistant"),
@@ -198,6 +207,8 @@ export const openCodeAssistantMessageSchema = z.looseObject({
         text: z.string().optional(),
         id: z.string().optional(),
         name: z.string().optional(),
+        executed: z.boolean().optional(),
+        state: openCodeToolStateSchema.optional(),
         input: z.unknown().optional(),
         status: z.string().optional(),
         output: z.unknown().optional(),
@@ -283,8 +294,51 @@ export function formatOpenCodeModelRef(providerID: string, id: string): string {
 }
 
 /**
+ * Strips credential secret fields (`apiKey`, `authorization`, `token`, `secret`,
+ * `password`, `x-api-key`) from tool input/output payloads while preserving
+ * legitimate `settings`, `headers`, and `body` parameters.
+ */
+export function sanitizeOpenCodeToolPayload(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeOpenCodeToolPayload(item));
+  }
+  if (typeof value !== "object" || value === null) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (CREDENTIAL_FIELD_KEYS_LOWER.has(key.toLowerCase())) {
+      continue;
+    }
+    out[key] = sanitizeOpenCodeToolPayload(entry);
+  }
+  return out;
+}
+
+function sanitizeEventDataForTool(data: unknown): unknown {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    return sanitizeOpenCodeRawEvent(data);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(data)) {
+    if (CREDENTIAL_FIELD_KEYS_LOWER.has(key.toLowerCase())) {
+      continue;
+    }
+    if (TOOL_PAYLOAD_EVENT_DATA_KEYS.has(key)) {
+      out[key] = sanitizeOpenCodeToolPayload(entry);
+    } else if (CATALOG_METADATA_BLOCK_KEYS.has(key)) {
+      continue;
+    } else {
+      out[key] = sanitizeOpenCodeRawEvent(entry);
+    }
+  }
+  return out;
+}
+
+/**
  * Strips provider/model credentials, auth headers, settings, and opaque bodies
- * before storing OpenCode events or payloads in transcripts or diagnostics.
+ * from catalog/provider metadata and raw SSE events while preserving tool
+ * `input`/`metadata`/`content` arguments apart from credential fields.
  */
 export function sanitizeOpenCodeRawEvent(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -293,12 +347,23 @@ export function sanitizeOpenCodeRawEvent(value: unknown): unknown {
   if (typeof value !== "object" || value === null) {
     return value;
   }
+  const isToolEvent =
+    "type" in value &&
+    typeof value.type === "string" &&
+    value.type.startsWith("session.tool.");
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
-    if (SECRET_FIELD_KEYS.has(key)) {
+    if (
+      CREDENTIAL_FIELD_KEYS_LOWER.has(key.toLowerCase()) ||
+      CATALOG_METADATA_BLOCK_KEYS.has(key)
+    ) {
       continue;
     }
-    out[key] = sanitizeOpenCodeRawEvent(entry);
+    if (isToolEvent && key === "data") {
+      out[key] = sanitizeEventDataForTool(entry);
+    } else {
+      out[key] = sanitizeOpenCodeRawEvent(entry);
+    }
   }
   return out;
 }
@@ -537,26 +602,20 @@ export function classifyOpenCodeStructuredError(
   };
 }
 
+export type ExtractedOpenCodeToolAttachment = {
+  readonly delivery: "external_reference";
+  readonly mediaType: string;
+  readonly originalName?: string | undefined;
+  readonly externalUri: string;
+};
+
 export function extractOpenCodeToolContent(content: readonly unknown[]): {
   readonly outputText: string;
-  readonly attachment?:
-    | {
-        readonly delivery: "external_reference";
-        readonly mediaType: string;
-        readonly originalName?: string | undefined;
-        readonly externalUri: string;
-      }
-    | undefined;
+  readonly attachments: readonly ExtractedOpenCodeToolAttachment[];
+  readonly attachment?: ExtractedOpenCodeToolAttachment | undefined;
 } {
   const texts: string[] = [];
-  let attachment:
-    | {
-        readonly delivery: "external_reference";
-        readonly mediaType: string;
-        readonly originalName?: string | undefined;
-        readonly externalUri: string;
-      }
-    | undefined;
+  const attachments: ExtractedOpenCodeToolAttachment[] = [];
 
   for (const item of content) {
     if (typeof item !== "object" || item === null) {
@@ -571,12 +630,8 @@ export function extractOpenCodeToolContent(content: readonly unknown[]): {
     };
     if (rec.type === "text" && typeof rec.text === "string") {
       texts.push(rec.text);
-    } else if (
-      rec.type === "file" &&
-      typeof rec.uri === "string" &&
-      attachment === undefined
-    ) {
-      attachment = {
+    } else if (rec.type === "file" && typeof rec.uri === "string") {
+      attachments.push({
         delivery: "external_reference",
         mediaType:
           typeof rec.mime === "string" && rec.mime.length > 0
@@ -586,13 +641,14 @@ export function extractOpenCodeToolContent(content: readonly unknown[]): {
           ? { originalName: rec.name }
           : {}),
         externalUri: rec.uri,
-      };
+      });
     }
   }
 
   return {
     outputText: texts.join("\n"),
-    ...(attachment !== undefined ? { attachment } : {}),
+    attachments,
+    ...(attachments[0] !== undefined ? { attachment: attachments[0] } : {}),
   };
 }
 

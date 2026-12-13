@@ -64,6 +64,8 @@ const journey: CliJourney = {
 
     const stateDir = path.join(context.workDir, ".star-state");
     mkdirSync(stateDir, { recursive: true });
+    const homeDir = path.join(context.workDir, ".home");
+    mkdirSync(homeDir, { recursive: true });
     const codexHome = path.join(context.workDir, ".codex-home");
     mkdirSync(codexHome, { recursive: true });
     const opencodeXdg = path.join(context.workDir, ".opencode-xdg");
@@ -129,6 +131,7 @@ const journey: CliJourney = {
       sockDir,
       daemonPid: undefined,
       env: {
+        HOME: homeDir,
         CODEX_HOME: codexHome,
         STAR_CODEX_DISABLE_FEATURES: JSON.stringify([
           "daemon_auto_start",

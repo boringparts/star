@@ -177,6 +177,7 @@ export type SharedAdapterContractOptions = {
   readonly willRetryPrompt: string;
   readonly interruptPrompt: string;
   readonly resumePrompt: string;
+  readonly skipColdResume?: boolean | undefined;
   readonly onInterruptWorkerAttached?: (worker: HarnessWorkerHandle) => void;
   readonly assertInterruptWorked?: (
     outcome: HarnessTurnOutcome,
@@ -393,6 +394,9 @@ export async function runSharedAdapterContractSuite(
   }
 
   // Phase 2: Cold resume in a brand-new adapter + worker pool instance.
+  if (options.skipColdResume === true) {
+    return;
+  }
   const instance2 = await createAdapterInstance();
   try {
     assert.ok(nativeSessionId !== undefined);

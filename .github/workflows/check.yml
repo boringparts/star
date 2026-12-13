@@ -44,7 +44,7 @@ jobs:
           CODEX_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.codex.version);')
           OPENCODE_PKG=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(`${pinnedHarnessVersions.opencode.npmPackage}@${pinnedHarnessVersions.opencode.version}`);')
           OPENCODE_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.opencode.version);')
-          npm install -g "$CODEX_PKG" "$OPENCODE_PKG"
+          npm install -g --ignore-scripts=false "$CODEX_PKG" "$OPENCODE_PKG"
           ACTUAL_VER=$(codex --version)
           echo "Installed codex: $ACTUAL_VER (expected codex-cli $CODEX_VER)"
           test "$ACTUAL_VER" = "codex-cli $CODEX_VER"

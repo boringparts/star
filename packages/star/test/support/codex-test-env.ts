@@ -131,18 +131,62 @@ export function buildFakeCodexConfigOverrides(options: {
   return overrides;
 }
 
-function encodeBase64UrlJson(value: unknown): string {
-  return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
-}
+export const SENSITIVE_VENDOR_ENV_KEYS = [
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "OPENROUTER_API_KEY",
+  "OPENCODE_API_KEY",
+  "MINIMAX_API_KEY",
+  "MINIMAX_CN_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "XAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+] as const;
 
-function collectDefinedProcessEnv(): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined) {
-      result[key] = value;
+/**
+ * Copies defined entries from `baseEnv`, strips host vendor keys, inherited
+ * `OPENCODE_*` settings, `STAR_MANAGED`, and fake-harness overrides, then applies
+ * explicit test `overrides`.
+ */
+export function sanitizeIsolatedBaseEnv(
+  baseEnv: NodeJS.ProcessEnv | Readonly<Record<string, string | undefined>>,
+  overrides?: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const blocked = new Set<string>(SENSITIVE_VENDOR_ENV_KEYS);
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v === undefined) {
+      continue;
+    }
+    if (
+      blocked.has(k) ||
+      k.startsWith("OPENCODE_") ||
+      k === "STAR_MANAGED" ||
+      k === "STAR_TEST_FAKE_HARNESS" ||
+      k === "STAR_TEST_FAKE_HARNESS_CONFIG"
+    ) {
+      continue;
+    }
+    out[k] = v;
+  }
+  if (overrides !== undefined) {
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v === undefined) {
+        delete out[k];
+      } else {
+        out[k] = v;
+      }
     }
   }
-  return result;
+  return out;
+}
+
+function encodeBase64UrlJson(value: unknown): string {
+  return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
 }
 
 /**
@@ -237,12 +281,16 @@ export async function withIsolatedCodexTestEnv(
   const base = ensurePackageTestResultsDir();
   const rootDir = mkdtempSync(path.join(base, "codex-home-"));
   const codexHome = path.join(rootDir, "codex-home");
+  const opencodeXdg = path.join(rootDir, "opencode-xdg");
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
   const sockDir = mkdtempSync(path.join(tmpdir(), "sc2-"));
   const socketPath = path.join(sockDir, "d.sock");
 
   mkdirSync(codexHome, { recursive: true });
+  for (const sub of ["data", "config", "state", "cache"]) {
+    mkdirSync(path.join(opencodeXdg, sub), { recursive: true });
+  }
   mkdirSync(repoDir, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
 
@@ -257,9 +305,15 @@ export async function withIsolatedCodexTestEnv(
   execFileSync("git", ["add", "README.md"], { cwd: repoDir });
   execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir });
 
-  const env: Record<string, string> = {
-    ...collectDefinedProcessEnv(),
+  const env = sanitizeIsolatedBaseEnv(process.env, {
     CODEX_HOME: codexHome,
+    XDG_DATA_HOME: path.join(opencodeXdg, "data"),
+    XDG_CONFIG_HOME: path.join(opencodeXdg, "config"),
+    XDG_STATE_HOME: path.join(opencodeXdg, "state"),
+    XDG_CACHE_HOME: path.join(opencodeXdg, "cache"),
+    OPENCODE_DB: ":memory:",
+    OPENCODE_DISABLE_AUTOUPDATE: "1",
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({}),
     STAR_STATE_DIR: stateDir,
     STAR_SOCKET_PATH: socketPath,
     STAR_NODE_NAME: "codex-s2-node",
@@ -270,12 +324,7 @@ export async function withIsolatedCodexTestEnv(
         }
       : {}),
     ...options.extraEnv,
-  };
-  if (options.extraEnv?.STAR_MANAGED === undefined) {
-    delete env.STAR_MANAGED;
-  }
-  delete env.STAR_TEST_FAKE_HARNESS;
-  delete env.STAR_TEST_FAKE_HARNESS_CONFIG;
+  });
 
   const getDaemonClient = async (): Promise<DaemonClient> => {
     const res = await ensureDaemonClient({ env });

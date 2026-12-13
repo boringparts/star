@@ -19,23 +19,14 @@ import {
   ensureDaemonClient,
   type DaemonClient,
 } from "../../src/rpc/ensure-daemon.ts";
-import { ensurePackageTestResultsDir } from "./codex-test-env.ts";
-
-const SENSITIVE_VENDOR_ENV_KEYS = [
-  "OPENAI_API_KEY",
-  "ANTHROPIC_API_KEY",
-  "OPENROUTER_API_KEY",
-  "OPENCODE_API_KEY",
-  "MINIMAX_API_KEY",
-  "MINIMAX_CN_API_KEY",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "AZURE_OPENAI_API_KEY",
-  "GROQ_API_KEY",
-  "MISTRAL_API_KEY",
-  "XAI_API_KEY",
-  "DEEPSEEK_API_KEY",
-] as const;
+import {
+  ensurePackageTestResultsDir,
+  sanitizeIsolatedBaseEnv,
+} from "./codex-test-env.ts";
+export {
+  SENSITIVE_VENDOR_ENV_KEYS,
+  sanitizeIsolatedBaseEnv,
+} from "./codex-test-env.ts";
 
 export type OpenCodeCustomModelConfig = {
   readonly id: string;
@@ -182,16 +173,6 @@ export function initIsolatedGitRepo(
   execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir });
 }
 
-function collectDefinedProcessEnv(): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -274,8 +255,7 @@ export async function withIsolatedOpenCodeTestEnv(
     extraRepoDirs.push(dir);
   }
 
-  const env: Record<string, string> = {
-    ...collectDefinedProcessEnv(),
+  const env = sanitizeIsolatedBaseEnv(process.env, {
     HOME: homeDir,
     XDG_DATA_HOME: xdgData,
     XDG_CONFIG_HOME: xdgConfig,
@@ -290,21 +270,7 @@ export async function withIsolatedOpenCodeTestEnv(
     STAR_SOCKET_PATH: socketPath,
     STAR_NODE_NAME: "opencode-s2-node",
     ...options.extraEnv,
-  };
-
-  for (const key of SENSITIVE_VENDOR_ENV_KEYS) {
-    if (options.extraEnv?.[key] === undefined) {
-      delete env[key];
-    }
-  }
-  if (options.extraEnv?.STAR_MANAGED === undefined) {
-    delete env.STAR_MANAGED;
-  }
-  if (options.extraEnv?.OPENCODE_PASSWORD === undefined) {
-    delete env.OPENCODE_PASSWORD;
-  }
-  delete env.STAR_TEST_FAKE_HARNESS;
-  delete env.STAR_TEST_FAKE_HARNESS_CONFIG;
+  });
 
   const getDaemonClient = async (): Promise<DaemonClient> => {
     const res = await ensureDaemonClient({ env });

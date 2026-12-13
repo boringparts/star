@@ -22,6 +22,7 @@ import {
 } from "../../src/rpc/ensure-daemon.ts";
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import type { FakeHarnessConfig } from "./fake-harness-bin.ts";
+import { sanitizeIsolatedBaseEnv } from "./opencode-test-env.ts";
 
 const supportDir = path.dirname(fileURLToPath(import.meta.url));
 export const packageRoot = path.resolve(supportDir, "..", "..");
@@ -80,6 +81,7 @@ export async function withIsolatedTestEnv(
 ): Promise<void> {
   const seed = process.env.STAR_TEST_SEED ?? String(Date.now());
   const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-"));
+  const homeDir = path.join(rootDir, "home");
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
   const codexHome = path.join(rootDir, "codex-home");
@@ -88,6 +90,7 @@ export async function withIsolatedTestEnv(
   const socketPath = path.join(sockDir, "d.sock");
   const fakeConfigPath = path.join(rootDir, "fake-harness.json");
 
+  mkdirSync(homeDir, { recursive: true });
   mkdirSync(repoDir, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(codexHome, { recursive: true });
@@ -134,8 +137,8 @@ export async function withIsolatedTestEnv(
     },
   );
 
-  const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+  const env = sanitizeIsolatedBaseEnv(process.env, {
+    HOME: homeDir,
     CODEX_HOME: codexHome,
     STAR_CODEX_DISABLE_FEATURES: JSON.stringify([
       "daemon_auto_start",
@@ -156,11 +159,7 @@ export async function withIsolatedTestEnv(
     STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
     STAR_TEST_FAKE_HARNESS_CONFIG: fakeConfigPath,
     ...options.extraEnv,
-  };
-  // Strip any outer agent marker from test base env unless explicitly injected via extraEnv.
-  if (options.extraEnv?.STAR_MANAGED === undefined) {
-    delete env.STAR_MANAGED;
-  }
+  });
 
   const getDaemonClient = async (): Promise<DaemonClient> => {
     const res = await ensureDaemonClient({ env });
@@ -241,7 +240,7 @@ export async function withIsolatedTestEnv(
   } finally {
     const diagBeforeCleanup = await readDiagnostics();
     if (!testPassed) {
-      const paths = resolveStarPaths(env, process.env.HOME ?? "/tmp");
+      const paths = resolveStarPaths(env, env.HOME ?? homeDir);
       writeFileSync(
         path.join(rootDir, "failure-evidence.json"),
         JSON.stringify(

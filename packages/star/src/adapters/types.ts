@@ -150,5 +150,6 @@ export type HarnessAdapter = {
   evictIdleWorkers?(): Promise<number>;
   getWorkerPoolStats?(): HarnessWorkerPoolStats;
   getCatalogRevision?(): number;
+  isCatalogMonitored?(): boolean;
   shutdown?(): Promise<void>;
 };

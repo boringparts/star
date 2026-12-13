@@ -12,6 +12,7 @@ import {
   parseOpenCodeModelRef,
   parseOpenCodeUsageLimits,
   sanitizeOpenCodeRawEvent,
+  sanitizeOpenCodeToolPayload,
 } from "../../src/adapters/opencode-protocol.ts";
 
 void describe("OpenCode protocol helpers S1 contracts", () => {
@@ -327,6 +328,54 @@ void describe("OpenCode protocol helpers S1 contracts", () => {
     assert.equal(text.includes("SECRET_SHOULD_VANISH"), false);
     assert.equal(text.includes("Bearer SECRET"), false);
 
+    // Optional #2: Tool payload sanitization keeps legitimate settings/headers/body tool parameters
+    // while stripping credential keys (`apiKey`, `authorization`, `token`, `secret`, `password`, etc.).
+    const sanitizedToolInput = sanitizeOpenCodeToolPayload({
+      url: "https://example.test/hook",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer SECRET_TOOL_AUTH",
+        "x-api-key": "SECRET_TOOL_XKEY",
+      },
+      body: { ok: true, token: "SECRET_TOOL_TOKEN" },
+      settings: { retries: 2, apiKey: "SECRET_SETTINGS_KEY" },
+    });
+    assert.deepStrictEqual(sanitizedToolInput, {
+      url: "https://example.test/hook",
+      headers: { "content-type": "application/json" },
+      body: { ok: true },
+      settings: { retries: 2 },
+    });
+
+    const sanitizedToolSse = sanitizeOpenCodeRawEvent({
+      type: "session.tool.called",
+      data: {
+        sessionID: "ses_1",
+        assistantMessageID: "msg_1",
+        id: "call_1",
+        input: {
+          headers: { accept: "application/json", Authorization: "Bearer DROP" },
+          body: { hello: "world" },
+          settings: { mode: "fast" },
+        },
+        executed: false,
+      },
+    });
+    assert.deepStrictEqual(sanitizedToolSse, {
+      type: "session.tool.called",
+      data: {
+        sessionID: "ses_1",
+        assistantMessageID: "msg_1",
+        id: "call_1",
+        input: {
+          headers: { accept: "application/json" },
+          body: { hello: "world" },
+          settings: { mode: "fast" },
+        },
+        executed: false,
+      },
+    });
+
     const extracted = extractOpenCodeToolContent([
       { type: "text", text: "Command succeeded" },
       {
@@ -335,8 +384,16 @@ void describe("OpenCode protocol helpers S1 contracts", () => {
         mime: "image/png",
         name: "out.png",
       },
+      {
+        type: "file",
+        uri: "file:///tmp/out2.txt",
+        mime: "text/plain",
+        name: "out2.txt",
+      },
     ]);
     assert.equal(extracted.outputText, "Command succeeded");
     assert.equal(extracted.attachment?.externalUri, "file:///tmp/out.png");
+    assert.equal(extracted.attachments.length, 2);
+    assert.equal(extracted.attachments[1]?.externalUri, "file:///tmp/out2.txt");
   });
 });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { sanitizeIsolatedBaseEnv } from "../support/opencode-test-env.ts";
 import type {
   CliJourney,
   CliJourneyCommand,
@@ -73,13 +74,7 @@ async function runCommand(options: {
   readonly defaultCwd: string;
 }): Promise<CliJourneyResult> {
   const target = invocation(options.mode, options.packedBin);
-  const childEnv: Record<string, string | undefined> = {
-    ...process.env,
-    ...options.command.env,
-  };
-  if (options.command.env?.STAR_MANAGED === undefined) {
-    delete childEnv.STAR_MANAGED;
-  }
+  const childEnv = sanitizeIsolatedBaseEnv(process.env, options.command.env);
 
   return await new Promise((resolve, reject) => {
     const child = spawn(
