@@ -471,6 +471,8 @@ export type PooledWorker = {
 export class StdioWorkerPool {
   readonly #workers: PooledWorker[] = [];
   readonly #latestWorkerIdBySession = new Map<string, string>();
+  readonly #inflightSpawns = new Set<Promise<PooledWorker>>();
+  #shuttingDown = false;
   #hits = 0;
   #misses = 0;
   #evictions = 0;
@@ -535,6 +537,10 @@ export class StdioWorkerPool {
       readonly harnessVersion?: string;
     }>;
   }): Promise<{ readonly worker: PooledWorker; readonly cacheHit: boolean }> {
+    if (this.#shuttingDown) {
+      throw new Error("Worker pool is shutting down.");
+    }
+
     const preferredWorkerId = this.#latestWorkerIdBySession.get(
       options.sessionId,
     );
@@ -570,33 +576,48 @@ export class StdioWorkerPool {
     }
 
     this.#misses += 1;
-    const spawned = await options.spawnWorker();
-    this.#workerSeq += 1;
-    const worker: PooledWorker = {
-      workerId: `wrk_${String(this.#workerSeq)}`,
-      harness: options.harness,
-      ...(spawned.harnessVersion !== undefined
-        ? { harnessVersion: spawned.harnessVersion }
-        : {}),
-      client: spawned.client,
-      openSessionIds: new Set([options.sessionId]),
-      nativeSessionIds: new Map(),
-      activeTurnIds: new Set([options.turnId]),
-      idleSince: undefined,
-    };
-    this.#workers.push(worker);
-    this.#latestWorkerIdBySession.set(options.sessionId, worker.workerId);
-    this.#invalidateOtherWorkersForSession(options.sessionId, worker);
-
-    spawned.client.onExit(() => {
-      this.#clearLatestWorkerReferences(worker.workerId);
-      const idx = this.#workers.indexOf(worker);
-      if (idx !== -1 && worker.activeTurnIds.size === 0) {
-        this.#workers.splice(idx, 1);
+    // Register the whole spawn+attach promise so shutdownAll awaits in-flight spawns and terminates any late child before returning.
+    const spawnTask = (async (): Promise<PooledWorker> => {
+      const spawned = await options.spawnWorker();
+      if (this.#shuttingDown) {
+        await spawned.client.terminate();
+        throw new Error("Worker pool is shutting down.");
       }
-    });
 
-    return { worker, cacheHit: false };
+      this.#workerSeq += 1;
+      const worker: PooledWorker = {
+        workerId: `wrk_${String(this.#workerSeq)}`,
+        harness: options.harness,
+        ...(spawned.harnessVersion !== undefined
+          ? { harnessVersion: spawned.harnessVersion }
+          : {}),
+        client: spawned.client,
+        openSessionIds: new Set([options.sessionId]),
+        nativeSessionIds: new Map(),
+        activeTurnIds: new Set([options.turnId]),
+        idleSince: undefined,
+      };
+      this.#workers.push(worker);
+      this.#latestWorkerIdBySession.set(options.sessionId, worker.workerId);
+      this.#invalidateOtherWorkersForSession(options.sessionId, worker);
+
+      spawned.client.onExit(() => {
+        this.#clearLatestWorkerReferences(worker.workerId);
+        const idx = this.#workers.indexOf(worker);
+        if (idx !== -1 && worker.activeTurnIds.size === 0) {
+          this.#workers.splice(idx, 1);
+        }
+      });
+
+      return worker;
+    })();
+    this.#inflightSpawns.add(spawnTask);
+    try {
+      const worker = await spawnTask;
+      return { worker, cacheHit: false };
+    } finally {
+      this.#inflightSpawns.delete(spawnTask);
+    }
   }
 
   finishTurn(worker: PooledWorker, turnId: string): void {
@@ -691,8 +712,16 @@ export class StdioWorkerPool {
   }
 
   async shutdownAll(): Promise<void> {
+    this.#shuttingDown = true;
     this.#latestWorkerIdBySession.clear();
-    const all = this.#workers.splice(0, this.#workers.length);
-    await Promise.all(all.map((worker) => worker.client.terminate()));
+    while (this.#workers.length > 0 || this.#inflightSpawns.size > 0) {
+      const all = this.#workers.splice(0, this.#workers.length);
+      if (all.length > 0) {
+        await Promise.all(all.map((worker) => worker.client.terminate()));
+      }
+      if (this.#inflightSpawns.size > 0) {
+        await Promise.allSettled(this.#inflightSpawns);
+      }
+    }
   }
 }

@@ -36,6 +36,8 @@ export const modelsOutputSchema = z.object({
   nodeId: nodeIdSchema,
   observedAt: isoTimestampSchema,
   archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  archiveConfigError: z.string().min(1).optional(),
   harnesses: z.array(harnessHealthSchema),
   models: z.array(catalogModelSchema),
 });
@@ -57,6 +59,7 @@ export const createOutputSchema = z.object({
   effortSelection: effortSelectionSchema,
   workspace: workspaceSchema,
   archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
   turnCount: z.number().int().nonnegative(),
   idempotentReplay: z.boolean(),
 });
@@ -87,6 +90,7 @@ export const invokeAcceptedOutputSchema = z.object({
   effortSelection: effortSelectionSchema,
   workspace: workspaceSchema,
   archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
   idempotentReplay: z.boolean(),
 });
 
@@ -100,6 +104,7 @@ export const invokeCompletedOutputSchema = z.object({
   observedTarget: observedTargetSchema.optional(),
   resultText: z.string().optional(),
   archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
   idempotentReplay: z.boolean(),
 });
 

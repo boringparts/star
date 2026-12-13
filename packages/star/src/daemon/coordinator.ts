@@ -40,6 +40,10 @@ import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
 import { probeCatalog, probeSingleHarness } from "../adapters/probe.ts";
 import type { HarnessAdapter, HarnessStreamEvent } from "../adapters/types.ts";
+import {
+  resolveArchiveConfig,
+  type ResolvedArchiveConfig,
+} from "../shared/env.ts";
 import { resolveStarPaths } from "../shared/paths.ts";
 import { isWorkerProcessOrGroupAlive, StarStorage } from "../storage/sqlite.ts";
 import {
@@ -211,6 +215,7 @@ export class DaemonCoordinator {
   readonly #creatingSessionIds = new Set<string>();
 
   #cachedCatalog: RawCatalog | undefined;
+  #shuttingDown = false;
 
   constructor(options: {
     readonly storage: StarStorage;
@@ -259,6 +264,10 @@ export class DaemonCoordinator {
 
   get nodeId(): string {
     return this.#storage.nodeId;
+  }
+
+  getArchiveConfig(): ResolvedArchiveConfig {
+    return resolveArchiveConfig(this.#daemonEnv);
   }
 
   get activeLogSubscribersCount(): number {
@@ -337,6 +346,7 @@ export class DaemonCoordinator {
     });
     const storageStats = this.#storage.getStorageAndOutboxStats();
     const poolStats = this.#pool.stats;
+    const archive = this.getArchiveConfig();
 
     return {
       nodeId: this.#storage.nodeId,
@@ -354,7 +364,13 @@ export class DaemonCoordinator {
       },
       phaseTimingsMs: { ...this.#phaseTimingsMs },
       storage: storageStats.storage,
-      outbox: storageStats.outbox,
+      outbox: {
+        ...storageStats.outbox,
+        ...(archive.ok && archive.archiveMode === "hub"
+          ? { configuredHubUrl: archive.archiveHubUrl }
+          : {}),
+        ...(!archive.ok ? { lastSyncError: archive.message } : {}),
+      },
       harnesses: [...catalog.harnesses],
       transcriptGapsCount: storageStats.transcriptGapsCount,
     };
@@ -505,7 +521,20 @@ export class DaemonCoordinator {
     return { ok: true };
   }
 
+  #shuttingDownError(): CoordinatorHttpError {
+    return {
+      status: 409,
+      body: {
+        code: "DAEMON_SHUTTING_DOWN",
+        message: "Daemon is shutting down and not accepting new work.",
+      },
+    };
+  }
+
   async createSession(input: CreateSessionRequest): Promise<CreateOutcome> {
+    if (this.#shuttingDown) {
+      return { ok: false, error: this.#shuttingDownError() };
+    }
     const effectiveCwd = resolveExistingDirectory(input.cwd);
     if (effectiveCwd === undefined) {
       return {
@@ -563,6 +592,20 @@ export class DaemonCoordinator {
       }
     }
 
+    const archiveConfig = this.getArchiveConfig();
+    if (!archiveConfig.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: archiveConfig.code,
+            message: archiveConfig.message,
+          },
+        },
+      };
+    }
+
     const validTarget = await this.#validateTargetForDirectory({
       harness: input.harness,
       model: input.model,
@@ -609,6 +652,18 @@ export class DaemonCoordinator {
         };
       }
 
+      if (this.#shuttingDown) {
+        if (prepared.workspace.mode === "worktree") {
+          await reclaimWorktreeIfSafe({
+            sessionId,
+            workspace: prepared.workspace,
+            forceKeepWorktree: false,
+            worktreesDir: this.#worktreesDir,
+          });
+        }
+        return { ok: false, error: this.#shuttingDownError() };
+      }
+
       const effortSelection =
         input.effort !== undefined
           ? ("explicit" as const)
@@ -626,7 +681,10 @@ export class DaemonCoordinator {
         },
         effortSelection,
         workspace: prepared.workspace,
-        archiveMode: "local_only",
+        archiveMode: archiveConfig.archiveMode,
+        ...(archiveConfig.archiveMode === "hub"
+          ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+          : {}),
       });
 
       if (accepted.kind !== "accepted") {
@@ -702,7 +760,13 @@ export class DaemonCoordinator {
     sessionId: string,
     input: SendTurnRequest,
   ): Promise<SendOutcome> {
+    if (this.#shuttingDown) {
+      return { ok: false, error: this.#shuttingDownError() };
+    }
     return this.#withSessionLock(sessionId, async () => {
+      if (this.#shuttingDown) {
+        return { ok: false, error: this.#shuttingDownError() };
+      }
       const requestHash = sha256Json({
         operation: "send",
         sessionId,
@@ -806,6 +870,20 @@ export class DaemonCoordinator {
 
       if (existing.turnCount === 0) {
         // First turn validates strictly against the target fixed at `create`.
+        const archiveConfig = this.getArchiveConfig();
+        if (!archiveConfig.ok) {
+          return {
+            ok: false,
+            error: {
+              status: 422,
+              body: {
+                code: archiveConfig.code,
+                message: archiveConfig.message,
+              },
+            },
+          };
+        }
+
         const validTarget = await this.#validateTargetForDirectory({
           harness: existing.executionTarget.harness,
           model: existing.executionTarget.model,
@@ -830,6 +908,10 @@ export class DaemonCoordinator {
             },
           },
         };
+      }
+
+      if (this.#shuttingDown) {
+        return { ok: false, error: this.#shuttingDownError() };
       }
 
       const accepted = this.#storage.acceptSend({
@@ -956,6 +1038,9 @@ export class DaemonCoordinator {
   }
 
   async invoke(input: InvokeRequest): Promise<InvokeOutcome> {
+    if (this.#shuttingDown) {
+      return { ok: false, error: this.#shuttingDownError() };
+    }
     const start = performance.now();
     const effectiveCwd = resolveExistingDirectory(input.cwd);
     if (effectiveCwd === undefined) {
@@ -1022,7 +1107,22 @@ export class DaemonCoordinator {
       }
     }
 
+    const archiveConfig = this.getArchiveConfig();
+    if (!archiveConfig.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: archiveConfig.code,
+            message: archiveConfig.message,
+          },
+        },
+      };
+    }
+
     // Validate execution target strictly for the requested harness without fallback or downgrade.
+
     const validTarget = await this.#validateTargetForDirectory({
       harness: input.harness,
       model: input.model,
@@ -1069,6 +1169,18 @@ export class DaemonCoordinator {
         };
       }
 
+      if (this.#shuttingDown) {
+        if (prepared.workspace.mode === "worktree") {
+          await reclaimWorktreeIfSafe({
+            sessionId,
+            workspace: prepared.workspace,
+            forceKeepWorktree: false,
+            worktreesDir: this.#worktreesDir,
+          });
+        }
+        return { ok: false, error: this.#shuttingDownError() };
+      }
+
       const accepted = this.#storage.acceptInvoke({
         sessionId,
         ...(input.requestId !== undefined
@@ -1083,7 +1195,10 @@ export class DaemonCoordinator {
         effortSelection,
         workspace: prepared.workspace,
         prompt: input.prompt,
-        archiveMode: "local_only",
+        archiveMode: archiveConfig.archiveMode,
+        ...(archiveConfig.archiveMode === "hub"
+          ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+          : {}),
       });
 
       this.#phaseTimingsMs.lastInvokeAcceptMs = Number(
@@ -1271,15 +1386,12 @@ export class DaemonCoordinator {
             ? { hasTranscriptGap: outcome.hasTranscriptGap }
             : {}),
         });
-        if (session.workspace.mode === "worktree") {
-          const live = await inspectWorkspaceLiveState(session.workspace);
-          this.#storage.updateSessionWorkspace(session.sessionId, {
-            ...(live.headCommit !== undefined
-              ? { headCommit: live.headCommit }
-              : {}),
-            ...(live.dirty !== undefined ? { dirty: live.dirty } : {}),
-            worktreeRetained: live.worktreeRetained,
-          });
+        if (
+          session.workspace.mode === "worktree" ||
+          (session.workspace.mode === "inherit" &&
+            session.workspace.repoRoot !== undefined)
+        ) {
+          await this.#refreshWorkspaceLive(session);
         }
         this.#phaseTimingsMs.lastTurnExecutionMs = Number(
           (performance.now() - turnStart).toFixed(2),
@@ -1754,6 +1866,24 @@ export class DaemonCoordinator {
     };
   }
 
+  #shouldRefreshWorkspaceLive(session: AgentSession): boolean {
+    if (session.workspace.mode === "worktree") {
+      return session.workspace.worktreeRetained;
+    }
+    return (
+      session.lifecycle === "open" && session.workspace.repoRoot !== undefined
+    );
+  }
+
+  async #refreshWorkspaceLive(session: AgentSession): Promise<void> {
+    const live = await inspectWorkspaceLiveState(session.workspace);
+    this.#storage.updateSessionWorkspace(session.sessionId, {
+      ...(live.headCommit !== undefined ? { headCommit: live.headCommit } : {}),
+      dirty: live.dirty ?? null,
+      worktreeRetained: live.worktreeRetained,
+    });
+  }
+
   async getSessionDetailLive(
     sessionId: string,
   ): Promise<SessionDetailResponse | undefined> {
@@ -1761,18 +1891,8 @@ export class DaemonCoordinator {
     if (existing === undefined) {
       return undefined;
     }
-    if (
-      existing.session.workspace.mode === "worktree" &&
-      existing.session.workspace.worktreeRetained
-    ) {
-      const live = await inspectWorkspaceLiveState(existing.session.workspace);
-      this.#storage.updateSessionWorkspace(sessionId, {
-        ...(live.headCommit !== undefined
-          ? { headCommit: live.headCommit }
-          : {}),
-        dirty: live.dirty ?? null,
-        worktreeRetained: live.worktreeRetained,
-      });
+    if (this.#shouldRefreshWorkspaceLive(existing.session)) {
+      await this.#refreshWorkspaceLive(existing.session);
     }
     return this.getSessionDetail(sessionId);
   }
@@ -1784,18 +1904,8 @@ export class DaemonCoordinator {
     if (existing === undefined) {
       return undefined;
     }
-    if (
-      existing.session.workspace.mode === "worktree" &&
-      existing.session.workspace.worktreeRetained
-    ) {
-      const live = await inspectWorkspaceLiveState(existing.session.workspace);
-      this.#storage.updateSessionWorkspace(existing.session.sessionId, {
-        ...(live.headCommit !== undefined
-          ? { headCommit: live.headCommit }
-          : {}),
-        dirty: live.dirty ?? null,
-        worktreeRetained: live.worktreeRetained,
-      });
+    if (this.#shouldRefreshWorkspaceLive(existing.session)) {
+      await this.#refreshWorkspaceLive(existing.session);
     }
     return this.getTurnDetail(turnId);
   }
@@ -2078,6 +2188,15 @@ export class DaemonCoordinator {
     };
   }
 
+  async #releaseSessionResources(session: AgentSession): Promise<void> {
+    const adapter = this.#adapters.get(session.executionTarget.harness);
+    if (adapter?.closeSession !== undefined) {
+      await adapter.closeSession(session.sessionId);
+    } else {
+      await this.#pool.releaseSession(session.sessionId);
+    }
+  }
+
   async closeSession(
     sessionId: string,
     options?: CloseRequest,
@@ -2095,6 +2214,22 @@ export class DaemonCoordinator {
                 code: "SESSION_NOT_FOUND",
                 message: `Session '${sessionId}' not found.`,
               },
+            },
+          };
+        }
+
+        if (
+          existingSession.lifecycle !== "open" &&
+          !existingSession.workspace.worktreeRetained
+        ) {
+          return {
+            ok: true,
+            body: {
+              session: existingSession,
+              worktreeRetained: false,
+              ...(existingSession.workspace.preservedGitRef !== undefined
+                ? { preservedGitRef: existingSession.workspace.preservedGitRef }
+                : {}),
             },
           };
         }
@@ -2217,7 +2352,7 @@ export class DaemonCoordinator {
                   stopped
                 ) {
                   // Force-settle lingering active row when managed worker group is confirmed dead.
-                  this.#storage.settleTurn({
+                  const forcedSettled = this.#storage.settleTurn({
                     turnId: activeTurn.turnId,
                     status: "lost",
                     error: {
@@ -2226,6 +2361,10 @@ export class DaemonCoordinator {
                     },
                     nativeContextRecoverable: false,
                   });
+                  if (forcedSettled.milestone !== undefined) {
+                    this.#emitMilestone(forcedSettled.milestone);
+                  }
+                  this.#notifyTurnWaiters(activeTurn.turnId);
                   afterGentle = this.#storage.getTurn(activeTurn.turnId);
                 }
               }
@@ -2235,14 +2374,7 @@ export class DaemonCoordinator {
           }
         }
 
-        const adapter = this.#adapters.get(
-          existingSession.executionTarget.harness,
-        );
-        if (adapter?.closeSession !== undefined) {
-          await adapter.closeSession(sessionId);
-        } else {
-          await this.#pool.releaseSession(sessionId);
-        }
+        await this.#releaseSessionResources(existingSession);
 
         const reclaim = await reclaimWorktreeIfSafe({
           sessionId,
@@ -2285,7 +2417,15 @@ export class DaemonCoordinator {
           };
         }
 
-        this.#emitMilestone(finalized.milestone);
+        for (const tm of finalized.turnMilestones ?? []) {
+          this.#emitMilestone(tm);
+        }
+        for (const tid of finalized.settledUnknownTurnIds ?? []) {
+          this.#notifyTurnWaiters(tid);
+        }
+        if (finalized.milestone !== undefined) {
+          this.#emitMilestone(finalized.milestone);
+        }
         return {
           ok: true,
           body: {
@@ -2314,60 +2454,69 @@ export class DaemonCoordinator {
     const preservedGitRefs: string[] = [];
 
     const retainedSessions = this.#storage.listSessionsWithRetainedWorktrees();
-    for (const session of retainedSessions) {
-      const wtPath = session.workspace.worktreePath;
-      if (wtPath === undefined) {
-        continue;
-      }
-      if (
-        this.#closingSessionIds.has(session.sessionId) ||
-        session.lifecycle === "open" ||
-        this.#storage.getActiveTurnForSession(session.sessionId) !== undefined
-      ) {
-        retainedWorktreePaths.push(wtPath);
-        continue;
-      }
+    for (const sessionSnapshot of retainedSessions) {
+      await this.#withSessionLock(sessionSnapshot.sessionId, async () => {
+        const session = this.#storage.getSession(sessionSnapshot.sessionId);
+        if (session === undefined) {
+          return;
+        }
+        const wtPath = session.workspace.worktreePath;
+        if (wtPath === undefined) {
+          return;
+        }
+        if (
+          this.#closingSessionIds.has(session.sessionId) ||
+          session.lifecycle === "open" ||
+          this.#storage.getActiveTurnForSession(session.sessionId) !== undefined
+        ) {
+          retainedWorktreePaths.push(wtPath);
+          return;
+        }
 
-      if (session.workspace.keepWorktree) {
-        retainedWorktreePaths.push(wtPath);
-        continue;
-      }
+        if (
+          session.workspace.keepWorktree ||
+          !session.workspace.worktreeRetained
+        ) {
+          if (session.workspace.worktreeRetained) {
+            retainedWorktreePaths.push(wtPath);
+          }
+          return;
+        }
 
-      await this.#pool.releaseSession(session.sessionId);
-      const reclaim = await reclaimWorktreeIfSafe({
-        sessionId: session.sessionId,
-        workspace: session.workspace,
-        forceKeepWorktree: false,
-        worktreesDir: this.#worktreesDir,
+        await this.#releaseSessionResources(session);
+        const reclaim = await reclaimWorktreeIfSafe({
+          sessionId: session.sessionId,
+          workspace: session.workspace,
+          forceKeepWorktree: false,
+          worktreesDir: this.#worktreesDir,
+        });
+        this.#storage.updateSessionWorkspace(session.sessionId, {
+          ...(reclaim.headCommit !== undefined
+            ? { headCommit: reclaim.headCommit }
+            : {}),
+          dirty: reclaim.dirty ?? null,
+          worktreeRetained: reclaim.worktreeRetained,
+          ...(reclaim.preservedGitRef !== undefined
+            ? { preservedGitRef: reclaim.preservedGitRef }
+            : {}),
+        });
+        if (reclaim.removed) {
+          removedWorktreePaths.push(wtPath);
+        } else if (reclaim.worktreeRetained) {
+          retainedWorktreePaths.push(wtPath);
+        }
+        if (reclaim.preservedGitRef !== undefined) {
+          preservedGitRefs.push(reclaim.preservedGitRef);
+        }
       });
-      this.#storage.updateSessionWorkspace(session.sessionId, {
-        ...(reclaim.headCommit !== undefined
-          ? { headCommit: reclaim.headCommit }
-          : {}),
-        dirty: reclaim.dirty ?? null,
-        worktreeRetained: reclaim.worktreeRetained,
-        ...(reclaim.preservedGitRef !== undefined
-          ? { preservedGitRef: reclaim.preservedGitRef }
-          : {}),
-      });
-      if (reclaim.removed) {
-        removedWorktreePaths.push(wtPath);
-      } else if (reclaim.worktreeRetained) {
-        retainedWorktreePaths.push(wtPath);
-      }
-      if (reclaim.preservedGitRef !== undefined) {
-        preservedGitRefs.push(reclaim.preservedGitRef);
-      }
     }
 
-    const trackedSessionIds = new Set<string>([
-      ...this.#storage.getAllSessionIds(),
-      ...this.#creatingSessionIds,
-      ...this.#closingSessionIds,
-    ]);
     const orphanSweep = await reclaimOrphanWorktrees({
       worktreesDir: this.#worktreesDir,
-      trackedSessionIds,
+      isTrackedSession: (sessionId) =>
+        this.#creatingSessionIds.has(sessionId) ||
+        this.#closingSessionIds.has(sessionId) ||
+        this.#storage.getSession(sessionId) !== undefined,
     });
     removedWorktreePaths.push(...orphanSweep.removedPaths);
     retainedWorktreePaths.push(...orphanSweep.retainedPaths);
@@ -2385,6 +2534,7 @@ export class DaemonCoordinator {
   }
 
   async shutdown(): Promise<void> {
+    this.#shuttingDown = true;
     this.#milestoneListeners.clear();
     for (const waiters of this.#turnWaiters.values()) {
       for (const wake of waiters) {
@@ -2393,9 +2543,10 @@ export class DaemonCoordinator {
     }
     this.#turnWaiters.clear();
     await this.#pool.shutdownAll();
-    if (this.#inflightTurnPromises.size > 0) {
+    while (this.#inflightTurnPromises.size > 0) {
       await Promise.allSettled(this.#inflightTurnPromises);
     }
+    await this.#pool.shutdownAll();
     this.#storage.close();
   }
 }

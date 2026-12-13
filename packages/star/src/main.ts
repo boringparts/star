@@ -106,6 +106,15 @@ function buildWorkspaceStatusLines(ws: Workspace): string[] {
   return lines;
 }
 
+function formatArchiveLabel(
+  archiveMode: string,
+  archiveHubUrl?: string,
+): string {
+  return archiveMode === "hub" && archiveHubUrl !== undefined
+    ? `${archiveMode} (${archiveHubUrl})`
+    : archiveMode;
+}
+
 function buildAcceptedTurnText(payload: {
   readonly sessionId: string;
   readonly turnId: string;
@@ -113,10 +122,11 @@ function buildAcceptedTurnText(payload: {
   readonly executionTarget: ExecutionTarget;
   readonly effortSelection: string;
   readonly archiveMode: string;
+  readonly archiveHubUrl?: string | undefined;
 }) {
   return text.lines([
     `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: ${payload.status}`,
-    `Target: ${payload.executionTarget.harness}/${payload.executionTarget.model} (${payload.effortSelection}) | Archive: ${payload.archiveMode}`,
+    `Target: ${payload.executionTarget.harness}/${payload.executionTarget.model} (${payload.effortSelection}) | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
   ]);
 }
 
@@ -125,8 +135,9 @@ function buildCompletedTurnText(payload: {
   readonly turnId: string;
   readonly resultText?: string | undefined;
   readonly archiveMode: string;
+  readonly archiveHubUrl?: string | undefined;
 }) {
-  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${payload.archiveMode}`;
+  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`;
   const replyLines = toSafeTextLines(
     payload.resultText,
     "(No text result returned.)",
@@ -153,6 +164,7 @@ function presentInvokeOrSendResult<
         readonly effortSelection: AgentSession["effortSelection"];
         readonly workspace: Workspace;
         readonly archiveMode: AgentSession["archiveMode"];
+        readonly archiveHubUrl?: string;
         readonly idempotentReplay: boolean;
       }) => TAccepted;
       completed: (p: {
@@ -165,6 +177,7 @@ function presentInvokeOrSendResult<
         readonly observedTarget?: ObservedTarget;
         readonly resultText?: string;
         readonly archiveMode: AgentSession["archiveMode"];
+        readonly archiveHubUrl?: string;
         readonly idempotentReplay: boolean;
       }) => TCompleted;
     };
@@ -236,6 +249,9 @@ function presentInvokeOrSendResult<
       effortSelection: result.session.effortSelection,
       workspace: result.session.workspace,
       archiveMode: result.session.archiveMode,
+      ...(result.session.archiveHubUrl !== undefined
+        ? { archiveHubUrl: result.session.archiveHubUrl }
+        : {}),
       idempotentReplay: result.idempotentReplay,
     });
   }
@@ -255,6 +271,9 @@ function presentInvokeOrSendResult<
         ? { resultText: result.turn.resultText }
         : {}),
       archiveMode: result.session.archiveMode,
+      ...(result.session.archiveHubUrl !== undefined
+        ? { archiveHubUrl: result.session.archiveHubUrl }
+        : {}),
       idempotentReplay: result.idempotentReplay,
     });
   }
@@ -366,10 +385,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             failures: {},
             handler: async ({ input, dependencies, outcome }) => {
               const catalog = await fetchModelsCatalog(dependencies, input);
-              return outcome.data.catalog({
-                ...catalog,
-                archiveMode: "local_only",
-              });
+              return outcome.data.catalog(catalog);
             },
           });
           return {
@@ -385,8 +401,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   catalog: (payload) => {
+                    const archiveText =
+                      payload.archiveMode === "hub"
+                        ? `hub (${payload.archiveHubUrl ?? "configured"})`
+                        : payload.archiveConfigError !== undefined
+                          ? `local-only (${toSingleSafeLine(payload.archiveConfigError, "invalid STAR_HUB_URL")})`
+                          : "local-only (no Hub configured)";
                     const lines: [string, ...string[]] = [
-                      `Node: ${payload.nodeId} | Archive: local-only (no Hub configured)`,
+                      `Node: ${payload.nodeId} | Archive: ${archiveText}`,
                     ];
                     for (const h of payload.harnesses) {
                       const ver =
@@ -538,6 +560,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 effortSelection: res.session.effortSelection,
                 workspace: res.session.workspace,
                 archiveMode: res.session.archiveMode,
+                ...(res.session.archiveHubUrl !== undefined
+                  ? { archiveHubUrl: res.session.archiveHubUrl }
+                  : {}),
                 turnCount: res.session.turnCount,
                 idempotentReplay: res.idempotentReplay,
               });
@@ -558,7 +583,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 success: {
                   created: (payload) =>
                     text.lines([
-                      `Session: ${payload.sessionId} | Status: ${payload.summaryStatus} | Archive: ${payload.archiveMode}`,
+                      `Session: ${payload.sessionId} | Status: ${payload.summaryStatus} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
                       `Target: ${payload.executionTarget.harness}/${payload.executionTarget.model} (${payload.effortSelection})`,
                       ...buildWorkspaceStatusLines(payload.workspace),
                     ]),
@@ -1137,7 +1162,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 success: {
                   session: (payload) => {
                     const lines: [string, ...string[]] = [
-                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${payload.session.archiveMode}`,
+                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}`,
                       `Target: ${payload.session.executionTarget.harness}/${payload.session.executionTarget.model} (${payload.session.effortSelection})`,
                       ...buildWorkspaceStatusLines(payload.session.workspace),
                     ];
@@ -1250,7 +1275,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     }
                     const lines = payload.items.map(
                       (s) =>
-                        `${s.sessionId}  ${s.summaryStatus}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${s.archiveMode}`,
+                        `${s.sessionId}  ${s.summaryStatus}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}`,
                     );
                     const first = lines[0]!;
                     return text.lines([first, ...lines.slice(1)]);
@@ -1444,7 +1469,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 success: {
                   closed: (payload) =>
                     text.lines([
-                      `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${payload.session.archiveMode}, worktreeRetained=${String(payload.worktreeRetained)}).`,
+                      `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
                       ...(payload.preservedGitRef !== undefined
                         ? [`PreservedGitRef: ${payload.preservedGitRef}`]
                         : []),
@@ -1556,7 +1581,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 success: {
                   closed: (payload) =>
                     text.lines([
-                      `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${payload.session.archiveMode}, worktreeRetained=${String(payload.worktreeRetained)}).`,
+                      `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
                       ...(payload.preservedGitRef !== undefined
                         ? [`PreservedGitRef: ${payload.preservedGitRef}`]
                         : []),

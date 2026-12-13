@@ -17,6 +17,7 @@ import {
   inspectWorkspaceLiveState,
   parsePorcelainStatusZ,
   prepareWorkspace,
+  reclaimOrphanWorktrees,
   reclaimWorktreeIfSafe,
 } from "../../src/worktree/manager.ts";
 
@@ -314,6 +315,88 @@ void describe("External Git worktree manager", () => {
         { cwd: repoDir, encoding: "utf8" },
       );
       assert.equal(extracted, "committed-payload\n");
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  void it("reclaims clean orphan worktrees with preserved Git refs, keeps dirty orphans, and respects live isTrackedSession re-checks", async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), "star-wt-orphan-"));
+    try {
+      const repoDir = initGitRepo(rootDir);
+      const worktreesDir = path.join(rootDir, "worktrees");
+
+      // 1. Clean orphan worktree with an unbranched commit ahead of main.
+      const cleanOrphan = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_orphan_clean",
+        worktreesDir,
+      });
+      assert.equal(cleanOrphan.ok, true);
+      if (!cleanOrphan.ok) return;
+      const cleanPath = cleanOrphan.workspace.worktreePath!;
+      writeFileSync(path.join(cleanPath, "orphan-out.txt"), "saved\n", "utf8");
+      execFileSync("git", ["add", "orphan-out.txt"], { cwd: cleanPath });
+      execFileSync("git", ["commit", "-q", "-m", "orphan commit"], {
+        cwd: cleanPath,
+      });
+
+      // 2. Dirty orphan worktree -> must be retained.
+      const dirtyOrphan = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_orphan_dirty",
+        worktreesDir,
+      });
+      assert.equal(dirtyOrphan.ok, true);
+      if (!dirtyOrphan.ok) return;
+      const dirtyPath = dirtyOrphan.workspace.worktreePath!;
+      writeFileSync(path.join(dirtyPath, "uncommitted.txt"), "keep\n", "utf8");
+
+      // 3. Raced newly created worktree whose live tracking flips to true mid-scan.
+      const racedSession = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_orphan_raced",
+        worktreesDir,
+      });
+      assert.equal(racedSession.ok, true);
+      if (!racedSession.ok) return;
+      const racedPath = racedSession.workspace.worktreePath!;
+
+      let racedChecks = 0;
+      const sweep = await reclaimOrphanWorktrees({
+        worktreesDir,
+        isTrackedSession: (sessionId) => {
+          if (sessionId === "ses_orphan_raced") {
+            racedChecks += 1;
+            return racedChecks >= 2;
+          }
+          return false;
+        },
+      });
+
+      assert.equal(sweep.removedPaths.includes(cleanPath), true);
+      assert.equal(existsSync(cleanPath), false);
+      assert.equal(
+        sweep.preservedGitRefs.includes("refs/star/sessions/ses_orphan_clean"),
+        true,
+      );
+      assert.equal(
+        execFileSync(
+          "git",
+          ["show", "refs/star/sessions/ses_orphan_clean:orphan-out.txt"],
+          { cwd: repoDir, encoding: "utf8" },
+        ),
+        "saved\n",
+      );
+
+      assert.equal(sweep.retainedPaths.includes(dirtyPath), true);
+      assert.equal(existsSync(dirtyPath), true);
+
+      assert.equal(sweep.removedPaths.includes(racedPath), false);
+      assert.equal(existsSync(racedPath), true);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
     }

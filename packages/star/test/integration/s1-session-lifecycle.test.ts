@@ -34,982 +34,748 @@ function git(cwd: string, ...args: readonly string[]): string {
 }
 
 void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, and GC", () => {
-  void it("covers create->prep->drift/recovery->send, monorepo worktrees, invoke equivalence, managed 403, and cold-resume replay filtering", async (t) => {
-    await withIsolatedTestEnv(t, {}, async (ctx) => {
-      const sessionsFile = path.join(ctx.rootDir, "fake-sessions.json");
-      const subDir = path.join(ctx.repoDir, "apps", "web");
-      mkdirSync(subDir, { recursive: true });
-      writeFileSync(
-        path.join(ctx.repoDir, ".gitignore"),
-        "*.ignored\n",
-        "utf8",
-      );
-      writeFileSync(
-        path.join(subDir, "app.ts"),
-        "export const v = 1;\n",
-        "utf8",
-      );
-      git(ctx.repoDir, "add", ".");
-      git(ctx.repoDir, "commit", "-q", "-m", "add apps/web and gitignore");
-      // Untracked ignored file in main repo must NEVER be copied into isolated worktree.
-      writeFileSync(
-        path.join(ctx.repoDir, "secret.ignored"),
-        "DO_NOT_COPY\n",
-        "utf8",
-      );
+  void it(
+    "covers create->prep->drift/recovery->send, monorepo worktrees, invoke equivalence, managed 403, and cold-resume replay filtering",
+    { timeout: 90_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        const sessionsFile = path.join(ctx.rootDir, "fake-sessions.json");
+        const subDir = path.join(ctx.repoDir, "apps", "web");
+        mkdirSync(subDir, { recursive: true });
+        writeFileSync(
+          path.join(ctx.repoDir, ".gitignore"),
+          "*.ignored\n",
+          "utf8",
+        );
+        writeFileSync(
+          path.join(subDir, "app.ts"),
+          "export const v = 1;\n",
+          "utf8",
+        );
+        git(ctx.repoDir, "add", ".");
+        git(ctx.repoDir, "commit", "-q", "-m", "add apps/web and gitignore");
+        // Untracked ignored file in main repo must NEVER be copied into isolated worktree.
+        writeFileSync(
+          path.join(ctx.repoDir, "secret.ignored"),
+          "DO_NOT_COPY\n",
+          "utf8",
+        );
 
-      const baseModels = [
-        {
-          model: "acme/shared-model",
-          provider: "acme",
-          displayName: "shared-model",
-          supportedEfforts: ["low", "high"],
-          defaultEffort: "low",
-          enabled: true,
-        },
-        {
-          model: "globex/shared-model",
-          provider: "globex",
-          displayName: "shared-model",
-          supportedEfforts: ["low"],
-          defaultEffort: "low",
-          enabled: true,
-        },
-      ];
-      ctx.writeFakeConfig({
-        harnessVersion: "fake-1.0.0",
-        authenticated: true,
-        sessionsFile,
-        emitHistoryReplayOnResume: true,
-        models: baseModels,
-        turns: [
-          {
-            matchPromptIncludes: "turn1-prep",
-            appendHistoryToResult: true,
-            events: [
-              {
-                method: "item/event",
-                event: {
-                  kind: "transcript_item",
-                  itemKind: "gap",
-                  role: "gap",
-                  completeness: "missing_gap",
-                  summary: "Simulated harmless gap inside completed turn 1",
-                },
-              },
-              {
-                method: "item/event",
-                event: {
-                  kind: "transcript_item",
-                  itemKind: "assistant_message",
-                  nativeItemId: "msg_t1",
-                  role: "final",
-                  contentText: "TURN1_ASSISTANT_REPLY",
-                  completeness: "complete",
-                },
-              },
-            ],
-            resultText: "TURN1_ASSISTANT_REPLY",
-          },
-          {
-            matchPromptIncludes: "turn2-replay-filter",
-            appendHistoryToResult: true,
-            emitReplayEvents: [
-              {
-                itemKind: "assistant_message",
-                role: "final",
-                nativeItemId: "msg_t1",
-                contentText: "TURN1_ASSISTANT_REPLY",
-              },
-            ],
-            events: [
-              {
-                method: "item/event",
-                event: {
-                  kind: "transcript_item",
-                  itemKind: "assistant_message",
-                  nativeItemId: "msg_t2",
-                  role: "final",
-                  contentText: "TURN2_FRESH_REPLY",
-                  completeness: "complete",
-                },
-              },
-            ],
-            resultText: "TURN2_FRESH_REPLY",
-          },
-        ],
-      });
-
-      // 1. STAR_MANAGED=1 must reject `star create` with 403 / managedForbidden.
-      const managedCreate = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "worktree",
-          "--cwd",
-          subDir,
-        ],
-        cwd: ctx.repoDir,
-        env: { ...ctx.env, STAR_MANAGED: "1" },
-      });
-      assert.equal(managedCreate.exitCode, 1);
-      assert.equal(
-        parseJsonFailure<{ readonly code: string }>(managedCreate.stderr).data
-          .code,
-        "MANAGED_RECURSION_FORBIDDEN",
-      );
-
-      // 2. Non-Git directory rejects `create --workspace worktree` clearly.
-      const nonGitDir = path.join(ctx.rootDir, "plain-dir");
-      mkdirSync(nonGitDir, { recursive: true });
-      const nonGitCreate = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "worktree",
-          "--cwd",
-          nonGitDir,
-        ],
-        cwd: nonGitDir,
-        env: ctx.env,
-      });
-      assert.equal(nonGitCreate.exitCode, 1);
-      assert.equal(
-        parseJsonFailure<{ readonly code: string }>(nonGitCreate.stderr).data
-          .code,
-        "NOT_A_GIT_REPOSITORY",
-      );
-
-      // 3. Create monorepo worktree session WITHOUT --effort (`harness_default`).
-      const cRes = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "worktree",
-          "--cwd",
-          subDir,
-          "--request-id",
-          "req-create-sub",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(cRes.exitCode, 0, cRes.stderr);
-      const created = parseJsonData<{
-        readonly sessionId: string;
-        readonly summaryStatus: string;
-        readonly effortSelection: string;
-        readonly turnCount: number;
-        readonly workspace: {
-          readonly mode: string;
-          readonly baseCommit: string;
-          readonly worktreePath: string;
-          readonly effectiveCwd: string;
-          readonly repoRelativeCwd: string;
-        };
-      }>(cRes.stdout).data;
-
-      assert.equal(created.summaryStatus, "created");
-      assert.equal(created.effortSelection, "harness_default");
-      assert.equal(created.turnCount, 0);
-      assert.equal(created.workspace.mode, "worktree");
-      assert.ok(created.workspace.baseCommit.length >= 7);
-      assert.equal(
-        created.workspace.effectiveCwd,
-        path.join(created.workspace.worktreePath, "apps", "web"),
-      );
-      assert.equal(
-        created.workspace.worktreePath.startsWith(ctx.repoDir),
-        false,
-        "Worktree must live outside repo directory tree",
-      );
-      // Git tracked content present; untracked ignored file must NOT be copied; harness session NOT created yet!
-      assert.equal(
-        existsSync(path.join(created.workspace.effectiveCwd, "app.ts")),
-        true,
-      );
-      assert.equal(
-        existsSync(path.join(created.workspace.worktreePath, "secret.ignored")),
-        false,
-      );
-      assert.equal(existsSync(sessionsFile), false);
-
-      // Replay `create` returns same sessionId.
-      const cReplay = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "worktree",
-          "--cwd",
-          subDir,
-          "--request-id",
-          "req-create-sub",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(cReplay.exitCode, 0);
-      assert.equal(
-        parseJsonData<{
-          readonly sessionId: string;
-          readonly idempotentReplay: boolean;
-        }>(cReplay.stdout).data.sessionId,
-        created.sessionId,
-      );
-      assert.equal(
-        parseJsonData<{ readonly idempotentReplay: boolean }>(cReplay.stdout)
-          .data.idempotentReplay,
-        true,
-      );
-
-      // Caller stages an untracked preparation file in worktree before first `send`.
-      const prepFile = path.join(
-        created.workspace.effectiveCwd,
-        "prep-note.txt",
-      );
-      writeFileSync(prepFile, "caller prepared input\n", "utf8");
-
-      // 4. `send` strictly forbids model/harness override via CLI & HTTP.
-      const sendSwitchCli = await runSourceCliCommand({
-        args: [
-          "send",
-          created.sessionId,
-          "-p",
-          "turn1-prep",
-          "--harness",
-          "codex",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(sendSwitchCli.exitCode, 2);
-
-      // 5. Catalog drift before Turn 1: only other provider `globex/shared-model` remains -> rejects pre-acceptance!
-      ctx.writeFakeConfig({
-        harnessVersion: "fake-1.0.0",
-        authenticated: true,
-        sessionsFile,
-        models: [baseModels[1]!],
-      });
-      const sendDrift = await runSourceCliCommand({
-        args: [
-          "send",
-          created.sessionId,
-          "-p",
-          "turn1-prep",
-          "--request-id",
-          "req-send-t1",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(sendDrift.exitCode, 1);
-      assert.equal(
-        parseJsonFailure<{ readonly code: string }>(sendDrift.stderr).data.code,
-        "MODEL_NOT_FOUND",
-      );
-      assert.equal(existsSync(prepFile), true);
-      const statusAfterDrift = await runSourceCliCommand({
-        args: ["status", created.sessionId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(
-        parseJsonData<{
-          readonly session: {
-            readonly summaryStatus: string;
-            readonly turnCount: number;
-          };
-        }>(statusAfterDrift.stdout).data.session.summaryStatus,
-        "created",
-      );
-
-      // 6. Recover catalog -> retry SAME requestId succeeds!
-      ctx.writeFakeConfig({
-        harnessVersion: "fake-1.0.0",
-        authenticated: true,
-        sessionsFile,
-        emitHistoryReplayOnResume: true,
-        models: baseModels,
-        turns: [
-          {
-            matchPromptIncludes: "turn1-prep",
-            appendHistoryToResult: true,
-            events: [
-              {
-                method: "item/event",
-                event: {
-                  kind: "transcript_item",
-                  itemKind: "gap",
-                  role: "gap",
-                  completeness: "missing_gap",
-                  summary: "Simulated harmless gap inside completed turn 1",
-                },
-              },
-              {
-                method: "item/event",
-                event: {
-                  kind: "transcript_item",
-                  itemKind: "assistant_message",
-                  nativeItemId: "msg_t1",
-                  role: "final",
-                  contentText: "TURN1_ASSISTANT_REPLY",
-                  completeness: "complete",
-                },
-              },
-            ],
-            resultText: "TURN1_ASSISTANT_REPLY",
-          },
-          {
-            matchPromptIncludes: "turn2-replay-filter",
-            appendHistoryToResult: true,
-            emitReplayEvents: [
-              {
-                itemKind: "assistant_message",
-                role: "final",
-                nativeItemId: "msg_t1",
-                contentText: "TURN1_ASSISTANT_REPLY",
-              },
-            ],
-            events: [
-              {
-                method: "item/event",
-                event: {
-                  kind: "transcript_item",
-                  itemKind: "assistant_message",
-                  nativeItemId: "msg_t2",
-                  role: "final",
-                  contentText: "TURN2_FRESH_REPLY",
-                  completeness: "complete",
-                },
-              },
-            ],
-            resultText: "TURN2_FRESH_REPLY",
-          },
-        ],
-      });
-
-      const sendT1 = await runSourceCliCommand({
-        args: [
-          "send",
-          created.sessionId,
-          "-p",
-          "turn1-prep",
-          "--request-id",
-          "req-send-t1",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(sendT1.exitCode, 0, sendT1.stderr);
-      const t1Data = parseJsonData<{
-        readonly turnId: string;
-        readonly status: string;
-      }>(sendT1.stdout).data;
-      assert.equal(t1Data.status, "completed");
-
-      // Commit prep-note.txt inside worktree so clean worktree doesn't block later close test.
-      git(created.workspace.worktreePath, "add", ".");
-      git(created.workspace.worktreePath, "commit", "-q", "-m", "commit prep");
-
-      // 7. Restart daemon cleanly -> Turn 1 with missing_gap MUST remain `completed` (NOT `lost`!),
-      //    and Turn 2 cold resume must filter out replayed history items!
-      await ctx.stopDaemonGracefully();
-      const sendT2 = await runSourceCliCommand({
-        args: ["send", created.sessionId, "-p", "turn2-replay-filter"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(sendT2.exitCode, 0, sendT2.stderr);
-      const t2Data = parseJsonData<{
-        readonly turnId: string;
-        readonly resultText?: string;
-      }>(sendT2.stdout).data;
-      assert.ok(
-        t2Data.resultText?.includes("[history:turn1-prep=>completed]"),
-        `Expected cold resume to carry turn1 history, got: ${String(t2Data.resultText)}`,
-      );
-
-      const client = await ctx.getDaemonClient();
-      const detailAfterResume = await client.v1.sessions[":sessionId"].$get({
-        param: { sessionId: created.sessionId },
-      });
-      assert.equal(detailAfterResume.status, 200);
-      const detailJson = await detailAfterResume.json();
-      assert.equal(detailJson.turns[0]?.status, "completed");
-      assert.equal(detailJson.turns[0]?.hasTranscriptGap, true);
-      assert.equal(detailJson.turns[1]?.status, "completed");
-
-      const t2TranscriptRes = await client.v1.sessions[
-        ":sessionId"
-      ].transcript.$get({
-        param: { sessionId: created.sessionId },
-        query: { turnId: t2Data.turnId },
-      });
-      assert.equal(t2TranscriptRes.status, 200);
-      const t2Transcript = await t2TranscriptRes.json();
-      const assistantItemsInT2 = t2Transcript.items.filter(
-        (item) => item.kind === "assistant_message",
-      );
-      assert.equal(
-        assistantItemsInT2.length,
-        1,
-        "Replayed history item must never duplicate inside Turn 2 transcript",
-      );
-
-      // Close session cleanly -> creates preservedGitRef and cleans worktree, commit remains extractable!
-      const closeRes = await runSourceCliCommand({
-        args: ["close", created.sessionId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(closeRes.exitCode, 0, closeRes.stderr);
-      const closed = parseJsonData<{
-        readonly worktreeRetained: boolean;
-        readonly preservedGitRef?: string;
-        readonly session: {
-          readonly workspace: { readonly headCommit?: string };
-        };
-      }>(closeRes.stdout).data;
-      assert.equal(closed.worktreeRetained, false);
-      assert.equal(existsSync(created.workspace.worktreePath), false);
-      assert.equal(
-        closed.preservedGitRef,
-        `refs/star/sessions/${created.sessionId}`,
-      );
-      const extracted = git(
-        ctx.repoDir,
-        "show",
-        `${closed.preservedGitRef}:apps/web/prep-note.txt`,
-      );
-      assert.equal(extracted, "caller prepared input");
-
-      // Transcript remains queryable AFTER close & worktree removal!
-      const transcriptAfterClose = await client.v1.sessions[
-        ":sessionId"
-      ].transcript.$get({
-        param: { sessionId: created.sessionId },
-        query: {},
-      });
-      assert.equal(transcriptAfterClose.status, 200);
-      if (transcriptAfterClose.status !== 200) return;
-      assert.ok((await transcriptAfterClose.json()).items.length >= 4);
-
-      // 8. `invoke --workspace worktree` is semantically equivalent to `create` + `send`.
-      const invWt = await runSourceCliCommand({
-        args: [
-          "invoke",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "worktree",
-          "--cwd",
-          subDir,
-          "-p",
-          "turn1-prep",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(invWt.exitCode, 0, invWt.stderr);
-      const invWtData = parseJsonData<{
-        readonly sessionId: string;
-        readonly workspace: {
-          readonly mode: string;
-          readonly worktreePath: string;
-          readonly effectiveCwd: string;
-        };
-      }>(invWt.stdout).data;
-      assert.equal(invWtData.workspace.mode, "worktree");
-      assert.equal(
-        invWtData.workspace.effectiveCwd,
-        path.join(invWtData.workspace.worktreePath, "apps", "web"),
-      );
-      const closeInvWt = await runSourceCliCommand({
-        args: ["close", invWtData.sessionId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(closeInvWt.exitCode, 0);
-    });
-  });
-
-  void it("handles concurrent single-turn mutex, unrecoverable Turn 1 vs recoverable retry, interrupt races, disconnect/EPIPE non-cancel, wait pinning/unknown, and worktree GC", async (t) => {
-    await withIsolatedTestEnv(t, {}, async (ctx) => {
-      const slowGate = path.join(ctx.rootDir, "slow-gate.txt");
-      const hangStartedFile = path.join(ctx.rootDir, "hang-started.txt");
-      ctx.writeFakeConfig({
-        harnessVersion: "fake-1.0.0",
-        authenticated: true,
-        models: [
+        const baseModels = [
           {
             model: "acme/shared-model",
             provider: "acme",
+            displayName: "shared-model",
             supportedEfforts: ["low", "high"],
             defaultEffort: "low",
             enabled: true,
           },
-        ],
-        turns: [
           {
-            matchPrompt: "unrec-fail",
-            failTurn: {
-              code: "harness_error",
-              message: "Fatal Turn 1 context failure",
-              nativeContextRecoverable: false,
-            },
+            model: "globex/shared-model",
+            provider: "globex",
+            displayName: "shared-model",
+            supportedEfforts: ["low"],
+            defaultEffort: "low",
+            enabled: true,
           },
-          {
-            matchPrompt: "temp-fail",
-            failTurn: {
-              code: "rate_limited",
-              message: "Transient 429",
-              nativeContextRecoverable: true,
-            },
-          },
-          {
-            matchPrompt: "gated-slow",
-            waitForFileBeforeTurnComplete: slowGate,
-            turnStartedFile: hangStartedFile,
-            resultText: "Slow gate released cleanly",
-          },
-          {
-            matchPrompt: "race-complete",
-            hangUntilInterrupt: true,
-            raceCompleteOnInterrupt: true,
-            resultText: "Natural completion won interrupt race",
-          },
-          {
-            matchPrompt: "stopping-delay",
-            hangUntilInterrupt: true,
-            interruptDelayMs: 180,
-            events: [
-              {
-                method: "item/event",
-                event: {
-                  kind: "transcript_item",
-                  itemKind: "assistant_message",
-                  role: "delta",
-                  contentText: "PARTIAL_BEFORE_INTERRUPT ",
-                  completeness: "unknown",
+        ];
+        ctx.writeFakeConfig({
+          harnessVersion: "fake-1.0.0",
+          authenticated: true,
+          sessionsFile,
+          emitHistoryReplayOnResume: true,
+          models: baseModels,
+          turns: [
+            {
+              matchPromptIncludes: "turn1-prep",
+              appendHistoryToResult: true,
+              events: [
+                {
+                  method: "item/event",
+                  event: {
+                    kind: "transcript_item",
+                    itemKind: "gap",
+                    role: "gap",
+                    completeness: "missing_gap",
+                    summary: "Simulated harmless gap inside completed turn 1",
+                  },
                 },
-              },
-            ],
-          },
-        ],
-      });
+                {
+                  method: "item/event",
+                  event: {
+                    kind: "transcript_item",
+                    itemKind: "assistant_message",
+                    nativeItemId: "msg_t1",
+                    role: "final",
+                    contentText: "TURN1_ASSISTANT_REPLY",
+                    completeness: "complete",
+                  },
+                },
+              ],
+              resultText: "TURN1_ASSISTANT_REPLY",
+            },
+            {
+              matchPromptIncludes: "turn2-replay-filter",
+              appendHistoryToResult: true,
+              emitReplayEvents: [
+                {
+                  itemKind: "assistant_message",
+                  role: "final",
+                  nativeItemId: "msg_t1",
+                  contentText: "TURN1_ASSISTANT_REPLY",
+                },
+              ],
+              events: [
+                {
+                  method: "item/event",
+                  event: {
+                    kind: "transcript_item",
+                    itemKind: "assistant_message",
+                    nativeItemId: "msg_t2",
+                    role: "final",
+                    contentText: "TURN2_FRESH_REPLY",
+                    completeness: "complete",
+                  },
+                },
+              ],
+              resultText: "TURN2_FRESH_REPLY",
+            },
+          ],
+        });
 
-      // 1. Unrecoverable Turn 1 failure retains failed turn, session, and worktree, and refuses subsequent `send`.
-      const cFail = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "worktree",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(cFail.exitCode, 0);
-      const sesFail = parseJsonData<{
-        readonly sessionId: string;
-        readonly workspace: { readonly worktreePath: string };
-      }>(cFail.stdout).data;
+        // 1. STAR_MANAGED=1 must reject `star create` with 403 / managedForbidden.
+        const managedCreate = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "--cwd",
+            subDir,
+          ],
+          cwd: ctx.repoDir,
+          env: { ...ctx.env, STAR_MANAGED: "1" },
+        });
+        assert.equal(managedCreate.exitCode, 1);
+        assert.equal(
+          parseJsonFailure<{ readonly code: string }>(managedCreate.stderr).data
+            .code,
+          "MANAGED_RECURSION_FORBIDDEN",
+        );
 
-      const failT1 = await runSourceCliCommand({
-        args: ["send", sesFail.sessionId, "-p", "unrec-fail"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(failT1.exitCode, 1);
-      assert.equal(existsSync(sesFail.workspace.worktreePath), true);
+        // 2. Non-Git directory rejects `create --workspace worktree` clearly.
+        const nonGitDir = path.join(ctx.rootDir, "plain-dir");
+        mkdirSync(nonGitDir, { recursive: true });
+        const nonGitCreate = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "--cwd",
+            nonGitDir,
+          ],
+          cwd: nonGitDir,
+          env: ctx.env,
+        });
+        assert.equal(nonGitCreate.exitCode, 1);
+        assert.equal(
+          parseJsonFailure<{ readonly code: string }>(nonGitCreate.stderr).data
+            .code,
+          "NOT_A_GIT_REPOSITORY",
+        );
 
-      const secondSendOnUnrec = await runSourceCliCommand({
-        args: ["send", sesFail.sessionId, "-p", "ok"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(secondSendOnUnrec.exitCode, 1);
-      assert.equal(
-        parseJsonFailure<{ readonly code: string }>(secondSendOnUnrec.stderr)
-          .data.code,
-        "CONTEXT_UNRECOVERABLE",
-      );
-      await runSourceCliCommand({
-        args: ["close", sesFail.sessionId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
+        // 3. Create monorepo worktree session WITHOUT --effort (`harness_default`).
+        const cRes = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "--cwd",
+            subDir,
+            "--request-id",
+            "req-create-sub",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(cRes.exitCode, 0, cRes.stderr);
+        const created = parseJsonData<{
+          readonly sessionId: string;
+          readonly summaryStatus: string;
+          readonly effortSelection: string;
+          readonly turnCount: number;
+          readonly workspace: {
+            readonly mode: string;
+            readonly baseCommit: string;
+            readonly worktreePath: string;
+            readonly effectiveCwd: string;
+            readonly repoRelativeCwd: string;
+          };
+        }>(cRes.stdout).data;
 
-      // 2. Recoverable transient failure allows follow-up send on same session.
-      const cRec = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "inherit",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      const recSid = parseJsonData<{ readonly sessionId: string }>(cRec.stdout)
-        .data.sessionId;
-      const tmpFail = await runSourceCliCommand({
-        args: ["send", recSid, "-p", "temp-fail"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(tmpFail.exitCode, 1);
-      const recOk = await runSourceCliCommand({
-        args: ["send", recSid, "-p", "ok-after-temp-fail"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(recOk.exitCode, 0);
-      // Late interrupt on already-completed turn returns `completed` cleanly without harming next turn.
-      const lateInt = await runSourceCliCommand({
-        args: ["interrupt", recSid],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(lateInt.exitCode, 0);
-      assert.equal(
-        parseJsonData<{ readonly status: string }>(lateInt.stdout).data.status,
-        "completed",
-      );
-      await runSourceCliCommand({
-        args: ["close", recSid],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-
-      // 3. Interrupt race (natural completion wins), stopping delay (tool exiting), partial transcript preservation, and follow-up turn.
-      const cInt = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "inherit",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      const intSid = parseJsonData<{ readonly sessionId: string }>(cInt.stdout)
-        .data.sessionId;
-      const raceDetached = await runSourceCliCommand({
-        args: ["send", intSid, "-p", "race-complete", "--detach"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      const raceTurnId = parseJsonData<{ readonly turnId: string }>(
-        raceDetached.stdout,
-      ).data.turnId;
-      await new Promise((r) => setTimeout(r, 120));
-      const intRace = await runSourceCliCommand({
-        args: ["interrupt", intSid, "--turn", raceTurnId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(intRace.exitCode, 0);
-      const waitRace = await runSourceCliCommand({
-        args: ["wait", raceTurnId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(waitRace.exitCode, 0);
-      assert.equal(
-        parseJsonData<{
-          readonly turns: readonly { readonly status: string }[];
-        }>(waitRace.stdout).data.turns[0]?.status,
-        "completed",
-      );
-
-      // Stopping-delay turn preserves partial output & accepts next turn once settled.
-      const stopDet = await runSourceCliCommand({
-        args: ["send", intSid, "-p", "stopping-delay", "--detach"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      const stopTurnId = parseJsonData<{ readonly turnId: string }>(
-        stopDet.stdout,
-      ).data.turnId;
-      await new Promise((r) => setTimeout(r, 120));
-      const reqStop = await runSourceCliCommand({
-        args: ["interrupt", intSid],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(reqStop.exitCode, 0);
-      // Concurrent send while still stopping/active must reject 409 (`ACTIVE_TURN_RUNNING`).
-      const sendWhileStopping = await runSourceCliCommand({
-        args: ["send", intSid, "-p", "too-soon"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(sendWhileStopping.exitCode, 1);
-
-      const waitStop = await runSourceCliCommand({
-        args: ["wait", stopTurnId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(waitStop.exitCode, 0);
-      assert.equal(
-        parseJsonData<{
-          readonly turns: readonly { readonly status: string }[];
-        }>(waitStop.stdout).data.turns[0]?.status,
-        "interrupted",
-      );
-      const client = await ctx.getDaemonClient();
-      const partialRes = await client.v1.sessions[":sessionId"].transcript.$get(
-        {
-          param: { sessionId: intSid },
-          query: { turnId: stopTurnId },
-        },
-      );
-      assert.equal(partialRes.status, 200);
-      if (partialRes.status !== 200) return;
-      const partialEntries = (await partialRes.json()).items;
-      assert.ok(
-        partialEntries.some((item) => item.kind === "assistant_message"),
-        "Partial output received before interrupt must stay inspectable",
-      );
-      const followUp = await runSourceCliCommand({
-        args: ["send", intSid, "-p", "after-interrupt-ok"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(followUp.exitCode, 0);
-      await runSourceCliCommand({
-        args: ["close", intSid],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-
-      // 4. Foreground crash / disconnect + wait pinning (subsequent send does NOT hijack waited target).
-      const cSlow = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "inherit",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      const slowSid = parseJsonData<{ readonly sessionId: string }>(
-        cSlow.stdout,
-      ).data.sessionId;
-
-      // Spawn a foreground CLI process executing `invoke` on a slow turn, then SIGKILL it mid-flight!
-      const crashTurnReqId = "req-cli-sigkill-non-cancel";
-      const childCli = spawn(
-        process.execPath,
-        [
-          "--conditions=source",
-          "--experimental-strip-types",
-          path.join(
-            path.dirname(fakeHarnessBinPath),
-            "..",
-            "..",
-            "src",
-            "cli.ts",
+        assert.equal(created.summaryStatus, "created");
+        assert.equal(created.effortSelection, "harness_default");
+        assert.equal(created.turnCount, 0);
+        assert.equal(created.workspace.mode, "worktree");
+        assert.ok(created.workspace.baseCommit.length >= 7);
+        assert.equal(
+          created.workspace.effectiveCwd,
+          path.join(created.workspace.worktreePath, "apps", "web"),
+        );
+        assert.equal(
+          created.workspace.worktreePath.startsWith(ctx.repoDir),
+          false,
+          "Worktree must live outside repo directory tree",
+        );
+        // Git tracked content present; untracked ignored file must NOT be copied; harness session NOT created yet!
+        assert.equal(
+          existsSync(path.join(created.workspace.effectiveCwd, "app.ts")),
+          true,
+        );
+        assert.equal(
+          existsSync(
+            path.join(created.workspace.worktreePath, "secret.ignored"),
           ),
-          "invoke",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "inherit",
-          "-p",
-          "gated-slow",
-          "--request-id",
-          crashTurnReqId,
-        ],
-        { cwd: ctx.repoDir, env: ctx.env, stdio: ["ignore", "pipe", "pipe"] },
-      );
-      await new Promise<void>((resolve) => {
-        const deadline = Date.now() + 4000;
-        const poll = () => {
-          if (existsSync(hangStartedFile) || Date.now() >= deadline) {
-            resolve();
-            return;
-          }
-          setTimeout(poll, 25);
-        };
-        poll();
-      });
-      childCli.kill("SIGKILL");
-      await new Promise((r) => childCli.once("close", r));
-      // Replay via SAME requestId verifies the turn is STILL running (was NOT cancelled by foreground SIGKILL!).
-      const replayCheck = await runSourceCliCommand({
-        args: [
-          "invoke",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "inherit",
-          "-p",
-          "gated-slow",
-          "--request-id",
-          crashTurnReqId,
-          "--detach",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(replayCheck.exitCode, 0);
-      const crashedInvokeData = parseJsonData<{
-        readonly sessionId: string;
-        readonly turnId: string;
-        readonly status: string;
-        readonly idempotentReplay: boolean;
-      }>(replayCheck.stdout).data;
-      assert.equal(crashedInvokeData.idempotentReplay, true);
-      assert.equal(crashedInvokeData.status, "running");
+          false,
+        );
+        assert.equal(existsSync(sessionsFile), false);
 
-      const detSlow = await runSourceCliCommand({
-        args: ["send", slowSid, "-p", "gated-slow", "--detach"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      const slowTurn1 = parseJsonData<{ readonly turnId: string }>(
-        detSlow.stdout,
-      ).data.turnId;
+        // Replay `create` returns same sessionId.
+        const cReplay = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "--cwd",
+            subDir,
+            "--request-id",
+            "req-create-sub",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(cReplay.exitCode, 0);
+        assert.equal(
+          parseJsonData<{
+            readonly sessionId: string;
+            readonly idempotentReplay: boolean;
+          }>(cReplay.stdout).data.sessionId,
+          created.sessionId,
+        );
+        assert.equal(
+          parseJsonData<{ readonly idempotentReplay: boolean }>(cReplay.stdout)
+            .data.idempotentReplay,
+          true,
+        );
 
-      // Also create a second fast session so wait --any / wait --all pinning can be tested.
-      const cOther = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "inherit",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      const otherSid = parseJsonData<{ readonly sessionId: string }>(
-        cOther.stdout,
-      ).data.sessionId;
-      const otherT1 = await runSourceCliCommand({
-        args: ["send", otherSid, "-p", "fast-1"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(otherT1.exitCode, 0);
+        // Caller stages an untracked preparation file in worktree before first `send`.
+        const prepFile = path.join(
+          created.workspace.effectiveCwd,
+          "prep-note.txt",
+        );
+        writeFileSync(prepFile, "caller prepared input\n", "utf8");
 
-      // Start `star wait --all <slowSid> <otherSid>` concurrently; once `slowTurn1` completes,
-      // even if another turn on `slowSid` is later started, this `wait` MUST resolve cleanly for `slowTurn1`!
-      const waitAllPromise = runSourceCliCommand({
-        args: ["wait", "--all", slowSid, otherSid],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-        waitTimeoutMs: 5000,
+        // 4. `send` strictly forbids model/harness override via CLI & HTTP.
+        const sendSwitchCli = await runSourceCliCommand({
+          args: [
+            "send",
+            created.sessionId,
+            "-p",
+            "turn1-prep",
+            "--harness",
+            "codex",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(sendSwitchCli.exitCode, 2);
+
+        // 5. Catalog drift before Turn 1: only other provider `globex/shared-model` remains -> rejects pre-acceptance!
+        ctx.writeFakeConfig({
+          harnessVersion: "fake-1.0.0",
+          authenticated: true,
+          sessionsFile,
+          models: [baseModels[1]!],
+        });
+        const sendDrift = await runSourceCliCommand({
+          args: [
+            "send",
+            created.sessionId,
+            "-p",
+            "turn1-prep",
+            "--request-id",
+            "req-send-t1",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(sendDrift.exitCode, 1);
+        assert.equal(
+          parseJsonFailure<{ readonly code: string }>(sendDrift.stderr).data
+            .code,
+          "MODEL_NOT_FOUND",
+        );
+        assert.equal(existsSync(prepFile), true);
+        const statusAfterDrift = await runSourceCliCommand({
+          args: ["status", created.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(
+          parseJsonData<{
+            readonly session: {
+              readonly summaryStatus: string;
+              readonly turnCount: number;
+            };
+          }>(statusAfterDrift.stdout).data.session.summaryStatus,
+          "created",
+        );
+
+        // 6. Recover catalog -> retry SAME requestId succeeds!
+        ctx.writeFakeConfig({
+          harnessVersion: "fake-1.0.0",
+          authenticated: true,
+          sessionsFile,
+          emitHistoryReplayOnResume: true,
+          models: baseModels,
+          turns: [
+            {
+              matchPromptIncludes: "turn1-prep",
+              appendHistoryToResult: true,
+              events: [
+                {
+                  method: "item/event",
+                  event: {
+                    kind: "transcript_item",
+                    itemKind: "gap",
+                    role: "gap",
+                    completeness: "missing_gap",
+                    summary: "Simulated harmless gap inside completed turn 1",
+                  },
+                },
+                {
+                  method: "item/event",
+                  event: {
+                    kind: "transcript_item",
+                    itemKind: "assistant_message",
+                    nativeItemId: "msg_t1",
+                    role: "final",
+                    contentText: "TURN1_ASSISTANT_REPLY",
+                    completeness: "complete",
+                  },
+                },
+              ],
+              resultText: "TURN1_ASSISTANT_REPLY",
+            },
+            {
+              matchPromptIncludes: "turn2-replay-filter",
+              appendHistoryToResult: true,
+              emitReplayEvents: [
+                {
+                  itemKind: "assistant_message",
+                  role: "final",
+                  nativeItemId: "msg_t1",
+                  contentText: "TURN1_ASSISTANT_REPLY",
+                },
+              ],
+              events: [
+                {
+                  method: "item/event",
+                  event: {
+                    kind: "transcript_item",
+                    itemKind: "assistant_message",
+                    nativeItemId: "msg_t2",
+                    role: "final",
+                    contentText: "TURN2_FRESH_REPLY",
+                    completeness: "complete",
+                  },
+                },
+              ],
+              resultText: "TURN2_FRESH_REPLY",
+            },
+          ],
+        });
+
+        const sendT1 = await runSourceCliCommand({
+          args: [
+            "send",
+            created.sessionId,
+            "-p",
+            "turn1-prep",
+            "--request-id",
+            "req-send-t1",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(sendT1.exitCode, 0, sendT1.stderr);
+        const t1Data = parseJsonData<{
+          readonly turnId: string;
+          readonly status: string;
+        }>(sendT1.stdout).data;
+        assert.equal(t1Data.status, "completed");
+
+        // Commit prep-note.txt inside worktree so clean worktree doesn't block later close test.
+        git(created.workspace.worktreePath, "add", ".");
+        git(
+          created.workspace.worktreePath,
+          "commit",
+          "-q",
+          "-m",
+          "commit prep",
+        );
+
+        // 7. Restart daemon cleanly -> Turn 1 with missing_gap MUST remain `completed` (NOT `lost`!),
+        //    and Turn 2 cold resume must filter out replayed history items!
+        await ctx.stopDaemonGracefully();
+        const sendT2 = await runSourceCliCommand({
+          args: ["send", created.sessionId, "-p", "turn2-replay-filter"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(sendT2.exitCode, 0, sendT2.stderr);
+        const t2Data = parseJsonData<{
+          readonly turnId: string;
+          readonly resultText?: string;
+        }>(sendT2.stdout).data;
+        assert.ok(
+          t2Data.resultText?.includes("[history:turn1-prep=>completed]"),
+          `Expected cold resume to carry turn1 history, got: ${String(t2Data.resultText)}`,
+        );
+
+        const client = await ctx.getDaemonClient();
+        const detailAfterResume = await client.v1.sessions[":sessionId"].$get({
+          param: { sessionId: created.sessionId },
+        });
+        assert.equal(detailAfterResume.status, 200);
+        const detailJson = await detailAfterResume.json();
+        assert.equal(detailJson.turns[0]?.status, "completed");
+        assert.equal(detailJson.turns[0]?.hasTranscriptGap, true);
+        assert.equal(detailJson.turns[1]?.status, "completed");
+
+        const t2TranscriptRes = await client.v1.sessions[
+          ":sessionId"
+        ].transcript.$get({
+          param: { sessionId: created.sessionId },
+          query: { turnId: t2Data.turnId },
+        });
+        assert.equal(t2TranscriptRes.status, 200);
+        const t2Transcript = await t2TranscriptRes.json();
+        const assistantItemsInT2 = t2Transcript.items.filter(
+          (item) => item.kind === "assistant_message",
+        );
+        assert.equal(
+          assistantItemsInT2.length,
+          1,
+          "Replayed history item must never duplicate inside Turn 2 transcript",
+        );
+
+        // Close session cleanly -> creates preservedGitRef and cleans worktree, commit remains extractable!
+        const closeRes = await runSourceCliCommand({
+          args: ["close", created.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+        const closed = parseJsonData<{
+          readonly worktreeRetained: boolean;
+          readonly preservedGitRef?: string;
+          readonly session: {
+            readonly workspace: { readonly headCommit?: string };
+          };
+        }>(closeRes.stdout).data;
+        assert.equal(closed.worktreeRetained, false);
+        assert.equal(existsSync(created.workspace.worktreePath), false);
+        assert.equal(
+          closed.preservedGitRef,
+          `refs/star/sessions/${created.sessionId}`,
+        );
+        const extracted = git(
+          ctx.repoDir,
+          "show",
+          `${closed.preservedGitRef}:apps/web/prep-note.txt`,
+        );
+        assert.equal(extracted, "caller prepared input");
+
+        // Transcript remains queryable AFTER close & worktree removal!
+        const transcriptAfterClose = await client.v1.sessions[
+          ":sessionId"
+        ].transcript.$get({
+          param: { sessionId: created.sessionId },
+          query: {},
+        });
+        assert.equal(transcriptAfterClose.status, 200);
+        if (transcriptAfterClose.status !== 200) return;
+        assert.ok((await transcriptAfterClose.json()).items.length >= 4);
+
+        // 8. `invoke --workspace worktree` is semantically equivalent to `create` + `send`.
+        const invWt = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "--cwd",
+            subDir,
+            "-p",
+            "turn1-prep",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(invWt.exitCode, 0, invWt.stderr);
+        const invWtData = parseJsonData<{
+          readonly sessionId: string;
+          readonly workspace: {
+            readonly mode: string;
+            readonly worktreePath: string;
+            readonly effectiveCwd: string;
+          };
+        }>(invWt.stdout).data;
+        assert.equal(invWtData.workspace.mode, "worktree");
+        assert.equal(
+          invWtData.workspace.effectiveCwd,
+          path.join(invWtData.workspace.worktreePath, "apps", "web"),
+        );
+        const closeInvWt = await runSourceCliCommand({
+          args: ["close", invWtData.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeInvWt.exitCode, 0);
+
+        // 9. ME-1 (AC 2): Catalog drift keeps native model present but removes explicit --effort -> EFFORT_UNSUPPORTED pre-acceptance!
+        const cEffort = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--effort",
+            "high",
+            "--workspace",
+            "worktree",
+            "--cwd",
+            subDir,
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(cEffort.exitCode, 0, cEffort.stderr);
+        const effortSes = parseJsonData<{
+          readonly sessionId: string;
+          readonly effortSelection: string;
+          readonly workspace: {
+            readonly worktreePath: string;
+            readonly effectiveCwd: string;
+          };
+        }>(cEffort.stdout).data;
+        assert.equal(effortSes.effortSelection, "explicit");
+        const effortPrep = path.join(
+          effortSes.workspace.effectiveCwd,
+          "prep-effort.txt",
+        );
+        writeFileSync(effortPrep, "keep-me\n", "utf8");
+
+        ctx.writeFakeConfig({
+          harnessVersion: "fake-1.0.0",
+          authenticated: true,
+          sessionsFile,
+          emitHistoryReplayOnResume: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              displayName: "shared-model",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            { matchPromptIncludes: "effort-ok", resultText: "EFFORT_DONE" },
+          ],
+        });
+
+        const sendBadEffort = await runSourceCliCommand({
+          args: [
+            "send",
+            effortSes.sessionId,
+            "-p",
+            "effort-ok",
+            "--request-id",
+            "req-effort-drift",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(sendBadEffort.exitCode, 1);
+        assert.equal(
+          parseJsonFailure<{ readonly code: string }>(sendBadEffort.stderr).data
+            .code,
+          "EFFORT_UNSUPPORTED",
+        );
+        assert.equal(existsSync(effortPrep), true);
+        const statusEffortDrift = await runSourceCliCommand({
+          args: ["status", effortSes.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(statusEffortDrift.exitCode, 0);
+        const driftStatusData = parseJsonData<{
+          readonly session: {
+            readonly summaryStatus: string;
+            readonly turnCount: number;
+            readonly workspace: { readonly worktreeRetained: boolean };
+          };
+        }>(statusEffortDrift.stdout).data;
+        assert.equal(driftStatusData.session.summaryStatus, "created");
+        assert.equal(driftStatusData.session.turnCount, 0);
+        assert.equal(driftStatusData.session.workspace.worktreeRetained, true);
+
+        // Restore supportedEfforts -> same requestId now succeeds!
+        ctx.writeFakeConfig({
+          harnessVersion: "fake-1.0.0",
+          authenticated: true,
+          sessionsFile,
+          emitHistoryReplayOnResume: true,
+          models: baseModels,
+          turns: [
+            { matchPromptIncludes: "effort-ok", resultText: "EFFORT_DONE" },
+          ],
+        });
+        const sendEffortRecovered = await runSourceCliCommand({
+          args: [
+            "send",
+            effortSes.sessionId,
+            "-p",
+            "effort-ok",
+            "--request-id",
+            "req-effort-drift",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(
+          sendEffortRecovered.exitCode,
+          0,
+          sendEffortRecovered.stderr,
+        );
+        assert.equal(
+          parseJsonData<{ readonly status: string }>(sendEffortRecovered.stdout)
+            .data.status,
+          "completed",
+        );
+        await runSourceCliCommand({
+          args: ["close", effortSes.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
       });
-      await new Promise((r) => setTimeout(r, 80));
-      writeFileSync(slowGate, "go\n", "utf8");
-      const waitAllRes = await waitAllPromise;
-      assert.equal(waitAllRes.exitCode, 0, waitAllRes.stderr);
-      const waitBody = parseJsonData<{
-        readonly satisfied: boolean;
-        readonly turns: readonly { readonly turnId: string }[];
-      }>(waitAllRes.stdout).data;
-      assert.equal(waitBody.satisfied, true);
-      assert.equal(
-        waitBody.turns.some((turn) => turn.turnId === slowTurn1),
-        true,
-      );
+    },
+  );
 
-      // 5. Worktree dirty protection variants + --keep-worktree + ignored-only cleanup + `gc`!
-      const dirtyCases: {
-        readonly name: string;
-        readonly keepWorktree: boolean;
-        readonly expectRetainedAfterClose: boolean;
-        readonly setup: (wtPath: string) => void;
-      }[] = [
-        {
-          name: "staged",
-          keepWorktree: false,
-          expectRetainedAfterClose: true,
-          setup: (wt) => {
-            writeFileSync(path.join(wt, "staged.txt"), "staged\n", "utf8");
-            git(wt, "add", "staged.txt");
-          },
-        },
-        {
-          name: "unstaged",
-          keepWorktree: false,
-          expectRetainedAfterClose: true,
-          setup: (wt) => {
-            writeFileSync(path.join(wt, "README.md"), "modified\n", "utf8");
-          },
-        },
-        {
-          name: "unignored-untracked",
-          keepWorktree: false,
-          expectRetainedAfterClose: true,
-          setup: (wt) => {
-            writeFileSync(path.join(wt, "fresh.txt"), "untracked\n", "utf8");
-          },
-        },
-        {
-          name: "ignored-only",
-          keepWorktree: false,
-          expectRetainedAfterClose: false,
-          setup: (wt) => {
-            writeFileSync(path.join(wt, ".gitignore"), "*.ign\n", "utf8");
-            git(wt, "add", ".gitignore");
-            git(wt, "commit", "-q", "-m", "add gitignore");
-            writeFileSync(path.join(wt, "cache.ign"), "trash\n", "utf8");
-          },
-        },
-        {
-          name: "explicit-keep",
-          keepWorktree: true,
-          expectRetainedAfterClose: true,
-          setup: () => {},
-        },
-      ];
+  void it(
+    "handles concurrent single-turn mutex, unrecoverable Turn 1 vs recoverable retry, interrupt races, disconnect/EPIPE non-cancel, wait pinning/any/unknown, and worktree GC",
+    { timeout: 90_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        const slowGate = path.join(ctx.rootDir, "slow-gate.txt");
+        const otherGate2 = path.join(ctx.rootDir, "other-gate2.txt");
+        const anyGate = path.join(ctx.rootDir, "any-gate.txt");
+        const hangStartedFile = path.join(ctx.rootDir, "hang-started.txt");
+        ctx.writeFakeConfig({
+          harnessVersion: "fake-1.0.0",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low", "high"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "unrec-fail",
+              failTurn: {
+                code: "harness_error",
+                message: "Fatal Turn 1 context failure",
+                nativeContextRecoverable: false,
+              },
+            },
+            {
+              matchPrompt: "temp-fail",
+              failTurn: {
+                code: "rate_limited",
+                message: "Transient 429",
+                nativeContextRecoverable: true,
+              },
+            },
+            {
+              matchPrompt: "gated-slow",
+              waitForFileBeforeTurnComplete: slowGate,
+              turnStartedFile: hangStartedFile,
+              resultText: "Slow gate released cleanly",
+            },
+            {
+              matchPrompt: "gated-other2",
+              waitForFileBeforeTurnComplete: otherGate2,
+              resultText: "Other 2 gate released cleanly",
+            },
+            {
+              matchPrompt: "gated-any",
+              waitForFileBeforeTurnComplete: anyGate,
+              resultText: "Any gate released cleanly",
+            },
+            {
+              matchPrompt: "race-complete",
+              hangUntilInterrupt: true,
+              raceCompleteOnInterrupt: true,
+              resultText: "Natural completion won interrupt race",
+            },
+            {
+              matchPrompt: "stopping-delay",
+              hangUntilInterrupt: true,
+              interruptDelayMs: 180,
+              events: [
+                {
+                  method: "item/event",
+                  event: {
+                    kind: "transcript_item",
+                    itemKind: "assistant_message",
+                    role: "delta",
+                    contentText: "PARTIAL_BEFORE_INTERRUPT ",
+                    completeness: "unknown",
+                  },
+                },
+              ],
+            },
+          ],
+        });
 
-      const retainedPaths: string[] = [];
-      for (const dc of dirtyCases) {
-        const res = await runSourceCliCommand({
+        // 1. Unrecoverable Turn 1 failure retains failed turn, session, and worktree, and refuses subsequent `send`.
+        const cFail = await runSourceCliCommand({
           args: [
             "create",
             "--harness",
@@ -1022,279 +788,1288 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           cwd: ctx.repoDir,
           env: ctx.env,
         });
-        assert.equal(res.exitCode, 0);
-        const ses = parseJsonData<{
+        assert.equal(cFail.exitCode, 0);
+        const sesFail = parseJsonData<{
           readonly sessionId: string;
           readonly workspace: { readonly worktreePath: string };
-        }>(res.stdout).data;
-        dc.setup(ses.workspace.worktreePath);
+        }>(cFail.stdout).data;
 
-        const closeArgs = ["close", ses.sessionId];
-        if (dc.keepWorktree) {
-          closeArgs.push("--keep-worktree");
-        }
-        const closeOut = await runSourceCliCommand({
-          args: closeArgs,
+        const failT1 = await runSourceCliCommand({
+          args: ["send", sesFail.sessionId, "-p", "unrec-fail"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
-        assert.equal(closeOut.exitCode, 0, closeOut.stderr);
-        const receipt = parseJsonData<{ readonly worktreeRetained: boolean }>(
-          closeOut.stdout,
-        ).data;
+        assert.equal(failT1.exitCode, 1);
+        assert.equal(existsSync(sesFail.workspace.worktreePath), true);
+
+        const secondSendOnUnrec = await runSourceCliCommand({
+          args: ["send", sesFail.sessionId, "-p", "ok"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(secondSendOnUnrec.exitCode, 1);
         assert.equal(
-          receipt.worktreeRetained,
-          dc.expectRetainedAfterClose,
-          `Case ${dc.name} worktreeRetained mismatch`,
+          parseJsonFailure<{ readonly code: string }>(secondSendOnUnrec.stderr)
+            .data.code,
+          "CONTEXT_UNRECOVERABLE",
+        );
+        await runSourceCliCommand({
+          args: ["close", sesFail.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+
+        // 2. Recoverable transient failure allows follow-up send on same session.
+        const cRec = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        const recSid = parseJsonData<{ readonly sessionId: string }>(
+          cRec.stdout,
+        ).data.sessionId;
+        const tmpFail = await runSourceCliCommand({
+          args: ["send", recSid, "-p", "temp-fail"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(tmpFail.exitCode, 1);
+        const recOk = await runSourceCliCommand({
+          args: ["send", recSid, "-p", "ok-after-temp-fail"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(recOk.exitCode, 0);
+        // Late interrupt on already-completed turn returns `completed` cleanly without harming next turn.
+        const lateInt = await runSourceCliCommand({
+          args: ["interrupt", recSid],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(lateInt.exitCode, 0);
+        assert.equal(
+          parseJsonData<{ readonly status: string }>(lateInt.stdout).data
+            .status,
+          "completed",
+        );
+        await runSourceCliCommand({
+          args: ["close", recSid],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+
+        // 3. Interrupt race (natural completion wins), stopping delay (tool exiting), partial transcript preservation, and follow-up turn.
+        const cInt = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        const intSid = parseJsonData<{ readonly sessionId: string }>(
+          cInt.stdout,
+        ).data.sessionId;
+        const raceDetached = await runSourceCliCommand({
+          args: ["send", intSid, "-p", "race-complete", "--detach"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        const raceTurnId = parseJsonData<{ readonly turnId: string }>(
+          raceDetached.stdout,
+        ).data.turnId;
+        await new Promise((r) => setTimeout(r, 120));
+        const intRace = await runSourceCliCommand({
+          args: ["interrupt", intSid, "--turn", raceTurnId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(intRace.exitCode, 0);
+        const waitRace = await runSourceCliCommand({
+          args: ["wait", raceTurnId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(waitRace.exitCode, 0);
+        assert.equal(
+          parseJsonData<{
+            readonly turns: readonly { readonly status: string }[];
+          }>(waitRace.stdout).data.turns[0]?.status,
+          "completed",
+        );
+
+        // Stopping-delay turn preserves partial output & accepts next turn once settled.
+        const stopDet = await runSourceCliCommand({
+          args: ["send", intSid, "-p", "stopping-delay", "--detach"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        const stopTurnId = parseJsonData<{ readonly turnId: string }>(
+          stopDet.stdout,
+        ).data.turnId;
+        await new Promise((r) => setTimeout(r, 120));
+        const reqStop = await runSourceCliCommand({
+          args: ["interrupt", intSid],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(reqStop.exitCode, 0);
+        // Concurrent send while still stopping/active must reject 409 (`ACTIVE_TURN_RUNNING`).
+        const sendWhileStopping = await runSourceCliCommand({
+          args: ["send", intSid, "-p", "too-soon"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(sendWhileStopping.exitCode, 1);
+
+        const waitStop = await runSourceCliCommand({
+          args: ["wait", stopTurnId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(waitStop.exitCode, 0);
+        assert.equal(
+          parseJsonData<{
+            readonly turns: readonly { readonly status: string }[];
+          }>(waitStop.stdout).data.turns[0]?.status,
+          "interrupted",
+        );
+        const client = await ctx.getDaemonClient();
+        const partialRes = await client.v1.sessions[
+          ":sessionId"
+        ].transcript.$get({
+          param: { sessionId: intSid },
+          query: { turnId: stopTurnId },
+        });
+        assert.equal(partialRes.status, 200);
+        if (partialRes.status !== 200) return;
+        const partialEntries = (await partialRes.json()).items;
+        assert.ok(
+          partialEntries.some((item) => item.kind === "assistant_message"),
+          "Partial output received before interrupt must stay inspectable",
+        );
+        const followUp = await runSourceCliCommand({
+          args: ["send", intSid, "-p", "after-interrupt-ok"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(followUp.exitCode, 0);
+        await runSourceCliCommand({
+          args: ["close", intSid],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+
+        // 4. Foreground crash / disconnect + wait pinning (subsequent send does NOT hijack waited target).
+        const cSlow = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        const slowSid = parseJsonData<{ readonly sessionId: string }>(
+          cSlow.stdout,
+        ).data.sessionId;
+
+        // Spawn a foreground CLI process executing `invoke` on a slow turn, then SIGKILL it mid-flight!
+        const crashTurnReqId = "req-cli-sigkill-non-cancel";
+        const childCli = spawn(
+          process.execPath,
+          [
+            "--conditions=source",
+            "--experimental-strip-types",
+            path.join(
+              path.dirname(fakeHarnessBinPath),
+              "..",
+              "..",
+              "src",
+              "cli.ts",
+            ),
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "gated-slow",
+            "--request-id",
+            crashTurnReqId,
+          ],
+          { cwd: ctx.repoDir, env: ctx.env, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        await new Promise<void>((resolve) => {
+          const deadline = Date.now() + 4000;
+          const poll = () => {
+            if (existsSync(hangStartedFile) || Date.now() >= deadline) {
+              resolve();
+              return;
+            }
+            setTimeout(poll, 25);
+          };
+          poll();
+        });
+        childCli.kill("SIGKILL");
+        await new Promise((r) => childCli.once("close", r));
+        // Replay via SAME requestId verifies the turn is STILL running (was NOT cancelled by foreground SIGKILL!).
+        const replayCheck = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "gated-slow",
+            "--request-id",
+            crashTurnReqId,
+            "--detach",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(replayCheck.exitCode, 0);
+        const crashedInvokeData = parseJsonData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly status: string;
+          readonly idempotentReplay: boolean;
+        }>(replayCheck.stdout).data;
+        assert.equal(crashedInvokeData.idempotentReplay, true);
+        assert.equal(crashedInvokeData.status, "running");
+
+        const detSlow = await runSourceCliCommand({
+          args: ["send", slowSid, "-p", "gated-slow", "--detach"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        const slowTurn1 = parseJsonData<{ readonly turnId: string }>(
+          detSlow.stdout,
+        ).data.turnId;
+
+        // Also create a second fast session so wait --any / wait --all pinning can be tested.
+        const cOther = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        const otherSid = parseJsonData<{ readonly sessionId: string }>(
+          cOther.stdout,
+        ).data.sessionId;
+        const otherT1 = await runSourceCliCommand({
+          args: ["send", otherSid, "-p", "fast-1"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(otherT1.exitCode, 0);
+
+        // Start `star wait --all <slowSid> <otherSid>` concurrently; while it is waiting,
+        // actually dispatch a NEW slow turn on `otherSid` (`otherTurn2`) blocked on `otherGate2`.
+        // Releasing `slowGate` alone MUST settle `wait --all` for `(slowTurn1, otherT1)` without waiting for `otherTurn2`!
+        const waitAllPromise = runSourceCliCommand({
+          args: ["wait", "--all", slowSid, otherSid],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+          waitTimeoutMs: 5000,
+        });
+        await new Promise((r) => setTimeout(r, 100));
+
+        const otherT2 = await runSourceCliCommand({
+          args: ["send", otherSid, "-p", "gated-other2", "--detach"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(otherT2.exitCode, 0, otherT2.stderr);
+        const otherTurn2Id = parseJsonData<{ readonly turnId: string }>(
+          otherT2.stdout,
+        ).data.turnId;
+        await new Promise((r) => setTimeout(r, 60));
+
+        writeFileSync(slowGate, "go\n", "utf8");
+        const waitAllRes = await waitAllPromise;
+        assert.equal(waitAllRes.exitCode, 0, waitAllRes.stderr);
+        const waitBody = parseJsonData<{
+          readonly satisfied: boolean;
+          readonly turns: readonly { readonly turnId: string }[];
+        }>(waitAllRes.stdout).data;
+        assert.equal(waitBody.satisfied, true);
+        assert.equal(
+          waitBody.turns.some((turn) => turn.turnId === slowTurn1),
+          true,
         );
         assert.equal(
-          existsSync(ses.workspace.worktreePath),
-          dc.expectRetainedAfterClose,
-          `Case ${dc.name} filesystem existence mismatch`,
+          waitBody.turns.some((turn) => turn.turnId === otherTurn2Id),
+          false,
+          "Follow-up send must NOT alter pinned targets of an active wait",
         );
-        if (dc.expectRetainedAfterClose) {
-          retainedPaths.push(ses.workspace.worktreePath);
-          const statusTxt = await runSourceCliCommand({
-            args: ["status", ses.sessionId, "--output", "text"],
+
+        const otherT2StillRunning = await runSourceCliCommand({
+          args: ["status", otherTurn2Id],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(otherT2StillRunning.exitCode, 0);
+        assert.equal(
+          parseJsonData<{ readonly turn: { readonly status: string } }>(
+            otherT2StillRunning.stdout,
+          ).data.turn.status,
+          "running",
+        );
+
+        // ME-2: `star wait --any <otherSid> <anySid>` returns immediately as soon as `anySid` completes while `otherTurn2` stays blocked!
+        const invAny = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "gated-any",
+            "--detach",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(invAny.exitCode, 0, invAny.stderr);
+        const anyData = parseJsonData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+        }>(invAny.stdout).data;
+
+        const waitAnyPromise = runSourceCliCommand({
+          args: ["wait", "--any", otherSid, anyData.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+          waitTimeoutMs: 5000,
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        writeFileSync(anyGate, "go-any\n", "utf8");
+        const waitAnyRes = await waitAnyPromise;
+        assert.equal(waitAnyRes.exitCode, 0, waitAnyRes.stderr);
+        const waitAnyBody = parseJsonData<{
+          readonly satisfied: boolean;
+          readonly mode: string;
+          readonly pendingTurnIds: readonly string[];
+          readonly turns: readonly {
+            readonly turnId: string;
+            readonly status: string;
+          }[];
+        }>(waitAnyRes.stdout).data;
+        assert.equal(waitAnyBody.mode, "any");
+        assert.equal(waitAnyBody.satisfied, true);
+        assert.equal(waitAnyBody.pendingTurnIds.includes(otherTurn2Id), true);
+        assert.equal(
+          waitAnyBody.turns.some(
+            (turnEntry) =>
+              turnEntry.turnId === anyData.turnId &&
+              turnEntry.status === "completed",
+          ),
+          true,
+        );
+
+        writeFileSync(otherGate2, "go-other2\n", "utf8");
+        const waitOther2 = await runSourceCliCommand({
+          args: ["wait", otherTurn2Id],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(waitOther2.exitCode, 0);
+        await runSourceCliCommand({
+          args: ["close", anyData.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+
+        // 5. Worktree dirty protection variants + --keep-worktree + ignored-only cleanup + `gc`!
+        const dirtyCases: {
+          readonly name: string;
+          readonly keepWorktree: boolean;
+          readonly expectRetainedAfterClose: boolean;
+          readonly setup: (wtPath: string) => void;
+        }[] = [
+          {
+            name: "staged",
+            keepWorktree: false,
+            expectRetainedAfterClose: true,
+            setup: (wt) => {
+              writeFileSync(path.join(wt, "staged.txt"), "staged\n", "utf8");
+              git(wt, "add", "staged.txt");
+            },
+          },
+          {
+            name: "unstaged",
+            keepWorktree: false,
+            expectRetainedAfterClose: true,
+            setup: (wt) => {
+              writeFileSync(path.join(wt, "README.md"), "modified\n", "utf8");
+            },
+          },
+          {
+            name: "unignored-untracked",
+            keepWorktree: false,
+            expectRetainedAfterClose: true,
+            setup: (wt) => {
+              writeFileSync(path.join(wt, "fresh.txt"), "untracked\n", "utf8");
+            },
+          },
+          {
+            name: "ignored-only",
+            keepWorktree: false,
+            expectRetainedAfterClose: false,
+            setup: (wt) => {
+              writeFileSync(path.join(wt, ".gitignore"), "*.ign\n", "utf8");
+              git(wt, "add", ".gitignore");
+              git(wt, "commit", "-q", "-m", "add gitignore");
+              writeFileSync(path.join(wt, "cache.ign"), "trash\n", "utf8");
+            },
+          },
+          {
+            name: "explicit-keep",
+            keepWorktree: true,
+            expectRetainedAfterClose: true,
+            setup: () => {},
+          },
+        ];
+
+        const retainedPaths: string[] = [];
+        for (const dc of dirtyCases) {
+          const res = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "fake",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "worktree",
+            ],
             cwd: ctx.repoDir,
             env: ctx.env,
           });
-          assert.equal(statusTxt.exitCode, 0);
-          assert.ok(statusTxt.stdout.includes("WorktreePath:"));
-          assert.ok(statusTxt.stdout.includes("Commits: baseCommit="));
-        }
-      }
+          assert.equal(res.exitCode, 0);
+          const ses = parseJsonData<{
+            readonly sessionId: string;
+            readonly workspace: { readonly worktreePath: string };
+          }>(res.stdout).data;
+          dc.setup(ses.workspace.worktreePath);
 
-      // Close `inherit` sessions (wait for the SIGKILL'd foreground invoke turn after releasing slowGate too!)
-      const waitCrashCliTurn = await runSourceCliCommand({
-        args: ["wait", crashedInvokeData.turnId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(waitCrashCliTurn.exitCode, 0);
-      for (const sid of [slowSid, otherSid, crashedInvokeData.sessionId]) {
-        await runSourceCliCommand({
-          args: ["close", sid],
+          const closeArgs = ["close", ses.sessionId];
+          if (dc.keepWorktree) {
+            closeArgs.push("--keep-worktree");
+          }
+          const closeOut = await runSourceCliCommand({
+            args: closeArgs,
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(closeOut.exitCode, 0, closeOut.stderr);
+          const receipt = parseJsonData<{ readonly worktreeRetained: boolean }>(
+            closeOut.stdout,
+          ).data;
+          assert.equal(
+            receipt.worktreeRetained,
+            dc.expectRetainedAfterClose,
+            `Case ${dc.name} worktreeRetained mismatch`,
+          );
+          assert.equal(
+            existsSync(ses.workspace.worktreePath),
+            dc.expectRetainedAfterClose,
+            `Case ${dc.name} filesystem existence mismatch`,
+          );
+          if (dc.expectRetainedAfterClose) {
+            retainedPaths.push(ses.workspace.worktreePath);
+            const statusTxt = await runSourceCliCommand({
+              args: ["status", ses.sessionId, "--output", "text"],
+              cwd: ctx.repoDir,
+              env: ctx.env,
+            });
+            assert.equal(statusTxt.exitCode, 0);
+            assert.ok(statusTxt.stdout.includes("WorktreePath:"));
+            assert.ok(statusTxt.stdout.includes("Commits: baseCommit="));
+          }
+        }
+
+        // Close `inherit` sessions (wait for the SIGKILL'd foreground invoke turn after releasing slowGate too!)
+        const waitCrashCliTurn = await runSourceCliCommand({
+          args: ["wait", crashedInvokeData.turnId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
-      }
-      assert.equal(existsSync(ctx.repoDir), true);
+        assert.equal(waitCrashCliTurn.exitCode, 0);
+        for (const sid of [slowSid, otherSid, crashedInvokeData.sessionId]) {
+          await runSourceCliCommand({
+            args: ["close", sid],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+        }
+        assert.equal(existsSync(ctx.repoDir), true);
 
-      // Keep one idle open session alive so an idle worker stays in pool for `gc --idle-ms 0`.
-      const idleOpenRes = await runSourceCliCommand({
-        args: [
-          "invoke",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "worktree",
-          "-p",
-          "idle-open-gc",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(idleOpenRes.exitCode, 0, idleOpenRes.stderr);
-      const idleOpenData = parseJsonData<{
-        readonly sessionId: string;
-        readonly workspace: { readonly worktreePath: string };
-      }>(idleOpenRes.stdout).data;
-
-      // Run `star gc --idle-ms 0` -> evicts idle worker, keeps open session worktree & dirty/keep-worktree trees!
-      const gcRes = await runSourceCliCommand({
-        args: ["gc", "--idle-ms", "0"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(gcRes.exitCode, 0, gcRes.stderr);
-      const gcData = parseJsonData<{
-        readonly evictedWorkerCount: number;
-        readonly retainedWorktreePaths: readonly string[];
-      }>(gcRes.stdout).data;
-      assert.ok(gcData.evictedWorkerCount >= 1);
-      for (const rp of [
-        ...retainedPaths,
-        idleOpenData.workspace.worktreePath,
-      ]) {
-        assert.equal(existsSync(rp), true);
-        assert.ok(gcData.retainedWorktreePaths.includes(rp));
-      }
-      await runSourceCliCommand({
-        args: ["close", idleOpenData.sessionId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(existsSync(ctx.repoDir), true);
-    });
-  });
-
-  void it("stops unknown/stuck worker process groups via kill, keeps unknown waits non-blocking, and supports real stdout EPIPE non-cancel", async (t) => {
-    await withIsolatedTestEnv(t, {}, async (ctx) => {
-      ctx.writeFakeConfig({
-        harnessVersion: "fake-1.0.0",
-        authenticated: true,
-        models: [
-          {
-            model: "acme/shared-model",
-            provider: "acme",
-            supportedEfforts: ["low", "high"],
-            defaultEffort: "low",
-            enabled: true,
-          },
-        ],
-        turns: [
-          {
-            matchPrompt: "ignore-int-forever",
-            hangUntilInterrupt: true,
-            ignoreInterrupt: true,
-            keepAliveOnStdinEof: true,
-          },
-          {
-            matchPrompt: "slow-pipe",
-            delayMs: 350,
-            resultText: "PIPE_OK",
-          },
-        ],
-      });
-
-      // 1. Unknown turn after daemon crash -> wait returns immediately (exitCode 1, satisfied: false),
-      //    then `star kill` stops the surviving worker process group cleanly, marks `aborted`, removes clean worktree!
-      const cUnk = await runSourceCliCommand({
-        args: [
-          "create",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "worktree",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      const unkSid = parseJsonData<{
-        readonly sessionId: string;
-        readonly workspace: { readonly worktreePath: string };
-      }>(cUnk.stdout).data;
-
-      const sUnk = await runSourceCliCommand({
-        args: [
-          "send",
-          unkSid.sessionId,
-          "-p",
-          "ignore-int-forever",
-          "--detach",
-        ],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(sUnk.exitCode, 0);
-      const unkTurnId = parseJsonData<{ readonly turnId: string }>(sUnk.stdout)
-        .data.turnId;
-
-      // Wait until worker is attached & alive.
-      await new Promise((r) => setTimeout(r, 150));
-      const diagBefore = await ctx.readDiagnostics();
-      assert.equal(diagBefore?.workerPool.managedProcesses.length, 1);
-
-      await ctx.killDaemonForcefully();
-
-      // Immediate non-blocking `star wait` on unknown turn!
-      const tStart = Date.now();
-      const waitUnk = await runSourceCliCommand({
-        args: ["wait", unkTurnId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-        waitTimeoutMs: 10_000,
-      });
-      assert.equal(waitUnk.exitCode, 1);
-      assert.ok(
-        Date.now() - tStart < 3000,
-        "Wait on unknown must return immediately",
-      );
-      const unkBody = parseJsonFailure<{
-        readonly satisfied: boolean;
-        readonly unknownTurnIds: readonly string[];
-      }>(waitUnk.stderr).data;
-      assert.equal(unkBody.satisfied, false);
-      assert.deepStrictEqual(unkBody.unknownTurnIds, [unkTurnId]);
-
-      // `star kill` kills the surviving orphan process group and proves stop -> `aborted` + removes worktree!
-      const killRes = await runSourceCliCommand({
-        args: ["kill", unkSid.sessionId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      assert.equal(killRes.exitCode, 0, killRes.stderr);
-      const killData = parseJsonData<{
-        readonly worktreeRetained: boolean;
-        readonly session: { readonly lifecycle: string };
-      }>(killRes.stdout).data;
-      assert.equal(killData.session.lifecycle, "aborted");
-      assert.equal(killData.worktreeRetained, false);
-      assert.equal(existsSync(unkSid.workspace.worktreePath), false);
-
-      // Verify genuine `star` CLI stdout EPIPE does NOT cancel an active turn!
-      const pipeChild = spawn(
-        process.execPath,
-        [
-          "--conditions=source",
-          "--experimental-strip-types",
-          path.join(
-            path.dirname(fakeHarnessBinPath),
-            "..",
-            "..",
-            "src",
-            "cli.ts",
-          ),
-          "invoke",
-          "--harness",
-          "fake",
-          "--model",
-          "acme/shared-model",
-          "--workspace",
-          "inherit",
-          "-p",
-          "slow-pipe",
-        ],
-        {
+        // Keep one idle open session alive so an idle worker stays in pool for `gc --idle-ms 0`.
+        const idleOpenRes = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "idle-open-gc",
+          ],
           cwd: ctx.repoDir,
           env: ctx.env,
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-      // Destroy stdout reader pipe once turn is running (or shortly after start), wait for child exit.
-      await new Promise((r) => setTimeout(r, 120));
-      pipeChild.stdout.destroy();
-      await new Promise((r) => pipeChild.once("close", r));
-
-      // Verify turn on daemon finished `"completed"` despite closed stdout pipe!
-      await new Promise((r) => setTimeout(r, 500));
-      const listRes = await runSourceCliCommand({
-        args: ["list"],
-        cwd: ctx.repoDir,
-        env: ctx.env,
-      });
-      const listItems = parseJsonData<{
-        readonly items: readonly {
+        });
+        assert.equal(idleOpenRes.exitCode, 0, idleOpenRes.stderr);
+        const idleOpenData = parseJsonData<{
           readonly sessionId: string;
-          readonly summaryStatus: string;
-          readonly latestTurnStatus?: string;
-        }[];
-      }>(listRes.stdout).data.items;
-      const pipeSession = listItems.find(
-        (s) => s.latestTurnStatus !== undefined,
-      );
-      assert.ok(pipeSession !== undefined);
-      assert.equal(pipeSession.latestTurnStatus, "completed");
-      await runSourceCliCommand({
-        args: ["close", pipeSession.sessionId],
-        cwd: ctx.repoDir,
-        env: ctx.env,
+          readonly workspace: { readonly worktreePath: string };
+        }>(idleOpenRes.stdout).data;
+
+        // Run `star gc --idle-ms 0` -> evicts idle worker, keeps open session worktree & dirty/keep-worktree trees!
+        const gcRes = await runSourceCliCommand({
+          args: ["gc", "--idle-ms", "0"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(gcRes.exitCode, 0, gcRes.stderr);
+        const gcData = parseJsonData<{
+          readonly evictedWorkerCount: number;
+          readonly retainedWorktreePaths: readonly string[];
+        }>(gcRes.stdout).data;
+        assert.ok(gcData.evictedWorkerCount >= 1);
+        for (const rp of [
+          ...retainedPaths,
+          idleOpenData.workspace.worktreePath,
+        ]) {
+          assert.equal(existsSync(rp), true);
+          assert.ok(gcData.retainedWorktreePaths.includes(rp));
+        }
+        await runSourceCliCommand({
+          args: ["close", idleOpenData.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(existsSync(ctx.repoDir), true);
       });
-    });
-  });
+    },
+  );
+
+  void it(
+    "stops unknown/stuck worker process groups via kill, keeps unknown waits non-blocking, settles lost waits, protects dirty worktrees on kill/close --force, and supports real stdout EPIPE non-cancel",
+    { timeout: 90_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        ctx.writeFakeConfig({
+          harnessVersion: "fake-1.0.0",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low", "high"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "ignore-int-forever",
+              hangUntilInterrupt: true,
+              ignoreInterrupt: true,
+              keepAliveOnStdinEof: true,
+            },
+            {
+              matchPrompt: "slow-pipe",
+              delayMs: 350,
+              resultText: "PIPE_OK",
+            },
+          ],
+        });
+
+        // 1. Unknown turn after daemon crash -> wait returns immediately (exitCode 1, satisfied: false),
+        //    then `star kill` stops the surviving worker process group cleanly, marks `aborted`, removes clean worktree!
+        const cUnk = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        const unkSid = parseJsonData<{
+          readonly sessionId: string;
+          readonly workspace: { readonly worktreePath: string };
+        }>(cUnk.stdout).data;
+
+        const sUnk = await runSourceCliCommand({
+          args: [
+            "send",
+            unkSid.sessionId,
+            "-p",
+            "ignore-int-forever",
+            "--detach",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(sUnk.exitCode, 0);
+        const unkTurnId = parseJsonData<{ readonly turnId: string }>(
+          sUnk.stdout,
+        ).data.turnId;
+
+        // Wait until worker is attached & alive.
+        await new Promise((r) => setTimeout(r, 150));
+        const diagBefore = await ctx.readDiagnostics();
+        assert.equal(diagBefore?.workerPool.managedProcesses.length, 1);
+
+        await ctx.killDaemonForcefully();
+
+        // Immediate non-blocking `star wait` on unknown turn!
+        const tStart = Date.now();
+        const waitUnk = await runSourceCliCommand({
+          args: ["wait", unkTurnId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+          waitTimeoutMs: 10_000,
+        });
+        assert.equal(waitUnk.exitCode, 1);
+        assert.ok(
+          Date.now() - tStart < 3000,
+          "Wait on unknown must return immediately",
+        );
+        const unkBody = parseJsonFailure<{
+          readonly satisfied: boolean;
+          readonly unknownTurnIds: readonly string[];
+        }>(waitUnk.stderr).data;
+        assert.equal(unkBody.satisfied, false);
+        assert.deepStrictEqual(unkBody.unknownTurnIds, [unkTurnId]);
+
+        // `star kill` kills the surviving orphan process group and proves stop -> `aborted` + removes worktree!
+        const killRes = await runSourceCliCommand({
+          args: ["kill", unkSid.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(killRes.exitCode, 0, killRes.stderr);
+        const killData = parseJsonData<{
+          readonly worktreeRetained: boolean;
+          readonly session: { readonly lifecycle: string };
+        }>(killRes.stdout).data;
+        assert.equal(killData.session.lifecycle, "aborted");
+        assert.equal(killData.worktreeRetained, false);
+        assert.equal(existsSync(unkSid.workspace.worktreePath), false);
+
+        // Verify genuine `star` CLI stdout EPIPE does NOT cancel an active turn!
+        const pipeChild = spawn(
+          process.execPath,
+          [
+            "--conditions=source",
+            "--experimental-strip-types",
+            path.join(
+              path.dirname(fakeHarnessBinPath),
+              "..",
+              "..",
+              "src",
+              "cli.ts",
+            ),
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "slow-pipe",
+          ],
+          {
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        // Destroy stdout reader pipe once turn is running (or shortly after start), wait for child exit.
+        await new Promise((r) => setTimeout(r, 120));
+        pipeChild.stdout.destroy();
+        await new Promise((r) => pipeChild.once("close", r));
+
+        // Verify turn on daemon finished `"completed"` despite closed stdout pipe!
+        await new Promise((r) => setTimeout(r, 500));
+        const listRes = await runSourceCliCommand({
+          args: ["list"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        const listItems = parseJsonData<{
+          readonly items: readonly {
+            readonly sessionId: string;
+            readonly summaryStatus: string;
+            readonly latestTurnStatus?: string;
+          }[];
+        }>(listRes.stdout).data.items;
+        const pipeSession = listItems.find(
+          (s) => s.latestTurnStatus !== undefined,
+        );
+        assert.ok(pipeSession !== undefined);
+        assert.equal(pipeSession.latestTurnStatus, "completed");
+        await runSourceCliCommand({
+          args: ["close", pipeSession.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+
+        // ME-2: `star wait` on a `lost` turn (worker exited before daemon restart) counts as terminal (`satisfied: true`, exitCode 0).
+        const lostCreated = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "ignore-int-forever",
+            "--detach",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(lostCreated.exitCode, 0);
+        const lostData = parseJsonData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+        }>(lostCreated.stdout).data;
+        let lostWorkerPid: number | undefined;
+        for (let i = 0; i < 40; i += 1) {
+          const d = await ctx.readDiagnostics();
+          const p = d?.workerPool.managedProcesses[0]?.pid;
+          if (p !== undefined) {
+            lostWorkerPid = p;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        assert.ok(lostWorkerPid !== undefined);
+        try {
+          process.kill(-lostWorkerPid, "SIGKILL");
+        } catch {
+          process.kill(lostWorkerPid, "SIGKILL");
+        }
+        await ctx.killDaemonForcefully();
+
+        const waitLost = await runSourceCliCommand({
+          args: ["wait", lostData.turnId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(waitLost.exitCode, 0, waitLost.stderr);
+        const waitLostData = parseJsonData<{
+          readonly satisfied: boolean;
+          readonly unknownTurnIds: readonly string[];
+          readonly pendingTurnIds: readonly string[];
+          readonly turns: readonly { readonly status: string }[];
+        }>(waitLost.stdout).data;
+        assert.equal(waitLostData.satisfied, true);
+        assert.deepStrictEqual(waitLostData.unknownTurnIds, []);
+        assert.deepStrictEqual(waitLostData.pendingTurnIds, []);
+        assert.equal(waitLostData.turns[0]?.status, "lost");
+        await runSourceCliCommand({
+          args: ["close", lostData.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+
+        // ME-3 (AC 7): `kill` and `close --force` during an active turn on a worktree with protected dirty edits -> `aborted` + `worktreeRetained: true`.
+        for (const forceMethod of ["kill", "close-force"] as const) {
+          const dirtyActive = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "fake",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "worktree",
+            ],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(dirtyActive.exitCode, 0);
+          const daData = parseJsonData<{
+            readonly sessionId: string;
+            readonly workspace: { readonly worktreePath: string };
+          }>(dirtyActive.stdout).data;
+          const daSend = await runSourceCliCommand({
+            args: [
+              "send",
+              daData.sessionId,
+              "-p",
+              "ignore-int-forever",
+              "--detach",
+            ],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(daSend.exitCode, 0);
+          await new Promise((r) => setTimeout(r, 150));
+
+          const dirtyFile = path.join(
+            daData.workspace.worktreePath,
+            `${forceMethod}-protected.txt`,
+          );
+          writeFileSync(dirtyFile, "protected-content\n", "utf8");
+          if (forceMethod === "close-force") {
+            git(
+              daData.workspace.worktreePath,
+              "add",
+              `${forceMethod}-protected.txt`,
+            );
+          }
+
+          const termRes = await runSourceCliCommand({
+            args:
+              forceMethod === "kill"
+                ? ["kill", daData.sessionId]
+                : ["close", daData.sessionId, "--force"],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(termRes.exitCode, 0, termRes.stderr);
+          const termData = parseJsonData<{
+            readonly worktreeRetained: boolean;
+            readonly session: { readonly lifecycle: string };
+          }>(termRes.stdout).data;
+          assert.equal(termData.session.lifecycle, "aborted");
+          assert.equal(termData.worktreeRetained, true);
+          assert.equal(existsSync(dirtyFile), true);
+
+          const gcCheck = await runSourceCliCommand({
+            args: ["gc", "--idle-ms", "0"],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(gcCheck.exitCode, 0);
+          assert.equal(
+            parseJsonData<{
+              readonly retainedWorktreePaths: readonly string[];
+            }>(gcCheck.stdout).data.retainedWorktreePaths.includes(
+              daData.workspace.worktreePath,
+            ),
+            true,
+          );
+        }
+      });
+    },
+  );
+
+  void it(
+    "reclaims clean orphan worktrees via star gc, freezes STAR_HUB_URL archiveMode on create/invoke across restarts, and refreshes live inherit status",
+    { timeout: 90_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        // 1. ME-4: Orphan worktrees (not recorded in SQLite) -> clean orphan removed + ref preserved; dirty orphan retained.
+        const orphanGroupDir = path.join(
+          ctx.stateDir,
+          "worktrees",
+          "orphan-group",
+        );
+        mkdirSync(orphanGroupDir, { recursive: true });
+        const orphanCleanPath = path.join(orphanGroupDir, "ses_orphan_clean");
+        const orphanDirtyPath = path.join(orphanGroupDir, "ses_orphan_dirty");
+
+        git(
+          ctx.repoDir,
+          "worktree",
+          "add",
+          "--detach",
+          "--quiet",
+          orphanCleanPath,
+          "HEAD",
+        );
+        writeFileSync(
+          path.join(orphanCleanPath, "orphan-artifact.txt"),
+          "orphan-committed\n",
+          "utf8",
+        );
+        git(orphanCleanPath, "add", "orphan-artifact.txt");
+        git(orphanCleanPath, "commit", "-q", "-m", "orphan commit");
+
+        git(
+          ctx.repoDir,
+          "worktree",
+          "add",
+          "--detach",
+          "--quiet",
+          orphanDirtyPath,
+          "HEAD",
+        );
+        writeFileSync(
+          path.join(orphanDirtyPath, "orphan-dirty.txt"),
+          "keep-orphan\n",
+          "utf8",
+        );
+
+        const gcOrphanRes = await runSourceCliCommand({
+          args: ["gc", "--idle-ms", "0"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(gcOrphanRes.exitCode, 0, gcOrphanRes.stderr);
+        const gcOrphanData = parseJsonData<{
+          readonly removedWorktreePaths: readonly string[];
+          readonly retainedWorktreePaths: readonly string[];
+          readonly preservedGitRefs: readonly string[];
+        }>(gcOrphanRes.stdout).data;
+        assert.equal(
+          gcOrphanData.removedWorktreePaths.includes(orphanCleanPath),
+          true,
+        );
+        assert.equal(existsSync(orphanCleanPath), false);
+        assert.equal(
+          gcOrphanData.preservedGitRefs.includes(
+            "refs/star/sessions/ses_orphan_clean",
+          ),
+          true,
+        );
+        assert.equal(
+          git(
+            ctx.repoDir,
+            "show",
+            "refs/star/sessions/ses_orphan_clean:orphan-artifact.txt",
+          ),
+          "orphan-committed",
+        );
+        assert.equal(
+          gcOrphanData.retainedWorktreePaths.includes(orphanDirtyPath),
+          true,
+        );
+        assert.equal(existsSync(orphanDirtyPath), true);
+        git(ctx.repoDir, "worktree", "remove", "--force", orphanDirtyPath);
+
+        // 2. Optional Hardening #1: live `status` on open `inherit` session refreshes headCommit & dirty state.
+        const cInherit = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(cInherit.exitCode, 0);
+        const inheritData = parseJsonData<{
+          readonly sessionId: string;
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+          readonly workspace: {
+            readonly baseCommit: string;
+            readonly headCommit: string;
+          };
+        }>(cInherit.stdout).data;
+        assert.equal(inheritData.archiveMode, "local_only");
+        assert.equal(inheritData.archiveHubUrl, undefined);
+
+        writeFileSync(
+          path.join(ctx.repoDir, "inherit-live.txt"),
+          "live-change\n",
+          "utf8",
+        );
+        git(ctx.repoDir, "add", "inherit-live.txt");
+        git(ctx.repoDir, "commit", "-q", "-m", "inherit advance HEAD");
+        const newMainHead = git(ctx.repoDir, "rev-parse", "HEAD");
+        assert.notEqual(newMainHead, inheritData.workspace.baseCommit);
+        writeFileSync(
+          path.join(ctx.repoDir, "inherit-dirty.txt"),
+          "dirty-now\n",
+          "utf8",
+        );
+
+        const inheritStatusRes = await runSourceCliCommand({
+          args: ["status", inheritData.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(inheritStatusRes.exitCode, 0);
+        const inheritLive = parseJsonData<{
+          readonly session: {
+            readonly workspace: {
+              readonly headCommit?: string;
+              readonly dirty?: { readonly untrackedProtected: boolean };
+            };
+          };
+        }>(inheritStatusRes.stdout).data.session;
+        assert.equal(inheritLive.workspace.headCommit, newMainHead);
+        assert.equal(inheritLive.workspace.dirty?.untrackedProtected, true);
+
+        // 3. MF-5: `STAR_HUB_URL` validation and creation-time archive destination fixation across daemon restarts.
+        const invLocal = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "local-inv",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(invLocal.exitCode, 0);
+        const invLocalData = parseJsonData<{
+          readonly sessionId: string;
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+        }>(invLocal.stdout).data;
+        assert.equal(invLocalData.archiveMode, "local_only");
+        assert.equal(invLocalData.archiveHubUrl, undefined);
+
+        // Restart daemon with invalid STAR_HUB_URL -> create & invoke MUST reject clearly!
+        await ctx.stopDaemonGracefully();
+        const invalidHubEnv = {
+          ...ctx.env,
+          STAR_HUB_URL: "ftp://bad-hub:4100",
+        };
+        const badCreate = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: ctx.repoDir,
+          env: invalidHubEnv,
+        });
+        assert.equal(badCreate.exitCode, 1);
+        assert.equal(
+          parseJsonFailure<{ readonly code: string }>(badCreate.stderr).data
+            .code,
+          "INVALID_HUB_URL",
+        );
+        const badInvoke = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "should-reject",
+          ],
+          cwd: ctx.repoDir,
+          env: invalidHubEnv,
+        });
+        assert.equal(badInvoke.exitCode, 1);
+        assert.equal(
+          parseJsonFailure<{ readonly code: string }>(badInvoke.stderr).data
+            .code,
+          "INVALID_HUB_URL",
+        );
+
+        // Restart daemon with valid STAR_HUB_URL -> models shows hub; old local_only session & follow-up send stay local_only; new create & invoke fix hub + archiveHubUrl!
+        await ctx.stopDaemonGracefully();
+        const hubOneUrl = "http://127.0.0.1:4100";
+        const hubOneEnv = { ...ctx.env, STAR_HUB_URL: `${hubOneUrl}/` };
+
+        const modelsHubJson = await runSourceCliCommand({
+          args: ["models", "--json"],
+          cwd: ctx.repoDir,
+          env: hubOneEnv,
+        });
+        assert.equal(modelsHubJson.exitCode, 0);
+        const modelsHubData = parseJsonData<{
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+        }>(modelsHubJson.stdout).data;
+        assert.equal(modelsHubData.archiveMode, "hub");
+        assert.equal(modelsHubData.archiveHubUrl, hubOneUrl);
+
+        const modelsHubText = await runSourceCliCommand({
+          args: ["models", "--output", "text"],
+          cwd: ctx.repoDir,
+          env: hubOneEnv,
+        });
+        assert.equal(modelsHubText.exitCode, 0);
+        assert.ok(
+          modelsHubText.stdout.includes(`Archive: hub (${hubOneUrl})`),
+          `Unexpected models text: ${modelsHubText.stdout}`,
+        );
+
+        const sendOldLocal = await runSourceCliCommand({
+          args: ["send", inheritData.sessionId, "-p", "after-hub-configured"],
+          cwd: ctx.repoDir,
+          env: hubOneEnv,
+        });
+        assert.equal(sendOldLocal.exitCode, 0, sendOldLocal.stderr);
+        const sendOldLocalData = parseJsonData<{
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+        }>(sendOldLocal.stdout).data;
+        assert.equal(sendOldLocalData.archiveMode, "local_only");
+        assert.equal(sendOldLocalData.archiveHubUrl, undefined);
+
+        const createHub = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: ctx.repoDir,
+          env: hubOneEnv,
+        });
+        assert.equal(createHub.exitCode, 0);
+        const createHubData = parseJsonData<{
+          readonly sessionId: string;
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+        }>(createHub.stdout).data;
+        assert.equal(createHubData.archiveMode, "hub");
+        assert.equal(createHubData.archiveHubUrl, hubOneUrl);
+
+        const invokeHub = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "hub-inv",
+          ],
+          cwd: ctx.repoDir,
+          env: hubOneEnv,
+        });
+        assert.equal(invokeHub.exitCode, 0);
+        const invokeHubData = parseJsonData<{
+          readonly sessionId: string;
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+        }>(invokeHub.stdout).data;
+        assert.equal(invokeHubData.archiveMode, "hub");
+        assert.equal(invokeHubData.archiveHubUrl, hubOneUrl);
+
+        // Restart daemon with a different STAR_HUB_URL, then with cleared STAR_HUB_URL -> existing sessions NEVER change archive destinations!
+        await ctx.stopDaemonGracefully();
+        const hubTwoEnv = {
+          ...ctx.env,
+          STAR_HUB_URL: "https://hub-two.example.com:8443/api",
+        };
+        const sendHubAfterChange = await runSourceCliCommand({
+          args: ["send", createHubData.sessionId, "-p", "after-hub-changed"],
+          cwd: ctx.repoDir,
+          env: hubTwoEnv,
+        });
+        assert.equal(sendHubAfterChange.exitCode, 0);
+        const sendHubChangedData = parseJsonData<{
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+        }>(sendHubAfterChange.stdout).data;
+        assert.equal(sendHubChangedData.archiveMode, "hub");
+        assert.equal(sendHubChangedData.archiveHubUrl, hubOneUrl);
+
+        await ctx.stopDaemonGracefully();
+        const clearedEnv = { ...ctx.env, STAR_HUB_URL: "" };
+        for (const sid of [createHubData.sessionId, invokeHubData.sessionId]) {
+          const st = await runSourceCliCommand({
+            args: ["status", sid],
+            cwd: ctx.repoDir,
+            env: clearedEnv,
+          });
+          assert.equal(st.exitCode, 0);
+          const stSes = parseJsonData<{
+            readonly session: {
+              readonly archiveMode: string;
+              readonly archiveHubUrl?: string;
+            };
+          }>(st.stdout).data.session;
+          assert.equal(stSes.archiveMode, "hub");
+          assert.equal(stSes.archiveHubUrl, hubOneUrl);
+        }
+        const stLocal = await runSourceCliCommand({
+          args: ["status", invLocalData.sessionId],
+          cwd: ctx.repoDir,
+          env: clearedEnv,
+        });
+        assert.equal(stLocal.exitCode, 0);
+        assert.equal(
+          parseJsonData<{
+            readonly session: { readonly archiveMode: string };
+          }>(stLocal.stdout).data.session.archiveMode,
+          "local_only",
+        );
+
+        for (const sid of [
+          inheritData.sessionId,
+          invLocalData.sessionId,
+          createHubData.sessionId,
+          invokeHubData.sessionId,
+        ]) {
+          await runSourceCliCommand({
+            args: ["close", sid],
+            cwd: ctx.repoDir,
+            env: clearedEnv,
+          });
+        }
+      });
+    },
+  );
 });

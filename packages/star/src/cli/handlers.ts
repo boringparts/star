@@ -5,6 +5,7 @@ import {
   milestonesListResponseSchema,
   validationErrorBodySchema,
   type AgentSession,
+  type ArchiveMode,
   type DaemonDiagnostics,
   type GcResponse,
   type InterruptResponse,
@@ -133,7 +134,13 @@ export async function connectDaemon(
 export async function fetchModelsCatalog(
   deps: StarCliDependencies,
   input: { readonly cwd?: string | undefined; readonly refresh: boolean },
-): Promise<RawCatalog> {
+): Promise<
+  RawCatalog & {
+    readonly archiveMode: ArchiveMode;
+    readonly archiveHubUrl?: string;
+    readonly archiveConfigError?: string;
+  }
+> {
   const client = await connectDaemon(deps);
   const resolvedCwd = path.resolve(deps.cwd, input.cwd ?? ".");
   const res = await client.v1.models.$get({

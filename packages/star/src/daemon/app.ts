@@ -58,7 +58,21 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         cwd: query.cwd,
         refresh: query.refresh === "true",
       });
-      return c.json(catalog, 200);
+      const archive = coordinator.getArchiveConfig();
+      return c.json(
+        {
+          ...catalog,
+          archiveMode:
+            archive.ok && archive.archiveMode === "hub"
+              ? ("hub" as const)
+              : ("local_only" as const),
+          ...(archive.ok && archive.archiveMode === "hub"
+            ? { archiveHubUrl: archive.archiveHubUrl }
+            : {}),
+          ...(!archive.ok ? { archiveConfigError: archive.message } : {}),
+        },
+        200,
+      );
     })
     .get("/v1/quota", zValidator("query", quotaQuerySchema), async (c) => {
       const query = c.req.valid("query");

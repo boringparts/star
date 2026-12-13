@@ -541,7 +541,7 @@ export async function reclaimWorktreeIfSafe(options: {
  */
 export async function reclaimOrphanWorktrees(options: {
   readonly worktreesDir: string;
-  readonly trackedSessionIds: ReadonlySet<string>;
+  readonly isTrackedSession: (sessionId: string) => boolean;
 }): Promise<{
   readonly removedPaths: readonly string[];
   readonly retainedPaths: readonly string[];
@@ -569,11 +569,14 @@ export async function reclaimOrphanWorktrees(options: {
         continue;
       }
       const sessionId = sessionEntry.name;
-      if (options.trackedSessionIds.has(sessionId)) {
+      if (options.isTrackedSession(sessionId)) {
         continue;
       }
       const candidatePath = path.join(repoGroupDir, sessionId);
       const repoRoot = await resolveMainRepoRoot(candidatePath);
+      if (options.isTrackedSession(sessionId)) {
+        continue;
+      }
       if (
         repoRoot === undefined ||
         !existsSync(path.join(candidatePath, ".git"))
@@ -596,6 +599,10 @@ export async function reclaimOrphanWorktrees(options: {
         continue;
       }
 
+      if (options.isTrackedSession(sessionId)) {
+        continue;
+      }
+
       let preservedGitRef: string | undefined;
       if (headCommit !== undefined) {
         let protectedByBranch = false;
@@ -606,6 +613,9 @@ export async function reclaimOrphanWorktrees(options: {
           );
         } catch {
           protectedByBranch = false;
+        }
+        if (options.isTrackedSession(sessionId)) {
+          continue;
         }
         if (!protectedByBranch) {
           const refRes = await createPreservedSessionRef(
@@ -619,6 +629,11 @@ export async function reclaimOrphanWorktrees(options: {
           }
           preservedGitRef = refRes.refName;
         }
+      }
+
+      // Re-check live session tracking right before destructive removal.
+      if (options.isTrackedSession(sessionId)) {
+        continue;
       }
 
       try {

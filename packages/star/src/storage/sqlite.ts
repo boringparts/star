@@ -175,7 +175,10 @@ export type FinalizeCloseSessionResult =
   | {
       readonly kind: "closed";
       readonly session: AgentSession;
-      readonly milestone: MilestoneEvent;
+      readonly changed: boolean;
+      readonly milestone?: MilestoneEvent;
+      readonly turnMilestones?: readonly MilestoneEvent[];
+      readonly settledUnknownTurnIds?: readonly string[];
     };
 
 export type AppendTranscriptEntryInput = {
@@ -2506,11 +2509,21 @@ export class StarStorage {
       const observedAt = nowIso();
 
       if (existing.lifecycle !== "open") {
+        if (!existing.workspace.worktreeRetained) {
+          return {
+            kind: "closed",
+            session: existing,
+            changed: false,
+          };
+        }
+
+        const nextKeepWorktree =
+          existing.workspace.keepWorktree || input.keepWorktree;
         this.#db
           .prepare(
             `UPDATE sessions SET
               head_commit = COALESCE(?, head_commit),
-              dirty_json = ?,
+              dirty_json = COALESCE(?, dirty_json),
               keep_worktree = ?,
               worktree_retained = ?,
               preserved_git_ref = COALESCE(?, preserved_git_ref),
@@ -2520,7 +2533,7 @@ export class StarStorage {
           .run(
             input.headCommit ?? null,
             input.dirty !== undefined ? JSON.stringify(input.dirty) : null,
-            input.keepWorktree ? 1 : 0,
+            nextKeepWorktree ? 1 : 0,
             input.worktreeRetained ? 1 : 0,
             input.preservedGitRef ?? null,
             observedAt,
@@ -2531,26 +2544,15 @@ export class StarStorage {
             .prepare("SELECT * FROM sessions WHERE session_id = ?")
             .get(input.sessionId),
         );
-        const lastMilestone = this.#db
-          .prepare(
-            "SELECT * FROM milestones WHERE session_id = ? ORDER BY sequence DESC LIMIT 1",
-          )
-          .get(input.sessionId);
         return {
           kind: "closed",
           session: this.#projectSession(refreshed),
-          milestone:
-            lastMilestone !== undefined
-              ? this.#projectMilestone(asPlainRow(lastMilestone))
-              : this.#insertMilestoneInTx({
-                  sessionId: input.sessionId,
-                  kind: "session.closed",
-                  observedAt,
-                  summary: `Session already ${existing.lifecycle}`,
-                }),
+          changed: false,
         };
       }
 
+      const settledUnknownTurnIds: string[] = [];
+      const turnMilestones: MilestoneEvent[] = [];
       if (input.settleUnknownTurn === true) {
         const unknownTurns = this.#db
           .prepare(
@@ -2574,15 +2576,18 @@ export class StarStorage {
                WHERE turn_id = ?`,
             )
             .run(observedAt, JSON.stringify(abortedError), unkTurnId);
-          this.#insertMilestoneInTx({
-            sessionId: input.sessionId,
-            turnId: unkTurnId,
-            kind: "turn.status_changed",
-            observedAt,
-            turnStatus: "lost",
-            errorCode: abortedError.code,
-            summary: `Turn ${String(unkTurnSeq)} lost after forced close`,
-          });
+          settledUnknownTurnIds.push(unkTurnId);
+          turnMilestones.push(
+            this.#insertMilestoneInTx({
+              sessionId: input.sessionId,
+              turnId: unkTurnId,
+              kind: "turn.status_changed",
+              observedAt,
+              turnStatus: "lost",
+              errorCode: abortedError.code,
+              summary: `Turn ${String(unkTurnSeq)} lost after forced close`,
+            }),
+          );
         }
       }
 
@@ -2641,7 +2646,10 @@ export class StarStorage {
       return {
         kind: "closed",
         session: this.#projectSession(updatedRaw),
+        changed: true,
         milestone,
+        ...(turnMilestones.length > 0 ? { turnMilestones } : {}),
+        ...(settledUnknownTurnIds.length > 0 ? { settledUnknownTurnIds } : {}),
       };
     });
   }
