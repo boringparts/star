@@ -1,5 +1,248 @@
+import {
+  attachmentIdParamSchema,
+  entryIdParamSchema,
+  hubIngestBatchRequestSchema,
+  hubTranscriptSliceQuerySchema,
+  nodeIdParamSchema,
+  sessionIdParamSchema,
+  turnIdParamSchema,
+} from "@star/protocol";
 import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
 
-export const app = new Hono()
-  .basePath("/api")
-  .get("/health", (context) => context.json({ status: "ok" as const }));
+import { createTokenAuthMiddleware } from "./auth.ts";
+import type { HubStorage } from "./storage.ts";
+import { zValidator } from "./z-validator.ts";
+
+export type HubAppOptions = {
+  readonly storage: HubStorage;
+  readonly ingestToken: string;
+  readonly readToken: string;
+};
+
+function createAttachmentByteStream(
+  bytes: Uint8Array,
+): ReadableStream<Uint8Array<ArrayBuffer>> {
+  const chunkSize = 64 * 1024;
+  let offset = 0;
+  return new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      if (offset >= bytes.byteLength) {
+        controller.close();
+        return;
+      }
+      const end = Math.min(offset + chunkSize, bytes.byteLength);
+      controller.enqueue(Uint8Array.from(bytes.subarray(offset, end)));
+      offset = end;
+    },
+  });
+}
+
+/**
+ * Constructs the chained Hono application for the Hub HTTP archive API.
+ * All routes validate payloads with Zod and return explicit literal HTTP
+ * status codes so `@star/api/rpc` (`HubApi`) preserves strict `hc<HubApi>` types.
+ */
+export function createHubApp(options: HubAppOptions) {
+  const { storage } = options;
+  const ingestToken = options.ingestToken.trim();
+  const readToken = options.readToken.trim();
+  if (ingestToken.length === 0) {
+    throw new Error("Hub ingestToken must be a non-empty string.");
+  }
+  if (readToken.length === 0) {
+    throw new Error("Hub readToken must be a non-empty string.");
+  }
+  if (ingestToken === readToken) {
+    throw new Error("Hub ingestToken and readToken must be distinct.");
+  }
+
+  const requireIngestAuth = createTokenAuthMiddleware({
+    requiredRole: "ingest",
+    ingestToken,
+    readToken,
+  });
+  const requireReadAuth = createTokenAuthMiddleware({
+    requiredRole: "read",
+    ingestToken,
+    readToken,
+  });
+
+  return new Hono()
+    .onError((error, context) => {
+      if (error instanceof HTTPException && error.status === 400) {
+        return context.json(
+          {
+            code: "VALIDATION_ERROR" as const,
+            message: error.message || "Malformed request.",
+          },
+          400,
+        );
+      }
+      return context.json(
+        {
+          code: "INTERNAL_ERROR" as const,
+          message: "Internal server error.",
+        },
+        500,
+      );
+    })
+    .get("/healthz", (context) => context.json({ status: "ok" as const }, 200))
+    .post(
+      "/api/v1/ingest/batch",
+      requireIngestAuth,
+      zValidator("json", hubIngestBatchRequestSchema),
+      (context) => {
+        const body = context.req.valid("json");
+        const outcome = storage.ingestBatch(body);
+        if (!outcome.ok) {
+          return context.json(
+            {
+              code: "VALIDATION_ERROR" as const,
+              message: outcome.message,
+            },
+            400,
+          );
+        }
+        if (outcome.ack.conflicts.length > 0) {
+          return context.json(outcome.ack, 409);
+        }
+        return context.json(outcome.ack, 200);
+      },
+    )
+    .get("/api/v1/diagnostics", requireReadAuth, (context) =>
+      context.json(storage.getDiagnostics(), 200),
+    )
+    .get(
+      "/api/v1/nodes/:nodeId",
+      requireReadAuth,
+      zValidator("param", nodeIdParamSchema),
+      (context) => {
+        const { nodeId } = context.req.valid("param");
+        const detail = storage.getNodeDetail(nodeId);
+        if (detail === undefined) {
+          return context.json(
+            {
+              code: "NODE_NOT_FOUND",
+              message: `Node '${nodeId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(detail, 200);
+      },
+    )
+    .get(
+      "/api/v1/sessions/:sessionId",
+      requireReadAuth,
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", hubTranscriptSliceQuerySchema),
+      (context) => {
+        const { sessionId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        const detail = storage.getSessionDetail(sessionId, {
+          ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+          ...(query.limit !== undefined ? { limit: query.limit } : {}),
+        });
+        if (detail === undefined) {
+          return context.json(
+            {
+              code: "SESSION_NOT_FOUND",
+              message: `Session '${sessionId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(detail, 200);
+      },
+    )
+    .get(
+      "/api/v1/turns/:turnId",
+      requireReadAuth,
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", hubTranscriptSliceQuerySchema),
+      (context) => {
+        const { turnId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        const detail = storage.getTurnDetail(turnId, {
+          ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+          ...(query.limit !== undefined ? { limit: query.limit } : {}),
+        });
+        if (detail === undefined) {
+          return context.json(
+            {
+              code: "TURN_NOT_FOUND",
+              message: `Turn '${turnId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(detail, 200);
+      },
+    )
+    .get(
+      "/api/v1/transcript-entries/:entryId",
+      requireReadAuth,
+      zValidator("param", entryIdParamSchema),
+      (context) => {
+        const { entryId } = context.req.valid("param");
+        const record = storage.getTranscriptRecord(entryId);
+        if (record === undefined) {
+          return context.json(
+            {
+              code: "TRANSCRIPT_ENTRY_NOT_FOUND",
+              message: `Transcript entry '${entryId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(record, 200);
+      },
+    )
+    .get(
+      "/api/v1/attachments/:attachmentId",
+      requireReadAuth,
+      zValidator("param", attachmentIdParamSchema),
+      (context) => {
+        const { attachmentId } = context.req.valid("param");
+        const found = storage.getAttachmentContent(attachmentId);
+        if (found === undefined) {
+          return context.json(
+            {
+              code: "ATTACHMENT_NOT_FOUND",
+              message: `Attachment '${attachmentId}' not found.`,
+            },
+            404,
+          );
+        }
+        if (
+          found.attachment.delivery === "external_reference" ||
+          found.bytes === undefined
+        ) {
+          return context.json(
+            {
+              code: "EXTERNAL_REFERENCE_ONLY",
+              message:
+                "Attachment is recorded as an external reference without inline bytes.",
+            },
+            422,
+          );
+        }
+        const headers: Record<string, string> = {
+          "content-type":
+            found.attachment.mediaType ?? "application/octet-stream",
+          "content-length": String(found.bytes.byteLength),
+        };
+        if (found.attachment.sha256 !== undefined) {
+          headers["x-content-sha256"] = found.attachment.sha256;
+        }
+        return context.body(
+          createAttachmentByteStream(found.bytes),
+          200,
+          headers,
+        );
+      },
+    );
+}
+
+export type HubApp = ReturnType<typeof createHubApp>;

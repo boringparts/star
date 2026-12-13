@@ -270,6 +270,9 @@ importers:
       hono:
         specifier: 'catalog:'
         version: 4.13.23
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
     devDependencies:
       '@star/tooling-config':
         specifier: workspace:*
@@ -295,12 +298,18 @@ importers:
       '@star/api':
         specifier: workspace:*
         version: link:../../apps/api
+      '@star/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       '@star/tooling-config':
         specifier: workspace:*
         version: link:../tooling-config
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.11
+      hono:
+        specifier: 'catalog:'
+        version: 4.13.23
       oxfmt:
         specifier: 'catalog:'
         version: 0.81.0

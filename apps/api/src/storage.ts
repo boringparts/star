@@ -1,0 +1,3518 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, statSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { gunzipSync, gzipSync } from "node:zlib";
+
+import {
+  agentSessionLifecycleSchema,
+  archiveModeSchema,
+  daemonDiagnosticsSchema,
+  deriveAgentSessionSummary,
+  effortSelectionSchema,
+  executionTargetSchema,
+  executionTargetsEqual,
+  isTerminalTurnStatus,
+  milestoneKindSchema,
+  quotaWindowSchema,
+  rawCatalogSchema,
+  tokenUsageSchema,
+  toolCallStatusSchema,
+  transcriptAttachmentRefSchema,
+  transcriptCompletenessSchema,
+  transcriptEntryKindSchema,
+  transcriptEntryRoleSchema,
+  transcriptRecordSchema,
+  turnErrorSchema,
+  turnStatusSchema,
+  usageCostSchema,
+  workspaceSchema,
+  type AgentSession,
+  type AgentSessionLifecycle,
+  type DaemonDiagnostics,
+  type ExecutionTarget,
+  type HubDiagnostics,
+  type HubIngestAttachment,
+  type HubIngestBatchAck,
+  type HubIngestBatchRequest,
+  type HubIngestFactKind,
+  type HubNodeDetailResponse,
+  type HubNodeDiagnosticsSnapshot,
+  type HubSessionDetailResponse,
+  type HubTurnDetailResponse,
+  type MilestoneEvent,
+  type ObservedTarget,
+  type QuotaSnapshot,
+  type RawCatalog,
+  type ToolCall,
+  type ToolCallStatus,
+  type TranscriptAttachmentRef,
+  type TranscriptEntryIndex,
+  type TranscriptRecord,
+  type Turn,
+  type TurnStatus,
+  type UsageLedgerEntry,
+} from "@star/protocol";
+import { z } from "zod";
+
+export type HubStorageOptions = {
+  readonly dbPath: string;
+};
+
+export type HubIngestResult =
+  | {
+      readonly ok: true;
+      readonly ack: HubIngestBatchAck;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+    };
+
+type SqlRow = Record<string, unknown>;
+
+const GZIP_MIN_BYTES = 64;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/iu;
+const KNOWN_TRANSCRIPT_RECORD_KEYS = new Set<string>(
+  Object.keys(transcriptRecordSchema.shape),
+);
+const FORBIDDEN_EXTRA_KEYS = new Set<string>([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+const extraRecordSchema = z.record(z.string(), z.unknown());
+const stringArraySchema = z.array(z.string());
+const quotaWindowsArraySchema = z.array(quotaWindowSchema);
+
+class BatchValidationAbortError extends Error {}
+
+class BatchConflictAbortError extends Error {
+  readonly conflicts: HubIngestBatchAck["conflicts"];
+
+  constructor(conflicts: HubIngestBatchAck["conflicts"]) {
+    super("Ingest batch rejected due to immutable or ownership conflicts.");
+    this.conflicts = conflicts;
+  }
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function sha256Bytes(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item));
+  }
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    const entries = Object.entries(value).toSorted(([left], [right]) =>
+      left.localeCompare(right),
+    );
+    for (const [key, prop] of entries) {
+      if (prop !== undefined) {
+        Object.defineProperty(out, key, {
+          value: canonicalizeValue(prop),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function canonicalJsonEqual(left: unknown, right: unknown): boolean {
+  return (
+    JSON.stringify(canonicalizeValue(left)) ===
+    JSON.stringify(canonicalizeValue(right))
+  );
+}
+
+function canonicalSha256(value: unknown): string {
+  const json = JSON.stringify(canonicalizeValue(value));
+  return createHash("sha256").update(json, "utf8").digest("hex");
+}
+
+function compareIsoTimestamps(left: string, right: string): number {
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  if (
+    Number.isFinite(leftMs) &&
+    Number.isFinite(rightMs) &&
+    leftMs !== rightMs
+  ) {
+    return leftMs - rightMs;
+  }
+  return left.localeCompare(right);
+}
+
+function decodeBase64Strict(
+  encoded: string,
+  expectedByteLength: number,
+): Uint8Array | undefined {
+  if (expectedByteLength === 0) {
+    return encoded === "" ? new Uint8Array(0) : undefined;
+  }
+  if (
+    encoded.length === 0 ||
+    encoded.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)
+  ) {
+    return undefined;
+  }
+  const decoded = Buffer.from(encoded, "base64");
+  if (
+    decoded.byteLength !== expectedByteLength ||
+    decoded.toString("base64") !== encoded
+  ) {
+    return undefined;
+  }
+  return decoded;
+}
+
+function asPlainRow(raw: unknown): SqlRow {
+  if (typeof raw !== "object" || raw === null) {
+    return {};
+  }
+  const copy: SqlRow = {};
+  for (const [key, value] of Object.entries(raw)) {
+    copy[key] = value;
+  }
+  return copy;
+}
+
+function reqStr(row: SqlRow, key: string): string {
+  const value = row[key];
+  if (typeof value !== "string") {
+    throw new Error(`Expected string column ${key}`);
+  }
+  return value;
+}
+
+function optStr(row: SqlRow, key: string): string | undefined {
+  const value = row[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function reqNum(row: SqlRow, key: string): number {
+  const value = row[key];
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "bigint") {
+    return Number(value);
+  }
+  throw new Error(`Expected numeric column ${key}`);
+}
+
+function optNum(row: SqlRow, key: string): number | undefined {
+  const value = row[key];
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "bigint") {
+    return Number(value);
+  }
+  return undefined;
+}
+
+function reqBool(row: SqlRow, key: string): boolean {
+  return reqNum(row, key) !== 0;
+}
+
+function optBool(row: SqlRow, key: string): boolean | undefined {
+  const value = optNum(row, key);
+  return value === undefined ? undefined : value !== 0;
+}
+
+function parseJsonWithSchema<Schema extends z.ZodType>(
+  raw: string | undefined,
+  schema: Schema,
+): z.output<Schema> | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const parsed: unknown = JSON.parse(raw);
+  return schema.parse(parsed);
+}
+
+function parseJsonUnknown(raw: string | undefined): unknown {
+  if (raw === undefined) {
+    return undefined;
+  }
+  return JSON.parse(raw);
+}
+
+function normalizeExecutionTarget(target: ExecutionTarget): ExecutionTarget {
+  return {
+    harness: target.harness,
+    model: target.model,
+    ...(target.effort !== undefined ? { effort: target.effort } : {}),
+  };
+}
+
+function normalizeObservedTarget(
+  target: ObservedTarget | undefined,
+): ObservedTarget | undefined {
+  if (target === undefined) {
+    return undefined;
+  }
+  const out: {
+    harnessVersion?: string;
+    provider?: string;
+    model?: string;
+    effort?: string;
+    nativeSessionId?: string;
+  } = {};
+  if (target.harnessVersion !== undefined) {
+    out.harnessVersion = target.harnessVersion;
+  }
+  if (target.provider !== undefined) {
+    out.provider = target.provider;
+  }
+  if (target.model !== undefined) {
+    out.model = target.model;
+  }
+  if (target.effort !== undefined) {
+    out.effort = target.effort;
+  }
+  if (target.nativeSessionId !== undefined) {
+    out.nativeSessionId = target.nativeSessionId;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function observedTargetIsSubset(
+  existing: ObservedTarget | undefined,
+  incoming: ObservedTarget | undefined,
+): boolean {
+  const normalizedIncoming = normalizeObservedTarget(incoming);
+  if (normalizedIncoming === undefined) {
+    return true;
+  }
+  const normalizedExisting = normalizeObservedTarget(existing);
+  const keys = [
+    "harnessVersion",
+    "provider",
+    "model",
+    "effort",
+    "nativeSessionId",
+  ] as const;
+  for (const key of keys) {
+    const incomingVal = normalizedIncoming[key];
+    if (
+      incomingVal !== undefined &&
+      normalizedExisting?.[key] !== incomingVal
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeSessionForHash(
+  session: AgentSession,
+): Record<string, unknown> {
+  const observedTarget = normalizeObservedTarget(session.observedTarget);
+  return {
+    sessionId: session.sessionId,
+    nodeId: session.nodeId,
+    lifecycle: session.lifecycle,
+    executionTarget: normalizeExecutionTarget(session.executionTarget),
+    effortSelection: session.effortSelection,
+    ...(observedTarget !== undefined ? { observedTarget } : {}),
+    workspace: session.workspace,
+    archiveMode: session.archiveMode,
+    ...(session.archiveHubUrl !== undefined
+      ? { archiveHubUrl: session.archiveHubUrl }
+      : {}),
+    nativeContextRecoverable: session.nativeContextRecoverable,
+    turnCount: session.turnCount,
+    ...(session.latestTurnId !== undefined
+      ? { latestTurnId: session.latestTurnId }
+      : {}),
+    ...(session.latestTurnStatus !== undefined
+      ? { latestTurnStatus: session.latestTurnStatus }
+      : {}),
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    ...(session.closedAt !== undefined ? { closedAt: session.closedAt } : {}),
+  };
+}
+
+function normalizeTurnForHash(
+  turn: Turn,
+  observedTarget: ObservedTarget | undefined,
+): Record<string, unknown> {
+  const normalizedObserved = normalizeObservedTarget(observedTarget);
+  return {
+    turnId: turn.turnId,
+    sessionId: turn.sessionId,
+    turnSeq: turn.turnSeq,
+    status: turn.status,
+    requestedTarget: normalizeExecutionTarget(turn.requestedTarget),
+    effortSelection: turn.effortSelection,
+    ...(normalizedObserved !== undefined
+      ? { observedTarget: normalizedObserved }
+      : {}),
+    ...(turn.promptText !== undefined ? { promptText: turn.promptText } : {}),
+    ...(turn.resultText !== undefined ? { resultText: turn.resultText } : {}),
+    ...(turn.error !== undefined ? { error: turn.error } : {}),
+    hasTranscriptGap: turn.hasTranscriptGap,
+    startedAt: turn.startedAt,
+    ...(turn.endedAt !== undefined ? { endedAt: turn.endedAt } : {}),
+  };
+}
+
+function normalizeTranscriptRecordForHash(
+  entry: TranscriptRecord,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(entry)) {
+    if (FORBIDDEN_EXTRA_KEYS.has(key) || value === undefined) {
+      continue;
+    }
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return out;
+}
+
+function mergeObservedTarget(
+  existing: ObservedTarget | undefined,
+  incoming: ObservedTarget | undefined,
+): ObservedTarget | undefined {
+  const harnessVersion = incoming?.harnessVersion ?? existing?.harnessVersion;
+  const provider = incoming?.provider ?? existing?.provider;
+  const model = incoming?.model ?? existing?.model;
+  const effort = incoming?.effort ?? existing?.effort;
+  const nativeSessionId =
+    incoming?.nativeSessionId ?? existing?.nativeSessionId;
+
+  if (
+    harnessVersion === undefined &&
+    provider === undefined &&
+    model === undefined &&
+    effort === undefined &&
+    nativeSessionId === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+  };
+}
+
+const TURN_STATUS_RANK: Readonly<Record<TurnStatus, number>> = {
+  running: 1,
+  stopping: 2,
+  unknown: 3,
+  completed: 4,
+  interrupted: 4,
+  failed: 4,
+  lost: 4,
+};
+
+const TOOL_CALL_STATUS_RANK: Readonly<Record<ToolCallStatus, number>> = {
+  started: 1,
+  in_progress: 2,
+  unknown: 3,
+  completed: 4,
+  failed: 4,
+  interrupted: 4,
+};
+
+function turnStatusRank(status: TurnStatus): number {
+  return TURN_STATUS_RANK[status];
+}
+
+function toolCallStatusRank(status: ToolCallStatus): number {
+  return TOOL_CALL_STATUS_RANK[status];
+}
+
+function isTerminalToolCallStatus(status: ToolCallStatus): boolean {
+  return (
+    status === "completed" || status === "failed" || status === "interrupted"
+  );
+}
+
+function extractUnknownExtraFields(
+  record: TranscriptRecord,
+): Readonly<Record<string, unknown>> | undefined {
+  const extras: Record<string, unknown> = {};
+  let hasKeys = false;
+  for (const [key, value] of Object.entries(record)) {
+    if (
+      KNOWN_TRANSCRIPT_RECORD_KEYS.has(key) ||
+      FORBIDDEN_EXTRA_KEYS.has(key) ||
+      value === undefined
+    ) {
+      continue;
+    }
+    extras[key] = value;
+    hasKeys = true;
+  }
+  return hasKeys ? extras : undefined;
+}
+
+function validateBatchNodeOwnership(
+  request: HubIngestBatchRequest,
+): string | undefined {
+  if (
+    request.catalog !== undefined &&
+    request.catalog.nodeId !== request.nodeId
+  ) {
+    return `Catalog nodeId '${request.catalog.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+  }
+  if (
+    request.diagnostics !== undefined &&
+    request.diagnostics.nodeId !== request.nodeId
+  ) {
+    return `Diagnostics nodeId '${request.diagnostics.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+  }
+  for (const item of request.sessions) {
+    if (item.session.nodeId !== request.nodeId) {
+      return `Session '${item.session.sessionId}' nodeId '${item.session.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+    }
+  }
+  for (const item of request.usageLedger) {
+    if (item.entry.nodeId !== request.nodeId) {
+      return `Usage ledger '${item.entry.ledgerId}' nodeId '${item.entry.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+    }
+  }
+  for (const snap of request.quotaSnapshots) {
+    if (snap.nodeId !== request.nodeId) {
+      return `Quota snapshot '${snap.snapshotId}' nodeId '${snap.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+    }
+  }
+  return undefined;
+}
+
+function safeStatSize(filePath: string): number {
+  try {
+    return statSync(filePath).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Persistent SQLite archive for `@star/api` Hub using the Node 24/26
+ * `DatabaseSync` intersection (`WAL`, `STRICT` tables, gzip compression for
+ * large blobs/attachments, immutable conflict detection, and out-of-order
+ * regression guards).
+ */
+export class HubStorage {
+  readonly #db: DatabaseSync;
+  readonly #dbPath: string;
+
+  constructor(options: HubStorageOptions) {
+    this.#dbPath = options.dbPath;
+    mkdirSync(path.dirname(this.#dbPath), { recursive: true });
+    this.#db = new DatabaseSync(this.#dbPath, {
+      enableForeignKeyConstraints: true,
+      timeout: 5000,
+    });
+    this.#db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+    `);
+    this.#initializeSchema();
+  }
+
+  close(): void {
+    if (this.#db.isOpen) {
+      this.#db.close();
+    }
+  }
+
+  #initializeSchema(): void {
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS hub_blobs (
+        blob_hash TEXT PRIMARY KEY,
+        raw_byte_length INTEGER NOT NULL,
+        raw_sha256 TEXT NOT NULL,
+        compression TEXT NOT NULL,
+        stored_byte_length INTEGER NOT NULL,
+        encoding TEXT NOT NULL,
+        content BLOB NOT NULL,
+        created_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS hub_attachments (
+        attachment_id TEXT PRIMARY KEY,
+        fact_hash TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_id TEXT,
+        delivery TEXT NOT NULL,
+        media_type TEXT,
+        original_name TEXT,
+        byte_length INTEGER,
+        sha256 TEXT,
+        relative_export_path TEXT,
+        blob_hash TEXT REFERENCES hub_blobs(blob_hash),
+        external_uri TEXT,
+        created_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS hub_nodes (
+        node_id TEXT PRIMARY KEY,
+        last_heartbeat_at TEXT NOT NULL,
+        diagnostics_observed_at TEXT,
+        diagnostics_json TEXT,
+        catalog_observed_at TEXT,
+        catalog_json TEXT
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS hub_quota_snapshots (
+        snapshot_id TEXT PRIMARY KEY,
+        fact_hash TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        observed_at_ms INTEGER NOT NULL,
+        auth_error TEXT,
+        rate_limit_error TEXT,
+        windows_json TEXT NOT NULL
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_quota_node_harness
+        ON hub_quota_snapshots (node_id, harness, observed_at_ms DESC, snapshot_id DESC);
+
+      CREATE TABLE IF NOT EXISTS hub_sessions (
+        session_id TEXT PRIMARY KEY,
+        fact_hash TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        lifecycle TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        model TEXT NOT NULL,
+        effort TEXT,
+        effort_selection TEXT NOT NULL,
+        observed_harness_version TEXT,
+        observed_provider TEXT,
+        observed_model TEXT,
+        observed_effort TEXT,
+        observed_native_session_id TEXT,
+        workspace_json TEXT NOT NULL,
+        archive_mode TEXT NOT NULL,
+        archive_hub_url TEXT,
+        native_context_recoverable INTEGER NOT NULL,
+        reported_turn_count INTEGER NOT NULL,
+        reported_latest_turn_id TEXT,
+        reported_latest_turn_status TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        closed_at TEXT
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_sessions_node
+        ON hub_sessions (node_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS hub_turns (
+        turn_id TEXT PRIMARY KEY,
+        fact_hash TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_seq INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        requested_target_json TEXT NOT NULL,
+        effort_selection TEXT NOT NULL,
+        observed_harness_version TEXT,
+        observed_provider TEXT,
+        observed_model TEXT,
+        observed_effort TEXT,
+        observed_native_session_id TEXT,
+        prompt_blob_hash TEXT REFERENCES hub_blobs(blob_hash),
+        result_blob_hash TEXT REFERENCES hub_blobs(blob_hash),
+        error_json TEXT,
+        has_transcript_gap INTEGER NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        UNIQUE (session_id, turn_seq)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS hub_tool_calls (
+        session_id TEXT NOT NULL,
+        tool_call_id TEXT NOT NULL,
+        fact_hash TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        parent_tool_call_id TEXT,
+        tool_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        duration_ms INTEGER,
+        input_entry_id TEXT,
+        output_entry_id TEXT,
+        completeness TEXT NOT NULL,
+        PRIMARY KEY (session_id, tool_call_id)
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_tool_calls_turn
+        ON hub_tool_calls (turn_id, started_at ASC, tool_call_id ASC);
+
+      CREATE TABLE IF NOT EXISTS hub_transcript_entries (
+        entry_id TEXT PRIMARY KEY,
+        fact_hash TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        turn_id TEXT,
+        observed_at TEXT NOT NULL,
+        source TEXT NOT NULL,
+        harness TEXT,
+        harness_version TEXT,
+        kind TEXT NOT NULL,
+        native_type TEXT,
+        native_item_id TEXT,
+        tool_call_id TEXT,
+        parent_tool_call_id TEXT,
+        role TEXT NOT NULL,
+        content_blob_hash TEXT,
+        effective_blob_hash TEXT REFERENCES hub_blobs(blob_hash),
+        replaces_entry_ids_json TEXT,
+        byte_length INTEGER NOT NULL,
+        completeness TEXT NOT NULL,
+        omitted_bytes INTEGER,
+        summary TEXT,
+        attachment_id TEXT,
+        attachment_json TEXT,
+        native_payload_json TEXT,
+        extra_json TEXT,
+        UNIQUE (session_id, sequence)
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_transcript_turn_seq
+        ON hub_transcript_entries (turn_id, sequence ASC);
+
+      CREATE TABLE IF NOT EXISTS hub_milestones (
+        milestone_id TEXT PRIMARY KEY,
+        fact_hash TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        turn_id TEXT,
+        kind TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        byte_length INTEGER,
+        duration_ms INTEGER,
+        completeness TEXT,
+        turn_status TEXT,
+        tool_call_id TEXT,
+        tool_name TEXT,
+        error_code TEXT,
+        UNIQUE (session_id, sequence)
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_milestones_turn_seq
+        ON hub_milestones (turn_id, sequence ASC);
+
+      CREATE TABLE IF NOT EXISTS hub_usage_ledger (
+        ledger_id TEXT PRIMARY KEY,
+        fact_hash TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        harness_version TEXT,
+        provider TEXT,
+        model TEXT,
+        native_step_id TEXT,
+        observed_at TEXT NOT NULL,
+        observed_at_ms INTEGER NOT NULL,
+        tokens_json TEXT,
+        usage_incomplete INTEGER,
+        cost_json TEXT,
+        quota_snapshot_id TEXT,
+        native_usage_json TEXT
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_usage_session
+        ON hub_usage_ledger (session_id, observed_at_ms ASC, ledger_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_usage_turn
+        ON hub_usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
+    `);
+  }
+
+  #inImmediateTransaction<T>(fn: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.#db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (this.#db.isTransaction) {
+        this.#db.exec("ROLLBACK");
+      }
+      throw error;
+    }
+  }
+
+  #storeBlobBytes(
+    blobHash: string,
+    rawBytes: Uint8Array,
+    encoding: "utf8" | "binary",
+    timestamp: string,
+  ): string {
+    const rawSha256 = sha256Bytes(rawBytes);
+    let compression: "none" | "gzip" = "none";
+    let storedBytes: Uint8Array = rawBytes;
+
+    if (rawBytes.byteLength >= GZIP_MIN_BYTES) {
+      const gzipped = gzipSync(rawBytes);
+      if (gzipped.byteLength < rawBytes.byteLength) {
+        compression = "gzip";
+        storedBytes = gzipped;
+      }
+    }
+
+    this.#db
+      .prepare(
+        `INSERT INTO hub_blobs (
+          blob_hash, raw_byte_length, raw_sha256, compression,
+          stored_byte_length, encoding, content, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        blobHash,
+        rawBytes.byteLength,
+        rawSha256,
+        compression,
+        storedBytes.byteLength,
+        encoding,
+        storedBytes,
+        timestamp,
+      );
+    return rawSha256;
+  }
+
+  #ensureInternalTextBlobInTx(text: string, timestamp: string): string {
+    const bytes = Buffer.from(text, "utf8");
+    const hash = sha256Bytes(bytes);
+    const existingRaw = this.#db
+      .prepare("SELECT raw_sha256 FROM hub_blobs WHERE blob_hash = ?")
+      .get(hash);
+    if (existingRaw === undefined) {
+      this.#storeBlobBytes(hash, bytes, "utf8", timestamp);
+    }
+    return hash;
+  }
+
+  #blobExists(blobHash: string):
+    | {
+        readonly rawSha256: string;
+        readonly rawByteLength: number;
+      }
+    | undefined {
+    const raw = this.#db
+      .prepare(
+        "SELECT raw_sha256, raw_byte_length FROM hub_blobs WHERE blob_hash = ?",
+      )
+      .get(blobHash);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    return {
+      rawSha256: reqStr(row, "raw_sha256"),
+      rawByteLength: reqNum(row, "raw_byte_length"),
+    };
+  }
+
+  #readBlobBytes(
+    blobHash: string | undefined,
+  ): { readonly encoding: string; readonly bytes: Uint8Array } | undefined {
+    if (blobHash === undefined) {
+      return undefined;
+    }
+    const raw = this.#db
+      .prepare(
+        "SELECT raw_sha256, compression, encoding, content FROM hub_blobs WHERE blob_hash = ?",
+      )
+      .get(blobHash);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    const stored = row.content;
+    if (!(stored instanceof Uint8Array)) {
+      return undefined;
+    }
+    const compression = reqStr(row, "compression");
+    const bytes = compression === "gzip" ? gunzipSync(stored) : stored;
+    const expectedSha256 = reqStr(row, "raw_sha256");
+    if (sha256Bytes(bytes) !== expectedSha256) {
+      throw new Error(`Integrity mismatch while reading blob '${blobHash}'.`);
+    }
+    return {
+      encoding: reqStr(row, "encoding"),
+      bytes,
+    };
+  }
+
+  #readBlobText(blobHash: string | undefined): string | undefined {
+    const found = this.#readBlobBytes(blobHash);
+    if (found === undefined) {
+      return undefined;
+    }
+    return Buffer.from(found.bytes).toString("utf8");
+  }
+
+  #checkSessionNodeOwnershipConflictInTx(options: {
+    readonly sessionId: string;
+    readonly nodeId: string;
+    readonly factKind: HubIngestFactKind;
+    readonly factId: string;
+    readonly incomingFactHash: string;
+    readonly conflicts: HubIngestBatchAck["conflicts"][number][];
+  }): boolean {
+    const existing = this.#db
+      .prepare(
+        "SELECT node_id, fact_hash FROM hub_sessions WHERE session_id = ?",
+      )
+      .get(options.sessionId);
+    if (existing !== undefined) {
+      const row = asPlainRow(existing);
+      const owner = reqStr(row, "node_id");
+      if (owner !== options.nodeId) {
+        options.conflicts.push({
+          factKind: options.factKind,
+          factId: options.factId,
+          existingFactHash: reqStr(row, "fact_hash"),
+          incomingFactHash: options.incomingFactHash,
+        });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Persists a node ingest batch in one `BEGIN IMMEDIATE` transaction in the
+   * strict order: blobs -> attachments -> node snapshots -> sessions -> turns
+   * -> toolCalls -> transcriptEntries -> milestones -> usageLedger.
+   */
+  ingestBatch(request: HubIngestBatchRequest): HubIngestResult {
+    const ownershipError = validateBatchNodeOwnership(request);
+    if (ownershipError !== undefined) {
+      return { ok: false, message: ownershipError };
+    }
+
+    const decodedBlobs: {
+      readonly blobHash: string;
+      readonly byteLength: number;
+      readonly bytes: Uint8Array;
+      readonly actualSha256: string;
+    }[] = [];
+
+    for (const blob of request.blobs) {
+      const decoded = decodeBase64Strict(blob.contentBase64, blob.byteLength);
+      if (decoded === undefined) {
+        return {
+          ok: false,
+          message: `Blob '${blob.blobHash}' has invalid base64 or byteLength mismatch.`,
+        };
+      }
+      decodedBlobs.push({
+        blobHash: blob.blobHash,
+        byteLength: blob.byteLength,
+        bytes: decoded,
+        actualSha256: sha256Bytes(decoded),
+      });
+    }
+
+    try {
+      const ack = this.#inImmediateTransaction<HubIngestBatchAck>(() => {
+        const receivedAt = nowIso();
+        const acked: HubIngestBatchAck["acked"][number][] = [];
+        const unconfirmed: HubIngestBatchAck["unconfirmed"][number][] = [];
+        const conflicts: HubIngestBatchAck["conflicts"][number][] = [];
+        const conflictedBlobHashes = new Set<string>();
+        const conflictedAttachmentIds = new Set<string>();
+
+        // 1. Blobs (must be durable before attachments or transcript entries).
+        for (const blob of decodedBlobs) {
+          const existing = this.#blobExists(blob.blobHash);
+          if (existing !== undefined) {
+            if (existing.rawSha256 === blob.actualSha256) {
+              acked.push({
+                factKind: "blob",
+                factId: blob.blobHash,
+                factHash: blob.actualSha256,
+              });
+            } else {
+              conflictedBlobHashes.add(blob.blobHash);
+              conflicts.push({
+                factKind: "blob",
+                factId: blob.blobHash,
+                existingFactHash: existing.rawSha256,
+                incomingFactHash: blob.actualSha256,
+              });
+            }
+            continue;
+          }
+          if (
+            SHA256_HEX_PATTERN.test(blob.blobHash) &&
+            blob.actualSha256 !== blob.blobHash.toLowerCase()
+          ) {
+            throw new BatchValidationAbortError(
+              `Blob '${blob.blobHash}' content SHA-256 '${blob.actualSha256}' does not match declared blobHash.`,
+            );
+          }
+          this.#storeBlobBytes(blob.blobHash, blob.bytes, "binary", receivedAt);
+          acked.push({
+            factKind: "blob",
+            factId: blob.blobHash,
+            factHash: blob.actualSha256,
+          });
+        }
+
+        // 2. Attachments.
+        for (const att of request.attachments) {
+          const attHash = canonicalSha256(att);
+          if (
+            this.#checkSessionNodeOwnershipConflictInTx({
+              sessionId: att.sessionId,
+              nodeId: request.nodeId,
+              factKind: "attachment",
+              factId: att.attachmentId,
+              incomingFactHash: attHash,
+              conflicts,
+            })
+          ) {
+            conflictedAttachmentIds.add(att.attachmentId);
+            continue;
+          }
+          this.#ingestAttachmentInTx({
+            att,
+            receivedAt,
+            conflictedBlobHashes,
+            conflictedAttachmentIds,
+            acked,
+            unconfirmed,
+            conflicts,
+          });
+        }
+
+        // 3. Node snapshots (heartbeat, diagnostics, catalog, quotaSnapshots).
+        this.#ingestNodeSnapshotsInTx(request, acked, conflicts);
+
+        // 4. Sessions.
+        for (const item of request.sessions) {
+          this.#ingestSessionInTx(item.session, acked, conflicts);
+        }
+
+        // 5. Turns.
+        for (const item of request.turns) {
+          const incomingObserved = mergeObservedTarget(
+            item.turn.observedTarget,
+            item.observedTarget,
+          );
+          const turnHash = canonicalSha256(
+            normalizeTurnForHash(item.turn, incomingObserved),
+          );
+          if (
+            this.#checkSessionNodeOwnershipConflictInTx({
+              sessionId: item.turn.sessionId,
+              nodeId: request.nodeId,
+              factKind: "turn",
+              factId: item.turn.turnId,
+              incomingFactHash: turnHash,
+              conflicts,
+            })
+          ) {
+            continue;
+          }
+          this.#ingestTurnInTx({
+            turn: item.turn,
+            ...(item.observedTarget !== undefined
+              ? { itemObservedTarget: item.observedTarget }
+              : {}),
+            receivedAt,
+            acked,
+            conflicts,
+          });
+        }
+
+        // 6. Tool calls.
+        for (const item of request.toolCalls) {
+          const tcHash = canonicalSha256(item.toolCall);
+          if (
+            this.#checkSessionNodeOwnershipConflictInTx({
+              sessionId: item.toolCall.sessionId,
+              nodeId: request.nodeId,
+              factKind: "tool_call",
+              factId: item.toolCall.toolCallId,
+              incomingFactHash: tcHash,
+              conflicts,
+            })
+          ) {
+            continue;
+          }
+          this.#ingestToolCallInTx(item.toolCall, acked, conflicts);
+        }
+
+        // 7. Transcript entries (refuse confirmation if content blob or inline attachment is missing).
+        for (const item of request.transcriptEntries) {
+          const entryHash = canonicalSha256(
+            normalizeTranscriptRecordForHash(item.entry),
+          );
+          if (
+            this.#checkSessionNodeOwnershipConflictInTx({
+              sessionId: item.entry.sessionId,
+              nodeId: request.nodeId,
+              factKind: "transcript_entry",
+              factId: item.entry.entryId,
+              incomingFactHash: entryHash,
+              conflicts,
+            })
+          ) {
+            continue;
+          }
+          this.#ingestTranscriptEntryInTx({
+            entry: item.entry,
+            receivedAt,
+            conflictedBlobHashes,
+            conflictedAttachmentIds,
+            acked,
+            unconfirmed,
+            conflicts,
+          });
+        }
+
+        // 8. Milestones.
+        for (const item of request.milestones) {
+          const milestoneHash = canonicalSha256(item.milestone);
+          if (
+            this.#checkSessionNodeOwnershipConflictInTx({
+              sessionId: item.milestone.sessionId,
+              nodeId: request.nodeId,
+              factKind: "milestone",
+              factId: item.milestone.milestoneId,
+              incomingFactHash: milestoneHash,
+              conflicts,
+            })
+          ) {
+            continue;
+          }
+          this.#ingestMilestoneInTx(item.milestone, acked, conflicts);
+        }
+
+        // 9. Usage ledger entries.
+        for (const item of request.usageLedger) {
+          const ledgerHash = canonicalSha256(item.entry);
+          if (
+            this.#checkSessionNodeOwnershipConflictInTx({
+              sessionId: item.entry.sessionId,
+              nodeId: request.nodeId,
+              factKind: "usage_ledger",
+              factId: item.entry.ledgerId,
+              incomingFactHash: ledgerHash,
+              conflicts,
+            })
+          ) {
+            continue;
+          }
+          this.#ingestUsageLedgerInTx(item.entry, acked, conflicts);
+        }
+
+        if (conflicts.length > 0) {
+          throw new BatchConflictAbortError(conflicts);
+        }
+
+        return { acked, unconfirmed, conflicts };
+      });
+      return { ok: true, ack };
+    } catch (error) {
+      if (error instanceof BatchConflictAbortError) {
+        return {
+          ok: true,
+          ack: {
+            acked: [],
+            unconfirmed: [],
+            conflicts: error.conflicts,
+          },
+        };
+      }
+      if (error instanceof BatchValidationAbortError) {
+        return { ok: false, message: error.message };
+      }
+      throw error;
+    }
+  }
+
+  #ingestAttachmentInTx(options: {
+    readonly att: HubIngestAttachment;
+    readonly receivedAt: string;
+    readonly conflictedBlobHashes: ReadonlySet<string>;
+    readonly conflictedAttachmentIds: Set<string>;
+    readonly acked: HubIngestBatchAck["acked"][number][];
+    readonly unconfirmed: HubIngestBatchAck["unconfirmed"][number][];
+    readonly conflicts: HubIngestBatchAck["conflicts"][number][];
+  }): void {
+    const { att } = options;
+    const factHash = canonicalSha256(att);
+    const existingRaw = this.#db
+      .prepare("SELECT fact_hash FROM hub_attachments WHERE attachment_id = ?")
+      .get(att.attachmentId);
+
+    if (existingRaw !== undefined) {
+      const existingFactHash = reqStr(asPlainRow(existingRaw), "fact_hash");
+      if (existingFactHash === factHash) {
+        options.acked.push({
+          factKind: "attachment",
+          factId: att.attachmentId,
+          factHash,
+        });
+      } else {
+        options.conflictedAttachmentIds.add(att.attachmentId);
+        options.conflicts.push({
+          factKind: "attachment",
+          factId: att.attachmentId,
+          existingFactHash,
+          incomingFactHash: factHash,
+        });
+      }
+      return;
+    }
+
+    if (att.delivery === "inline_bytes") {
+      const effectiveBlobHash = att.blobHash ?? att.sha256;
+      if (
+        effectiveBlobHash === undefined ||
+        options.conflictedBlobHashes.has(effectiveBlobHash)
+      ) {
+        options.unconfirmed.push({
+          factKind: "attachment",
+          factId: att.attachmentId,
+          reason: "MISSING_BLOB_OR_ATTACHMENT",
+        });
+        return;
+      }
+      const blobMeta = this.#blobExists(effectiveBlobHash);
+      if (blobMeta === undefined) {
+        options.unconfirmed.push({
+          factKind: "attachment",
+          factId: att.attachmentId,
+          reason: "MISSING_BLOB_OR_ATTACHMENT",
+        });
+        return;
+      }
+      if (
+        att.sha256 !== undefined &&
+        SHA256_HEX_PATTERN.test(att.sha256) &&
+        att.sha256.toLowerCase() !== blobMeta.rawSha256
+      ) {
+        throw new BatchValidationAbortError(
+          `Attachment '${att.attachmentId}' sha256 does not match stored blob.`,
+        );
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO hub_attachments (
+            attachment_id, fact_hash, session_id, turn_id, delivery,
+            media_type, original_name, byte_length, sha256,
+            relative_export_path, blob_hash, external_uri, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          att.attachmentId,
+          factHash,
+          att.sessionId,
+          att.turnId ?? null,
+          att.delivery,
+          att.mediaType ?? null,
+          att.originalName ?? null,
+          att.byteLength ?? blobMeta.rawByteLength,
+          att.sha256 ?? blobMeta.rawSha256,
+          att.relativeExportPath ?? null,
+          effectiveBlobHash,
+          att.externalUri ?? null,
+          options.receivedAt,
+        );
+      options.acked.push({
+        factKind: "attachment",
+        factId: att.attachmentId,
+        factHash,
+      });
+      return;
+    }
+
+    if (att.externalUri === undefined) {
+      options.unconfirmed.push({
+        factKind: "attachment",
+        factId: att.attachmentId,
+        reason: "MISSING_BLOB_OR_ATTACHMENT",
+      });
+      return;
+    }
+
+    this.#db
+      .prepare(
+        `INSERT INTO hub_attachments (
+          attachment_id, fact_hash, session_id, turn_id, delivery,
+          media_type, original_name, byte_length, sha256,
+          relative_export_path, blob_hash, external_uri, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        att.attachmentId,
+        factHash,
+        att.sessionId,
+        att.turnId ?? null,
+        att.delivery,
+        att.mediaType ?? null,
+        att.originalName ?? null,
+        att.byteLength ?? null,
+        att.sha256 ?? null,
+        att.relativeExportPath ?? null,
+        att.externalUri,
+        options.receivedAt,
+      );
+    options.acked.push({
+      factKind: "attachment",
+      factId: att.attachmentId,
+      factHash,
+    });
+  }
+
+  #ingestNodeSnapshotsInTx(
+    request: HubIngestBatchRequest,
+    acked: HubIngestBatchAck["acked"][number][],
+    conflicts: HubIngestBatchAck["conflicts"][number][],
+  ): void {
+    const existingRaw = this.#db
+      .prepare("SELECT * FROM hub_nodes WHERE node_id = ?")
+      .get(request.nodeId);
+    const existing =
+      existingRaw !== undefined ? asPlainRow(existingRaw) : undefined;
+
+    let nextHeartbeatAt = request.sentAt;
+    if (existing !== undefined) {
+      const existingHb = reqStr(existing, "last_heartbeat_at");
+      if (compareIsoTimestamps(existingHb, nextHeartbeatAt) > 0) {
+        nextHeartbeatAt = existingHb;
+      }
+    }
+
+    let nextDiagObservedAt =
+      existing !== undefined
+        ? optStr(existing, "diagnostics_observed_at")
+        : undefined;
+    let nextDiagJson =
+      existing !== undefined ? optStr(existing, "diagnostics_json") : undefined;
+
+    if (request.diagnostics !== undefined) {
+      const diagHash = canonicalSha256(request.diagnostics);
+      if (
+        nextDiagObservedAt === undefined ||
+        compareIsoTimestamps(
+          request.diagnostics.observedAt,
+          nextDiagObservedAt,
+        ) >= 0
+      ) {
+        nextDiagObservedAt = request.diagnostics.observedAt;
+        nextDiagJson = JSON.stringify(request.diagnostics);
+        if (
+          compareIsoTimestamps(
+            request.diagnostics.observedAt,
+            nextHeartbeatAt,
+          ) > 0
+        ) {
+          nextHeartbeatAt = request.diagnostics.observedAt;
+        }
+      }
+      acked.push({
+        factKind: "diagnostics",
+        factId: request.nodeId,
+        factHash: diagHash,
+      });
+    }
+
+    let nextCatalogObservedAt =
+      existing !== undefined
+        ? optStr(existing, "catalog_observed_at")
+        : undefined;
+    let nextCatalogJson =
+      existing !== undefined ? optStr(existing, "catalog_json") : undefined;
+
+    if (request.catalog !== undefined) {
+      const catalogHash = canonicalSha256(request.catalog);
+      if (
+        nextCatalogObservedAt === undefined ||
+        compareIsoTimestamps(
+          request.catalog.observedAt,
+          nextCatalogObservedAt,
+        ) >= 0
+      ) {
+        nextCatalogObservedAt = request.catalog.observedAt;
+        nextCatalogJson = JSON.stringify(request.catalog);
+      }
+      acked.push({
+        factKind: "catalog",
+        factId: request.nodeId,
+        factHash: catalogHash,
+      });
+    }
+
+    if (existing === undefined) {
+      this.#db
+        .prepare(
+          `INSERT INTO hub_nodes (
+            node_id, last_heartbeat_at, diagnostics_observed_at, diagnostics_json,
+            catalog_observed_at, catalog_json
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          request.nodeId,
+          nextHeartbeatAt,
+          nextDiagObservedAt ?? null,
+          nextDiagJson ?? null,
+          nextCatalogObservedAt ?? null,
+          nextCatalogJson ?? null,
+        );
+    } else {
+      this.#db
+        .prepare(
+          `UPDATE hub_nodes SET
+            last_heartbeat_at = ?,
+            diagnostics_observed_at = ?,
+            diagnostics_json = ?,
+            catalog_observed_at = ?,
+            catalog_json = ?
+           WHERE node_id = ?`,
+        )
+        .run(
+          nextHeartbeatAt,
+          nextDiagObservedAt ?? null,
+          nextDiagJson ?? null,
+          nextCatalogObservedAt ?? null,
+          nextCatalogJson ?? null,
+          request.nodeId,
+        );
+    }
+
+    for (const snap of request.quotaSnapshots) {
+      const factHash = canonicalSha256(snap);
+      const existingSnapRaw = this.#db
+        .prepare(
+          "SELECT fact_hash FROM hub_quota_snapshots WHERE snapshot_id = ?",
+        )
+        .get(snap.snapshotId);
+      if (existingSnapRaw !== undefined) {
+        const existingFactHash = reqStr(
+          asPlainRow(existingSnapRaw),
+          "fact_hash",
+        );
+        if (existingFactHash === factHash) {
+          acked.push({
+            factKind: "quota_snapshot",
+            factId: snap.snapshotId,
+            factHash,
+          });
+        } else {
+          conflicts.push({
+            factKind: "quota_snapshot",
+            factId: snap.snapshotId,
+            existingFactHash,
+            incomingFactHash: factHash,
+          });
+        }
+        continue;
+      }
+
+      this.#db
+        .prepare(
+          `INSERT INTO hub_quota_snapshots (
+            snapshot_id, fact_hash, node_id, harness, observed_at,
+            observed_at_ms, auth_error, rate_limit_error, windows_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          snap.snapshotId,
+          factHash,
+          snap.nodeId,
+          snap.harness,
+          snap.observedAt,
+          Date.parse(snap.observedAt),
+          snap.authError ?? null,
+          snap.rateLimitError ?? null,
+          JSON.stringify(snap.windows),
+        );
+      acked.push({
+        factKind: "quota_snapshot",
+        factId: snap.snapshotId,
+        factHash,
+      });
+    }
+  }
+
+  #ingestSessionInTx(
+    session: AgentSession,
+    acked: HubIngestBatchAck["acked"][number][],
+    conflicts: HubIngestBatchAck["conflicts"][number][],
+  ): void {
+    const incomingObserved = normalizeObservedTarget(session.observedTarget);
+    const incomingFactHash = canonicalSha256(normalizeSessionForHash(session));
+    const existingRaw = this.#db
+      .prepare("SELECT * FROM hub_sessions WHERE session_id = ?")
+      .get(session.sessionId);
+
+    if (existingRaw === undefined) {
+      this.#db
+        .prepare(
+          `INSERT INTO hub_sessions (
+            session_id, fact_hash, node_id, lifecycle, harness, model, effort,
+            effort_selection, observed_harness_version, observed_provider,
+            observed_model, observed_effort, observed_native_session_id,
+            workspace_json, archive_mode, archive_hub_url,
+            native_context_recoverable, reported_turn_count,
+            reported_latest_turn_id, reported_latest_turn_status,
+            created_at, updated_at, closed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          session.sessionId,
+          incomingFactHash,
+          session.nodeId,
+          session.lifecycle,
+          session.executionTarget.harness,
+          session.executionTarget.model,
+          session.executionTarget.effort ?? null,
+          session.effortSelection,
+          incomingObserved?.harnessVersion ?? null,
+          incomingObserved?.provider ?? null,
+          incomingObserved?.model ?? null,
+          incomingObserved?.effort ?? null,
+          incomingObserved?.nativeSessionId ?? null,
+          JSON.stringify(session.workspace),
+          session.archiveMode,
+          session.archiveHubUrl ?? null,
+          session.nativeContextRecoverable ? 1 : 0,
+          session.turnCount,
+          session.latestTurnId ?? null,
+          session.latestTurnStatus ?? null,
+          session.createdAt,
+          session.updatedAt,
+          session.closedAt ?? null,
+        );
+      acked.push({
+        factKind: "session",
+        factId: session.sessionId,
+        factHash: incomingFactHash,
+      });
+      return;
+    }
+
+    const row = asPlainRow(existingRaw);
+    const existingFactHash = reqStr(row, "fact_hash");
+    const existingSession = this.#projectSessionRowWithoutTurns(row);
+
+    const immutableMismatch =
+      existingSession.nodeId !== session.nodeId ||
+      !executionTargetsEqual(
+        existingSession.executionTarget,
+        session.executionTarget,
+      ) ||
+      existingSession.effortSelection !== session.effortSelection ||
+      existingSession.workspace.mode !== session.workspace.mode ||
+      existingSession.workspace.requestedCwd !==
+        session.workspace.requestedCwd ||
+      existingSession.workspace.effectiveCwd !==
+        session.workspace.effectiveCwd ||
+      (existingSession.workspace.repoRoot ?? undefined) !==
+        (session.workspace.repoRoot ?? undefined) ||
+      (existingSession.workspace.repoRelativeCwd ?? undefined) !==
+        (session.workspace.repoRelativeCwd ?? undefined) ||
+      (existingSession.workspace.worktreePath ?? undefined) !==
+        (session.workspace.worktreePath ?? undefined) ||
+      (existingSession.workspace.baseCommit ?? undefined) !==
+        (session.workspace.baseCommit ?? undefined) ||
+      existingSession.archiveMode !== session.archiveMode ||
+      (existingSession.archiveHubUrl ?? undefined) !==
+        (session.archiveHubUrl ?? undefined) ||
+      existingSession.createdAt !== session.createdAt ||
+      (existingSession.lifecycle !== "open" &&
+        session.lifecycle !== "open" &&
+        existingSession.lifecycle !== session.lifecycle);
+
+    if (immutableMismatch) {
+      conflicts.push({
+        factKind: "session",
+        factId: session.sessionId,
+        existingFactHash,
+        incomingFactHash,
+      });
+      return;
+    }
+
+    const updatedCmp = compareIsoTimestamps(
+      session.updatedAt,
+      existingSession.updatedAt,
+    );
+
+    if (existingSession.lifecycle !== "open") {
+      if (session.lifecycle === "open") {
+        // Late pre-close open snapshot must never re-open a closed/aborted session.
+        acked.push({
+          factKind: "session",
+          factId: session.sessionId,
+          factHash: existingFactHash,
+        });
+        return;
+      }
+
+      const closedFixedFieldsConflict =
+        (existingSession.closedAt ?? undefined) !==
+          (session.closedAt ?? undefined) ||
+        existingSession.turnCount !== session.turnCount ||
+        (existingSession.latestTurnId ?? undefined) !==
+          (session.latestTurnId ?? undefined) ||
+        (existingSession.latestTurnStatus ?? undefined) !==
+          (session.latestTurnStatus ?? undefined) ||
+        existingSession.nativeContextRecoverable !==
+          session.nativeContextRecoverable ||
+        !observedTargetIsSubset(
+          existingSession.observedTarget,
+          incomingObserved,
+        );
+
+      if (closedFixedFieldsConflict) {
+        conflicts.push({
+          factKind: "session",
+          factId: session.sessionId,
+          existingFactHash,
+          incomingFactHash,
+        });
+        return;
+      }
+
+      if (updatedCmp < 0) {
+        acked.push({
+          factKind: "session",
+          factId: session.sessionId,
+          factHash: existingFactHash,
+        });
+        return;
+      }
+
+      if (updatedCmp === 0) {
+        if (!canonicalJsonEqual(existingSession.workspace, session.workspace)) {
+          conflicts.push({
+            factKind: "session",
+            factId: session.sessionId,
+            existingFactHash,
+            incomingFactHash,
+          });
+          return;
+        }
+        acked.push({
+          factKind: "session",
+          factId: session.sessionId,
+          factHash: existingFactHash,
+        });
+        return;
+      }
+
+      // Post-close workspace/gc evolution (updatedAt strictly newer, fixed closed fields match).
+      const mergedObserved = mergeObservedTarget(
+        existingSession.observedTarget,
+        incomingObserved,
+      );
+      const mergedClosedSession: AgentSession = {
+        ...existingSession,
+        ...(mergedObserved !== undefined
+          ? { observedTarget: mergedObserved }
+          : {}),
+        workspace: session.workspace,
+        updatedAt: session.updatedAt,
+      };
+      const mergedClosedHash = canonicalSha256(
+        normalizeSessionForHash(mergedClosedSession),
+      );
+      this.#db
+        .prepare(
+          `UPDATE hub_sessions SET
+            fact_hash = ?,
+            workspace_json = ?,
+            updated_at = ?
+           WHERE session_id = ?`,
+        )
+        .run(
+          mergedClosedHash,
+          JSON.stringify(session.workspace),
+          session.updatedAt,
+          session.sessionId,
+        );
+      acked.push({
+        factKind: "session",
+        factId: session.sessionId,
+        factHash: mergedClosedHash,
+      });
+      return;
+    }
+
+    if (updatedCmp < 0) {
+      acked.push({
+        factKind: "session",
+        factId: session.sessionId,
+        factHash: existingFactHash,
+      });
+      return;
+    }
+
+    const existingRank =
+      existingSession.latestTurnStatus !== undefined
+        ? turnStatusRank(existingSession.latestTurnStatus)
+        : 0;
+    const incomingRank =
+      session.latestTurnStatus !== undefined
+        ? turnStatusRank(session.latestTurnStatus)
+        : 0;
+
+    if (updatedCmp === 0) {
+      if (session.turnCount < existingSession.turnCount) {
+        acked.push({
+          factKind: "session",
+          factId: session.sessionId,
+          factHash: existingFactHash,
+        });
+        return;
+      }
+      if (session.turnCount === existingSession.turnCount) {
+        if (
+          existingSession.latestTurnId !== undefined &&
+          session.latestTurnId !== undefined &&
+          existingSession.latestTurnId !== session.latestTurnId
+        ) {
+          conflicts.push({
+            factKind: "session",
+            factId: session.sessionId,
+            existingFactHash,
+            incomingFactHash,
+          });
+          return;
+        }
+        if (
+          existingSession.latestTurnId !== undefined &&
+          session.latestTurnId === undefined
+        ) {
+          acked.push({
+            factKind: "session",
+            factId: session.sessionId,
+            factHash: existingFactHash,
+          });
+          return;
+        }
+        if (incomingRank < existingRank) {
+          acked.push({
+            factKind: "session",
+            factId: session.sessionId,
+            factHash: existingFactHash,
+          });
+          return;
+        }
+        if (
+          incomingRank === existingRank &&
+          existingSession.latestTurnStatus !== undefined &&
+          session.latestTurnStatus !== undefined &&
+          isTerminalTurnStatus(existingSession.latestTurnStatus) &&
+          isTerminalTurnStatus(session.latestTurnStatus) &&
+          existingSession.latestTurnStatus !== session.latestTurnStatus
+        ) {
+          conflicts.push({
+            factKind: "session",
+            factId: session.sessionId,
+            existingFactHash,
+            incomingFactHash,
+          });
+          return;
+        }
+      }
+    } else if (session.turnCount === existingSession.turnCount) {
+      if (
+        existingSession.latestTurnId !== undefined &&
+        session.latestTurnId !== undefined &&
+        existingSession.latestTurnId === session.latestTurnId &&
+        existingSession.latestTurnStatus !== undefined &&
+        session.latestTurnStatus !== undefined &&
+        isTerminalTurnStatus(existingSession.latestTurnStatus) &&
+        isTerminalTurnStatus(session.latestTurnStatus) &&
+        existingSession.latestTurnStatus !== session.latestTurnStatus
+      ) {
+        conflicts.push({
+          factKind: "session",
+          factId: session.sessionId,
+          existingFactHash,
+          incomingFactHash,
+        });
+        return;
+      }
+    }
+
+    const turnProgressedForward = session.turnCount > existingSession.turnCount;
+    const sameTurnTerminal =
+      !turnProgressedForward &&
+      session.turnCount === existingSession.turnCount &&
+      existingSession.latestTurnId === session.latestTurnId &&
+      existingSession.latestTurnStatus !== undefined &&
+      isTerminalTurnStatus(existingSession.latestTurnStatus);
+
+    if (
+      sameTurnTerminal &&
+      !observedTargetIsSubset(existingSession.observedTarget, incomingObserved)
+    ) {
+      conflicts.push({
+        factKind: "session",
+        factId: session.sessionId,
+        existingFactHash,
+        incomingFactHash,
+      });
+      return;
+    }
+
+    const shouldKeepExistingTurnFields =
+      session.turnCount < existingSession.turnCount ||
+      (!turnProgressedForward &&
+        existingSession.latestTurnId === session.latestTurnId &&
+        incomingRank < existingRank);
+
+    const nextTurnCount = Math.max(
+      existingSession.turnCount,
+      session.turnCount,
+    );
+    const nextLatestTurnId = shouldKeepExistingTurnFields
+      ? existingSession.latestTurnId
+      : (session.latestTurnId ?? existingSession.latestTurnId);
+    const nextLatestTurnStatus = shouldKeepExistingTurnFields
+      ? existingSession.latestTurnStatus
+      : (session.latestTurnStatus ?? existingSession.latestTurnStatus);
+    const nextRecoverable = shouldKeepExistingTurnFields
+      ? existingSession.nativeContextRecoverable
+      : session.nativeContextRecoverable;
+    const nextClosedAt = existingSession.closedAt ?? session.closedAt;
+    const mergedObserved = mergeObservedTarget(
+      existingSession.observedTarget,
+      incomingObserved,
+    );
+
+    const mergedSession: AgentSession = {
+      sessionId: session.sessionId,
+      nodeId: session.nodeId,
+      lifecycle: session.lifecycle,
+      summaryStatus: deriveAgentSessionSummary(
+        session.lifecycle,
+        nextLatestTurnStatus,
+      ),
+      executionTarget: existingSession.executionTarget,
+      effortSelection: existingSession.effortSelection,
+      ...(mergedObserved !== undefined
+        ? { observedTarget: mergedObserved }
+        : {}),
+      workspace: session.workspace,
+      archiveMode: existingSession.archiveMode,
+      ...(existingSession.archiveHubUrl !== undefined
+        ? { archiveHubUrl: existingSession.archiveHubUrl }
+        : {}),
+      nativeContextRecoverable: nextRecoverable,
+      turnCount: nextTurnCount,
+      ...(nextLatestTurnId !== undefined
+        ? { latestTurnId: nextLatestTurnId }
+        : {}),
+      ...(nextLatestTurnStatus !== undefined
+        ? { latestTurnStatus: nextLatestTurnStatus }
+        : {}),
+      createdAt: existingSession.createdAt,
+      updatedAt: session.updatedAt,
+      ...(nextClosedAt !== undefined ? { closedAt: nextClosedAt } : {}),
+    };
+    const mergedFactHash = canonicalSha256(
+      normalizeSessionForHash(mergedSession),
+    );
+
+    if (
+      updatedCmp === 0 &&
+      canonicalSha256(normalizeSessionForHash(existingSession)) ===
+        mergedFactHash
+    ) {
+      acked.push({
+        factKind: "session",
+        factId: session.sessionId,
+        factHash: existingFactHash,
+      });
+      return;
+    }
+
+    this.#db
+      .prepare(
+        `UPDATE hub_sessions SET
+          fact_hash = ?,
+          lifecycle = ?,
+          observed_harness_version = ?,
+          observed_provider = ?,
+          observed_model = ?,
+          observed_effort = ?,
+          observed_native_session_id = ?,
+          workspace_json = ?,
+          native_context_recoverable = ?,
+          reported_turn_count = ?,
+          reported_latest_turn_id = ?,
+          reported_latest_turn_status = ?,
+          updated_at = ?,
+          closed_at = COALESCE(closed_at, ?)
+         WHERE session_id = ?`,
+      )
+      .run(
+        mergedFactHash,
+        mergedSession.lifecycle,
+        mergedObserved?.harnessVersion ?? null,
+        mergedObserved?.provider ?? null,
+        mergedObserved?.model ?? null,
+        mergedObserved?.effort ?? null,
+        mergedObserved?.nativeSessionId ?? null,
+        JSON.stringify(mergedSession.workspace),
+        nextRecoverable ? 1 : 0,
+        nextTurnCount,
+        nextLatestTurnId ?? null,
+        nextLatestTurnStatus ?? null,
+        mergedSession.updatedAt,
+        nextClosedAt ?? null,
+        session.sessionId,
+      );
+
+    acked.push({
+      factKind: "session",
+      factId: session.sessionId,
+      factHash: mergedFactHash,
+    });
+  }
+
+  #ingestTurnInTx(options: {
+    readonly turn: Turn;
+    readonly itemObservedTarget?: ObservedTarget;
+    readonly receivedAt: string;
+    readonly acked: HubIngestBatchAck["acked"][number][];
+    readonly conflicts: HubIngestBatchAck["conflicts"][number][];
+  }): void {
+    const { turn } = options;
+    const incomingObserved = mergeObservedTarget(
+      turn.observedTarget,
+      options.itemObservedTarget,
+    );
+    const incomingFactHash = canonicalSha256(
+      normalizeTurnForHash(turn, incomingObserved),
+    );
+    const existingRaw = this.#db
+      .prepare("SELECT * FROM hub_turns WHERE turn_id = ?")
+      .get(turn.turnId);
+
+    if (existingRaw === undefined) {
+      const existingSeqRaw = this.#db
+        .prepare(
+          "SELECT fact_hash FROM hub_turns WHERE session_id = ? AND turn_seq = ?",
+        )
+        .get(turn.sessionId, turn.turnSeq);
+      if (existingSeqRaw !== undefined) {
+        options.conflicts.push({
+          factKind: "turn",
+          factId: turn.turnId,
+          existingFactHash: reqStr(asPlainRow(existingSeqRaw), "fact_hash"),
+          incomingFactHash,
+        });
+        return;
+      }
+
+      const promptBlobHash =
+        turn.promptText !== undefined
+          ? this.#ensureInternalTextBlobInTx(
+              turn.promptText,
+              options.receivedAt,
+            )
+          : undefined;
+      const resultBlobHash =
+        turn.resultText !== undefined
+          ? this.#ensureInternalTextBlobInTx(
+              turn.resultText,
+              options.receivedAt,
+            )
+          : undefined;
+
+      this.#db
+        .prepare(
+          `INSERT INTO hub_turns (
+            turn_id, fact_hash, session_id, turn_seq, status,
+            requested_target_json, effort_selection,
+            observed_harness_version, observed_provider, observed_model,
+            observed_effort, observed_native_session_id,
+            prompt_blob_hash, result_blob_hash, error_json,
+            has_transcript_gap, started_at, ended_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          turn.turnId,
+          incomingFactHash,
+          turn.sessionId,
+          turn.turnSeq,
+          turn.status,
+          JSON.stringify(turn.requestedTarget),
+          turn.effortSelection,
+          incomingObserved?.harnessVersion ?? null,
+          incomingObserved?.provider ?? null,
+          incomingObserved?.model ?? null,
+          incomingObserved?.effort ?? null,
+          incomingObserved?.nativeSessionId ?? null,
+          promptBlobHash ?? null,
+          resultBlobHash ?? null,
+          turn.error !== undefined ? JSON.stringify(turn.error) : null,
+          turn.hasTranscriptGap ? 1 : 0,
+          turn.startedAt,
+          turn.endedAt ?? null,
+        );
+      options.acked.push({
+        factKind: "turn",
+        factId: turn.turnId,
+        factHash: incomingFactHash,
+      });
+      return;
+    }
+
+    const row = asPlainRow(existingRaw);
+    const existingFactHash = reqStr(row, "fact_hash");
+    const existingTurn = this.#projectTurn(row);
+
+    const immutableMismatch =
+      existingTurn.sessionId !== turn.sessionId ||
+      existingTurn.turnSeq !== turn.turnSeq ||
+      !executionTargetsEqual(
+        existingTurn.requestedTarget,
+        turn.requestedTarget,
+      ) ||
+      existingTurn.effortSelection !== turn.effortSelection ||
+      existingTurn.startedAt !== turn.startedAt ||
+      (existingTurn.promptText !== undefined &&
+        turn.promptText !== undefined &&
+        existingTurn.promptText !== turn.promptText);
+
+    if (immutableMismatch) {
+      options.conflicts.push({
+        factKind: "turn",
+        factId: turn.turnId,
+        existingFactHash,
+        incomingFactHash,
+      });
+      return;
+    }
+
+    const existingTerminal = isTerminalTurnStatus(existingTurn.status);
+    const incomingTerminal = isTerminalTurnStatus(turn.status);
+
+    if (existingTerminal) {
+      if (!incomingTerminal) {
+        // Late non-terminal update must never regress a settled terminal turn.
+        options.acked.push({
+          factKind: "turn",
+          factId: turn.turnId,
+          factHash: existingFactHash,
+        });
+        return;
+      }
+
+      const terminalEquivalent =
+        existingTurn.status === turn.status &&
+        (existingTurn.endedAt ?? undefined) === (turn.endedAt ?? undefined) &&
+        (existingTurn.resultText ?? undefined) ===
+          (turn.resultText ?? undefined) &&
+        canonicalJsonEqual(existingTurn.error, turn.error) &&
+        existingTurn.hasTranscriptGap === turn.hasTranscriptGap &&
+        (turn.promptText === undefined ||
+          existingTurn.promptText === turn.promptText) &&
+        observedTargetIsSubset(existingTurn.observedTarget, incomingObserved);
+
+      if (terminalEquivalent) {
+        options.acked.push({
+          factKind: "turn",
+          factId: turn.turnId,
+          factHash: existingFactHash,
+        });
+        return;
+      }
+
+      options.conflicts.push({
+        factKind: "turn",
+        factId: turn.turnId,
+        existingFactHash,
+        incomingFactHash,
+      });
+      return;
+    }
+
+    const existingRank = turnStatusRank(existingTurn.status);
+    const incomingRank = turnStatusRank(turn.status);
+    if (incomingRank < existingRank) {
+      // Late lower-rank state (e.g. running arriving after stopping/unknown) must not regress.
+      options.acked.push({
+        factKind: "turn",
+        factId: turn.turnId,
+        factHash: existingFactHash,
+      });
+      return;
+    }
+
+    const mergedObserved = mergeObservedTarget(
+      existingTurn.observedTarget,
+      incomingObserved,
+    );
+    const promptBlobHash =
+      optStr(row, "prompt_blob_hash") ??
+      (turn.promptText !== undefined
+        ? this.#ensureInternalTextBlobInTx(turn.promptText, options.receivedAt)
+        : undefined);
+    const resultBlobHash =
+      optStr(row, "result_blob_hash") ??
+      (turn.resultText !== undefined
+        ? this.#ensureInternalTextBlobInTx(turn.resultText, options.receivedAt)
+        : undefined);
+    const nextPromptText = existingTurn.promptText ?? turn.promptText;
+    const nextResultText = existingTurn.resultText ?? turn.resultText;
+    const nextError = existingTurn.error ?? turn.error;
+    const nextHasGap = existingTurn.hasTranscriptGap || turn.hasTranscriptGap;
+    const nextEndedAt = existingTurn.endedAt ?? turn.endedAt;
+
+    const mergedTurn: Turn = {
+      turnId: existingTurn.turnId,
+      sessionId: existingTurn.sessionId,
+      turnSeq: existingTurn.turnSeq,
+      status: turn.status,
+      requestedTarget: existingTurn.requestedTarget,
+      effortSelection: existingTurn.effortSelection,
+      ...(mergedObserved !== undefined
+        ? { observedTarget: mergedObserved }
+        : {}),
+      ...(nextPromptText !== undefined ? { promptText: nextPromptText } : {}),
+      ...(nextResultText !== undefined ? { resultText: nextResultText } : {}),
+      ...(nextError !== undefined ? { error: nextError } : {}),
+      hasTranscriptGap: nextHasGap,
+      startedAt: existingTurn.startedAt,
+      ...(nextEndedAt !== undefined ? { endedAt: nextEndedAt } : {}),
+    };
+    const mergedFactHash = canonicalSha256(
+      normalizeTurnForHash(mergedTurn, mergedObserved),
+    );
+
+    if (
+      canonicalSha256(
+        normalizeTurnForHash(existingTurn, existingTurn.observedTarget),
+      ) === mergedFactHash
+    ) {
+      options.acked.push({
+        factKind: "turn",
+        factId: turn.turnId,
+        factHash: existingFactHash,
+      });
+      return;
+    }
+
+    this.#db
+      .prepare(
+        `UPDATE hub_turns SET
+          fact_hash = ?,
+          status = ?,
+          observed_harness_version = ?,
+          observed_provider = ?,
+          observed_model = ?,
+          observed_effort = ?,
+          observed_native_session_id = ?,
+          prompt_blob_hash = ?,
+          result_blob_hash = ?,
+          error_json = COALESCE(error_json, ?),
+          has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
+          ended_at = COALESCE(ended_at, ?)
+         WHERE turn_id = ?`,
+      )
+      .run(
+        mergedFactHash,
+        turn.status,
+        mergedObserved?.harnessVersion ?? null,
+        mergedObserved?.provider ?? null,
+        mergedObserved?.model ?? null,
+        mergedObserved?.effort ?? null,
+        mergedObserved?.nativeSessionId ?? null,
+        promptBlobHash ?? null,
+        resultBlobHash ?? null,
+        turn.error !== undefined ? JSON.stringify(turn.error) : null,
+        nextHasGap ? 1 : 0,
+        turn.endedAt ?? null,
+        turn.turnId,
+      );
+
+    options.acked.push({
+      factKind: "turn",
+      factId: turn.turnId,
+      factHash: mergedFactHash,
+    });
+  }
+
+  #ingestToolCallInTx(
+    toolCall: ToolCall,
+    acked: HubIngestBatchAck["acked"][number][],
+    conflicts: HubIngestBatchAck["conflicts"][number][],
+  ): void {
+    const incomingFactHash = canonicalSha256(toolCall);
+    const existingRaw = this.#db
+      .prepare(
+        "SELECT * FROM hub_tool_calls WHERE session_id = ? AND tool_call_id = ?",
+      )
+      .get(toolCall.sessionId, toolCall.toolCallId);
+
+    if (existingRaw === undefined) {
+      this.#db
+        .prepare(
+          `INSERT INTO hub_tool_calls (
+            session_id, tool_call_id, fact_hash, turn_id, parent_tool_call_id,
+            tool_name, status, started_at, ended_at, duration_ms,
+            input_entry_id, output_entry_id, completeness
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          toolCall.sessionId,
+          toolCall.toolCallId,
+          incomingFactHash,
+          toolCall.turnId,
+          toolCall.parentToolCallId ?? null,
+          toolCall.toolName,
+          toolCall.status,
+          toolCall.startedAt,
+          toolCall.endedAt ?? null,
+          toolCall.durationMs ?? null,
+          toolCall.inputEntryId ?? null,
+          toolCall.outputEntryId ?? null,
+          toolCall.completeness,
+        );
+      acked.push({
+        factKind: "tool_call",
+        factId: toolCall.toolCallId,
+        factHash: incomingFactHash,
+      });
+      return;
+    }
+
+    const row = asPlainRow(existingRaw);
+    const existingFactHash = reqStr(row, "fact_hash");
+    const existing = this.#projectToolCall(row);
+
+    const immutableMismatch =
+      existing.turnId !== toolCall.turnId ||
+      existing.toolName !== toolCall.toolName ||
+      existing.startedAt !== toolCall.startedAt ||
+      (existing.parentToolCallId !== undefined &&
+        toolCall.parentToolCallId !== undefined &&
+        existing.parentToolCallId !== toolCall.parentToolCallId) ||
+      (existing.inputEntryId !== undefined &&
+        toolCall.inputEntryId !== undefined &&
+        existing.inputEntryId !== toolCall.inputEntryId) ||
+      (existing.outputEntryId !== undefined &&
+        toolCall.outputEntryId !== undefined &&
+        existing.outputEntryId !== toolCall.outputEntryId);
+
+    if (immutableMismatch) {
+      conflicts.push({
+        factKind: "tool_call",
+        factId: toolCall.toolCallId,
+        existingFactHash,
+        incomingFactHash,
+      });
+      return;
+    }
+
+    if (isTerminalToolCallStatus(existing.status)) {
+      if (!isTerminalToolCallStatus(toolCall.status)) {
+        acked.push({
+          factKind: "tool_call",
+          factId: toolCall.toolCallId,
+          factHash: existingFactHash,
+        });
+        return;
+      }
+
+      const terminalEquivalent =
+        existing.status === toolCall.status &&
+        existing.completeness === toolCall.completeness &&
+        (existing.endedAt ?? undefined) === (toolCall.endedAt ?? undefined) &&
+        (existing.durationMs ?? undefined) ===
+          (toolCall.durationMs ?? undefined) &&
+        (toolCall.parentToolCallId === undefined ||
+          existing.parentToolCallId === toolCall.parentToolCallId) &&
+        (toolCall.inputEntryId === undefined ||
+          existing.inputEntryId === toolCall.inputEntryId) &&
+        (toolCall.outputEntryId === undefined ||
+          existing.outputEntryId === toolCall.outputEntryId);
+
+      if (terminalEquivalent) {
+        acked.push({
+          factKind: "tool_call",
+          factId: toolCall.toolCallId,
+          factHash: existingFactHash,
+        });
+        return;
+      }
+
+      conflicts.push({
+        factKind: "tool_call",
+        factId: toolCall.toolCallId,
+        existingFactHash,
+        incomingFactHash,
+      });
+      return;
+    }
+
+    if (
+      toolCallStatusRank(toolCall.status) < toolCallStatusRank(existing.status)
+    ) {
+      acked.push({
+        factKind: "tool_call",
+        factId: toolCall.toolCallId,
+        factHash: existingFactHash,
+      });
+      return;
+    }
+
+    const nextParentToolCallId =
+      existing.parentToolCallId ?? toolCall.parentToolCallId;
+    const nextEndedAt = existing.endedAt ?? toolCall.endedAt;
+    const nextDurationMs = existing.durationMs ?? toolCall.durationMs;
+    const nextInputEntryId = existing.inputEntryId ?? toolCall.inputEntryId;
+    const nextOutputEntryId = existing.outputEntryId ?? toolCall.outputEntryId;
+
+    const mergedToolCall: ToolCall = {
+      toolCallId: existing.toolCallId,
+      sessionId: existing.sessionId,
+      turnId: existing.turnId,
+      ...(nextParentToolCallId !== undefined
+        ? { parentToolCallId: nextParentToolCallId }
+        : {}),
+      toolName: existing.toolName,
+      status: toolCall.status,
+      startedAt: existing.startedAt,
+      ...(nextEndedAt !== undefined ? { endedAt: nextEndedAt } : {}),
+      ...(nextDurationMs !== undefined ? { durationMs: nextDurationMs } : {}),
+      ...(nextInputEntryId !== undefined
+        ? { inputEntryId: nextInputEntryId }
+        : {}),
+      ...(nextOutputEntryId !== undefined
+        ? { outputEntryId: nextOutputEntryId }
+        : {}),
+      completeness: toolCall.completeness,
+    };
+    const mergedFactHash = canonicalSha256(mergedToolCall);
+
+    if (canonicalSha256(existing) === mergedFactHash) {
+      acked.push({
+        factKind: "tool_call",
+        factId: toolCall.toolCallId,
+        factHash: existingFactHash,
+      });
+      return;
+    }
+
+    this.#db
+      .prepare(
+        `UPDATE hub_tool_calls SET
+          fact_hash = ?,
+          parent_tool_call_id = COALESCE(parent_tool_call_id, ?),
+          status = ?,
+          ended_at = COALESCE(ended_at, ?),
+          duration_ms = COALESCE(duration_ms, ?),
+          input_entry_id = COALESCE(input_entry_id, ?),
+          output_entry_id = COALESCE(output_entry_id, ?),
+          completeness = ?
+         WHERE session_id = ? AND tool_call_id = ?`,
+      )
+      .run(
+        mergedFactHash,
+        toolCall.parentToolCallId ?? null,
+        toolCall.status,
+        toolCall.endedAt ?? null,
+        toolCall.durationMs ?? null,
+        toolCall.inputEntryId ?? null,
+        toolCall.outputEntryId ?? null,
+        toolCall.completeness,
+        toolCall.sessionId,
+        toolCall.toolCallId,
+      );
+
+    acked.push({
+      factKind: "tool_call",
+      factId: toolCall.toolCallId,
+      factHash: mergedFactHash,
+    });
+  }
+
+  #ingestTranscriptEntryInTx(options: {
+    readonly entry: TranscriptRecord;
+    readonly receivedAt: string;
+    readonly conflictedBlobHashes: ReadonlySet<string>;
+    readonly conflictedAttachmentIds: ReadonlySet<string>;
+    readonly acked: HubIngestBatchAck["acked"][number][];
+    readonly unconfirmed: HubIngestBatchAck["unconfirmed"][number][];
+    readonly conflicts: HubIngestBatchAck["conflicts"][number][];
+  }): void {
+    const { entry } = options;
+    const factHash = canonicalSha256(normalizeTranscriptRecordForHash(entry));
+
+    const existingRaw = this.#db
+      .prepare(
+        "SELECT fact_hash FROM hub_transcript_entries WHERE entry_id = ?",
+      )
+      .get(entry.entryId);
+
+    if (existingRaw !== undefined) {
+      const existingFactHash = reqStr(asPlainRow(existingRaw), "fact_hash");
+      if (existingFactHash === factHash) {
+        options.acked.push({
+          factKind: "transcript_entry",
+          factId: entry.entryId,
+          factHash,
+        });
+      } else {
+        options.conflicts.push({
+          factKind: "transcript_entry",
+          factId: entry.entryId,
+          existingFactHash,
+          incomingFactHash: factHash,
+        });
+      }
+      return;
+    }
+
+    const existingSeqRaw = this.#db
+      .prepare(
+        "SELECT entry_id, fact_hash FROM hub_transcript_entries WHERE session_id = ? AND sequence = ?",
+      )
+      .get(entry.sessionId, entry.sequence);
+    if (existingSeqRaw !== undefined) {
+      const seqRow = asPlainRow(existingSeqRaw);
+      options.conflicts.push({
+        factKind: "transcript_entry",
+        factId: entry.entryId,
+        existingFactHash: reqStr(seqRow, "fact_hash"),
+        incomingFactHash: factHash,
+      });
+      return;
+    }
+
+    let effectiveBlobHash: string | undefined;
+    if (entry.contentBlobHash !== undefined) {
+      if (
+        options.conflictedBlobHashes.has(entry.contentBlobHash) ||
+        this.#blobExists(entry.contentBlobHash) === undefined
+      ) {
+        options.unconfirmed.push({
+          factKind: "transcript_entry",
+          factId: entry.entryId,
+          reason: "MISSING_BLOB_OR_ATTACHMENT",
+        });
+        return;
+      }
+      effectiveBlobHash = entry.contentBlobHash;
+    } else if (entry.contentText !== undefined) {
+      effectiveBlobHash = this.#ensureInternalTextBlobInTx(
+        entry.contentText,
+        options.receivedAt,
+      );
+    } else if (
+      entry.byteLength > 0 &&
+      entry.kind !== "gap" &&
+      entry.attachment === undefined
+    ) {
+      options.unconfirmed.push({
+        factKind: "transcript_entry",
+        factId: entry.entryId,
+        reason: "MISSING_BLOB_OR_ATTACHMENT",
+      });
+      return;
+    }
+
+    if (entry.attachment !== undefined) {
+      if (entry.attachment.delivery === "inline_bytes") {
+        if (
+          options.conflictedAttachmentIds.has(entry.attachment.attachmentId)
+        ) {
+          options.unconfirmed.push({
+            factKind: "transcript_entry",
+            factId: entry.entryId,
+            reason: "MISSING_BLOB_OR_ATTACHMENT",
+          });
+          return;
+        }
+        const attRaw = this.#db
+          .prepare(
+            "SELECT blob_hash FROM hub_attachments WHERE attachment_id = ?",
+          )
+          .get(entry.attachment.attachmentId);
+        const attBlobHash =
+          attRaw !== undefined
+            ? optStr(asPlainRow(attRaw), "blob_hash")
+            : undefined;
+        if (
+          attRaw === undefined ||
+          attBlobHash === undefined ||
+          this.#blobExists(attBlobHash) === undefined
+        ) {
+          options.unconfirmed.push({
+            factKind: "transcript_entry",
+            factId: entry.entryId,
+            reason: "MISSING_BLOB_OR_ATTACHMENT",
+          });
+          return;
+        }
+        if (effectiveBlobHash === undefined) {
+          effectiveBlobHash = attBlobHash;
+        }
+      } else {
+        const attRaw = this.#db
+          .prepare(
+            "SELECT attachment_id FROM hub_attachments WHERE attachment_id = ?",
+          )
+          .get(entry.attachment.attachmentId);
+        if (
+          attRaw === undefined &&
+          entry.attachment.externalUri === undefined
+        ) {
+          options.unconfirmed.push({
+            factKind: "transcript_entry",
+            factId: entry.entryId,
+            reason: "MISSING_BLOB_OR_ATTACHMENT",
+          });
+          return;
+        }
+      }
+    }
+
+    const extraFields = extractUnknownExtraFields(entry);
+
+    this.#db
+      .prepare(
+        `INSERT INTO hub_transcript_entries (
+          entry_id, fact_hash, session_id, sequence, turn_id, observed_at,
+          source, harness, harness_version, kind, native_type, native_item_id,
+          tool_call_id, parent_tool_call_id, role, content_blob_hash,
+          effective_blob_hash, replaces_entry_ids_json, byte_length,
+          completeness, omitted_bytes, summary, attachment_id, attachment_json,
+          native_payload_json, extra_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.entryId,
+        factHash,
+        entry.sessionId,
+        entry.sequence,
+        entry.turnId ?? null,
+        entry.observedAt,
+        entry.source,
+        entry.harness ?? null,
+        entry.harnessVersion ?? null,
+        entry.kind,
+        entry.nativeType ?? null,
+        entry.nativeItemId ?? null,
+        entry.toolCallId ?? null,
+        entry.parentToolCallId ?? null,
+        entry.role,
+        entry.contentBlobHash ?? null,
+        effectiveBlobHash ?? null,
+        entry.replacesEquivalentEntryIds !== undefined
+          ? JSON.stringify(entry.replacesEquivalentEntryIds)
+          : null,
+        entry.byteLength,
+        entry.completeness,
+        entry.omittedBytes ?? null,
+        entry.summary ?? null,
+        entry.attachment?.attachmentId ?? null,
+        entry.attachment !== undefined
+          ? JSON.stringify(entry.attachment)
+          : null,
+        entry.nativePayload !== undefined
+          ? JSON.stringify(entry.nativePayload)
+          : null,
+        extraFields !== undefined ? JSON.stringify(extraFields) : null,
+      );
+
+    options.acked.push({
+      factKind: "transcript_entry",
+      factId: entry.entryId,
+      factHash,
+    });
+  }
+
+  #ingestMilestoneInTx(
+    milestone: MilestoneEvent,
+    acked: HubIngestBatchAck["acked"][number][],
+    conflicts: HubIngestBatchAck["conflicts"][number][],
+  ): void {
+    const factHash = canonicalSha256(milestone);
+    const existingRaw = this.#db
+      .prepare("SELECT fact_hash FROM hub_milestones WHERE milestone_id = ?")
+      .get(milestone.milestoneId);
+
+    if (existingRaw !== undefined) {
+      const existingFactHash = reqStr(asPlainRow(existingRaw), "fact_hash");
+      if (existingFactHash === factHash) {
+        acked.push({
+          factKind: "milestone",
+          factId: milestone.milestoneId,
+          factHash,
+        });
+      } else {
+        conflicts.push({
+          factKind: "milestone",
+          factId: milestone.milestoneId,
+          existingFactHash,
+          incomingFactHash: factHash,
+        });
+      }
+      return;
+    }
+
+    const existingSeqRaw = this.#db
+      .prepare(
+        "SELECT fact_hash FROM hub_milestones WHERE session_id = ? AND sequence = ?",
+      )
+      .get(milestone.sessionId, milestone.sequence);
+    if (existingSeqRaw !== undefined) {
+      conflicts.push({
+        factKind: "milestone",
+        factId: milestone.milestoneId,
+        existingFactHash: reqStr(asPlainRow(existingSeqRaw), "fact_hash"),
+        incomingFactHash: factHash,
+      });
+      return;
+    }
+
+    this.#db
+      .prepare(
+        `INSERT INTO hub_milestones (
+          milestone_id, fact_hash, session_id, sequence, turn_id, kind,
+          observed_at, summary, byte_length, duration_ms, completeness,
+          turn_status, tool_call_id, tool_name, error_code
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        milestone.milestoneId,
+        factHash,
+        milestone.sessionId,
+        milestone.sequence,
+        milestone.turnId ?? null,
+        milestone.kind,
+        milestone.observedAt,
+        milestone.summary,
+        milestone.byteLength ?? null,
+        milestone.durationMs ?? null,
+        milestone.completeness ?? null,
+        milestone.turnStatus ?? null,
+        milestone.toolCallId ?? null,
+        milestone.toolName ?? null,
+        milestone.errorCode ?? null,
+      );
+
+    acked.push({
+      factKind: "milestone",
+      factId: milestone.milestoneId,
+      factHash,
+    });
+  }
+
+  #ingestUsageLedgerInTx(
+    entry: UsageLedgerEntry,
+    acked: HubIngestBatchAck["acked"][number][],
+    conflicts: HubIngestBatchAck["conflicts"][number][],
+  ): void {
+    const factHash = canonicalSha256(entry);
+    const existingRaw = this.#db
+      .prepare("SELECT fact_hash FROM hub_usage_ledger WHERE ledger_id = ?")
+      .get(entry.ledgerId);
+
+    if (existingRaw !== undefined) {
+      const existingFactHash = reqStr(asPlainRow(existingRaw), "fact_hash");
+      if (existingFactHash === factHash) {
+        acked.push({
+          factKind: "usage_ledger",
+          factId: entry.ledgerId,
+          factHash,
+        });
+      } else {
+        conflicts.push({
+          factKind: "usage_ledger",
+          factId: entry.ledgerId,
+          existingFactHash,
+          incomingFactHash: factHash,
+        });
+      }
+      return;
+    }
+
+    this.#db
+      .prepare(
+        `INSERT INTO hub_usage_ledger (
+          ledger_id, fact_hash, node_id, session_id, turn_id, harness,
+          harness_version, provider, model, native_step_id, observed_at,
+          observed_at_ms, tokens_json, usage_incomplete, cost_json,
+          quota_snapshot_id, native_usage_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.ledgerId,
+        factHash,
+        entry.nodeId,
+        entry.sessionId,
+        entry.turnId,
+        entry.harness,
+        entry.harnessVersion ?? null,
+        entry.provider ?? null,
+        entry.model ?? null,
+        entry.nativeStepId ?? null,
+        entry.observedAt,
+        Date.parse(entry.observedAt),
+        entry.tokens !== undefined ? JSON.stringify(entry.tokens) : null,
+        entry.usageIncomplete === undefined
+          ? null
+          : entry.usageIncomplete
+            ? 1
+            : 0,
+        entry.cost !== undefined ? JSON.stringify(entry.cost) : null,
+        entry.quotaSnapshotId ?? null,
+        entry.nativeUsage !== undefined
+          ? JSON.stringify(entry.nativeUsage)
+          : null,
+      );
+
+    acked.push({
+      factKind: "usage_ledger",
+      factId: entry.ledgerId,
+      factHash,
+    });
+  }
+
+  getDiagnostics(): HubDiagnostics {
+    const dbBytes =
+      safeStatSize(this.#dbPath) + safeStatSize(`${this.#dbPath}-wal`);
+    const blobStats = asPlainRow(
+      this.#db
+        .prepare(
+          `SELECT
+            COALESCE(SUM(raw_byte_length), 0) AS raw_bytes,
+            COALESCE(SUM(stored_byte_length), 0) AS compressed_bytes
+           FROM hub_blobs`,
+        )
+        .get(),
+    );
+    const attStats = asPlainRow(
+      this.#db
+        .prepare(
+          `SELECT COALESCE(SUM(byte_length), 0) AS att_bytes
+           FROM hub_attachments
+           WHERE delivery = 'inline_bytes'`,
+        )
+        .get(),
+    );
+    const sessionsCount = reqNum(
+      asPlainRow(
+        this.#db.prepare("SELECT COUNT(*) AS cnt FROM hub_sessions").get(),
+      ),
+      "cnt",
+    );
+    const turnsCount = reqNum(
+      asPlainRow(
+        this.#db.prepare("SELECT COUNT(*) AS cnt FROM hub_turns").get(),
+      ),
+      "cnt",
+    );
+    const transcriptEntriesCount = reqNum(
+      asPlainRow(
+        this.#db
+          .prepare("SELECT COUNT(*) AS cnt FROM hub_transcript_entries")
+          .get(),
+      ),
+      "cnt",
+    );
+    const transcriptGapsCount = reqNum(
+      asPlainRow(
+        this.#db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM hub_transcript_entries
+             WHERE kind = 'gap' OR completeness = 'missing_gap'`,
+          )
+          .get(),
+      ),
+      "cnt",
+    );
+    const usageLedgerCount = reqNum(
+      asPlainRow(
+        this.#db.prepare("SELECT COUNT(*) AS cnt FROM hub_usage_ledger").get(),
+      ),
+      "cnt",
+    );
+
+    const nodeRows = this.#db
+      .prepare("SELECT * FROM hub_nodes ORDER BY node_id ASC")
+      .all()
+      .map(asPlainRow);
+
+    const nodes: HubNodeDiagnosticsSnapshot[] = nodeRows.map((row) => {
+      const diagnosticsObservedAt = optStr(row, "diagnostics_observed_at");
+      const catalogObservedAt = optStr(row, "catalog_observed_at");
+      const diagnostics = parseJsonWithSchema(
+        optStr(row, "diagnostics_json"),
+        daemonDiagnosticsSchema,
+      );
+      return {
+        nodeId: reqStr(row, "node_id"),
+        lastHeartbeatAt: reqStr(row, "last_heartbeat_at"),
+        ...(diagnosticsObservedAt !== undefined
+          ? { diagnosticsObservedAt }
+          : {}),
+        ...(catalogObservedAt !== undefined ? { catalogObservedAt } : {}),
+        ...(diagnostics !== undefined ? { diagnostics } : {}),
+      };
+    });
+
+    return {
+      observedAt: nowIso(),
+      storage: {
+        dbBytes,
+        blobBytes: reqNum(blobStats, "raw_bytes"),
+        compressedBlobBytes: reqNum(blobStats, "compressed_bytes"),
+        attachmentBytes: reqNum(attStats, "att_bytes"),
+        sessionsCount,
+        turnsCount,
+        transcriptEntriesCount,
+        transcriptGapsCount,
+        usageLedgerCount,
+      },
+      nodes,
+    };
+  }
+
+  getNodeDetail(nodeId: string): HubNodeDetailResponse | undefined {
+    const nodeRaw = this.#db
+      .prepare("SELECT * FROM hub_nodes WHERE node_id = ?")
+      .get(nodeId);
+    const sessionRows = this.#db
+      .prepare(
+        "SELECT * FROM hub_sessions WHERE node_id = ? ORDER BY created_at DESC, session_id ASC",
+      )
+      .all(nodeId)
+      .map(asPlainRow);
+
+    if (nodeRaw === undefined && sessionRows.length === 0) {
+      return undefined;
+    }
+
+    const nodeRow = nodeRaw !== undefined ? asPlainRow(nodeRaw) : undefined;
+    const diagnosticsObservedAt =
+      nodeRow !== undefined
+        ? optStr(nodeRow, "diagnostics_observed_at")
+        : undefined;
+    const catalogObservedAt =
+      nodeRow !== undefined
+        ? optStr(nodeRow, "catalog_observed_at")
+        : undefined;
+    const diagnostics: DaemonDiagnostics | undefined =
+      nodeRow !== undefined
+        ? parseJsonWithSchema(
+            optStr(nodeRow, "diagnostics_json"),
+            daemonDiagnosticsSchema,
+          )
+        : undefined;
+    const catalog: RawCatalog | undefined =
+      nodeRow !== undefined
+        ? parseJsonWithSchema(optStr(nodeRow, "catalog_json"), rawCatalogSchema)
+        : undefined;
+
+    const sessions = sessionRows.map((row) => this.#projectSession(row));
+    const quotaSnapshots = this.#getLatestQuotaSnapshotsForNode(nodeId);
+    const lastHeartbeatAt =
+      nodeRow !== undefined
+        ? reqStr(nodeRow, "last_heartbeat_at")
+        : (sessions[0]?.updatedAt ?? nowIso());
+
+    return {
+      nodeId,
+      lastHeartbeatAt,
+      ...(diagnosticsObservedAt !== undefined ? { diagnosticsObservedAt } : {}),
+      ...(catalogObservedAt !== undefined ? { catalogObservedAt } : {}),
+      ...(diagnostics !== undefined ? { diagnostics } : {}),
+      ...(catalog !== undefined ? { catalog } : {}),
+      quotaSnapshots,
+      sessions,
+      sessionsCount: sessions.length,
+    };
+  }
+
+  getSessionDetail(
+    sessionId: string,
+    slice?: { readonly cursor?: number; readonly limit?: number },
+  ): HubSessionDetailResponse | undefined {
+    const rawSession = this.#db
+      .prepare("SELECT * FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    const session = this.#projectSession(asPlainRow(rawSession));
+    const turns = this.#db
+      .prepare(
+        "SELECT * FROM hub_turns WHERE session_id = ? ORDER BY turn_seq ASC",
+      )
+      .all(sessionId)
+      .map((row) => this.#projectTurn(asPlainRow(row)));
+    const latestTurn = turns.at(-1);
+    const toolCalls = this.#db
+      .prepare(
+        "SELECT * FROM hub_tool_calls WHERE session_id = ? ORDER BY started_at ASC, tool_call_id ASC",
+      )
+      .all(sessionId)
+      .map((row) => this.#projectToolCall(asPlainRow(row)));
+
+    const entrySlice = this.#readTranscriptIndexSlice({
+      whereSql: "session_id = ?",
+      params: [sessionId],
+      cursor: slice?.cursor,
+      limit: slice?.limit,
+    });
+    const transcriptGapsCount = reqNum(
+      asPlainRow(
+        this.#db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM hub_transcript_entries
+             WHERE session_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')`,
+          )
+          .get(sessionId),
+      ),
+      "cnt",
+    );
+    const milestones = this.#db
+      .prepare(
+        "SELECT * FROM hub_milestones WHERE session_id = ? ORDER BY sequence ASC",
+      )
+      .all(sessionId)
+      .map((row) => this.#projectMilestone(asPlainRow(row)));
+    const usageLedger = this.#db
+      .prepare(
+        "SELECT * FROM hub_usage_ledger WHERE session_id = ? ORDER BY observed_at_ms ASC, ledger_id ASC",
+      )
+      .all(sessionId)
+      .map((row) => this.#projectUsageLedger(asPlainRow(row)));
+
+    return {
+      session,
+      turns,
+      ...(latestTurn !== undefined ? { latestTurn } : {}),
+      toolCalls,
+      transcriptEntries: entrySlice.items,
+      transcriptEntriesTotalCount: entrySlice.totalCount,
+      ...(entrySlice.nextCursor !== undefined
+        ? { nextTranscriptCursor: entrySlice.nextCursor }
+        : {}),
+      transcriptGapsCount,
+      milestones,
+      usageLedger,
+    };
+  }
+
+  getTurnDetail(
+    turnId: string,
+    slice?: { readonly cursor?: number; readonly limit?: number },
+  ): HubTurnDetailResponse | undefined {
+    const rawTurn = this.#db
+      .prepare("SELECT * FROM hub_turns WHERE turn_id = ?")
+      .get(turnId);
+    if (rawTurn === undefined) {
+      return undefined;
+    }
+    const turn = this.#projectTurn(asPlainRow(rawTurn));
+    const rawSession = this.#db
+      .prepare("SELECT * FROM hub_sessions WHERE session_id = ?")
+      .get(turn.sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    const session = this.#projectSession(asPlainRow(rawSession));
+    const toolCalls = this.#db
+      .prepare(
+        `SELECT * FROM hub_tool_calls
+         WHERE session_id = ? AND turn_id = ?
+         ORDER BY started_at ASC, tool_call_id ASC`,
+      )
+      .all(session.sessionId, turnId)
+      .map((row) => this.#projectToolCall(asPlainRow(row)));
+
+    const entrySlice = this.#readTranscriptIndexSlice({
+      whereSql: "session_id = ? AND turn_id = ?",
+      params: [session.sessionId, turnId],
+      cursor: slice?.cursor,
+      limit: slice?.limit,
+    });
+    const transcriptGapsCount = reqNum(
+      asPlainRow(
+        this.#db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM hub_transcript_entries
+             WHERE session_id = ? AND turn_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')`,
+          )
+          .get(session.sessionId, turnId),
+      ),
+      "cnt",
+    );
+    const milestones = this.#db
+      .prepare(
+        `SELECT * FROM hub_milestones
+         WHERE session_id = ? AND turn_id = ?
+         ORDER BY sequence ASC`,
+      )
+      .all(session.sessionId, turnId)
+      .map((row) => this.#projectMilestone(asPlainRow(row)));
+    const usageLedger = this.#db
+      .prepare(
+        `SELECT * FROM hub_usage_ledger
+         WHERE session_id = ? AND turn_id = ?
+         ORDER BY observed_at_ms ASC, ledger_id ASC`,
+      )
+      .all(session.sessionId, turnId)
+      .map((row) => this.#projectUsageLedger(asPlainRow(row)));
+
+    return {
+      session,
+      turn,
+      toolCalls,
+      transcriptEntries: entrySlice.items,
+      transcriptEntriesTotalCount: entrySlice.totalCount,
+      ...(entrySlice.nextCursor !== undefined
+        ? { nextTranscriptCursor: entrySlice.nextCursor }
+        : {}),
+      transcriptGapsCount,
+      milestones,
+      usageLedger,
+    };
+  }
+
+  getTranscriptRecord(entryId: string): TranscriptRecord | undefined {
+    const raw = this.#db
+      .prepare("SELECT * FROM hub_transcript_entries WHERE entry_id = ?")
+      .get(entryId);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    const index = this.#projectTranscriptEntryIndex(row);
+    const effectiveBlobHash = optStr(row, "effective_blob_hash");
+    let contentText: string | undefined;
+    if (effectiveBlobHash !== undefined) {
+      if (index.kind !== "attachment") {
+        contentText = this.#readBlobText(effectiveBlobHash);
+      } else {
+        const blob = this.#readBlobBytes(effectiveBlobHash);
+        if (blob !== undefined && blob.encoding === "utf8") {
+          contentText = Buffer.from(blob.bytes).toString("utf8");
+        }
+      }
+    }
+    const nativePayload = parseJsonUnknown(optStr(row, "native_payload_json"));
+    const extras = parseJsonWithSchema(
+      optStr(row, "extra_json"),
+      extraRecordSchema,
+    );
+
+    return {
+      ...extras,
+      ...index,
+      ...(contentText !== undefined ? { contentText } : {}),
+      ...(nativePayload !== undefined ? { nativePayload } : {}),
+    };
+  }
+
+  getAttachmentContent(attachmentId: string):
+    | {
+        readonly attachment: TranscriptAttachmentRef;
+        readonly bytes?: Uint8Array;
+      }
+    | undefined {
+    const raw = this.#db
+      .prepare("SELECT * FROM hub_attachments WHERE attachment_id = ?")
+      .get(attachmentId);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    const attachment = this.#projectAttachmentRow(row);
+    const blob = this.#readBlobBytes(optStr(row, "blob_hash"));
+    return {
+      attachment,
+      ...(blob !== undefined ? { bytes: blob.bytes } : {}),
+    };
+  }
+
+  #readTranscriptIndexSlice(options: {
+    readonly whereSql: string;
+    readonly params: readonly SQLInputValue[];
+    readonly cursor: number | undefined;
+    readonly limit: number | undefined;
+  }): {
+    readonly items: TranscriptEntryIndex[];
+    readonly totalCount: number;
+    readonly nextCursor?: string;
+  } {
+    const totalCount = reqNum(
+      asPlainRow(
+        this.#db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM hub_transcript_entries WHERE ${options.whereSql}`,
+          )
+          .get(...options.params),
+      ),
+      "cnt",
+    );
+
+    const cursorClause =
+      options.cursor !== undefined ? " AND sequence > ?" : "";
+    const limitClause = options.limit !== undefined ? " LIMIT ?" : "";
+    const queryParams: SQLInputValue[] = [...options.params];
+    if (options.cursor !== undefined) {
+      queryParams.push(options.cursor);
+    }
+    if (options.limit !== undefined) {
+      queryParams.push(options.limit + 1);
+    }
+
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM hub_transcript_entries
+         WHERE ${options.whereSql}${cursorClause}
+         ORDER BY sequence ASC${limitClause}`,
+      )
+      .all(...queryParams)
+      .map(asPlainRow);
+
+    let hasMore = false;
+    let sliceRows = rows;
+    if (options.limit !== undefined && rows.length > options.limit) {
+      hasMore = true;
+      sliceRows = rows.slice(0, options.limit);
+    }
+
+    const items = sliceRows.map((row) =>
+      this.#projectTranscriptEntryIndex(row),
+    );
+    const nextCursor =
+      hasMore && items.length > 0 ? String(items.at(-1)!.sequence) : undefined;
+
+    return {
+      items,
+      totalCount,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
+  }
+
+  #getLatestQuotaSnapshotsForNode(nodeId: string): QuotaSnapshot[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM hub_quota_snapshots
+         WHERE node_id = ?
+         ORDER BY observed_at_ms DESC, snapshot_id DESC`,
+      )
+      .all(nodeId)
+      .map(asPlainRow);
+
+    const latestByHarness = new Map<string, QuotaSnapshot>();
+    for (const row of rows) {
+      const harness = reqStr(row, "harness");
+      if (latestByHarness.has(harness)) {
+        continue;
+      }
+      const authError = optStr(row, "auth_error");
+      const rateLimitError = optStr(row, "rate_limit_error");
+      const windows =
+        parseJsonWithSchema(
+          optStr(row, "windows_json"),
+          quotaWindowsArraySchema,
+        ) ?? [];
+      latestByHarness.set(harness, {
+        snapshotId: reqStr(row, "snapshot_id"),
+        nodeId: reqStr(row, "node_id"),
+        harness,
+        observedAt: reqStr(row, "observed_at"),
+        ...(authError !== undefined ? { authError } : {}),
+        ...(rateLimitError !== undefined ? { rateLimitError } : {}),
+        windows,
+      });
+    }
+
+    return [...latestByHarness.values()].toSorted((a, b) =>
+      a.harness.localeCompare(b.harness),
+    );
+  }
+
+  #projectObservedTarget(row: SqlRow): ObservedTarget | undefined {
+    const harnessVersion = optStr(row, "observed_harness_version");
+    const provider = optStr(row, "observed_provider");
+    const model = optStr(row, "observed_model");
+    const effort = optStr(row, "observed_effort");
+    const nativeSessionId = optStr(row, "observed_native_session_id");
+    if (
+      harnessVersion === undefined &&
+      provider === undefined &&
+      model === undefined &&
+      effort === undefined &&
+      nativeSessionId === undefined
+    ) {
+      return undefined;
+    }
+    return {
+      ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+      ...(provider !== undefined ? { provider } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+      ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+    };
+  }
+
+  #projectSessionRowWithoutTurns(row: SqlRow): AgentSession {
+    const sessionId = reqStr(row, "session_id");
+    const lifecycle: AgentSessionLifecycle = agentSessionLifecycleSchema.parse(
+      reqStr(row, "lifecycle"),
+    );
+    const reportedTurnCount = reqNum(row, "reported_turn_count");
+    const latestTurnId = optStr(row, "reported_latest_turn_id");
+    const latestTurnStatusRaw = optStr(row, "reported_latest_turn_status");
+    const latestTurnStatus =
+      latestTurnStatusRaw !== undefined
+        ? turnStatusSchema.parse(latestTurnStatusRaw)
+        : undefined;
+    const effort = optStr(row, "effort");
+    const observedTarget = this.#projectObservedTarget(row);
+    const workspace = parseJsonWithSchema(
+      reqStr(row, "workspace_json"),
+      workspaceSchema,
+    )!;
+    const archiveHubUrl = optStr(row, "archive_hub_url");
+    const closedAt = optStr(row, "closed_at");
+
+    return {
+      sessionId,
+      nodeId: reqStr(row, "node_id"),
+      lifecycle,
+      summaryStatus: deriveAgentSessionSummary(lifecycle, latestTurnStatus),
+      executionTarget: {
+        harness: reqStr(row, "harness"),
+        model: reqStr(row, "model"),
+        ...(effort !== undefined ? { effort } : {}),
+      },
+      effortSelection: effortSelectionSchema.parse(
+        reqStr(row, "effort_selection"),
+      ),
+      ...(observedTarget !== undefined ? { observedTarget } : {}),
+      workspace,
+      archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
+      ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+      nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
+      turnCount: reportedTurnCount,
+      ...(latestTurnId !== undefined ? { latestTurnId } : {}),
+      ...(latestTurnStatus !== undefined ? { latestTurnStatus } : {}),
+      createdAt: reqStr(row, "created_at"),
+      updatedAt: reqStr(row, "updated_at"),
+      ...(closedAt !== undefined ? { closedAt } : {}),
+    };
+  }
+
+  #projectSession(row: SqlRow): AgentSession {
+    const sessionId = reqStr(row, "session_id");
+    const lifecycle: AgentSessionLifecycle = agentSessionLifecycleSchema.parse(
+      reqStr(row, "lifecycle"),
+    );
+
+    const turnRows = this.#db
+      .prepare(
+        "SELECT turn_id, status FROM hub_turns WHERE session_id = ? ORDER BY turn_seq DESC",
+      )
+      .all(sessionId)
+      .map(asPlainRow);
+
+    const reportedTurnCount = reqNum(row, "reported_turn_count");
+    const turnCount =
+      turnRows.length > 0
+        ? Math.max(turnRows.length, reportedTurnCount)
+        : reportedTurnCount;
+
+    const latestTurnRow = turnRows[0];
+    const latestTurnId =
+      latestTurnRow !== undefined
+        ? reqStr(latestTurnRow, "turn_id")
+        : optStr(row, "reported_latest_turn_id");
+    const latestTurnStatusRaw =
+      latestTurnRow !== undefined
+        ? reqStr(latestTurnRow, "status")
+        : optStr(row, "reported_latest_turn_status");
+    const latestTurnStatus =
+      latestTurnStatusRaw !== undefined
+        ? turnStatusSchema.parse(latestTurnStatusRaw)
+        : undefined;
+
+    const effort = optStr(row, "effort");
+    const observedTarget = this.#projectObservedTarget(row);
+    const workspace = parseJsonWithSchema(
+      reqStr(row, "workspace_json"),
+      workspaceSchema,
+    )!;
+    const archiveHubUrl = optStr(row, "archive_hub_url");
+    const closedAt = optStr(row, "closed_at");
+
+    return {
+      sessionId,
+      nodeId: reqStr(row, "node_id"),
+      lifecycle,
+      summaryStatus: deriveAgentSessionSummary(lifecycle, latestTurnStatus),
+      executionTarget: {
+        harness: reqStr(row, "harness"),
+        model: reqStr(row, "model"),
+        ...(effort !== undefined ? { effort } : {}),
+      },
+      effortSelection: effortSelectionSchema.parse(
+        reqStr(row, "effort_selection"),
+      ),
+      ...(observedTarget !== undefined ? { observedTarget } : {}),
+      workspace,
+      archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
+      ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+      nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
+      turnCount,
+      ...(latestTurnId !== undefined ? { latestTurnId } : {}),
+      ...(latestTurnStatus !== undefined ? { latestTurnStatus } : {}),
+      createdAt: reqStr(row, "created_at"),
+      updatedAt: reqStr(row, "updated_at"),
+      ...(closedAt !== undefined ? { closedAt } : {}),
+    };
+  }
+
+  #projectTurn(row: SqlRow): Turn {
+    const requestedTarget = parseJsonWithSchema(
+      reqStr(row, "requested_target_json"),
+      executionTargetSchema,
+    )!;
+    const observedTarget = this.#projectObservedTarget(row);
+    const promptText = this.#readBlobText(optStr(row, "prompt_blob_hash"));
+    const resultText = this.#readBlobText(optStr(row, "result_blob_hash"));
+    const error = parseJsonWithSchema(
+      optStr(row, "error_json"),
+      turnErrorSchema,
+    );
+    const endedAt = optStr(row, "ended_at");
+
+    return {
+      turnId: reqStr(row, "turn_id"),
+      sessionId: reqStr(row, "session_id"),
+      turnSeq: reqNum(row, "turn_seq"),
+      status: turnStatusSchema.parse(reqStr(row, "status")),
+      requestedTarget,
+      effortSelection: effortSelectionSchema.parse(
+        reqStr(row, "effort_selection"),
+      ),
+      ...(observedTarget !== undefined ? { observedTarget } : {}),
+      ...(promptText !== undefined ? { promptText } : {}),
+      ...(resultText !== undefined ? { resultText } : {}),
+      ...(error !== undefined ? { error } : {}),
+      hasTranscriptGap: reqBool(row, "has_transcript_gap"),
+      startedAt: reqStr(row, "started_at"),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+    };
+  }
+
+  #projectToolCall(row: SqlRow): ToolCall {
+    const parentToolCallId = optStr(row, "parent_tool_call_id");
+    const endedAt = optStr(row, "ended_at");
+    const durationMs = optNum(row, "duration_ms");
+    const inputEntryId = optStr(row, "input_entry_id");
+    const outputEntryId = optStr(row, "output_entry_id");
+
+    return {
+      toolCallId: reqStr(row, "tool_call_id"),
+      sessionId: reqStr(row, "session_id"),
+      turnId: reqStr(row, "turn_id"),
+      ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
+      toolName: reqStr(row, "tool_name"),
+      status: toolCallStatusSchema.parse(reqStr(row, "status")),
+      startedAt: reqStr(row, "started_at"),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(inputEntryId !== undefined ? { inputEntryId } : {}),
+      ...(outputEntryId !== undefined ? { outputEntryId } : {}),
+      completeness: transcriptCompletenessSchema.parse(
+        reqStr(row, "completeness"),
+      ),
+    };
+  }
+
+  #projectAttachmentRow(row: SqlRow): TranscriptAttachmentRef {
+    const delivery =
+      reqStr(row, "delivery") === "inline_bytes"
+        ? "inline_bytes"
+        : "external_reference";
+    const mediaType = optStr(row, "media_type");
+    const originalName = optStr(row, "original_name");
+    const byteLength = optNum(row, "byte_length");
+    const sha256 = optStr(row, "sha256");
+    const relativeExportPath = optStr(row, "relative_export_path");
+    const externalUri = optStr(row, "external_uri");
+
+    return {
+      attachmentId: reqStr(row, "attachment_id"),
+      delivery,
+      ...(mediaType !== undefined ? { mediaType } : {}),
+      ...(originalName !== undefined ? { originalName } : {}),
+      ...(byteLength !== undefined ? { byteLength } : {}),
+      ...(sha256 !== undefined ? { sha256 } : {}),
+      ...(relativeExportPath !== undefined ? { relativeExportPath } : {}),
+      ...(externalUri !== undefined ? { externalUri } : {}),
+    };
+  }
+
+  #projectTranscriptEntryIndex(row: SqlRow): TranscriptEntryIndex {
+    const turnId = optStr(row, "turn_id");
+    const harness = optStr(row, "harness");
+    const harnessVersion = optStr(row, "harness_version");
+    const nativeType = optStr(row, "native_type");
+    const nativeItemId = optStr(row, "native_item_id");
+    const toolCallId = optStr(row, "tool_call_id");
+    const parentToolCallId = optStr(row, "parent_tool_call_id");
+    const contentBlobHash = optStr(row, "content_blob_hash");
+    const replacesEquivalentEntryIds = parseJsonWithSchema(
+      optStr(row, "replaces_entry_ids_json"),
+      stringArraySchema,
+    );
+    const omittedBytes = optNum(row, "omitted_bytes");
+    const summary = optStr(row, "summary");
+
+    let attachment: TranscriptAttachmentRef | undefined;
+    const attachmentId = optStr(row, "attachment_id");
+    if (attachmentId !== undefined) {
+      const attRaw = this.#db
+        .prepare("SELECT * FROM hub_attachments WHERE attachment_id = ?")
+        .get(attachmentId);
+      if (attRaw !== undefined) {
+        attachment = this.#projectAttachmentRow(asPlainRow(attRaw));
+      } else {
+        attachment = parseJsonWithSchema(
+          optStr(row, "attachment_json"),
+          transcriptAttachmentRefSchema,
+        );
+      }
+    }
+
+    return {
+      entryId: reqStr(row, "entry_id"),
+      sessionId: reqStr(row, "session_id"),
+      sequence: reqNum(row, "sequence"),
+      ...(turnId !== undefined ? { turnId } : {}),
+      observedAt: reqStr(row, "observed_at"),
+      source: reqStr(row, "source") === "star" ? "star" : "harness",
+      ...(harness !== undefined ? { harness } : {}),
+      ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+      kind: transcriptEntryKindSchema.parse(reqStr(row, "kind")),
+      ...(nativeType !== undefined ? { nativeType } : {}),
+      ...(nativeItemId !== undefined ? { nativeItemId } : {}),
+      ...(toolCallId !== undefined ? { toolCallId } : {}),
+      ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
+      role: transcriptEntryRoleSchema.parse(reqStr(row, "role")),
+      ...(contentBlobHash !== undefined ? { contentBlobHash } : {}),
+      ...(replacesEquivalentEntryIds !== undefined
+        ? { replacesEquivalentEntryIds: [...replacesEquivalentEntryIds] }
+        : {}),
+      byteLength: reqNum(row, "byte_length"),
+      completeness: transcriptCompletenessSchema.parse(
+        reqStr(row, "completeness"),
+      ),
+      ...(omittedBytes !== undefined ? { omittedBytes } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+      ...(attachment !== undefined ? { attachment } : {}),
+    };
+  }
+
+  #projectMilestone(row: SqlRow): MilestoneEvent {
+    const turnId = optStr(row, "turn_id");
+    const byteLength = optNum(row, "byte_length");
+    const durationMs = optNum(row, "duration_ms");
+    const completenessRaw = optStr(row, "completeness");
+    const turnStatusRaw = optStr(row, "turn_status");
+    const toolCallId = optStr(row, "tool_call_id");
+    const toolName = optStr(row, "tool_name");
+    const errorCode = optStr(row, "error_code");
+
+    return {
+      milestoneId: reqStr(row, "milestone_id"),
+      sessionId: reqStr(row, "session_id"),
+      sequence: reqNum(row, "sequence"),
+      ...(turnId !== undefined ? { turnId } : {}),
+      kind: milestoneKindSchema.parse(reqStr(row, "kind")),
+      observedAt: reqStr(row, "observed_at"),
+      summary: reqStr(row, "summary"),
+      ...(byteLength !== undefined ? { byteLength } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(completenessRaw !== undefined
+        ? { completeness: transcriptCompletenessSchema.parse(completenessRaw) }
+        : {}),
+      ...(turnStatusRaw !== undefined
+        ? { turnStatus: turnStatusSchema.parse(turnStatusRaw) }
+        : {}),
+      ...(toolCallId !== undefined ? { toolCallId } : {}),
+      ...(toolName !== undefined ? { toolName } : {}),
+      ...(errorCode !== undefined ? { errorCode } : {}),
+    };
+  }
+
+  #projectUsageLedger(row: SqlRow): UsageLedgerEntry {
+    const harnessVersion = optStr(row, "harness_version");
+    const provider = optStr(row, "provider");
+    const model = optStr(row, "model");
+    const nativeStepId = optStr(row, "native_step_id");
+    const tokens = parseJsonWithSchema(
+      optStr(row, "tokens_json"),
+      tokenUsageSchema,
+    );
+    const usageIncomplete = optBool(row, "usage_incomplete");
+    const cost = parseJsonWithSchema(optStr(row, "cost_json"), usageCostSchema);
+    const quotaSnapshotId = optStr(row, "quota_snapshot_id");
+    const nativeUsage = parseJsonUnknown(optStr(row, "native_usage_json"));
+
+    return {
+      ledgerId: reqStr(row, "ledger_id"),
+      nodeId: reqStr(row, "node_id"),
+      sessionId: reqStr(row, "session_id"),
+      turnId: reqStr(row, "turn_id"),
+      harness: reqStr(row, "harness"),
+      ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+      ...(provider !== undefined ? { provider } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(nativeStepId !== undefined ? { nativeStepId } : {}),
+      observedAt: reqStr(row, "observed_at"),
+      ...(tokens !== undefined ? { tokens } : {}),
+      ...(usageIncomplete !== undefined ? { usageIncomplete } : {}),
+      ...(cost !== undefined ? { cost } : {}),
+      ...(quotaSnapshotId !== undefined ? { quotaSnapshotId } : {}),
+      ...(nativeUsage !== undefined ? { nativeUsage } : {}),
+    };
+  }
+}

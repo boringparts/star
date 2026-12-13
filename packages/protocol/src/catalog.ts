@@ -17,7 +17,7 @@ export const harnessHealthStatusSchema = z.enum([
 ]);
 export type HarnessHealthStatus = z.output<typeof harnessHealthStatusSchema>;
 
-export const harnessHealthSchema = z.object({
+export const harnessHealthSchema = z.strictObject({
   harness: harnessSchema,
   status: harnessHealthStatusSchema,
   version: z.string().min(1).optional(),
@@ -27,7 +27,7 @@ export const harnessHealthSchema = z.object({
 });
 export type HarnessHealth = z.output<typeof harnessHealthSchema>;
 
-export const catalogModelSchema = z.object({
+export const catalogModelSchema = z.strictObject({
   harness: harnessSchema,
   model: modelSchema,
   provider: providerSchema.optional(),
@@ -39,7 +39,7 @@ export const catalogModelSchema = z.object({
 });
 export type CatalogModel = z.output<typeof catalogModelSchema>;
 
-export const rawCatalogSchema = z.object({
+export const rawCatalogSchema = z.strictObject({
   nodeId: nodeIdSchema,
   observedAt: isoTimestampSchema,
   harnesses: z.array(harnessHealthSchema),

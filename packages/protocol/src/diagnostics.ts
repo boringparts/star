@@ -11,6 +11,11 @@ export const healthzResponseSchema = z.object({
 });
 export type HealthzResponse = z.output<typeof healthzResponseSchema>;
 
+export const hubHealthzResponseSchema = z.object({
+  status: z.literal("ok"),
+});
+export type HubHealthzResponse = z.output<typeof hubHealthzResponseSchema>;
+
 export const managedWorkerProcessSchema = z.object({
   pid: z.number().int().positive(),
   harness: harnessSchema,
@@ -56,6 +61,8 @@ export type DaemonDiagnostics = z.output<typeof daemonDiagnosticsSchema>;
 export const hubNodeDiagnosticsSnapshotSchema = z.object({
   nodeId: nodeIdSchema,
   lastHeartbeatAt: isoTimestampSchema,
+  diagnosticsObservedAt: isoTimestampSchema.optional(),
+  catalogObservedAt: isoTimestampSchema.optional(),
   diagnostics: daemonDiagnosticsSchema.optional(),
 });
 export type HubNodeDiagnosticsSnapshot = z.output<
@@ -67,11 +74,13 @@ export const hubDiagnosticsSchema = z.object({
   storage: z.object({
     dbBytes: z.number().int().nonnegative(),
     blobBytes: z.number().int().nonnegative(),
+    compressedBlobBytes: z.number().int().nonnegative().optional(),
     attachmentBytes: z.number().int().nonnegative(),
     sessionsCount: z.number().int().nonnegative(),
     turnsCount: z.number().int().nonnegative(),
     transcriptEntriesCount: z.number().int().nonnegative(),
     transcriptGapsCount: z.number().int().nonnegative(),
+    usageLedgerCount: z.number().int().nonnegative().optional(),
   }),
   nodes: z.array(hubNodeDiagnosticsSnapshotSchema),
 });

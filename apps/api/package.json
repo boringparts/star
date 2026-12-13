@@ -6,15 +6,11 @@
     "dist"
   ],
   "type": "module",
-  "imports": {
-    "#/*": {
-      "source": "./src/*.ts",
-      "types": "./src/*.ts",
-      "default": "./dist/*.js"
-    }
-  },
   "exports": {
-    "./server": "./dist/server.js"
+    "./server": "./dist/server.js",
+    "./rpc": {
+      "types": "./dist/rpc.d.ts"
+    }
   },
   "scripts": {
     "format:check": "oxfmt --list-different .",
@@ -22,15 +18,16 @@
     "lint": "oxlint --quiet --format=unix .",
     "lint:fix": "oxlint --format=unix . --fix",
     "typecheck": "tsc -p tsconfig.json --noEmit --pretty false",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist node_modules/.tmp/tsconfig.build.tsbuildinfo && tsc -p tsconfig.build.json --pretty false",
     "dev": "node --conditions=source --watch src/server.ts",
     "start": "node dist/server.js",
-    "test": "node --conditions=source --test --test-reporter=spec 'test/**/*.test.ts'"
+    "test": "node --conditions=source --test --test-timeout=60000 --test-reporter=spec 'test/**/*.test.ts'"
   },
   "dependencies": {
     "@hono/node-server": "catalog:",
     "@star/protocol": "workspace:*",
-    "hono": "catalog:"
+    "hono": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@star/tooling-config": "workspace:*",
