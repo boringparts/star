@@ -64,6 +64,8 @@ const journey: CliJourney = {
 
     const stateDir = path.join(context.workDir, ".star-state");
     mkdirSync(stateDir, { recursive: true });
+    const codexHome = path.join(context.workDir, ".codex-home");
+    mkdirSync(codexHome, { recursive: true });
     const sockDir = mkdtempSync(path.join(tmpdir(), "se2e-"));
     const socketPath = path.join(sockDir, "d.sock");
     const fakeConfigPath = path.join(context.workDir, "fake-config.json");
@@ -123,6 +125,13 @@ const journey: CliJourney = {
       sockDir,
       daemonPid: undefined,
       env: {
+        CODEX_HOME: codexHome,
+        STAR_CODEX_DISABLE_FEATURES: JSON.stringify([
+          "daemon_auto_start",
+          "in_app_updates",
+          "remote_plugin",
+          "plugins",
+        ]),
         STAR_STATE_DIR: stateDir,
         STAR_SOCKET_PATH: socketPath,
         STAR_NODE_NAME: "e2e-node",

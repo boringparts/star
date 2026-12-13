@@ -1,20 +1,12 @@
 import { execFile } from "node:child_process";
-import { statSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
-const execFileAsync = promisify(execFile);
+import { resolveExistingDirectory } from "../shared/paths.ts";
 
-/** Validates that `cwd` exists on disk and is a directory. */
-export function resolveExistingDirectory(cwd: string): string | undefined {
-  const resolved = path.resolve(cwd);
-  try {
-    const stat = statSync(resolved);
-    return stat.isDirectory() ? resolved : undefined;
-  } catch {
-    return undefined;
-  }
-}
+export { resolveExistingDirectory };
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Resolves the owning main Git repository root using `--git-common-dir` so that

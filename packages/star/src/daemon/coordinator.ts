@@ -11,6 +11,7 @@ import type {
   InvokeResponse,
   MilestoneEvent,
   ObservedTarget,
+  QuotaResponse,
   RawCatalog,
   SessionDetailResponse,
   SessionLedgerResponse,
@@ -26,10 +27,11 @@ import type {
 } from "@star/protocol";
 import { isTerminalTurnStatus } from "@star/protocol";
 
+import { CodexAdapter } from "../adapters/codex-adapter.ts";
 import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
-import { probeCatalog } from "../adapters/probe.ts";
-import type { HarnessStreamEvent } from "../adapters/types.ts";
+import { probeCatalog, probeSingleHarness } from "../adapters/probe.ts";
+import type { HarnessAdapter, HarnessStreamEvent } from "../adapters/types.ts";
 import { StarStorage } from "../storage/sqlite.ts";
 import {
   resolveExistingDirectory,
@@ -106,7 +108,7 @@ export class DaemonCoordinator {
   readonly #storage: StarStorage;
   readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
   readonly #pool: StdioWorkerPool;
-  readonly #fakeAdapter: FakeHarnessAdapter | undefined;
+  readonly #adapters = new Map<string, HarnessAdapter>();
   readonly #startedAt: string;
   readonly #tracingEnabled: boolean;
   readonly #traceEvents: {
@@ -118,6 +120,7 @@ export class DaemonCoordinator {
   readonly #milestoneListeners = new Map<string, Set<MilestoneListener>>();
   readonly #turnWaiters = new Map<string, Set<() => void>>();
   readonly #pendingInterruptTurnIds = new Set<string>();
+  readonly #inflightTurnPromises = new Set<Promise<void>>();
 
   #cachedCatalog: RawCatalog | undefined;
 
@@ -135,15 +138,25 @@ export class DaemonCoordinator {
     this.#phaseTimingsMs.dbInitMs = options.dbInitMs;
     this.#pool = new StdioWorkerPool();
 
+    this.#adapters.set(
+      "codex",
+      new CodexAdapter({
+        daemonEnv: options.daemonEnv,
+        pool: this.#pool,
+      }),
+    );
+
     const fakeSpec = options.daemonEnv.STAR_TEST_FAKE_HARNESS?.trim();
-    this.#fakeAdapter =
-      fakeSpec !== undefined && fakeSpec.length > 0
-        ? new FakeHarnessAdapter({
-            scriptOrCommand: fakeSpec,
-            daemonEnv: options.daemonEnv,
-            pool: this.#pool,
-          })
-        : undefined;
+    if (fakeSpec !== undefined && fakeSpec.length > 0) {
+      this.#adapters.set(
+        "fake",
+        new FakeHarnessAdapter({
+          scriptOrCommand: fakeSpec,
+          daemonEnv: options.daemonEnv,
+          pool: this.#pool,
+        }),
+      );
+    }
   }
 
   get nodeId(): string {
@@ -203,9 +216,7 @@ export class DaemonCoordinator {
       nodeId: this.#storage.nodeId,
       cwd: resolvedCwd,
       daemonEnv: this.#daemonEnv,
-      ...(this.#fakeAdapter !== undefined
-        ? { fakeAdapter: this.#fakeAdapter }
-        : {}),
+      adapters: this.#adapters,
     });
     this.#phaseTimingsMs.lastCatalogProbeMs = Number(
       (performance.now() - start).toFixed(2),
@@ -261,6 +272,30 @@ export class DaemonCoordinator {
     });
     const ok = !diagnostics.storage.capacityBlocked;
     return { ok, diagnostics };
+  }
+
+  async getQuota(options: {
+    readonly refresh: boolean;
+  }): Promise<QuotaResponse> {
+    if (options.refresh) {
+      const results = await Promise.all(
+        [...this.#adapters.values()].map(async (adapter) =>
+          adapter.probeQuota !== undefined
+            ? await adapter.probeQuota()
+            : undefined,
+        ),
+      );
+      for (const snapshot of results) {
+        if (snapshot !== undefined) {
+          this.#storage.saveQuotaSnapshot(snapshot);
+        }
+      }
+    }
+    return {
+      nodeId: this.#storage.nodeId,
+      observedAt: new Date().toISOString(),
+      snapshots: [...this.#storage.getLatestQuotaSnapshots()],
+    };
   }
 
   async invoke(input: InvokeRequest): Promise<InvokeOutcome> {
@@ -353,10 +388,14 @@ export class DaemonCoordinator {
       }
     }
 
-    // Validate execution target strictly without fallback or downgrade.
-    const catalog = await this.getModels({ cwd: effectiveCwd, refresh: true });
-    const health = catalog.harnesses.find((h) => h.harness === input.harness);
-    if (health === undefined) {
+    // Validate execution target strictly for the requested harness without fallback or downgrade.
+    const probeOutcome = await probeSingleHarness({
+      harness: input.harness,
+      cwd: effectiveCwd,
+      daemonEnv: this.#daemonEnv,
+      adapters: this.#adapters,
+    });
+    if (probeOutcome === undefined) {
       return {
         ok: false,
         error: {
@@ -368,6 +407,7 @@ export class DaemonCoordinator {
         },
       };
     }
+    const { health } = probeOutcome;
     if (health.status !== "ready") {
       const code =
         health.status === "not_found"
@@ -391,7 +431,7 @@ export class DaemonCoordinator {
       };
     }
 
-    const modelEntry = catalog.models.find(
+    const modelEntry = probeOutcome.models.find(
       (m) =>
         m.harness === input.harness && m.model === input.model && m.enabled,
     );
@@ -507,10 +547,7 @@ export class DaemonCoordinator {
   }
 
   #dispatchTurnAsync(session: AgentSession, turn: Turn, prompt: string): void {
-    const adapter =
-      session.executionTarget.harness === "fake"
-        ? this.#fakeAdapter
-        : undefined;
+    const adapter = this.#adapters.get(session.executionTarget.harness);
     if (adapter === undefined) {
       const settled = this.#storage.settleTurn({
         turnId: turn.turnId,
@@ -534,12 +571,14 @@ export class DaemonCoordinator {
     const turnRuntime: {
       observedTarget: ObservedTarget | undefined;
       workerHarnessVersion: string | undefined;
+      latestQuotaSnapshotId: string | undefined;
     } = {
       observedTarget: session.observedTarget,
       workerHarnessVersion: undefined,
+      latestQuotaSnapshotId: undefined,
     };
 
-    void adapter
+    const promise = adapter
       .runTurn(
         {
           sessionId: session.sessionId,
@@ -632,7 +671,11 @@ export class DaemonCoordinator {
           this.#emitMilestone(settled.milestone);
         }
         this.#notifyTurnWaiters(turn.turnId);
+      })
+      .finally(() => {
+        this.#inflightTurnPromises.delete(promise);
       });
+    this.#inflightTurnPromises.add(promise);
   }
 
   #handleHarnessEvent(
@@ -644,10 +687,17 @@ export class DaemonCoordinator {
     turnRuntime: {
       observedTarget: ObservedTarget | undefined;
       workerHarnessVersion: string | undefined;
+      latestQuotaSnapshotId: string | undefined;
     },
   ): void {
     if (event.kind === "trace") {
       this.#recordTrace(event.phase, event.detail);
+      return;
+    }
+
+    if (event.kind === "quota_snapshot") {
+      const saved = this.#storage.saveQuotaSnapshot(event.snapshot);
+      turnRuntime.latestQuotaSnapshotId = saved.snapshotId;
       return;
     }
 
@@ -665,6 +715,19 @@ export class DaemonCoordinator {
         "observed_target",
         event.observedTarget.model ?? event.observedTarget.harnessVersion,
       );
+      const modelDiverged =
+        event.observedTarget.model !== undefined &&
+        event.observedTarget.model !== session.executionTarget.model;
+      const effortDiverged =
+        session.executionTarget.effort !== undefined &&
+        event.observedTarget.effort !== undefined &&
+        event.observedTarget.effort !== session.executionTarget.effort;
+      if (modelDiverged || effortDiverged) {
+        this.#recordTrace(
+          "target_divergence",
+          `requested=${session.executionTarget.model}/${session.executionTarget.effort ?? "default"} observed=${event.observedTarget.model ?? "unset"}/${event.observedTarget.effort ?? "unset"}`,
+        );
+      }
       return;
     }
 
@@ -693,6 +756,9 @@ export class DaemonCoordinator {
           ? { usageIncomplete: event.usageIncomplete }
           : {}),
         ...(event.cost !== undefined ? { cost: event.cost } : {}),
+        ...(turnRuntime.latestQuotaSnapshotId !== undefined
+          ? { quotaSnapshotId: turnRuntime.latestQuotaSnapshotId }
+          : {}),
         ...(event.nativeUsage !== undefined
           ? { nativeUsage: event.nativeUsage }
           : {}),
@@ -711,18 +777,41 @@ export class DaemonCoordinator {
     if (event.kind === "tool_call") {
       const nowMs = Date.now();
       const observedAt = event.observedAt ?? new Date().toISOString();
+      const isEndStatus =
+        event.status === "completed" ||
+        event.status === "failed" ||
+        event.status === "interrupted";
+
       const appendToolPayloadEntry = (
         payload: unknown,
         phase: "input" | "output",
       ): string | undefined => {
-        const text = JSON.stringify(payload);
+        const text =
+          phase === "output" && event.outputText !== undefined
+            ? event.outputText
+            : JSON.stringify(payload);
         if (text === undefined) {
           return undefined;
         }
+        const role =
+          phase === "output" &&
+          event.outputText !== undefined &&
+          event.nativeItemId !== undefined &&
+          isEndStatus
+            ? "final"
+            : "standalone";
         const summary =
-          phase === "input" && event.outputPayload !== undefined
+          phase === "input" &&
+          (event.outputPayload !== undefined || event.outputText !== undefined)
             ? `${event.toolName} input`
             : event.summary;
+        const entryCompleteness =
+          phase === "input" &&
+          (event.outputPayload !== undefined || event.outputText !== undefined)
+            ? "complete"
+            : event.completeness;
+        const entryOmittedBytes =
+          phase === "output" ? event.omittedBytes : undefined;
         return this.#storage.appendTranscriptEntry({
           sessionId: session.sessionId,
           turnId: turn.turnId,
@@ -733,13 +822,22 @@ export class DaemonCoordinator {
             ? { harnessVersion: resolvedHarnessVersion }
             : {}),
           kind: "tool_call",
+          ...(event.nativeType !== undefined
+            ? { nativeType: event.nativeType }
+            : {}),
+          ...(event.nativeItemId !== undefined
+            ? { nativeItemId: event.nativeItemId }
+            : {}),
           toolCallId: event.toolCallId,
           ...(event.parentToolCallId !== undefined
             ? { parentToolCallId: event.parentToolCallId }
             : {}),
-          role: "standalone",
+          role,
           contentText: text,
-          completeness: event.completeness,
+          completeness: entryCompleteness,
+          ...(entryOmittedBytes !== undefined
+            ? { omittedBytes: entryOmittedBytes }
+            : {}),
           ...(summary !== undefined ? { summary } : {}),
           ...(event.nativePayload !== undefined
             ? { nativePayload: event.nativePayload }
@@ -756,8 +854,11 @@ export class DaemonCoordinator {
       }
 
       const outputEntryId =
-        event.outputPayload !== undefined
-          ? appendToolPayloadEntry(event.outputPayload, "output")
+        event.outputPayload !== undefined || event.outputText !== undefined
+          ? appendToolPayloadEntry(
+              event.outputPayload ?? event.outputText,
+              "output",
+            )
           : undefined;
 
       if (event.status === "started") {
@@ -766,17 +867,9 @@ export class DaemonCoordinator {
       const startMs = toolStartedAt.get(event.toolCallId);
       const durationMs =
         event.durationMs ??
-        (startMs !== undefined &&
-        (event.status === "completed" ||
-          event.status === "failed" ||
-          event.status === "interrupted")
+        (startMs !== undefined && isEndStatus
           ? Math.max(0, nowMs - startMs)
           : undefined);
-
-      const isEndStatus =
-        event.status === "completed" ||
-        event.status === "failed" ||
-        event.status === "interrupted";
 
       this.#storage.upsertToolCall({
         sessionId: session.sessionId,
@@ -808,9 +901,11 @@ export class DaemonCoordinator {
         this.#emitMilestone(milestone);
       } else if (isEndStatus) {
         const outputLen =
-          event.outputPayload !== undefined
-            ? Buffer.byteLength(JSON.stringify(event.outputPayload), "utf8")
-            : undefined;
+          event.outputText !== undefined
+            ? Buffer.byteLength(event.outputText, "utf8")
+            : event.outputPayload !== undefined
+              ? Buffer.byteLength(JSON.stringify(event.outputPayload), "utf8")
+              : undefined;
         const milestone = this.#storage.appendMilestone({
           sessionId: session.sessionId,
           turnId: turn.turnId,
@@ -1187,8 +1282,9 @@ export class DaemonCoordinator {
     }
 
     const worker = this.#pool.findWorkerForActiveTurn(turnId);
-    if (worker !== undefined && this.#fakeAdapter !== undefined) {
-      await this.#fakeAdapter.interruptTurn(worker, turnId);
+    const adapter = this.#adapters.get(before.requestedTarget.harness);
+    if (worker !== undefined && adapter !== undefined) {
+      await adapter.interruptTurn(worker, turnId);
     }
 
     const latest = this.#storage.getTurn(turnId) ?? updated;
@@ -1287,6 +1383,9 @@ export class DaemonCoordinator {
     }
     this.#turnWaiters.clear();
     await this.#pool.shutdownAll();
+    if (this.#inflightTurnPromises.size > 0) {
+      await Promise.allSettled(this.#inflightTurnPromises);
+    }
     this.#storage.close();
   }
 }

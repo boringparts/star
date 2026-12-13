@@ -8,6 +8,12 @@ export type JsonRpcNotification = {
   readonly params: unknown;
 };
 
+export type JsonRpcServerRequest = {
+  readonly id: string | number;
+  readonly method: string;
+  readonly params: unknown;
+};
+
 export type JsonRpcSpawnOptions = {
   readonly command: string;
   readonly args: readonly string[];
@@ -60,6 +66,9 @@ export class JsonRpcStdioClient {
   readonly #notificationListeners = new Set<
     (notification: JsonRpcNotification) => void
   >();
+  #serverRequestHandler:
+    | ((request: JsonRpcServerRequest) => unknown)
+    | undefined;
   readonly #exitListeners = new Set<
     (info: {
       readonly code: number | null;
@@ -89,6 +98,10 @@ export class JsonRpcStdioClient {
       process.platform !== "win32" && this.#child.pid !== undefined
         ? this.#child.pid
         : undefined;
+
+    this.#child.stdin.on("error", () => {
+      // Closed/broken stdin pipes are reported through child exit or request write callbacks.
+    });
 
     this.#child.stderr.setEncoding("utf8");
     this.#child.stderr.on("data", (chunk: string) => {
@@ -159,6 +172,17 @@ export class JsonRpcStdioClient {
     };
   }
 
+  onServerRequest(
+    handler: (request: JsonRpcServerRequest) => unknown,
+  ): () => void {
+    this.#serverRequestHandler = handler;
+    return () => {
+      if (this.#serverRequestHandler === handler) {
+        this.#serverRequestHandler = undefined;
+      }
+    };
+  }
+
   onExit(
     listener: (info: {
       readonly code: number | null;
@@ -192,9 +216,22 @@ export class JsonRpcStdioClient {
 
     const id = this.#nextId;
     this.#nextId += 1;
-    const payload = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
+    const envelope =
+      params === undefined
+        ? { jsonrpc: "2.0", id, method }
+        : { jsonrpc: "2.0", id, method, params };
+    const payload = `${JSON.stringify(envelope)}\n`;
 
     return await new Promise<unknown>((resolve, reject) => {
+      const rejectWriteFailure = (message: string): void => {
+        const pending = this.#pending.get(id);
+        if (pending !== undefined) {
+          clearTimeout(pending.timer);
+          this.#pending.delete(id);
+          pending.reject(new JsonRpcProtocolError("PROCESS_EXITED", message));
+        }
+      };
+
       const timer = setTimeout(() => {
         this.#pending.delete(id);
         reject(
@@ -211,27 +248,57 @@ export class JsonRpcStdioClient {
         timer,
       });
 
-      this.#child.stdin.write(payload, (error) => {
-        if (error !== undefined && error !== null) {
-          const pending = this.#pending.get(id);
-          if (pending !== undefined) {
-            clearTimeout(pending.timer);
-            this.#pending.delete(id);
-            pending.reject(
-              new JsonRpcProtocolError("PROCESS_EXITED", error.message),
-            );
+      try {
+        this.#child.stdin.write(payload, (error) => {
+          if (error !== undefined && error !== null) {
+            rejectWriteFailure(error.message);
           }
-        }
-      });
+        });
+      } catch (error) {
+        rejectWriteFailure(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     });
   }
 
-  notify(method: string, params: unknown): void {
+  notify(method: string, params?: unknown): void {
     if (this.#closed || this.#spawnError !== undefined) {
       return;
     }
-    const payload = `${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`;
-    this.#child.stdin.write(payload);
+    const envelope =
+      params === undefined
+        ? { jsonrpc: "2.0", method }
+        : { jsonrpc: "2.0", method, params };
+    const payload = `${JSON.stringify(envelope)}\n`;
+    try {
+      this.#child.stdin.write(payload);
+    } catch {
+      // Ignore broken-pipe writes; exit handler settles active calls.
+    }
+  }
+
+  #writeServerReply(
+    id: string | number,
+    reply:
+      | { readonly ok: true; readonly result: unknown }
+      | { readonly ok: false; readonly code: number; readonly message: string },
+  ): void {
+    if (this.#closed || this.#spawnError !== undefined) {
+      return;
+    }
+    const body = reply.ok
+      ? { jsonrpc: "2.0", id, result: reply.result ?? null }
+      : {
+          jsonrpc: "2.0",
+          id,
+          error: { code: reply.code, message: reply.message },
+        };
+    try {
+      this.#child.stdin.write(`${JSON.stringify(body)}\n`);
+    } catch {
+      // Ignore broken-pipe writes on terminating children.
+    }
   }
 
   async terminate(): Promise<void> {
@@ -316,7 +383,39 @@ export class JsonRpcStdioClient {
       if (!isObjectRecord(message)) {
         continue;
       }
-      if (typeof message.id === "number") {
+      if (
+        typeof message.method === "string" &&
+        (typeof message.id === "number" || typeof message.id === "string")
+      ) {
+        const requestId = message.id;
+        const handler = this.#serverRequestHandler;
+        if (handler === undefined) {
+          this.#writeServerReply(requestId, {
+            ok: false,
+            code: -32601,
+            message: `Unsupported server request '${message.method}' in headless client.`,
+          });
+        } else {
+          void Promise.resolve(
+            handler({
+              id: requestId,
+              method: message.method,
+              params: message.params,
+            }),
+          ).then(
+            (result) => {
+              this.#writeServerReply(requestId, { ok: true, result });
+            },
+            (error: unknown) => {
+              this.#writeServerReply(requestId, {
+                ok: false,
+                code: -32000,
+                message: error instanceof Error ? error.message : String(error),
+              });
+            },
+          );
+        }
+      } else if (typeof message.id === "number") {
         const pending = this.#pending.get(message.id);
         if (pending === undefined) {
           continue;
@@ -361,7 +460,7 @@ export type PooledWorker = {
   readonly client: JsonRpcStdioClient;
   readonly openSessionIds: Set<string>;
   readonly nativeSessionIds: Map<string, string>;
-  activeTurnId: string | undefined;
+  readonly activeTurnIds: Set<string>;
   idleSince: string | undefined;
 };
 
@@ -371,10 +470,32 @@ export type PooledWorker = {
  */
 export class StdioWorkerPool {
   readonly #workers: PooledWorker[] = [];
+  readonly #latestWorkerIdBySession = new Map<string, string>();
   #hits = 0;
   #misses = 0;
   #evictions = 0;
   #workerSeq = 0;
+
+  #invalidateOtherWorkersForSession(
+    sessionId: string,
+    activeWorker: PooledWorker,
+  ): void {
+    for (const other of this.#workers) {
+      if (other === activeWorker) {
+        continue;
+      }
+      other.nativeSessionIds.delete(sessionId);
+      other.openSessionIds.delete(sessionId);
+    }
+  }
+
+  #clearLatestWorkerReferences(workerId: string): void {
+    for (const [sessionId, mappedWorkerId] of this.#latestWorkerIdBySession) {
+      if (mappedWorkerId === workerId) {
+        this.#latestWorkerIdBySession.delete(sessionId);
+      }
+    }
+  }
 
   get stats(): {
     readonly hits: number;
@@ -391,7 +512,7 @@ export class StdioWorkerPool {
         pid: worker.client.pid,
         harness: worker.harness,
         activeSessions: worker.openSessionIds.size,
-        ...(worker.idleSince !== undefined && worker.activeTurnId === undefined
+        ...(worker.idleSince !== undefined && worker.activeTurnIds.size === 0
           ? { idleSince: worker.idleSince }
           : {}),
       });
@@ -408,23 +529,43 @@ export class StdioWorkerPool {
     readonly harness: string;
     readonly sessionId: string;
     readonly turnId: string;
+    readonly allowMultiplexIfSessionOwned?: boolean | undefined;
     readonly spawnWorker: () => Promise<{
       readonly client: JsonRpcStdioClient;
       readonly harnessVersion?: string;
     }>;
   }): Promise<{ readonly worker: PooledWorker; readonly cacheHit: boolean }> {
-    const existing = this.#workers.find(
-      (candidate) =>
-        candidate.harness === options.harness &&
-        candidate.client.isAlive &&
-        candidate.activeTurnId === undefined,
+    const preferredWorkerId = this.#latestWorkerIdBySession.get(
+      options.sessionId,
     );
+    const preferred =
+      preferredWorkerId !== undefined
+        ? this.#workers.find(
+            (candidate) =>
+              candidate.workerId === preferredWorkerId &&
+              candidate.harness === options.harness &&
+              candidate.client.isAlive &&
+              (candidate.activeTurnIds.size === 0 ||
+                (options.allowMultiplexIfSessionOwned === true &&
+                  candidate.nativeSessionIds.has(options.sessionId))),
+          )
+        : undefined;
+    const existing =
+      preferred ??
+      this.#workers.find(
+        (candidate) =>
+          candidate.harness === options.harness &&
+          candidate.client.isAlive &&
+          candidate.activeTurnIds.size === 0,
+      );
 
     if (existing !== undefined) {
       this.#hits += 1;
-      existing.activeTurnId = options.turnId;
+      existing.activeTurnIds.add(options.turnId);
       existing.idleSince = undefined;
       existing.openSessionIds.add(options.sessionId);
+      this.#latestWorkerIdBySession.set(options.sessionId, existing.workerId);
+      this.#invalidateOtherWorkersForSession(options.sessionId, existing);
       return { worker: existing, cacheHit: true };
     }
 
@@ -440,14 +581,17 @@ export class StdioWorkerPool {
       client: spawned.client,
       openSessionIds: new Set([options.sessionId]),
       nativeSessionIds: new Map(),
-      activeTurnId: options.turnId,
+      activeTurnIds: new Set([options.turnId]),
       idleSince: undefined,
     };
     this.#workers.push(worker);
+    this.#latestWorkerIdBySession.set(options.sessionId, worker.workerId);
+    this.#invalidateOtherWorkersForSession(options.sessionId, worker);
 
     spawned.client.onExit(() => {
+      this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
-      if (idx !== -1 && worker.activeTurnId === undefined) {
+      if (idx !== -1 && worker.activeTurnIds.size === 0) {
         this.#workers.splice(idx, 1);
       }
     });
@@ -456,11 +600,12 @@ export class StdioWorkerPool {
   }
 
   finishTurn(worker: PooledWorker, turnId: string): void {
-    if (worker.activeTurnId === turnId) {
-      worker.activeTurnId = undefined;
+    worker.activeTurnIds.delete(turnId);
+    if (worker.activeTurnIds.size === 0) {
       worker.idleSince = new Date().toISOString();
     }
     if (!worker.client.isAlive) {
+      this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
       if (idx !== -1) {
         this.#workers.splice(idx, 1);
@@ -470,18 +615,19 @@ export class StdioWorkerPool {
 
   findWorkerForActiveTurn(turnId: string): PooledWorker | undefined {
     return this.#workers.find(
-      (worker) => worker.activeTurnId === turnId && worker.client.isAlive,
+      (worker) => worker.activeTurnIds.has(turnId) && worker.client.isAlive,
     );
   }
 
   async releaseSession(sessionId: string): Promise<void> {
+    this.#latestWorkerIdBySession.delete(sessionId);
     const toTerminate: PooledWorker[] = [];
     for (const worker of this.#workers) {
       if (worker.openSessionIds.delete(sessionId)) {
         worker.nativeSessionIds.delete(sessionId);
         if (
           worker.openSessionIds.size === 0 &&
-          worker.activeTurnId === undefined
+          worker.activeTurnIds.size === 0
         ) {
           toTerminate.push(worker);
         }
@@ -489,6 +635,7 @@ export class StdioWorkerPool {
     }
 
     for (const worker of toTerminate) {
+      this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
       if (idx !== -1) {
         this.#workers.splice(idx, 1);
@@ -500,9 +647,10 @@ export class StdioWorkerPool {
   async evictIdleWorkers(): Promise<number> {
     const idle = this.#workers.filter(
       (worker) =>
-        worker.activeTurnId === undefined && worker.openSessionIds.size === 0,
+        worker.activeTurnIds.size === 0 && worker.openSessionIds.size === 0,
     );
     for (const worker of idle) {
+      this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
       if (idx !== -1) {
         this.#workers.splice(idx, 1);
@@ -514,6 +662,7 @@ export class StdioWorkerPool {
   }
 
   async shutdownAll(): Promise<void> {
+    this.#latestWorkerIdBySession.clear();
     const all = this.#workers.splice(0, this.#workers.length);
     await Promise.all(all.map((worker) => worker.client.terminate()));
   }

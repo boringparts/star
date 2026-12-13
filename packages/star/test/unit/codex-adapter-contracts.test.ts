@@ -1,0 +1,779 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+
+import { z } from "zod";
+
+import { CodexAdapter } from "../../src/adapters/codex-adapter.ts";
+import { StdioWorkerPool } from "../../src/adapters/jsonrpc-stdio.ts";
+import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
+import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
+import { withPackageTempDir } from "../support/codex-test-env.ts";
+
+function writeMockCodexBinary(binDir: string, scriptBody: string): string {
+  const binPath = path.join(binDir, "codex");
+  writeFileSync(
+    binPath,
+    `#!${process.execPath} --disable-warning=ExperimentalWarning\n${scriptBody}`,
+    "utf8",
+  );
+  chmodSync(binPath, 0o755);
+  return binPath;
+}
+
+const statefulMockCodexScript = `
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { createInterface } from "node:readline";
+
+const codexHome = process.env.CODEX_HOME;
+const rolloutsDir = path.join(codexHome, "rollouts");
+mkdirSync(rolloutsDir, { recursive: true });
+
+let threadSeq = 0;
+let turnSeq = 0;
+const loadedThreads = new Map();
+
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function rpcError(id, code, message) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+function rolloutPath(tid) {
+  return path.join(rolloutsDir, tid + ".json");
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome });
+    return;
+  }
+  if (msg.method === "initialized") {
+    return;
+  }
+  if (msg.method === "account/read") {
+    reply(msg.id, { account: null, requiresOpenaiAuth: false });
+    return;
+  }
+  if (msg.method === "config/read") {
+    reply(msg.id, { config: { model_provider: "mock" }, origins: {} });
+    return;
+  }
+  if (msg.method === "model/list") {
+    reply(msg.id, {
+      data: [{
+        id: "m1",
+        model: "mock-model",
+        displayName: "Mock Model",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+        defaultReasoningEffort: "low",
+      }],
+      nextCursor: null,
+    });
+    return;
+  }
+  if (msg.method === "account/rateLimits/read") {
+    reply(msg.id, {
+      rateLimits: {
+        limitId: "codex",
+        planType: "plus",
+        primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1797200000 },
+        secondary: null,
+      },
+    });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    threadSeq += 1;
+    const tid = "thr_mock_" + String(process.pid) + "_" + String(threadSeq);
+    const history = [];
+    loadedThreads.set(tid, history);
+    writeFileSync(rolloutPath(tid), JSON.stringify(history), "utf8");
+    reply(msg.id, {
+      thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: null,
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+    return;
+  }
+  if (msg.method === "thread/resume") {
+    const tid = msg.params.threadId;
+    const history = existsSync(rolloutPath(tid))
+      ? JSON.parse(readFileSync(rolloutPath(tid), "utf8"))
+      : [];
+    history.push("RESUMED@" + String(process.pid));
+    loadedThreads.set(tid, history);
+    reply(msg.id, {
+      thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: null,
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const tid = msg.params.threadId;
+    const prompt = msg.params.input?.[0]?.text ?? "";
+    if (prompt === "fail-rpc") {
+      rpcError(msg.id, -32602, "Simulated invalid turn/start");
+      return;
+    }
+    turnSeq += 1;
+    const turnId = "trn_mock_" + String(process.pid) + "_" + String(turnSeq);
+    reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+
+    const runScenario = async () => {
+      notify("turn/started", {
+        threadId: tid,
+        turn: { id: turnId, items: [], status: "inProgress" },
+      });
+
+      if (prompt.startsWith("wait-file:")) {
+        const filePath = prompt.slice("wait-file:".length);
+        while (!existsSync(filePath)) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      }
+
+      if (prompt === "reroute-and-settings") {
+        notify("thread/settings/updated", {
+          threadId: tid,
+          threadSettings: {
+            model: "mock-model",
+            modelProvider: "rerouted-provider",
+            effort: "low",
+          },
+        });
+        notify("model/rerouted", {
+          threadId: tid,
+          turnId,
+          fromModel: "mock-model",
+          toModel: "mock-model-v2",
+          reason: "highRiskCyberActivity",
+        });
+        notify("thread/tokenUsage/updated", {
+          threadId: tid,
+          turnId,
+          tokenUsage: {
+            last: { inputTokens: 10, cachedInputTokens: 2, cacheWriteInputTokens: 1, outputTokens: 5, reasoningOutputTokens: 1, totalTokens: 16 },
+            total: { inputTokens: 10, cachedInputTokens: 2, cacheWriteInputTokens: 1, outputTokens: 5, reasoningOutputTokens: 1, totalTokens: 16 },
+          },
+        });
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "msg_reroute", type: "agentMessage", text: "Done on rerouted model", phase: "final_answer" },
+        });
+        notify("turn/completed", {
+          threadId: tid,
+          turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+        });
+        return;
+      }
+
+      if (prompt === "tool-fold-and-empty-reasoning") {
+        // 1. Equivalent outputDelta + final commandExecution
+        notify("item/started", {
+          threadId: tid,
+          turnId,
+          item: { id: "cmd_eq", type: "commandExecution", command: "echo hi", cwd: ".", commandActions: [], status: "inProgress" },
+        });
+        notify("item/commandExecution/outputDelta", { threadId: tid, turnId, itemId: "cmd_eq", delta: "hello " });
+        notify("item/commandExecution/outputDelta", { threadId: tid, turnId, itemId: "cmd_eq", delta: "world\\n" });
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "cmd_eq", type: "commandExecution", command: "echo hi", cwd: ".", commandActions: [], status: "completed", exitCode: 0, aggregatedOutput: "hello world\\n", durationMs: 4 },
+        });
+
+        // 2. Mismatching outputDelta + final commandExecution
+        notify("item/started", {
+          threadId: tid,
+          turnId,
+          item: { id: "cmd_diff", type: "commandExecution", command: "echo diff", cwd: ".", commandActions: [], status: "inProgress" },
+        });
+        notify("item/commandExecution/outputDelta", { threadId: tid, turnId, itemId: "cmd_diff", delta: "partial-stream\\n" });
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "cmd_diff", type: "commandExecution", command: "echo diff", cwd: ".", commandActions: [], status: "completed", exitCode: 0, aggregatedOutput: "different-final\\n", durationMs: 3 },
+        });
+
+        // 3. Failed command with aggregatedOutput: null -> completeness must be "unknown"
+        notify("item/started", {
+          threadId: tid,
+          turnId,
+          item: { id: "cmd_null", type: "commandExecution", command: "denied", cwd: ".", commandActions: [], status: "inProgress" },
+        });
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "cmd_null", type: "commandExecution", command: "denied", cwd: ".", commandActions: [], status: "failed", exitCode: 1, aggregatedOutput: null, durationMs: 1 },
+        });
+
+        // 4. Empty reasoning item with encrypted extension fields
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "rs_empty_mock", type: "reasoning", summary: [], content: [], encrypted_content: "enc_999" },
+        });
+
+        notify("turn/completed", {
+          threadId: tid,
+          turnId,
+          turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+        });
+        return;
+      }
+
+      if (prompt === "not-loaded-preserve") {
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "rs_nl", type: "reasoning", summary: ["Preserved summary"], content: [] },
+        });
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "msg_nl", type: "agentMessage", text: "Streamed before notLoaded", phase: "commentary" },
+        });
+        notify("turn/completed", {
+          threadId: tid,
+          turn: { id: turnId, items: [], itemsView: "notLoaded", status: "completed" },
+        });
+        return;
+      }
+
+      if (prompt === "hang-forever") {
+        return;
+      }
+
+      const history = loadedThreads.get(tid) ?? [];
+      history.push(prompt);
+      loadedThreads.set(tid, history);
+      writeFileSync(rolloutPath(tid), JSON.stringify(history), "utf8");
+      const text = history.join("|");
+      notify("item/completed", {
+        threadId: tid,
+        turnId,
+        item: { id: "msg_" + turnId, type: "agentMessage", text, phase: "final_answer" },
+      });
+      notify("turn/completed", {
+        threadId: tid,
+        turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+      });
+    };
+
+    void runScenario();
+  }
+});
+`;
+
+void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
+  void it("never echoes requested effort on failure and updates observedTarget + records divergence on thread/settings/updated and model/rerouted", async () => {
+    await withPackageTempDir("codex-unit-obs-", async (dir) => {
+      const binDir = path.join(dir, "bin");
+      const codexHome = path.join(dir, "codex-home");
+      const stateDir = path.join(dir, "state");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(codexHome, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      writeMockCodexBinary(binDir, statefulMockCodexScript);
+
+      const env = {
+        ...process.env,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+        CODEX_HOME: codexHome,
+      };
+      const pool = new StdioWorkerPool();
+      const adapter = new CodexAdapter({ daemonEnv: env, pool });
+
+      try {
+        // 1. Failed turn/start must not echo caller's requested effort.
+        const failEvents: HarnessStreamEvent[] = [];
+        const failOutcome = await adapter.runTurn(
+          {
+            sessionId: "ses_fail_eff",
+            turnId: "trn_fail_eff",
+            target: { harness: "codex", model: "mock-model", effort: "high" },
+            prompt: "fail-rpc",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          (ev) => failEvents.push(ev),
+        );
+        assert.equal(failOutcome.status, "failed");
+        assert.equal(failOutcome.observedTarget?.effort, undefined);
+        assert.ok(
+          failEvents.every(
+            (ev) =>
+              ev.kind !== "observed_target" ||
+              ev.observedTarget.effort === undefined,
+          ),
+        );
+      } finally {
+        await pool.shutdownAll();
+      }
+
+      // 2. Through DaemonCoordinator + StarStorage: thread/settings/updated (without turnId)
+      //    and model/rerouted update observedTarget in SQLite and record divergence + trace.
+      const storage = new StarStorage({
+        dbPath: path.join(stateDir, "star.sqlite"),
+        stateDir,
+        nodeId: "node-unit",
+      });
+      const coordinator = new DaemonCoordinator({
+        storage,
+        daemonEnv: { ...env, STAR_TRACE: "1", STAR_TEST_FAKE_HARNESS: "" },
+        dbInitMs: 1,
+      });
+      try {
+        // Temporarily override PATH-discovered codex inside coordinator by passing env with binDir
+        const inv = await coordinator.invoke({
+          harness: "codex",
+          model: "mock-model",
+          effort: "high",
+          workspace: "inherit",
+          cwd: dir,
+          prompt: "reroute-and-settings",
+        });
+        assert.equal(inv.ok, true);
+        if (!inv.ok) return;
+
+        const waited = await coordinator.waitForTurns({
+          targets: [inv.body.turn.turnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waited.ok, true);
+        if (!waited.ok) return;
+        assert.equal(waited.body.turns[0]?.status, "completed");
+        assert.deepStrictEqual(waited.body.turns[0]?.observedTarget, {
+          harnessVersion: "0.177.0",
+          provider: "rerouted-provider",
+          model: "mock-model-v2",
+          effort: "low",
+          nativeSessionId:
+            waited.body.turns[0]?.observedTarget?.nativeSessionId,
+        });
+
+        const detail = coordinator.getSessionDetail(inv.body.session.sessionId);
+        assert.equal(detail?.session.observedTarget?.model, "mock-model-v2");
+        assert.equal(detail?.session.observedTarget?.effort, "low");
+        assert.equal(
+          detail?.session.observedTarget?.provider,
+          "rerouted-provider",
+        );
+
+        const tx = coordinator.getSessionTranscript(inv.body.session.sessionId);
+        assert.ok(tx !== undefined);
+        const divergenceEntries = tx.items.filter(
+          (item) =>
+            item.kind === "native_other" &&
+            (item.nativeType === "thread/settings/updated" ||
+              item.nativeType === "model/rerouted"),
+        );
+        assert.equal(divergenceEntries.length, 2);
+        const rerouteRecord = z
+          .looseObject({
+            targetDivergence: z.boolean().optional(),
+            toModel: z.string().optional(),
+          })
+          .parse(
+            coordinator.getTranscriptRecord(divergenceEntries[1]!.entryId),
+          );
+        assert.equal(rerouteRecord.targetDivergence, true);
+        assert.equal(rerouteRecord.toModel, "mock-model-v2");
+
+        const ledger = coordinator.getSessionLedger(inv.body.session.sessionId);
+        assert.equal(ledger?.items[0]?.model, "mock-model-v2");
+
+        const diag = await coordinator.getDiagnostics({ cwd: dir });
+        assert.ok(
+          diag.traceEventCount !== undefined && diag.traceEventCount >= 2,
+        );
+      } finally {
+        await coordinator.shutdown();
+      }
+    });
+  });
+
+  void it("invalidates stale worker thread cache across concurrent sessions so thread/resume is never skipped", async () => {
+    await withPackageTempDir("codex-unit-pool-race-", async (dir) => {
+      const binDir = path.join(dir, "bin");
+      const codexHome = path.join(dir, "codex-home");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(codexHome, { recursive: true });
+      writeMockCodexBinary(binDir, statefulMockCodexScript);
+
+      const env = {
+        ...process.env,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+        CODEX_HOME: codexHome,
+      };
+      const pool = new StdioWorkerPool();
+      const adapter = new CodexAdapter({
+        daemonEnv: env,
+        pool,
+        allowMultiplexIfSessionOwned: false,
+      });
+
+      try {
+        // Step 1: S1 turn 1 on worker_1
+        let w1Id = "";
+        const s1t1 = await adapter.runTurn(
+          {
+            sessionId: "ses_s1",
+            turnId: "trn_s1_1",
+            target: { harness: "codex", model: "mock-model" },
+            prompt: "TURN1_CTX",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+          (w) => {
+            w1Id = w.workerId;
+          },
+        );
+        assert.equal(s1t1.status, "completed");
+        const s1NativeId = s1t1.observedTarget?.nativeSessionId;
+        assert.ok(s1NativeId !== undefined);
+
+        // Step 2: S2 occupies worker_1 while S1 runs turn 2 on worker_2 (must thread/resume)
+        const s2Gate = path.join(dir, "release-s2.flag");
+        let s2WorkerId = "";
+        const s2Promise = adapter.runTurn(
+          {
+            sessionId: "ses_s2",
+            turnId: "trn_s2_1",
+            target: { harness: "codex", model: "mock-model" },
+            prompt: `wait-file:${s2Gate}`,
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+          (w) => {
+            s2WorkerId = w.workerId;
+          },
+        );
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(s2WorkerId, w1Id);
+
+        let w2Id = "";
+        const s1t2 = await adapter.runTurn(
+          {
+            sessionId: "ses_s1",
+            turnId: "trn_s1_2",
+            nativeSessionId: s1NativeId,
+            target: { harness: "codex", model: "mock-model" },
+            prompt: "TURN2_CTX",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+          (w) => {
+            w2Id = w.workerId;
+          },
+        );
+        assert.equal(s1t2.status, "completed");
+        assert.notEqual(w2Id, w1Id);
+        assert.ok(s1t2.resultText?.includes("RESUMED@"));
+        assert.ok(s1t2.resultText?.includes("TURN2_CTX"));
+
+        // Release S2 so both worker_1 and worker_2 are idle
+        writeFileSync(s2Gate, "go", "utf8");
+        const s2Out = await s2Promise;
+        assert.equal(s2Out.status, "completed");
+
+        // Step 3a: Both workers idle -> acquireWorker prefers latest worker (worker_2) and retains turn 2 context
+        let w3Id = "";
+        const s1t3 = await adapter.runTurn(
+          {
+            sessionId: "ses_s1",
+            turnId: "trn_s1_3",
+            nativeSessionId: s1NativeId,
+            target: { harness: "codex", model: "mock-model" },
+            prompt: "TURN3_CTX",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+          (w) => {
+            w3Id = w.workerId;
+          },
+        );
+        assert.equal(s1t3.status, "completed");
+        assert.equal(w3Id, w2Id);
+        assert.ok(s1t3.resultText?.includes("TURN1_CTX"));
+        assert.ok(s1t3.resultText?.includes("TURN2_CTX"));
+        assert.ok(s1t3.resultText?.includes("TURN3_CTX"));
+
+        // Step 3b: Now occupy worker_1 with S2, occupy worker_2 with S3, release S2 so worker_1 is idle while worker_2 is busy ->
+        // S1 turn 4 MUST fall back to worker_1 AND execute thread/resume (never skip!)
+        const s2Gate2 = path.join(dir, "release-s2-2.flag");
+        let s2bWorkerId = "";
+        const s2bPromise = adapter.runTurn(
+          {
+            sessionId: "ses_s2",
+            turnId: "trn_s2_2",
+            nativeSessionId: s2Out.observedTarget?.nativeSessionId,
+            target: { harness: "codex", model: "mock-model" },
+            prompt: `wait-file:${s2Gate2}`,
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+          (w) => {
+            s2bWorkerId = w.workerId;
+          },
+        );
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(s2bWorkerId, w1Id);
+
+        const s3Gate = path.join(dir, "release-s3.flag");
+        let s3WorkerId = "";
+        const s3Promise = adapter.runTurn(
+          {
+            sessionId: "ses_s3",
+            turnId: "trn_s3_1",
+            target: { harness: "codex", model: "mock-model" },
+            prompt: `wait-file:${s3Gate}`,
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+          (w) => {
+            s3WorkerId = w.workerId;
+          },
+        );
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(s3WorkerId, w2Id);
+
+        writeFileSync(s2Gate2, "go", "utf8");
+        await s2bPromise;
+
+        let w4Id = "";
+        const s1t4 = await adapter.runTurn(
+          {
+            sessionId: "ses_s1",
+            turnId: "trn_s1_4",
+            nativeSessionId: s1NativeId,
+            target: { harness: "codex", model: "mock-model" },
+            prompt: "TURN4_CTX",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+          (w) => {
+            w4Id = w.workerId;
+          },
+        );
+        writeFileSync(s3Gate, "go", "utf8");
+        await s3Promise;
+
+        assert.equal(s1t4.status, "completed");
+        assert.equal(w4Id, w1Id);
+        assert.ok(s1t4.resultText?.includes("TURN1_CTX"));
+        assert.ok(s1t4.resultText?.includes("TURN2_CTX"));
+        assert.ok(s1t4.resultText?.includes("TURN3_CTX"));
+        assert.ok(s1t4.resultText?.includes("TURN4_CTX"));
+      } finally {
+        await pool.shutdownAll();
+      }
+    });
+  });
+
+  void it("folds equivalent commandExecution outputDelta, retains mismatches/empty reasoning/notLoaded items, falls back PWD in probeQuota, and drains shutdown", async () => {
+    await withPackageTempDir("codex-unit-fold-", async (dir) => {
+      const binDir = path.join(dir, "bin");
+      const codexHome = path.join(dir, "codex-home");
+      const stateDir = path.join(dir, "state");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(codexHome, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      writeMockCodexBinary(binDir, statefulMockCodexScript);
+
+      const env = {
+        ...process.env,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+        CODEX_HOME: codexHome,
+        PWD: path.join(dir, "deleted-nonexistent-cwd"),
+      };
+
+      // Optional 1: probeQuota succeeds even when PWD does not exist
+      const quotaPool = new StdioWorkerPool();
+      const quotaAdapter = new CodexAdapter({
+        daemonEnv: env,
+        pool: quotaPool,
+      });
+      const quota = await quotaAdapter.probeQuota();
+      assert.ok(quota !== undefined);
+      assert.equal(quota.windows.length, 1);
+      assert.equal(quota.windows[0]?.windowDurationMins, 300);
+
+      const storage = new StarStorage({
+        dbPath: path.join(stateDir, "star.sqlite"),
+        stateDir,
+        nodeId: "node-fold",
+      });
+      const coordinator = new DaemonCoordinator({
+        storage,
+        daemonEnv: { ...env, STAR_TEST_FAKE_HARNESS: "" },
+        dbInitMs: 1,
+      });
+
+      try {
+        // 1. Tool folding + mismatch + null output + empty reasoning
+        const inv1 = await coordinator.invoke({
+          harness: "codex",
+          model: "mock-model",
+          workspace: "inherit",
+          cwd: dir,
+          prompt: "tool-fold-and-empty-reasoning",
+        });
+        assert.equal(inv1.ok, true);
+        if (!inv1.ok) return;
+
+        const w1 = await coordinator.waitForTurns({
+          targets: [inv1.body.turn.turnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(w1.ok, true);
+        if (!w1.ok) return;
+        assert.equal(w1.body.turns[0]?.status, "completed");
+
+        const tx1 = coordinator.getSessionTranscript(
+          inv1.body.session.sessionId,
+        );
+        assert.ok(tx1 !== undefined);
+
+        // cmd_eq: 2 deltas + final collapsed into 1 final output entry (plus 1 input entry)
+        const eqEntries = tx1.items.filter((i) => i.nativeItemId === "cmd_eq");
+        assert.equal(eqEntries.length, 2);
+        assert.deepStrictEqual(
+          eqEntries.map((i) => i.role),
+          ["standalone", "final"],
+        );
+        assert.equal(eqEntries[1]?.nativeType, "commandExecution");
+        const eqFinalRec = z
+          .looseObject({
+            contentText: z.string().optional(),
+            starFoldMetadata: z
+              .object({
+                deltaCount: z.number().optional(),
+                firstObservedAt: z.string().optional(),
+                lastObservedAt: z.string().optional(),
+                collapsedDeltaEntryIds: z.array(z.string()).optional(),
+              })
+              .optional(),
+            nativePayload: z
+              .object({
+                exitCode: z.number().optional(),
+              })
+              .optional(),
+          })
+          .parse(coordinator.getTranscriptRecord(eqEntries[1].entryId));
+        assert.equal(eqFinalRec.contentText, "hello world\n");
+        const foldMeta = eqFinalRec.starFoldMetadata;
+        assert.equal(foldMeta?.deltaCount, 2);
+        assert.equal(typeof foldMeta?.firstObservedAt, "string");
+        assert.equal(typeof foldMeta?.lastObservedAt, "string");
+        assert.equal(foldMeta?.collapsedDeltaEntryIds?.length, 2);
+        assert.equal(eqFinalRec.nativePayload?.exitCode, 0);
+
+        // cmd_diff: mismatch keeps input + delta + final
+        const diffEntries = tx1.items.filter(
+          (i) => i.nativeItemId === "cmd_diff",
+        );
+        assert.deepStrictEqual(
+          diffEntries.map((i) => i.role),
+          ["standalone", "delta", "final"],
+        );
+
+        // cmd_null: completeness unknown
+        const nullTool = tx1.toolCalls.find(
+          (tc) => tc.toolCallId === "cmd_null",
+        );
+        assert.equal(nullTool?.completeness, "unknown");
+        const nullOutEntry = tx1.items.find(
+          (i) => i.entryId === nullTool?.outputEntryId,
+        );
+        assert.equal(nullOutEntry?.completeness, "unknown");
+        assert.equal(nullOutEntry?.nativeType, "commandExecution");
+        assert.equal(nullOutEntry?.nativeItemId, "cmd_null");
+
+        // rs_empty_mock: preserved with completeness empty + extraFields
+        const emptyReasonIdx = tx1.items.find(
+          (i) => i.nativeItemId === "rs_empty_mock",
+        );
+        assert.ok(emptyReasonIdx !== undefined);
+        assert.equal(emptyReasonIdx.kind, "thought");
+        assert.equal(emptyReasonIdx.completeness, "empty");
+        const emptyReasonRec = coordinator.getTranscriptRecord(
+          emptyReasonIdx.entryId,
+        );
+        assert.equal(
+          (emptyReasonRec as Record<string, unknown> | undefined)
+            ?.encrypted_content,
+          "enc_999",
+        );
+
+        // 2. itemsView: "notLoaded" preserves streamed items
+        const inv2 = await coordinator.invoke({
+          harness: "codex",
+          model: "mock-model",
+          workspace: "inherit",
+          cwd: dir,
+          prompt: "not-loaded-preserve",
+        });
+        assert.equal(inv2.ok, true);
+        if (!inv2.ok) return;
+        const w2 = await coordinator.waitForTurns({
+          targets: [inv2.body.turn.turnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(w2.ok, true);
+        const tx2 = coordinator.getSessionTranscript(
+          inv2.body.session.sessionId,
+        );
+        assert.ok(tx2?.items.some((i) => i.nativeItemId === "rs_nl"));
+        assert.ok(tx2?.items.some((i) => i.nativeItemId === "msg_nl"));
+
+        // 3. Optional 3: shutdown() while a turn is inflight drains settleTurn before closing SQLite
+        const invHang = await coordinator.invoke({
+          harness: "codex",
+          model: "mock-model",
+          workspace: "inherit",
+          cwd: dir,
+          prompt: "hang-forever",
+        });
+        assert.equal(invHang.ok, true);
+        await new Promise((r) => setTimeout(r, 120));
+      } finally {
+        await coordinator.shutdown();
+      }
+    });
+  });
+});

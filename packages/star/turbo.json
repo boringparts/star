@@ -51,6 +51,13 @@
       "cache": false,
       "tags": ["quality:heavy"]
     },
+    "test:harnesses": {
+      "dependsOn": ["^build", "build"],
+      "inputs": [],
+      "outputs": [],
+      "cache": false,
+      "tags": ["quality:heavy"]
+    },
     "typecheck": {
       "dependsOn": ["^typecheck"],
       "inputs": [],

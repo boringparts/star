@@ -82,12 +82,14 @@ export async function withIsolatedTestEnv(
   const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-"));
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
+  const codexHome = path.join(rootDir, "codex-home");
   const sockDir = mkdtempSync(path.join(tmpdir(), "ss-"));
   const socketPath = path.join(sockDir, "d.sock");
   const fakeConfigPath = path.join(rootDir, "fake-harness.json");
 
   mkdirSync(repoDir, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
+  mkdirSync(codexHome, { recursive: true });
 
   if (options.initGit !== false) {
     execFileSync("git", ["init", "-q"], { cwd: repoDir });
@@ -130,6 +132,13 @@ export async function withIsolatedTestEnv(
 
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
+    CODEX_HOME: codexHome,
+    STAR_CODEX_DISABLE_FEATURES: JSON.stringify([
+      "daemon_auto_start",
+      "in_app_updates",
+      "remote_plugin",
+      "plugins",
+    ]),
     STAR_STATE_DIR: stateDir,
     STAR_SOCKET_PATH: socketPath,
     STAR_NODE_NAME: "test-node",

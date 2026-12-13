@@ -23,6 +23,7 @@ import {
   type StdioWorkerPool,
 } from "./jsonrpc-stdio.ts";
 import type {
+  HarnessAdapter,
   HarnessProbeOutcome,
   HarnessStreamEvent,
   HarnessTurnOutcome,
@@ -84,14 +85,18 @@ const toolCallEventSchema = z.object({
   harnessVersion: z.string().optional(),
   toolCallId: z.string(),
   parentToolCallId: z.string().optional(),
+  nativeType: z.string().optional(),
+  nativeItemId: z.string().optional(),
   toolName: z.string(),
   status: toolCallStatusSchema,
   observedAt: z.string().optional(),
   durationMs: z.number().int().nonnegative().optional(),
   completeness: transcriptCompletenessSchema,
+  omittedBytes: z.number().int().positive().optional(),
   summary: z.string().optional(),
   inputPayload: z.unknown().optional(),
   outputPayload: z.unknown().optional(),
+  outputText: z.string().optional(),
   nativePayload: z.unknown().optional(),
 });
 
@@ -170,11 +175,21 @@ function resolveCommandSpec(
   return { kind: "ok", command: found, args: [] };
 }
 
-export class FakeHarnessAdapter {
+export class FakeHarnessAdapter implements HarnessAdapter {
   readonly harness = "fake";
   readonly #scriptOrCommand: string;
   readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
   readonly #pool: StdioWorkerPool;
+  readonly #activeTurnsByWorker = new WeakMap<
+    PooledWorker,
+    Map<
+      string,
+      {
+        readonly tracingEnabled: boolean;
+        readonly onEvent: (event: HarnessStreamEvent) => void;
+      }
+    >
+  >();
 
   constructor(options: {
     readonly scriptOrCommand: string;
@@ -345,6 +360,15 @@ export class FakeHarnessAdapter {
     }
 
     const { worker } = acquired;
+    let workerTurns = this.#activeTurnsByWorker.get(worker);
+    if (workerTurns === undefined) {
+      workerTurns = new Map();
+      this.#activeTurnsByWorker.set(worker, workerTurns);
+    }
+    workerTurns.set(request.turnId, {
+      tracingEnabled: request.tracingEnabled,
+      onEvent,
+    });
     onWorkerAttached?.(worker);
     if (request.tracingEnabled) {
       onEvent({
@@ -513,6 +537,7 @@ export class FakeHarnessAdapter {
           });
       });
     } finally {
+      workerTurns.delete(request.turnId);
       this.#pool.finishTurn(worker, request.turnId);
     }
   }
@@ -523,6 +548,14 @@ export class FakeHarnessAdapter {
     }
     try {
       await worker.client.request("turn/interrupt", { turnId }, 5000);
+      const turnCtx = this.#activeTurnsByWorker.get(worker)?.get(turnId);
+      if (turnCtx?.tracingEnabled) {
+        turnCtx.onEvent({
+          kind: "trace",
+          phase: "turn_interrupt_receipt",
+          detail: turnId,
+        });
+      }
     } catch {
       // Interrupt receipt failure does not immediately settle the turn; turn waits for terminal proof.
     }

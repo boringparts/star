@@ -34,6 +34,18 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Run Light Check
         run: node --conditions=source scripts/task-gates.ts check
+      - name: Install and verify pinned harness binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/npm-global"
+          export NPM_CONFIG_PREFIX="$RUNNER_TEMP/npm-global"
+          echo "$NPM_CONFIG_PREFIX/bin" >> "$GITHUB_PATH"
+          export PATH="$NPM_CONFIG_PREFIX/bin:$PATH"
+          CODEX_PKG=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(`${pinnedHarnessVersions.codex.npmPackage}@${pinnedHarnessVersions.codex.version}`);')
+          CODEX_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.codex.version);')
+          npm install -g "$CODEX_PKG"
+          ACTUAL_VER=$(codex --version)
+          echo "Installed codex: $ACTUAL_VER (expected codex-cli $CODEX_VER)"
+          test "$ACTUAL_VER" = "codex-cli $CODEX_VER"
       - name: Run Heavy Check
         id: run-heavy-check
         run: node --conditions=source scripts/task-gates.ts check:heavy

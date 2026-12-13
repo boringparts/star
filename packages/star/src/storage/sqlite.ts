@@ -7,6 +7,7 @@ import {
   deriveAgentSessionSummary,
   milestoneKindSchema,
   planTranscriptFinalFold,
+  quotaWindowSchema,
   tokenUsageSchema,
   toolCallStatusSchema,
   transcriptCompletenessSchema,
@@ -25,6 +26,7 @@ import {
   type MilestoneEvent,
   type MilestoneKind,
   type ObservedTarget,
+  type QuotaSnapshot,
   type ToolCall,
   type ToolCallStatus,
   type TranscriptAttachmentRef,
@@ -1625,6 +1627,34 @@ export class StarStorage {
     });
   }
 
+  saveQuotaSnapshot(
+    snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">,
+  ): QuotaSnapshot {
+    return this.#inImmediateTransaction(() => {
+      const snapshotId = makeId("qta");
+      this.#db
+        .prepare(
+          `INSERT INTO quota_snapshots (
+            snapshot_id, node_id, harness, observed_at, auth_error, rate_limit_error, windows_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          snapshotId,
+          this.#nodeId,
+          snapshot.harness,
+          snapshot.observedAt,
+          snapshot.authError ?? null,
+          snapshot.rateLimitError ?? null,
+          JSON.stringify(snapshot.windows),
+        );
+      return {
+        snapshotId,
+        nodeId: this.#nodeId,
+        ...snapshot,
+      };
+    });
+  }
+
   markTurnStopping(turnId: string): Turn | undefined {
     return this.#inImmediateTransaction(() => {
       const raw = this.#db
@@ -2303,6 +2333,41 @@ export class StarStorage {
           ...(nativeUsage !== undefined ? { nativeUsage } : {}),
         };
       });
+  }
+
+  getLatestQuotaSnapshots(): readonly QuotaSnapshot[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM quota_snapshots
+         ORDER BY observed_at DESC, rowid DESC`,
+      )
+      .all()
+      .map(asPlainRow);
+
+    const latestByHarness = new Map<string, QuotaSnapshot>();
+    for (const row of rows) {
+      const harness = reqStr(row, "harness");
+      if (latestByHarness.has(harness)) {
+        continue;
+      }
+      const authError = optStr(row, "auth_error");
+      const rateLimitError = optStr(row, "rate_limit_error");
+      const windows =
+        parseJsonWithSchema(
+          optStr(row, "windows_json"),
+          z.array(quotaWindowSchema),
+        ) ?? [];
+      latestByHarness.set(harness, {
+        snapshotId: reqStr(row, "snapshot_id"),
+        nodeId: reqStr(row, "node_id"),
+        harness,
+        observedAt: reqStr(row, "observed_at"),
+        ...(authError !== undefined ? { authError } : {}),
+        ...(rateLimitError !== undefined ? { rateLimitError } : {}),
+        windows,
+      });
+    }
+    return [...latestByHarness.values()];
   }
 
   getStorageAndOutboxStats(): {

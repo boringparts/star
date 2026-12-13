@@ -200,6 +200,18 @@ export const doctorResponseSchema = z.object({
 });
 export type DoctorResponse = z.output<typeof doctorResponseSchema>;
 
+export const quotaQuerySchema = z.object({
+  refresh: z.enum(["true", "false"]).optional(),
+});
+export type QuotaQuery = z.output<typeof quotaQuerySchema>;
+
+export const quotaResponseSchema = z.object({
+  nodeId: nodeIdSchema,
+  observedAt: isoTimestampSchema,
+  snapshots: z.array(quotaSnapshotSchema),
+});
+export type QuotaResponse = z.output<typeof quotaResponseSchema>;
+
 export const hubIngestFactKindSchema = z.enum([
   "blob",
   "attachment",

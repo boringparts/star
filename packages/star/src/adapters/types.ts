@@ -3,6 +3,7 @@ import type {
   ExecutionTarget,
   HarnessHealth,
   ObservedTarget,
+  QuotaSnapshot,
   TokenUsage,
   ToolCallStatus,
   TranscriptCompleteness,
@@ -11,6 +12,8 @@ import type {
   TurnError,
   UsageCost,
 } from "@star/protocol";
+
+import type { PooledWorker } from "./jsonrpc-stdio.ts";
 
 export type HarnessProbeOutcome = {
   readonly health: HarnessHealth;
@@ -64,14 +67,18 @@ export type HarnessStreamEvent =
       readonly harnessVersion?: string | undefined;
       readonly toolCallId: string;
       readonly parentToolCallId?: string | undefined;
+      readonly nativeType?: string | undefined;
+      readonly nativeItemId?: string | undefined;
       readonly toolName: string;
       readonly status: ToolCallStatus;
       readonly observedAt?: string | undefined;
       readonly durationMs?: number | undefined;
       readonly completeness: TranscriptCompleteness;
+      readonly omittedBytes?: number | undefined;
       readonly summary?: string | undefined;
       readonly inputPayload?: unknown;
       readonly outputPayload?: unknown;
+      readonly outputText?: string | undefined;
       readonly nativePayload?: unknown;
     }
   | {
@@ -87,6 +94,10 @@ export type HarnessStreamEvent =
       readonly nativeUsage?: unknown;
     }
   | {
+      readonly kind: "quota_snapshot";
+      readonly snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">;
+    }
+  | {
       readonly kind: "trace";
       readonly phase: string;
       readonly detail?: string | undefined;
@@ -99,4 +110,19 @@ export type HarnessTurnOutcome = {
   readonly error?: TurnError | undefined;
   readonly nativeContextRecoverable: boolean;
   readonly hasTranscriptGap?: boolean | undefined;
+};
+
+export type HarnessAdapter = {
+  readonly harness: string;
+  probe(cwd: string): Promise<HarnessProbeOutcome>;
+  probeQuota?(): Promise<
+    Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
+  >;
+  runTurn(
+    request: HarnessTurnRequest,
+    onEvent: (event: HarnessStreamEvent) => void,
+    onWorkerAttached?: (worker: PooledWorker) => void,
+    onTurnDispatched?: (worker: PooledWorker) => void,
+  ): Promise<HarnessTurnOutcome>;
+  interruptTurn(worker: PooledWorker, turnId: string): Promise<void>;
 };
