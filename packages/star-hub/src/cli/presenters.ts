@@ -244,15 +244,51 @@ export function presentNodesText(payload: HubNodesResponse) {
   return text.lines(lines);
 }
 
+function compareIsoTimestamps(left: string, right: string): number {
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  if (
+    Number.isFinite(leftMs) &&
+    Number.isFinite(rightMs) &&
+    leftMs !== rightMs
+  ) {
+    return leftMs - rightMs;
+  }
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function mergeNodeDetailHarnesses(
+  catalogHarnesses: readonly HarnessHealth[],
+  diagHarnesses: readonly HarnessHealth[],
+): HarnessHealth[] {
+  const byHarness = new Map<string, HarnessHealth>();
+  for (const candidate of [...catalogHarnesses, ...diagHarnesses]) {
+    const existing = byHarness.get(candidate.harness);
+    if (
+      existing === undefined ||
+      compareIsoTimestamps(candidate.observedAt, existing.observedAt) >= 0
+    ) {
+      byHarness.set(candidate.harness, candidate);
+    }
+  }
+  return [...byHarness.values()].toSorted((left, right) =>
+    left.harness < right.harness ? -1 : left.harness > right.harness ? 1 : 0,
+  );
+}
+
 export function presentNodeDetailText(payload: HubNodeDetailResponse) {
   const lines: [string, ...string[]] = [
     `Node ${payload.nodeId}: lastHeartbeatAt=${payload.lastHeartbeatAt} catalogObservedAt=${payload.catalogObservedAt ?? "-"} diagnosticsObservedAt=${payload.diagnosticsObservedAt ?? "-"} sessions=${String(payload.sessionsCount)}`,
   ];
   if (payload.catalog !== undefined) {
     lines.push(`Catalog models=${String(payload.catalog.models.length)}:`);
-    for (const h of payload.catalog.harnesses) {
-      lines.push(formatHarnessLine(h));
-    }
+  }
+  const mergedHarnesses = mergeNodeDetailHarnesses(
+    payload.catalog?.harnesses ?? [],
+    payload.diagnostics?.harnesses ?? [],
+  );
+  for (const h of mergedHarnesses) {
+    lines.push(formatHarnessLine(h));
   }
   for (const q of payload.quotaSnapshots) {
     lines.push(...formatQuotaSnapshotLines(q));

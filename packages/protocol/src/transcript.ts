@@ -8,6 +8,7 @@ import {
   toolCallIdSchema,
   turnIdSchema,
 } from "./identifiers.ts";
+import { sha256Utf8Hex } from "./sha256.ts";
 import { harnessSchema } from "./target.ts";
 
 export const transcriptCompletenessSchema = z.enum([
@@ -78,21 +79,24 @@ function sanitizeFilenameSegment(
 }
 
 /**
- * Builds a deterministic, traversal-safe relative export path for an inline
- * attachment under `attachments/<attachmentId>-<safeName>`.
+ * Builds a deterministic, collision-free, traversal-safe relative export path
+ * for an inline attachment under `attachments/<safeId>-<hash8>-<safeName>`.
  */
 export function buildSafeAttachmentExportPath(
   attachmentId: string,
   originalName?: string,
 ): string {
   const safeId = sanitizeFilenameSegment(attachmentId, "attachment");
+  const hash8 = sha256Utf8Hex(attachmentId).slice(0, 8);
   const safeName = sanitizeFilenameSegment(originalName, "attachment.bin");
-  return `attachments/${safeId}-${safeName}`;
+  return `attachments/${safeId}-${hash8}-${safeName}`;
 }
 
 /**
- * Validates that a relative export path cannot escape the target export
- * directory via leading slashes, drive prefixes, backslashes, NUL bytes, or `..`.
+ * Validates that a relative export path is strictly a single flat file inside
+ * `attachments/` (`attachments/<single-safe-segment>`) so inline attachments
+ * never overwrite `transcript.jsonl`, escape the export directory, or create
+ * file/directory prefix conflicts.
  */
 export function isSafeRelativeExportPath(relativePath: string): boolean {
   if (
@@ -105,8 +109,17 @@ export function isSafeRelativeExportPath(relativePath: string): boolean {
     return false;
   }
   const segments = relativePath.split("/");
-  return segments.every(
-    (segment) => segment.length > 0 && segment !== "." && segment !== "..",
+  if (segments.length !== 2 || segments[0] !== "attachments") {
+    return false;
+  }
+  const filename = segments[1];
+  return (
+    filename !== undefined &&
+    filename.length > 0 &&
+    filename !== "." &&
+    filename !== ".." &&
+    !filename.startsWith(".") &&
+    /^[A-Za-z0-9._-]+$/u.test(filename)
   );
 }
 

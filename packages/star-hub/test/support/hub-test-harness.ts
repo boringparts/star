@@ -8,10 +8,11 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import type { HubApi } from "@star/api/rpc";
-import type {
-  HubIngestBatchRequest,
-  RawCatalog,
-  TranscriptRecord,
+import {
+  buildSafeAttachmentExportPath,
+  type HubIngestBatchRequest,
+  type RawCatalog,
+  type TranscriptRecord,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
@@ -95,24 +96,37 @@ export async function startBuiltHubServer(options?: {
   });
 
   const cleanup = async () => {
+    server.stdout?.destroy();
+    server.stderr?.destroy();
     if (server.exitCode === null && server.signalCode === null) {
       server.kill("SIGTERM");
-      const exited = await waitForExit(server, 5_000).catch(() => undefined);
+      const exited = await waitForExit(server, 2_000).catch(() => undefined);
       if (
         exited === undefined &&
         server.exitCode === null &&
         server.signalCode === null
       ) {
         server.kill("SIGKILL");
-        await waitForExit(server, 3_000).catch(() => undefined);
+        await waitForExit(server, 2_000).catch(() => undefined);
       }
     }
+    server.unref();
     rmSync(dir, { recursive: true, force: true });
   };
 
+  const onProcessExit = () => {
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill("SIGKILL");
+    }
+  };
+  process.once("exit", onProcessExit);
+
   try {
     const baseUrl = await new Promise<string>((resolve, reject) => {
+      const rl = createInterface({ input: server.stdout });
       const timer = setTimeout(() => {
+        server.off("close", onEarlyClose);
+        rl.close();
         reject(
           new Error(
             `Built Hub server timed out before listening. stderr=${stderrBuffer}`,
@@ -120,17 +134,10 @@ export async function startBuiltHubServer(options?: {
         );
       }, 15_000);
 
-      const rl = createInterface({ input: server.stdout });
-      rl.on("line", (line) => {
-        const match = /http:\/\/[^\s]+:\d+/u.exec(line);
-        if (match !== null) {
-          clearTimeout(timer);
-          rl.close();
-          resolve(match[0]);
-        }
-      });
-
-      server.once("close", (code, signal) => {
+      const onEarlyClose = (
+        code: number | null,
+        signal: NodeJS.Signals | null,
+      ) => {
         clearTimeout(timer);
         rl.close();
         reject(
@@ -138,7 +145,19 @@ export async function startBuiltHubServer(options?: {
             `Built Hub server exited early (code=${String(code)}, signal=${String(signal)}): ${stderrBuffer}`,
           ),
         );
+      };
+
+      rl.on("line", (line) => {
+        const match = /http:\/\/[^\s]+:\d+/u.exec(line);
+        if (match !== null) {
+          clearTimeout(timer);
+          server.off("close", onEarlyClose);
+          rl.close();
+          resolve(match[0]);
+        }
       });
+
+      server.once("close", onEarlyClose);
     });
 
     return {
@@ -146,9 +165,13 @@ export async function startBuiltHubServer(options?: {
       dbPath,
       ingestToken,
       readToken,
-      stop: cleanup,
+      stop: async () => {
+        process.off("exit", onProcessExit);
+        await cleanup();
+      },
     };
   } catch (error) {
+    process.off("exit", onProcessExit);
     await cleanup();
     throw error;
   }
@@ -237,7 +260,10 @@ export async function seedPrimaryHubDataset(options: {
     Buffer.from("offline-verified-attachment-payload-".repeat(80), "utf8"),
   ]);
   const attachmentSha256 = sha256Hex(attachmentBytes);
-  const attachmentRelPath = "attachments/att_s4_bin-report_v1.bin";
+  const attachmentRelPath = buildSafeAttachmentExportPath(
+    "att_s4_bin",
+    "report/v1.bin",
+  );
 
   const catalogAlpha: RawCatalog = {
     nodeId: "node-alpha",

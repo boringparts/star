@@ -4,8 +4,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
@@ -14,16 +17,18 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import type { HubApi } from "@star/api/rpc";
-import type {
-  HubDiagnostics,
-  HubExportRecord,
-  HubModelsResponse,
-  HubNodeDetailResponse,
-  HubNodesResponse,
-  HubSessionDetailResponse,
-  HubSessionsResponse,
-  HubTurnDetailResponse,
-  TranscriptRecord,
+import {
+  buildSafeAttachmentExportPath,
+  hubExportRecordSchema,
+  type HubDiagnostics,
+  type HubExportRecord,
+  type HubModelsResponse,
+  type HubNodeDetailResponse,
+  type HubNodesResponse,
+  type HubSessionDetailResponse,
+  type HubSessionsResponse,
+  type HubTurnDetailResponse,
+  type TranscriptRecord,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
@@ -185,10 +190,19 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
       const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-s1-work-"));
 
       t.after(async () => {
-        await hubA.stop();
-        await hubB.stop();
-        await trap.close();
-        rmSync(workDir, { recursive: true, force: true });
+        try {
+          await hubA.stop();
+        } finally {
+          try {
+            await hubB.stop();
+          } finally {
+            try {
+              await trap.close();
+            } finally {
+              rmSync(workDir, { recursive: true, force: true });
+            }
+          }
+        }
       });
 
       const seededA = await seedPrimaryHubDataset({
@@ -715,11 +729,14 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
       const baseUrl = `http://127.0.0.1:${String(addr.port)}`;
 
       t.after(async () => {
-        await new Promise<void>((resolve) => {
-          server.close(() => resolve());
-          server.closeAllConnections();
-        });
-        rmSync(workDir, { recursive: true, force: true });
+        try {
+          await new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          });
+        } finally {
+          rmSync(workDir, { recursive: true, force: true });
+        }
       });
 
       for (const testCase of [
@@ -757,7 +774,1139 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
           false,
           `Partial attachment must not exist for mode=${testCase}`,
         );
+        assert.deepStrictEqual(readdirSync(outDir), []);
+        const residualEntries = readdirSync(workDir).filter(
+          (name) =>
+            name.includes(".tmp-") || name.includes(".star-hub-export-"),
+        );
+        assert.deepStrictEqual(residualEntries, []);
       }
+    },
+  );
+
+  void it(
+    "rejects non-attachments/* or nested or colliding relativeExportPath in client export and normalizes colliding paths end-to-end against real Hub",
+    { timeout: 30_000 },
+    async (t) => {
+      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-att-guard-"));
+      const attBytes = Buffer.from("inline-guard-payload", "utf8");
+      const attSha = createHash("sha256").update(attBytes).digest("hex");
+
+      const makeRec = (
+        entryId: string,
+        attachmentId: string,
+        relativeExportPath: string,
+      ): HubExportRecord => ({
+        entryId,
+        sessionId: "ses_guard",
+        sequence: entryId === "ent_g1" ? 1 : 2,
+        turnId: "trn_guard",
+        observedAt: "2026-12-13T10:00:00.000Z",
+        source: "harness",
+        kind: "attachment",
+        role: "standalone",
+        byteLength: attBytes.byteLength,
+        completeness: "complete",
+        nodeId: "node-guard",
+        sessionLifecycle: "open",
+        sessionSummaryStatus: "idle",
+        executionTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: "/repo",
+          effectiveCwd: "/repo",
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        attachment: {
+          attachmentId,
+          delivery: "inline_bytes",
+          byteLength: attBytes.byteLength,
+          sha256: attSha,
+          relativeExportPath,
+        },
+      });
+
+      let badRecords: HubExportRecord[] = [];
+      const server = http.createServer((req, res) => {
+        const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        if (reqPath === "/api/v1/export/jsonl") {
+          res.writeHead(200, { "content-type": "application/x-ndjson" });
+          res.end(`${badRecords.map((r) => JSON.stringify(r)).join("\n")}\n`);
+          return;
+        }
+        if (reqPath.startsWith("/api/v1/attachments/")) {
+          res.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "content-length": String(attBytes.byteLength),
+            "x-content-sha256": attSha,
+          });
+          res.end(attBytes);
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const addr = server.address();
+      if (addr === null || typeof addr === "string") {
+        throw new Error("Expected TCP address");
+      }
+      const mockBaseUrl = `http://127.0.0.1:${String(addr.port)}`;
+
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        try {
+          await new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          });
+        } finally {
+          try {
+            await hub.stop();
+          } finally {
+            rmSync(workDir, { recursive: true, force: true });
+          }
+        }
+      });
+
+      // 1. Client rejects transcript.jsonl, nested paths, and duplicate relative paths from a non-compliant server.
+      const maliciousCases: {
+        readonly name: string;
+        readonly records: HubExportRecord[];
+      }[] = [
+        {
+          name: "transcript-overwrite",
+          records: [makeRec("ent_g1", "att_bad_1", "transcript.jsonl")],
+        },
+        {
+          name: "nested-subdir",
+          records: [makeRec("ent_g1", "att_bad_2", "attachments/foo/bar.bin")],
+        },
+        {
+          name: "prefix-conflict",
+          records: [
+            makeRec("ent_g1", "att_pfx_1", "attachments/foo"),
+            makeRec("ent_g2", "att_pfx_2", "attachments/foo/bar.bin"),
+          ],
+        },
+        {
+          name: "duplicate-relpath",
+          records: [
+            makeRec("ent_g1", "att_dup_1", "attachments/report.png"),
+            makeRec("ent_g2", "att_dup_2", "attachments/report.png"),
+          ],
+        },
+      ];
+
+      for (const mc of maliciousCases) {
+        badRecords = mc.records;
+        const outDir = path.join(workDir, `bad-${mc.name}`);
+        const run = testRuntime({
+          args: [
+            "export",
+            "--out",
+            outDir,
+            "--hub-url",
+            mockBaseUrl,
+            "--token",
+            TEST_READ_TOKEN,
+          ],
+        });
+        assert.equal(
+          await runCli(run.runtime),
+          1,
+          `Expected export rejection for ${mc.name}`,
+        );
+        assert.equal(
+          parseStructuredFailure(run.stderr()).data.code,
+          "EXPORT_FAILED",
+        );
+        assert.equal(existsSync(outDir), false);
+      }
+
+      // 2. End-to-end against real Hub: transcript.jsonl & duplicate attachments/report.png normalize cleanly.
+      const hubClient = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-13T10:00:00.000Z";
+      const ws = {
+        mode: "inherit" as const,
+        requestedCwd: "/repo",
+        effectiveCwd: "/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+      const tgt = { harness: "codex", model: "gpt-5-codex" };
+      const ingestRes = await hubClient.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-e2e-att",
+            sentAt: t0,
+            blobs: [
+              {
+                blobHash: attSha,
+                byteLength: attBytes.byteLength,
+                encoding: "base64",
+                contentBase64: attBytes.toString("base64"),
+              },
+            ],
+            attachments: [
+              {
+                attachmentId: ".att_cross",
+                sessionId: "ses_e2e_1",
+                turnId: "trn_e2e_1",
+                delivery: "inline_bytes",
+                originalName: "report.png",
+                byteLength: attBytes.byteLength,
+                sha256: attSha,
+                blobHash: attSha,
+                relativeExportPath: "transcript.jsonl",
+              },
+              {
+                attachmentId: "..att_cross",
+                sessionId: "ses_e2e_2",
+                turnId: "trn_e2e_2",
+                delivery: "inline_bytes",
+                originalName: "report.png",
+                byteLength: attBytes.byteLength,
+                sha256: attSha,
+                blobHash: attSha,
+                relativeExportPath: "attachments/report.png",
+              },
+            ],
+            sessions: [
+              {
+                factHash: "h_ses_e2e_1",
+                session: {
+                  sessionId: "ses_e2e_1",
+                  nodeId: "node-e2e-att",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: tgt,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_e2e_1",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+              {
+                factHash: "h_ses_e2e_2",
+                session: {
+                  sessionId: "ses_e2e_2",
+                  nodeId: "node-e2e-att",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: tgt,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_e2e_2",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: "h_trn_e2e_1",
+                turn: {
+                  turnId: "trn_e2e_1",
+                  sessionId: "ses_e2e_1",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: tgt,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t0,
+                },
+              },
+              {
+                factHash: "h_trn_e2e_2",
+                turn: {
+                  turnId: "trn_e2e_2",
+                  sessionId: "ses_e2e_2",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: tgt,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t0,
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: "h_ent_e2e_1",
+                entry: {
+                  entryId: "ent_e2e_1",
+                  sessionId: "ses_e2e_1",
+                  sequence: 1,
+                  turnId: "trn_e2e_1",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "attachment",
+                  role: "standalone",
+                  contentBlobHash: attSha,
+                  byteLength: attBytes.byteLength,
+                  completeness: "complete",
+                  attachment: {
+                    attachmentId: ".att_cross",
+                    delivery: "inline_bytes",
+                    originalName: "report.png",
+                    byteLength: attBytes.byteLength,
+                    sha256: attSha,
+                    relativeExportPath: "transcript.jsonl",
+                  },
+                },
+              },
+              {
+                factHash: "h_ent_e2e_2",
+                entry: {
+                  entryId: "ent_e2e_2",
+                  sessionId: "ses_e2e_2",
+                  sequence: 1,
+                  turnId: "trn_e2e_2",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "attachment",
+                  role: "standalone",
+                  contentBlobHash: attSha,
+                  byteLength: attBytes.byteLength,
+                  completeness: "complete",
+                  attachment: {
+                    attachmentId: "..att_cross",
+                    delivery: "inline_bytes",
+                    originalName: "report.png",
+                    byteLength: attBytes.byteLength,
+                    sha256: attSha,
+                    relativeExportPath: "attachments/report.png",
+                  },
+                },
+              },
+            ],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(ingestRes.status, 200);
+
+      const okOutDir = path.join(workDir, "ok-normalized");
+      const okRun = testRuntime({
+        args: [
+          "export",
+          "--out",
+          okOutDir,
+          "--hub-url",
+          hub.baseUrl,
+          "--token",
+          hub.readToken,
+        ],
+      });
+      assert.equal(await runCli(okRun.runtime), 0);
+      const okData = parseStructuredData<{
+        readonly inlineAttachmentsDownloaded: number;
+        readonly attachmentPaths: readonly string[];
+      }>(okRun.stdout());
+      assert.equal(okData.inlineAttachmentsDownloaded, 2);
+      assert.deepStrictEqual(okData.attachmentPaths, [
+        buildSafeAttachmentExportPath(".att_cross", "report.png"),
+        buildSafeAttachmentExportPath("..att_cross", "report.png"),
+      ]);
+      const jsonlLines = readFileSync(
+        path.join(okOutDir, "transcript.jsonl"),
+        "utf8",
+      )
+        .trim()
+        .split("\n")
+        .map((l) => {
+          const parsed: unknown = JSON.parse(l);
+          return hubExportRecordSchema.parse(parsed);
+        });
+      assert.equal(jsonlLines.length, 2);
+      for (const line of jsonlLines) {
+        const rel = line.attachment!.relativeExportPath!;
+        assert.equal(
+          Buffer.compare(readFileSync(path.join(okOutDir, rel)), attBytes),
+          0,
+        );
+      }
+    },
+  );
+
+  void it(
+    "stages export atomically with zero residue on non-existent target, rejects symlink escapes, safely replaces old export directories, and supports 0-record empty exports",
+    { timeout: 45_000 },
+    async (t) => {
+      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-atomic-"));
+      const attBytes = Buffer.from("atomic-stage-attachment-payload", "utf8");
+      const attSha = createHash("sha256").update(attBytes).digest("hex");
+      const validRel = buildSafeAttachmentExportPath(
+        "att_stage_1",
+        "stage.bin",
+      );
+
+      const validRecord: HubExportRecord = {
+        entryId: "ent_stage_1",
+        sessionId: "ses_stage",
+        sequence: 1,
+        turnId: "trn_stage",
+        observedAt: "2026-12-13T10:00:00.000Z",
+        source: "harness",
+        kind: "attachment",
+        role: "standalone",
+        byteLength: attBytes.byteLength,
+        completeness: "complete",
+        nodeId: "node-stage",
+        sessionLifecycle: "open",
+        sessionSummaryStatus: "idle",
+        executionTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: "/repo",
+          effectiveCwd: "/repo",
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        attachment: {
+          attachmentId: "att_stage_1",
+          delivery: "inline_bytes",
+          byteLength: attBytes.byteLength,
+          sha256: attSha,
+          relativeExportPath: validRel,
+        },
+      };
+
+      let mockMode: "ok" | "drop_att" | "empty" = "drop_att";
+      const mockServer = http.createServer((req, res) => {
+        const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        if (reqPath === "/api/v1/export/jsonl") {
+          res.writeHead(200, { "content-type": "application/x-ndjson" });
+          res.end(
+            mockMode === "empty" ? "" : `${JSON.stringify(validRecord)}\n`,
+          );
+          return;
+        }
+        if (reqPath === "/api/v1/attachments/att_stage_1") {
+          if (mockMode === "drop_att") {
+            res.writeHead(200, {
+              "content-type": "application/octet-stream",
+              "content-length": String(attBytes.byteLength),
+              "x-content-sha256": attSha,
+            });
+            res.write(attBytes.subarray(0, 5), () => {
+              res.socket?.destroy();
+            });
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "content-length": String(attBytes.byteLength),
+            "x-content-sha256": attSha,
+          });
+          res.end(attBytes);
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        mockServer.once("error", reject);
+        mockServer.listen(0, "127.0.0.1", () => resolve());
+      });
+      const mockAddr = mockServer.address();
+      if (mockAddr === null || typeof mockAddr === "string") {
+        throw new Error("Expected TCP address");
+      }
+      const mockBaseUrl = `http://127.0.0.1:${String(mockAddr.port)}`;
+
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        try {
+          await new Promise<void>((resolve) => {
+            mockServer.close(() => resolve());
+            mockServer.closeAllConnections();
+          });
+        } finally {
+          try {
+            await hub.stop();
+          } finally {
+            rmSync(workDir, { recursive: true, force: true });
+          }
+        }
+      });
+
+      // 1. Non-existent destination + mid-stream failure -> outDir must NOT exist and parent has zero .tmp-* / staging leftovers.
+      const freshParent = path.join(workDir, "fresh-parent");
+      mkdirSync(freshParent, { recursive: true });
+      const nonExistentOut = path.join(freshParent, "nested-miss", "bundle");
+      mockMode = "drop_att";
+      const failFreshRun = testRuntime({
+        args: [
+          "export",
+          "--out",
+          nonExistentOut,
+          "--hub-url",
+          mockBaseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(failFreshRun.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(failFreshRun.stderr()).data.code,
+        "EXPORT_FAILED",
+      );
+      assert.equal(existsSync(nonExistentOut), false);
+      assert.equal(existsSync(path.join(freshParent, "nested-miss")), false);
+      assert.deepStrictEqual(readdirSync(freshParent), []);
+
+      // 2. Symlink escape guards: symlink attachments dir, symlink outDir, and symlink parent dir.
+      const outsideDir = path.join(workDir, "outside-target");
+      mkdirSync(outsideDir, { recursive: true });
+
+      const outWithSymAtt = path.join(workDir, "out-sym-att");
+      mkdirSync(outWithSymAtt, { recursive: true });
+      symlinkSync(outsideDir, path.join(outWithSymAtt, "attachments"));
+
+      const outSymDest = path.join(workDir, "out-sym-dest");
+      symlinkSync(outsideDir, outSymDest);
+
+      const symParent = path.join(workDir, "sym-parent");
+      symlinkSync(outsideDir, symParent);
+      const outUnderSymParent = path.join(symParent, "child-bundle");
+
+      mockMode = "ok";
+      for (const dangerousOut of [
+        outWithSymAtt,
+        outSymDest,
+        outUnderSymParent,
+      ]) {
+        const symRun = testRuntime({
+          args: [
+            "export",
+            "--out",
+            dangerousOut,
+            "--hub-url",
+            mockBaseUrl,
+            "--token",
+            TEST_READ_TOKEN,
+          ],
+        });
+        assert.equal(
+          await runCli(symRun.runtime),
+          1,
+          `Expected symlink escape rejection for ${dangerousOut}`,
+        );
+        assert.equal(
+          parseStructuredFailure(symRun.stderr()).data.code,
+          "EXPORT_FAILED",
+        );
+        assert.deepStrictEqual(readdirSync(outsideDir), []);
+      }
+
+      // 3. Existing old export dir: failed re-export leaves old content intact; successful re-export atomically replaces stale attachments.
+      const existingOut = path.join(workDir, "existing-export");
+      mkdirSync(path.join(existingOut, "attachments"), { recursive: true });
+      writeFileSync(
+        path.join(existingOut, "transcript.jsonl"),
+        "OLD-JSONL\n",
+        "utf8",
+      );
+      writeFileSync(
+        path.join(existingOut, "attachments", "stale.bin"),
+        "OLD-ATT",
+        "utf8",
+      );
+
+      mockMode = "drop_att";
+      const failOverwrite = testRuntime({
+        args: [
+          "export",
+          "--out",
+          existingOut,
+          "--hub-url",
+          mockBaseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(failOverwrite.runtime), 1);
+      assert.equal(
+        readFileSync(path.join(existingOut, "transcript.jsonl"), "utf8"),
+        "OLD-JSONL\n",
+      );
+      assert.equal(
+        readFileSync(
+          path.join(existingOut, "attachments", "stale.bin"),
+          "utf8",
+        ),
+        "OLD-ATT",
+      );
+
+      mockMode = "ok";
+      const okOverwrite = testRuntime({
+        args: [
+          "export",
+          "--out",
+          existingOut,
+          "--hub-url",
+          mockBaseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(okOverwrite.runtime), 0);
+      assert.equal(
+        existsSync(path.join(existingOut, "attachments", "stale.bin")),
+        false,
+      );
+      assert.equal(
+        Buffer.compare(
+          readFileSync(path.join(existingOut, validRel)),
+          attBytes,
+        ),
+        0,
+      );
+      const leftoverEntries = readdirSync(workDir).filter(
+        (name) => name.includes(".tmp-") || name.includes("star-hub-export"),
+      );
+      assert.deepStrictEqual(leftoverEntries, []);
+
+      // 4. 0-record empty export against real Hub and replacing old export dir cleanly.
+      const emptyOut = path.join(workDir, "empty-real-hub");
+      const emptyRealRun = testRuntime({
+        args: [
+          "export",
+          "--node",
+          "node-does-not-exist",
+          "--out",
+          emptyOut,
+          "--hub-url",
+          hub.baseUrl,
+          "--token",
+          hub.readToken,
+        ],
+      });
+      assert.equal(await runCli(emptyRealRun.runtime), 0);
+      const emptyData = parseStructuredData<{
+        readonly recordsCount: number;
+        readonly gapsCount: number;
+        readonly inlineAttachmentsDownloaded: number;
+        readonly externalReferencesCount: number;
+        readonly totalAttachmentBytes: number;
+        readonly attachmentPaths: readonly string[];
+      }>(emptyRealRun.stdout());
+      assert.deepStrictEqual(emptyData, {
+        outDir: emptyOut,
+        transcriptPath: path.join(emptyOut, "transcript.jsonl"),
+        recordsCount: 0,
+        gapsCount: 0,
+        inlineAttachmentsDownloaded: 0,
+        externalReferencesCount: 0,
+        totalAttachmentBytes: 0,
+        attachmentPaths: [],
+      });
+      assert.equal(
+        readFileSync(path.join(emptyOut, "transcript.jsonl"), "utf8"),
+        "",
+      );
+
+      mockMode = "empty";
+      const emptyReplaceRun = testRuntime({
+        args: [
+          "export",
+          "--out",
+          existingOut,
+          "--hub-url",
+          mockBaseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(emptyReplaceRun.runtime), 0);
+      assert.equal(
+        readFileSync(path.join(existingOut, "transcript.jsonl"), "utf8"),
+        "",
+      );
+      assert.equal(existsSync(path.join(existingOut, "attachments")), false);
+    },
+  );
+
+  void it(
+    "returns INVALID_RESPONSE on HTTP 200 HTML or schema-mismatched JSON across all 8 queries and separates local FS write errors from HUB_UNREACHABLE",
+    { timeout: 45_000 },
+    async (t) => {
+      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-resp-"));
+      let queryMode: "html" | "empty_json" = "html";
+      const attBytes = Buffer.from("attachment-write-check", "utf8");
+      const attSha = createHash("sha256").update(attBytes).digest("hex");
+
+      const server = http.createServer((req, res) => {
+        const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        if (reqPath === "/api/v1/attachments/att_local_err") {
+          res.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "content-length": String(attBytes.byteLength),
+            "x-content-sha256": attSha,
+          });
+          res.end(attBytes);
+          return;
+        }
+        if (queryMode === "html") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end("<html><body>upstream proxy page</body></html>");
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const addr = server.address();
+      if (addr === null || typeof addr === "string") {
+        throw new Error("Expected TCP address");
+      }
+      const baseUrl = `http://127.0.0.1:${String(addr.port)}`;
+
+      // Closed port to verify genuine network errors still map to HUB_UNREACHABLE.
+      const closedServer = http.createServer();
+      await new Promise<void>((resolve) =>
+        closedServer.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const closedAddr = closedServer.address();
+      if (closedAddr === null || typeof closedAddr === "string") {
+        throw new Error("Expected TCP address");
+      }
+      const closedUrl = `http://127.0.0.1:${String(closedAddr.port)}`;
+      await new Promise<void>((resolve) => closedServer.close(() => resolve()));
+
+      t.after(async () => {
+        try {
+          await new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          });
+        } finally {
+          rmSync(workDir, { recursive: true, force: true });
+        }
+      });
+
+      const queryCommands: readonly (readonly string[])[] = [
+        ["nodes"],
+        ["node", "node-a"],
+        ["models"],
+        ["sessions"],
+        ["session", "ses_1"],
+        ["turn", "trn_1"],
+        ["entry", "ent_1"],
+        ["diagnostics"],
+      ];
+
+      for (const mode of ["html", "empty_json"] as const) {
+        queryMode = mode;
+        for (const args of queryCommands) {
+          const jsonRun = testRuntime({
+            args: [
+              ...args,
+              "--hub-url",
+              baseUrl,
+              "--token",
+              TEST_READ_TOKEN,
+              "--json",
+            ],
+          });
+          assert.equal(
+            await runCli(jsonRun.runtime),
+            1,
+            `Expected exit code 1 (not 70) for ${args[0]} under mode=${mode}`,
+          );
+          assert.equal(jsonRun.stdout(), "");
+          const parsed = parseStructuredFailure(jsonRun.stderr());
+          assert.equal(parsed.data.code, "INVALID_RESPONSE");
+          assert.equal(parsed.data.statusCode, 200);
+
+          const textRun = testRuntime({
+            args: [
+              ...args,
+              "--hub-url",
+              baseUrl,
+              "--token",
+              TEST_READ_TOKEN,
+              "--output",
+              "text",
+            ],
+          });
+          assert.equal(await runCli(textRun.runtime), 1);
+          assert.match(textRun.stderr(), /\[INVALID_RESPONSE\]/u);
+        }
+      }
+
+      // attachment --out <existingDir> -> WRITE_FAILED (NOT HUB_UNREACHABLE)
+      const existingDir = path.join(workDir, "existing-dir");
+      mkdirSync(existingDir, { recursive: true });
+      const dirErrRun = testRuntime({
+        args: [
+          "attachment",
+          "att_local_err",
+          "--out",
+          existingDir,
+          "--hub-url",
+          baseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(dirErrRun.runtime), 1);
+      const dirErr = parseStructuredFailure(dirErrRun.stderr());
+      assert.equal(dirErr.data.code, "WRITE_FAILED");
+      assert.equal(dirErr.data.message.includes("Unable to reach Hub"), false);
+
+      // attachment --out <path-under-regular-file> -> WRITE_FAILED (ENOTDIR)
+      const regularFile = path.join(workDir, "regular-file");
+      writeFileSync(regularFile, "not-a-dir", "utf8");
+      const notDirRun = testRuntime({
+        args: [
+          "attachment",
+          "att_local_err",
+          "--out",
+          path.join(regularFile, "child.bin"),
+          "--hub-url",
+          baseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(notDirRun.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(notDirRun.stderr()).data.code,
+        "WRITE_FAILED",
+      );
+
+      // attachment --out <symlink> -> WRITE_FAILED
+      const symTarget = path.join(workDir, "sym-target.bin");
+      const symOut = path.join(workDir, "sym-out.bin");
+      symlinkSync(symTarget, symOut);
+      const symAttRun = testRuntime({
+        args: [
+          "attachment",
+          "att_local_err",
+          "--out",
+          symOut,
+          "--hub-url",
+          baseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(symAttRun.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(symAttRun.stderr()).data.code,
+        "WRITE_FAILED",
+      );
+      assert.equal(existsSync(symTarget), false);
+
+      // export --out <existingFile> -> EXPORT_FAILED (NOT HUB_UNREACHABLE)
+      const exportFileDest = testRuntime({
+        args: [
+          "export",
+          "--out",
+          regularFile,
+          "--hub-url",
+          baseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(exportFileDest.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(exportFileDest.stderr()).data.code,
+        "EXPORT_FAILED",
+      );
+
+      // Closed Hub port still produces HUB_UNREACHABLE on attachment & export.
+      const unreachAtt = testRuntime({
+        args: [
+          "attachment",
+          "att_local_err",
+          "--out",
+          path.join(workDir, "never.bin"),
+          "--hub-url",
+          closedUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(unreachAtt.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(unreachAtt.stderr()).data.code,
+        "HUB_UNREACHABLE",
+      );
+    },
+  );
+
+  void it(
+    "displays diagnostics-only node harness health via CLI and verifies CLI pagination & out-of-order lost sessions across timezones",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        await hub.stop();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-13T18:00:00+08:00"; // 10:00:00Z
+      const t1 = "2026-12-13T10:30:00Z";
+      const t2 = "2026-12-13T10:30:00.500Z";
+      const target = { harness: "codex", model: "gpt-5-codex" };
+      const ws = {
+        mode: "inherit" as const,
+        requestedCwd: "/repo",
+        effectiveCwd: "/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+
+      const b1 = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-diag-cli",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_cli_s1",
+                session: {
+                  sessionId: "ses_cli_tz_1",
+                  nodeId: "node-diag-cli",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_cli_1",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+              {
+                factHash: "h_cli_s2",
+                session: {
+                  sessionId: "ses_cli_tz_2",
+                  nodeId: "node-diag-cli",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_cli_2a",
+                  latestTurnStatus: "completed",
+                  createdAt: t1,
+                  updatedAt: t1,
+                },
+              },
+              {
+                factHash: "h_cli_s3",
+                session: {
+                  sessionId: "ses_cli_tz_3",
+                  nodeId: "node-diag-cli",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_cli_3",
+                  latestTurnStatus: "completed",
+                  createdAt: t2,
+                  updatedAt: t2,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: "h_cli_t2a",
+                turn: {
+                  turnId: "trn_cli_2a",
+                  sessionId: "ses_cli_tz_2",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t1,
+                  endedAt: t1,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+            diagnostics: {
+              nodeId: "node-diag-cli",
+              pid: 555,
+              startedAt: t0,
+              observedAt: t2,
+              tracingEnabled: false,
+              workerPool: {
+                hits: 1,
+                misses: 0,
+                evictions: 0,
+                managedProcesses: [],
+              },
+              phaseTimingsMs: {},
+              storage: { dbBytes: 1024, blobBytes: 0, capacityBlocked: false },
+              outbox: { pendingCount: 0, pendingBytes: 0, ackedCount: 0 },
+              harnesses: [
+                {
+                  harness: "codex",
+                  status: "auth_failed",
+                  message: "Diag-only token expired",
+                  observedAt: t2,
+                },
+              ],
+              transcriptGapsCount: 0,
+            },
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(b1.status, 200);
+
+      // Out-of-order lost snapshot for ses_cli_tz_2 (turn 2 lost before turn 2 row arrives).
+      const b2 = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-diag-cli",
+            sentAt: t2,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_cli_s2_lost",
+                session: {
+                  sessionId: "ses_cli_tz_2",
+                  nodeId: "node-diag-cli",
+                  lifecycle: "open",
+                  summaryStatus: "lost",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 2,
+                  latestTurnId: "trn_cli_2b",
+                  latestTurnStatus: "lost",
+                  createdAt: t1,
+                  updatedAt: t2,
+                },
+              },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(b2.status, 200);
+
+      const env = {
+        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_TOKEN: hub.readToken,
+      };
+      const nodeText = testRuntime({
+        args: ["node", "node-diag-cli", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(nodeText.runtime), 0);
+      assert.match(nodeText.stdout(), /Harness codex: status=auth_failed/u);
+      assert.match(nodeText.stdout(), /Diag-only token expired/u);
+
+      const lostCli = testRuntime({
+        args: ["sessions", "--node", "node-diag-cli", "--status", "lost"],
+        env,
+      });
+      assert.equal(await runCli(lostCli.runtime), 0);
+      const lostData = parseStructuredData<HubSessionsResponse>(
+        lostCli.stdout(),
+      );
+      assert.deepStrictEqual(
+        lostData.items.map((s) => s.sessionId),
+        ["ses_cli_tz_2"],
+      );
+
+      // Paginate sessions across t2 (with ms), t1 (no ms), t0 (+08:00) via CLI.
+      const p1Run = testRuntime({
+        args: ["sessions", "--node", "node-diag-cli", "--limit", "2"],
+        env,
+      });
+      assert.equal(await runCli(p1Run.runtime), 0);
+      const p1 = parseStructuredData<HubSessionsResponse>(p1Run.stdout());
+      assert.deepStrictEqual(
+        p1.items.map((s) => s.sessionId),
+        ["ses_cli_tz_3", "ses_cli_tz_2"],
+      );
+      assert.ok(p1.nextCursor !== undefined);
+
+      const p2Run = testRuntime({
+        args: [
+          "sessions",
+          "--node",
+          "node-diag-cli",
+          "--limit",
+          "2",
+          "--cursor",
+          p1.nextCursor,
+        ],
+        env,
+      });
+      assert.equal(await runCli(p2Run.runtime), 0);
+      const p2 = parseStructuredData<HubSessionsResponse>(p2Run.stdout());
+      assert.deepStrictEqual(
+        p2.items.map((s) => s.sessionId),
+        ["ses_cli_tz_1"],
+      );
+      assert.equal(p2.nextCursor, undefined);
     },
   );
 });

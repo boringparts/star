@@ -13,7 +13,6 @@ import {
   effortSelectionSchema,
   executionTargetSchema,
   executionTargetsEqual,
-  isSafeRelativeExportPath,
   isTerminalTurnStatus,
   milestoneKindSchema,
   quotaWindowSchema,
@@ -277,7 +276,22 @@ function compareIsoTimestamps(left: string, right: string): number {
   ) {
     return leftMs - rightMs;
   }
-  return left.localeCompare(right);
+  return compareStrings(left, right);
+}
+
+function compareSessionsDesc(left: AgentSession, right: AgentSession): number {
+  const timeCmp = compareIsoTimestamps(right.createdAt, left.createdAt);
+  if (timeCmp !== 0) {
+    return timeCmp;
+  }
+  return compareStrings(left.sessionId, right.sessionId);
+}
+
+function compareToolCallsAsc(left: ToolCall, right: ToolCall): number {
+  return (
+    compareIsoTimestamps(left.startedAt, right.startedAt) ||
+    compareStrings(left.toolCallId, right.toolCallId)
+  );
 }
 
 function decodeBase64Strict(
@@ -2970,7 +2984,9 @@ export class HubStorage {
         ? parseJsonWithSchema(optStr(nodeRow, "catalog_json"), rawCatalogSchema)
         : undefined;
 
-    const sessions = sessionRows.map((row) => this.#projectSession(row));
+    const sessions = sessionRows
+      .map((row) => this.#projectSession(row))
+      .toSorted(compareSessionsDesc);
     const quotaSnapshots = this.#getLatestQuotaSnapshotsForNode(nodeId);
     const lastHeartbeatAt =
       nodeRow !== undefined
@@ -3009,11 +3025,10 @@ export class HubStorage {
       .map((row) => this.#projectTurn(asPlainRow(row)));
     const latestTurn = turns.at(-1);
     const toolCalls = this.#db
-      .prepare(
-        "SELECT * FROM hub_tool_calls WHERE session_id = ? ORDER BY started_at ASC, tool_call_id ASC",
-      )
+      .prepare("SELECT * FROM hub_tool_calls WHERE session_id = ?")
       .all(sessionId)
-      .map((row) => this.#projectToolCall(asPlainRow(row)));
+      .map((row) => this.#projectToolCall(asPlainRow(row)))
+      .toSorted(compareToolCallsAsc);
 
     const entrySlice = this.#readTranscriptIndexSlice({
       whereSql: "session_id = ?",
@@ -3082,11 +3097,11 @@ export class HubStorage {
     const toolCalls = this.#db
       .prepare(
         `SELECT * FROM hub_tool_calls
-         WHERE session_id = ? AND turn_id = ?
-         ORDER BY started_at ASC, tool_call_id ASC`,
+         WHERE session_id = ? AND turn_id = ?`,
       )
       .all(session.sessionId, turnId)
-      .map((row) => this.#projectToolCall(asPlainRow(row)));
+      .map((row) => this.#projectToolCall(asPlainRow(row)))
+      .toSorted(compareToolCallsAsc);
 
     const entrySlice = this.#readTranscriptIndexSlice({
       whereSql: "session_id = ? AND turn_id = ?",
@@ -3419,13 +3434,7 @@ export class HubStorage {
       });
     }
 
-    matched.sort((left, right) => {
-      const timeCmp = compareIsoTimestamps(right.createdAt, left.createdAt);
-      if (timeCmp !== 0) {
-        return timeCmp;
-      }
-      return compareStrings(left.sessionId, right.sessionId);
-    });
+    matched.sort(compareSessionsDesc);
 
     return paginateSorted({
       items: matched,
@@ -3557,15 +3566,16 @@ export class HubStorage {
         }
 
         for (const row of batchRows) {
-          const entry = this.#hydrateTranscriptRecord(row);
-          afterSequence = entry.sequence;
-          const observedMs = Date.parse(entry.observedAt);
+          afterSequence = reqNum(row, "sequence");
+          const observedMs = Date.parse(reqStr(row, "observed_at"));
           if (fromMs !== undefined && observedMs < fromMs) {
             continue;
           }
           if (toMs !== undefined && observedMs > toMs) {
             continue;
           }
+
+          const entry = this.#hydrateTranscriptRecord(row);
 
           const normalizedAttachment =
             entry.attachment !== undefined
@@ -3651,18 +3661,12 @@ export class HubStorage {
       };
     }
 
-    const safePath =
-      attachment.relativeExportPath !== undefined &&
-      isSafeRelativeExportPath(attachment.relativeExportPath)
-        ? attachment.relativeExportPath
-        : buildSafeAttachmentExportPath(
-            attachment.attachmentId,
-            attachment.originalName,
-          );
-
     return {
       ...attachment,
-      relativeExportPath: safePath,
+      relativeExportPath: buildSafeAttachmentExportPath(
+        attachment.attachmentId,
+        attachment.originalName,
+      ),
     };
   }
 
@@ -3903,30 +3907,59 @@ export class HubStorage {
 
     const turnRows = this.#db
       .prepare(
-        "SELECT turn_id, status FROM hub_turns WHERE session_id = ? ORDER BY turn_seq DESC",
+        "SELECT turn_id, turn_seq, status FROM hub_turns WHERE session_id = ? ORDER BY turn_seq DESC",
       )
       .all(sessionId)
       .map(asPlainRow);
 
-    const reportedTurnCount = reqNum(row, "reported_turn_count");
-    const turnCount =
-      turnRows.length > 0
-        ? Math.max(turnRows.length, reportedTurnCount)
-        : reportedTurnCount;
-
     const latestTurnRow = turnRows[0];
-    const latestTurnId =
+    const highestTurnSeq =
+      latestTurnRow !== undefined ? reqNum(latestTurnRow, "turn_seq") : 0;
+    const reportedTurnCount = reqNum(row, "reported_turn_count");
+    const turnCount = Math.max(
+      highestTurnSeq,
+      turnRows.length,
+      reportedTurnCount,
+    );
+
+    const reportedLatestTurnId = optStr(row, "reported_latest_turn_id");
+    const reportedLatestTurnStatusRaw = optStr(
+      row,
+      "reported_latest_turn_status",
+    );
+    const reportedLatestTurnStatus =
+      reportedLatestTurnStatusRaw !== undefined
+        ? turnStatusSchema.parse(reportedLatestTurnStatusRaw)
+        : undefined;
+
+    const rowTurnId =
       latestTurnRow !== undefined
         ? reqStr(latestTurnRow, "turn_id")
-        : optStr(row, "reported_latest_turn_id");
-    const latestTurnStatusRaw =
-      latestTurnRow !== undefined
-        ? reqStr(latestTurnRow, "status")
-        : optStr(row, "reported_latest_turn_status");
-    const latestTurnStatus =
-      latestTurnStatusRaw !== undefined
-        ? turnStatusSchema.parse(latestTurnStatusRaw)
         : undefined;
+    const rowTurnStatus =
+      latestTurnRow !== undefined
+        ? turnStatusSchema.parse(reqStr(latestTurnRow, "status"))
+        : undefined;
+
+    let latestTurnId = rowTurnId ?? reportedLatestTurnId;
+    let latestTurnStatus = rowTurnStatus ?? reportedLatestTurnStatus;
+
+    if (latestTurnRow !== undefined && rowTurnStatus !== undefined) {
+      if (reportedTurnCount > highestTurnSeq) {
+        if (reportedLatestTurnId !== undefined) {
+          latestTurnId = reportedLatestTurnId;
+          latestTurnStatus = reportedLatestTurnStatus;
+        } else if (reportedLatestTurnStatus !== undefined) {
+          latestTurnStatus = reportedLatestTurnStatus;
+        }
+      } else if (
+        rowTurnId === reportedLatestTurnId &&
+        reportedLatestTurnStatus !== undefined &&
+        turnStatusRank(reportedLatestTurnStatus) > turnStatusRank(rowTurnStatus)
+      ) {
+        latestTurnStatus = reportedLatestTurnStatus;
+      }
+    }
 
     const effort = optStr(row, "effort");
     const observedTarget = this.#projectObservedTarget(row);

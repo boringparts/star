@@ -52,6 +52,10 @@ function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+function hash8(raw: string): string {
+  return sha256(raw).slice(0, 8);
+}
+
 void describe("@star/protocol domain contracts", () => {
   void it("derives agentSession summary status across the complete truth table", () => {
     const cases: readonly {
@@ -817,13 +821,36 @@ void describe("@star/protocol domain contracts", () => {
   void it("validates Hub query, pagination, export record, and safe attachment export path contracts", () => {
     assert.equal(
       buildSafeAttachmentExportPath("att_1", "../../dir/my file (v1).png"),
-      "attachments/att_1-my_file__v1_.png",
+      `attachments/att_1-${hash8("att_1")}-my_file__v1_.png`,
     );
     assert.equal(
       buildSafeAttachmentExportPath("att_2"),
-      "attachments/att_2-attachment.bin",
+      `attachments/att_2-${hash8("att_2")}-attachment.bin`,
     );
+    // Leading-dot stripping and 80-char truncation must never collide across distinct IDs.
+    assert.notEqual(
+      buildSafeAttachmentExportPath(".att_1", "report.png"),
+      buildSafeAttachmentExportPath("..att_1", "report.png"),
+    );
+    const longPrefix = "a".repeat(85);
+    assert.notEqual(
+      buildSafeAttachmentExportPath(`${longPrefix}_1`, "report.png"),
+      buildSafeAttachmentExportPath(`${longPrefix}_2`, "report.png"),
+    );
+
     assert.equal(isSafeRelativeExportPath("attachments/att_1-file.bin"), true);
+    assert.equal(
+      isSafeRelativeExportPath(`attachments/att_1-${hash8("att_1")}-file.bin`),
+      true,
+    );
+    assert.equal(isSafeRelativeExportPath("transcript.jsonl"), false);
+    assert.equal(isSafeRelativeExportPath("attachments"), false);
+    assert.equal(isSafeRelativeExportPath("attachments/"), false);
+    assert.equal(isSafeRelativeExportPath("attachments/."), false);
+    assert.equal(isSafeRelativeExportPath("attachments/.."), false);
+    assert.equal(isSafeRelativeExportPath("attachments/.hidden"), false);
+    assert.equal(isSafeRelativeExportPath("attachments/foo/bar.bin"), false);
+    assert.equal(isSafeRelativeExportPath("other/file.bin"), false);
     assert.equal(isSafeRelativeExportPath("../escape.bin"), false);
     assert.equal(isSafeRelativeExportPath("/abs/path.bin"), false);
     assert.equal(isSafeRelativeExportPath("attachments/../escape.bin"), false);

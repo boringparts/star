@@ -24,6 +24,7 @@ export type HubConnectionFailure = {
     | "HTTP_ERROR"
     | "ABORTED"
     | "INVALID_RESPONSE"
+    | "WRITE_FAILED"
     | "EXPORT_FAILED";
   readonly message: string;
   readonly statusCode?: number;
@@ -92,6 +93,22 @@ export function resolveHubConnection(options: {
         kind: "failure",
         code: "INVALID_HUB_URL",
         message: `Invalid Hub URL '${rawUrl}'. Only http:// and https:// URLs with a host are supported.`,
+      },
+    };
+  }
+
+  if (
+    parsedUrl.search.length > 0 ||
+    parsedUrl.hash.length > 0 ||
+    rawUrl.includes("?") ||
+    rawUrl.includes("#")
+  ) {
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        code: "INVALID_HUB_URL",
+        message: `Invalid Hub URL '${rawUrl}'. Hub base URL must not include a query string (?...) or fragment (#...).`,
       },
     };
   }

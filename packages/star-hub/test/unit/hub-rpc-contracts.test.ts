@@ -5,6 +5,7 @@ import type { HubApi } from "@star/api/rpc";
 import { hc } from "hono/client";
 
 import { normalizeCliArgv } from "../../src/cli/normalize-argv.ts";
+import { presentNodeDetailText } from "../../src/cli/presenters.ts";
 import {
   toSafeTextLines,
   toSingleSafeLine,
@@ -153,6 +154,130 @@ void describe("star-hub RPC contract and connection helpers", () => {
       assert.equal(envFallback.baseUrl, "http://127.0.0.1:4310");
       assert.equal(envFallback.headers.authorization, "Bearer env-read-token");
     }
+
+    for (const badQueryOrHash of [
+      "http://127.0.0.1:4310?x=1",
+      "http://127.0.0.1:4310/#frag",
+      "http://127.0.0.1:4310?",
+      "http://127.0.0.1:4310#",
+    ]) {
+      const viaArg = resolveHubConnection({
+        hubUrl: badQueryOrHash,
+        env: { STAR_HUB_URL: "http://127.0.0.1:4310" },
+      });
+      assert.equal(
+        viaArg.ok,
+        false,
+        `Expected rejection for ${badQueryOrHash}`,
+      );
+      if (!viaArg.ok) {
+        assert.equal(viaArg.failure.code, "INVALID_HUB_URL");
+      }
+
+      const viaEnv = resolveHubConnection({
+        env: { STAR_HUB_URL: badQueryOrHash },
+      });
+      assert.equal(viaEnv.ok, false);
+      if (!viaEnv.ok) {
+        assert.equal(viaEnv.failure.code, "INVALID_HUB_URL");
+      }
+    }
+  });
+
+  void it("renders node detail harness health from diagnostics even when catalog is absent and prefers newer observedAt", () => {
+    const tOlder = "2026-12-13T09:00:00.000Z";
+    const tNewer = "2026-12-13T10:00:00.000Z";
+    const diagOnly = presentNodeDetailText({
+      nodeId: "node-diag-only",
+      lastHeartbeatAt: tNewer,
+      diagnosticsObservedAt: tNewer,
+      diagnostics: {
+        nodeId: "node-diag-only",
+        pid: 101,
+        startedAt: tOlder,
+        observedAt: tNewer,
+        tracingEnabled: false,
+        workerPool: { hits: 0, misses: 0, evictions: 0, managedProcesses: [] },
+        phaseTimingsMs: {},
+        storage: { dbBytes: 1024, blobBytes: 0, capacityBlocked: false },
+        outbox: { pendingCount: 0, pendingBytes: 0, ackedCount: 0 },
+        harnesses: [
+          {
+            harness: "codex",
+            status: "auth_failed",
+            message: "Login expired",
+            observedAt: tNewer,
+          },
+        ],
+        transcriptGapsCount: 0,
+      },
+      quotaSnapshots: [],
+      sessions: [],
+      sessionsCount: 0,
+    });
+    assert.match(
+      diagOnly.lines.join("\n"),
+      /Harness codex: status=auth_failed/u,
+    );
+
+    const merged = presentNodeDetailText({
+      nodeId: "node-merged",
+      lastHeartbeatAt: tNewer,
+      catalogObservedAt: tOlder,
+      diagnosticsObservedAt: tNewer,
+      catalog: {
+        nodeId: "node-merged",
+        observedAt: tOlder,
+        harnesses: [
+          {
+            harness: "codex",
+            status: "ready",
+            version: "0.177.0",
+            observedAt: tOlder,
+          },
+          {
+            harness: "opencode",
+            status: "ready",
+            version: "2.4.5",
+            observedAt: tOlder,
+          },
+        ],
+        models: [],
+      },
+      diagnostics: {
+        nodeId: "node-merged",
+        pid: 102,
+        startedAt: tOlder,
+        observedAt: tNewer,
+        tracingEnabled: false,
+        workerPool: { hits: 1, misses: 0, evictions: 0, managedProcesses: [] },
+        phaseTimingsMs: {},
+        storage: { dbBytes: 1024, blobBytes: 0, capacityBlocked: false },
+        outbox: { pendingCount: 0, pendingBytes: 0, ackedCount: 0 },
+        harnesses: [
+          {
+            harness: "codex",
+            status: "protocol_error",
+            version: "0.177.0",
+            message: "429 quota",
+            observedAt: tNewer,
+          },
+        ],
+        transcriptGapsCount: 0,
+      },
+      quotaSnapshots: [],
+      sessions: [],
+      sessionsCount: 0,
+    });
+    const mergedText = merged.lines.join("\n");
+    assert.match(mergedText, /Harness codex: status=protocol_error/u);
+    assert.equal(
+      mergedText.includes(
+        "status=ready version=0.177.0 observedAt=2026-12-13T09",
+      ),
+      false,
+    );
+    assert.match(mergedText, /Harness opencode: status=ready/u);
   });
 
   void it("normalizes --json before `--` and sanitizes multiline/NUL text safely", () => {

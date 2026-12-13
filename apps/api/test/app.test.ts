@@ -12,7 +12,11 @@ import type {
   HubIngestBatchRequest,
   RawCatalog,
 } from "@star/protocol";
-import { hubExportRecordSchema } from "@star/protocol";
+import {
+  buildSafeAttachmentExportPath,
+  hubExportRecordSchema,
+  isSafeRelativeExportPath,
+} from "@star/protocol";
 import { hc } from "hono/client";
 
 import { createHubApp } from "../src/runtime.ts";
@@ -3663,7 +3667,7 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
       assert.equal(parsedRecords[0]?.customTag, "alpha-1");
       assert.equal(
         parsedRecords[2]?.attachment?.relativeExportPath,
-        "attachments/att_export_1-trace__v1_.bin",
+        buildSafeAttachmentExportPath("att_export_1", "../dir/trace (v1).bin"),
       );
       assert.equal(parsedRecords[3]?.kind, "gap");
       assert.equal(parsedRecords[3]?.turnStatus, "lost");
@@ -3697,6 +3701,703 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
       assert.deepStrictEqual(
         winLines.map((r) => r.entryId),
         ["ent_a_4", "ent_a_5"],
+      );
+    },
+  );
+
+  void it(
+    "normalizes colliding, transcript-overwriting, leading-dot, and long-prefix inline attachment export paths into unique attachments/* paths",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startTempHubServer();
+      t.after(async () => {
+        await hub.close();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-13T09:00:00.000Z";
+      const longPrefix = "a".repeat(82);
+      const cases = [
+        {
+          sessionId: "ses_att_1",
+          turnId: "trn_att_1",
+          entryId: "ent_att_1",
+          attachmentId: ".att_dup",
+          originalName: "report.png",
+          relativeExportPath: "transcript.jsonl",
+          payload: "payload-dot-1",
+        },
+        {
+          sessionId: "ses_att_2",
+          turnId: "trn_att_2",
+          entryId: "ent_att_2",
+          attachmentId: "..att_dup",
+          originalName: "report.png",
+          relativeExportPath: "attachments/report.png",
+          payload: "payload-dot-2",
+        },
+        {
+          sessionId: "ses_att_3",
+          turnId: "trn_att_3",
+          entryId: "ent_att_3",
+          attachmentId: `${longPrefix}_1`,
+          originalName: "report.png",
+          relativeExportPath: "attachments/report.png",
+          payload: "payload-long-1",
+        },
+        {
+          sessionId: "ses_att_4",
+          turnId: "trn_att_4",
+          entryId: "ent_att_4",
+          attachmentId: `${longPrefix}_2`,
+          originalName: "report.png",
+          relativeExportPath: "attachments/foo/bar.bin",
+          payload: "payload-long-2",
+        },
+      ] as const;
+
+      const workspace = {
+        mode: "inherit" as const,
+        requestedCwd: "/tmp/ws",
+        effectiveCwd: "/tmp/ws",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+      const target = { harness: "codex", model: "gpt-5-codex" };
+
+      const ingestRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-att",
+            sentAt: t0,
+            blobs: cases.map((c) => {
+              const buf = Buffer.from(c.payload, "utf8");
+              return {
+                blobHash: sha256Hex(buf),
+                byteLength: buf.byteLength,
+                encoding: "base64" as const,
+                contentBase64: buf.toString("base64"),
+              };
+            }),
+            attachments: cases.map((c) => {
+              const buf = Buffer.from(c.payload, "utf8");
+              const sha = sha256Hex(buf);
+              return {
+                attachmentId: c.attachmentId,
+                sessionId: c.sessionId,
+                turnId: c.turnId,
+                delivery: "inline_bytes" as const,
+                mediaType: "application/octet-stream",
+                originalName: c.originalName,
+                byteLength: buf.byteLength,
+                sha256: sha,
+                blobHash: sha,
+                relativeExportPath: c.relativeExportPath,
+              };
+            }),
+            sessions: cases.map((c) => ({
+              factHash: sha256Hex(c.sessionId),
+              session: {
+                sessionId: c.sessionId,
+                nodeId: "node-att",
+                lifecycle: "open" as const,
+                summaryStatus: "idle" as const,
+                executionTarget: target,
+                effortSelection: "harness_default" as const,
+                workspace,
+                archiveMode: "hub" as const,
+                nativeContextRecoverable: true,
+                turnCount: 1,
+                latestTurnId: c.turnId,
+                latestTurnStatus: "completed" as const,
+                createdAt: t0,
+                updatedAt: t0,
+              },
+            })),
+            turns: cases.map((c) => ({
+              factHash: sha256Hex(c.turnId),
+              turn: {
+                turnId: c.turnId,
+                sessionId: c.sessionId,
+                turnSeq: 1,
+                status: "completed" as const,
+                requestedTarget: target,
+                effortSelection: "harness_default" as const,
+                hasTranscriptGap: false,
+                startedAt: t0,
+                endedAt: t0,
+              },
+            })),
+            transcriptEntries: cases.map((c) => {
+              const buf = Buffer.from(c.payload, "utf8");
+              return {
+                factHash: sha256Hex(c.entryId),
+                entry: {
+                  entryId: c.entryId,
+                  sessionId: c.sessionId,
+                  sequence: 1,
+                  turnId: c.turnId,
+                  observedAt: t0,
+                  source: "harness" as const,
+                  harness: "codex",
+                  kind: "attachment" as const,
+                  role: "standalone" as const,
+                  contentBlobHash: sha256Hex(buf),
+                  byteLength: buf.byteLength,
+                  completeness: "complete" as const,
+                  attachment: {
+                    attachmentId: c.attachmentId,
+                    delivery: "inline_bytes" as const,
+                    originalName: c.originalName,
+                    byteLength: buf.byteLength,
+                    sha256: sha256Hex(buf),
+                    relativeExportPath: c.relativeExportPath,
+                  },
+                },
+              };
+            }),
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(ingestRes.status, 200);
+
+      const exportRes = await client.api.v1.export.jsonl.$get(
+        { query: { nodeId: "node-att" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(exportRes.status, 200);
+      const exported = (await exportRes.text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+      assert.equal(exported.length, 4);
+
+      const relPaths = new Set<string>();
+      for (const rec of exported) {
+        const rel = rec.attachment?.relativeExportPath;
+        assert.ok(rel !== undefined);
+        assert.equal(isSafeRelativeExportPath(rel), true, `Unsafe rel: ${rel}`);
+        assert.notEqual(rel, "transcript.jsonl");
+        assert.equal(
+          rel,
+          buildSafeAttachmentExportPath(
+            rec.attachment!.attachmentId,
+            rec.attachment!.originalName,
+          ),
+        );
+        relPaths.add(rel);
+      }
+      assert.equal(relPaths.size, 4);
+    },
+  );
+
+  void it(
+    "preserves newer session turn summaries under out-of-order batches and aligns cross-timezone / mixed-format ISO sorting with pagination cursors",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startTempHubServer();
+      t.after(async () => {
+        await hub.close();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-13T10:00:00.000Z";
+      const t1 = "2026-12-13T10:01:00.000Z";
+      const target = { harness: "codex", model: "gpt-5-codex" };
+      const workspace = {
+        mode: "inherit" as const,
+        requestedCwd: "/tmp/ws-ooo",
+        effectiveCwd: "/tmp/ws-ooo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+
+      // 1. Out-of-order session snapshots vs hub_turns:
+      // 1a: ses_ooo_newer has turn 1 completed in hub_turns, then receives session snapshot turnCount=2, latestTurnId=trn_ooo_2, status=lost BEFORE trn_ooo_2 arrives.
+      // 1b: ses_ooo_same_turn has turn 1 running in hub_turns, then receives session snapshot turnCount=1, latestTurnId=trn_same_1, status=lost.
+      // 1c: ses_ooo_seq2_first receives reportedTurnCount=0 initially, then turnSeq=2 arrives before turnSeq=1.
+      const batch1 = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-ooo",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_ooo_newer_1"),
+                session: {
+                  sessionId: "ses_ooo_newer",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_ooo_1",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+              {
+                factHash: sha256Hex("ses_ooo_same_1"),
+                session: {
+                  sessionId: "ses_ooo_same_turn",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "running",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  latestTurnId: "trn_same_1",
+                  latestTurnStatus: "running",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+              {
+                factHash: sha256Hex("ses_ooo_seq2_init"),
+                session: {
+                  sessionId: "ses_ooo_seq2_first",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "created",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 0,
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex("trn_ooo_1"),
+                turn: {
+                  turnId: "trn_ooo_1",
+                  sessionId: "ses_ooo_newer",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t0,
+                },
+              },
+              {
+                factHash: sha256Hex("trn_same_1_run"),
+                turn: {
+                  turnId: "trn_same_1",
+                  sessionId: "ses_ooo_same_turn",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: sha256Hex("ent_ooo_1"),
+                entry: {
+                  entryId: "ent_ooo_1",
+                  sessionId: "ses_ooo_newer",
+                  sequence: 1,
+                  turnId: "trn_ooo_1",
+                  observedAt: t0,
+                  source: "star",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentText: "hello",
+                  byteLength: 5,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(batch1.status, 200);
+
+      const batch2 = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-ooo",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_ooo_newer_2_lost"),
+                session: {
+                  sessionId: "ses_ooo_newer",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "lost",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 2,
+                  latestTurnId: "trn_ooo_2",
+                  latestTurnStatus: "lost",
+                  createdAt: t0,
+                  updatedAt: t1,
+                },
+              },
+              {
+                factHash: sha256Hex("ses_ooo_same_2_lost"),
+                session: {
+                  sessionId: "ses_ooo_same_turn",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "lost",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  latestTurnId: "trn_same_1",
+                  latestTurnStatus: "lost",
+                  createdAt: t0,
+                  updatedAt: t1,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex("trn_seq2_only"),
+                turn: {
+                  turnId: "trn_seq2_only",
+                  sessionId: "ses_ooo_seq2_first",
+                  turnSeq: 2,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t1,
+                  endedAt: t1,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(batch2.status, 200);
+
+      const lostSessionsRes = await client.api.v1.sessions.$get(
+        { query: { nodeId: "node-ooo", summaryStatus: "lost" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(lostSessionsRes.status, 200);
+      if (lostSessionsRes.status === 200) {
+        const lostData = await lostSessionsRes.json();
+        assert.deepStrictEqual(
+          lostData.items.map((s) => s.sessionId),
+          ["ses_ooo_newer", "ses_ooo_same_turn"],
+        );
+        assert.equal(lostData.items[0]?.turnCount, 2);
+        assert.equal(lostData.items[0]?.latestTurnId, "trn_ooo_2");
+        assert.equal(lostData.items[0]?.latestTurnStatus, "lost");
+        assert.equal(lostData.items[1]?.latestTurnStatus, "lost");
+      }
+
+      const seq2SessionRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_ooo_seq2_first" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(seq2SessionRes.status, 200);
+      if (seq2SessionRes.status === 200) {
+        const seq2Detail = await seq2SessionRes.json();
+        assert.equal(seq2Detail.session.turnCount, 2);
+        assert.equal(seq2Detail.session.latestTurnId, "trn_seq2_only");
+        assert.equal(seq2Detail.session.summaryStatus, "idle");
+      }
+
+      const oooExportRes = await client.api.v1.export.jsonl.$get(
+        { query: { sessionId: "ses_ooo_newer" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(oooExportRes.status, 200);
+      const oooExported = (await oooExportRes.text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+      assert.equal(oooExported[0]?.sessionSummaryStatus, "lost");
+
+      // 2. Cross-timezone & mixed-format ISO timestamps sorting + pagination cursor consistency.
+      const tzSessions = [
+        { id: "ses_tz_oldest", createdAt: "2026-12-13T18:00:00+08:00" }, // 10:00:00.000Z
+        { id: "ses_tz_mid_no_ms", createdAt: "2026-12-13T10:30:00Z" }, // 10:30:00.000Z
+        { id: "ses_tz_mid_with_ms", createdAt: "2026-12-13T10:30:00.500Z" }, // 10:30:00.500Z
+        { id: "ses_tz_tie_plus", createdAt: "2026-12-13T11:00:00+00:00" }, // 11:00:00.000Z
+        { id: "ses_tz_tie_minus", createdAt: "2026-12-13T11:00:00-00:00" }, // 11:00:00.000Z
+        { id: "ses_tz_tie_ms", createdAt: "2026-12-13T11:00:00.000+00:00" }, // 11:00:00.000Z
+      ] as const;
+
+      const tzBatchRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-tz",
+            sentAt: "2026-12-13T12:00:00Z",
+            blobs: [],
+            attachments: [],
+            sessions: tzSessions.map((s) => ({
+              factHash: sha256Hex(s.id),
+              session: {
+                sessionId: s.id,
+                nodeId: "node-tz",
+                lifecycle: "open" as const,
+                summaryStatus: "idle" as const,
+                executionTarget: target,
+                effortSelection: "harness_default" as const,
+                workspace,
+                archiveMode: "hub" as const,
+                nativeContextRecoverable: true,
+                turnCount: 1,
+                latestTurnId: `trn_${s.id}`,
+                latestTurnStatus: "completed" as const,
+                createdAt: s.createdAt,
+                updatedAt: s.createdAt,
+              },
+            })),
+            turns: [
+              {
+                factHash: sha256Hex("trn_tz_oldest"),
+                turn: {
+                  turnId: "trn_ses_tz_oldest",
+                  sessionId: "ses_tz_oldest",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: "2026-12-13T18:00:00+08:00",
+                  endedAt: "2026-12-13T19:00:00+08:00",
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: sha256Hex("ent_tz_out"),
+                entry: {
+                  entryId: "ent_tz_out",
+                  sessionId: "ses_tz_oldest",
+                  sequence: 1,
+                  turnId: "trn_ses_tz_oldest",
+                  observedAt: "2026-12-13T18:00:00+08:00", // 10:00Z (outside window)
+                  source: "star",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentText: "out-of-window",
+                  byteLength: 13,
+                  completeness: "complete",
+                },
+              },
+              {
+                factHash: sha256Hex("ent_tz_in"),
+                entry: {
+                  entryId: "ent_tz_in",
+                  sessionId: "ses_tz_oldest",
+                  sequence: 2,
+                  turnId: "trn_ses_tz_oldest",
+                  observedAt: "2026-12-13T10:30:00.500Z", // inside window
+                  source: "star",
+                  kind: "assistant_message",
+                  role: "final",
+                  contentText: "in-window",
+                  byteLength: 9,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [
+              {
+                factHash: sha256Hex("tc_tz_4"),
+                toolCall: {
+                  toolCallId: "tc_tz_4",
+                  sessionId: "ses_tz_oldest",
+                  turnId: "trn_ses_tz_oldest",
+                  toolName: "t4",
+                  status: "completed",
+                  startedAt: "2026-12-13T19:00:00+08:00", // 11:00:00Z
+                  completeness: "complete",
+                },
+              },
+              {
+                factHash: sha256Hex("tc_tz_1"),
+                toolCall: {
+                  toolCallId: "tc_tz_1",
+                  sessionId: "ses_tz_oldest",
+                  turnId: "trn_ses_tz_oldest",
+                  toolName: "t1",
+                  status: "completed",
+                  startedAt: "2026-12-13T18:00:00+08:00", // 10:00:00Z
+                  completeness: "complete",
+                },
+              },
+              {
+                factHash: sha256Hex("tc_tz_3"),
+                toolCall: {
+                  toolCallId: "tc_tz_3",
+                  sessionId: "ses_tz_oldest",
+                  turnId: "trn_ses_tz_oldest",
+                  toolName: "t3",
+                  status: "completed",
+                  startedAt: "2026-12-13T10:30:00.500Z", // 10:30:00.500Z
+                  completeness: "complete",
+                },
+              },
+              {
+                factHash: sha256Hex("tc_tz_2"),
+                toolCall: {
+                  toolCallId: "tc_tz_2",
+                  sessionId: "ses_tz_oldest",
+                  turnId: "trn_ses_tz_oldest",
+                  toolName: "t2",
+                  status: "completed",
+                  startedAt: "2026-12-13T10:30:00Z", // 10:30:00.000Z
+                  completeness: "complete",
+                },
+              },
+            ],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(tzBatchRes.status, 200);
+
+      const expectedTzSessionOrder = [
+        "ses_tz_tie_ms",
+        "ses_tz_tie_minus",
+        "ses_tz_tie_plus",
+        "ses_tz_mid_with_ms",
+        "ses_tz_mid_no_ms",
+        "ses_tz_oldest",
+      ];
+
+      // Paginate limit=1 across all 6 sessions; must yield exact order with zero skips or duplicates.
+      const pagedIds: string[] = [];
+      let cursor: string | undefined;
+      for (let i = 0; i < 10; i += 1) {
+        const pageRes = await client.api.v1.sessions.$get(
+          {
+            query: {
+              nodeId: "node-tz",
+              limit: "1",
+              ...(cursor !== undefined ? { cursor } : {}),
+            },
+          },
+          { headers: makeAuthHeaders(READ_TOKEN) },
+        );
+        assert.equal(pageRes.status, 200);
+        if (pageRes.status !== 200) break;
+        const page = await pageRes.json();
+        pagedIds.push(...page.items.map((item) => item.sessionId));
+        if (page.nextCursor === undefined) {
+          break;
+        }
+        cursor = page.nextCursor;
+      }
+      assert.deepStrictEqual(pagedIds, expectedTzSessionOrder);
+
+      // Node detail sessions order must match listSessions order.
+      const tzNodeRes = await client.api.v1.nodes[":nodeId"].$get(
+        { param: { nodeId: "node-tz" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(tzNodeRes.status, 200);
+      if (tzNodeRes.status === 200) {
+        const nodeDetail = await tzNodeRes.json();
+        assert.deepStrictEqual(
+          nodeDetail.sessions.map((s) => s.sessionId),
+          expectedTzSessionOrder,
+        );
+      }
+
+      // getSessionDetail and getTurnDetail toolCalls must sort by UTC instant ASC.
+      const tzSesDetailRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_tz_oldest" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(tzSesDetailRes.status, 200);
+      if (tzSesDetailRes.status === 200) {
+        const detail = await tzSesDetailRes.json();
+        assert.deepStrictEqual(
+          detail.toolCalls.map((tc) => tc.toolCallId),
+          ["tc_tz_1", "tc_tz_2", "tc_tz_3", "tc_tz_4"],
+        );
+      }
+
+      const tzTurnDetailRes = await client.api.v1.turns[":turnId"].$get(
+        { param: { turnId: "trn_ses_tz_oldest" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(tzTurnDetailRes.status, 200);
+      if (tzTurnDetailRes.status === 200) {
+        const detail = await tzTurnDetailRes.json();
+        assert.deepStrictEqual(
+          detail.toolCalls.map((tc) => tc.toolCallId),
+          ["tc_tz_1", "tc_tz_2", "tc_tz_3", "tc_tz_4"],
+        );
+      }
+
+      // Cross-timezone window export filtering.
+      const tzExportRes = await client.api.v1.export.jsonl.$get(
+        {
+          query: {
+            nodeId: "node-tz",
+            from: "2026-12-13T18:30:00+08:00",
+            to: "2026-12-13T10:30:00.500Z",
+          },
+        },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(tzExportRes.status, 200);
+      const tzExported = (await tzExportRes.text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+      assert.deepStrictEqual(
+        tzExported.map((r) => r.entryId),
+        ["ent_tz_in"],
       );
     },
   );
