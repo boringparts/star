@@ -83,6 +83,7 @@ export async function withIsolatedTestEnv(
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
   const codexHome = path.join(rootDir, "codex-home");
+  const opencodeXdg = path.join(rootDir, "opencode-xdg");
   const sockDir = mkdtempSync(path.join(tmpdir(), "ss-"));
   const socketPath = path.join(sockDir, "d.sock");
   const fakeConfigPath = path.join(rootDir, "fake-harness.json");
@@ -90,6 +91,9 @@ export async function withIsolatedTestEnv(
   mkdirSync(repoDir, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(codexHome, { recursive: true });
+  for (const sub of ["data", "config", "state", "cache"]) {
+    mkdirSync(path.join(opencodeXdg, sub), { recursive: true });
+  }
 
   if (options.initGit !== false) {
     execFileSync("git", ["init", "-q"], { cwd: repoDir });
@@ -139,6 +143,13 @@ export async function withIsolatedTestEnv(
       "remote_plugin",
       "plugins",
     ]),
+    XDG_DATA_HOME: path.join(opencodeXdg, "data"),
+    XDG_CONFIG_HOME: path.join(opencodeXdg, "config"),
+    XDG_STATE_HOME: path.join(opencodeXdg, "state"),
+    XDG_CACHE_HOME: path.join(opencodeXdg, "cache"),
+    OPENCODE_DB: ":memory:",
+    OPENCODE_DISABLE_AUTOUPDATE: "1",
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({}),
     STAR_STATE_DIR: stateDir,
     STAR_SOCKET_PATH: socketPath,
     STAR_NODE_NAME: "test-node",

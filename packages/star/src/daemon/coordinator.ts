@@ -30,6 +30,7 @@ import { isTerminalTurnStatus } from "@star/protocol";
 import { CodexAdapter } from "../adapters/codex-adapter.ts";
 import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
+import { OpenCodeAdapter } from "../adapters/opencode-adapter.ts";
 import { probeCatalog, probeSingleHarness } from "../adapters/probe.ts";
 import type { HarnessAdapter, HarnessStreamEvent } from "../adapters/types.ts";
 import { StarStorage } from "../storage/sqlite.ts";
@@ -122,7 +123,13 @@ export class DaemonCoordinator {
   readonly #pendingInterruptTurnIds = new Set<string>();
   readonly #inflightTurnPromises = new Set<Promise<void>>();
 
-  #cachedCatalog: RawCatalog | undefined;
+  readonly #cachedCatalogByCwd = new Map<
+    string,
+    {
+      readonly catalog: RawCatalog;
+      readonly revisions: readonly number[];
+    }
+  >();
 
   constructor(options: {
     readonly storage: StarStorage;
@@ -143,6 +150,13 @@ export class DaemonCoordinator {
       new CodexAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+      }),
+    );
+
+    this.#adapters.set(
+      "opencode",
+      new OpenCodeAdapter({
+        daemonEnv: options.daemonEnv,
       }),
     );
 
@@ -203,18 +217,32 @@ export class DaemonCoordinator {
     }
   }
 
+  #getAdapterCatalogRevisions(): number[] {
+    return [...this.#adapters.values()].map(
+      (adapter) => adapter.getCatalogRevision?.() ?? 0,
+    );
+  }
+
   async getModels(options: {
     readonly cwd: string;
     readonly refresh: boolean;
   }): Promise<RawCatalog> {
-    if (!options.refresh && this.#cachedCatalog !== undefined) {
-      return this.#cachedCatalog;
-    }
     const start = performance.now();
     const resolvedCwd = resolveExistingDirectory(options.cwd) ?? process.cwd();
+    const currentRevisions = this.#getAdapterCatalogRevisions();
+    const cached = this.#cachedCatalogByCwd.get(resolvedCwd);
+    if (
+      !options.refresh &&
+      cached !== undefined &&
+      cached.revisions.length === currentRevisions.length &&
+      cached.revisions.every((rev, idx) => rev === currentRevisions[idx])
+    ) {
+      return cached.catalog;
+    }
     const catalog = await probeCatalog({
       nodeId: this.#storage.nodeId,
       cwd: resolvedCwd,
+      refresh: options.refresh,
       daemonEnv: this.#daemonEnv,
       adapters: this.#adapters,
     });
@@ -225,7 +253,10 @@ export class DaemonCoordinator {
       "catalog_probe",
       `harnesses=${String(catalog.harnesses.length)}`,
     );
-    this.#cachedCatalog = catalog;
+    this.#cachedCatalogByCwd.set(resolvedCwd, {
+      catalog,
+      revisions: this.#getAdapterCatalogRevisions(),
+    });
     return catalog;
   }
 
@@ -238,7 +269,21 @@ export class DaemonCoordinator {
       refresh: options?.refreshHarnesses ?? false,
     });
     const storageStats = this.#storage.getStorageAndOutboxStats();
-    const poolStats = this.#pool.stats;
+    let hits = 0;
+    let misses = 0;
+    let evictions = 0;
+    const managedProcesses: DaemonDiagnostics["workerPool"]["managedProcesses"][number][] =
+      [];
+    for (const adapter of this.#adapters.values()) {
+      const adapterStats = adapter.getWorkerPoolStats?.();
+      if (adapterStats === undefined) {
+        continue;
+      }
+      hits += adapterStats.hits;
+      misses += adapterStats.misses;
+      evictions += adapterStats.evictions;
+      managedProcesses.push(...adapterStats.managedProcesses);
+    }
 
     return {
       nodeId: this.#storage.nodeId,
@@ -249,10 +294,10 @@ export class DaemonCoordinator {
       traceEventCount: this.#traceEvents.length,
       activeLogSubscribers: this.activeLogSubscribersCount,
       workerPool: {
-        hits: poolStats.hits,
-        misses: poolStats.misses,
-        evictions: poolStats.evictions,
-        managedProcesses: [...poolStats.managedProcesses],
+        hits,
+        misses,
+        evictions,
+        managedProcesses,
       },
       phaseTimingsMs: { ...this.#phaseTimingsMs },
       storage: storageStats.storage,
@@ -617,17 +662,17 @@ export class DaemonCoordinator {
               handshakeTarget,
             );
           }
-          if (worker.client.pid !== undefined) {
+          if (worker.pid !== undefined) {
             this.#storage.attachTurnWorkerProcess(
               turn.turnId,
-              worker.client.pid,
-              worker.client.pgid,
+              worker.pid,
+              worker.pgid,
             );
           }
         },
-        (worker) => {
+        () => {
           if (this.#pendingInterruptTurnIds.has(turn.turnId)) {
-            void adapter.interruptTurn(worker, turn.turnId);
+            void adapter.interruptTurn(turn.turnId);
           }
         },
       )
@@ -1281,10 +1326,9 @@ export class DaemonCoordinator {
       }
     }
 
-    const worker = this.#pool.findWorkerForActiveTurn(turnId);
     const adapter = this.#adapters.get(before.requestedTarget.harness);
-    if (worker !== undefined && adapter !== undefined) {
-      await adapter.interruptTurn(worker, turnId);
+    if (adapter !== undefined) {
+      await adapter.interruptTurn(turnId);
     }
 
     const latest = this.#storage.getTurn(turnId) ?? updated;
@@ -1360,7 +1404,12 @@ export class DaemonCoordinator {
     }
 
     this.#emitMilestone(result.milestone);
-    await this.#pool.releaseSession(sessionId);
+    const adapter = this.#adapters.get(result.session.executionTarget.harness);
+    if (adapter?.closeSession !== undefined) {
+      await adapter.closeSession(sessionId);
+    } else {
+      await this.#pool.releaseSession(sessionId);
+    }
 
     return {
       ok: true,
@@ -1382,6 +1431,11 @@ export class DaemonCoordinator {
       }
     }
     this.#turnWaiters.clear();
+    await Promise.all(
+      [...this.#adapters.values()].map(async (adapter) => {
+        await adapter.shutdown?.();
+      }),
+    );
     await this.#pool.shutdownAll();
     if (this.#inflightTurnPromises.size > 0) {
       await Promise.allSettled(this.#inflightTurnPromises);

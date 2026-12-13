@@ -66,6 +66,10 @@ const journey: CliJourney = {
     mkdirSync(stateDir, { recursive: true });
     const codexHome = path.join(context.workDir, ".codex-home");
     mkdirSync(codexHome, { recursive: true });
+    const opencodeXdg = path.join(context.workDir, ".opencode-xdg");
+    for (const sub of ["data", "config", "state", "cache"]) {
+      mkdirSync(path.join(opencodeXdg, sub), { recursive: true });
+    }
     const sockDir = mkdtempSync(path.join(tmpdir(), "se2e-"));
     const socketPath = path.join(sockDir, "d.sock");
     const fakeConfigPath = path.join(context.workDir, "fake-config.json");
@@ -132,6 +136,13 @@ const journey: CliJourney = {
           "remote_plugin",
           "plugins",
         ]),
+        XDG_DATA_HOME: path.join(opencodeXdg, "data"),
+        XDG_CONFIG_HOME: path.join(opencodeXdg, "config"),
+        XDG_STATE_HOME: path.join(opencodeXdg, "state"),
+        XDG_CACHE_HOME: path.join(opencodeXdg, "cache"),
+        OPENCODE_DB: ":memory:",
+        OPENCODE_DISABLE_AUTOUPDATE: "1",
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({}),
         STAR_STATE_DIR: stateDir,
         STAR_SOCKET_PATH: socketPath,
         STAR_NODE_NAME: "e2e-node",

@@ -19,8 +19,8 @@ import { buildManagedHarnessEnv, resolveExecutableOnPath } from "./env.ts";
 import {
   JsonRpcProtocolError,
   JsonRpcStdioClient,
+  StdioWorkerPool,
   type PooledWorker,
-  type StdioWorkerPool,
 } from "./jsonrpc-stdio.ts";
 import type {
   HarnessAdapter,
@@ -28,6 +28,8 @@ import type {
   HarnessStreamEvent,
   HarnessTurnOutcome,
   HarnessTurnRequest,
+  HarnessWorkerHandle,
+  HarnessWorkerPoolStats,
 } from "./types.ts";
 
 const fakeInitializeResultSchema = z.object({
@@ -291,8 +293,8 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   async runTurn(
     request: HarnessTurnRequest,
     onEvent: (event: HarnessStreamEvent) => void,
-    onWorkerAttached?: (worker: PooledWorker) => void,
-    onTurnDispatched?: (worker: PooledWorker) => void,
+    onWorkerAttached?: (worker: HarnessWorkerHandle) => void,
+    onTurnDispatched?: (worker: HarnessWorkerHandle) => void,
   ): Promise<HarnessTurnOutcome> {
     const spec = resolveCommandSpec(this.#scriptOrCommand, this.#daemonEnv);
     if (spec.kind !== "ok") {
@@ -369,7 +371,8 @@ export class FakeHarnessAdapter implements HarnessAdapter {
       tracingEnabled: request.tracingEnabled,
       onEvent,
     });
-    onWorkerAttached?.(worker);
+    const workerHandle = StdioWorkerPool.toWorkerHandle(worker);
+    onWorkerAttached?.(workerHandle);
     if (request.tracingEnabled) {
       onEvent({
         kind: "trace",
@@ -517,7 +520,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
             cwd: request.cwd,
           })
           .then(() => {
-            onTurnDispatched?.(worker);
+            onTurnDispatched?.(workerHandle);
           })
           .catch((error: unknown) => {
             const code =
@@ -542,8 +545,9 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     }
   }
 
-  async interruptTurn(worker: PooledWorker, turnId: string): Promise<void> {
-    if (!worker.client.isAlive) {
+  async interruptTurn(turnId: string): Promise<void> {
+    const worker = this.#pool.findWorkerForActiveTurn(turnId);
+    if (worker === undefined || !worker.client.isAlive) {
       return;
     }
     try {
@@ -559,5 +563,21 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     } catch {
       // Interrupt receipt failure does not immediately settle the turn; turn waits for terminal proof.
     }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    await this.#pool.releaseSession(sessionId, this.harness);
+  }
+
+  async evictIdleWorkers(): Promise<number> {
+    return await this.#pool.evictIdleWorkers(this.harness);
+  }
+
+  getWorkerPoolStats(): HarnessWorkerPoolStats {
+    return this.#pool.statsForHarness(this.harness);
+  }
+
+  async shutdown(): Promise<void> {
+    await this.#pool.shutdownHarness(this.harness);
   }
 }

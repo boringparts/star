@@ -2,6 +2,7 @@ import type {
   CatalogModel,
   ExecutionTarget,
   HarnessHealth,
+  ManagedWorkerProcess,
   ObservedTarget,
   QuotaSnapshot,
   TokenUsage,
@@ -13,7 +14,24 @@ import type {
   UsageCost,
 } from "@star/protocol";
 
-import type { PooledWorker } from "./jsonrpc-stdio.ts";
+/**
+ * Protocol-agnostic handle representing the managed harness worker servicing an
+ * active turn (e.g. a stdio worker process or an HTTP/SSE server lease).
+ */
+export type HarnessWorkerHandle = {
+  readonly workerId: string;
+  readonly harness: string;
+  readonly harnessVersion?: string | undefined;
+  readonly pid?: number | undefined;
+  readonly pgid?: number | undefined;
+};
+
+export type HarnessWorkerPoolStats = {
+  readonly hits: number;
+  readonly misses: number;
+  readonly evictions: number;
+  readonly managedProcesses: readonly ManagedWorkerProcess[];
+};
 
 export type HarnessProbeOutcome = {
   readonly health: HarnessHealth;
@@ -114,15 +132,23 @@ export type HarnessTurnOutcome = {
 
 export type HarnessAdapter = {
   readonly harness: string;
-  probe(cwd: string): Promise<HarnessProbeOutcome>;
-  probeQuota?(): Promise<
-    Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
-  >;
+  probe(
+    cwd: string,
+    options?: { readonly refresh?: boolean | undefined },
+  ): Promise<HarnessProbeOutcome>;
+  probeQuota?(options?: {
+    readonly refresh?: boolean | undefined;
+  }): Promise<Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined>;
   runTurn(
     request: HarnessTurnRequest,
     onEvent: (event: HarnessStreamEvent) => void,
-    onWorkerAttached?: (worker: PooledWorker) => void,
-    onTurnDispatched?: (worker: PooledWorker) => void,
+    onWorkerAttached?: (worker: HarnessWorkerHandle) => void,
+    onTurnDispatched?: (worker: HarnessWorkerHandle) => void,
   ): Promise<HarnessTurnOutcome>;
-  interruptTurn(worker: PooledWorker, turnId: string): Promise<void>;
+  interruptTurn(turnId: string): Promise<void>;
+  closeSession?(sessionId: string): Promise<void>;
+  evictIdleWorkers?(): Promise<number>;
+  getWorkerPoolStats?(): HarnessWorkerPoolStats;
+  getCatalogRevision?(): number;
+  shutdown?(): Promise<void>;
 };

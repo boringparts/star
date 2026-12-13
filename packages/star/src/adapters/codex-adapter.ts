@@ -30,8 +30,8 @@ import { buildManagedHarnessEnv, resolveExecutableOnPath } from "./env.ts";
 import {
   JsonRpcProtocolError,
   JsonRpcStdioClient,
+  StdioWorkerPool,
   type PooledWorker,
-  type StdioWorkerPool,
 } from "./jsonrpc-stdio.ts";
 import type {
   HarnessAdapter,
@@ -39,6 +39,8 @@ import type {
   HarnessStreamEvent,
   HarnessTurnOutcome,
   HarnessTurnRequest,
+  HarnessWorkerHandle,
+  HarnessWorkerPoolStats,
 } from "./types.ts";
 
 export type CodexAdapterOptions = {
@@ -517,8 +519,8 @@ export class CodexAdapter implements HarnessAdapter {
   async runTurn(
     request: HarnessTurnRequest,
     onEvent: (event: HarnessStreamEvent) => void,
-    onWorkerAttached?: (worker: PooledWorker) => void,
-    onTurnDispatched?: (worker: PooledWorker) => void,
+    onWorkerAttached?: (worker: HarnessWorkerHandle) => void,
+    onTurnDispatched?: (worker: HarnessWorkerHandle) => void,
   ): Promise<HarnessTurnOutcome> {
     const command = resolveExecutableOnPath(
       this.#commandName,
@@ -615,7 +617,8 @@ export class CodexAdapter implements HarnessAdapter {
     };
     workerTurns.set(request.turnId, activeTurnState);
 
-    onWorkerAttached?.(worker);
+    const workerHandle = StdioWorkerPool.toWorkerHandle(worker);
+    onWorkerAttached?.(workerHandle);
     if (request.tracingEnabled) {
       onEvent({
         kind: "trace",
@@ -1510,7 +1513,7 @@ export class CodexAdapter implements HarnessAdapter {
             if (!settled && activeTurnState.interruptRequested) {
               void this.#sendCodexInterrupt(worker, activeTurnState);
             }
-            onTurnDispatched?.(worker);
+            onTurnDispatched?.(workerHandle);
           })
           .catch((error: unknown) => {
             finish({
@@ -1552,12 +1555,40 @@ export class CodexAdapter implements HarnessAdapter {
     }
   }
 
-  async interruptTurn(worker: PooledWorker, turnId: string): Promise<void> {
+  async interruptTurn(turnId: string): Promise<void> {
+    const worker = this.#pool.findWorkerForActiveTurn(turnId);
+    if (worker === undefined) {
+      return;
+    }
     const state = this.#activeTurnsByWorker.get(worker)?.get(turnId);
     if (state === undefined) {
       return;
     }
     state.interruptRequested = true;
     await this.#sendCodexInterrupt(worker, state);
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    this.#latestWorkerIdBySession.delete(sessionId);
+    const worker = this.#latestWorkerBySession.get(sessionId);
+    if (worker !== undefined) {
+      this.#threadTargetsByWorker.get(worker)?.delete(sessionId);
+      this.#latestWorkerBySession.delete(sessionId);
+    }
+    await this.#pool.releaseSession(sessionId, this.harness);
+  }
+
+  async evictIdleWorkers(): Promise<number> {
+    return await this.#pool.evictIdleWorkers(this.harness);
+  }
+
+  getWorkerPoolStats(): HarnessWorkerPoolStats {
+    return this.#pool.statsForHarness(this.harness);
+  }
+
+  async shutdown(): Promise<void> {
+    this.#latestWorkerIdBySession.clear();
+    this.#latestWorkerBySession.clear();
+    await this.#pool.shutdownHarness(this.harness);
   }
 }

@@ -3,6 +3,8 @@ import type { Readable, Writable } from "node:stream";
 
 import type { ManagedWorkerProcess } from "@star/protocol";
 
+import type { HarnessWorkerHandle, HarnessWorkerPoolStats } from "./types.ts";
+
 export type JsonRpcNotification = {
   readonly method: string;
   readonly params: unknown;
@@ -80,6 +82,8 @@ export class JsonRpcStdioClient {
   #nextId = 1;
   #stdoutBuffer = "";
   #stderrRing = "";
+  #lineQueue: string[] = [];
+  #drainPromise: Promise<void> | undefined;
   #closed = false;
   #spawnError: Error | undefined;
   #exitInfo:
@@ -129,18 +133,23 @@ export class JsonRpcStdioClient {
       });
 
       this.#child.once("close", (code, signal) => {
-        this.#closed = true;
-        this.#exitInfo = { code, signal };
-        this.#rejectAllPending(
-          new JsonRpcProtocolError(
-            "PROCESS_EXITED",
-            `Child process exited (code=${String(code)}, signal=${String(signal)})${this.#stderrRing ? `: ${this.#stderrRing.trim()}` : ""}`,
-          ),
-        );
-        for (const listener of this.#exitListeners) {
-          listener({ code, signal });
-        }
-        resolve();
+        void (async () => {
+          if (this.#drainPromise !== undefined) {
+            await this.#drainPromise;
+          }
+          this.#closed = true;
+          this.#exitInfo = { code, signal };
+          this.#rejectAllPending(
+            new JsonRpcProtocolError(
+              "PROCESS_EXITED",
+              `Child process exited (code=${String(code)}, signal=${String(signal)})${this.#stderrRing ? `: ${this.#stderrRing.trim()}` : ""}`,
+            ),
+          );
+          for (const listener of this.#exitListeners) {
+            listener({ code, signal });
+          }
+          resolve();
+        })();
       });
     });
   }
@@ -363,85 +372,109 @@ export class JsonRpcStdioClient {
       }
       const line = this.#stdoutBuffer.slice(0, idx).trim();
       this.#stdoutBuffer = this.#stdoutBuffer.slice(idx + 1);
-      if (line.length === 0) {
-        continue;
-      }
-
-      let message: unknown;
-      try {
-        message = JSON.parse(line) as unknown;
-      } catch {
-        this.#rejectAllPending(
-          new JsonRpcProtocolError(
-            "PROTOCOL_ERROR",
-            `Invalid JSON-RPC line from child stdout: ${line.slice(0, 120)}`,
-          ),
-        );
-        continue;
-      }
-
-      if (!isObjectRecord(message)) {
-        continue;
-      }
-      if (
-        typeof message.method === "string" &&
-        (typeof message.id === "number" || typeof message.id === "string")
-      ) {
-        const requestId = message.id;
-        const handler = this.#serverRequestHandler;
-        if (handler === undefined) {
-          this.#writeServerReply(requestId, {
-            ok: false,
-            code: -32601,
-            message: `Unsupported server request '${message.method}' in headless client.`,
-          });
-        } else {
-          void Promise.resolve(
-            handler({
-              id: requestId,
-              method: message.method,
-              params: message.params,
-            }),
-          ).then(
-            (result) => {
-              this.#writeServerReply(requestId, { ok: true, result });
-            },
-            (error: unknown) => {
-              this.#writeServerReply(requestId, {
-                ok: false,
-                code: -32000,
-                message: error instanceof Error ? error.message : String(error),
-              });
-            },
-          );
-        }
-      } else if (typeof message.id === "number") {
-        const pending = this.#pending.get(message.id);
-        if (pending === undefined) {
-          continue;
-        }
-        clearTimeout(pending.timer);
-        this.#pending.delete(message.id);
-
-        if (isObjectRecord(message.error)) {
-          const msg =
-            typeof message.error.message === "string"
-              ? message.error.message
-              : "JSON-RPC error response";
-          const codeNum =
-            typeof message.error.code === "number"
-              ? message.error.code
-              : undefined;
-          pending.reject(new JsonRpcProtocolError("RPC_ERROR", msg, codeNum));
-        } else {
-          pending.resolve(message.result);
-        }
-      } else if (typeof message.method === "string") {
-        for (const listener of this.#notificationListeners) {
-          listener({ method: message.method, params: message.params });
-        }
+      if (line.length > 0) {
+        this.#lineQueue.push(line);
       }
     }
+    if (this.#lineQueue.length > 0 && this.#drainPromise === undefined) {
+      this.#drainPromise = this.#drainLineQueue().finally(() => {
+        this.#drainPromise = undefined;
+      });
+    }
+  }
+
+  async #drainLineQueue(): Promise<void> {
+    while (this.#lineQueue.length > 0) {
+      const line = this.#lineQueue.shift()!;
+      const resolvedPending = this.#dispatchStdoutLine(line);
+      // Let awaiters on an RPC response run before any subsequent notification
+      // coalesced into the same OS pipe read.
+      if (resolvedPending && this.#lineQueue.length > 0) {
+        await Promise.resolve();
+      }
+    }
+  }
+
+  #dispatchStdoutLine(line: string): boolean {
+    let message: unknown;
+    try {
+      message = JSON.parse(line) as unknown;
+    } catch {
+      this.#rejectAllPending(
+        new JsonRpcProtocolError(
+          "PROTOCOL_ERROR",
+          `Invalid JSON-RPC line from child stdout: ${line.slice(0, 120)}`,
+        ),
+      );
+      return false;
+    }
+
+    if (!isObjectRecord(message)) {
+      return false;
+    }
+    if (
+      typeof message.method === "string" &&
+      (typeof message.id === "number" || typeof message.id === "string")
+    ) {
+      const requestId = message.id;
+      const handler = this.#serverRequestHandler;
+      if (handler === undefined) {
+        this.#writeServerReply(requestId, {
+          ok: false,
+          code: -32601,
+          message: `Unsupported server request '${message.method}' in headless client.`,
+        });
+      } else {
+        void Promise.resolve(
+          handler({
+            id: requestId,
+            method: message.method,
+            params: message.params,
+          }),
+        ).then(
+          (result) => {
+            this.#writeServerReply(requestId, { ok: true, result });
+          },
+          (error: unknown) => {
+            this.#writeServerReply(requestId, {
+              ok: false,
+              code: -32000,
+              message: error instanceof Error ? error.message : String(error),
+            });
+          },
+        );
+      }
+      return false;
+    }
+    if (typeof message.id === "number") {
+      const pending = this.#pending.get(message.id);
+      if (pending === undefined) {
+        return false;
+      }
+      clearTimeout(pending.timer);
+      this.#pending.delete(message.id);
+
+      if (isObjectRecord(message.error)) {
+        const msg =
+          typeof message.error.message === "string"
+            ? message.error.message
+            : "JSON-RPC error response";
+        const codeNum =
+          typeof message.error.code === "number"
+            ? message.error.code
+            : undefined;
+        pending.reject(new JsonRpcProtocolError("RPC_ERROR", msg, codeNum));
+      } else {
+        pending.resolve(message.result);
+      }
+      return true;
+    }
+    if (typeof message.method === "string") {
+      for (const listener of this.#notificationListeners) {
+        listener({ method: message.method, params: message.params });
+      }
+    }
+    return false;
   }
 
   #rejectAllPending(error: Error): void {
@@ -471,6 +504,9 @@ export type PooledWorker = {
 export class StdioWorkerPool {
   readonly #workers: PooledWorker[] = [];
   readonly #latestWorkerIdBySession = new Map<string, string>();
+  readonly #hitsByHarness = new Map<string, number>();
+  readonly #missesByHarness = new Map<string, number>();
+  readonly #evictionsByHarness = new Map<string, number>();
   #hits = 0;
   #misses = 0;
   #evictions = 0;
@@ -497,12 +533,19 @@ export class StdioWorkerPool {
     }
   }
 
-  get stats(): {
-    readonly hits: number;
-    readonly misses: number;
-    readonly evictions: number;
-    readonly managedProcesses: readonly ManagedWorkerProcess[];
-  } {
+  static toWorkerHandle(worker: PooledWorker): HarnessWorkerHandle {
+    return {
+      workerId: worker.workerId,
+      harness: worker.harness,
+      ...(worker.harnessVersion !== undefined
+        ? { harnessVersion: worker.harnessVersion }
+        : {}),
+      ...(worker.client.pid !== undefined ? { pid: worker.client.pid } : {}),
+      ...(worker.client.pgid !== undefined ? { pgid: worker.client.pgid } : {}),
+    };
+  }
+
+  get stats(): HarnessWorkerPoolStats {
     const managedProcesses: ManagedWorkerProcess[] = [];
     for (const worker of this.#workers) {
       if (!worker.client.isAlive || worker.client.pid === undefined) {
@@ -521,6 +564,18 @@ export class StdioWorkerPool {
       hits: this.#hits,
       misses: this.#misses,
       evictions: this.#evictions,
+      managedProcesses,
+    };
+  }
+
+  statsForHarness(harness: string): HarnessWorkerPoolStats {
+    const managedProcesses = this.stats.managedProcesses.filter(
+      (proc) => proc.harness === harness,
+    );
+    return {
+      hits: this.#hitsByHarness.get(harness) ?? 0,
+      misses: this.#missesByHarness.get(harness) ?? 0,
+      evictions: this.#evictionsByHarness.get(harness) ?? 0,
       managedProcesses,
     };
   }
@@ -561,6 +616,10 @@ export class StdioWorkerPool {
 
     if (existing !== undefined) {
       this.#hits += 1;
+      this.#hitsByHarness.set(
+        options.harness,
+        (this.#hitsByHarness.get(options.harness) ?? 0) + 1,
+      );
       existing.activeTurnIds.add(options.turnId);
       existing.idleSince = undefined;
       existing.openSessionIds.add(options.sessionId);
@@ -570,6 +629,10 @@ export class StdioWorkerPool {
     }
 
     this.#misses += 1;
+    this.#missesByHarness.set(
+      options.harness,
+      (this.#missesByHarness.get(options.harness) ?? 0) + 1,
+    );
     const spawned = await options.spawnWorker();
     this.#workerSeq += 1;
     const worker: PooledWorker = {
@@ -619,10 +682,23 @@ export class StdioWorkerPool {
     );
   }
 
-  async releaseSession(sessionId: string): Promise<void> {
-    this.#latestWorkerIdBySession.delete(sessionId);
+  async releaseSession(sessionId: string, harness?: string): Promise<void> {
+    if (harness === undefined) {
+      this.#latestWorkerIdBySession.delete(sessionId);
+    } else {
+      const preferredId = this.#latestWorkerIdBySession.get(sessionId);
+      const preferredWorker = this.#workers.find(
+        (worker) => worker.workerId === preferredId,
+      );
+      if (preferredWorker?.harness === harness) {
+        this.#latestWorkerIdBySession.delete(sessionId);
+      }
+    }
     const toTerminate: PooledWorker[] = [];
     for (const worker of this.#workers) {
+      if (harness !== undefined && worker.harness !== harness) {
+        continue;
+      }
       if (worker.openSessionIds.delete(sessionId)) {
         worker.nativeSessionIds.delete(sessionId);
         if (
@@ -644,10 +720,12 @@ export class StdioWorkerPool {
     }
   }
 
-  async evictIdleWorkers(): Promise<number> {
+  async evictIdleWorkers(harness?: string): Promise<number> {
     const idle = this.#workers.filter(
       (worker) =>
-        worker.activeTurnIds.size === 0 && worker.openSessionIds.size === 0,
+        (harness === undefined || worker.harness === harness) &&
+        worker.activeTurnIds.size === 0 &&
+        worker.openSessionIds.size === 0,
     );
     for (const worker of idle) {
       this.#clearLatestWorkerReferences(worker.workerId);
@@ -656,9 +734,28 @@ export class StdioWorkerPool {
         this.#workers.splice(idx, 1);
       }
       this.#evictions += 1;
+      this.#evictionsByHarness.set(
+        worker.harness,
+        (this.#evictionsByHarness.get(worker.harness) ?? 0) + 1,
+      );
       await worker.client.terminate();
     }
     return idle.length;
+  }
+
+  async shutdownHarness(harness: string): Promise<void> {
+    const remaining: PooledWorker[] = [];
+    const target: PooledWorker[] = [];
+    for (const worker of this.#workers) {
+      if (worker.harness === harness) {
+        this.#clearLatestWorkerReferences(worker.workerId);
+        target.push(worker);
+      } else {
+        remaining.push(worker);
+      }
+    }
+    this.#workers.splice(0, this.#workers.length, ...remaining);
+    await Promise.all(target.map((worker) => worker.client.terminate()));
   }
 
   async shutdownAll(): Promise<void> {
