@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
@@ -820,6 +821,431 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
             assert.ok(doctorData.diagnostics.workerPool.hits >= 1);
             assert.deepStrictEqual(
               doctorData.diagnostics.workerPool.managedProcesses,
+              [],
+            );
+          },
+        );
+      } finally {
+        await fakeServer.close();
+      }
+    },
+  );
+
+  void it(
+    "completes full Codex CLI worktree lifecycle: create -> prep -> send -> interrupt -> daemon restart -> thread/resume -> commit -> close preservedGitRef",
+    { timeout: 120_000 },
+    async (t) => {
+      const fakeServer = await startFakeResponsesServer({
+        whamUsage: {
+          planType: "plus",
+          allowed: true,
+          limitReached: false,
+          primary: {
+            usedPercent: 10,
+            windowDurationMins: 300,
+            resetsAtSec: 1_797_400_000,
+          },
+          secondary: {
+            usedPercent: 4,
+            windowDurationMins: 10080,
+            resetsAtSec: 1_797_600_000,
+          },
+        },
+      });
+      try {
+        await withIsolatedCodexTestEnv(
+          t,
+          {
+            configOverrides: buildFakeCodexConfigOverrides({
+              responsesBaseUrl: fakeServer.responsesBaseUrl,
+              chatgptBaseUrl: fakeServer.chatgptBaseUrl,
+            }),
+          },
+          async (envCtx) => {
+            writeSyntheticCodexAuthFile(envCtx.codexHome, "plus");
+
+            const modelsCli = await runSourceCliCommand({
+              args: ["models", "--json"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(modelsCli.exitCode, 0, modelsCli.stderr);
+            const modelsData = parseStructuredData(
+              modelsCli.stdout,
+              z.object({
+                models: z.array(
+                  z.object({
+                    harness: z.string(),
+                    model: z.string(),
+                  }),
+                ),
+              }),
+            ).data;
+            const selectedModel = modelsData.models.find(
+              (m) => m.harness === "codex",
+            );
+            assert.ok(selectedModel !== undefined);
+
+            let observedResumeSawPriorContext = false;
+            fakeServer.setHandler((ctx) => {
+              const lastIsToolOutput = isFunctionCallOutputItem(
+                ctx.request.input.at(-1),
+              );
+              if (ctx.latestUserText === "turn1-read-prep") {
+                if (!lastIsToolOutput) {
+                  return {
+                    items: [
+                      {
+                        kind: "message",
+                        id: "msg_wt_t1_comm",
+                        phase: "commentary",
+                        text: "Reading caller-placed prep-context.txt in worktree...",
+                      },
+                      {
+                        kind: "function_call",
+                        id: "fc_wt_t1",
+                        callId: "call_wt_t1",
+                        name: "exec_command",
+                        arguments: { cmd: "cat prep-context.txt" },
+                      },
+                    ],
+                  };
+                }
+                assert.ok(
+                  ctx.latestFunctionCallOutput?.includes(
+                    "CODEX_SECRET_TOKEN_42",
+                  ),
+                  `Expected prep-context.txt output, got: ${String(ctx.latestFunctionCallOutput)}`,
+                );
+                return {
+                  items: [
+                    {
+                      kind: "message",
+                      id: "msg_wt_t1_final",
+                      phase: "final_answer",
+                      text: "Turn1 saw prep-context: CODEX_SECRET_TOKEN_42",
+                    },
+                  ],
+                };
+              }
+
+              if (ctx.latestUserText === "turn2-interrupt-me") {
+                return {
+                  items: [
+                    {
+                      kind: "reasoning",
+                      id: "rs_wt_t2",
+                      summary: ["Reasoning before worktree interrupt"],
+                      content: [],
+                    },
+                    {
+                      kind: "message",
+                      id: "msg_wt_t2_comm",
+                      phase: "commentary",
+                      text: "Running long command before interrupt...",
+                    },
+                    {
+                      kind: "function_call",
+                      id: "fc_wt_t2_hang",
+                      callId: "call_wt_t2_hang",
+                      name: "exec_command",
+                      arguments: { cmd: "sleep 30" },
+                    },
+                  ],
+                };
+              }
+
+              if (ctx.latestUserText === "turn3-recall-context") {
+                const inputJson = JSON.stringify(ctx.request.input);
+                if (
+                  inputJson.includes(
+                    "Turn1 saw prep-context: CODEX_SECRET_TOKEN_42",
+                  ) ||
+                  inputJson.includes("CODEX_SECRET_TOKEN_42")
+                ) {
+                  observedResumeSawPriorContext = true;
+                }
+                return {
+                  items: [
+                    {
+                      kind: "message",
+                      id: "msg_wt_t3_final",
+                      phase: "final_answer",
+                      text: "Turn3 recalled prior worktree context cleanly.",
+                    },
+                  ],
+                };
+              }
+
+              return {
+                items: [
+                  {
+                    kind: "message",
+                    id: "msg_wt_fallback",
+                    phase: "final_answer",
+                    text: "Unexpected prompt",
+                  },
+                ],
+              };
+            });
+
+            // 1. `star create --workspace worktree`
+            const createRes = await runSourceCliCommand({
+              args: [
+                "create",
+                "--harness",
+                "codex",
+                "--model",
+                selectedModel.model,
+                "--workspace",
+                "worktree",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(createRes.exitCode, 0, createRes.stderr);
+            const created = parseStructuredData(
+              createRes.stdout,
+              z.object({
+                sessionId: z.string(),
+                summaryStatus: z.string(),
+                effortSelection: z.string(),
+                workspace: z.object({
+                  mode: z.string(),
+                  worktreePath: z.string(),
+                  baseCommit: z.string(),
+                  effectiveCwd: z.string(),
+                }),
+              }),
+            ).data;
+            assert.equal(created.summaryStatus, "created");
+            assert.equal(created.effortSelection, "harness_default");
+            assert.equal(created.workspace.mode, "worktree");
+            assert.equal(
+              created.workspace.worktreePath.startsWith(envCtx.repoDir),
+              false,
+            );
+
+            // 2. Caller prepares a file in isolated worktree before first `send`
+            writeFileSync(
+              path.join(created.workspace.effectiveCwd, "prep-context.txt"),
+              "CODEX_SECRET_TOKEN_42\n",
+              "utf8",
+            );
+
+            // 3. Turn 1 `star send` runs tool call inside worktree
+            const t1Res = await runSourceCliCommand({
+              args: ["send", created.sessionId, "-p", "turn1-read-prep"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(t1Res.exitCode, 0, t1Res.stderr);
+            const t1Data = parseStructuredData(
+              t1Res.stdout,
+              z.object({
+                turnId: z.string(),
+                status: z.string(),
+                resultText: z.string().optional(),
+              }),
+            ).data;
+            assert.equal(t1Data.status, "completed");
+            assert.ok(t1Data.resultText?.includes("CODEX_SECRET_TOKEN_42"));
+
+            // 4. Turn 2 detached `send` -> wait for partial stream -> `star interrupt <sid>` -> `star wait <sid>`
+            const t2Det = await runSourceCliCommand({
+              args: [
+                "send",
+                created.sessionId,
+                "-p",
+                "turn2-interrupt-me",
+                "--detach",
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(t2Det.exitCode, 0, t2Det.stderr);
+            const t2Id = parseStructuredData(
+              t2Det.stdout,
+              z.object({ turnId: z.string() }),
+            ).data.turnId;
+
+            const clientBeforeRestart = await envCtx.getDaemonClient();
+            const streamDeadline = Date.now() + 10_000;
+            let sawStartedTool = false;
+            while (Date.now() < streamDeadline) {
+              const txRes = await clientBeforeRestart.v1.sessions[
+                ":sessionId"
+              ].transcript.$get({
+                param: { sessionId: created.sessionId },
+                query: { turnId: t2Id },
+              });
+              if (txRes.status === 200) {
+                const tx = await txRes.json();
+                const hasComment = tx.items.some(
+                  (i) => i.nativeItemId === "msg_wt_t2_comm",
+                );
+                const hasTool = tx.toolCalls.some(
+                  (tc) =>
+                    tc.toolCallId === "call_wt_t2_hang" &&
+                    tc.status === "started",
+                );
+                if (hasComment && hasTool) {
+                  sawStartedTool = true;
+                  break;
+                }
+              }
+              await new Promise((r) => setTimeout(r, 40));
+            }
+            assert.ok(
+              sawStartedTool,
+              "Timed out waiting for Turn 2 pre-interrupt commentary & tool start",
+            );
+
+            const intRes = await runSourceCliCommand({
+              args: ["interrupt", created.sessionId],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(intRes.exitCode, 0, intRes.stderr);
+
+            const waitT2 = await runSourceCliCommand({
+              args: ["wait", created.sessionId],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(waitT2.exitCode, 0, waitT2.stderr);
+            const waitT2Data = parseStructuredData(
+              waitT2.stdout,
+              z.object({
+                turns: z.array(z.object({ status: z.string() })),
+              }),
+            ).data;
+            assert.equal(waitT2Data.turns[0]?.status, "interrupted");
+
+            const t2TxRes = await clientBeforeRestart.v1.sessions[
+              ":sessionId"
+            ].transcript.$get({
+              param: { sessionId: created.sessionId },
+              query: { turnId: t2Id },
+            });
+            assert.equal(t2TxRes.status, 200);
+            if (t2TxRes.status !== 200) return;
+            const t2Tx = await t2TxRes.json();
+            assert.ok(
+              t2Tx.items.some((i) => i.nativeItemId === "msg_wt_t2_comm"),
+              "Interrupted turn partial commentary must remain inspectable",
+            );
+
+            // 5. Stop daemon cleanly to force cold Codex `thread/resume` on next `send`
+            await envCtx.stopDaemonGracefully();
+
+            const t3Res = await runSourceCliCommand({
+              args: ["send", created.sessionId, "-p", "turn3-recall-context"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(t3Res.exitCode, 0, t3Res.stderr);
+            const t3Data = parseStructuredData(
+              t3Res.stdout,
+              z.object({
+                turnId: z.string(),
+                status: z.string(),
+                resultText: z.string().optional(),
+              }),
+            ).data;
+            assert.equal(t3Data.status, "completed");
+            assert.ok(
+              observedResumeSawPriorContext,
+              "Expected Codex cold thread/resume to preserve Turn 1 context in request input",
+            );
+
+            // Cold resume must NOT duplicate Turn 1 / Turn 2 items inside Turn 3 transcript!
+            const clientAfterRestart = await envCtx.getDaemonClient();
+            const t3TxRes = await clientAfterRestart.v1.sessions[
+              ":sessionId"
+            ].transcript.$get({
+              param: { sessionId: created.sessionId },
+              query: { turnId: t3Data.turnId },
+            });
+            assert.equal(t3TxRes.status, 200);
+            if (t3TxRes.status !== 200) return;
+            const t3Tx = await t3TxRes.json();
+            assert.equal(
+              t3Tx.items.some((i) => i.nativeItemId === "msg_wt_t1_final"),
+              false,
+              "Turn 1 history replay must not be duplicated into Turn 3 transcript",
+            );
+            assert.equal(
+              t3Tx.items.some((i) => i.nativeItemId === "msg_wt_t2_comm"),
+              false,
+              "Turn 2 history replay must not be duplicated into Turn 3 transcript",
+            );
+
+            // 6. Commit worktree changes -> `star status` -> `star close` -> extract via `preservedGitRef`
+            execFileSync("git", ["add", "prep-context.txt"], {
+              cwd: created.workspace.worktreePath,
+            });
+            execFileSync(
+              "git",
+              ["commit", "-q", "-m", "codex worktree result"],
+              {
+                cwd: created.workspace.worktreePath,
+              },
+            );
+
+            const statusText = await runSourceCliCommand({
+              args: ["status", created.sessionId, "--output", "text"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(statusText.exitCode, 0, statusText.stderr);
+            assert.ok(statusText.stdout.includes("WorktreePath:"));
+
+            const closeRes = await runSourceCliCommand({
+              args: ["close", created.sessionId, "--json"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+            const closeData = parseStructuredData(
+              closeRes.stdout,
+              z.object({
+                worktreeRetained: z.boolean(),
+                preservedGitRef: z.string().optional(),
+              }),
+            ).data;
+            assert.equal(closeData.worktreeRetained, false);
+            assert.equal(existsSync(created.workspace.worktreePath), false);
+            assert.equal(
+              closeData.preservedGitRef,
+              `refs/star/sessions/${created.sessionId}`,
+            );
+
+            const extracted = execFileSync(
+              "git",
+              ["show", `${closeData.preservedGitRef}:prep-context.txt`],
+              { cwd: envCtx.repoDir, encoding: "utf8" },
+            ).trim();
+            assert.equal(extracted, "CODEX_SECRET_TOKEN_42");
+
+            const docAfter = await runSourceCliCommand({
+              args: ["doctor", "--json"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(docAfter.exitCode, 0);
+            const docData = parseStructuredData(
+              docAfter.stdout,
+              z.object({
+                diagnostics: z.object({
+                  workerPool: z.object({
+                    managedProcesses: z.array(z.unknown()),
+                  }),
+                }),
+              }),
+            ).data;
+            assert.deepStrictEqual(
+              docData.diagnostics.workerPool.managedProcesses,
               [],
             );
           },

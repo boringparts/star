@@ -644,12 +644,38 @@ export class StdioWorkerPool {
     }
   }
 
-  async evictIdleWorkers(): Promise<number> {
-    const idle = this.#workers.filter(
-      (worker) =>
-        worker.activeTurnIds.size === 0 && worker.openSessionIds.size === 0,
-    );
+  async evictIdleWorkers(options?: {
+    readonly maxIdleMs?: number | undefined;
+  }): Promise<{
+    readonly evictedCount: number;
+    readonly evictedPids: readonly number[];
+  }> {
+    const maxIdleMs = options?.maxIdleMs;
+    const now = Date.now();
+    const idle = this.#workers.filter((worker) => {
+      if (worker.activeTurnIds.size > 0) {
+        return false;
+      }
+      if (worker.openSessionIds.size === 0) {
+        if (maxIdleMs === undefined) {
+          return true;
+        }
+        const idleSinceMs =
+          worker.idleSince !== undefined ? Date.parse(worker.idleSince) : now;
+        return Number.isNaN(idleSinceMs) || now - idleSinceMs >= maxIdleMs;
+      }
+      if (maxIdleMs === undefined || worker.idleSince === undefined) {
+        return false;
+      }
+      const idleSinceMs = Date.parse(worker.idleSince);
+      return !Number.isNaN(idleSinceMs) && now - idleSinceMs >= maxIdleMs;
+    });
+    const evictedPids: number[] = [];
     for (const worker of idle) {
+      const pid = worker.client.pid;
+      if (pid !== undefined) {
+        evictedPids.push(pid);
+      }
       this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
       if (idx !== -1) {
@@ -658,7 +684,10 @@ export class StdioWorkerPool {
       this.#evictions += 1;
       await worker.client.terminate();
     }
-    return idle.length;
+    return {
+      evictedCount: idle.length,
+      evictedPids,
+    };
   }
 
   async shutdownAll(): Promise<void> {

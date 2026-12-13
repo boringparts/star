@@ -37,6 +37,13 @@ export type FakeTurnRule = {
     readonly detail?: string;
     readonly nativeContextRecoverable?: boolean;
   };
+  readonly emitReplayEvents?: readonly {
+    readonly itemKind: string;
+    readonly role: string;
+    readonly contentText: string;
+    readonly nativeItemId?: string;
+  }[];
+  readonly appendHistoryToResult?: boolean;
   readonly resultText?: string;
 };
 
@@ -47,6 +54,10 @@ export type FakeHarnessConfig = {
   readonly exitBeforeInitialize?: number;
   readonly malformedInitialize?: boolean;
   readonly recordEnvPath?: string;
+  readonly sessionsFile?: string;
+  readonly failResume?: boolean;
+  readonly failResumeMessage?: string;
+  readonly emitHistoryReplayOnResume?: boolean;
   readonly models?: readonly {
     readonly model: string;
     readonly provider?: string;
@@ -95,6 +106,77 @@ function writeMessage(msg: unknown): void {
 
 function writeResponse(id: number, result: unknown): void {
   writeMessage({ jsonrpc: "2.0", id, result });
+}
+
+function writeError(id: number, code: number, message: string): void {
+  writeMessage({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+type PersistedFakeSession = {
+  readonly cwd: string;
+  readonly model: string;
+  readonly turns: readonly {
+    readonly prompt: string;
+    readonly status: string;
+    readonly resultText?: string;
+  }[];
+};
+
+const inMemorySessions = new Map<string, PersistedFakeSession>();
+
+function loadSessionsMap(
+  sessionsFile: string | undefined,
+): Map<string, PersistedFakeSession> {
+  if (sessionsFile === undefined || !existsSync(sessionsFile)) {
+    return new Map(inMemorySessions);
+  }
+  const parsed = JSON.parse(readFileSync(sessionsFile, "utf8")) as Record<
+    string,
+    PersistedFakeSession
+  >;
+  const map = new Map<string, PersistedFakeSession>();
+  for (const [k, v] of Object.entries(parsed)) {
+    map.set(k, v);
+  }
+  return map;
+}
+
+function saveSessionEntry(
+  sessionsFile: string | undefined,
+  nativeSessionId: string,
+  entry: PersistedFakeSession,
+): void {
+  inMemorySessions.set(nativeSessionId, entry);
+  if (sessionsFile === undefined) {
+    return;
+  }
+  const current = loadSessionsMap(sessionsFile);
+  current.set(nativeSessionId, entry);
+  mkdirSync(path.dirname(sessionsFile), { recursive: true });
+  writeFileSync(
+    sessionsFile,
+    JSON.stringify(Object.fromEntries(current.entries()), null, 2),
+    "utf8",
+  );
+}
+
+function recordSessionTurnOutcome(
+  sessionsFile: string | undefined,
+  nativeSessionId: string,
+  cwd: string,
+  model: string,
+  turn: {
+    readonly prompt: string;
+    readonly status: string;
+    readonly resultText?: string;
+  },
+): void {
+  const existing = loadSessionsMap(sessionsFile).get(nativeSessionId);
+  saveSessionEntry(sessionsFile, nativeSessionId, {
+    cwd: existing?.cwd ?? cwd,
+    model: existing?.model ?? model,
+    turns: [...(existing?.turns ?? []), turn],
+  });
 }
 
 function writeNotify(method: string, params: unknown): void {
@@ -188,6 +270,23 @@ async function executeTurn(params: {
     writeFileSync(outPath, rule.writeFile.content, "utf8");
   }
 
+  for (const replayItem of rule.emitReplayEvents ?? []) {
+    writeNotify("item/event", {
+      turnId: params.turnId,
+      isReplay: true,
+      event: {
+        kind: "transcript_item",
+        itemKind: replayItem.itemKind,
+        role: replayItem.role,
+        ...(replayItem.nativeItemId !== undefined
+          ? { nativeItemId: replayItem.nativeItemId }
+          : {}),
+        contentText: replayItem.contentText,
+        completeness: "complete",
+      },
+    });
+  }
+
   for (const item of rule.events ?? []) {
     if (item.delayMs !== undefined && item.delayMs > 0) {
       await sleep(item.delayMs);
@@ -230,15 +329,30 @@ async function executeTurn(params: {
       await sleep(rule.interruptDelayMs);
     }
     if (rule.raceCompleteOnInterrupt) {
+      const raceText = rule.resultText ?? `Completed race: ${params.prompt}`;
+      recordSessionTurnOutcome(
+        config.sessionsFile,
+        params.nativeSessionId,
+        params.cwd,
+        params.model,
+        { prompt: params.prompt, status: "completed", resultText: raceText },
+      );
       writeNotify("turn/completed", {
         turnId: params.turnId,
         status: "completed",
         observedTarget,
-        resultText: rule.resultText ?? `Completed race: ${params.prompt}`,
+        resultText: raceText,
         nativeContextRecoverable: true,
       });
       return;
     }
+    recordSessionTurnOutcome(
+      config.sessionsFile,
+      params.nativeSessionId,
+      params.cwd,
+      params.model,
+      { prompt: params.prompt, status: "interrupted" },
+    );
     writeNotify("turn/completed", {
       turnId: params.turnId,
       status: "interrupted",
@@ -260,6 +374,13 @@ async function executeTurn(params: {
   }
 
   if (rule.failTurn !== undefined) {
+    recordSessionTurnOutcome(
+      config.sessionsFile,
+      params.nativeSessionId,
+      params.cwd,
+      params.model,
+      { prompt: params.prompt, status: "failed" },
+    );
     writeNotify("turn/completed", {
       turnId: params.turnId,
       status: "failed",
@@ -276,8 +397,21 @@ async function executeTurn(params: {
     return;
   }
 
-  const resultText =
-    rule.resultText ?? `Fake reply from ${params.model}: ${params.prompt}`;
+  const sessionState = loadSessionsMap(config.sessionsFile).get(
+    params.nativeSessionId,
+  );
+  const priorHistorySummary =
+    rule.appendHistoryToResult && sessionState !== undefined
+      ? ` [history:${sessionState.turns.map((t) => `${t.prompt}=>${t.status}`).join("|")}]`
+      : "";
+  const resultText = `${rule.resultText ?? `Fake reply from ${params.model}: ${params.prompt}`}${priorHistorySummary}`;
+  recordSessionTurnOutcome(
+    config.sessionsFile,
+    params.nativeSessionId,
+    params.cwd,
+    params.model,
+    { prompt: params.prompt, status: "completed", resultText },
+  );
   if ((rule.events ?? []).length === 0) {
     writeNotify("item/event", {
       turnId: params.turnId,
@@ -365,10 +499,78 @@ if (startupConfig.exitBeforeInitialize !== undefined) {
       }
     } else if (req.method === "session/start") {
       sessionSeq += 1;
+      const nativeSessionId = `native_fake_${String(process.pid)}_${String(sessionSeq)}`;
+      const startParams = (req.params ?? {}) as {
+        readonly cwd?: string;
+        readonly model?: string;
+      };
+      saveSessionEntry(cfg.sessionsFile, nativeSessionId, {
+        cwd: startParams.cwd ?? process.cwd(),
+        model: startParams.model ?? "unknown",
+        turns: [],
+      });
       if (req.id !== undefined) {
-        writeResponse(req.id, {
-          nativeSessionId: `native_fake_${String(sessionSeq)}`,
-        });
+        writeResponse(req.id, { nativeSessionId });
+      }
+    } else if (req.method === "session/resume") {
+      const resumeParams = (req.params ?? {}) as {
+        readonly nativeSessionId?: string;
+        readonly cwd?: string;
+      };
+      const targetNativeId = resumeParams.nativeSessionId ?? "";
+      const sessions = loadSessionsMap(cfg.sessionsFile);
+      const found = sessions.get(targetNativeId);
+      if (cfg.failResume) {
+        if (req.id !== undefined) {
+          writeError(
+            req.id,
+            -32002,
+            cfg.failResumeMessage ?? "Session resume rejected by harness.",
+          );
+        }
+        return;
+      }
+      if (cfg.sessionsFile !== undefined && found === undefined) {
+        if (req.id !== undefined) {
+          writeError(
+            req.id,
+            -32002,
+            `Unknown nativeSessionId '${targetNativeId}' for session/resume.`,
+          );
+        }
+        return;
+      }
+      if (
+        found !== undefined &&
+        resumeParams.cwd !== undefined &&
+        found.cwd !== resumeParams.cwd
+      ) {
+        if (req.id !== undefined) {
+          writeError(
+            req.id,
+            -32002,
+            `Session resume cwd mismatch: expected '${found.cwd}', got '${resumeParams.cwd}'.`,
+          );
+        }
+        return;
+      }
+      if (cfg.emitHistoryReplayOnResume && found !== undefined) {
+        for (const priorTurn of found.turns) {
+          writeNotify("item/event", {
+            isReplay: true,
+            nativeSessionId: targetNativeId,
+            event: {
+              kind: "transcript_item",
+              itemKind: "assistant_message",
+              role: "final",
+              contentText: priorTurn.resultText ?? priorTurn.prompt,
+              completeness: "complete",
+            },
+          });
+        }
+      }
+      if (req.id !== undefined) {
+        writeResponse(req.id, { nativeSessionId: targetNativeId });
       }
     } else if (req.method === "turn/start") {
       const params = req.params as {

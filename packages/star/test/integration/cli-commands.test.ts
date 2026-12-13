@@ -72,11 +72,17 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
       assert.equal(rootHelp.stdout.toLowerCase().includes("fake"), false);
       for (const cmd of [
         "models",
+        "create",
+        "send",
         "invoke",
+        "interrupt",
+        "wait",
         "status",
         "list",
         "logs",
         "close",
+        "kill",
+        "gc",
         "doctor",
       ]) {
         assert.ok(rootHelp.stdout.includes(cmd), `Missing ${cmd} in --help`);
@@ -96,22 +102,29 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         env: envCtx.env,
       });
       assert.equal(closeHelp.exitCode, 0);
-      assert.equal(closeHelp.stdout.includes("--force"), false);
-      assert.equal(closeHelp.stdout.includes("--keep-worktree"), false);
+      assert.equal(closeHelp.stdout.includes("--force"), true);
+      assert.equal(closeHelp.stdout.includes("--keep-worktree"), true);
 
-      const rejectedForceFlag = await runSourceCliCommand({
-        args: ["close", "ses_dummy", "--force"],
+      const rejectedUnknownFlag = await runSourceCliCommand({
+        args: ["close", "ses_dummy", "--bogus-flag"],
         cwd: envCtx.repoDir,
         env: envCtx.env,
       });
-      assert.equal(rejectedForceFlag.exitCode, 2);
+      assert.equal(rejectedUnknownFlag.exitCode, 2);
 
-      const rejectedKeepFlag = await runSourceCliCommand({
-        args: ["close", "ses_dummy", "--keep-worktree"],
+      const rejectedSendModelOverride = await runSourceCliCommand({
+        args: ["send", "ses_dummy", "-p", "hi", "--model", "other"],
         cwd: envCtx.repoDir,
         env: envCtx.env,
       });
-      assert.equal(rejectedKeepFlag.exitCode, 2);
+      assert.equal(rejectedSendModelOverride.exitCode, 2);
+
+      const rejectedWaitBothModes = await runSourceCliCommand({
+        args: ["wait", "--all", "--any", "ses_dummy"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(rejectedWaitBothModes.exitCode, 2);
 
       const schemaDir = await runSourceCliCommand({
         args: ["--schema"],

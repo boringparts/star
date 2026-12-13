@@ -153,8 +153,17 @@ export async function verifyDaemonRpcCompileContracts(
 
   await client.v1.sessions[":sessionId"].close.$post({
     param: { sessionId: "ses_1" },
-    // @ts-expect-error force is not accepted in ticket 01 close contract
-    json: { force: true },
+    // @ts-expect-error unknown property is rejected by strict close request contract
+    json: { unknownFlag: true },
+  });
+
+  await client.v1.sessions[":sessionId"].turns.$post({
+    param: { sessionId: "ses_1" },
+    json: {
+      prompt: "hi",
+      // @ts-expect-error send forbids target overrides such as model or harness
+      model: "other-model",
+    },
   });
 }
 
@@ -314,14 +323,14 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         assert.equal(stillOpen.session.lifecycle, "open");
         assert.equal(stillOpen.session.summaryStatus, "unknown");
 
-        const rawForceClose = await rawUnixHttpRequest({
+        const rawInvalidClose = await rawUnixHttpRequest({
           socketPath: envCtx.socketPath,
           method: "POST",
           path: `/v1/sessions/${accepted.session.sessionId}/close`,
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ force: true }),
+          body: JSON.stringify({ unknownFlag: true }),
         });
-        assert.equal(rawForceClose.status, 400);
+        assert.equal(rawInvalidClose.status, 400);
       } finally {
         killProcessOrGroup(orphanWorkerPid);
         await waitForPidExit(orphanWorkerPid);

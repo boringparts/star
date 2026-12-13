@@ -125,4 +125,5 @@ export type HarnessAdapter = {
     onTurnDispatched?: (worker: PooledWorker) => void,
   ): Promise<HarnessTurnOutcome>;
   interruptTurn(worker: PooledWorker, turnId: string): Promise<void>;
+  closeSession?(sessionId: string): Promise<void>;
 };

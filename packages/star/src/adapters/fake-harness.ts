@@ -15,7 +15,11 @@ import {
 } from "@star/protocol";
 import { z } from "zod";
 
-import { buildManagedHarnessEnv, resolveExecutableOnPath } from "./env.ts";
+import {
+  buildManagedHarnessEnv,
+  resolveExecutableOnPath,
+  resolvePooledWorkerCwd,
+} from "./env.ts";
 import {
   JsonRpcProtocolError,
   JsonRpcStdioClient,
@@ -302,7 +306,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
           code: spec.kind,
           message: spec.message,
         },
-        nativeContextRecoverable: false,
+        nativeContextRecoverable: request.nativeSessionId !== undefined,
       };
     }
 
@@ -316,7 +320,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
           const client = new JsonRpcStdioClient({
             command: spec.command,
             args: spec.args,
-            cwd: request.cwd,
+            cwd: resolvePooledWorkerCwd(this.#daemonEnv, request.cwd),
             env: buildManagedHarnessEnv(this.#daemonEnv),
           });
           try {
@@ -355,7 +359,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
           code: errCode,
           message: error instanceof Error ? error.message : String(error),
         },
-        nativeContextRecoverable: false,
+        nativeContextRecoverable: request.nativeSessionId !== undefined,
       };
     }
 
@@ -379,17 +383,67 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     }
 
     try {
-      let nativeSessionId =
-        request.nativeSessionId ??
-        worker.nativeSessionIds.get(request.sessionId);
+      let nativeSessionId = worker.nativeSessionIds.get(request.sessionId);
       if (nativeSessionId === undefined) {
-        const startedRaw = await worker.client.request("session/start", {
-          sessionId: request.sessionId,
-          cwd: request.cwd,
-          model: request.target.model,
-        });
-        const started = fakeSessionStartResultSchema.parse(startedRaw);
-        nativeSessionId = started.nativeSessionId;
+        if (request.nativeSessionId !== undefined) {
+          let resumedRaw: unknown;
+          try {
+            resumedRaw = await worker.client.request("session/resume", {
+              sessionId: request.sessionId,
+              nativeSessionId: request.nativeSessionId,
+              cwd: request.cwd,
+              model: request.target.model,
+            });
+          } catch (error) {
+            const recoverable =
+              error instanceof JsonRpcProtocolError &&
+              (error.code === "PROCESS_EXITED" ||
+                error.message.toLowerCase().includes("timed out"));
+            return {
+              status: "failed",
+              observedTarget: {
+                ...(worker.harnessVersion !== undefined
+                  ? { harnessVersion: worker.harnessVersion }
+                  : {}),
+                nativeSessionId: request.nativeSessionId,
+              },
+              error: {
+                code:
+                  error instanceof JsonRpcProtocolError && error.rpcCode === 401
+                    ? "auth_failed"
+                    : "harness_error",
+                message: error instanceof Error ? error.message : String(error),
+              },
+              nativeContextRecoverable: recoverable,
+            };
+          }
+          const resumed = fakeSessionStartResultSchema.parse(resumedRaw);
+          nativeSessionId = resumed.nativeSessionId;
+          if (nativeSessionId !== request.nativeSessionId) {
+            return {
+              status: "failed",
+              observedTarget: {
+                ...(worker.harnessVersion !== undefined
+                  ? { harnessVersion: worker.harnessVersion }
+                  : {}),
+                nativeSessionId: request.nativeSessionId,
+              },
+              error: {
+                code: "harness_error",
+                message: `Harness returned mismatched nativeSessionId '${nativeSessionId}' when resuming '${request.nativeSessionId}'.`,
+              },
+              nativeContextRecoverable: false,
+            };
+          }
+        } else {
+          const startedRaw = await worker.client.request("session/start", {
+            sessionId: request.sessionId,
+            cwd: request.cwd,
+            model: request.target.model,
+          });
+          const started = fakeSessionStartResultSchema.parse(startedRaw);
+          nativeSessionId = started.nativeSessionId;
+        }
         worker.nativeSessionIds.set(request.sessionId, nativeSessionId);
       }
       if (
@@ -419,6 +473,14 @@ export class FakeHarnessAdapter implements HarnessAdapter {
         };
 
         const offNotify = worker.client.onNotification((notification) => {
+          if (
+            typeof notification.params === "object" &&
+            notification.params !== null &&
+            (notification.params as { readonly isReplay?: unknown })
+              .isReplay === true
+          ) {
+            return;
+          }
           const header = turnNotificationHeaderSchema.safeParse(
             notification.params,
           );
@@ -498,7 +560,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
                 message:
                   "Managed harness process exited unexpectedly before reporting turn completion.",
               },
-              nativeContextRecoverable: false,
+              nativeContextRecoverable: request.nativeSessionId !== undefined,
               hasTranscriptGap: true,
             });
           });
@@ -532,14 +594,32 @@ export class FakeHarnessAdapter implements HarnessAdapter {
                 code,
                 message: error instanceof Error ? error.message : String(error),
               },
-              nativeContextRecoverable: false,
+              nativeContextRecoverable:
+                request.nativeSessionId !== undefined && code !== "auth_failed",
             });
           });
       });
+    } catch (error) {
+      const errCode =
+        error instanceof JsonRpcProtocolError && error.rpcCode === 401
+          ? "auth_failed"
+          : "harness_error";
+      return {
+        status: "failed",
+        error: {
+          code: errCode,
+          message: error instanceof Error ? error.message : String(error),
+        },
+        nativeContextRecoverable: request.nativeSessionId !== undefined,
+      };
     } finally {
       workerTurns.delete(request.turnId);
       this.#pool.finishTurn(worker, request.turnId);
     }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    await this.#pool.releaseSession(sessionId);
   }
 
   async interruptTurn(worker: PooledWorker, turnId: string): Promise<void> {

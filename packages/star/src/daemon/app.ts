@@ -1,12 +1,15 @@
 import {
   attachmentIdParamSchema,
   closeRequestSchema,
+  createSessionRequestSchema,
   doctorRequestSchema,
   entryIdParamSchema,
+  gcRequestSchema,
   invokeRequestSchema,
   milestonesQuerySchema,
   modelsQuerySchema,
   quotaQuerySchema,
+  sendTurnRequestSchema,
   sessionIdParamSchema,
   sessionListQuerySchema,
   sessionTranscriptQuerySchema,
@@ -65,6 +68,66 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       return c.json(quota, 200);
     })
     .post(
+      "/v1/sessions",
+      zValidator("json", createSessionRequestSchema),
+      async (c) => {
+        const managedHeader = c.req.header("x-star-managed-caller");
+        if (managedHeader === "1" || managedHeader === "true") {
+          return c.json(
+            {
+              code: "MANAGED_RECURSION_FORBIDDEN",
+              message:
+                "Nested session creation from a star-managed session is not allowed.",
+            },
+            403,
+          );
+        }
+
+        const body = c.req.valid("json");
+        const outcome = await coordinator.createSession(body);
+        if (!outcome.ok) {
+          switch (outcome.error.status) {
+            case 409:
+              return c.json(outcome.error.body, 409);
+            case 422:
+              return c.json(outcome.error.body, 422);
+            case 507:
+              return c.json(outcome.error.body, 507);
+            case 404:
+              return c.json(outcome.error.body, 404);
+          }
+        }
+        return outcome.status === 200
+          ? c.json(outcome.body, 200)
+          : c.json(outcome.body, 201);
+      },
+    )
+    .post(
+      "/v1/sessions/:sessionId/turns",
+      zValidator("param", sessionIdParamSchema),
+      zValidator("json", sendTurnRequestSchema),
+      async (c) => {
+        const { sessionId } = c.req.valid("param");
+        const body = c.req.valid("json");
+        const outcome = await coordinator.sendTurn(sessionId, body);
+        if (!outcome.ok) {
+          switch (outcome.error.status) {
+            case 409:
+              return c.json(outcome.error.body, 409);
+            case 422:
+              return c.json(outcome.error.body, 422);
+            case 507:
+              return c.json(outcome.error.body, 507);
+            case 404:
+              return c.json(outcome.error.body, 404);
+          }
+        }
+        return outcome.status === 200
+          ? c.json(outcome.body, 200)
+          : c.json(outcome.body, 201);
+      },
+    )
+    .post(
       "/v1/sessions/invoke",
       zValidator("json", invokeRequestSchema),
       async (c) => {
@@ -111,9 +174,9 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
     .get(
       "/v1/sessions/:sessionId",
       zValidator("param", sessionIdParamSchema),
-      (c) => {
+      async (c) => {
         const { sessionId } = c.req.valid("param");
-        const detail = coordinator.getSessionDetail(sessionId);
+        const detail = await coordinator.getSessionDetailLive(sessionId);
         if (detail === undefined) {
           return c.json(
             {
@@ -126,20 +189,24 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         return c.json(detail, 200);
       },
     )
-    .get("/v1/turns/:turnId", zValidator("param", turnIdParamSchema), (c) => {
-      const { turnId } = c.req.valid("param");
-      const detail = coordinator.getTurnDetail(turnId);
-      if (detail === undefined) {
-        return c.json(
-          {
-            code: "TURN_NOT_FOUND",
-            message: `Turn '${turnId}' not found.`,
-          },
-          404,
-        );
-      }
-      return c.json(detail, 200);
-    })
+    .get(
+      "/v1/turns/:turnId",
+      zValidator("param", turnIdParamSchema),
+      async (c) => {
+        const { turnId } = c.req.valid("param");
+        const detail = await coordinator.getTurnDetailLive(turnId);
+        if (detail === undefined) {
+          return c.json(
+            {
+              code: "TURN_NOT_FOUND",
+              message: `Turn '${turnId}' not found.`,
+            },
+            404,
+          );
+        }
+        return c.json(detail, 200);
+      },
+    )
     .post(
       "/v1/turns/wait",
       zValidator("json", waitRequestSchema),
@@ -160,6 +227,20 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         const outcome = await coordinator.interruptTurn(turnId);
         if (!outcome.ok) {
           return c.json(outcome.error.body, 404);
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
+    .post(
+      "/v1/sessions/:sessionId/interrupt",
+      zValidator("param", sessionIdParamSchema),
+      async (c) => {
+        const { sessionId } = c.req.valid("param");
+        const outcome = await coordinator.interruptByTarget(sessionId);
+        if (!outcome.ok) {
+          return outcome.error.status === 409
+            ? c.json(outcome.error.body, 409)
+            : c.json(outcome.error.body, 404);
         }
         return c.json(outcome.body, 200);
       },
@@ -281,8 +362,8 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       zValidator("json", closeRequestSchema),
       async (c) => {
         const { sessionId } = c.req.valid("param");
-        c.req.valid("json");
-        const outcome = await coordinator.closeSession(sessionId);
+        const body = c.req.valid("json");
+        const outcome = await coordinator.closeSession(sessionId, body);
         if (!outcome.ok) {
           return outcome.error.status === 404
             ? c.json(outcome.error.body, 404)
@@ -291,6 +372,11 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         return c.json(outcome.body, 200);
       },
     )
+    .post("/v1/gc", zValidator("json", gcRequestSchema), async (c) => {
+      const body = c.req.valid("json");
+      const result = await coordinator.runGc(body);
+      return c.json(result, 200);
+    })
     .get(
       "/v1/sessions/:sessionId/transcript",
       zValidator("param", sessionIdParamSchema),
