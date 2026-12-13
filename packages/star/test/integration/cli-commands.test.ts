@@ -1631,4 +1631,532 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
       );
     },
   );
+
+  void it(
+    "does not emit false target_diverged when Codex thread/start returns default effort before turn/start applies requested effort",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const mockCodexPath = path.join(envCtx.binDir, "codex");
+        writeFileSync(
+          mockCodexPath,
+          `#!${process.execPath}
+import { createInterface } from "node:readline";
+let threadSeq = 0;
+let turnSeq = 0;
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const txt = line.trim();
+  if (!txt) return;
+  const msg = JSON.parse(txt);
+  if (msg.method === "initialize") {
+    reply(msg.id, { userAgent: "codex-cli/0.177.0 (Linux)" });
+  } else if (msg.method === "account/read") {
+    reply(msg.id, { account: null, requiresOpenaiAuth: false });
+  } else if (msg.method === "config/read") {
+    reply(msg.id, { config: { model_provider: "openai" }, origins: {} });
+  } else if (msg.method === "model/list") {
+    reply(msg.id, {
+      data: [{
+        id: "gpt-5.4",
+        model: "gpt-5.4",
+        displayName: "GPT 5.4",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }],
+        defaultReasoningEffort: "medium",
+      }],
+      nextCursor: null,
+    });
+  } else if (msg.method === "thread/start") {
+    const tid = "thr_cdx_default_" + String(++threadSeq);
+    reply(msg.id, {
+      thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "openai" },
+      model: msg.params.model,
+      modelProvider: "openai",
+      reasoningEffort: "medium",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+  } else if (msg.method === "turn/start") {
+    const tid = msg.params.threadId;
+    const turnId = "trn_cdx_default_" + String(++turnSeq);
+    const appliedEffort = typeof msg.params.effort === "string" ? msg.params.effort : "medium";
+    reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+    notify("turn/started", { threadId: tid, turn: { id: turnId, items: [], status: "inProgress" } });
+    notify("thread/settings/updated", {
+      threadId: tid,
+      threadSettings: { model: "gpt-5.4", modelProvider: "openai", effort: appliedEffort },
+    });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: { id: "msg_1", type: "agentMessage", text: "Applied requested effort cleanly", phase: "final_answer" },
+    });
+    notify("turn/completed", {
+      threadId: tid,
+      turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+    });
+  }
+});
+`,
+          "utf8",
+        );
+        chmodSync(mockCodexPath, 0o755);
+
+        const invRes = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "codex",
+            "--model",
+            "gpt-5.4",
+            "--effort",
+            "high",
+            "--workspace",
+            "inherit",
+            "-p",
+            "pre-dispatch-default",
+            "--json",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(invRes.exitCode, 0, invRes.stderr);
+        const invData = parseStructuredData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly observedTarget?: { readonly effort?: string };
+          readonly targetDivergence?: unknown;
+        }>(invRes.stdout).data;
+        assert.equal(invData.observedTarget?.effort, "high");
+        assert.equal(invData.targetDivergence, undefined);
+
+        const waitRes = await runSourceCliCommand({
+          args: ["wait", invData.turnId, "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitRes.exitCode, 0, waitRes.stderr);
+        const waitData = parseStructuredData<{
+          readonly turns: readonly {
+            readonly observedTarget?: { readonly effort?: string };
+            readonly targetDivergence?: unknown;
+          }[];
+        }>(waitRes.stdout).data;
+        assert.equal(waitData.turns[0]?.observedTarget?.effort, "high");
+        assert.equal(waitData.turns[0]?.targetDivergence, undefined);
+
+        const statusTextRes = await runSourceCliCommand({
+          args: ["status", invData.turnId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusTextRes.exitCode, 0, statusTextRes.stderr);
+        assert.ok(statusTextRes.stdout.includes("ObservedTarget:"));
+        assert.ok(statusTextRes.stdout.includes("effort=high"));
+        assert.equal(
+          statusTextRes.stdout.includes("WARNING: Target diverged"),
+          false,
+        );
+
+        const logsRes = await runSourceCliCommand({
+          args: ["logs", invData.sessionId, "--tail", "50", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(logsRes.exitCode, 0, logsRes.stderr);
+        const divergedMilestones = logsRes.stdout
+          .trim()
+          .split(/\r?\n/u)
+          .filter(Boolean)
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                readonly kind: string;
+                readonly data?: { readonly kind?: string };
+              },
+          )
+          .filter(
+            (item) =>
+              item.kind === "record" && item.data?.kind === "target_diverged",
+          );
+        assert.equal(
+          divergedMilestones.length,
+          0,
+          `Expected zero target_diverged milestones, got ${JSON.stringify(divergedMilestones)}`,
+        );
+
+        const closeRes = await runSourceCliCommand({
+          args: ["close", invData.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+      });
+    },
+  );
+
+  void it(
+    "isolates per-turn observedTarget across multi-turn sessions when Turn 1 diverges and Turn 2 handshakes minimal identity or omits model/effort",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const mockOcPath = path.join(envCtx.binDir, "opencode");
+        writeFileSync(
+          mockOcPath,
+          `#!${process.execPath}
+import http from "node:http";
+
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write("opencode v2.4.5\\n");
+  process.exit(0);
+}
+if (args[0] !== "serve") {
+  process.exit(2);
+}
+
+const password = process.env.OPENCODE_PASSWORD || "";
+const expectedAuth = "Basic " + Buffer.from("opencode:" + password, "utf8").toString("base64");
+const sseClients = new Set();
+let sesSeq = 0;
+
+function emitSse(evt) {
+  const payload = "data: " + JSON.stringify(evt) + "\\n\\n";
+  for (const res of sseClients) {
+    if (!res.destroyed) res.write(payload);
+  }
+}
+
+function readJson(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const txt = Buffer.concat(chunks).toString("utf8").trim();
+      resolve(txt ? JSON.parse(txt) : {});
+    });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) {
+    res.statusCode = 401;
+    res.end();
+    return;
+  }
+  const u = new URL(req.url, "http://127.0.0.1");
+  if (u.pathname === "/api/info") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+    return;
+  }
+  if (u.pathname === "/api/event") {
+    res.statusCode = 200;
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "evt_0", type: "server.connected", data: { stream: "s1" } }) + "\\n\\n");
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: [{ id: "builtin", features: { server: true }, state: { status: "active" } }] }));
+    return;
+  }
+  if (u.pathname === "/api/provider") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: [
+        { id: "acme", activation: "enabled" },
+        { id: "fallback", activation: "enabled" },
+      ],
+    }));
+    return;
+  }
+  if (u.pathname === "/api/model/default") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { providerID: "acme", id: "shared-model" } }));
+    return;
+  }
+  if (u.pathname === "/api/model") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: [
+        {
+          id: "shared-model",
+          modelID: "shared-model",
+          providerID: "acme",
+          name: "Shared Model",
+          type: "chat",
+          enabled: true,
+          status: "active",
+          variants: [{ id: "low" }, { id: "high" }],
+          cost: [],
+        },
+        {
+          id: "fallback-model",
+          modelID: "fallback-model",
+          providerID: "fallback",
+          name: "Fallback Model",
+          type: "chat",
+          enabled: true,
+          status: "active",
+          variants: [{ id: "low" }],
+          cost: [],
+        },
+      ],
+    }));
+    return;
+  }
+  if (u.pathname === "/api/experimental/usage/limits") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { budgets: [] } }));
+    return;
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    const body = await readJson(req);
+    const sid = "ses_oc_iso_" + String(++sesSeq);
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { id: sid, location: body.location } }));
+    return;
+  }
+  const sesGetMatch = /^\\/api\\/session\\/([^/]+)$/.exec(u.pathname);
+  if (req.method === "GET" && sesGetMatch) {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { id: decodeURIComponent(sesGetMatch[1]) } }));
+    return;
+  }
+  const msgListMatch = /^\\/api\\/session\\/([^/]+)\\/message$/.exec(u.pathname);
+  if (req.method === "GET" && msgListMatch) {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: [] }));
+    return;
+  }
+  const promptMatch = /^\\/api\\/session\\/([^/]+)\\/prompt$/.exec(u.pathname);
+  if (req.method === "POST" && promptMatch) {
+    const sid = decodeURIComponent(promptMatch[1]);
+    const body = await readJson(req);
+    const text = String(body.text || "");
+    const inbId = "inb_" + sid + "_" + String(Date.now());
+    const msgId = "msg_" + sid + "_" + String(Date.now());
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { id: inbId, sessionID: sid } }));
+    emitSse({ id: "e1", type: "session.execution.started", data: { sessionID: sid } });
+    emitSse({ id: "e2", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: inbId } });
+    if (text === "turn1-diverge") {
+      emitSse({
+        id: "e3",
+        type: "session.step.started",
+        data: { sessionID: sid, assistantMessageID: msgId, model: { providerID: "fallback", id: "fallback-model", variant: "low" } },
+      });
+      emitSse({ id: "e4", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: msgId, ordinal: 0, text: "turn1 diverged" } });
+    } else if (text === "turn2-handshake-then-requested") {
+      emitSse({
+        id: "e3",
+        type: "session.step.started",
+        data: { sessionID: sid, assistantMessageID: msgId, model: { providerID: "acme", id: "shared-model", variant: "high" } },
+      });
+      emitSse({ id: "e4", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: msgId, ordinal: 0, text: "turn2 matched" } });
+    } else {
+      emitSse({ id: "e4", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: msgId, ordinal: 0, text: "turn2 omitted target" } });
+    }
+    emitSse({ id: "e5", type: "session.execution.succeeded", data: { sessionID: sid } });
+    return;
+  }
+  res.statusCode = 404;
+  res.end();
+});
+
+server.listen(0, "127.0.0.1", () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + addr.port }) + "\\n");
+});
+process.stdin.resume();
+process.stdin.on("end", () => {
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+});
+`,
+          "utf8",
+        );
+        chmodSync(mockOcPath, 0o755);
+
+        const parseDivergedMilestones = (stdout: string) =>
+          stdout
+            .trim()
+            .split(/\r?\n/u)
+            .filter(Boolean)
+            .map(
+              (line) =>
+                JSON.parse(line) as {
+                  readonly kind: string;
+                  readonly data?: {
+                    readonly kind?: string;
+                    readonly turnId?: string;
+                  };
+                },
+            )
+            .filter(
+              (item) =>
+                item.kind === "record" && item.data?.kind === "target_diverged",
+            );
+
+        // Case B1: Turn 1 diverges to fallback/low -> cold restart -> Turn 2 starts with { harnessVersion, nativeSessionId } handshake, then applies requested acme/shared-model (high).
+        const t1B1 = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "opencode",
+            "--model",
+            "acme/shared-model",
+            "--effort",
+            "high",
+            "--workspace",
+            "inherit",
+            "-p",
+            "turn1-diverge",
+            "--json",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(t1B1.exitCode, 0, t1B1.stderr);
+        const t1B1Data = parseStructuredData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly targetDivergence?: {
+            readonly observed: { readonly model?: string };
+          };
+        }>(t1B1.stdout).data;
+        assert.equal(
+          t1B1Data.targetDivergence?.observed.model,
+          "fallback/fallback-model",
+        );
+
+        // Restart daemon so Turn 2 loads session with Turn 1's diverged session.observedTarget from SQLite.
+        await envCtx.stopDaemonGracefully();
+
+        const t2B1 = await runSourceCliCommand({
+          args: [
+            "send",
+            t1B1Data.sessionId,
+            "-p",
+            "turn2-handshake-then-requested",
+            "--json",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(t2B1.exitCode, 0, t2B1.stderr);
+        const t2B1Data = parseStructuredData<{
+          readonly turnId: string;
+          readonly observedTarget?: {
+            readonly provider?: string;
+            readonly model?: string;
+            readonly effort?: string;
+          };
+          readonly targetDivergence?: unknown;
+        }>(t2B1.stdout).data;
+        assert.equal(t2B1Data.observedTarget?.model, "acme/shared-model");
+        assert.equal(t2B1Data.observedTarget?.effort, "high");
+        assert.equal(t2B1Data.targetDivergence, undefined);
+
+        const logsB1 = await runSourceCliCommand({
+          args: ["logs", t1B1Data.sessionId, "--tail", "50", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(logsB1.exitCode, 0, logsB1.stderr);
+        const divB1 = parseDivergedMilestones(logsB1.stdout);
+        assert.equal(divB1.length, 1);
+        assert.equal(divB1[0]?.data?.turnId, t1B1Data.turnId);
+
+        // Case B2: Turn 1 diverges to fallback/low -> cold restart -> Turn 2 omits model/effort completely -> Turn 2 observedTarget leaves model/effort undefined without inheriting Turn 1.
+        const t1B2 = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "opencode",
+            "--model",
+            "acme/shared-model",
+            "--effort",
+            "high",
+            "--workspace",
+            "inherit",
+            "-p",
+            "turn1-diverge",
+            "--json",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(t1B2.exitCode, 0, t1B2.stderr);
+        const t1B2Data = parseStructuredData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+        }>(t1B2.stdout).data;
+
+        await envCtx.stopDaemonGracefully();
+
+        const t2B2 = await runSourceCliCommand({
+          args: [
+            "send",
+            t1B2Data.sessionId,
+            "-p",
+            "turn2-omit-model-effort",
+            "--json",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(t2B2.exitCode, 0, t2B2.stderr);
+        const t2B2Data = parseStructuredData<{
+          readonly turnId: string;
+          readonly observedTarget?: {
+            readonly harnessVersion?: string;
+            readonly provider?: string;
+            readonly model?: string;
+            readonly effort?: string;
+            readonly nativeSessionId?: string;
+          };
+          readonly targetDivergence?: unknown;
+        }>(t2B2.stdout).data;
+        assert.equal(t2B2Data.observedTarget?.harnessVersion, "2.4.5");
+        assert.ok(t2B2Data.observedTarget?.nativeSessionId !== undefined);
+        assert.equal(t2B2Data.observedTarget?.provider, undefined);
+        assert.equal(t2B2Data.observedTarget?.model, undefined);
+        assert.equal(t2B2Data.observedTarget?.effort, undefined);
+        assert.equal(t2B2Data.targetDivergence, undefined);
+
+        const logsB2 = await runSourceCliCommand({
+          args: ["logs", t1B2Data.sessionId, "--tail", "50", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(logsB2.exitCode, 0, logsB2.stderr);
+        const divB2 = parseDivergedMilestones(logsB2.stdout);
+        assert.equal(divB2.length, 1);
+        assert.equal(divB2[0]?.data?.turnId, t1B2Data.turnId);
+
+        for (const sid of [t1B1Data.sessionId, t1B2Data.sessionId]) {
+          const closeRes = await runSourceCliCommand({
+            args: ["close", sid],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+        }
+      });
+    },
+  );
 });

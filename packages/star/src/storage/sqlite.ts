@@ -1135,6 +1135,7 @@ export class StarStorage {
                     observed_model = COALESCE(?, observed_model),
                     observed_effort = COALESCE(?, observed_effort),
                     observed_native_session_id = COALESCE(?, observed_native_session_id),
+                    target_divergence_json = ?,
                     error_json = COALESCE(?, error_json),
                     has_transcript_gap = 1,
                     ended_at = ?
@@ -1147,6 +1148,9 @@ export class StarStorage {
                   input.observedTarget?.model ?? null,
                   input.observedTarget?.effort ?? null,
                   input.observedTarget?.nativeSessionId ?? null,
+                  input.targetDivergence !== undefined
+                    ? JSON.stringify(input.targetDivergence)
+                    : null,
                   input.error !== undefined
                     ? JSON.stringify(input.error)
                     : null,
@@ -3165,7 +3169,7 @@ export class StarStorage {
               observed_model = COALESCE(?, observed_model),
               observed_effort = COALESCE(?, observed_effort),
               observed_native_session_id = COALESCE(?, observed_native_session_id),
-              target_divergence_json = COALESCE(?, target_divergence_json),
+              target_divergence_json = ?,
               result_blob_hash = COALESCE(?, result_blob_hash),
               error_json = COALESCE(?, error_json),
               has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
@@ -3309,7 +3313,7 @@ export class StarStorage {
                 observed_model = COALESCE(?, observed_model),
                 observed_effort = COALESCE(?, observed_effort),
                 observed_native_session_id = COALESCE(?, observed_native_session_id),
-                target_divergence_json = COALESCE(?, target_divergence_json),
+                target_divergence_json = ?,
                 error_json = COALESCE(?, error_json),
                 has_transcript_gap = 1,
                 ended_at = ?

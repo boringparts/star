@@ -1233,13 +1233,26 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                 ].every((h) =>
                   payload.quotaSnapshots.some((q) => q.harness === h),
                 );
+                const hasAllCatalogHarnesses = [
+                  "codex",
+                  "opencode",
+                  "agy",
+                  "mcode",
+                ].every(
+                  (h) =>
+                    payload.catalog?.harnesses.some(
+                      (entry) =>
+                        entry.harness === h && entry.status === "ready",
+                    ) === true,
+                );
                 return payload.catalog !== undefined &&
+                  hasAllCatalogHarnesses &&
                   payload.sessionsCount === 5 &&
                   hasAllQuotas
                   ? payload
                   : undefined;
               },
-              10_000,
+              15_000,
               "Hub A node catalog, sessions, and all four-harness quotaSnapshots",
             );
             assert.equal(nodeA.sessionsCount, 5);

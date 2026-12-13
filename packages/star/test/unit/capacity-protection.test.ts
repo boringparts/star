@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { buildSafeAttachmentExportPath } from "@star/protocol";
 
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
+import { OutboxSyncer } from "../../src/sync/outbox-syncer.ts";
 import {
   buildIsolatedPathWithoutHarnesses,
   sanitizeIsolatedBaseEnv,
@@ -657,4 +661,236 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it(
+    "persists target_divergence_json across SQLITE_FULL deferred settlement flush and syncs to Hub without 409 conflicts",
+    { timeout: 30_000 },
+    async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "star-defer-div-"));
+      const dbPath = path.join(dir, "star.sqlite");
+      const hubDbPath = path.join(dir, "hub.sqlite");
+      const ingestToken = "cap-div-ingest-token";
+      const readToken = "cap-div-read-token";
+
+      const hubEntry = fileURLToPath(import.meta.resolve("@star/api/server"));
+      const hubProc = spawn(
+        process.execPath,
+        ["--disable-warning=ExperimentalWarning", hubEntry],
+        {
+          env: {
+            ...process.env,
+            PORT: "0",
+            HOST: "127.0.0.1",
+            STAR_HUB_DB_PATH: hubDbPath,
+            STAR_HUB_INGEST_TOKEN: ingestToken,
+            STAR_HUB_READ_TOKEN: readToken,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let hubUrl = "";
+      try {
+        hubUrl = await new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error("Hub start timeout")),
+            10_000,
+          );
+          const rl = createInterface({ input: hubProc.stdout });
+          rl.on("line", (line) => {
+            const match = /Hub API listening on (https?:\/\/[^\s]+)/u.exec(
+              line,
+            );
+            if (match?.[1] !== undefined) {
+              clearTimeout(timer);
+              rl.close();
+              resolve(match[1]);
+            }
+          });
+        });
+
+        const storage = new StarStorage({
+          dbPath,
+          stateDir: dir,
+          nodeId: "node-defer-div",
+          minFreeDiskBytes: 1000,
+          getAvailableDiskBytes: () => 100_000,
+        });
+        const makeSyncer = (targetStorage: StarStorage) =>
+          new OutboxSyncer({
+            storage: targetStorage,
+            getArchiveConfig: () => ({
+              ok: true,
+              archiveMode: "hub",
+              archiveHubUrl: hubUrl,
+            }),
+            getIngestToken: () => ingestToken,
+            heartbeatIntervalMs: 60_000,
+          });
+        try {
+          const accepted = storage.acceptInvoke({
+            sessionId: "ses_defer_div",
+            requestHash: "req_defer_div",
+            requestedTarget: {
+              harness: "mcode",
+              model: "acme/shared-model",
+              effort: "high",
+            },
+            effortSelection: "explicit",
+            workspace: makeWorkspace(dir),
+            prompt: "diverge under full disk",
+            archiveMode: "hub",
+            archiveHubUrl: hubUrl,
+          });
+          assert.equal(accepted.kind, "accepted");
+          if (accepted.kind !== "accepted") return;
+
+          const divergence = {
+            requested: {
+              harness: "mcode" as const,
+              model: "acme/shared-model",
+              effort: "high",
+            },
+            observed: {
+              harnessVersion: "0.8.8",
+              provider: "fallback-acme",
+              model: "acme/fallback-model",
+              effort: "low",
+              nativeSessionId: "nat_defer_1",
+            },
+            reason: "model_and_effort_changed" as const,
+          };
+
+          // Install SQLITE_FULL triggers across deferred-settlement paths so settleTurn enters #pendingDeferredSettlements.
+          const rawTrig = new DatabaseSync(dbPath);
+          try {
+            for (const [name, tbl] of [
+              ["tr_div_blobs", "transcript_blobs"],
+              ["tr_div_entries", "transcript_entries"],
+              ["tr_div_milestones", "milestones"],
+              ["tr_div_turns_upd", "turns"],
+            ] as const) {
+              if (tbl === "turns") {
+                rawTrig.exec(
+                  `CREATE TRIGGER IF NOT EXISTS ${name} BEFORE UPDATE OF status ON ${tbl} BEGIN SELECT RAISE(ABORT, 'SQLITE_FULL: database or disk is full'); END;`,
+                );
+              } else {
+                rawTrig.exec(
+                  `CREATE TRIGGER IF NOT EXISTS ${name}_ins BEFORE INSERT ON ${tbl} BEGIN SELECT RAISE(ABORT, 'SQLITE_FULL: database or disk is full'); END;`,
+                );
+              }
+            }
+          } finally {
+            rawTrig.close();
+          }
+
+          storage.settleTurn({
+            turnId: accepted.turn.turnId,
+            status: "completed",
+            observedTarget: divergence.observed,
+            targetDivergence: divergence,
+            resultText: "done",
+            nativeContextRecoverable: true,
+          });
+
+          // Drop triggers -> flushDeferredGapsIfSpaceAvailable MUST persist target_divergence_json & enqueue turn!
+          const rawDrop = new DatabaseSync(dbPath);
+          try {
+            for (const name of [
+              "tr_div_blobs_ins",
+              "tr_div_entries_ins",
+              "tr_div_milestones_ins",
+              "tr_div_turns_upd",
+            ]) {
+              rawDrop.exec(`DROP TRIGGER IF EXISTS ${name};`);
+            }
+          } finally {
+            rawDrop.close();
+          }
+
+          storage.flushDeferredGapsIfSpaceAvailable();
+
+          // Local SQLite & storage.getTurn() MUST retain targetDivergence after #pendingDeferredSettlements.clear().
+          assert.deepStrictEqual(
+            storage.getTurn(accepted.turn.turnId)?.targetDivergence,
+            divergence,
+          );
+          storage.close();
+
+          // Reopen fresh StarStorage (no in-memory deferred maps) -> sync flushed turn & replay batch to Hub: ZERO 409 conflict!
+          const reopenedStorage = new StarStorage({
+            dbPath,
+            stateDir: dir,
+            nodeId: "node-defer-div",
+            minFreeDiskBytes: 1000,
+            getAvailableDiskBytes: () => 100_000,
+          });
+          try {
+            const persistedTurn = reopenedStorage.getTurn(accepted.turn.turnId);
+            assert.deepStrictEqual(persistedTurn?.targetDivergence, divergence);
+
+            const batchSnapshot = reopenedStorage.readPendingOutboxBatch({
+              targetHubUrl: hubUrl,
+            });
+            assert.ok(batchSnapshot !== undefined);
+            const flushedTurnEntry = batchSnapshot.request.turns
+              .filter((t) => t.turn.turnId === accepted.turn.turnId)
+              .at(-1);
+            assert.ok(flushedTurnEntry !== undefined);
+            assert.strictEqual(flushedTurnEntry.turn.status, "completed");
+            assert.deepStrictEqual(
+              flushedTurnEntry.turn.targetDivergence,
+              divergence,
+            );
+
+            const syncer = makeSyncer(reopenedStorage);
+            await syncer.flushOnce({
+              includeTelemetry: false,
+              respectBackoff: false,
+            });
+            await syncer.stop();
+
+            const outboxStats =
+              reopenedStorage.getStorageAndOutboxStats().outbox;
+            assert.equal(outboxStats.pendingCount, 0);
+            assert.equal(outboxStats.lastSyncError, undefined);
+
+            const reingestRes = await fetch(`${hubUrl}/api/v1/ingest/batch`, {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${ingestToken}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(batchSnapshot.request),
+            });
+            assert.equal(reingestRes.status, 200);
+            const reingestBody = (await reingestRes.json()) as {
+              readonly conflicts: readonly unknown[];
+            };
+            assert.deepStrictEqual(reingestBody.conflicts, []);
+
+            const hubTurnRes = await fetch(
+              `${hubUrl}/api/v1/turns/${encodeURIComponent(accepted.turn.turnId)}`,
+              { headers: { authorization: `Bearer ${readToken}` } },
+            );
+            assert.equal(hubTurnRes.status, 200);
+            const hubTurnBody = (await hubTurnRes.json()) as {
+              readonly turn: { readonly targetDivergence?: unknown };
+            };
+            assert.deepStrictEqual(
+              hubTurnBody.turn.targetDivergence,
+              divergence,
+            );
+          } finally {
+            reopenedStorage.close();
+          }
+        } finally {
+          storage.close();
+        }
+      } finally {
+        hubProc.kill("SIGTERM");
+        await new Promise((r) => hubProc.once("close", r));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

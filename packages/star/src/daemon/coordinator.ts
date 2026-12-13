@@ -301,6 +301,7 @@ export class DaemonCoordinator {
       {
         readonly outcome: HarnessProbeOutcome;
         readonly revision: number;
+        readonly monitored: boolean;
       }
     >
   >();
@@ -533,11 +534,9 @@ export class DaemonCoordinator {
     turnId: string,
     divergence: TargetDivergence,
     turnRuntime: {
-      latestDivergence: TargetDivergence | undefined;
       lastReportedDivergenceKey: string | undefined;
     },
   ): void {
-    turnRuntime.latestDivergence = divergence;
     const divergenceKey = [
       divergence.reason ?? "",
       divergence.observed.provider ?? "",
@@ -758,22 +757,29 @@ export class DaemonCoordinator {
       }
     }
 
-    let dirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
-    if (dirCache === undefined) {
-      dirCache = new Map();
-      this.#cachedCatalogByCwd.set(resolvedCwd, dirCache);
-    }
+    const existingDirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
+    const targetCache =
+      existingDirCache ??
+      new Map<
+        string,
+        {
+          readonly outcome: HarnessProbeOutcome;
+          readonly revision: number;
+          readonly monitored: boolean;
+        }
+      >();
 
     const outcomes = await Promise.all(
       harnessNames.map(async (harness) => {
         const adapter = this.#adapters.get(harness);
         const monitored = adapter?.isCatalogMonitored?.() ?? true;
         const rev = adapter?.getCatalogRevision?.() ?? 0;
-        const cached = dirCache.get(harness);
+        const cached = targetCache.get(harness);
         if (
           !options.refresh &&
           monitored &&
           cached !== undefined &&
+          cached.monitored &&
           cached.revision === rev
         ) {
           return cached.outcome;
@@ -786,21 +792,36 @@ export class DaemonCoordinator {
           adapters: this.#adapters,
         });
         if (outcome === undefined) {
-          dirCache.delete(harness);
+          targetCache.delete(harness);
           return undefined;
         }
         const postMonitored = adapter?.isCatalogMonitored?.() ?? true;
-        if (postMonitored) {
-          dirCache.set(harness, {
-            outcome,
-            revision: adapter?.getCatalogRevision?.() ?? 0,
-          });
-        } else {
-          dirCache.delete(harness);
-        }
+        // Retain the latest probed outcome for background Hub telemetry even
+        // when the adapter released its ephemeral lease, while marking
+        // `monitored` so subsequent getModels() calls still re-probe live.
+        targetCache.set(harness, {
+          outcome,
+          revision: adapter?.getCatalogRevision?.() ?? 0,
+          monitored: postMonitored,
+        });
         return outcome;
       }),
     );
+
+    // Publish the initial per-directory catalog cache only after every harness
+    // completes probing so telemetry snapshots never upload a half-probed list.
+    if (existingDirCache === undefined) {
+      const concurrentCache = this.#cachedCatalogByCwd.get(resolvedCwd);
+      if (concurrentCache === undefined) {
+        this.#cachedCatalogByCwd.set(resolvedCwd, targetCache);
+      } else {
+        for (const [harness, entry] of targetCache.entries()) {
+          if (!concurrentCache.has(harness)) {
+            concurrentCache.set(harness, entry);
+          }
+        }
+      }
+    }
 
     const harnesses: HarnessHealth[] = [];
     const models: CatalogModel[] = [];
@@ -1751,14 +1772,12 @@ export class DaemonCoordinator {
     const toolStartedAt = new Map<string, number>();
     const turnRuntime: {
       observedTarget: ObservedTarget | undefined;
-      latestDivergence: TargetDivergence | undefined;
       lastReportedDivergenceKey: string | undefined;
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
     } = {
-      observedTarget: session.observedTarget,
-      latestDivergence: undefined,
+      observedTarget: undefined,
       lastReportedDivergenceKey: undefined,
       workerHarnessVersion: undefined,
       latestQuotaSnapshotId: undefined,
@@ -1841,9 +1860,10 @@ export class DaemonCoordinator {
                 )
               : outcome.observedTarget
             : turnRuntime.observedTarget;
-        const finalDivergence =
-          detectTargetDivergence(turn.requestedTarget, settledObserved) ??
-          turnRuntime.latestDivergence;
+        const finalDivergence = detectTargetDivergence(
+          turn.requestedTarget,
+          settledObserved,
+        );
         if (finalDivergence !== undefined) {
           this.#recordAndEmitDivergence(
             session.sessionId,
@@ -1855,8 +1875,8 @@ export class DaemonCoordinator {
         const settled = this.#storage.settleTurn({
           turnId: turn.turnId,
           status: outcome.status,
-          ...(outcome.observedTarget !== undefined
-            ? { observedTarget: outcome.observedTarget }
+          ...(settledObserved !== undefined
+            ? { observedTarget: settledObserved }
             : {}),
           ...(finalDivergence !== undefined
             ? { targetDivergence: finalDivergence }
@@ -1918,7 +1938,6 @@ export class DaemonCoordinator {
     toolStartedAt: Map<string, number>,
     turnRuntime: {
       observedTarget: ObservedTarget | undefined;
-      latestDivergence: TargetDivergence | undefined;
       lastReportedDivergenceKey: string | undefined;
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
@@ -1943,16 +1962,11 @@ export class DaemonCoordinator {
         turnRuntime.observedTarget,
         event.observedTarget,
       );
-      const divergence = detectTargetDivergence(
-        turn.requestedTarget,
-        turnRuntime.observedTarget,
-      );
       try {
         this.#storage.updateObservedTarget(
           session.sessionId,
           turn.turnId,
           event.observedTarget,
-          divergence,
         );
       } catch (error) {
         if (!isDiskFullError(error)) {
@@ -1963,14 +1977,6 @@ export class DaemonCoordinator {
         "observed_target",
         event.observedTarget.model ?? event.observedTarget.harnessVersion,
       );
-      if (divergence !== undefined) {
-        this.#recordAndEmitDivergence(
-          session.sessionId,
-          turn.turnId,
-          divergence,
-          turnRuntime,
-        );
-      }
       return;
     }
 
@@ -2350,6 +2356,36 @@ export class DaemonCoordinator {
           }
         : {}),
     });
+
+    if (
+      event.itemKind === "native_other" &&
+      event.extraFields?.targetDivergence === true
+    ) {
+      const divergence = detectTargetDivergence(
+        turn.requestedTarget,
+        turnRuntime.observedTarget,
+      );
+      if (divergence !== undefined) {
+        try {
+          this.#storage.updateObservedTarget(
+            session.sessionId,
+            turn.turnId,
+            turnRuntime.observedTarget ?? divergence.observed,
+            divergence,
+          );
+        } catch (error) {
+          if (!isDiskFullError(error)) {
+            throw error;
+          }
+        }
+        this.#recordAndEmitDivergence(
+          session.sessionId,
+          turn.turnId,
+          divergence,
+          turnRuntime,
+        );
+      }
+    }
 
     if (event.itemKind === "gap" || appended.degradedToGap) {
       turnRuntime.hasTranscriptGap = true;

@@ -842,17 +842,6 @@ export class CodexAdapter implements HarnessAdapter {
             observedAt: new Date().toISOString(),
             summary: `Requested model '${request.target.model}' replaced by '${resolvedModel}'`,
           });
-        } else if (
-          resumedFromCold &&
-          request.target.effort !== undefined &&
-          resolvedEffort !== undefined &&
-          resolvedEffort !== request.target.effort
-        ) {
-          emitTargetDivergence({
-            nativeType: "thread/resume",
-            observedAt: new Date().toISOString(),
-            summary: `Requested effort '${request.target.effort}' replaced by '${resolvedEffort}'`,
-          });
         }
 
         const tokenSteps: {
