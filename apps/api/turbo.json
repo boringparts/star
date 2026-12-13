@@ -27,7 +27,7 @@
     },
     "lint": {
       "cache": true,
-      "dependsOn": ["^lint"],
+      "dependsOn": ["^lint", "build"],
       "outputs": [],
       "tags": ["quality:light"]
     },
@@ -43,12 +43,13 @@
     },
     "test": {
       "cache": true,
+      "dependsOn": ["build"],
       "outputs": [],
       "tags": ["quality:light"]
     },
     "typecheck": {
       "cache": true,
-      "dependsOn": ["^typecheck"],
+      "dependsOn": ["^typecheck", "build"],
       "outputs": [],
       "tags": ["quality:light"]
     }

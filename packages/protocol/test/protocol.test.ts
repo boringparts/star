@@ -13,8 +13,18 @@ import {
   executionTargetSchema,
   gcRequestSchema,
   gcResponseSchema,
+  hubDiagnosticsSchema,
+  hubErrorBodySchema,
+  hubHealthzResponseSchema,
+  hubIngestBatchAckSchema,
+  hubIngestBatchRequestSchema,
+  hubNodeDetailResponseSchema,
+  hubSessionDetailResponseSchema,
+  hubTranscriptSliceQuerySchema,
+  hubTurnDetailResponseSchema,
   invokeRequestSchema,
   milestoneEventSchema,
+  nodeIdParamSchema,
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   rawCatalogSchema,
@@ -520,5 +530,277 @@ void describe("@star/protocol domain contracts", () => {
       preservedGitRefs: ["refs/star/sessions/ses_old"],
     });
     assert.equal(gcRes.evictedWorkerCount, 1);
+  });
+
+  void it("validates Hub ingest, ack/unconfirmed/conflict, readback, diagnostics, and credential-free RawCatalog contracts", () => {
+    const now = "2026-12-13T03:00:00Z";
+    assert.deepStrictEqual(hubHealthzResponseSchema.parse({ status: "ok" }), {
+      status: "ok",
+    });
+
+    assert.equal(
+      hubErrorBodySchema.parse({
+        code: "UNAUTHORIZED",
+        message: "Missing bearer token.",
+      }).code,
+      "UNAUTHORIZED",
+    );
+
+    assert.equal(
+      nodeIdParamSchema.parse({ nodeId: "node-alpha" }).nodeId,
+      "node-alpha",
+    );
+    assert.deepStrictEqual(
+      hubTranscriptSliceQuerySchema.parse({ cursor: "10", limit: "25" }),
+      { cursor: 10, limit: 25 },
+    );
+
+    // RawCatalog must accept multi-provider same-name models while rejecting credentials/connection config.
+    const multiProviderCatalog = rawCatalogSchema.parse({
+      nodeId: "node-alpha",
+      observedAt: now,
+      harnesses: [
+        {
+          harness: "opencode",
+          status: "ready",
+          version: "2.4.5",
+          observedAt: now,
+        },
+      ],
+      models: [
+        {
+          harness: "opencode",
+          model: "star-one/same/id",
+          provider: "star-one",
+          displayName: "same/id",
+          supportedEfforts: ["low", "high"],
+          defaultEffort: "low",
+          enabled: true,
+          observedAt: now,
+        },
+        {
+          harness: "opencode",
+          model: "star-two/same/id",
+          provider: "star-two",
+          displayName: "same/id",
+          supportedEfforts: [],
+          enabled: true,
+          observedAt: now,
+        },
+      ],
+    });
+    assert.equal(multiProviderCatalog.models.length, 2);
+
+    assert.equal(
+      rawCatalogSchema.safeParse({
+        nodeId: "node-alpha",
+        observedAt: now,
+        harnesses: [],
+        models: [
+          {
+            harness: "opencode",
+            model: "star-one/same/id",
+            provider: "star-one",
+            supportedEfforts: [],
+            enabled: true,
+            observedAt: now,
+            settings: { apiKey: "secret-leak" },
+          },
+        ],
+      }).success,
+      false,
+    );
+    assert.equal(
+      rawCatalogSchema.safeParse({
+        nodeId: "node-alpha",
+        observedAt: now,
+        harnesses: [],
+        models: [],
+        headers: { Authorization: "Bearer leak" },
+      }).success,
+      false,
+    );
+
+    const blobContent = Buffer.from("assistant text", "utf8");
+    const blobHash = sha256("assistant text");
+    const session = {
+      sessionId: "ses_hub_1",
+      nodeId: "node-alpha",
+      lifecycle: "open" as const,
+      summaryStatus: "idle" as const,
+      executionTarget: {
+        harness: "opencode",
+        model: "star-one/same/id",
+        effort: "high",
+      },
+      effortSelection: "explicit" as const,
+      observedTarget: {
+        harnessVersion: "2.4.5",
+        provider: "star-one",
+        model: "star-one/same/id",
+        effort: "high",
+        nativeSessionId: "oc_ses_1",
+      },
+      workspace: {
+        mode: "worktree" as const,
+        requestedCwd: "/repo",
+        effectiveCwd: "/wt/ses_hub_1",
+        worktreePath: "/wt/ses_hub_1",
+        baseCommit: "1111111",
+        keepWorktree: false,
+        worktreeRetained: true,
+      },
+      archiveMode: "hub" as const,
+      archiveHubUrl: "http://127.0.0.1:4310",
+      nativeContextRecoverable: true,
+      turnCount: 1,
+      latestTurnId: "trn_hub_1",
+      latestTurnStatus: "completed" as const,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const turn = {
+      turnId: "trn_hub_1",
+      sessionId: "ses_hub_1",
+      turnSeq: 1,
+      status: "completed" as const,
+      requestedTarget: session.executionTarget,
+      effortSelection: "explicit" as const,
+      observedTarget: session.observedTarget,
+      hasTranscriptGap: false,
+      startedAt: now,
+      endedAt: now,
+    };
+    const batch = hubIngestBatchRequestSchema.parse({
+      nodeId: "node-alpha",
+      sentAt: now,
+      blobs: [
+        {
+          blobHash,
+          byteLength: blobContent.byteLength,
+          encoding: "base64",
+          contentBase64: blobContent.toString("base64"),
+        },
+      ],
+      attachments: [
+        {
+          attachmentId: "att_ext_1",
+          sessionId: "ses_hub_1",
+          turnId: "trn_hub_1",
+          delivery: "external_reference",
+          mediaType: "image/png",
+          originalName: "diagram.png",
+          externalUri: "https://example.invalid/diagram.png",
+        },
+      ],
+      sessions: [{ factHash: sha256("s1"), session }],
+      turns: [{ factHash: sha256("t1"), turn }],
+      transcriptEntries: [
+        {
+          factHash: sha256("e1"),
+          entry: {
+            entryId: "ent_1",
+            sessionId: "ses_hub_1",
+            sequence: 1,
+            turnId: "trn_hub_1",
+            observedAt: now,
+            source: "harness",
+            harness: "opencode",
+            harnessVersion: "2.4.5",
+            kind: "assistant_message",
+            role: "final",
+            contentBlobHash: blobHash,
+            byteLength: blobContent.byteLength,
+            completeness: "complete",
+            vendorField: { nested: "kept" },
+          },
+        },
+      ],
+      toolCalls: [],
+      milestones: [],
+      usageLedger: [],
+      quotaSnapshots: [],
+      catalog: multiProviderCatalog,
+    });
+    assert.equal(batch.transcriptEntries.length, 1);
+
+    const ack = hubIngestBatchAckSchema.parse({
+      acked: [{ factKind: "blob", factId: blobHash, factHash: blobHash }],
+      unconfirmed: [
+        {
+          factKind: "transcript_entry",
+          factId: "ent_missing",
+          reason: "MISSING_BLOB_OR_ATTACHMENT",
+        },
+      ],
+      conflicts: [
+        {
+          factKind: "transcript_entry",
+          factId: "ent_1",
+          existingFactHash: "hash_old",
+          incomingFactHash: "hash_new",
+        },
+      ],
+    });
+    assert.equal(ack.unconfirmed[0]?.reason, "MISSING_BLOB_OR_ATTACHMENT");
+
+    const diag = hubDiagnosticsSchema.parse({
+      observedAt: now,
+      storage: {
+        dbBytes: 8192,
+        blobBytes: 14,
+        compressedBlobBytes: 14,
+        attachmentBytes: 0,
+        sessionsCount: 1,
+        turnsCount: 1,
+        transcriptEntriesCount: 1,
+        transcriptGapsCount: 0,
+        usageLedgerCount: 0,
+      },
+      nodes: [
+        {
+          nodeId: "node-alpha",
+          lastHeartbeatAt: now,
+          catalogObservedAt: now,
+        },
+      ],
+    });
+    assert.equal(diag.nodes[0]?.nodeId, "node-alpha");
+
+    const nodeDetail = hubNodeDetailResponseSchema.parse({
+      nodeId: "node-alpha",
+      lastHeartbeatAt: now,
+      catalogObservedAt: now,
+      catalog: multiProviderCatalog,
+      quotaSnapshots: [],
+      sessions: [session],
+      sessionsCount: 1,
+    });
+    assert.equal(nodeDetail.sessionsCount, 1);
+
+    const sessionDetail = hubSessionDetailResponseSchema.parse({
+      session,
+      turns: [turn],
+      latestTurn: turn,
+      toolCalls: [],
+      transcriptEntries: [],
+      transcriptEntriesTotalCount: 0,
+      transcriptGapsCount: 0,
+      milestones: [],
+      usageLedger: [],
+    });
+    assert.equal(sessionDetail.session.summaryStatus, "idle");
+
+    const turnDetail = hubTurnDetailResponseSchema.parse({
+      session,
+      turn,
+      toolCalls: [],
+      transcriptEntries: [],
+      transcriptEntriesTotalCount: 0,
+      transcriptGapsCount: 0,
+      milestones: [],
+      usageLedger: [],
+    });
+    assert.equal(turnDetail.turn.turnId, "trn_hub_1");
   });
 });

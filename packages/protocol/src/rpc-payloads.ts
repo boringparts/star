@@ -273,58 +273,60 @@ export const hubIngestFactKindSchema = z.enum([
 ]);
 export type HubIngestFactKind = z.output<typeof hubIngestFactKindSchema>;
 
-export const hubIngestBlobSchema = z.object({
+export const hubIngestBlobSchema = z.strictObject({
   blobHash: z.string().min(1),
   byteLength: z.number().int().nonnegative(),
   encoding: z.literal("base64"),
   contentBase64: z.string(),
 });
+export type HubIngestBlob = z.output<typeof hubIngestBlobSchema>;
 
-export const hubIngestAttachmentSchema = z.object({
+export const hubIngestAttachmentSchema = z.strictObject({
   ...transcriptAttachmentRefSchema.shape,
   sessionId: sessionIdSchema,
   turnId: turnIdSchema.optional(),
   blobHash: z.string().min(1).optional(),
 });
+export type HubIngestAttachment = z.output<typeof hubIngestAttachmentSchema>;
 
-export const hubIngestBatchRequestSchema = z.object({
+export const hubIngestBatchRequestSchema = z.strictObject({
   nodeId: nodeIdSchema,
   sentAt: isoTimestampSchema,
   blobs: z.array(hubIngestBlobSchema),
   attachments: z.array(hubIngestAttachmentSchema),
   sessions: z.array(
-    z.object({
+    z.strictObject({
       factHash: z.string().min(1),
       session: agentSessionSchema,
     }),
   ),
   turns: z.array(
-    z.object({
+    z.strictObject({
       factHash: z.string().min(1),
       turn: turnSchema,
       observedTarget: observedTargetSchema.optional(),
     }),
   ),
   transcriptEntries: z.array(
-    z.object({
+    z.strictObject({
       factHash: z.string().min(1),
       entry: transcriptRecordSchema,
     }),
   ),
   toolCalls: z.array(
-    z.object({
+    z.strictObject({
       factHash: z.string().min(1),
       toolCall: toolCallSchema,
     }),
   ),
   milestones: z.array(
-    z.object({
+    z.strictObject({
       factHash: z.string().min(1),
       milestone: milestoneEventSchema,
     }),
   ),
   usageLedger: z.array(
-    z.object({
+    z.strictObject({
       factHash: z.string().min(1),
       entry: usageLedgerEntrySchema,
     }),
@@ -363,11 +365,82 @@ export const hubIngestBatchAckSchema = z.object({
 });
 export type HubIngestBatchAck = z.output<typeof hubIngestBatchAckSchema>;
 
+export const hubErrorBodySchema = z.object({
+  code: z.string().min(1),
+  message: z.string().min(1),
+});
+export type HubErrorBody = z.output<typeof hubErrorBodySchema>;
+
+export const hubTranscriptSliceQuerySchema = z.object({
+  cursor: z
+    .string()
+    .regex(/^\d+$/u, "cursor must be a non-negative integer.")
+    .transform(Number)
+    .optional(),
+  limit: z
+    .string()
+    .regex(/^[1-9]\d*$/u, "limit must be a positive integer.")
+    .transform(Number)
+    .optional(),
+});
+export type HubTranscriptSliceQuery = z.output<
+  typeof hubTranscriptSliceQuerySchema
+>;
+
+export const hubNodeDetailResponseSchema = z.object({
+  nodeId: nodeIdSchema,
+  lastHeartbeatAt: isoTimestampSchema,
+  diagnosticsObservedAt: isoTimestampSchema.optional(),
+  catalogObservedAt: isoTimestampSchema.optional(),
+  diagnostics: daemonDiagnosticsSchema.optional(),
+  catalog: rawCatalogSchema.optional(),
+  quotaSnapshots: z.array(quotaSnapshotSchema),
+  sessions: z.array(agentSessionSchema),
+  sessionsCount: z.number().int().nonnegative(),
+});
+export type HubNodeDetailResponse = z.output<
+  typeof hubNodeDetailResponseSchema
+>;
+
+export const hubSessionDetailResponseSchema = z.object({
+  session: agentSessionSchema,
+  turns: z.array(turnSchema),
+  latestTurn: turnSchema.optional(),
+  toolCalls: z.array(toolCallSchema),
+  transcriptEntries: z.array(transcriptEntryIndexSchema),
+  transcriptEntriesTotalCount: z.number().int().nonnegative(),
+  nextTranscriptCursor: z.string().min(1).optional(),
+  transcriptGapsCount: z.number().int().nonnegative(),
+  milestones: z.array(milestoneEventSchema),
+  usageLedger: z.array(usageLedgerEntrySchema),
+});
+export type HubSessionDetailResponse = z.output<
+  typeof hubSessionDetailResponseSchema
+>;
+
+export const hubTurnDetailResponseSchema = z.object({
+  session: agentSessionSchema,
+  turn: turnSchema,
+  toolCalls: z.array(toolCallSchema),
+  transcriptEntries: z.array(transcriptEntryIndexSchema),
+  transcriptEntriesTotalCount: z.number().int().nonnegative(),
+  nextTranscriptCursor: z.string().min(1).optional(),
+  transcriptGapsCount: z.number().int().nonnegative(),
+  milestones: z.array(milestoneEventSchema),
+  usageLedger: z.array(usageLedgerEntrySchema),
+});
+export type HubTurnDetailResponse = z.output<
+  typeof hubTurnDetailResponseSchema
+>;
+
 export const attachmentIdParamSchema = z.object({
   attachmentId: attachmentIdSchema,
 });
 export const entryIdParamSchema = z.object({
   entryId: entryIdSchema,
+});
+export const nodeIdParamSchema = z.object({
+  nodeId: nodeIdSchema,
 });
 export const sessionIdParamSchema = z.object({
   sessionId: sessionIdSchema,

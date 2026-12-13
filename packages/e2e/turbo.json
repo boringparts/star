@@ -20,7 +20,7 @@
     },
     "lint": {
       "cache": true,
-      "dependsOn": ["^lint"],
+      "dependsOn": ["^lint", "@star/api#build"],
       "outputs": [],
       "tags": ["quality:light"]
     },
@@ -31,13 +31,13 @@
     },
     "test:e2e": {
       "cache": false,
-      "dependsOn": ["@star/api#build"],
+      "dependsOn": ["@star/api#build", "@star/protocol#build"],
       "outputs": [],
       "tags": ["quality:heavy"]
     },
     "typecheck": {
       "cache": true,
-      "dependsOn": ["^typecheck"],
+      "dependsOn": ["^typecheck", "@star/api#build"],
       "outputs": [],
       "tags": ["quality:light"]
     }
