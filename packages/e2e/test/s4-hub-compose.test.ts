@@ -344,13 +344,33 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
       redactSecrets: secrets,
     });
 
-    await stopStarDaemonCleanly({
+    const preCleanupCheck = await stopStarDaemonCleanly({
       starBinPath: clis.star.binPath,
       cwd: nodeCtx.repoDir,
       env: nodeCtx.starEnv,
       knownPid: daemonPid,
+      expectedRetainedWorktrees: [
+        {
+          worktreePath,
+          expectedFiles: [
+            {
+              relativePath: "s4-fake-worktree.log",
+              requiredSubstrings: [turn1Id, turn2Id],
+            },
+          ],
+        },
+      ],
       redactSecrets: secrets,
     });
+    assert.equal(preCleanupCheck.gcOk, true);
+    assert.ok(preCleanupCheck.retainedWorktreePaths.includes(worktreePath));
+    assert.equal(
+      preCleanupCheck.removedWorktreePaths.includes(worktreePath),
+      false,
+    );
+    assert.equal(preCleanupCheck.keptWorktreesVerifiedOnDisk, true);
+    assert.equal(preCleanupCheck.evictedPidsDead, true);
+    assert.equal(preCleanupCheck.managedProcessesAfterGc, 0);
     assert.equal(isPidAlive(daemonPid), false, "Node daemon must be exited");
 
     const stopResult = await hub.stopGracefully(15);

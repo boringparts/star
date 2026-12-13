@@ -6,10 +6,11 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import type { HubApi } from "@star/api/rpc";
-import type {
-  HubIngestBatchAck,
-  HubIngestBatchRequest,
-  RawCatalog,
+import {
+  hubIngestBatchRequestSchema,
+  type HubIngestBatchAck,
+  type HubIngestBatchRequest,
+  type RawCatalog,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
@@ -1148,6 +1149,217 @@ void describe("Outbox storage and OutboxSyncer", () => {
       );
       assert.equal(storage.isTranscriptEntryHubConfirmed(entry1.entryId), true);
       assert.equal(storage.isTranscriptEntryHubConfirmed(entry2.entryId), true);
+      await syncer.stop();
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("monotonically backfills parentToolCallId on settled tool calls without altering settled fields or re-enqueueing equivalent replays", async () => {
+    const { dir, storage } = createTempStorage("node-tool-backfill");
+    try {
+      const hubUrl = "http://hub-tool-backfill.test";
+      const invoked = storage.acceptInvoke({
+        sessionId: "ses_tool_backfill",
+        requestHash: "req_tool_backfill",
+        requestedTarget: { harness: "mcode", model: "minimax/MiniMax-M4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "tool backfill test",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(invoked.kind, "accepted");
+
+      const deliveredToolCalls: HubIngestBatchRequest["toolCalls"][number][] =
+        [];
+      const syncer = new OutboxSyncer({
+        storage,
+        getArchiveConfig: () => ({
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: hubUrl,
+        }),
+        fetchImpl: async (_input, init) => {
+          const payload = hubIngestBatchRequestSchema.parse(
+            JSON.parse(typeof init?.body === "string" ? init.body : ""),
+          );
+          deliveredToolCalls.push(...payload.toolCalls);
+          const ack: HubIngestBatchAck = {
+            acked: [
+              ...payload.blobs.map((b) => ({
+                factKind: "blob" as const,
+                factId: b.blobHash,
+                factHash: b.blobHash,
+              })),
+              ...payload.sessions.map((s) => ({
+                factKind: "session" as const,
+                factId: s.session.sessionId,
+                factHash: s.factHash,
+              })),
+              ...payload.turns.map((t) => ({
+                factKind: "turn" as const,
+                factId: t.turn.turnId,
+                factHash: t.factHash,
+              })),
+              ...payload.toolCalls.map((tc) => ({
+                factKind: "tool_call" as const,
+                factId: tc.toolCall.toolCallId,
+                factHash: tc.factHash,
+              })),
+              ...payload.transcriptEntries.map((e) => ({
+                factKind: "transcript_entry" as const,
+                factId: e.entry.entryId,
+                factHash: e.factHash,
+              })),
+              ...payload.milestones.map((m) => ({
+                factKind: "milestone" as const,
+                factId: m.milestone.milestoneId,
+                factHash: m.factHash,
+              })),
+            ],
+            unconfirmed: [],
+            conflicts: [],
+          };
+          return new Response(JSON.stringify(ack), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+
+      const t0 = "2026-12-13T10:00:00.000Z";
+      const t1 = "2026-12-13T10:00:01.000Z";
+      const t2 = "2026-12-13T10:00:02.000Z";
+
+      storage.upsertToolCall({
+        sessionId: "ses_tool_backfill",
+        turnId: invoked.turn.turnId,
+        toolCallId: "tc_child_1",
+        toolName: "tool",
+        status: "in_progress",
+        startedAt: t0,
+        inputEntryId: "ent_in_1",
+        completeness: "unknown",
+      });
+
+      const settled = storage.upsertToolCall({
+        sessionId: "ses_tool_backfill",
+        turnId: invoked.turn.turnId,
+        toolCallId: "tc_child_1",
+        toolName: "read",
+        status: "completed",
+        startedAt: t0,
+        endedAt: t1,
+        durationMs: 42,
+        inputEntryId: "ent_in_2",
+        outputEntryId: "ent_out_2",
+        completeness: "complete",
+      });
+      assert.equal(settled.parentToolCallId, undefined);
+      assert.equal(settled.status, "completed");
+
+      await syncer.flushOnce();
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 0);
+      assert.equal(deliveredToolCalls.length, 2);
+      assert.equal(deliveredToolCalls[0]!.toolCall.status, "in_progress");
+      assert.equal(deliveredToolCalls[1]!.toolCall.status, "completed");
+      assert.equal(deliveredToolCalls[1]!.toolCall.parentToolCallId, undefined);
+
+      // Equivalent terminal replay without new links must NOT re-enqueue into outbox.
+      const eqReplayBeforeLink = storage.upsertToolCall({
+        sessionId: "ses_tool_backfill",
+        turnId: invoked.turn.turnId,
+        toolCallId: "tc_child_1",
+        toolName: "read",
+        status: "completed",
+        startedAt: t0,
+        endedAt: t1,
+        durationMs: 42,
+        inputEntryId: "ent_in_2",
+        outputEntryId: "ent_out_2",
+        completeness: "complete",
+      });
+      assert.deepStrictEqual(eqReplayBeforeLink, settled);
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 0);
+
+      // Late non-terminal packet must NOT regress status or enqueue outbox work.
+      const lateNonTerminal = storage.upsertToolCall({
+        sessionId: "ses_tool_backfill",
+        turnId: invoked.turn.turnId,
+        toolCallId: "tc_child_1",
+        toolName: "bash",
+        status: "in_progress",
+        completeness: "unknown",
+      });
+      assert.deepStrictEqual(lateNonTerminal, settled);
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 0);
+
+      // Post-terminal monotonic backfill sets parentToolCallId once while preserving all settled fields.
+      const backfilled = storage.upsertToolCall({
+        sessionId: "ses_tool_backfill",
+        turnId: invoked.turn.turnId,
+        toolCallId: "tc_child_1",
+        parentToolCallId: "tc_parent_1",
+        toolName: "bash",
+        status: "failed",
+        startedAt: t2,
+        endedAt: t2,
+        durationMs: 999,
+        inputEntryId: "ent_in_tamper",
+        outputEntryId: "ent_out_tamper",
+        completeness: "partial_interrupted",
+      });
+      assert.equal(backfilled.parentToolCallId, "tc_parent_1");
+      assert.equal(backfilled.toolName, "read");
+      assert.equal(backfilled.status, "completed");
+      assert.equal(backfilled.startedAt, t0);
+      assert.equal(backfilled.endedAt, t1);
+      assert.equal(backfilled.durationMs, 42);
+      assert.equal(backfilled.inputEntryId, "ent_in_2");
+      assert.equal(backfilled.outputEntryId, "ent_out_2");
+      assert.equal(backfilled.completeness, "complete");
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 1);
+
+      await syncer.flushOnce();
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 0);
+      assert.equal(deliveredToolCalls.length, 3);
+      assert.equal(
+        deliveredToolCalls[2]!.toolCall.parentToolCallId,
+        "tc_parent_1",
+      );
+
+      // Equivalent replay after backfill and attempt to overwrite parentToolCallId must both be no-ops in outbox.
+      const eqReplayAfterLink = storage.upsertToolCall({
+        sessionId: "ses_tool_backfill",
+        turnId: invoked.turn.turnId,
+        toolCallId: "tc_child_1",
+        parentToolCallId: "tc_parent_1",
+        toolName: "read",
+        status: "completed",
+        startedAt: t0,
+        endedAt: t1,
+        durationMs: 42,
+        inputEntryId: "ent_in_2",
+        outputEntryId: "ent_out_2",
+        completeness: "complete",
+      });
+      assert.deepStrictEqual(eqReplayAfterLink, backfilled);
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 0);
+
+      const parentOverwriteAttempt = storage.upsertToolCall({
+        sessionId: "ses_tool_backfill",
+        turnId: invoked.turn.turnId,
+        toolCallId: "tc_child_1",
+        parentToolCallId: "tc_parent_other",
+        toolName: "read",
+        status: "completed",
+        completeness: "complete",
+      });
+      assert.equal(parentOverwriteAttempt.parentToolCallId, "tc_parent_1");
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 0);
+
       await syncer.stop();
     } finally {
       storage.close();

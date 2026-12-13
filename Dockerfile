@@ -37,7 +37,7 @@ RUN --mount=type=cache,id=star-turbo-cache,target=/app/.turbo/cache \
   --mount=type=cache,id=star-pnpm-store,target=/pnpm/store/v11 \
   --mount=type=cache,id=star-pnpm-cache,target=/root/.cache/pnpm \
   ./node_modules/.bin/turbo run build --filter=@star/api \
-  && pnpm --filter @star/api deploy --prod /app/deploy
+  && pnpm --filter @star/api deploy --prod --offline /app/deploy
 
 FROM node:26.14.0-bookworm-slim AS runner
 WORKDIR /app

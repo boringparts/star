@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -9,6 +16,7 @@ import {
   agentSessionSchema,
   catalogModelSchema,
   daemonDiagnosticsSchema,
+  gcResponseSchema,
   harnessHealthSchema,
   milestoneEventSchema,
   turnSchema,
@@ -17,6 +25,7 @@ import {
   type AgentSession,
   type CatalogModel,
   type DaemonDiagnostics,
+  type GcResponse,
   type HarnessHealth,
   type MilestoneEvent,
   type Turn,
@@ -109,6 +118,27 @@ export type StarInterruptData = {
 export type StarCloseData = {
   readonly session: AgentSession;
   readonly worktreeRetained: boolean;
+};
+
+export type ExpectedRetainedWorktree = {
+  readonly worktreePath: string;
+  readonly expectedFiles?: readonly {
+    readonly relativePath: string;
+    readonly requiredSubstrings?: readonly string[];
+  }[];
+};
+
+export type PreCleanupCheckResult = {
+  readonly daemonPid: number | undefined;
+  readonly managedPidsBeforeGc: readonly number[];
+  readonly gcOk: boolean;
+  readonly evictedWorkerCount: number;
+  readonly evictedWorkerPids: readonly number[];
+  readonly retainedWorktreePaths: readonly string[];
+  readonly removedWorktreePaths: readonly string[];
+  readonly keptWorktreesVerifiedOnDisk: boolean;
+  readonly evictedPidsDead: boolean;
+  readonly managedProcessesAfterGc: number;
 };
 
 export type StarHubAttachmentDownloadData = {
@@ -286,6 +316,22 @@ function buildLivePath(currentPath: string | undefined): string {
 }
 
 /**
+ * Replaces non-empty secret strings in logs or serialized reports with `[REDACTED]`.
+ */
+export function redactSecretsFromText(
+  text: string,
+  secrets: readonly string[] | undefined,
+): string {
+  let redacted = text;
+  for (const secret of secrets ?? []) {
+    if (secret.length > 0) {
+      redacted = redacted.replaceAll(secret, "[REDACTED]");
+    }
+  }
+  return redacted;
+}
+
+/**
  * Executes a CLI subprocess with explicit timeout handling and secret redaction
  * if an assertion inspects or formats command diagnostics.
  */
@@ -341,14 +387,14 @@ export async function runCliSubprocess(
       if (killEscalation !== undefined) {
         clearTimeout(killEscalation);
       }
-      let stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      let stderr = Buffer.concat(stderrChunks).toString("utf8");
-      for (const secret of options.redactSecrets ?? []) {
-        if (secret.length > 0) {
-          stdout = stdout.replaceAll(secret, "[REDACTED]");
-          stderr = stderr.replaceAll(secret, "[REDACTED]");
-        }
-      }
+      const stdout = redactSecretsFromText(
+        Buffer.concat(stdoutChunks).toString("utf8"),
+        options.redactSecrets,
+      );
+      const stderr = redactSecretsFromText(
+        Buffer.concat(stderrChunks).toString("utf8"),
+        options.redactSecrets,
+      );
       resolve({
         exitCode: code ?? 1,
         stdout,
@@ -399,6 +445,12 @@ export function parseDoctorOutput(stdout: string): StarDoctorData {
       diagnostics: daemonDiagnosticsSchema.parse(obj.diagnostics),
     };
   });
+}
+
+export function parseGcOutput(stdout: string, label = "star gc"): GcResponse {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    gcResponseSchema.parse(raw),
+  );
 }
 
 export function parseModelsOutput(stdout: string): StarModelsData {
@@ -766,41 +818,156 @@ export async function waitForPidExit(
 }
 
 /**
- * Evicts managed worker processes cleanly via `star gc --json` and terminates
- * the isolated daemon PID with SIGTERM, confirming complete exit.
+ * Queries read-only daemon diagnostics via `star doctor` and asserts exit 0.
+ */
+export async function readDoctorSnapshot(options: {
+  readonly starBinPath: string;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly refresh?: boolean;
+  readonly timeoutMs?: number;
+  readonly redactSecrets?: readonly string[];
+}): Promise<StarDoctorData> {
+  const args =
+    options.refresh === true
+      ? ["doctor", "--json"]
+      : ["doctor", "--no-refresh", "--json"];
+  const result = await runCliSubprocess(options.starBinPath, args, {
+    cwd: options.cwd,
+    env: options.env,
+    timeoutMs: options.timeoutMs ?? 60_000,
+    redactSecrets: options.redactSecrets,
+  });
+  assert.equal(
+    result.timedOut,
+    false,
+    `${args.join(" ")} timed out: ${result.stderr || result.stdout}`,
+  );
+  assert.equal(
+    result.exitCode,
+    0,
+    `${args.join(" ")} failed (exit=${String(result.exitCode)}): ${result.stderr || result.stdout}`,
+  );
+  return parseDoctorOutput(result.stdout);
+}
+
+/**
+ * Verifies managed workers and `--keep-worktree` preservation via explicit
+ * `star doctor --no-refresh --json` -> `star gc --idle-ms 0 --json` ->
+ * `star doctor --no-refresh --json` before sending SIGTERM to the daemon PID.
  */
 export async function stopStarDaemonCleanly(options: {
   readonly starBinPath: string;
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
   readonly knownPid?: number;
+  readonly expectedRetainedWorktrees?: readonly ExpectedRetainedWorktree[];
   readonly redactSecrets?: readonly string[];
-}): Promise<number | undefined> {
-  let pid = options.knownPid;
-  if (pid === undefined) {
-    const doc = await runCliSubprocess(
-      options.starBinPath,
-      ["doctor", "--json"],
-      {
-        cwd: options.cwd,
-        env: options.env,
-        timeoutMs: 20_000,
-        redactSecrets: options.redactSecrets,
-      },
+}): Promise<PreCleanupCheckResult> {
+  const doctorBefore = await readDoctorSnapshot({
+    starBinPath: options.starBinPath,
+    cwd: options.cwd,
+    env: options.env,
+    refresh: false,
+    timeoutMs: 60_000,
+    ...(options.redactSecrets !== undefined
+      ? { redactSecrets: options.redactSecrets }
+      : {}),
+  });
+  const pid = options.knownPid ?? doctorBefore.diagnostics.pid;
+  if (options.knownPid !== undefined) {
+    assert.equal(
+      doctorBefore.diagnostics.pid,
+      options.knownPid,
+      `Expected daemon PID ${String(options.knownPid)}, got ${String(doctorBefore.diagnostics.pid)}`,
     );
-    if (doc.exitCode === 0) {
-      pid = parseDoctorOutput(doc.stdout).diagnostics.pid;
+  }
+  const managedPidsBeforeGc =
+    doctorBefore.diagnostics.workerPool.managedProcesses.map(
+      (proc) => proc.pid,
+    );
+
+  const gcRes = await runCliSubprocess(
+    options.starBinPath,
+    ["gc", "--idle-ms", "0", "--json"],
+    {
+      cwd: options.cwd,
+      env: options.env,
+      timeoutMs: 30_000,
+      redactSecrets: options.redactSecrets,
+    },
+  );
+  assert.equal(
+    gcRes.timedOut,
+    false,
+    `star gc --idle-ms 0 --json timed out: ${gcRes.stderr || gcRes.stdout}`,
+  );
+  assert.equal(
+    gcRes.exitCode,
+    0,
+    `star gc --idle-ms 0 --json failed (exit=${String(gcRes.exitCode)}): ${gcRes.stderr || gcRes.stdout}`,
+  );
+  const gcData = parseGcOutput(gcRes.stdout, "star gc --idle-ms 0");
+
+  for (const expected of options.expectedRetainedWorktrees ?? []) {
+    assert.ok(
+      gcData.retainedWorktreePaths.includes(expected.worktreePath),
+      `Expected --keep-worktree path '${expected.worktreePath}' in retainedWorktreePaths, got ${JSON.stringify(gcData.retainedWorktreePaths)}`,
+    );
+    assert.equal(
+      gcData.removedWorktreePaths.includes(expected.worktreePath),
+      false,
+      `Kept worktree path '${expected.worktreePath}' must not appear in removedWorktreePaths`,
+    );
+    const dirStat = await stat(expected.worktreePath);
+    assert.equal(
+      dirStat.isDirectory(),
+      true,
+      `Expected kept worktree directory to remain intact on disk: ${expected.worktreePath}`,
+    );
+    for (const expectedFile of expected.expectedFiles ?? []) {
+      const fullPath = path.join(
+        expected.worktreePath,
+        expectedFile.relativePath,
+      );
+      const content = await readFile(fullPath, "utf8");
+      for (const required of expectedFile.requiredSubstrings ?? []) {
+        assert.ok(
+          content.includes(required),
+          `Expected preserved file '${fullPath}' to retain '${required}'`,
+        );
+      }
     }
   }
 
-  await runCliSubprocess(options.starBinPath, ["gc", "--json"], {
+  const doctorAfter = await readDoctorSnapshot({
+    starBinPath: options.starBinPath,
     cwd: options.cwd,
     env: options.env,
-    timeoutMs: 20_000,
-    redactSecrets: options.redactSecrets,
-  }).catch(() => undefined);
+    refresh: false,
+    timeoutMs: 60_000,
+    ...(options.redactSecrets !== undefined
+      ? { redactSecrets: options.redactSecrets }
+      : {}),
+  });
+  assert.deepStrictEqual(
+    doctorAfter.diagnostics.workerPool.managedProcesses,
+    [],
+    `Expected workerPool.managedProcesses to be empty after star gc --idle-ms 0, got ${JSON.stringify(doctorAfter.diagnostics.workerPool.managedProcesses)}`,
+  );
 
-  if (pid !== undefined && isPidAlive(pid)) {
+  const pidsToConfirmDead = [
+    ...new Set([...managedPidsBeforeGc, ...gcData.evictedWorkerPids]),
+  ];
+  for (const workerPid of pidsToConfirmDead) {
+    assert.equal(
+      isPidAlive(workerPid),
+      false,
+      `Managed/evicted worker PID ${String(workerPid)} must no longer be alive after star gc --idle-ms 0`,
+    );
+  }
+
+  if (isPidAlive(pid)) {
     process.kill(pid, "SIGTERM");
     const exited = await waitForPidExit(pid, 10_000);
     if (!exited) {
@@ -812,7 +979,19 @@ export async function stopStarDaemonCleanly(options: {
     }
   }
 
-  return pid;
+  return {
+    daemonPid: pid,
+    managedPidsBeforeGc,
+    gcOk: true,
+    evictedWorkerCount: gcData.evictedWorkerCount,
+    evictedWorkerPids: gcData.evictedWorkerPids,
+    retainedWorktreePaths: gcData.retainedWorktreePaths,
+    removedWorktreePaths: gcData.removedWorktreePaths,
+    keptWorktreesVerifiedOnDisk: true,
+    evictedPidsDead: true,
+    managedProcessesAfterGc:
+      doctorAfter.diagnostics.workerPool.managedProcesses.length,
+  };
 }
 
 /**

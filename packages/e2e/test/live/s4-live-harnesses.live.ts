@@ -14,6 +14,7 @@ import {
   hubTurnDetailResponseSchema,
   transcriptRecordSchema,
   type CatalogModel,
+  type DaemonDiagnostics,
   type ObservedTarget,
   type Turn,
 } from "@star/protocol";
@@ -38,11 +39,14 @@ import {
   parseSendOutput,
   parseSessionStatusOutput,
   parseWaitOutput,
+  readDoctorSnapshot,
+  redactSecretsFromText,
   runCliSubprocess,
   stopStarDaemonCleanly,
   waitForSessionsArchiveConfirmed,
   type CliExecResult,
   type IsolatedNodeContext,
+  type PreCleanupCheckResult,
 } from "../support/s4-cli-runner.ts";
 import { moveAndVerifyOfflineExport } from "../support/s4-export-verify.ts";
 import {
@@ -64,6 +68,21 @@ type LivePathTarget = {
   readonly model: string;
   readonly provider?: string | undefined;
   readonly effort?: string | undefined;
+};
+
+type ManagedProcessDiagnosticSnapshot = {
+  readonly capturedAt: string;
+  readonly daemonPid?: number | undefined;
+  readonly managedProcesses: DaemonDiagnostics["workerPool"]["managedProcesses"];
+  readonly error?: string | undefined;
+};
+
+type UnconfirmedStopRecord = {
+  readonly pathKey: LivePathKey;
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly worktreePath?: string | undefined;
+  readonly snapshot: ManagedProcessDiagnosticSnapshot;
 };
 
 type LivePathReport = {
@@ -95,9 +114,15 @@ type LivePathReport = {
     | undefined;
   readonly hubArchiveVerified?: boolean | undefined;
   readonly hubToolCallsCount?: number | undefined;
+  readonly hubTurn1ToolCallsCount?: number | undefined;
+  readonly hubTurn2ToolCallsCount?: number | undefined;
   readonly hubAttachmentsCount?: number | undefined;
   readonly offlineExportVerified?: boolean | undefined;
   readonly offlineExportTranscriptRecordsCount?: number | undefined;
+  readonly offlineExportToolCallRecordsCount?: number | undefined;
+  readonly offlineExportTurn1ToolCallRecordsCount?: number | undefined;
+  readonly offlineExportTurn2ToolCallRecordsCount?: number | undefined;
+  readonly offlineExportDistinctToolCallIdsCount?: number | undefined;
   readonly scenePreservedOnTimeout?: boolean | undefined;
   readonly error?: string | undefined;
 };
@@ -119,6 +144,69 @@ const LIVE_PATH_ORDER: readonly LivePathKey[] = [
 ];
 
 const PER_TURN_WAIT_TIMEOUT_MS = 240_000;
+
+const COMMON_CREDENTIAL_ENV_KEYS = [
+  "OPENAI_API_KEY",
+  "OPENCODE_API_KEY",
+  "MINIMAX_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "STAR_HUB_INGEST_TOKEN",
+  "STAR_HUB_READ_TOKEN",
+] as const;
+
+function collectLiveRedactionSecrets(hub: StartedS4HubCompose): string[] {
+  const secretSet = new Set<string>([hub.ingestToken, hub.readToken]);
+  for (const key of COMMON_CREDENTIAL_ENV_KEYS) {
+    const val = process.env[key]?.trim();
+    if (val !== undefined && val.length > 0) {
+      secretSet.add(val);
+    }
+  }
+  for (const [key, rawValue] of Object.entries(process.env)) {
+    if (
+      rawValue !== undefined &&
+      /(?:_API_KEY|_TOKEN|_SECRET)$/u.test(key) &&
+      rawValue.trim().length >= 8
+    ) {
+      secretSet.add(rawValue.trim());
+    }
+  }
+  return [...secretSet];
+}
+
+async function captureManagedProcessDiagnosticSnapshot(options: {
+  readonly starBinPath: string;
+  readonly nodeCtx: IsolatedNodeContext;
+  readonly secrets: readonly string[];
+}): Promise<ManagedProcessDiagnosticSnapshot> {
+  try {
+    const doctorData = await readDoctorSnapshot({
+      starBinPath: options.starBinPath,
+      cwd: options.nodeCtx.repoDir,
+      env: options.nodeCtx.starEnv,
+      refresh: false,
+      timeoutMs: 15_000,
+      redactSecrets: options.secrets,
+    });
+    return {
+      capturedAt: new Date().toISOString(),
+      daemonPid: doctorData.diagnostics.pid,
+      managedProcesses: doctorData.diagnostics.workerPool.managedProcesses,
+    };
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    return {
+      capturedAt: new Date().toISOString(),
+      managedProcesses: [],
+      error: redactSecretsFromText(rawMsg, options.secrets),
+    };
+  }
+}
 
 function pickPreferredEffort(model: CatalogModel): string | undefined {
   if (model.defaultEffort !== undefined) {
@@ -243,23 +331,28 @@ function assertObservedTargetContinuity(options: {
   const obs1 = turn1.observedTarget;
   const obs2 = turn2.observedTarget;
 
-  const native1 =
-    obs1?.nativeSessionId ?? sessionObservedTarget?.nativeSessionId;
-  const native2 =
-    obs2?.nativeSessionId ?? sessionObservedTarget?.nativeSessionId;
+  const native1 = obs1?.nativeSessionId;
+  const native2 = obs2?.nativeSessionId;
   assert.ok(
     native1 !== undefined && native1.length > 0,
-    `${target.pathKey}: Turn 1 missing observed nativeSessionId`,
+    `${target.pathKey}: Turn 1 missing turn1.observedTarget.nativeSessionId`,
   );
   assert.ok(
     native2 !== undefined && native2.length > 0,
-    `${target.pathKey}: Turn 2 missing observed nativeSessionId`,
+    `${target.pathKey}: Turn 2 missing turn2.observedTarget.nativeSessionId`,
   );
   assert.equal(
     native2,
     native1,
     `${target.pathKey}: nativeSessionId drifted across turns (${native1} -> ${native2})`,
   );
+  if (sessionObservedTarget?.nativeSessionId !== undefined) {
+    assert.equal(
+      sessionObservedTarget.nativeSessionId,
+      native1,
+      `${target.pathKey}: session.observedTarget.nativeSessionId mismatched turn nativeSessionId (${sessionObservedTarget.nativeSessionId} != ${native1})`,
+    );
+  }
 
   for (const [turnLabel, obs] of [
     ["turn1", obs1],
@@ -330,6 +423,9 @@ async function waitForTurnWithInterruptGuard(options: {
   readonly turnId: string;
   readonly label: string;
   readonly secrets: readonly string[];
+  readonly onUnconfirmedStop?: (
+    snapshot: ManagedProcessDiagnosticSnapshot,
+  ) => void;
 }): Promise<Turn> {
   const waitRes: CliExecResult = await runCliSubprocess(
     options.starBinPath,
@@ -411,6 +507,12 @@ async function waitForTurnWithInterruptGuard(options: {
 
   if (!confirmedStopped) {
     options.nodeCtx.setPreserveOnCleanup(true);
+    const snapshot = await captureManagedProcessDiagnosticSnapshot({
+      starBinPath: options.starBinPath,
+      nodeCtx: options.nodeCtx,
+      secrets: options.secrets,
+    });
+    options.onUnconfirmedStop?.(snapshot);
     throw new Error(
       `${options.label} timed out (interrupt=${interruptStatus}) and stop was NOT confirmed; preserving scene at ${options.nodeCtx.rootDir}`,
     );
@@ -440,7 +542,20 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
   let hub: StartedS4HubCompose | undefined;
   let nodeCtx: IsolatedNodeContext | undefined;
   let daemonPid: number | undefined;
+  let secrets: string[] = [];
   const harnessVersions: Record<string, string> = {};
+  const unconfirmedStops: UnconfirmedStopRecord[] = [];
+  let preCleanupCheck: PreCleanupCheckResult | undefined;
+  let preservedScene:
+    | {
+        readonly preservedRootDir: string;
+        readonly daemonPid: number | null;
+        readonly daemonPidAlive: boolean;
+        readonly unconfirmedWorktreePaths: readonly string[];
+        readonly unconfirmedStops: readonly UnconfirmedStopRecord[];
+        readonly latestDiagnosticSnapshot: ManagedProcessDiagnosticSnapshot;
+      }
+    | undefined;
   let hubArchiveVerified = false;
   let offlineExportVerified = false;
   let offlineExportDetails: Record<string, unknown> | undefined;
@@ -450,7 +565,7 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
     clis = await prepareInstalledS4Clis("star-s4-live-clis-");
     hub = await startIsolatedHubCompose({ mode: "live" });
     nodeCtx = await createIsolatedNodeContext({ mode: "live", hub });
-    const secrets = [hub.ingestToken, hub.readToken];
+    secrets = collectLiveRedactionSecrets(hub);
 
     // 1. Preflight: verify all four pinned live harnesses on PATH and dynamically select five targets.
     const doctorRes = await runCliSubprocess(
@@ -556,6 +671,7 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
         readonly secretA: string;
         readonly secretB: string;
         readonly sessionId: string;
+        readonly worktreePath: string;
         readonly turn1Id: string;
         readonly turn2Id: string;
       }
@@ -577,6 +693,7 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
         | undefined;
       let turn1ToolsCount: number | undefined;
       let turn2ToolsCount: number | undefined;
+      let targetUnconfirmedStop = false;
 
       try {
         const secretA = `S4A-${target.slug}-${randomBytes(6).toString("hex")}`;
@@ -630,8 +747,9 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
 
         // Turn 1: copy A from input.txt -> result.txt, remember B in context ONLY (do not write B anywhere).
         const turn1Prompt =
-          `Use your file/shell tools to read input.txt in the current working directory (${currentWorktreePath}) ` +
-          `and write its exact value on a single line into result.txt in the same working directory. ` +
+          `Use your file/shell tools to read input.txt in the current working directory (${currentWorktreePath}), ` +
+          `write its exact value on a single line into result.txt in the same working directory, ` +
+          `and report the exact value you read from input.txt in your final response. ` +
           `Also memorize this verification code ONLY in conversation memory for my next message: ${secretB}. ` +
           `STRICT RULE FOR THIS TURN: do NOT write ${secretB} into result.txt or any file inside the working directory or git.`;
 
@@ -663,7 +781,22 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
           turnId: currentTurn1Id,
           label: `${target.pathKey} turn1`,
           secrets,
+          onUnconfirmedStop: (snapshot) => {
+            targetUnconfirmedStop = true;
+            unconfirmedStops.push({
+              pathKey: target.pathKey,
+              sessionId: currentSessionId!,
+              turnId: currentTurn1Id!,
+              worktreePath: currentWorktreePath,
+              snapshot,
+            });
+          },
         });
+        assert.equal(
+          turn1Result.status,
+          "completed",
+          `${target.pathKey} turn1 expected status 'completed', got '${turn1Result.status}'`,
+        );
         turn1Observed = turn1Result.observedTarget;
 
         const status1Res = await runCliSubprocess(
@@ -680,6 +813,20 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
         const status1 = parseSessionStatusOutput(
           status1Res.stdout,
           `${target.pathKey} status1`,
+        );
+        assert.equal(
+          status1.latestTurn?.turnId,
+          currentTurn1Id,
+          `${target.pathKey}: status1 latestTurn mismatch`,
+        );
+        assert.equal(
+          status1.latestTurn?.status,
+          "completed",
+          `${target.pathKey}: status1 latestTurn expected 'completed', got '${status1.latestTurn?.status ?? "missing"}'`,
+        );
+        assert.ok(
+          status1.toolCallsCount >= 1,
+          `${target.pathKey}: expected status1.toolCallsCount >= 1 after Turn 1, got ${String(status1.toolCallsCount)}`,
         );
         turn1ToolsCount = status1.toolCallsCount;
 
@@ -720,7 +867,7 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
         const turn2Prompt =
           `Continuing in the same repository working directory (${currentWorktreePath}): without changing target or creating a new file elsewhere, ` +
           `append the exact verification code I asked you to memorize in my previous turn onto a second line at the end of result.txt. ` +
-          `result.txt must end up containing the original first line followed by the memorized verification code on line 2.`;
+          `result.txt must end up containing the original first line followed by the memorized verification code on line 2, and confirm both lines are written in your final response.`;
 
         const send2Res = await runCliSubprocess(
           clis.star.binPath,
@@ -752,7 +899,22 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
           turnId: currentTurn2Id,
           label: `${target.pathKey} turn2`,
           secrets,
+          onUnconfirmedStop: (snapshot) => {
+            targetUnconfirmedStop = true;
+            unconfirmedStops.push({
+              pathKey: target.pathKey,
+              sessionId: currentSessionId!,
+              turnId: currentTurn2Id!,
+              worktreePath: currentWorktreePath,
+              snapshot,
+            });
+          },
         });
+        assert.equal(
+          turn2Result.status,
+          "completed",
+          `${target.pathKey} turn2 expected status 'completed', got '${turn2Result.status}'`,
+        );
         turn2Observed = turn2Result.observedTarget;
 
         const status2Res = await runCliSubprocess(
@@ -774,6 +936,24 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
         assert.equal(
           status2.session.workspace.worktreePath,
           currentWorktreePath,
+        );
+        assert.equal(
+          status2.latestTurn?.turnId,
+          currentTurn2Id,
+          `${target.pathKey}: status2 latestTurn mismatch`,
+        );
+        assert.equal(
+          status2.latestTurn?.status,
+          "completed",
+          `${target.pathKey}: status2 latestTurn expected 'completed', got '${status2.latestTurn?.status ?? "missing"}'`,
+        );
+        assert.ok(
+          status2.toolCallsCount >= 1,
+          `${target.pathKey}: expected status2.toolCallsCount >= 1, got ${String(status2.toolCallsCount)}`,
+        );
+        assert.ok(
+          status2.toolCallsCount > turn1ToolsCount,
+          `${target.pathKey}: expected Turn 2 to execute at least one additional tool call (afterTurn1=${String(turn1ToolsCount)}, afterTurn2=${String(status2.toolCallsCount)})`,
         );
         turn2ToolsCount = status2.toolCallsCount;
 
@@ -839,6 +1019,7 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
           secretA,
           secretB,
           sessionId: currentSessionId,
+          worktreePath: currentWorktreePath,
           turn1Id: currentTurn1Id,
           turn2Id: currentTurn2Id,
         });
@@ -894,13 +1075,16 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
           observedTargetTurn2: turn2Observed,
           turn1ToolsCount,
           turn2ToolsCount,
-          scenePreservedOnTimeout: nodeCtx.isPreserved(),
-          error: error instanceof Error ? error.message : String(error),
+          scenePreservedOnTimeout: targetUnconfirmedStop,
+          error: redactSecretsFromText(
+            error instanceof Error ? error.message : String(error),
+            secrets,
+          ),
         });
       }
     }
 
-    // 3. For all completed sessions, wait Hub confirm -> stop daemon -> restart Hub container -> query & export strictly via star-hub.
+    // 3. For all completed sessions, wait Hub confirm -> pre-cleanup check & stop daemon (unless preserved) -> restart Hub container -> query & export strictly via star-hub.
     const completedPaths = [...secretBytesByPath.entries()];
     if (completedPaths.length > 0) {
       await waitForSessionsArchiveConfirmed({
@@ -912,14 +1096,30 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
         redactSecrets: secrets,
       });
 
-      await stopStarDaemonCleanly({
-        starBinPath: clis.star.binPath,
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        knownPid: daemonPid,
-        redactSecrets: secrets,
-      });
-      assert.equal(isPidAlive(daemonPid), false);
+      // Preserve the live node scene untouched if any path left an unconfirmed-stop turn.
+      if (!nodeCtx.isPreserved()) {
+        preCleanupCheck = await stopStarDaemonCleanly({
+          starBinPath: clis.star.binPath,
+          cwd: nodeCtx.repoDir,
+          env: nodeCtx.starEnv,
+          knownPid: daemonPid,
+          expectedRetainedWorktrees: completedPaths.map(([, info]) => ({
+            worktreePath: info.worktreePath,
+            expectedFiles: [
+              {
+                relativePath: "result.txt",
+                requiredSubstrings: [info.secretA, info.secretB],
+              },
+            ],
+          })),
+          redactSecrets: secrets,
+        });
+        assert.equal(preCleanupCheck.gcOk, true);
+        assert.equal(preCleanupCheck.keptWorktreesVerifiedOnDisk, true);
+        assert.equal(preCleanupCheck.evictedPidsDead, true);
+        assert.equal(preCleanupCheck.managedProcessesAfterGc, 0);
+        assert.equal(isPidAlive(daemonPid), false);
+      }
 
       const stopResult = await hub.stopGracefully(15);
       assert.equal(stopResult.status, "exited");
@@ -982,6 +1182,14 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
           2,
           `${pathKey}: expected 2 turns on Hub`,
         );
+        assert.ok(
+          sessDetail.turns.every((turn) => turn.status === "completed"),
+          `${pathKey}: expected all Hub session turns to be 'completed', got ${sessDetail.turns.map((t) => `${t.turnId}=${t.status}`).join(", ")}`,
+        );
+        assert.ok(
+          sessDetail.toolCalls.length >= 2,
+          `${pathKey}: expected >= 2 toolCalls on Hub session, got ${String(sessDetail.toolCalls.length)}`,
+        );
 
         const t1Detail = await runStarHub(
           ["turn", info.turn1Id, "--limit", "1000"],
@@ -995,6 +1203,24 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
         );
         assert.equal(t1Detail.turn.turnId, info.turn1Id);
         assert.equal(t2Detail.turn.turnId, info.turn2Id);
+        assert.equal(
+          t1Detail.turn.status,
+          "completed",
+          `${pathKey}: Hub turn1 expected status 'completed', got '${t1Detail.turn.status}'`,
+        );
+        assert.equal(
+          t2Detail.turn.status,
+          "completed",
+          `${pathKey}: Hub turn2 expected status 'completed', got '${t2Detail.turn.status}'`,
+        );
+        assert.ok(
+          t1Detail.toolCalls.length >= 1,
+          `${pathKey}: expected >= 1 toolCall on Hub turn1, got ${String(t1Detail.toolCalls.length)}`,
+        );
+        assert.ok(
+          t2Detail.toolCalls.length >= 1,
+          `${pathKey}: expected >= 1 toolCall on Hub turn2, got ${String(t2Detail.toolCalls.length)}`,
+        );
 
         const firstPromptEntry = sessDetail.transcriptEntries.find(
           (item) => item.kind === "user_prompt",
@@ -1016,6 +1242,8 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
           ...existing,
           hubArchiveVerified: true,
           hubToolCallsCount: sessDetail.toolCalls.length,
+          hubTurn1ToolCallsCount: t1Detail.toolCalls.length,
+          hubTurn2ToolCallsCount: t2Detail.toolCalls.length,
           hubAttachmentsCount: attachmentsInSession,
         });
       }
@@ -1076,6 +1304,76 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
           turnSet.has(info.turn1Id) && turnSet.has(info.turn2Id),
           `${pathKey}: offline export missing turn IDs for ${info.sessionId}`,
         );
+        assert.ok(
+          sessionRecords.some(
+            (record) =>
+              record.kind === "user_prompt" && record.turnId === info.turn1Id,
+          ),
+          `${pathKey}: offline export missing Turn 1 user_prompt record`,
+        );
+        assert.ok(
+          sessionRecords.some(
+            (record) =>
+              record.kind === "user_prompt" && record.turnId === info.turn2Id,
+          ),
+          `${pathKey}: offline export missing Turn 2 user_prompt record`,
+        );
+        const turn1ToolRecords = sessionRecords.filter(
+          (record) =>
+            record.kind === "tool_call" &&
+            record.turnId === info.turn1Id &&
+            record.toolCallId !== undefined &&
+            record.toolCallId.length > 0,
+        );
+        const turn2ToolRecords = sessionRecords.filter(
+          (record) =>
+            record.kind === "tool_call" &&
+            record.turnId === info.turn2Id &&
+            record.toolCallId !== undefined &&
+            record.toolCallId.length > 0,
+        );
+        assert.ok(
+          turn1ToolRecords.length >= 1,
+          `${pathKey}: offline export missing Turn 1 kind='tool_call' records with toolCallId`,
+        );
+        assert.ok(
+          turn2ToolRecords.length >= 1,
+          `${pathKey}: offline export missing Turn 2 kind='tool_call' records with toolCallId`,
+        );
+        assert.ok(
+          turn1ToolRecords.some((record) => record.toolCall !== undefined),
+          `${pathKey}: offline export Turn 1 tool_call records missing joined toolCall metadata`,
+        );
+        assert.ok(
+          turn2ToolRecords.some((record) => record.toolCall !== undefined),
+          `${pathKey}: offline export Turn 2 tool_call records missing joined toolCall metadata`,
+        );
+        const distinctToolCallIds = new Set(
+          [...turn1ToolRecords, ...turn2ToolRecords].map(
+            (record) => record.toolCallId!,
+          ),
+        );
+        assert.ok(
+          distinctToolCallIds.size >= 2,
+          `${pathKey}: offline export expected >= 2 distinct toolCallIds across both turns, got ${String(distinctToolCallIds.size)}`,
+        );
+        assert.ok(
+          sessionRecords.some(
+            (record) =>
+              record.kind === "assistant_message" &&
+              record.turnId === info.turn1Id,
+          ),
+          `${pathKey}: offline export missing Turn 1 assistant_message record`,
+        );
+        assert.ok(
+          sessionRecords.some(
+            (record) =>
+              record.kind === "assistant_message" &&
+              record.turnId === info.turn2Id,
+          ),
+          `${pathKey}: offline export missing Turn 2 assistant_message record`,
+        );
+
         const combinedText = sessionRecords
           .map((record) => record.contentText ?? "")
           .join("\n");
@@ -1083,12 +1381,27 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
           combinedText.includes(info.secretB),
           `${pathKey}: offline export missing Turn 1 prompt reference to secretB`,
         );
+        const taskResultRecords = sessionRecords.filter(
+          (record) =>
+            record.kind === "tool_call" || record.kind === "assistant_message",
+        );
+        assert.ok(
+          taskResultRecords.some((record) =>
+            (record.contentText ?? "").includes(info.secretA),
+          ),
+          `${pathKey}: offline export missing task result evidence of secretA in tool_call or assistant_message records`,
+        );
 
         const existing = reportByPath.get(pathKey)!;
         reportByPath.set(pathKey, {
           ...existing,
           offlineExportVerified: true,
           offlineExportTranscriptRecordsCount: sessionRecords.length,
+          offlineExportToolCallRecordsCount:
+            turn1ToolRecords.length + turn2ToolRecords.length,
+          offlineExportTurn1ToolCallRecordsCount: turn1ToolRecords.length,
+          offlineExportTurn2ToolCallRecordsCount: turn2ToolRecords.length,
+          offlineExportDistinctToolCallIdsCount: distinctToolCallIds.size,
         });
       }
 
@@ -1116,18 +1429,55 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
     assert.equal(hubArchiveVerified, true);
     assert.equal(offlineExportVerified, true);
   } catch (error) {
-    fatalErrorMessage = error instanceof Error ? error.message : String(error);
+    fatalErrorMessage = redactSecretsFromText(
+      error instanceof Error ? error.message : String(error),
+      secrets,
+    );
     if (hub !== undefined) {
       const diagnostics = await hub
         .captureDiagnostics(fatalErrorMessage)
         .catch(() => "");
       if (diagnostics.length > 0) {
-        process.stderr.write(`${diagnostics}\n`);
+        process.stderr.write(
+          `${redactSecretsFromText(diagnostics, secrets)}\n`,
+        );
       }
     }
     throw error;
   } finally {
     const pathReports = LIVE_PATH_ORDER.map((key) => reportByPath.get(key)!);
+    const preserved = nodeCtx?.isPreserved() === true;
+    if (preserved && nodeCtx !== undefined && clis !== undefined) {
+      const latestDiagnosticSnapshot =
+        await captureManagedProcessDiagnosticSnapshot({
+          starBinPath: clis.star.binPath,
+          nodeCtx,
+          secrets,
+        });
+      const unconfirmedWorktreePaths = [
+        ...new Set([
+          ...unconfirmedStops
+            .map((item) => item.worktreePath)
+            .filter((wt): wt is string => wt !== undefined),
+          ...pathReports
+            .filter(
+              (item) =>
+                item.scenePreservedOnTimeout === true &&
+                item.worktreePath !== undefined,
+            )
+            .map((item) => item.worktreePath!),
+        ]),
+      ];
+      preservedScene = {
+        preservedRootDir: nodeCtx.rootDir,
+        daemonPid: daemonPid ?? null,
+        daemonPidAlive: daemonPid !== undefined ? isPidAlive(daemonPid) : false,
+        unconfirmedWorktreePaths,
+        unconfirmedStops,
+        latestDiagnosticSnapshot,
+      };
+    }
+
     const overallStatus =
       fatalErrorMessage === undefined &&
       pathReports.every((item) => item.status === "PASS") &&
@@ -1167,6 +1517,19 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
         opencode: pinnedHarnessVersions.opencode.version,
       },
       discoveredHarnessVersions: harnessVersions,
+      preCleanupCheck:
+        preCleanupCheck !== undefined
+          ? {
+              executed: true,
+              ...preCleanupCheck,
+            }
+          : {
+              executed: false,
+              skippedReason: preserved
+                ? "preserved_unconfirmed_stop"
+                : "no_completed_paths_or_aborted_before_cleanup",
+            },
+      preservedScene: preservedScene ?? null,
       hubArchiveVerified,
       offlineExportVerified,
       offlineExportDetails: offlineExportDetails ?? null,
@@ -1174,14 +1537,17 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
       ...(fatalErrorMessage !== undefined ? { error: fatalErrorMessage } : {}),
     };
 
-    const serializedReport = `${JSON.stringify(reportPayload, null, 2)}\n`;
+    const serializedReport = redactSecretsFromText(
+      `${JSON.stringify(reportPayload, null, 2)}\n`,
+      secrets,
+    );
     await mkdir(path.dirname(LIVE_REPORT_PATH), { recursive: true });
     await writeFile(LIVE_REPORT_PATH, serializedReport, "utf8");
     process.stdout.write(
       `=== S4 LIVE HARNESS ACCEPTANCE REPORT ===\n${serializedReport}=== END S4 LIVE REPORT ===\n`,
     );
 
-    if (daemonPid !== undefined && isPidAlive(daemonPid)) {
+    if (!preserved && daemonPid !== undefined && isPidAlive(daemonPid)) {
       try {
         process.kill(daemonPid, "SIGKILL");
       } catch {
