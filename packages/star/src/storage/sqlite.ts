@@ -40,6 +40,7 @@ import {
   type TurnStatus,
   type UsageLedgerEntry,
   type Workspace,
+  type WorkspaceDirtyState,
   type WorkspaceMode,
 } from "@star/protocol";
 import { z } from "zod";
@@ -52,6 +53,7 @@ export type StarStorageOptions = {
 };
 
 export type AcceptInvokeInput = {
+  readonly sessionId?: string;
   readonly requestId?: string;
   readonly requestHash: string;
   readonly requestedTarget: ExecutionTarget;
@@ -82,6 +84,101 @@ export type AcceptInvokeResult =
       readonly kind: "insufficient_disk";
       readonly availableDiskBytes: number;
       readonly requiredDiskBytes: number;
+    };
+
+export type IdempotencyOperation = "create" | "invoke" | "send";
+
+export type AcceptCreateInput = {
+  readonly sessionId: string;
+  readonly requestId?: string;
+  readonly requestHash: string;
+  readonly requestedTarget: ExecutionTarget;
+  readonly effortSelection: EffortSelection;
+  readonly workspace: Workspace;
+  readonly archiveMode: ArchiveMode;
+  readonly archiveHubUrl?: string;
+};
+
+export type AcceptCreateResult =
+  | {
+      readonly kind: "accepted";
+      readonly session: AgentSession;
+    }
+  | {
+      readonly kind: "replay";
+      readonly session: AgentSession;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly existingSessionId: string;
+      readonly existingTurnId?: string;
+    }
+  | {
+      readonly kind: "insufficient_disk";
+      readonly availableDiskBytes: number;
+      readonly requiredDiskBytes: number;
+    };
+
+export type AcceptSendInput = {
+  readonly sessionId: string;
+  readonly requestId?: string;
+  readonly requestHash: string;
+  readonly prompt: string;
+};
+
+export type AcceptSendResult =
+  | {
+      readonly kind: "accepted";
+      readonly session: AgentSession;
+      readonly turn: Turn;
+    }
+  | {
+      readonly kind: "replay";
+      readonly session: AgentSession;
+      readonly turn: Turn;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly existingSessionId: string;
+      readonly existingTurnId?: string;
+    }
+  | { readonly kind: "not_found" }
+  | {
+      readonly kind: "closed";
+      readonly lifecycle: AgentSessionLifecycle;
+    }
+  | {
+      readonly kind: "active_turn";
+      readonly turnId: string;
+      readonly status: TurnStatus;
+    }
+  | { readonly kind: "context_unrecoverable" }
+  | {
+      readonly kind: "insufficient_disk";
+      readonly availableDiskBytes: number;
+      readonly requiredDiskBytes: number;
+    };
+
+export type FinalizeCloseSessionInput = {
+  readonly sessionId: string;
+  readonly lifecycle: "closed" | "aborted";
+  readonly headCommit?: string;
+  readonly dirty?: WorkspaceDirtyState;
+  readonly keepWorktree: boolean;
+  readonly worktreeRetained: boolean;
+  readonly preservedGitRef?: string;
+  readonly settleUnknownTurn?: boolean;
+};
+
+export type FinalizeCloseSessionResult =
+  | { readonly kind: "not_found" }
+  | {
+      readonly kind: "closed";
+      readonly session: AgentSession;
+      readonly changed: boolean;
+      readonly milestone?: MilestoneEvent;
+      readonly turnMilestones?: readonly MilestoneEvent[];
+      readonly settledUnknownTurnIds?: readonly string[];
     };
 
 export type AppendTranscriptEntryInput = {
@@ -277,7 +374,7 @@ function isSignalTargetAlive(target: number): boolean {
   }
 }
 
-function isWorkerProcessOrGroupAlive(
+export function isWorkerProcessOrGroupAlive(
   pid: number | undefined,
   pgid: number | undefined,
 ): boolean {
@@ -966,14 +1063,16 @@ export class StarStorage {
     return entryId;
   }
 
-  #lookupInvokeIdempotency(
+  #lookupIdempotency(
     requestId: string,
+    operation: IdempotencyOperation,
     requestHash: string,
+    expectedSessionId?: string,
   ):
     | {
         readonly kind: "replay";
         readonly session: AgentSession;
-        readonly turn: Turn;
+        readonly turn?: Turn;
       }
     | {
         readonly kind: "conflict";
@@ -995,7 +1094,12 @@ export class StarStorage {
     const existingSessionId = reqStr(existing, "session_id");
     const existingTurnId = optStr(existing, "turn_id");
 
-    if (existingOperation !== "invoke" || existingHash !== requestHash) {
+    if (
+      existingOperation !== operation ||
+      existingHash !== requestHash ||
+      (expectedSessionId !== undefined &&
+        existingSessionId !== expectedSessionId)
+    ) {
       return {
         kind: "conflict",
         existingSessionId,
@@ -1012,14 +1116,95 @@ export class StarStorage {
             .prepare("SELECT * FROM turns WHERE turn_id = ?")
             .get(existingTurnId)
         : undefined;
-    if (sessionRow === undefined || turnRow === undefined) {
+    if (
+      sessionRow === undefined ||
+      (existingTurnId !== undefined && turnRow === undefined)
+    ) {
       throw new Error(`Corrupt idempotency state for requestId=${requestId}`);
     }
     return {
       kind: "replay",
       session: this.#projectSession(asPlainRow(sessionRow)),
-      turn: this.#projectTurn(asPlainRow(turnRow)),
+      ...(turnRow !== undefined
+        ? { turn: this.#projectTurn(asPlainRow(turnRow)) }
+        : {}),
     };
+  }
+
+  allocateSessionId(): string {
+    return makeId("ses");
+  }
+
+  checkDiskCapacity(): {
+    readonly capacityBlocked: boolean;
+    readonly availableDiskBytes?: number | undefined;
+    readonly requiredDiskBytes: number;
+  } {
+    const disk = this.#checkAvailableDiskBytes();
+    return {
+      capacityBlocked: disk.capacityBlocked,
+      ...(disk.availableDiskBytes !== undefined
+        ? { availableDiskBytes: disk.availableDiskBytes }
+        : {}),
+      requiredDiskBytes: this.#minFreeDiskBytes,
+    };
+  }
+
+  lookupCreateIfRecorded(
+    requestId: string,
+    requestHash: string,
+  ):
+    | { readonly kind: "replay"; readonly session: AgentSession }
+    | {
+        readonly kind: "conflict";
+        readonly existingSessionId: string;
+        readonly existingTurnId?: string;
+      }
+    | undefined {
+    const found = this.#lookupIdempotency(requestId, "create", requestHash);
+    if (found === undefined) {
+      return undefined;
+    }
+    if (found.kind === "conflict") {
+      return found;
+    }
+    return { kind: "replay", session: found.session };
+  }
+
+  lookupSendIfRecorded(
+    sessionId: string,
+    requestId: string,
+    requestHash: string,
+  ):
+    | {
+        readonly kind: "replay";
+        readonly session: AgentSession;
+        readonly turn: Turn;
+      }
+    | {
+        readonly kind: "conflict";
+        readonly existingSessionId: string;
+        readonly existingTurnId?: string;
+      }
+    | undefined {
+    const found = this.#lookupIdempotency(
+      requestId,
+      "send",
+      requestHash,
+      sessionId,
+    );
+    if (found === undefined) {
+      return undefined;
+    }
+    if (found.kind === "conflict") {
+      return found;
+    }
+    if (found.turn === undefined) {
+      throw new Error(
+        `Corrupt send idempotency state for requestId=${requestId}`,
+      );
+    }
+    return { kind: "replay", session: found.session, turn: found.turn };
   }
 
   acceptInvokeIfAlreadyRecorded(
@@ -1037,22 +1222,170 @@ export class StarStorage {
         readonly existingTurnId?: string;
       }
     | undefined {
-    return this.#lookupInvokeIdempotency(requestId, requestHash);
+    const found = this.#lookupIdempotency(requestId, "invoke", requestHash);
+    if (found === undefined || found.kind === "conflict") {
+      return found;
+    }
+    if (found.turn === undefined) {
+      throw new Error(
+        `Corrupt invoke idempotency state for requestId=${requestId}`,
+      );
+    }
+    return {
+      kind: "replay",
+      session: found.session,
+      turn: found.turn,
+    };
+  }
+
+  #insertSessionRowInTx(options: {
+    readonly sessionId: string;
+    readonly requestedTarget: ExecutionTarget;
+    readonly effortSelection: EffortSelection;
+    readonly workspace: Workspace;
+    readonly archiveMode: ArchiveMode;
+    readonly archiveHubUrl?: string;
+    readonly turnSeqCounter: number;
+    readonly timestamp: string;
+  }): void {
+    this.#db
+      .prepare(
+        `INSERT INTO sessions (
+          session_id, node_id, lifecycle, harness, model, effort, effort_selection,
+          workspace_mode, requested_cwd, effective_cwd, repo_root, repo_relative_cwd,
+          worktree_path, base_commit, head_commit, dirty_json,
+          keep_worktree, worktree_retained, preserved_git_ref,
+          archive_mode, archive_hub_url, native_context_recoverable,
+          turn_seq_counter, transcript_seq_counter, milestone_seq_counter,
+          created_at, updated_at
+        ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?)`,
+      )
+      .run(
+        options.sessionId,
+        this.#nodeId,
+        options.requestedTarget.harness,
+        options.requestedTarget.model,
+        options.requestedTarget.effort ?? null,
+        options.effortSelection,
+        options.workspace.mode,
+        options.workspace.requestedCwd,
+        options.workspace.effectiveCwd,
+        options.workspace.repoRoot ?? null,
+        options.workspace.repoRelativeCwd ?? null,
+        options.workspace.worktreePath ?? null,
+        options.workspace.baseCommit ?? null,
+        options.workspace.headCommit ?? null,
+        options.workspace.dirty !== undefined
+          ? JSON.stringify(options.workspace.dirty)
+          : null,
+        options.workspace.keepWorktree ? 1 : 0,
+        options.workspace.worktreeRetained ? 1 : 0,
+        options.workspace.preservedGitRef ?? null,
+        options.archiveMode,
+        options.archiveHubUrl ?? null,
+        options.turnSeqCounter,
+        options.timestamp,
+        options.timestamp,
+      );
+  }
+
+  #insertAcceptedTurnInTx(options: {
+    readonly turnId: string;
+    readonly sessionId: string;
+    readonly turnSeq: number;
+    readonly requestedTarget: ExecutionTarget;
+    readonly effortSelection: EffortSelection;
+    readonly prompt: string;
+    readonly requestId?: string;
+    readonly idempotencyOperation?: "invoke" | "send";
+    readonly requestHash?: string;
+    readonly timestamp: string;
+  }): void {
+    const promptBytes = Buffer.from(options.prompt, "utf8");
+    const promptBlobHash = this.#insertBlobIfMissing(promptBytes, "utf8");
+
+    this.#db
+      .prepare(
+        `INSERT INTO turns (
+          turn_id, session_id, turn_seq, status, requested_harness, requested_model,
+          requested_effort, effort_selection, prompt_blob_hash, has_transcript_gap, started_at
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        options.turnId,
+        options.sessionId,
+        options.turnSeq,
+        options.requestedTarget.harness,
+        options.requestedTarget.model,
+        options.requestedTarget.effort ?? null,
+        options.effortSelection,
+        promptBlobHash,
+        options.timestamp,
+      );
+
+    if (
+      options.requestId !== undefined &&
+      options.idempotencyOperation !== undefined &&
+      options.requestHash !== undefined
+    ) {
+      this.#db
+        .prepare(
+          "INSERT INTO idempotency_requests (request_id, operation, request_hash, session_id, turn_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          options.requestId,
+          options.idempotencyOperation,
+          options.requestHash,
+          options.sessionId,
+          options.turnId,
+          options.timestamp,
+        );
+    }
+
+    this.#insertTranscriptEntryRowInTx({
+      sessionId: options.sessionId,
+      turnId: options.turnId,
+      observedAt: options.timestamp,
+      source: "star",
+      kind: "user_prompt",
+      role: "standalone",
+      blobHash: promptBlobHash,
+      byteLength: promptBytes.byteLength,
+      completeness: "complete",
+      summary: `User prompt (${String(promptBytes.byteLength)} bytes)`,
+    });
+
+    this.#insertMilestoneInTx({
+      sessionId: options.sessionId,
+      turnId: options.turnId,
+      kind: "turn.accepted",
+      observedAt: options.timestamp,
+      turnStatus: "running",
+      summary: `Turn ${String(options.turnSeq)} accepted (${String(promptBytes.byteLength)} prompt bytes)`,
+      byteLength: promptBytes.byteLength,
+    });
   }
 
   /**
-   * Atomically validates idempotency & disk capacity and commits session + turn
-   * + prompt transcript + initial milestones BEFORE delivering the task to any harness.
+   * Atomically validates idempotency & disk capacity and commits an unstarted
+   * session record (`turnCount = 0`, `summaryStatus = created`).
    */
-  acceptInvoke(input: AcceptInvokeInput): AcceptInvokeResult {
+  acceptCreate(input: AcceptCreateInput): AcceptCreateResult {
     return this.#inImmediateTransaction(() => {
       if (input.requestId !== undefined) {
-        const existing = this.#lookupInvokeIdempotency(
+        const existing = this.#lookupIdempotency(
           input.requestId,
+          "create",
           input.requestHash,
         );
         if (existing !== undefined) {
-          return existing;
+          if (existing.kind === "conflict") {
+            return existing;
+          }
+          return {
+            kind: "replay",
+            session: existing.session,
+          };
         }
       }
 
@@ -1066,94 +1399,216 @@ export class StarStorage {
       }
 
       const timestamp = nowIso();
-      const sessionId = makeId("ses");
-      const turnId = makeId("trn");
-
-      this.#db
-        .prepare(
-          `INSERT INTO sessions (
-            session_id, node_id, lifecycle, harness, model, effort, effort_selection,
-            workspace_mode, requested_cwd, effective_cwd, repo_root, repo_relative_cwd,
-            worktree_path, base_commit, head_commit, dirty_json,
-            keep_worktree, worktree_retained, preserved_git_ref,
-            archive_mode, archive_hub_url, native_context_recoverable,
-            turn_seq_counter, transcript_seq_counter, milestone_seq_counter,
-            created_at, updated_at
-          ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 0, ?, ?)`,
-        )
-        .run(
-          sessionId,
-          this.#nodeId,
-          input.requestedTarget.harness,
-          input.requestedTarget.model,
-          input.requestedTarget.effort ?? null,
-          input.effortSelection,
-          input.workspace.mode,
-          input.workspace.requestedCwd,
-          input.workspace.effectiveCwd,
-          input.workspace.repoRoot ?? null,
-          input.workspace.repoRelativeCwd ?? null,
-          input.workspace.worktreePath ?? null,
-          input.workspace.baseCommit ?? null,
-          input.workspace.headCommit ?? null,
-          input.workspace.dirty !== undefined
-            ? JSON.stringify(input.workspace.dirty)
-            : null,
-          input.workspace.keepWorktree ? 1 : 0,
-          input.workspace.worktreeRetained ? 1 : 0,
-          input.workspace.preservedGitRef ?? null,
-          input.archiveMode,
-          input.archiveHubUrl ?? null,
-          timestamp,
-          timestamp,
-        );
-
-      const promptBytes = Buffer.from(input.prompt, "utf8");
-      const promptBlobHash = this.#insertBlobIfMissing(promptBytes, "utf8");
-
-      this.#db
-        .prepare(
-          `INSERT INTO turns (
-            turn_id, session_id, turn_seq, status, requested_harness, requested_model,
-            requested_effort, effort_selection, prompt_blob_hash, has_transcript_gap, started_at
-          ) VALUES (?, ?, 1, 'running', ?, ?, ?, ?, ?, 0, ?)`,
-        )
-        .run(
-          turnId,
-          sessionId,
-          input.requestedTarget.harness,
-          input.requestedTarget.model,
-          input.requestedTarget.effort ?? null,
-          input.effortSelection,
-          promptBlobHash,
-          timestamp,
-        );
+      this.#insertSessionRowInTx({
+        sessionId: input.sessionId,
+        requestedTarget: input.requestedTarget,
+        effortSelection: input.effortSelection,
+        workspace: input.workspace,
+        archiveMode: input.archiveMode,
+        ...(input.archiveHubUrl !== undefined
+          ? { archiveHubUrl: input.archiveHubUrl }
+          : {}),
+        turnSeqCounter: 0,
+        timestamp,
+      });
 
       if (input.requestId !== undefined) {
         this.#db
           .prepare(
-            "INSERT INTO idempotency_requests (request_id, operation, request_hash, session_id, turn_id, created_at) VALUES (?, 'invoke', ?, ?, ?, ?)",
+            "INSERT INTO idempotency_requests (request_id, operation, request_hash, session_id, turn_id, created_at) VALUES (?, 'create', ?, ?, NULL, ?)",
           )
-          .run(
-            input.requestId,
-            input.requestHash,
-            sessionId,
-            turnId,
-            timestamp,
-          );
+          .run(input.requestId, input.requestHash, input.sessionId, timestamp);
       }
 
-      this.#insertTranscriptEntryRowInTx({
-        sessionId,
-        turnId,
+      this.#insertMilestoneInTx({
+        sessionId: input.sessionId,
+        kind: "session.created",
         observedAt: timestamp,
-        source: "star",
-        kind: "user_prompt",
-        role: "standalone",
-        blobHash: promptBlobHash,
-        byteLength: promptBytes.byteLength,
-        completeness: "complete",
-        summary: `User prompt (${String(promptBytes.byteLength)} bytes)`,
+        summary: `Session created for ${input.requestedTarget.harness} (${input.requestedTarget.model})`,
+      });
+
+      const sessionRow = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(input.sessionId),
+      );
+      return {
+        kind: "accepted",
+        session: this.#projectSession(sessionRow),
+      };
+    });
+  }
+
+  /**
+   * Atomically validates idempotency, session lifecycle, single-active-turn
+   * concurrency, context recoverability, and disk capacity, then appends a new
+   * `running` turn using the session's fixed executionTarget.
+   */
+  acceptSend(input: AcceptSendInput): AcceptSendResult {
+    return this.#inImmediateTransaction(() => {
+      if (input.requestId !== undefined) {
+        const existing = this.#lookupIdempotency(
+          input.requestId,
+          "send",
+          input.requestHash,
+          input.sessionId,
+        );
+        if (existing !== undefined) {
+          if (existing.kind === "conflict") {
+            return existing;
+          }
+          if (existing.turn === undefined) {
+            throw new Error(
+              `Corrupt send idempotency state for requestId=${input.requestId}`,
+            );
+          }
+          return {
+            kind: "replay",
+            session: existing.session,
+            turn: existing.turn,
+          };
+        }
+      }
+
+      const rawSession = this.#db
+        .prepare("SELECT * FROM sessions WHERE session_id = ?")
+        .get(input.sessionId);
+      if (rawSession === undefined) {
+        return { kind: "not_found" };
+      }
+      const sessionPlain = asPlainRow(rawSession);
+      const session = this.#projectSession(sessionPlain);
+
+      if (session.lifecycle !== "open") {
+        return { kind: "closed", lifecycle: session.lifecycle };
+      }
+
+      const activeTurnRaw = this.#db
+        .prepare(
+          "SELECT turn_id, status FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') LIMIT 1",
+        )
+        .get(input.sessionId);
+      if (activeTurnRaw !== undefined) {
+        const activePlain = asPlainRow(activeTurnRaw);
+        return {
+          kind: "active_turn",
+          turnId: reqStr(activePlain, "turn_id"),
+          status: parseTurnStatus(reqStr(activePlain, "status")),
+        };
+      }
+
+      const turnSeqCounter = reqNum(sessionPlain, "turn_seq_counter");
+      if (
+        turnSeqCounter > 0 &&
+        (!session.nativeContextRecoverable ||
+          session.observedTarget?.nativeSessionId === undefined)
+      ) {
+        return { kind: "context_unrecoverable" };
+      }
+
+      const disk = this.#checkAvailableDiskBytes();
+      if (disk.capacityBlocked && disk.availableDiskBytes !== undefined) {
+        return {
+          kind: "insufficient_disk",
+          availableDiskBytes: disk.availableDiskBytes,
+          requiredDiskBytes: this.#minFreeDiskBytes,
+        };
+      }
+
+      const timestamp = nowIso();
+      const nextTurnSeq = turnSeqCounter + 1;
+      const turnId = makeId("trn");
+
+      this.#db
+        .prepare(
+          "UPDATE sessions SET turn_seq_counter = ?, updated_at = ? WHERE session_id = ?",
+        )
+        .run(nextTurnSeq, timestamp, input.sessionId);
+
+      this.#insertAcceptedTurnInTx({
+        turnId,
+        sessionId: input.sessionId,
+        turnSeq: nextTurnSeq,
+        requestedTarget: session.executionTarget,
+        effortSelection: session.effortSelection,
+        prompt: input.prompt,
+        ...(input.requestId !== undefined
+          ? { requestId: input.requestId }
+          : {}),
+        idempotencyOperation: "send",
+        requestHash: input.requestHash,
+        timestamp,
+      });
+
+      const updatedSessionRow = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(input.sessionId),
+      );
+      const turnRow = asPlainRow(
+        this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
+      );
+      return {
+        kind: "accepted",
+        session: this.#projectSession(updatedSessionRow),
+        turn: this.#projectTurn(turnRow),
+      };
+    });
+  }
+
+  /**
+   * Atomically validates idempotency & disk capacity and commits session + turn
+   * + prompt transcript + initial milestones BEFORE delivering the task to any harness.
+   */
+  acceptInvoke(input: AcceptInvokeInput): AcceptInvokeResult {
+    return this.#inImmediateTransaction(() => {
+      if (input.requestId !== undefined) {
+        const existing = this.#lookupIdempotency(
+          input.requestId,
+          "invoke",
+          input.requestHash,
+        );
+        if (existing !== undefined) {
+          if (existing.kind === "conflict") {
+            return existing;
+          }
+          if (existing.turn === undefined) {
+            throw new Error(
+              `Corrupt invoke idempotency state for requestId=${input.requestId}`,
+            );
+          }
+          return {
+            kind: "replay",
+            session: existing.session,
+            turn: existing.turn,
+          };
+        }
+      }
+
+      const disk = this.#checkAvailableDiskBytes();
+      if (disk.capacityBlocked && disk.availableDiskBytes !== undefined) {
+        return {
+          kind: "insufficient_disk",
+          availableDiskBytes: disk.availableDiskBytes,
+          requiredDiskBytes: this.#minFreeDiskBytes,
+        };
+      }
+
+      const timestamp = nowIso();
+      const sessionId = input.sessionId ?? makeId("ses");
+      const turnId = makeId("trn");
+
+      this.#insertSessionRowInTx({
+        sessionId,
+        requestedTarget: input.requestedTarget,
+        effortSelection: input.effortSelection,
+        workspace: input.workspace,
+        archiveMode: input.archiveMode,
+        ...(input.archiveHubUrl !== undefined
+          ? { archiveHubUrl: input.archiveHubUrl }
+          : {}),
+        turnSeqCounter: 1,
+        timestamp,
       });
 
       this.#insertMilestoneInTx({
@@ -1163,14 +1618,19 @@ export class StarStorage {
         summary: `Session created for ${input.requestedTarget.harness} (${input.requestedTarget.model})`,
       });
 
-      this.#insertMilestoneInTx({
-        sessionId,
+      this.#insertAcceptedTurnInTx({
         turnId,
-        kind: "turn.accepted",
-        observedAt: timestamp,
-        turnStatus: "running",
-        summary: `Turn 1 accepted (${String(promptBytes.byteLength)} prompt bytes)`,
-        byteLength: promptBytes.byteLength,
+        sessionId,
+        turnSeq: 1,
+        requestedTarget: input.requestedTarget,
+        effortSelection: input.effortSelection,
+        prompt: input.prompt,
+        ...(input.requestId !== undefined
+          ? { requestId: input.requestId }
+          : {}),
+        idempotencyOperation: "invoke",
+        requestHash: input.requestHash,
+        timestamp,
       });
 
       const sessionRow = asPlainRow(
@@ -1895,11 +2355,29 @@ export class StarStorage {
             )
             .run(observedAt, JSON.stringify(lostError), turnId);
 
+          const recoverableAfterLostRow = asPlainRow(
+            this.#db
+              .prepare(
+                `SELECT
+                  CASE WHEN s.observed_native_session_id IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM turns t2
+                    WHERE t2.session_id = s.session_id
+                      AND t2.turn_seq < ?
+                      AND t2.status IN ('completed', 'interrupted')
+                  ) THEN 1 ELSE 0 END AS keep_recoverable
+                 FROM sessions s WHERE s.session_id = ?`,
+              )
+              .get(turnSeq, sessionId),
+          );
           this.#db
             .prepare(
-              "UPDATE sessions SET native_context_recoverable = 0, updated_at = ? WHERE session_id = ?",
+              "UPDATE sessions SET native_context_recoverable = ?, updated_at = ? WHERE session_id = ?",
             )
-            .run(observedAt, sessionId);
+            .run(
+              reqNum(recoverableAfterLostRow, "keep_recoverable"),
+              observedAt,
+              sessionId,
+            );
 
           this.#insertTranscriptEntryRowInTx({
             sessionId,
@@ -2015,6 +2493,274 @@ export class StarStorage {
         milestone,
       };
     });
+  }
+
+  finalizeCloseSession(
+    input: FinalizeCloseSessionInput,
+  ): FinalizeCloseSessionResult {
+    return this.#inImmediateTransaction(() => {
+      const rawSession = this.#db
+        .prepare("SELECT * FROM sessions WHERE session_id = ?")
+        .get(input.sessionId);
+      if (rawSession === undefined) {
+        return { kind: "not_found" };
+      }
+      const existing = this.#projectSession(asPlainRow(rawSession));
+      const observedAt = nowIso();
+
+      if (existing.lifecycle !== "open") {
+        if (!existing.workspace.worktreeRetained) {
+          return {
+            kind: "closed",
+            session: existing,
+            changed: false,
+          };
+        }
+
+        const nextKeepWorktree =
+          existing.workspace.keepWorktree || input.keepWorktree;
+        this.#db
+          .prepare(
+            `UPDATE sessions SET
+              head_commit = COALESCE(?, head_commit),
+              dirty_json = COALESCE(?, dirty_json),
+              keep_worktree = ?,
+              worktree_retained = ?,
+              preserved_git_ref = COALESCE(?, preserved_git_ref),
+              updated_at = ?
+             WHERE session_id = ?`,
+          )
+          .run(
+            input.headCommit ?? null,
+            input.dirty !== undefined ? JSON.stringify(input.dirty) : null,
+            nextKeepWorktree ? 1 : 0,
+            input.worktreeRetained ? 1 : 0,
+            input.preservedGitRef ?? null,
+            observedAt,
+            input.sessionId,
+          );
+        const refreshed = asPlainRow(
+          this.#db
+            .prepare("SELECT * FROM sessions WHERE session_id = ?")
+            .get(input.sessionId),
+        );
+        return {
+          kind: "closed",
+          session: this.#projectSession(refreshed),
+          changed: false,
+        };
+      }
+
+      const settledUnknownTurnIds: string[] = [];
+      const turnMilestones: MilestoneEvent[] = [];
+      if (input.settleUnknownTurn === true) {
+        const unknownTurns = this.#db
+          .prepare(
+            "SELECT turn_id, turn_seq FROM turns WHERE session_id = ? AND status = 'unknown'",
+          )
+          .all(input.sessionId)
+          .map(asPlainRow);
+        const abortedError: TurnError = {
+          code: "interrupted",
+          message: "Execution with unknown state was stopped by forced close.",
+        };
+        for (const unk of unknownTurns) {
+          const unkTurnId = reqStr(unk, "turn_id");
+          const unkTurnSeq = reqNum(unk, "turn_seq");
+          this.#db
+            .prepare(
+              `UPDATE turns SET
+                status = 'lost',
+                ended_at = COALESCE(ended_at, ?),
+                error_json = COALESCE(error_json, ?)
+               WHERE turn_id = ?`,
+            )
+            .run(observedAt, JSON.stringify(abortedError), unkTurnId);
+          settledUnknownTurnIds.push(unkTurnId);
+          turnMilestones.push(
+            this.#insertMilestoneInTx({
+              sessionId: input.sessionId,
+              turnId: unkTurnId,
+              kind: "turn.status_changed",
+              observedAt,
+              turnStatus: "lost",
+              errorCode: abortedError.code,
+              summary: `Turn ${String(unkTurnSeq)} lost after forced close`,
+            }),
+          );
+        }
+      }
+
+      const activeTurnRaw = this.#db
+        .prepare(
+          "SELECT turn_id, status FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') LIMIT 1",
+        )
+        .get(input.sessionId);
+      if (activeTurnRaw !== undefined) {
+        const active = asPlainRow(activeTurnRaw);
+        throw new Error(
+          `Cannot finalize close for session ${input.sessionId} while turn ${reqStr(active, "turn_id")} is ${reqStr(active, "status")}`,
+        );
+      }
+
+      this.#db
+        .prepare(
+          `UPDATE sessions SET
+            lifecycle = ?,
+            head_commit = COALESCE(?, head_commit),
+            dirty_json = ?,
+            keep_worktree = ?,
+            worktree_retained = ?,
+            preserved_git_ref = COALESCE(?, preserved_git_ref),
+            closed_at = ?,
+            updated_at = ?
+           WHERE session_id = ?`,
+        )
+        .run(
+          input.lifecycle,
+          input.headCommit ?? null,
+          input.dirty !== undefined ? JSON.stringify(input.dirty) : null,
+          input.keepWorktree ? 1 : 0,
+          input.worktreeRetained ? 1 : 0,
+          input.preservedGitRef ?? null,
+          observedAt,
+          observedAt,
+          input.sessionId,
+        );
+
+      const milestone = this.#insertMilestoneInTx({
+        sessionId: input.sessionId,
+        kind: "session.closed",
+        observedAt,
+        summary:
+          input.lifecycle === "aborted"
+            ? "Session aborted by forced close"
+            : "Session closed",
+      });
+
+      const updatedRaw = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(input.sessionId),
+      );
+      return {
+        kind: "closed",
+        session: this.#projectSession(updatedRaw),
+        changed: true,
+        milestone,
+        ...(turnMilestones.length > 0 ? { turnMilestones } : {}),
+        ...(settledUnknownTurnIds.length > 0 ? { settledUnknownTurnIds } : {}),
+      };
+    });
+  }
+
+  getActiveTurnForSession(sessionId: string): Turn | undefined {
+    const raw = this.#db
+      .prepare(
+        "SELECT * FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') ORDER BY turn_seq DESC LIMIT 1",
+      )
+      .get(sessionId);
+    return raw === undefined ? undefined : this.#projectTurn(asPlainRow(raw));
+  }
+
+  getLatestTurnForSession(sessionId: string): Turn | undefined {
+    const raw = this.#db
+      .prepare(
+        "SELECT * FROM turns WHERE session_id = ? ORDER BY turn_seq DESC LIMIT 1",
+      )
+      .get(sessionId);
+    return raw === undefined ? undefined : this.#projectTurn(asPlainRow(raw));
+  }
+
+  getTurnWorkerProcess(
+    turnId: string,
+  ): { readonly pid?: number; readonly pgid?: number } | undefined {
+    const raw = this.#db
+      .prepare("SELECT worker_pid, worker_pgid FROM turns WHERE turn_id = ?")
+      .get(turnId);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    const pid = optNum(row, "worker_pid");
+    const pgid = optNum(row, "worker_pgid");
+    return {
+      ...(pid !== undefined ? { pid } : {}),
+      ...(pgid !== undefined ? { pgid } : {}),
+    };
+  }
+
+  updateSessionWorkspace(
+    sessionId: string,
+    patch: {
+      readonly headCommit?: string;
+      readonly dirty?: WorkspaceDirtyState | null;
+      readonly keepWorktree?: boolean;
+      readonly worktreeRetained?: boolean;
+      readonly preservedGitRef?: string;
+    },
+  ): AgentSession | undefined {
+    return this.#inImmediateTransaction(() => {
+      const existingRaw = this.#db
+        .prepare("SELECT * FROM sessions WHERE session_id = ?")
+        .get(sessionId);
+      if (existingRaw === undefined) {
+        return undefined;
+      }
+      const existing = asPlainRow(existingRaw);
+      const nextDirtyJson =
+        patch.dirty === undefined
+          ? (optStr(existing, "dirty_json") ?? null)
+          : patch.dirty === null
+            ? null
+            : JSON.stringify(patch.dirty);
+      this.#db
+        .prepare(
+          `UPDATE sessions SET
+            head_commit = COALESCE(?, head_commit),
+            dirty_json = ?,
+            keep_worktree = COALESCE(?, keep_worktree),
+            worktree_retained = COALESCE(?, worktree_retained),
+            preserved_git_ref = COALESCE(?, preserved_git_ref),
+            updated_at = ?
+           WHERE session_id = ?`,
+        )
+        .run(
+          patch.headCommit ?? null,
+          nextDirtyJson,
+          patch.keepWorktree === undefined ? null : patch.keepWorktree ? 1 : 0,
+          patch.worktreeRetained === undefined
+            ? null
+            : patch.worktreeRetained
+              ? 1
+              : 0,
+          patch.preservedGitRef ?? null,
+          nowIso(),
+          sessionId,
+        );
+      const updated = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(sessionId),
+      );
+      return this.#projectSession(updated);
+    });
+  }
+
+  listSessionsWithRetainedWorktrees(): readonly AgentSession[] {
+    return this.#db
+      .prepare(
+        "SELECT * FROM sessions WHERE workspace_mode = 'worktree' AND worktree_retained = 1 AND worktree_path IS NOT NULL ORDER BY updated_at ASC",
+      )
+      .all()
+      .map((row) => this.#projectSession(asPlainRow(row)));
+  }
+
+  getAllSessionIds(): readonly string[] {
+    return this.#db
+      .prepare("SELECT session_id FROM sessions")
+      .all()
+      .map((row) => reqStr(asPlainRow(row), "session_id"));
   }
 
   listSessions(options: {

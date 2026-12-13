@@ -350,6 +350,84 @@ const journey: CliJourney = {
     assert.equal(statusByTurn.stderr, "");
     assert.ok(statusByTurn.stdout.includes("Created e2e-artifact.txt"));
     assert.ok(existsSync(path.join(context.workDir, "e2e-artifact.txt")));
+
+    // 9. Worktree create -> send -> commit -> close -> preservedGitRef extraction -> gc.
+    const createdWt = await exec({
+      name: "create-worktree",
+      args: [
+        "create",
+        "--harness",
+        "fake",
+        "--model",
+        "acme/shared-model",
+        "--workspace",
+        "worktree",
+      ],
+      env,
+    });
+    assert.equal(createdWt.exitCode, 0, createdWt.stderr);
+    const wtData = (
+      JSON.parse(createdWt.stdout) as {
+        readonly data: {
+          readonly sessionId: string;
+          readonly summaryStatus: string;
+          readonly workspace: {
+            readonly worktreePath: string;
+            readonly baseCommit: string;
+          };
+        };
+      }
+    ).data;
+    assert.equal(wtData.summaryStatus, "created");
+    writeFileSync(
+      path.join(wtData.workspace.worktreePath, "wt-artifact.txt"),
+      "packed-wt-ok\n",
+      "utf8",
+    );
+    const sendWt = await exec({
+      name: "send-worktree",
+      args: ["send", wtData.sessionId, "-p", "e2e-second-turn"],
+      env,
+    });
+    assert.equal(sendWt.exitCode, 0, sendWt.stderr);
+    execFileSync("git", ["add", "wt-artifact.txt"], {
+      cwd: wtData.workspace.worktreePath,
+    });
+    execFileSync("git", ["commit", "-q", "-m", "e2e worktree commit"], {
+      cwd: wtData.workspace.worktreePath,
+    });
+    const closedWt = await exec({
+      name: "close-worktree",
+      args: ["close", wtData.sessionId],
+      env,
+    });
+    assert.equal(closedWt.exitCode, 0, closedWt.stderr);
+    const closedWtData = (
+      JSON.parse(closedWt.stdout) as {
+        readonly data: {
+          readonly worktreeRetained: boolean;
+          readonly preservedGitRef?: string;
+        };
+      }
+    ).data;
+    assert.equal(closedWtData.worktreeRetained, false);
+    assert.equal(
+      closedWtData.preservedGitRef,
+      `refs/star/sessions/${wtData.sessionId}`,
+    );
+    const extractedWt = execFileSync(
+      "git",
+      ["show", `${closedWtData.preservedGitRef}:wt-artifact.txt`],
+      { cwd: context.workDir, encoding: "utf8" },
+    ).trim();
+    assert.equal(extractedWt, "packed-wt-ok");
+
+    const gcRes = await exec({
+      name: "gc",
+      args: ["gc"],
+      env,
+    });
+    assert.equal(gcRes.exitCode, 0, gcRes.stderr);
   },
 
   async teardown(context: CliJourneyContext) {

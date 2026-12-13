@@ -5,14 +5,21 @@ import { describe, it } from "node:test";
 import {
   agentSessionSchema,
   canDispatchTurn,
+  closeRequestSchema,
+  createSessionRequestSchema,
+  createSessionResponseSchema,
   daemonDiagnosticsSchema,
   deriveAgentSessionSummary,
   executionTargetSchema,
+  gcRequestSchema,
+  gcResponseSchema,
   invokeRequestSchema,
   milestoneEventSchema,
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   rawCatalogSchema,
+  sendTurnRequestSchema,
+  sendTurnResponseSchema,
   transcriptRecordSchema,
   turnSchema,
   usageLedgerEntrySchema,
@@ -420,5 +427,98 @@ void describe("@star/protocol domain contracts", () => {
       ],
     });
     assert.deepStrictEqual(missingId, { action: "append_distinct" });
+  });
+
+  void it("validates create, strict send (forbidding target switch), close force/keepWorktree, and gc schemas", () => {
+    const now = "2026-12-13T03:00:00Z";
+    const createReq = createSessionRequestSchema.parse({
+      harness: "codex",
+      model: "gpt-5-codex",
+      workspace: "worktree",
+      cwd: "/tmp/repo",
+      requestId: "req-create-1",
+    });
+    assert.equal(createReq.workspace, "worktree");
+
+    assert.equal(
+      createSessionRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "worktree",
+        cwd: "/tmp/repo",
+        prompt: "not-allowed-on-create",
+      }).success,
+      false,
+    );
+
+    const createdRes = createSessionResponseSchema.parse({
+      session: {
+        sessionId: "ses_c1",
+        nodeId: "node-a",
+        lifecycle: "open",
+        summaryStatus: "created",
+        executionTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "worktree",
+          requestedCwd: "/tmp/repo",
+          effectiveCwd: "/tmp/wt/ses_c1",
+          worktreePath: "/tmp/wt/ses_c1",
+          baseCommit: "abc123",
+          keepWorktree: false,
+          worktreeRetained: true,
+        },
+        archiveMode: "local_only",
+        nativeContextRecoverable: false,
+        turnCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      },
+      idempotentReplay: false,
+    });
+    assert.equal(createdRes.session.summaryStatus, "created");
+
+    const sendOk = sendTurnRequestSchema.parse({
+      prompt: "continue work",
+      requestId: "req-send-1",
+    });
+    assert.equal(sendOk.prompt, "continue work");
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "switch model",
+        model: "other-model",
+      }).success,
+      false,
+    );
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "switch harness",
+        harness: "opencode",
+      }).success,
+      false,
+    );
+
+    assert.equal(typeof sendTurnResponseSchema.parse, "function");
+
+    const closeParsed = closeRequestSchema.parse({
+      force: true,
+      keepWorktree: true,
+    });
+    assert.equal(closeParsed.force, true);
+    assert.equal(closeParsed.keepWorktree, true);
+
+    const gcReq = gcRequestSchema.parse({ idleWorkerMaxAgeMs: 5000 });
+    assert.equal(gcReq.idleWorkerMaxAgeMs, 5000);
+
+    const gcRes = gcResponseSchema.parse({
+      nodeId: "node-a",
+      observedAt: now,
+      evictedWorkerCount: 1,
+      evictedWorkerPids: [4321],
+      removedWorktreePaths: ["/tmp/wt/ses_old"],
+      retainedWorktreePaths: ["/tmp/wt/ses_dirty"],
+      preservedGitRefs: ["refs/star/sessions/ses_old"],
+    });
+    assert.equal(gcRes.evictedWorkerCount, 1);
   });
 });

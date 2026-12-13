@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
+import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
 
 import type {
   AgentSession,
   CloseReceipt,
+  CloseRequest,
+  CreateSessionRequest,
+  CreateSessionResponse,
   DaemonDiagnostics,
   DoctorResponse,
+  GcRequest,
+  GcResponse,
   InterruptResponse,
   InvokeRequest,
   InvokeResponse,
@@ -13,6 +19,8 @@ import type {
   ObservedTarget,
   QuotaResponse,
   RawCatalog,
+  SendTurnRequest,
+  SendTurnResponse,
   SessionDetailResponse,
   SessionLedgerResponse,
   SessionListQuery,
@@ -32,7 +40,18 @@ import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
 import { probeCatalog, probeSingleHarness } from "../adapters/probe.ts";
 import type { HarnessAdapter, HarnessStreamEvent } from "../adapters/types.ts";
-import { StarStorage } from "../storage/sqlite.ts";
+import {
+  resolveArchiveConfig,
+  type ResolvedArchiveConfig,
+} from "../shared/env.ts";
+import { resolveStarPaths } from "../shared/paths.ts";
+import { isWorkerProcessOrGroupAlive, StarStorage } from "../storage/sqlite.ts";
+import {
+  inspectWorkspaceLiveState,
+  prepareWorkspace,
+  reclaimOrphanWorktrees,
+  reclaimWorktreeIfSafe,
+} from "../worktree/manager.ts";
 import {
   resolveExistingDirectory,
   resolveMainRepoRoot,
@@ -56,9 +75,76 @@ export type InvokeOutcome =
     }
   | { readonly ok: false; readonly error: CoordinatorHttpError };
 
+export type CreateOutcome =
+  | {
+      readonly ok: true;
+      readonly status: 200 | 201;
+      readonly body: CreateSessionResponse;
+    }
+  | { readonly ok: false; readonly error: CoordinatorHttpError };
+
+export type SendOutcome =
+  | {
+      readonly ok: true;
+      readonly status: 200 | 201;
+      readonly body: SendTurnResponse;
+    }
+  | { readonly ok: false; readonly error: CoordinatorHttpError };
+
 export type CloseOutcome =
   | { readonly ok: true; readonly body: CloseReceipt }
   | { readonly ok: false; readonly error: CoordinatorHttpError };
+
+async function terminateProcessGroupWithConfirmation(
+  pid: number | undefined,
+  pgid: number | undefined,
+): Promise<boolean> {
+  if (pid === undefined || pid <= 0 || pid === process.pid) {
+    return false;
+  }
+  if (
+    process.platform !== "win32" &&
+    (pgid === undefined || pgid <= 0 || pgid === process.pid)
+  ) {
+    return false;
+  }
+
+  const sendSignal = (sig: NodeJS.Signals) => {
+    if (process.platform !== "win32" && pgid !== undefined && pgid > 0) {
+      try {
+        process.kill(-pgid, sig);
+      } catch {
+        // Group may already be gone.
+      }
+    }
+    try {
+      process.kill(pid, sig);
+    } catch {
+      // Process may already be gone.
+    }
+  };
+
+  const waitUntilExited = async (timeoutMs: number): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isWorkerProcessOrGroupAlive(pid, pgid)) {
+        return true;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return !isWorkerProcessOrGroupAlive(pid, pgid);
+  };
+
+  if (!isWorkerProcessOrGroupAlive(pid, pgid)) {
+    return true;
+  }
+  sendSignal("SIGTERM");
+  if (await waitUntilExited(600)) {
+    return true;
+  }
+  sendSignal("SIGKILL");
+  return waitUntilExited(800);
+}
 
 type MilestoneListener = (event: MilestoneEvent) => void;
 
@@ -107,6 +193,8 @@ function summarizeTranscriptItem(item: {
 export class DaemonCoordinator {
   readonly #storage: StarStorage;
   readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
+  readonly #worktreesDir: string;
+  readonly #defaultIdleWorkerMaxAgeMs: number;
   readonly #pool: StdioWorkerPool;
   readonly #adapters = new Map<string, HarnessAdapter>();
   readonly #startedAt: string;
@@ -121,8 +209,13 @@ export class DaemonCoordinator {
   readonly #turnWaiters = new Map<string, Set<() => void>>();
   readonly #pendingInterruptTurnIds = new Set<string>();
   readonly #inflightTurnPromises = new Set<Promise<void>>();
+  readonly #inflightTurnPromiseByTurnId = new Map<string, Promise<void>>();
+  readonly #sessionLocks = new Map<string, Promise<void>>();
+  readonly #closingSessionIds = new Set<string>();
+  readonly #creatingSessionIds = new Set<string>();
 
   #cachedCatalog: RawCatalog | undefined;
+  #shuttingDown = false;
 
   constructor(options: {
     readonly storage: StarStorage;
@@ -131,6 +224,16 @@ export class DaemonCoordinator {
   }) {
     this.#storage = options.storage;
     this.#daemonEnv = options.daemonEnv;
+    this.#worktreesDir = resolveStarPaths(
+      options.daemonEnv,
+      homedir(),
+    ).worktreesDir;
+    const rawTtl = Number.parseInt(
+      options.daemonEnv.STAR_IDLE_WORKER_TTL_MS ?? "",
+      10,
+    );
+    this.#defaultIdleWorkerMaxAgeMs =
+      Number.isFinite(rawTtl) && rawTtl >= 0 ? rawTtl : 15 * 60 * 1000;
     this.#startedAt = new Date().toISOString();
     this.#tracingEnabled =
       options.daemonEnv.STAR_TRACE === "1" ||
@@ -161,6 +264,10 @@ export class DaemonCoordinator {
 
   get nodeId(): string {
     return this.#storage.nodeId;
+  }
+
+  getArchiveConfig(): ResolvedArchiveConfig {
+    return resolveArchiveConfig(this.#daemonEnv);
   }
 
   get activeLogSubscribersCount(): number {
@@ -239,6 +346,7 @@ export class DaemonCoordinator {
     });
     const storageStats = this.#storage.getStorageAndOutboxStats();
     const poolStats = this.#pool.stats;
+    const archive = this.getArchiveConfig();
 
     return {
       nodeId: this.#storage.nodeId,
@@ -256,7 +364,13 @@ export class DaemonCoordinator {
       },
       phaseTimingsMs: { ...this.#phaseTimingsMs },
       storage: storageStats.storage,
-      outbox: storageStats.outbox,
+      outbox: {
+        ...storageStats.outbox,
+        ...(archive.ok && archive.archiveMode === "hub"
+          ? { configuredHubUrl: archive.archiveHubUrl }
+          : {}),
+        ...(!archive.ok ? { lastSyncError: archive.message } : {}),
+      },
       harnesses: [...catalog.harnesses],
       transcriptGapsCount: storageStats.transcriptGapsCount,
     };
@@ -298,21 +412,636 @@ export class DaemonCoordinator {
     };
   }
 
-  async invoke(input: InvokeRequest): Promise<InvokeOutcome> {
-    const start = performance.now();
-    if (input.workspace !== "inherit") {
+  async #withSessionLock<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.#sessionLocks.get(sessionId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.#sessionLocks.set(sessionId, chained);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#sessionLocks.get(sessionId) === chained) {
+        this.#sessionLocks.delete(sessionId);
+      }
+    }
+  }
+
+  async #validateTargetForDirectory(options: {
+    readonly harness: string;
+    readonly model: string;
+    readonly effort?: string | undefined;
+    readonly cwd: string;
+  }): Promise<
+    | { readonly ok: true }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    const probeOutcome = await probeSingleHarness({
+      harness: options.harness,
+      cwd: options.cwd,
+      daemonEnv: this.#daemonEnv,
+      adapters: this.#adapters,
+    });
+    if (probeOutcome === undefined) {
       return {
         ok: false,
         error: {
           status: 422,
           body: {
-            code: "UNSUPPORTED_WORKSPACE_MODE",
-            message: `Workspace mode '${input.workspace}' is not supported in this milestone; use 'inherit'.`,
+            code: "HARNESS_NOT_FOUND",
+            message: `Unknown harness '${options.harness}'.`,
+          },
+        },
+      };
+    }
+    const { health } = probeOutcome;
+    if (health.status !== "ready") {
+      const code =
+        health.status === "not_found"
+          ? "HARNESS_NOT_FOUND"
+          : health.status === "spawn_failed"
+            ? "HARNESS_SPAWN_FAILED"
+            : health.status === "auth_failed"
+              ? "HARNESS_AUTH_FAILED"
+              : "HARNESS_PROTOCOL_ERROR";
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code,
+            message:
+              health.message ??
+              `Harness '${options.harness}' is not ready (status: ${health.status}).`,
           },
         },
       };
     }
 
+    const modelEntry = probeOutcome.models.find(
+      (m) =>
+        m.harness === options.harness && m.model === options.model && m.enabled,
+    );
+    if (modelEntry === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "MODEL_NOT_FOUND",
+            message: `Model '${options.model}' is not available on harness '${options.harness}'.`,
+          },
+        },
+      };
+    }
+
+    if (
+      options.effort !== undefined &&
+      !modelEntry.supportedEfforts.includes(options.effort)
+    ) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "EFFORT_UNSUPPORTED",
+            message: `Effort '${options.effort}' is not supported for '${options.model}' on '${options.harness}'.`,
+          },
+        },
+      };
+    }
+
+    return { ok: true };
+  }
+
+  #shuttingDownError(): CoordinatorHttpError {
+    return {
+      status: 409,
+      body: {
+        code: "DAEMON_SHUTTING_DOWN",
+        message: "Daemon is shutting down and not accepting new work.",
+      },
+    };
+  }
+
+  async createSession(input: CreateSessionRequest): Promise<CreateOutcome> {
+    if (this.#shuttingDown) {
+      return { ok: false, error: this.#shuttingDownError() };
+    }
+    const effectiveCwd = resolveExistingDirectory(input.cwd);
+    if (effectiveCwd === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "INVALID_CWD",
+            message: `Working directory does not exist or is not a directory: ${input.cwd}`,
+          },
+        },
+      };
+    }
+
+    const requestHash = sha256Json({
+      operation: "create",
+      harness: input.harness,
+      model: input.model,
+      effort: input.effort ?? null,
+      workspace: input.workspace,
+      cwd: effectiveCwd,
+    });
+
+    if (input.requestId !== undefined) {
+      const earlyCheck = this.#storage.lookupCreateIfRecorded(
+        input.requestId,
+        requestHash,
+      );
+      if (earlyCheck !== undefined) {
+        if (earlyCheck.kind === "replay") {
+          return {
+            ok: true,
+            status: 200,
+            body: {
+              session: earlyCheck.session,
+              idempotentReplay: true,
+            },
+          };
+        }
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "IDEMPOTENCY_CONFLICT",
+              message:
+                "A different request was already accepted with the same requestId.",
+              existingSessionId: earlyCheck.existingSessionId,
+              ...(earlyCheck.existingTurnId !== undefined
+                ? { existingTurnId: earlyCheck.existingTurnId }
+                : {}),
+            },
+          },
+        };
+      }
+    }
+
+    const archiveConfig = this.getArchiveConfig();
+    if (!archiveConfig.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: archiveConfig.code,
+            message: archiveConfig.message,
+          },
+        },
+      };
+    }
+
+    const validTarget = await this.#validateTargetForDirectory({
+      harness: input.harness,
+      model: input.model,
+      effort: input.effort,
+      cwd: effectiveCwd,
+    });
+    if (!validTarget.ok) {
+      return validTarget;
+    }
+
+    const disk = this.#storage.checkDiskCapacity();
+    if (disk.capacityBlocked && disk.availableDiskBytes !== undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 507,
+          body: {
+            code: "INSUFFICIENT_STORAGE",
+            message: `Insufficient free disk space (${String(disk.availableDiskBytes)} bytes available).`,
+          },
+        },
+      };
+    }
+
+    const sessionId = this.#storage.allocateSessionId();
+    this.#creatingSessionIds.add(sessionId);
+    try {
+      const prepared = await prepareWorkspace({
+        mode: input.workspace,
+        requestedCwd: input.cwd,
+        sessionId,
+        worktreesDir: this.#worktreesDir,
+      });
+      if (!prepared.ok) {
+        return {
+          ok: false,
+          error: {
+            status: 422,
+            body: {
+              code: prepared.code,
+              message: prepared.message,
+            },
+          },
+        };
+      }
+
+      if (this.#shuttingDown) {
+        if (prepared.workspace.mode === "worktree") {
+          await reclaimWorktreeIfSafe({
+            sessionId,
+            workspace: prepared.workspace,
+            forceKeepWorktree: false,
+            worktreesDir: this.#worktreesDir,
+          });
+        }
+        return { ok: false, error: this.#shuttingDownError() };
+      }
+
+      const effortSelection =
+        input.effort !== undefined
+          ? ("explicit" as const)
+          : ("harness_default" as const);
+      const accepted = this.#storage.acceptCreate({
+        sessionId,
+        ...(input.requestId !== undefined
+          ? { requestId: input.requestId }
+          : {}),
+        requestHash,
+        requestedTarget: {
+          harness: input.harness,
+          model: input.model,
+          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        },
+        effortSelection,
+        workspace: prepared.workspace,
+        archiveMode: archiveConfig.archiveMode,
+        ...(archiveConfig.archiveMode === "hub"
+          ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+          : {}),
+      });
+
+      if (accepted.kind !== "accepted") {
+        if (prepared.workspace.mode === "worktree") {
+          await reclaimWorktreeIfSafe({
+            sessionId,
+            workspace: prepared.workspace,
+            forceKeepWorktree: false,
+            worktreesDir: this.#worktreesDir,
+          });
+        }
+        if (accepted.kind === "insufficient_disk") {
+          return {
+            ok: false,
+            error: {
+              status: 507,
+              body: {
+                code: "INSUFFICIENT_STORAGE",
+                message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
+              },
+            },
+          };
+        }
+        if (accepted.kind === "conflict") {
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              body: {
+                code: "IDEMPOTENCY_CONFLICT",
+                message:
+                  "A different request was already accepted with the same requestId.",
+                existingSessionId: accepted.existingSessionId,
+                ...(accepted.existingTurnId !== undefined
+                  ? { existingTurnId: accepted.existingTurnId }
+                  : {}),
+              },
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            session: accepted.session,
+            idempotentReplay: true,
+          },
+        };
+      }
+
+      const initialMilestones = this.#storage.getMilestones(
+        accepted.session.sessionId,
+        {},
+      );
+      for (const milestone of initialMilestones) {
+        this.#emitMilestone(milestone);
+      }
+
+      return {
+        ok: true,
+        status: 201,
+        body: {
+          session: accepted.session,
+          idempotentReplay: false,
+        },
+      };
+    } finally {
+      this.#creatingSessionIds.delete(sessionId);
+    }
+  }
+
+  async sendTurn(
+    sessionId: string,
+    input: SendTurnRequest,
+  ): Promise<SendOutcome> {
+    if (this.#shuttingDown) {
+      return { ok: false, error: this.#shuttingDownError() };
+    }
+    return this.#withSessionLock(sessionId, async () => {
+      if (this.#shuttingDown) {
+        return { ok: false, error: this.#shuttingDownError() };
+      }
+      const requestHash = sha256Json({
+        operation: "send",
+        sessionId,
+        prompt: input.prompt,
+      });
+
+      if (input.requestId !== undefined) {
+        const earlyCheck = this.#storage.lookupSendIfRecorded(
+          sessionId,
+          input.requestId,
+          requestHash,
+        );
+        if (earlyCheck !== undefined) {
+          if (earlyCheck.kind === "replay") {
+            return {
+              ok: true,
+              status: 200,
+              body: {
+                session: earlyCheck.session,
+                turn: earlyCheck.turn,
+                idempotentReplay: true,
+              },
+            };
+          }
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              body: {
+                code: "IDEMPOTENCY_CONFLICT",
+                message:
+                  "A different request was already accepted with the same requestId.",
+                existingSessionId: earlyCheck.existingSessionId,
+                ...(earlyCheck.existingTurnId !== undefined
+                  ? { existingTurnId: earlyCheck.existingTurnId }
+                  : {}),
+              },
+            },
+          };
+        }
+      }
+
+      const existing = this.#storage.getSession(sessionId);
+      if (existing === undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 404,
+            body: {
+              code: "SESSION_NOT_FOUND",
+              message: `Session '${sessionId}' not found.`,
+            },
+          },
+        };
+      }
+      if (existing.lifecycle !== "open") {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "SESSION_CLOSED",
+              message: `Session '${sessionId}' is already '${existing.lifecycle}'.`,
+              existingSessionId: sessionId,
+            },
+          },
+        };
+      }
+
+      const activeTurn = this.#storage.getActiveTurnForSession(sessionId);
+      if (activeTurn !== undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "ACTIVE_TURN_RUNNING",
+              message: `Session '${sessionId}' already has active turn '${activeTurn.turnId}' (${activeTurn.status}).`,
+              existingSessionId: sessionId,
+              existingTurnId: activeTurn.turnId,
+            },
+          },
+        };
+      }
+
+      const existingCwd = resolveExistingDirectory(
+        existing.workspace.effectiveCwd,
+      );
+      if (existingCwd === undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 422,
+            body: {
+              code: "WORKSPACE_UNAVAILABLE",
+              message: `Session '${sessionId}' workspace directory does not exist: ${existing.workspace.effectiveCwd}`,
+            },
+          },
+        };
+      }
+
+      if (existing.turnCount === 0) {
+        // First turn validates strictly against the target fixed at `create`.
+        const archiveConfig = this.getArchiveConfig();
+        if (!archiveConfig.ok) {
+          return {
+            ok: false,
+            error: {
+              status: 422,
+              body: {
+                code: archiveConfig.code,
+                message: archiveConfig.message,
+              },
+            },
+          };
+        }
+
+        const validTarget = await this.#validateTargetForDirectory({
+          harness: existing.executionTarget.harness,
+          model: existing.executionTarget.model,
+          effort: existing.executionTarget.effort,
+          cwd: existingCwd,
+        });
+        if (!validTarget.ok) {
+          return validTarget;
+        }
+      } else if (
+        !existing.nativeContextRecoverable ||
+        existing.observedTarget?.nativeSessionId === undefined
+      ) {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "CONTEXT_UNRECOVERABLE",
+              message: `Session '${sessionId}' has no recoverable native harness context after prior failure.`,
+              existingSessionId: sessionId,
+            },
+          },
+        };
+      }
+
+      if (this.#shuttingDown) {
+        return { ok: false, error: this.#shuttingDownError() };
+      }
+
+      const accepted = this.#storage.acceptSend({
+        sessionId,
+        ...(input.requestId !== undefined
+          ? { requestId: input.requestId }
+          : {}),
+        requestHash,
+        prompt: input.prompt,
+      });
+
+      if (accepted.kind === "not_found") {
+        return {
+          ok: false,
+          error: {
+            status: 404,
+            body: {
+              code: "SESSION_NOT_FOUND",
+              message: `Session '${sessionId}' not found.`,
+            },
+          },
+        };
+      }
+      if (accepted.kind === "closed") {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "SESSION_CLOSED",
+              message: `Session '${sessionId}' is already '${accepted.lifecycle}'.`,
+              existingSessionId: sessionId,
+            },
+          },
+        };
+      }
+      if (accepted.kind === "active_turn") {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "ACTIVE_TURN_RUNNING",
+              message: `Session '${sessionId}' already has active turn '${accepted.turnId}' (${accepted.status}).`,
+              existingSessionId: sessionId,
+              existingTurnId: accepted.turnId,
+            },
+          },
+        };
+      }
+      if (accepted.kind === "context_unrecoverable") {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "CONTEXT_UNRECOVERABLE",
+              message: `Session '${sessionId}' has no recoverable native harness context after prior failure.`,
+              existingSessionId: sessionId,
+            },
+          },
+        };
+      }
+      if (accepted.kind === "insufficient_disk") {
+        return {
+          ok: false,
+          error: {
+            status: 507,
+            body: {
+              code: "INSUFFICIENT_STORAGE",
+              message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
+            },
+          },
+        };
+      }
+      if (accepted.kind === "conflict") {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "IDEMPOTENCY_CONFLICT",
+              message:
+                "A different request was already accepted with the same requestId.",
+              existingSessionId: accepted.existingSessionId,
+              ...(accepted.existingTurnId !== undefined
+                ? { existingTurnId: accepted.existingTurnId }
+                : {}),
+            },
+          },
+        };
+      }
+      if (accepted.kind === "replay") {
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            session: accepted.session,
+            turn: accepted.turn,
+            idempotentReplay: true,
+          },
+        };
+      }
+
+      const recentMilestones = this.#storage.getMilestones(sessionId, {});
+      for (const milestone of recentMilestones) {
+        if (milestone.turnId === accepted.turn.turnId) {
+          this.#emitMilestone(milestone);
+        }
+      }
+
+      this.#dispatchTurnAsync(accepted.session, accepted.turn, input.prompt);
+
+      return {
+        ok: true,
+        status: 201,
+        body: {
+          session: accepted.session,
+          turn: accepted.turn,
+          idempotentReplay: false,
+        },
+      };
+    });
+  }
+
+  async invoke(input: InvokeRequest): Promise<InvokeOutcome> {
+    if (this.#shuttingDown) {
+      return { ok: false, error: this.#shuttingDownError() };
+    }
+    const start = performance.now();
     const effectiveCwd = resolveExistingDirectory(input.cwd);
     if (effectiveCwd === undefined) {
       return {
@@ -336,16 +1065,6 @@ export class DaemonCoordinator {
       cwd: effectiveCwd,
       prompt: input.prompt,
     });
-
-    const repoRoot = await resolveMainRepoRoot(effectiveCwd);
-    const workspace = {
-      mode: "inherit" as const,
-      requestedCwd: input.cwd,
-      effectiveCwd,
-      ...(repoRoot !== undefined ? { repoRoot } : {}),
-      keepWorktree: false,
-      worktreeRetained: false,
-    };
 
     const effortSelection =
       input.effort !== undefined
@@ -388,162 +1107,181 @@ export class DaemonCoordinator {
       }
     }
 
+    const archiveConfig = this.getArchiveConfig();
+    if (!archiveConfig.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: archiveConfig.code,
+            message: archiveConfig.message,
+          },
+        },
+      };
+    }
+
     // Validate execution target strictly for the requested harness without fallback or downgrade.
-    const probeOutcome = await probeSingleHarness({
+
+    const validTarget = await this.#validateTargetForDirectory({
       harness: input.harness,
+      model: input.model,
+      effort: input.effort,
       cwd: effectiveCwd,
-      daemonEnv: this.#daemonEnv,
-      adapters: this.#adapters,
     });
-    if (probeOutcome === undefined) {
-      return {
-        ok: false,
-        error: {
-          status: 422,
-          body: {
-            code: "HARNESS_NOT_FOUND",
-            message: `Unknown harness '${input.harness}'.`,
-          },
-        },
-      };
-    }
-    const { health } = probeOutcome;
-    if (health.status !== "ready") {
-      const code =
-        health.status === "not_found"
-          ? "HARNESS_NOT_FOUND"
-          : health.status === "spawn_failed"
-            ? "HARNESS_SPAWN_FAILED"
-            : health.status === "auth_failed"
-              ? "HARNESS_AUTH_FAILED"
-              : "HARNESS_PROTOCOL_ERROR";
-      return {
-        ok: false,
-        error: {
-          status: 422,
-          body: {
-            code,
-            message:
-              health.message ??
-              `Harness '${input.harness}' is not ready (status: ${health.status}).`,
-          },
-        },
-      };
+    if (!validTarget.ok) {
+      return validTarget;
     }
 
-    const modelEntry = probeOutcome.models.find(
-      (m) =>
-        m.harness === input.harness && m.model === input.model && m.enabled,
-    );
-    if (modelEntry === undefined) {
-      return {
-        ok: false,
-        error: {
-          status: 422,
-          body: {
-            code: "MODEL_NOT_FOUND",
-            message: `Model '${input.model}' is not available on harness '${input.harness}'.`,
-          },
-        },
-      };
-    }
-
-    if (
-      input.effort !== undefined &&
-      !modelEntry.supportedEfforts.includes(input.effort)
-    ) {
-      return {
-        ok: false,
-        error: {
-          status: 422,
-          body: {
-            code: "EFFORT_UNSUPPORTED",
-            message: `Effort '${input.effort}' is not supported for '${input.model}' on '${input.harness}'.`,
-          },
-        },
-      };
-    }
-
-    const accepted = this.#storage.acceptInvoke({
-      ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
-      requestHash,
-      requestedTarget: {
-        harness: input.harness,
-        model: input.model,
-        ...(input.effort !== undefined ? { effort: input.effort } : {}),
-      },
-      effortSelection,
-      workspace,
-      prompt: input.prompt,
-      archiveMode: "local_only",
-    });
-
-    this.#phaseTimingsMs.lastInvokeAcceptMs = Number(
-      (performance.now() - start).toFixed(2),
-    );
-    this.#recordTrace("invoke_accept", accepted.kind);
-
-    if (accepted.kind === "insufficient_disk") {
+    const disk = this.#storage.checkDiskCapacity();
+    if (disk.capacityBlocked && disk.availableDiskBytes !== undefined) {
       return {
         ok: false,
         error: {
           status: 507,
           body: {
             code: "INSUFFICIENT_STORAGE",
-            message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
+            message: `Insufficient free disk space (${String(disk.availableDiskBytes)} bytes available).`,
           },
         },
       };
     }
-    if (accepted.kind === "conflict") {
-      return {
-        ok: false,
-        error: {
-          status: 409,
+
+    const sessionId = this.#storage.allocateSessionId();
+    this.#creatingSessionIds.add(sessionId);
+    try {
+      const prepared = await prepareWorkspace({
+        mode: input.workspace,
+        requestedCwd: input.cwd,
+        sessionId,
+        worktreesDir: this.#worktreesDir,
+      });
+      if (!prepared.ok) {
+        return {
+          ok: false,
+          error: {
+            status: 422,
+            body: {
+              code: prepared.code,
+              message: prepared.message,
+            },
+          },
+        };
+      }
+
+      if (this.#shuttingDown) {
+        if (prepared.workspace.mode === "worktree") {
+          await reclaimWorktreeIfSafe({
+            sessionId,
+            workspace: prepared.workspace,
+            forceKeepWorktree: false,
+            worktreesDir: this.#worktreesDir,
+          });
+        }
+        return { ok: false, error: this.#shuttingDownError() };
+      }
+
+      const accepted = this.#storage.acceptInvoke({
+        sessionId,
+        ...(input.requestId !== undefined
+          ? { requestId: input.requestId }
+          : {}),
+        requestHash,
+        requestedTarget: {
+          harness: input.harness,
+          model: input.model,
+          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        },
+        effortSelection,
+        workspace: prepared.workspace,
+        prompt: input.prompt,
+        archiveMode: archiveConfig.archiveMode,
+        ...(archiveConfig.archiveMode === "hub"
+          ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+          : {}),
+      });
+
+      this.#phaseTimingsMs.lastInvokeAcceptMs = Number(
+        (performance.now() - start).toFixed(2),
+      );
+      this.#recordTrace("invoke_accept", accepted.kind);
+
+      if (
+        accepted.kind !== "accepted" &&
+        prepared.workspace.mode === "worktree"
+      ) {
+        await reclaimWorktreeIfSafe({
+          sessionId,
+          workspace: prepared.workspace,
+          forceKeepWorktree: false,
+          worktreesDir: this.#worktreesDir,
+        });
+      }
+
+      if (accepted.kind === "insufficient_disk") {
+        return {
+          ok: false,
+          error: {
+            status: 507,
+            body: {
+              code: "INSUFFICIENT_STORAGE",
+              message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
+            },
+          },
+        };
+      }
+      if (accepted.kind === "conflict") {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "IDEMPOTENCY_CONFLICT",
+              message:
+                "A different request was already accepted with the same requestId.",
+              existingSessionId: accepted.existingSessionId,
+              ...(accepted.existingTurnId !== undefined
+                ? { existingTurnId: accepted.existingTurnId }
+                : {}),
+            },
+          },
+        };
+      }
+      if (accepted.kind === "replay") {
+        return {
+          ok: true,
+          status: 200,
           body: {
-            code: "IDEMPOTENCY_CONFLICT",
-            message:
-              "A different request was already accepted with the same requestId.",
-            existingSessionId: accepted.existingSessionId,
-            ...(accepted.existingTurnId !== undefined
-              ? { existingTurnId: accepted.existingTurnId }
-              : {}),
+            session: accepted.session,
+            turn: accepted.turn,
+            idempotentReplay: true,
           },
-        },
-      };
-    }
-    if (accepted.kind === "replay") {
+        };
+      }
+
+      const initialMilestones = this.#storage.getMilestones(
+        accepted.session.sessionId,
+        {},
+      );
+      for (const milestone of initialMilestones) {
+        this.#emitMilestone(milestone);
+      }
+
+      // Dispatch asynchronously so HTTP 201 returns immediately with durable IDs.
+      this.#dispatchTurnAsync(accepted.session, accepted.turn, input.prompt);
+
       return {
         ok: true,
-        status: 200,
+        status: 201,
         body: {
           session: accepted.session,
           turn: accepted.turn,
-          idempotentReplay: true,
+          idempotentReplay: false,
         },
       };
+    } finally {
+      this.#creatingSessionIds.delete(sessionId);
     }
-
-    const initialMilestones = this.#storage.getMilestones(
-      accepted.session.sessionId,
-      {},
-    );
-    for (const milestone of initialMilestones) {
-      this.#emitMilestone(milestone);
-    }
-
-    // Dispatch asynchronously so HTTP 201 returns immediately with durable IDs.
-    this.#dispatchTurnAsync(accepted.session, accepted.turn, input.prompt);
-
-    return {
-      ok: true,
-      status: 201,
-      body: {
-        session: accepted.session,
-        turn: accepted.turn,
-        idempotentReplay: false,
-      },
-    };
   }
 
   #dispatchTurnAsync(session: AgentSession, turn: Turn, prompt: string): void {
@@ -631,7 +1369,7 @@ export class DaemonCoordinator {
           }
         },
       )
-      .then((outcome) => {
+      .then(async (outcome) => {
         this.#pendingInterruptTurnIds.delete(turn.turnId);
         const settled = this.#storage.settleTurn({
           turnId: turn.turnId,
@@ -648,6 +1386,13 @@ export class DaemonCoordinator {
             ? { hasTranscriptGap: outcome.hasTranscriptGap }
             : {}),
         });
+        if (
+          session.workspace.mode === "worktree" ||
+          (session.workspace.mode === "inherit" &&
+            session.workspace.repoRoot !== undefined)
+        ) {
+          await this.#refreshWorkspaceLive(session);
+        }
         this.#phaseTimingsMs.lastTurnExecutionMs = Number(
           (performance.now() - turnStart).toFixed(2),
         );
@@ -674,8 +1419,10 @@ export class DaemonCoordinator {
       })
       .finally(() => {
         this.#inflightTurnPromises.delete(promise);
+        this.#inflightTurnPromiseByTurnId.delete(turn.turnId);
       });
     this.#inflightTurnPromises.add(promise);
+    this.#inflightTurnPromiseByTurnId.set(turn.turnId, promise);
   }
 
   #handleHarnessEvent(
@@ -1119,6 +1866,50 @@ export class DaemonCoordinator {
     };
   }
 
+  #shouldRefreshWorkspaceLive(session: AgentSession): boolean {
+    if (session.workspace.mode === "worktree") {
+      return session.workspace.worktreeRetained;
+    }
+    return (
+      session.lifecycle === "open" && session.workspace.repoRoot !== undefined
+    );
+  }
+
+  async #refreshWorkspaceLive(session: AgentSession): Promise<void> {
+    const live = await inspectWorkspaceLiveState(session.workspace);
+    this.#storage.updateSessionWorkspace(session.sessionId, {
+      ...(live.headCommit !== undefined ? { headCommit: live.headCommit } : {}),
+      dirty: live.dirty ?? null,
+      worktreeRetained: live.worktreeRetained,
+    });
+  }
+
+  async getSessionDetailLive(
+    sessionId: string,
+  ): Promise<SessionDetailResponse | undefined> {
+    const existing = this.#storage.getSessionDetail(sessionId);
+    if (existing === undefined) {
+      return undefined;
+    }
+    if (this.#shouldRefreshWorkspaceLive(existing.session)) {
+      await this.#refreshWorkspaceLive(existing.session);
+    }
+    return this.getSessionDetail(sessionId);
+  }
+
+  async getTurnDetailLive(
+    turnId: string,
+  ): Promise<TurnDetailResponse | undefined> {
+    const existing = this.#storage.getTurnDetail(turnId);
+    if (existing === undefined) {
+      return undefined;
+    }
+    if (this.#shouldRefreshWorkspaceLive(existing.session)) {
+      await this.#refreshWorkspaceLive(existing.session);
+    }
+    return this.getTurnDetail(turnId);
+  }
+
   async waitForTurns(
     input: WaitRequest,
     signal?: AbortSignal,
@@ -1127,15 +1918,22 @@ export class DaemonCoordinator {
     | { readonly ok: false; readonly error: CoordinatorHttpError }
   > {
     const resolvedTurnIds: string[] = [];
+    const seen = new Set<string>();
+    const addResolved = (turnId: string) => {
+      if (!seen.has(turnId)) {
+        seen.add(turnId);
+        resolvedTurnIds.push(turnId);
+      }
+    };
     for (const target of input.targets) {
       const directTurn = this.#storage.getTurn(target);
       if (directTurn !== undefined) {
-        resolvedTurnIds.push(directTurn.turnId);
+        addResolved(directTurn.turnId);
         continue;
       }
       const sessionDetail = this.#storage.getSessionDetail(target);
       if (sessionDetail?.latestTurn !== undefined) {
-        resolvedTurnIds.push(sessionDetail.latestTurn.turnId);
+        addResolved(sessionDetail.latestTurn.turnId);
         continue;
       }
       return {
@@ -1179,8 +1977,15 @@ export class DaemonCoordinator {
       };
     };
 
+    const shouldReturnImmediately = (
+      state: WaitResponse & { readonly hasPendingRunning: boolean },
+    ): boolean =>
+      state.satisfied ||
+      !state.hasPendingRunning ||
+      (!state.satisfied && state.unknownTurnIds.length > 0);
+
     const initial = evaluate();
-    if (initial.satisfied || !initial.hasPendingRunning) {
+    if (shouldReturnImmediately(initial)) {
       return {
         ok: true,
         body: {
@@ -1211,7 +2016,7 @@ export class DaemonCoordinator {
 
       const check = () => {
         const state = evaluate();
-        if (state.satisfied || !state.hasPendingRunning) {
+        if (shouldReturnImmediately(state)) {
           finish();
         }
       };
@@ -1251,6 +2056,48 @@ export class DaemonCoordinator {
     };
   }
 
+  async interruptByTarget(
+    targetId: string,
+  ): Promise<
+    | { readonly ok: true; readonly body: InterruptResponse }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    const directTurn = this.#storage.getTurn(targetId);
+    if (directTurn !== undefined) {
+      return this.interruptTurn(directTurn.turnId);
+    }
+    const session = this.#storage.getSession(targetId);
+    if (session === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TURN_OR_SESSION_NOT_FOUND",
+            message: `No turn or session found for '${targetId}'.`,
+          },
+        },
+      };
+    }
+    const activeTurn = this.#storage.getActiveTurnForSession(session.sessionId);
+    const pinnedTurn =
+      activeTurn ?? this.#storage.getLatestTurnForSession(session.sessionId);
+    if (pinnedTurn === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          body: {
+            code: "NO_ACTIVE_TURN",
+            message: `Session '${session.sessionId}' has no turns to interrupt.`,
+            existingSessionId: session.sessionId,
+          },
+        },
+      };
+    }
+    return this.interruptTurn(pinnedTurn.turnId);
+  }
+
   async interruptTurn(
     turnId: string,
   ): Promise<
@@ -1267,6 +2114,17 @@ export class DaemonCoordinator {
             code: "TURN_NOT_FOUND",
             message: `Turn '${turnId}' not found.`,
           },
+        },
+      };
+    }
+
+    if (isTerminalTurnStatus(before.status) || before.status === "unknown") {
+      return {
+        ok: true,
+        body: {
+          turnId: before.turnId,
+          sessionId: before.sessionId,
+          status: before.status,
         },
       };
     }
@@ -1330,51 +2188,353 @@ export class DaemonCoordinator {
     };
   }
 
-  async closeSession(sessionId: string): Promise<CloseOutcome> {
-    const result = this.#storage.closeSession(sessionId);
-    if (result.kind === "not_found") {
-      return {
-        ok: false,
-        error: {
-          status: 404,
-          body: {
-            code: "SESSION_NOT_FOUND",
-            message: `Session '${sessionId}' not found.`,
-          },
-        },
-      };
+  async #releaseSessionResources(session: AgentSession): Promise<void> {
+    const adapter = this.#adapters.get(session.executionTarget.harness);
+    if (adapter?.closeSession !== undefined) {
+      await adapter.closeSession(session.sessionId);
+    } else {
+      await this.#pool.releaseSession(session.sessionId);
     }
-    if (result.kind === "active_turn") {
-      return {
-        ok: false,
-        error: {
-          status: 409,
+  }
+
+  async closeSession(
+    sessionId: string,
+    options?: CloseRequest,
+  ): Promise<CloseOutcome> {
+    return this.#withSessionLock(sessionId, async () => {
+      this.#closingSessionIds.add(sessionId);
+      try {
+        const existingSession = this.#storage.getSession(sessionId);
+        if (existingSession === undefined) {
+          return {
+            ok: false,
+            error: {
+              status: 404,
+              body: {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${sessionId}' not found.`,
+              },
+            },
+          };
+        }
+
+        if (
+          existingSession.lifecycle !== "open" &&
+          !existingSession.workspace.worktreeRetained
+        ) {
+          return {
+            ok: true,
+            body: {
+              session: existingSession,
+              worktreeRetained: false,
+              ...(existingSession.workspace.preservedGitRef !== undefined
+                ? { preservedGitRef: existingSession.workspace.preservedGitRef }
+                : {}),
+            },
+          };
+        }
+
+        const force = options?.force === true;
+        const keepWorktree =
+          options?.keepWorktree === true ||
+          existingSession.workspace.keepWorktree;
+        let terminatedActiveTurn = false;
+        let settleUnknownTurn = false;
+
+        if (existingSession.lifecycle === "open") {
+          const activeTurn = this.#storage.getActiveTurnForSession(sessionId);
+          if (activeTurn !== undefined) {
+            if (!force) {
+              return {
+                ok: false,
+                error: {
+                  status: 409,
+                  body: {
+                    code: "ACTIVE_TURN_RUNNING",
+                    message: `Session '${sessionId}' has active or unconfirmed turn '${activeTurn.turnId}' (${activeTurn.status}); wait for completion or pass --force.`,
+                    existingSessionId: sessionId,
+                    existingTurnId: activeTurn.turnId,
+                  },
+                },
+              };
+            }
+
+            if (activeTurn.status === "unknown") {
+              const proc = this.#storage.getTurnWorkerProcess(
+                activeTurn.turnId,
+              );
+              const stopped = await terminateProcessGroupWithConfirmation(
+                proc?.pid,
+                proc?.pgid,
+              );
+              if (!stopped) {
+                return {
+                  ok: false,
+                  error: {
+                    status: 409,
+                    body: {
+                      code: "ACTIVE_TURN_UNCONFIRMED",
+                      message: `Cannot confirm stop of unknown turn '${activeTurn.turnId}' for session '${sessionId}'; refusing aborted state and retaining worktree.`,
+                      existingSessionId: sessionId,
+                      existingTurnId: activeTurn.turnId,
+                    },
+                  },
+                };
+              }
+              settleUnknownTurn = true;
+              terminatedActiveTurn = true;
+            } else {
+              await this.interruptTurn(activeTurn.turnId);
+              const inflight = this.#inflightTurnPromiseByTurnId.get(
+                activeTurn.turnId,
+              );
+              if (inflight !== undefined) {
+                await Promise.race([
+                  inflight,
+                  new Promise((resolve) => setTimeout(resolve, 1000)),
+                ]);
+              }
+
+              let afterGentle = this.#storage.getTurn(activeTurn.turnId);
+              if (
+                afterGentle !== undefined &&
+                !isTerminalTurnStatus(afterGentle.status)
+              ) {
+                const worker = this.#pool.findWorkerForActiveTurn(
+                  activeTurn.turnId,
+                );
+                const proc = this.#storage.getTurnWorkerProcess(
+                  activeTurn.turnId,
+                );
+                if (worker !== undefined) {
+                  await worker.client.terminate();
+                }
+                const pid = worker?.client.pid ?? proc?.pid;
+                const pgid = worker?.client.pgid ?? proc?.pgid;
+                const stopped = await terminateProcessGroupWithConfirmation(
+                  pid,
+                  pgid,
+                );
+                const postKillInflight = this.#inflightTurnPromiseByTurnId.get(
+                  activeTurn.turnId,
+                );
+                if (postKillInflight !== undefined) {
+                  await Promise.race([
+                    postKillInflight,
+                    new Promise((resolve) => setTimeout(resolve, 800)),
+                  ]);
+                }
+                afterGentle = this.#storage.getTurn(activeTurn.turnId);
+                if (
+                  (!stopped &&
+                    afterGentle !== undefined &&
+                    !isTerminalTurnStatus(afterGentle.status)) ||
+                  (afterGentle !== undefined &&
+                    !isTerminalTurnStatus(afterGentle.status) &&
+                    !stopped)
+                ) {
+                  return {
+                    ok: false,
+                    error: {
+                      status: 409,
+                      body: {
+                        code: "ACTIVE_TURN_UNCONFIRMED",
+                        message: `Failed to confirm termination of active turn '${activeTurn.turnId}' (${afterGentle.status}); retaining session and worktree.`,
+                        existingSessionId: sessionId,
+                        existingTurnId: activeTurn.turnId,
+                      },
+                    },
+                  };
+                }
+                if (
+                  afterGentle !== undefined &&
+                  !isTerminalTurnStatus(afterGentle.status) &&
+                  stopped
+                ) {
+                  // Force-settle lingering active row when managed worker group is confirmed dead.
+                  const forcedSettled = this.#storage.settleTurn({
+                    turnId: activeTurn.turnId,
+                    status: "lost",
+                    error: {
+                      code: "interrupted",
+                      message: "Active execution terminated by forced close.",
+                    },
+                    nativeContextRecoverable: false,
+                  });
+                  if (forcedSettled.milestone !== undefined) {
+                    this.#emitMilestone(forcedSettled.milestone);
+                  }
+                  this.#notifyTurnWaiters(activeTurn.turnId);
+                  afterGentle = this.#storage.getTurn(activeTurn.turnId);
+                }
+              }
+
+              terminatedActiveTurn = afterGentle?.status !== "completed";
+            }
+          }
+        }
+
+        await this.#releaseSessionResources(existingSession);
+
+        const reclaim = await reclaimWorktreeIfSafe({
+          sessionId,
+          workspace: existingSession.workspace,
+          forceKeepWorktree: keepWorktree,
+          worktreesDir: this.#worktreesDir,
+        });
+
+        const targetLifecycle: "closed" | "aborted" =
+          existingSession.lifecycle !== "open"
+            ? existingSession.lifecycle
+            : terminatedActiveTurn
+              ? "aborted"
+              : "closed";
+
+        const finalized = this.#storage.finalizeCloseSession({
+          sessionId,
+          lifecycle: targetLifecycle,
+          ...(reclaim.headCommit !== undefined
+            ? { headCommit: reclaim.headCommit }
+            : {}),
+          ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
+          keepWorktree,
+          worktreeRetained: reclaim.worktreeRetained,
+          ...(reclaim.preservedGitRef !== undefined
+            ? { preservedGitRef: reclaim.preservedGitRef }
+            : {}),
+          settleUnknownTurn,
+        });
+        if (finalized.kind === "not_found") {
+          return {
+            ok: false,
+            error: {
+              status: 404,
+              body: {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${sessionId}' not found.`,
+              },
+            },
+          };
+        }
+
+        for (const tm of finalized.turnMilestones ?? []) {
+          this.#emitMilestone(tm);
+        }
+        for (const tid of finalized.settledUnknownTurnIds ?? []) {
+          this.#notifyTurnWaiters(tid);
+        }
+        if (finalized.milestone !== undefined) {
+          this.#emitMilestone(finalized.milestone);
+        }
+        return {
+          ok: true,
           body: {
-            code: "ACTIVE_TURN_RUNNING",
-            message: `Session '${sessionId}' has active or unconfirmed turn '${result.turnId}' (${result.status}); wait for completion before closing.`,
-            existingSessionId: sessionId,
-            existingTurnId: result.turnId,
+            session: finalized.session,
+            worktreeRetained: finalized.session.workspace.worktreeRetained,
+            ...(finalized.session.workspace.preservedGitRef !== undefined
+              ? {
+                  preservedGitRef: finalized.session.workspace.preservedGitRef,
+                }
+              : {}),
           },
-        },
-      };
+        };
+      } finally {
+        this.#closingSessionIds.delete(sessionId);
+      }
+    });
+  }
+
+  async runGc(input?: GcRequest): Promise<GcResponse> {
+    const maxIdleMs =
+      input?.idleWorkerMaxAgeMs ?? this.#defaultIdleWorkerMaxAgeMs;
+    const poolResult = await this.#pool.evictIdleWorkers({ maxIdleMs });
+
+    const removedWorktreePaths: string[] = [];
+    const retainedWorktreePaths: string[] = [];
+    const preservedGitRefs: string[] = [];
+
+    const retainedSessions = this.#storage.listSessionsWithRetainedWorktrees();
+    for (const sessionSnapshot of retainedSessions) {
+      await this.#withSessionLock(sessionSnapshot.sessionId, async () => {
+        const session = this.#storage.getSession(sessionSnapshot.sessionId);
+        if (session === undefined) {
+          return;
+        }
+        const wtPath = session.workspace.worktreePath;
+        if (wtPath === undefined) {
+          return;
+        }
+        if (
+          this.#closingSessionIds.has(session.sessionId) ||
+          session.lifecycle === "open" ||
+          this.#storage.getActiveTurnForSession(session.sessionId) !== undefined
+        ) {
+          retainedWorktreePaths.push(wtPath);
+          return;
+        }
+
+        if (
+          session.workspace.keepWorktree ||
+          !session.workspace.worktreeRetained
+        ) {
+          if (session.workspace.worktreeRetained) {
+            retainedWorktreePaths.push(wtPath);
+          }
+          return;
+        }
+
+        await this.#releaseSessionResources(session);
+        const reclaim = await reclaimWorktreeIfSafe({
+          sessionId: session.sessionId,
+          workspace: session.workspace,
+          forceKeepWorktree: false,
+          worktreesDir: this.#worktreesDir,
+        });
+        this.#storage.updateSessionWorkspace(session.sessionId, {
+          ...(reclaim.headCommit !== undefined
+            ? { headCommit: reclaim.headCommit }
+            : {}),
+          dirty: reclaim.dirty ?? null,
+          worktreeRetained: reclaim.worktreeRetained,
+          ...(reclaim.preservedGitRef !== undefined
+            ? { preservedGitRef: reclaim.preservedGitRef }
+            : {}),
+        });
+        if (reclaim.removed) {
+          removedWorktreePaths.push(wtPath);
+        } else if (reclaim.worktreeRetained) {
+          retainedWorktreePaths.push(wtPath);
+        }
+        if (reclaim.preservedGitRef !== undefined) {
+          preservedGitRefs.push(reclaim.preservedGitRef);
+        }
+      });
     }
 
-    this.#emitMilestone(result.milestone);
-    await this.#pool.releaseSession(sessionId);
+    const orphanSweep = await reclaimOrphanWorktrees({
+      worktreesDir: this.#worktreesDir,
+      isTrackedSession: (sessionId) =>
+        this.#creatingSessionIds.has(sessionId) ||
+        this.#closingSessionIds.has(sessionId) ||
+        this.#storage.getSession(sessionId) !== undefined,
+    });
+    removedWorktreePaths.push(...orphanSweep.removedPaths);
+    retainedWorktreePaths.push(...orphanSweep.retainedPaths);
+    preservedGitRefs.push(...orphanSweep.preservedGitRefs);
 
     return {
-      ok: true,
-      body: {
-        session: result.session,
-        worktreeRetained: result.session.workspace.worktreeRetained,
-        ...(result.session.workspace.preservedGitRef !== undefined
-          ? { preservedGitRef: result.session.workspace.preservedGitRef }
-          : {}),
-      },
+      nodeId: this.#storage.nodeId,
+      observedAt: new Date().toISOString(),
+      evictedWorkerCount: poolResult.evictedCount,
+      evictedWorkerPids: [...poolResult.evictedPids],
+      removedWorktreePaths: [...new Set(removedWorktreePaths)],
+      retainedWorktreePaths: [...new Set(retainedWorktreePaths)],
+      preservedGitRefs: [...new Set(preservedGitRefs)],
     };
   }
 
   async shutdown(): Promise<void> {
+    this.#shuttingDown = true;
     this.#milestoneListeners.clear();
     for (const waiters of this.#turnWaiters.values()) {
       for (const wake of waiters) {
@@ -1383,9 +2543,10 @@ export class DaemonCoordinator {
     }
     this.#turnWaiters.clear();
     await this.#pool.shutdownAll();
-    if (this.#inflightTurnPromises.size > 0) {
+    while (this.#inflightTurnPromises.size > 0) {
       await Promise.allSettled(this.#inflightTurnPromises);
     }
+    await this.#pool.shutdownAll();
     this.#storage.close();
   }
 }
