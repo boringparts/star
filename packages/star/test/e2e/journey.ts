@@ -3,7 +3,8 @@ export type CliJourneyMode = "source" | "packed";
 export type CliJourneyCommand = {
   readonly name: string;
   readonly args: readonly string[];
-  readonly env?: Readonly<Record<string, string>>;
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 };
 
 export type CliJourneyResult = {
@@ -19,13 +20,17 @@ export type CliJourneyContext = {
   readonly workDir: string;
 };
 
+export type CliJourneyExec = (
+  command: CliJourneyCommand,
+) => Promise<CliJourneyResult>;
+
 export type CliJourney = {
   readonly name: string;
   readonly modes: readonly CliJourneyMode[];
   setup(context: CliJourneyContext): Promise<void>;
-  commands(context: CliJourneyContext): readonly CliJourneyCommand[];
-  assertions(options: {
+  execute(options: {
     readonly context: CliJourneyContext;
-    readonly results: readonly CliJourneyResult[];
+    readonly exec: CliJourneyExec;
   }): Promise<void>;
+  teardown?(context: CliJourneyContext): Promise<void>;
 };

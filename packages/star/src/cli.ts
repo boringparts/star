@@ -7,11 +7,26 @@ import { cliCommandIdentity } from "./cli-command-identity.ts";
 import { runCli } from "./main.ts";
 
 const require = createRequire(import.meta.url);
-process.exitCode = await runCli({
-  argv: process.argv,
-  write: nodeCliOutput({ stdout: process.stdout, stderr: process.stderr }),
-  // Keep manifest reading and identity validation inside runCli's unexpected-failure boundary.
-  get identity() {
-    return cliCommandIdentity(require("../package.json"));
-  },
-});
+const controller = new AbortController();
+
+const onSigint = () => controller.abort("SIGINT");
+const onSigterm = () => controller.abort("SIGTERM");
+process.on("SIGINT", onSigint);
+process.on("SIGTERM", onSigterm);
+
+try {
+  process.exitCode = await runCli({
+    argv: process.argv,
+    cwd: process.cwd(),
+    env: process.env,
+    signal: controller.signal,
+    write: nodeCliOutput({ stdout: process.stdout, stderr: process.stderr }),
+    // Keep manifest reading and identity validation inside runCli's unexpected-failure boundary.
+    get identity() {
+      return cliCommandIdentity(require("../package.json"));
+    },
+  });
+} finally {
+  process.off("SIGINT", onSigint);
+  process.off("SIGTERM", onSigterm);
+}

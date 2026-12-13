@@ -1,0 +1,2354 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, statfsSync, statSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+
+import {
+  deriveAgentSessionSummary,
+  milestoneKindSchema,
+  planTranscriptFinalFold,
+  tokenUsageSchema,
+  toolCallStatusSchema,
+  transcriptCompletenessSchema,
+  transcriptEntryKindSchema,
+  transcriptEntryRoleSchema,
+  turnErrorSchema,
+  turnStatusSchema,
+  usageCostSchema,
+  workspaceDirtyStateSchema,
+  type AgentSession,
+  type AgentSessionLifecycle,
+  type ArchiveMode,
+  type DaemonDiagnostics,
+  type EffortSelection,
+  type ExecutionTarget,
+  type MilestoneEvent,
+  type MilestoneKind,
+  type ObservedTarget,
+  type ToolCall,
+  type ToolCallStatus,
+  type TranscriptAttachmentRef,
+  type TranscriptCompleteness,
+  type TranscriptEntryIndex,
+  type TranscriptEntryKind,
+  type TranscriptEntryRole,
+  type TranscriptRecord,
+  type Turn,
+  type TurnError,
+  type TurnStatus,
+  type UsageLedgerEntry,
+  type Workspace,
+  type WorkspaceMode,
+} from "@star/protocol";
+import { z } from "zod";
+
+export type StarStorageOptions = {
+  readonly dbPath: string;
+  readonly stateDir: string;
+  readonly nodeId: string;
+  readonly minFreeDiskBytes?: number;
+};
+
+export type AcceptInvokeInput = {
+  readonly requestId?: string;
+  readonly requestHash: string;
+  readonly requestedTarget: ExecutionTarget;
+  readonly effortSelection: EffortSelection;
+  readonly workspace: Workspace;
+  readonly prompt: string;
+  readonly archiveMode: ArchiveMode;
+  readonly archiveHubUrl?: string;
+};
+
+export type AcceptInvokeResult =
+  | {
+      readonly kind: "accepted";
+      readonly session: AgentSession;
+      readonly turn: Turn;
+    }
+  | {
+      readonly kind: "replay";
+      readonly session: AgentSession;
+      readonly turn: Turn;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly existingSessionId: string;
+      readonly existingTurnId?: string;
+    }
+  | {
+      readonly kind: "insufficient_disk";
+      readonly availableDiskBytes: number;
+      readonly requiredDiskBytes: number;
+    };
+
+export type AppendTranscriptEntryInput = {
+  readonly sessionId: string;
+  readonly turnId?: string;
+  readonly observedAt?: string;
+  readonly source: "star" | "harness";
+  readonly harness?: string;
+  readonly harnessVersion?: string;
+  readonly kind: TranscriptEntryKind;
+  readonly nativeType?: string;
+  readonly nativeItemId?: string;
+  readonly toolCallId?: string;
+  readonly parentToolCallId?: string;
+  readonly role: TranscriptEntryRole;
+  readonly contentText?: string;
+  readonly contentBytes?: Uint8Array;
+  readonly completeness: TranscriptCompleteness;
+  readonly omittedBytes?: number;
+  readonly summary?: string;
+  readonly nativePayload?: unknown;
+  readonly extraFields?: Readonly<Record<string, unknown>>;
+  readonly attachment?: {
+    readonly attachmentId?: string;
+    readonly delivery: "inline_bytes" | "external_reference";
+    readonly mediaType?: string;
+    readonly originalName?: string;
+    readonly bytes?: Uint8Array;
+    readonly externalUri?: string;
+  };
+};
+
+export type UpsertToolCallInput = {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly toolCallId: string;
+  readonly parentToolCallId?: string;
+  readonly toolName: string;
+  readonly status: ToolCallStatus;
+  readonly startedAt?: string;
+  readonly endedAt?: string;
+  readonly durationMs?: number;
+  readonly inputEntryId?: string;
+  readonly outputEntryId?: string;
+  readonly completeness: TranscriptCompleteness;
+};
+
+export type SettleTurnInput = {
+  readonly turnId: string;
+  readonly status: "completed" | "interrupted" | "failed" | "lost";
+  readonly observedTarget?: ObservedTarget;
+  readonly resultText?: string;
+  readonly error?: TurnError;
+  readonly nativeContextRecoverable?: boolean;
+  readonly hasTranscriptGap?: boolean;
+};
+
+type SqlRow = Record<string, unknown>;
+
+function sha256Buffer(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+}
+
+function asPlainRow(raw: unknown): SqlRow {
+  if (typeof raw !== "object" || raw === null) {
+    return {};
+  }
+  const copy: SqlRow = {};
+  for (const [k, v] of Object.entries(raw)) {
+    copy[k] = v;
+  }
+  return copy;
+}
+
+function reqStr(row: SqlRow, key: string): string {
+  const val = row[key];
+  if (typeof val !== "string") {
+    throw new Error(`Expected string column ${key}`);
+  }
+  return val;
+}
+
+function optStr(row: SqlRow, key: string): string | undefined {
+  const val = row[key];
+  return typeof val === "string" ? val : undefined;
+}
+
+function reqNum(row: SqlRow, key: string): number {
+  const val = row[key];
+  if (typeof val === "number") {
+    return val;
+  }
+  if (typeof val === "bigint") {
+    return Number(val);
+  }
+  throw new Error(`Expected numeric column ${key}`);
+}
+
+function optNum(row: SqlRow, key: string): number | undefined {
+  const val = row[key];
+  if (typeof val === "number") {
+    return val;
+  }
+  if (typeof val === "bigint") {
+    return Number(val);
+  }
+  return undefined;
+}
+
+function reqBool(row: SqlRow, key: string): boolean {
+  return reqNum(row, key) !== 0;
+}
+
+function optBool(row: SqlRow, key: string): boolean | undefined {
+  const val = optNum(row, key);
+  return val === undefined ? undefined : val !== 0;
+}
+
+function parseJsonWithSchema<Schema extends z.ZodType>(
+  raw: string | undefined,
+  schema: Schema,
+): z.output<Schema> | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const parsed: unknown = JSON.parse(raw);
+  return schema.parse(parsed);
+}
+
+function parseJsonUnknown(raw: string | undefined): unknown {
+  if (raw === undefined) {
+    return undefined;
+  }
+  return JSON.parse(raw);
+}
+
+const extraRecordSchema = z.record(z.string(), z.unknown());
+const stringArraySchema = z.array(z.string());
+
+function parseWorkspaceMode(raw: string): WorkspaceMode {
+  return raw === "worktree" ? "worktree" : "inherit";
+}
+
+function parseLifecycle(raw: string): AgentSessionLifecycle {
+  if (raw === "closed" || raw === "aborted") {
+    return raw;
+  }
+  return "open";
+}
+
+function parseTurnStatus(raw: string): TurnStatus {
+  switch (raw) {
+    case "running":
+    case "stopping":
+    case "unknown":
+    case "completed":
+    case "interrupted":
+    case "failed":
+    case "lost":
+      return raw;
+    default:
+      return "unknown";
+  }
+}
+
+function parseEffortSelection(raw: string): EffortSelection {
+  return raw === "explicit" ? "explicit" : "harness_default";
+}
+
+function parseArchiveMode(raw: string): ArchiveMode {
+  return raw === "hub" ? "hub" : "local_only";
+}
+
+/**
+ * Local SQLite persistence for `@star/star` daemon using Node 24.0.0 `DatabaseSync`
+ * intersection (`WAL`, `STRICT` tables, explicit plain-object row projection).
+ */
+export class StarStorage {
+  readonly #db: DatabaseSync;
+  readonly #dbPath: string;
+  readonly #stateDir: string;
+  readonly #nodeId: string;
+  readonly #minFreeDiskBytes: number;
+
+  constructor(options: StarStorageOptions) {
+    this.#dbPath = options.dbPath;
+    this.#stateDir = options.stateDir;
+    this.#minFreeDiskBytes = options.minFreeDiskBytes ?? 1_048_576;
+
+    mkdirSync(path.dirname(this.#dbPath), { recursive: true });
+    this.#db = new DatabaseSync(this.#dbPath, {
+      enableForeignKeyConstraints: true,
+      timeout: 5000,
+    });
+    this.#db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+    `);
+    this.#initializeSchema();
+    this.#nodeId = this.#resolveOrPersistNodeId(options.nodeId);
+  }
+
+  get nodeId(): string {
+    return this.#nodeId;
+  }
+
+  close(): void {
+    if (this.#db.isOpen) {
+      this.#db.close();
+    }
+  }
+
+  #initializeSchema(): void {
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS node_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        lifecycle TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        model TEXT NOT NULL,
+        effort TEXT,
+        effort_selection TEXT NOT NULL,
+        observed_harness_version TEXT,
+        observed_provider TEXT,
+        observed_model TEXT,
+        observed_effort TEXT,
+        observed_native_session_id TEXT,
+        workspace_mode TEXT NOT NULL,
+        requested_cwd TEXT NOT NULL,
+        effective_cwd TEXT NOT NULL,
+        repo_root TEXT,
+        repo_relative_cwd TEXT,
+        worktree_path TEXT,
+        base_commit TEXT,
+        head_commit TEXT,
+        dirty_json TEXT,
+        keep_worktree INTEGER NOT NULL,
+        worktree_retained INTEGER NOT NULL,
+        preserved_git_ref TEXT,
+        archive_mode TEXT NOT NULL,
+        archive_hub_url TEXT,
+        native_context_recoverable INTEGER NOT NULL,
+        turn_seq_counter INTEGER NOT NULL DEFAULT 0,
+        transcript_seq_counter INTEGER NOT NULL DEFAULT 0,
+        milestone_seq_counter INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        closed_at TEXT
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_sessions_repo_lifecycle
+        ON sessions (repo_root, lifecycle, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS turns (
+        turn_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        turn_seq INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        requested_harness TEXT NOT NULL,
+        requested_model TEXT NOT NULL,
+        requested_effort TEXT,
+        effort_selection TEXT NOT NULL,
+        observed_harness_version TEXT,
+        observed_provider TEXT,
+        observed_model TEXT,
+        observed_effort TEXT,
+        observed_native_session_id TEXT,
+        prompt_blob_hash TEXT,
+        result_blob_hash TEXT,
+        error_json TEXT,
+        has_transcript_gap INTEGER NOT NULL DEFAULT 0,
+        worker_pid INTEGER,
+        worker_pgid INTEGER,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        UNIQUE(session_id, turn_seq)
+      ) STRICT;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_single_active_per_session
+        ON turns (session_id)
+        WHERE status IN ('running', 'stopping', 'unknown');
+
+      CREATE TABLE IF NOT EXISTS idempotency_requests (
+        request_id TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_id TEXT,
+        created_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS transcript_blobs (
+        blob_hash TEXT PRIMARY KEY,
+        byte_length INTEGER NOT NULL,
+        encoding TEXT NOT NULL,
+        content BLOB NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS transcript_attachments (
+        attachment_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        turn_id TEXT,
+        delivery TEXT NOT NULL,
+        media_type TEXT,
+        original_name TEXT,
+        byte_length INTEGER,
+        sha256 TEXT,
+        blob_hash TEXT REFERENCES transcript_blobs(blob_hash),
+        external_uri TEXT,
+        created_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS transcript_entries (
+        entry_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        sequence INTEGER NOT NULL,
+        turn_id TEXT,
+        observed_at TEXT NOT NULL,
+        source TEXT NOT NULL,
+        harness TEXT,
+        harness_version TEXT,
+        kind TEXT NOT NULL,
+        native_type TEXT,
+        native_item_id TEXT,
+        tool_call_id TEXT,
+        parent_tool_call_id TEXT,
+        role TEXT NOT NULL,
+        blob_hash TEXT REFERENCES transcript_blobs(blob_hash),
+        replaces_entry_ids_json TEXT,
+        byte_length INTEGER NOT NULL,
+        completeness TEXT NOT NULL,
+        omitted_bytes INTEGER,
+        summary TEXT,
+        attachment_id TEXT REFERENCES transcript_attachments(attachment_id),
+        native_payload_json TEXT,
+        extra_json TEXT,
+        outbox_locked INTEGER NOT NULL DEFAULT 0,
+        hub_confirmed INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(session_id, sequence)
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_transcript_session_seq
+        ON transcript_entries (session_id, sequence);
+
+      CREATE INDEX IF NOT EXISTS idx_transcript_item_group
+        ON transcript_entries (session_id, turn_id, harness, native_item_id, kind, sequence);
+
+      CREATE TABLE IF NOT EXISTS tool_calls (
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        tool_call_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        parent_tool_call_id TEXT,
+        tool_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        duration_ms INTEGER,
+        input_entry_id TEXT,
+        output_entry_id TEXT,
+        completeness TEXT NOT NULL,
+        PRIMARY KEY (session_id, tool_call_id)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS milestones (
+        milestone_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        sequence INTEGER NOT NULL,
+        turn_id TEXT,
+        kind TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        byte_length INTEGER,
+        duration_ms INTEGER,
+        completeness TEXT,
+        turn_status TEXT,
+        tool_call_id TEXT,
+        tool_name TEXT,
+        error_code TEXT,
+        UNIQUE(session_id, sequence)
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_milestones_session_seq
+        ON milestones (session_id, sequence);
+
+      CREATE TABLE IF NOT EXISTS usage_ledger (
+        ledger_id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        turn_id TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        harness_version TEXT,
+        provider TEXT,
+        model TEXT,
+        native_step_id TEXT,
+        observed_at TEXT NOT NULL,
+        tokens_json TEXT,
+        usage_incomplete INTEGER,
+        cost_json TEXT,
+        quota_snapshot_id TEXT,
+        native_usage_json TEXT
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS quota_snapshots (
+        snapshot_id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        auth_error TEXT,
+        rate_limit_error TEXT,
+        windows_json TEXT NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS outbox (
+        outbox_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        target_hub_url TEXT NOT NULL,
+        fact_kind TEXT NOT NULL,
+        fact_id TEXT NOT NULL,
+        fact_hash TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(target_hub_url, fact_kind, fact_id, fact_hash)
+      ) STRICT;
+    `);
+  }
+
+  #resolveOrPersistNodeId(preferredNodeId: string): string {
+    return this.#inImmediateTransaction(() => {
+      this.#db
+        .prepare(
+          "INSERT OR IGNORE INTO node_meta (key, value) VALUES ('schema_version', '1')",
+        )
+        .run();
+      const row = this.#db
+        .prepare("SELECT value FROM node_meta WHERE key = 'node_id'")
+        .get();
+      if (row !== undefined) {
+        const existing = optStr(asPlainRow(row), "value");
+        if (existing !== undefined) {
+          return existing;
+        }
+      }
+      this.#db
+        .prepare("INSERT INTO node_meta (key, value) VALUES ('node_id', ?)")
+        .run(preferredNodeId);
+      return preferredNodeId;
+    });
+  }
+
+  #inImmediateTransaction<T>(fn: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.#db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (this.#db.isTransaction) {
+        this.#db.exec("ROLLBACK");
+      }
+      throw error;
+    }
+  }
+
+  #checkAvailableDiskBytes(): {
+    readonly availableDiskBytes: number | undefined;
+    readonly capacityBlocked: boolean;
+  } {
+    try {
+      const stats = statfsSync(this.#stateDir);
+      const available = stats.bavail * stats.bsize;
+      return {
+        availableDiskBytes: available,
+        capacityBlocked: available < this.#minFreeDiskBytes,
+      };
+    } catch {
+      return {
+        availableDiskBytes: undefined,
+        capacityBlocked: false,
+      };
+    }
+  }
+
+  #insertBlobIfMissing(bytes: Uint8Array, encoding: "utf8" | "binary"): string {
+    const hash = sha256Buffer(bytes);
+    this.#db
+      .prepare(
+        "INSERT OR IGNORE INTO transcript_blobs (blob_hash, byte_length, encoding, content) VALUES (?, ?, ?, ?)",
+      )
+      .run(hash, bytes.byteLength, encoding, bytes);
+    return hash;
+  }
+
+  #pruneUnreferencedBlobs(candidateHashes: readonly string[]): void {
+    const unique = new Set(candidateHashes);
+    const stmt = this.#db.prepare(`
+      DELETE FROM transcript_blobs
+      WHERE blob_hash = ?
+        AND NOT EXISTS (SELECT 1 FROM transcript_entries WHERE blob_hash = transcript_blobs.blob_hash)
+        AND NOT EXISTS (SELECT 1 FROM transcript_attachments WHERE blob_hash = transcript_blobs.blob_hash)
+        AND NOT EXISTS (SELECT 1 FROM turns WHERE prompt_blob_hash = transcript_blobs.blob_hash OR result_blob_hash = transcript_blobs.blob_hash)
+    `);
+    for (const hash of unique) {
+      stmt.run(hash);
+    }
+  }
+
+  #readBlobText(blobHash: string | undefined): string | undefined {
+    if (blobHash === undefined) {
+      return undefined;
+    }
+    const raw = this.#db
+      .prepare(
+        "SELECT encoding, content FROM transcript_blobs WHERE blob_hash = ?",
+      )
+      .get(blobHash);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    const content = row.content;
+    if (!(content instanceof Uint8Array)) {
+      return undefined;
+    }
+    if (optStr(row, "encoding") === "utf8") {
+      return Buffer.from(content).toString("utf8");
+    }
+    return undefined;
+  }
+
+  #readBlobBytes(blobHash: string | undefined): Uint8Array | undefined {
+    if (blobHash === undefined) {
+      return undefined;
+    }
+    const raw = this.#db
+      .prepare("SELECT content FROM transcript_blobs WHERE blob_hash = ?")
+      .get(blobHash);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    return row.content instanceof Uint8Array ? row.content : undefined;
+  }
+
+  #projectObservedTarget(row: SqlRow): ObservedTarget | undefined {
+    const harnessVersion = optStr(row, "observed_harness_version");
+    const provider = optStr(row, "observed_provider");
+    const model = optStr(row, "observed_model");
+    const effort = optStr(row, "observed_effort");
+    const nativeSessionId = optStr(row, "observed_native_session_id");
+    if (
+      harnessVersion === undefined &&
+      provider === undefined &&
+      model === undefined &&
+      effort === undefined &&
+      nativeSessionId === undefined
+    ) {
+      return undefined;
+    }
+    return {
+      ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+      ...(provider !== undefined ? { provider } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+      ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+    };
+  }
+
+  #projectTurn(rawRow: SqlRow): Turn {
+    const row = asPlainRow(rawRow);
+    const requestedEffort = optStr(row, "requested_effort");
+    const observedTarget = this.#projectObservedTarget(row);
+    const promptText = this.#readBlobText(optStr(row, "prompt_blob_hash"));
+    const resultText = this.#readBlobText(optStr(row, "result_blob_hash"));
+    const error = parseJsonWithSchema(
+      optStr(row, "error_json"),
+      turnErrorSchema,
+    );
+    const endedAt = optStr(row, "ended_at");
+
+    return {
+      turnId: reqStr(row, "turn_id"),
+      sessionId: reqStr(row, "session_id"),
+      turnSeq: reqNum(row, "turn_seq"),
+      status: parseTurnStatus(reqStr(row, "status")),
+      requestedTarget: {
+        harness: reqStr(row, "requested_harness"),
+        model: reqStr(row, "requested_model"),
+        ...(requestedEffort !== undefined ? { effort: requestedEffort } : {}),
+      },
+      effortSelection: parseEffortSelection(reqStr(row, "effort_selection")),
+      ...(observedTarget !== undefined ? { observedTarget } : {}),
+      ...(promptText !== undefined ? { promptText } : {}),
+      ...(resultText !== undefined ? { resultText } : {}),
+      ...(error !== undefined ? { error } : {}),
+      hasTranscriptGap: reqBool(row, "has_transcript_gap"),
+      startedAt: reqStr(row, "started_at"),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+    };
+  }
+
+  #projectSession(rawRow: SqlRow): AgentSession {
+    const row = asPlainRow(rawRow);
+    const sessionId = reqStr(row, "session_id");
+    const lifecycle = parseLifecycle(reqStr(row, "lifecycle"));
+    const latestTurnRow = this.#db
+      .prepare(
+        "SELECT turn_id, status FROM turns WHERE session_id = ? ORDER BY turn_seq DESC LIMIT 1",
+      )
+      .get(sessionId);
+    const latestPlain =
+      latestTurnRow !== undefined ? asPlainRow(latestTurnRow) : undefined;
+    const latestTurnId =
+      latestPlain !== undefined ? optStr(latestPlain, "turn_id") : undefined;
+    const latestTurnStatusRaw =
+      latestPlain !== undefined ? optStr(latestPlain, "status") : undefined;
+    const latestTurnStatus =
+      latestTurnStatusRaw !== undefined
+        ? parseTurnStatus(latestTurnStatusRaw)
+        : undefined;
+
+    const countRow = asPlainRow(
+      this.#db
+        .prepare("SELECT COUNT(*) AS cnt FROM turns WHERE session_id = ?")
+        .get(sessionId),
+    );
+    const turnCount = reqNum(countRow, "cnt");
+
+    const effort = optStr(row, "effort");
+    const observedTarget = this.#projectObservedTarget(row);
+    const repoRoot = optStr(row, "repo_root");
+    const repoRelativeCwd = optStr(row, "repo_relative_cwd");
+    const worktreePath = optStr(row, "worktree_path");
+    const baseCommit = optStr(row, "base_commit");
+    const headCommit = optStr(row, "head_commit");
+    const dirty = parseJsonWithSchema(
+      optStr(row, "dirty_json"),
+      workspaceDirtyStateSchema,
+    );
+    const preservedGitRef = optStr(row, "preserved_git_ref");
+    const archiveHubUrl = optStr(row, "archive_hub_url");
+    const closedAt = optStr(row, "closed_at");
+
+    return {
+      sessionId,
+      nodeId: reqStr(row, "node_id"),
+      lifecycle,
+      summaryStatus: deriveAgentSessionSummary(lifecycle, latestTurnStatus),
+      executionTarget: {
+        harness: reqStr(row, "harness"),
+        model: reqStr(row, "model"),
+        ...(effort !== undefined ? { effort } : {}),
+      },
+      effortSelection: parseEffortSelection(reqStr(row, "effort_selection")),
+      ...(observedTarget !== undefined ? { observedTarget } : {}),
+      workspace: {
+        mode: parseWorkspaceMode(reqStr(row, "workspace_mode")),
+        requestedCwd: reqStr(row, "requested_cwd"),
+        effectiveCwd: reqStr(row, "effective_cwd"),
+        ...(repoRoot !== undefined ? { repoRoot } : {}),
+        ...(repoRelativeCwd !== undefined ? { repoRelativeCwd } : {}),
+        ...(worktreePath !== undefined ? { worktreePath } : {}),
+        ...(baseCommit !== undefined ? { baseCommit } : {}),
+        ...(headCommit !== undefined ? { headCommit } : {}),
+        ...(dirty !== undefined ? { dirty } : {}),
+        keepWorktree: reqBool(row, "keep_worktree"),
+        worktreeRetained: reqBool(row, "worktree_retained"),
+        ...(preservedGitRef !== undefined ? { preservedGitRef } : {}),
+      },
+      archiveMode: parseArchiveMode(reqStr(row, "archive_mode")),
+      ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+      nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
+      turnCount,
+      ...(latestTurnId !== undefined ? { latestTurnId } : {}),
+      ...(latestTurnStatus !== undefined ? { latestTurnStatus } : {}),
+      createdAt: reqStr(row, "created_at"),
+      updatedAt: reqStr(row, "updated_at"),
+      ...(closedAt !== undefined ? { closedAt } : {}),
+    };
+  }
+
+  #insertMilestoneInTx(options: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly kind: MilestoneKind;
+    readonly observedAt: string;
+    readonly summary: string;
+    readonly byteLength?: number;
+    readonly durationMs?: number;
+    readonly completeness?: TranscriptCompleteness;
+    readonly turnStatus?: TurnStatus;
+    readonly toolCallId?: string;
+    readonly toolName?: string;
+    readonly errorCode?: string;
+  }): MilestoneEvent {
+    const seqUpdate = asPlainRow(
+      this.#db
+        .prepare(
+          "UPDATE sessions SET milestone_seq_counter = milestone_seq_counter + 1, updated_at = ? WHERE session_id = ? RETURNING milestone_seq_counter",
+        )
+        .get(options.observedAt, options.sessionId),
+    );
+    const sequence = reqNum(seqUpdate, "milestone_seq_counter");
+    const milestoneId = makeId("mil");
+    const safeSummary =
+      options.summary.length > 500
+        ? `${options.summary.slice(0, 497)}...`
+        : options.summary;
+
+    this.#db
+      .prepare(
+        `INSERT INTO milestones (
+          milestone_id, session_id, sequence, turn_id, kind, observed_at, summary,
+          byte_length, duration_ms, completeness, turn_status, tool_call_id, tool_name, error_code
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        milestoneId,
+        options.sessionId,
+        sequence,
+        options.turnId ?? null,
+        options.kind,
+        options.observedAt,
+        safeSummary,
+        options.byteLength ?? null,
+        options.durationMs ?? null,
+        options.completeness ?? null,
+        options.turnStatus ?? null,
+        options.toolCallId ?? null,
+        options.toolName ?? null,
+        options.errorCode ?? null,
+      );
+
+    return {
+      milestoneId,
+      sessionId: options.sessionId,
+      sequence,
+      ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+      kind: options.kind,
+      observedAt: options.observedAt,
+      summary: safeSummary,
+      ...(options.byteLength !== undefined
+        ? { byteLength: options.byteLength }
+        : {}),
+      ...(options.durationMs !== undefined
+        ? { durationMs: options.durationMs }
+        : {}),
+      ...(options.completeness !== undefined
+        ? { completeness: options.completeness }
+        : {}),
+      ...(options.turnStatus !== undefined
+        ? { turnStatus: options.turnStatus }
+        : {}),
+      ...(options.toolCallId !== undefined
+        ? { toolCallId: options.toolCallId }
+        : {}),
+      ...(options.toolName !== undefined ? { toolName: options.toolName } : {}),
+      ...(options.errorCode !== undefined
+        ? { errorCode: options.errorCode }
+        : {}),
+    };
+  }
+
+  #insertTranscriptEntryRowInTx(options: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly observedAt: string;
+    readonly source: "star" | "harness";
+    readonly harness?: string;
+    readonly harnessVersion?: string;
+    readonly kind: TranscriptEntryKind;
+    readonly nativeType?: string;
+    readonly nativeItemId?: string;
+    readonly toolCallId?: string;
+    readonly parentToolCallId?: string;
+    readonly role: TranscriptEntryRole;
+    readonly blobHash?: string;
+    readonly replacesEquivalentEntryIds?: readonly string[];
+    readonly byteLength: number;
+    readonly completeness: TranscriptCompleteness;
+    readonly omittedBytes?: number;
+    readonly summary?: string;
+    readonly attachmentId?: string;
+    readonly nativePayload?: unknown;
+    readonly extraFields?: Readonly<Record<string, unknown>>;
+  }): string {
+    const seqRow = asPlainRow(
+      this.#db
+        .prepare(
+          "UPDATE sessions SET transcript_seq_counter = transcript_seq_counter + 1, updated_at = ? WHERE session_id = ? RETURNING transcript_seq_counter",
+        )
+        .get(options.observedAt, options.sessionId),
+    );
+    const sequence = reqNum(seqRow, "transcript_seq_counter");
+    const entryId = makeId("ent");
+
+    this.#db
+      .prepare(
+        `INSERT INTO transcript_entries (
+          entry_id, session_id, sequence, turn_id, observed_at, source, harness,
+          harness_version, kind, native_type, native_item_id, tool_call_id,
+          parent_tool_call_id, role, blob_hash, replaces_entry_ids_json,
+          byte_length, completeness, omitted_bytes, summary, attachment_id,
+          native_payload_json, extra_json, outbox_locked, hub_confirmed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+      )
+      .run(
+        entryId,
+        options.sessionId,
+        sequence,
+        options.turnId ?? null,
+        options.observedAt,
+        options.source,
+        options.harness ?? null,
+        options.harnessVersion ?? null,
+        options.kind,
+        options.nativeType ?? null,
+        options.nativeItemId ?? null,
+        options.toolCallId ?? null,
+        options.parentToolCallId ?? null,
+        options.role,
+        options.blobHash ?? null,
+        options.replacesEquivalentEntryIds !== undefined
+          ? JSON.stringify(options.replacesEquivalentEntryIds)
+          : null,
+        options.byteLength,
+        options.completeness,
+        options.omittedBytes ?? null,
+        options.summary ?? null,
+        options.attachmentId ?? null,
+        options.nativePayload !== undefined
+          ? JSON.stringify(options.nativePayload)
+          : null,
+        options.extraFields !== undefined
+          ? JSON.stringify(options.extraFields)
+          : null,
+      );
+
+    return entryId;
+  }
+
+  #lookupInvokeIdempotency(
+    requestId: string,
+    requestHash: string,
+  ):
+    | {
+        readonly kind: "replay";
+        readonly session: AgentSession;
+        readonly turn: Turn;
+      }
+    | {
+        readonly kind: "conflict";
+        readonly existingSessionId: string;
+        readonly existingTurnId?: string;
+      }
+    | undefined {
+    const existingRaw = this.#db
+      .prepare(
+        "SELECT operation, request_hash, session_id, turn_id FROM idempotency_requests WHERE request_id = ?",
+      )
+      .get(requestId);
+    if (existingRaw === undefined) {
+      return undefined;
+    }
+    const existing = asPlainRow(existingRaw);
+    const existingHash = reqStr(existing, "request_hash");
+    const existingOperation = reqStr(existing, "operation");
+    const existingSessionId = reqStr(existing, "session_id");
+    const existingTurnId = optStr(existing, "turn_id");
+
+    if (existingOperation !== "invoke" || existingHash !== requestHash) {
+      return {
+        kind: "conflict",
+        existingSessionId,
+        ...(existingTurnId !== undefined ? { existingTurnId } : {}),
+      };
+    }
+
+    const sessionRow = this.#db
+      .prepare("SELECT * FROM sessions WHERE session_id = ?")
+      .get(existingSessionId);
+    const turnRow =
+      existingTurnId !== undefined
+        ? this.#db
+            .prepare("SELECT * FROM turns WHERE turn_id = ?")
+            .get(existingTurnId)
+        : undefined;
+    if (sessionRow === undefined || turnRow === undefined) {
+      throw new Error(`Corrupt idempotency state for requestId=${requestId}`);
+    }
+    return {
+      kind: "replay",
+      session: this.#projectSession(asPlainRow(sessionRow)),
+      turn: this.#projectTurn(asPlainRow(turnRow)),
+    };
+  }
+
+  acceptInvokeIfAlreadyRecorded(
+    requestId: string,
+    requestHash: string,
+  ):
+    | {
+        readonly kind: "replay";
+        readonly session: AgentSession;
+        readonly turn: Turn;
+      }
+    | {
+        readonly kind: "conflict";
+        readonly existingSessionId: string;
+        readonly existingTurnId?: string;
+      }
+    | undefined {
+    return this.#lookupInvokeIdempotency(requestId, requestHash);
+  }
+
+  /**
+   * Atomically validates idempotency & disk capacity and commits session + turn
+   * + prompt transcript + initial milestones BEFORE delivering the task to any harness.
+   */
+  acceptInvoke(input: AcceptInvokeInput): AcceptInvokeResult {
+    return this.#inImmediateTransaction(() => {
+      if (input.requestId !== undefined) {
+        const existing = this.#lookupInvokeIdempotency(
+          input.requestId,
+          input.requestHash,
+        );
+        if (existing !== undefined) {
+          return existing;
+        }
+      }
+
+      const disk = this.#checkAvailableDiskBytes();
+      if (disk.capacityBlocked && disk.availableDiskBytes !== undefined) {
+        return {
+          kind: "insufficient_disk",
+          availableDiskBytes: disk.availableDiskBytes,
+          requiredDiskBytes: this.#minFreeDiskBytes,
+        };
+      }
+
+      const timestamp = nowIso();
+      const sessionId = makeId("ses");
+      const turnId = makeId("trn");
+
+      this.#db
+        .prepare(
+          `INSERT INTO sessions (
+            session_id, node_id, lifecycle, harness, model, effort, effort_selection,
+            workspace_mode, requested_cwd, effective_cwd, repo_root, repo_relative_cwd,
+            worktree_path, base_commit, head_commit, dirty_json,
+            keep_worktree, worktree_retained, preserved_git_ref,
+            archive_mode, archive_hub_url, native_context_recoverable,
+            turn_seq_counter, transcript_seq_counter, milestone_seq_counter,
+            created_at, updated_at
+          ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 0, ?, ?)`,
+        )
+        .run(
+          sessionId,
+          this.#nodeId,
+          input.requestedTarget.harness,
+          input.requestedTarget.model,
+          input.requestedTarget.effort ?? null,
+          input.effortSelection,
+          input.workspace.mode,
+          input.workspace.requestedCwd,
+          input.workspace.effectiveCwd,
+          input.workspace.repoRoot ?? null,
+          input.workspace.repoRelativeCwd ?? null,
+          input.workspace.worktreePath ?? null,
+          input.workspace.baseCommit ?? null,
+          input.workspace.headCommit ?? null,
+          input.workspace.dirty !== undefined
+            ? JSON.stringify(input.workspace.dirty)
+            : null,
+          input.workspace.keepWorktree ? 1 : 0,
+          input.workspace.worktreeRetained ? 1 : 0,
+          input.workspace.preservedGitRef ?? null,
+          input.archiveMode,
+          input.archiveHubUrl ?? null,
+          timestamp,
+          timestamp,
+        );
+
+      const promptBytes = Buffer.from(input.prompt, "utf8");
+      const promptBlobHash = this.#insertBlobIfMissing(promptBytes, "utf8");
+
+      this.#db
+        .prepare(
+          `INSERT INTO turns (
+            turn_id, session_id, turn_seq, status, requested_harness, requested_model,
+            requested_effort, effort_selection, prompt_blob_hash, has_transcript_gap, started_at
+          ) VALUES (?, ?, 1, 'running', ?, ?, ?, ?, ?, 0, ?)`,
+        )
+        .run(
+          turnId,
+          sessionId,
+          input.requestedTarget.harness,
+          input.requestedTarget.model,
+          input.requestedTarget.effort ?? null,
+          input.effortSelection,
+          promptBlobHash,
+          timestamp,
+        );
+
+      if (input.requestId !== undefined) {
+        this.#db
+          .prepare(
+            "INSERT INTO idempotency_requests (request_id, operation, request_hash, session_id, turn_id, created_at) VALUES (?, 'invoke', ?, ?, ?, ?)",
+          )
+          .run(
+            input.requestId,
+            input.requestHash,
+            sessionId,
+            turnId,
+            timestamp,
+          );
+      }
+
+      this.#insertTranscriptEntryRowInTx({
+        sessionId,
+        turnId,
+        observedAt: timestamp,
+        source: "star",
+        kind: "user_prompt",
+        role: "standalone",
+        blobHash: promptBlobHash,
+        byteLength: promptBytes.byteLength,
+        completeness: "complete",
+        summary: `User prompt (${String(promptBytes.byteLength)} bytes)`,
+      });
+
+      this.#insertMilestoneInTx({
+        sessionId,
+        kind: "session.created",
+        observedAt: timestamp,
+        summary: `Session created for ${input.requestedTarget.harness} (${input.requestedTarget.model})`,
+      });
+
+      this.#insertMilestoneInTx({
+        sessionId,
+        turnId,
+        kind: "turn.accepted",
+        observedAt: timestamp,
+        turnStatus: "running",
+        summary: `Turn 1 accepted (${String(promptBytes.byteLength)} prompt bytes)`,
+        byteLength: promptBytes.byteLength,
+      });
+
+      const sessionRow = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(sessionId),
+      );
+      const turnRow = asPlainRow(
+        this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
+      );
+      return {
+        kind: "accepted",
+        session: this.#projectSession(sessionRow),
+        turn: this.#projectTurn(turnRow),
+      };
+    });
+  }
+
+  attachTurnWorkerProcess(
+    turnId: string,
+    pid: number,
+    pgid: number | undefined,
+  ): void {
+    this.#db
+      .prepare(
+        "UPDATE turns SET worker_pid = ?, worker_pgid = ? WHERE turn_id = ?",
+      )
+      .run(pid, pgid ?? null, turnId);
+  }
+
+  appendMilestone(options: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly kind: MilestoneKind;
+    readonly observedAt?: string;
+    readonly summary: string;
+    readonly byteLength?: number;
+    readonly durationMs?: number;
+    readonly completeness?: TranscriptCompleteness;
+    readonly turnStatus?: TurnStatus;
+    readonly toolCallId?: string;
+    readonly toolName?: string;
+    readonly errorCode?: string;
+  }): MilestoneEvent {
+    return this.#inImmediateTransaction(() =>
+      this.#insertMilestoneInTx({
+        ...options,
+        observedAt: options.observedAt ?? nowIso(),
+      }),
+    );
+  }
+
+  appendTranscriptEntry(input: AppendTranscriptEntryInput): {
+    readonly entryId: string;
+    readonly attachmentId?: string;
+    readonly collapsed: boolean;
+  } {
+    return this.#inImmediateTransaction(() => {
+      const observedAt = input.observedAt ?? nowIso();
+
+      let blobHash: string | undefined;
+      let byteLength = 0;
+
+      if (input.attachment !== undefined) {
+        if (
+          input.attachment.delivery === "inline_bytes" &&
+          input.attachment.bytes !== undefined
+        ) {
+          blobHash = this.#insertBlobIfMissing(
+            input.attachment.bytes,
+            "binary",
+          );
+          byteLength = input.attachment.bytes.byteLength;
+        }
+      } else if (input.contentBytes !== undefined) {
+        blobHash = this.#insertBlobIfMissing(input.contentBytes, "binary");
+        byteLength = input.contentBytes.byteLength;
+      } else if (input.contentText !== undefined) {
+        const buf = Buffer.from(input.contentText, "utf8");
+        blobHash = this.#insertBlobIfMissing(buf, "utf8");
+        byteLength = buf.byteLength;
+      }
+
+      let attachmentId: string | undefined;
+      if (input.attachment !== undefined) {
+        attachmentId = input.attachment.attachmentId ?? makeId("att");
+        const attSha256 =
+          input.attachment.delivery === "inline_bytes" &&
+          input.attachment.bytes !== undefined
+            ? sha256Buffer(input.attachment.bytes)
+            : undefined;
+        this.#db
+          .prepare(
+            `INSERT INTO transcript_attachments (
+              attachment_id, session_id, turn_id, delivery, media_type, original_name,
+              byte_length, sha256, blob_hash, external_uri, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            attachmentId,
+            input.sessionId,
+            input.turnId ?? null,
+            input.attachment.delivery,
+            input.attachment.mediaType ?? null,
+            input.attachment.originalName ?? null,
+            input.attachment.delivery === "inline_bytes" ? byteLength : null,
+            attSha256 ?? null,
+            blobHash ?? null,
+            input.attachment.externalUri ?? null,
+            observedAt,
+          );
+      }
+
+      if (input.kind === "gap") {
+        if (input.turnId !== undefined) {
+          this.#db
+            .prepare(
+              "UPDATE turns SET has_transcript_gap = 1 WHERE turn_id = ?",
+            )
+            .run(input.turnId);
+        }
+      }
+
+      let replacesEquivalentEntryIds: readonly string[] | undefined;
+      let mergedExtraFields: Readonly<Record<string, unknown>> | undefined =
+        input.extraFields;
+      let collapsed = false;
+
+      if (
+        input.role === "final" &&
+        input.nativeItemId !== undefined &&
+        input.turnId !== undefined &&
+        input.harness !== undefined &&
+        blobHash !== undefined
+      ) {
+        const groupRows = this.#db
+          .prepare(
+            `SELECT entry_id, sequence, observed_at, role, blob_hash, byte_length, outbox_locked, hub_confirmed
+             FROM transcript_entries
+             WHERE session_id = ? AND turn_id = ? AND harness = ? AND native_item_id = ? AND kind = ?
+             ORDER BY sequence ASC`,
+          )
+          .all(
+            input.sessionId,
+            input.turnId,
+            input.harness,
+            input.nativeItemId,
+            input.kind,
+          )
+          .map(asPlainRow);
+
+        const trailingDeltas: SqlRow[] = [];
+        for (let idx = groupRows.length - 1; idx >= 0; idx -= 1) {
+          const row = groupRows[idx]!;
+          if (reqStr(row, "role") !== "delta") {
+            break;
+          }
+          trailingDeltas.unshift(row);
+        }
+
+        if (trailingDeltas.length > 0) {
+          const deltaChunks: Uint8Array[] = [];
+          const deltaCandidates = trailingDeltas.map((row) => {
+            const deltaHash = optStr(row, "blob_hash");
+            const chunkBytes = this.#readBlobBytes(deltaHash);
+            if (chunkBytes !== undefined) {
+              deltaChunks.push(chunkBytes);
+            }
+            return {
+              entryId: reqStr(row, "entry_id"),
+              sequence: reqNum(row, "sequence"),
+              observedAt: reqStr(row, "observed_at"),
+              contentBlobHash: deltaHash ?? "",
+              lockedInOutboxOrHub:
+                reqBool(row, "outbox_locked") || reqBool(row, "hub_confirmed"),
+              byteLength: reqNum(row, "byte_length"),
+            };
+          });
+
+          const combinedDeltasBlobHash =
+            deltaChunks.length === trailingDeltas.length
+              ? sha256Buffer(Buffer.concat(deltaChunks))
+              : undefined;
+
+          const plan = planTranscriptFinalFold({
+            nativeItemId: input.nativeItemId,
+            finalBlobHash: blobHash,
+            combinedDeltasBlobHash,
+            deltas: deltaCandidates,
+          });
+
+          if (plan.action === "collapse_into_final") {
+            const deleteStmt = this.#db.prepare(
+              "DELETE FROM transcript_entries WHERE entry_id = ?",
+            );
+            const removedBlobHashes: string[] = [];
+            for (const row of trailingDeltas) {
+              deleteStmt.run(reqStr(row, "entry_id"));
+              const oldHash = optStr(row, "blob_hash");
+              if (oldHash !== undefined) {
+                removedBlobHashes.push(oldHash);
+              }
+            }
+            this.#pruneUnreferencedBlobs(removedBlobHashes);
+            mergedExtraFields = {
+              ...input.extraFields,
+              starFoldMetadata: plan.metadata,
+            };
+            collapsed = true;
+          } else if (plan.action === "append_referencing_deltas") {
+            replacesEquivalentEntryIds = plan.replacesEquivalentEntryIds;
+            mergedExtraFields = {
+              ...input.extraFields,
+              starFoldMetadata: plan.metadata,
+            };
+          }
+        }
+      }
+
+      const entryId = this.#insertTranscriptEntryRowInTx({
+        sessionId: input.sessionId,
+        ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+        observedAt,
+        source: input.source,
+        ...(input.harness !== undefined ? { harness: input.harness } : {}),
+        ...(input.harnessVersion !== undefined
+          ? { harnessVersion: input.harnessVersion }
+          : {}),
+        kind: input.kind,
+        ...(input.nativeType !== undefined
+          ? { nativeType: input.nativeType }
+          : {}),
+        ...(input.nativeItemId !== undefined
+          ? { nativeItemId: input.nativeItemId }
+          : {}),
+        ...(input.toolCallId !== undefined
+          ? { toolCallId: input.toolCallId }
+          : {}),
+        ...(input.parentToolCallId !== undefined
+          ? { parentToolCallId: input.parentToolCallId }
+          : {}),
+        role: input.role,
+        ...(blobHash !== undefined ? { blobHash } : {}),
+        ...(replacesEquivalentEntryIds !== undefined
+          ? { replacesEquivalentEntryIds }
+          : {}),
+        byteLength,
+        completeness: input.completeness,
+        ...(input.omittedBytes !== undefined
+          ? { omittedBytes: input.omittedBytes }
+          : {}),
+        ...(input.summary !== undefined ? { summary: input.summary } : {}),
+        ...(attachmentId !== undefined ? { attachmentId } : {}),
+        ...(input.nativePayload !== undefined
+          ? { nativePayload: input.nativePayload }
+          : {}),
+        ...(mergedExtraFields !== undefined
+          ? { extraFields: mergedExtraFields }
+          : {}),
+      });
+
+      return {
+        entryId,
+        ...(attachmentId !== undefined ? { attachmentId } : {}),
+        collapsed,
+      };
+    });
+  }
+
+  /** Test/sync helper for locking transcript entries when queued for Hub sync. */
+  markTranscriptEntriesOutboxLocked(entryIds: readonly string[]): void {
+    this.#inImmediateTransaction(() => {
+      const stmt = this.#db.prepare(
+        "UPDATE transcript_entries SET outbox_locked = 1 WHERE entry_id = ?",
+      );
+      for (const id of entryIds) {
+        stmt.run(id);
+      }
+    });
+  }
+
+  upsertToolCall(input: UpsertToolCallInput): ToolCall {
+    return this.#inImmediateTransaction(() => {
+      const existingRaw = this.#db
+        .prepare(
+          "SELECT * FROM tool_calls WHERE session_id = ? AND tool_call_id = ?",
+        )
+        .get(input.sessionId, input.toolCallId);
+      const startedAt =
+        existingRaw !== undefined
+          ? reqStr(asPlainRow(existingRaw), "started_at")
+          : (input.startedAt ?? nowIso());
+
+      if (existingRaw === undefined) {
+        this.#db
+          .prepare(
+            `INSERT INTO tool_calls (
+              session_id, tool_call_id, turn_id, parent_tool_call_id, tool_name,
+              status, started_at, ended_at, duration_ms, input_entry_id, output_entry_id, completeness
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.sessionId,
+            input.toolCallId,
+            input.turnId,
+            input.parentToolCallId ?? null,
+            input.toolName,
+            input.status,
+            startedAt,
+            input.endedAt ?? null,
+            input.durationMs ?? null,
+            input.inputEntryId ?? null,
+            input.outputEntryId ?? null,
+            input.completeness,
+          );
+      } else {
+        this.#db
+          .prepare(
+            `UPDATE tool_calls SET
+              parent_tool_call_id = COALESCE(?, parent_tool_call_id),
+              tool_name = ?,
+              status = ?,
+              ended_at = COALESCE(?, ended_at),
+              duration_ms = COALESCE(?, duration_ms),
+              input_entry_id = COALESCE(?, input_entry_id),
+              output_entry_id = COALESCE(?, output_entry_id),
+              completeness = ?
+             WHERE session_id = ? AND tool_call_id = ?`,
+          )
+          .run(
+            input.parentToolCallId ?? null,
+            input.toolName,
+            input.status,
+            input.endedAt ?? null,
+            input.durationMs ?? null,
+            input.inputEntryId ?? null,
+            input.outputEntryId ?? null,
+            input.completeness,
+            input.sessionId,
+            input.toolCallId,
+          );
+      }
+
+      const row = asPlainRow(
+        this.#db
+          .prepare(
+            "SELECT * FROM tool_calls WHERE session_id = ? AND tool_call_id = ?",
+          )
+          .get(input.sessionId, input.toolCallId),
+      );
+      return this.#projectToolCall(row);
+    });
+  }
+
+  appendUsageLedger(
+    entry: Omit<UsageLedgerEntry, "ledgerId" | "nodeId">,
+  ): UsageLedgerEntry {
+    return this.#inImmediateTransaction(() => {
+      const ledgerId = makeId("ldg");
+      this.#db
+        .prepare(
+          `INSERT INTO usage_ledger (
+            ledger_id, node_id, session_id, turn_id, harness, harness_version,
+            provider, model, native_step_id, observed_at, tokens_json,
+            usage_incomplete, cost_json, quota_snapshot_id, native_usage_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          ledgerId,
+          this.#nodeId,
+          entry.sessionId,
+          entry.turnId,
+          entry.harness,
+          entry.harnessVersion ?? null,
+          entry.provider ?? null,
+          entry.model ?? null,
+          entry.nativeStepId ?? null,
+          entry.observedAt,
+          entry.tokens !== undefined ? JSON.stringify(entry.tokens) : null,
+          entry.usageIncomplete === undefined
+            ? null
+            : entry.usageIncomplete
+              ? 1
+              : 0,
+          entry.cost !== undefined ? JSON.stringify(entry.cost) : null,
+          entry.quotaSnapshotId ?? null,
+          entry.nativeUsage !== undefined
+            ? JSON.stringify(entry.nativeUsage)
+            : null,
+        );
+
+      return {
+        ledgerId,
+        nodeId: this.#nodeId,
+        ...entry,
+      };
+    });
+  }
+
+  markTurnStopping(turnId: string): Turn | undefined {
+    return this.#inImmediateTransaction(() => {
+      const raw = this.#db
+        .prepare("SELECT * FROM turns WHERE turn_id = ?")
+        .get(turnId);
+      if (raw === undefined) {
+        return undefined;
+      }
+      const row = asPlainRow(raw);
+      const currentStatus = parseTurnStatus(reqStr(row, "status"));
+      if (currentStatus !== "running") {
+        return this.#projectTurn(row);
+      }
+
+      const observedAt = nowIso();
+      this.#db
+        .prepare("UPDATE turns SET status = 'stopping' WHERE turn_id = ?")
+        .run(turnId);
+      const sessionId = reqStr(row, "session_id");
+      this.#insertMilestoneInTx({
+        sessionId,
+        turnId,
+        kind: "turn.status_changed",
+        observedAt,
+        turnStatus: "stopping",
+        summary: `Turn ${String(reqNum(row, "turn_seq"))} stopping requested`,
+      });
+      const updated = asPlainRow(
+        this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
+      );
+      return this.#projectTurn(updated);
+    });
+  }
+
+  settleTurn(input: SettleTurnInput): {
+    readonly turn: Turn;
+    readonly session: AgentSession;
+    readonly changed: boolean;
+    readonly milestone?: MilestoneEvent;
+  } {
+    return this.#inImmediateTransaction(() => {
+      const raw = this.#db
+        .prepare("SELECT * FROM turns WHERE turn_id = ?")
+        .get(input.turnId);
+      if (raw === undefined) {
+        throw new Error(`Unknown turn: ${input.turnId}`);
+      }
+      const existing = asPlainRow(raw);
+      const sessionId = reqStr(existing, "session_id");
+      const currentStatus = parseTurnStatus(reqStr(existing, "status"));
+
+      if (
+        currentStatus === "completed" ||
+        currentStatus === "interrupted" ||
+        currentStatus === "failed" ||
+        currentStatus === "lost"
+      ) {
+        const sessionRow = asPlainRow(
+          this.#db
+            .prepare("SELECT * FROM sessions WHERE session_id = ?")
+            .get(sessionId),
+        );
+        return {
+          turn: this.#projectTurn(existing),
+          session: this.#projectSession(sessionRow),
+          changed: false,
+        };
+      }
+
+      const endedAt = nowIso();
+      let resultBlobHash: string | undefined;
+      if (input.resultText !== undefined) {
+        resultBlobHash = this.#insertBlobIfMissing(
+          Buffer.from(input.resultText, "utf8"),
+          "utf8",
+        );
+      }
+
+      this.#db
+        .prepare(
+          `UPDATE turns SET
+            status = ?,
+            observed_harness_version = COALESCE(?, observed_harness_version),
+            observed_provider = COALESCE(?, observed_provider),
+            observed_model = COALESCE(?, observed_model),
+            observed_effort = COALESCE(?, observed_effort),
+            observed_native_session_id = COALESCE(?, observed_native_session_id),
+            result_blob_hash = COALESCE(?, result_blob_hash),
+            error_json = COALESCE(?, error_json),
+            has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
+            ended_at = ?
+           WHERE turn_id = ?`,
+        )
+        .run(
+          input.status,
+          input.observedTarget?.harnessVersion ?? null,
+          input.observedTarget?.provider ?? null,
+          input.observedTarget?.model ?? null,
+          input.observedTarget?.effort ?? null,
+          input.observedTarget?.nativeSessionId ?? null,
+          resultBlobHash ?? null,
+          input.error !== undefined ? JSON.stringify(input.error) : null,
+          input.hasTranscriptGap === true ? 1 : 0,
+          endedAt,
+          input.turnId,
+        );
+
+      const recoverable =
+        input.nativeContextRecoverable === undefined
+          ? undefined
+          : input.nativeContextRecoverable
+            ? 1
+            : 0;
+
+      this.#db
+        .prepare(
+          `UPDATE sessions SET
+            observed_harness_version = COALESCE(?, observed_harness_version),
+            observed_provider = COALESCE(?, observed_provider),
+            observed_model = COALESCE(?, observed_model),
+            observed_effort = COALESCE(?, observed_effort),
+            observed_native_session_id = COALESCE(?, observed_native_session_id),
+            native_context_recoverable = COALESCE(?, native_context_recoverable),
+            updated_at = ?
+           WHERE session_id = ?`,
+        )
+        .run(
+          input.observedTarget?.harnessVersion ?? null,
+          input.observedTarget?.provider ?? null,
+          input.observedTarget?.model ?? null,
+          input.observedTarget?.effort ?? null,
+          input.observedTarget?.nativeSessionId ?? null,
+          recoverable ?? null,
+          endedAt,
+          sessionId,
+        );
+
+      const milestone = this.#insertMilestoneInTx({
+        sessionId,
+        turnId: input.turnId,
+        kind: "turn.status_changed",
+        observedAt: endedAt,
+        turnStatus: input.status,
+        ...(input.error !== undefined ? { errorCode: input.error.code } : {}),
+        summary:
+          input.error !== undefined
+            ? `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}: ${input.error.message}`
+            : `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}`,
+      });
+
+      const updatedTurn = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM turns WHERE turn_id = ?")
+          .get(input.turnId),
+      );
+      const updatedSession = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(sessionId),
+      );
+      return {
+        turn: this.#projectTurn(updatedTurn),
+        session: this.#projectSession(updatedSession),
+        changed: true,
+        milestone,
+      };
+    });
+  }
+
+  /**
+   * Reconciles any turns still marked `running` or `stopping` on daemon startup
+   * (after an ungraceful previous daemon termination). Marks them `unknown`
+   * because the live process stdio handle was lost without terminal proof.
+   */
+  reconcileInflightTurnsOnStartup(): readonly Turn[] {
+    return this.#inImmediateTransaction(() => {
+      const inflightRows = this.#db
+        .prepare(
+          "SELECT * FROM turns WHERE status IN ('running', 'stopping') ORDER BY started_at ASC",
+        )
+        .all()
+        .map(asPlainRow);
+
+      const updated: Turn[] = [];
+      const observedAt = nowIso();
+
+      for (const row of inflightRows) {
+        const turnId = reqStr(row, "turn_id");
+        const sessionId = reqStr(row, "session_id");
+        this.#db
+          .prepare(
+            "UPDATE turns SET status = 'unknown', has_transcript_gap = 1 WHERE turn_id = ?",
+          )
+          .run(turnId);
+
+        this.#insertTranscriptEntryRowInTx({
+          sessionId,
+          turnId,
+          observedAt,
+          source: "star",
+          kind: "gap",
+          role: "gap",
+          byteLength: 0,
+          completeness: "missing_gap",
+          summary:
+            "Daemon restarted while turn was in progress; execution state is unknown.",
+        });
+
+        this.#insertMilestoneInTx({
+          sessionId,
+          turnId,
+          kind: "turn.status_changed",
+          observedAt,
+          turnStatus: "unknown",
+          summary: `Turn ${String(reqNum(row, "turn_seq"))} reconciled to unknown after daemon restart`,
+        });
+
+        const reloaded = asPlainRow(
+          this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
+        );
+        updated.push(this.#projectTurn(reloaded));
+      }
+
+      return updated;
+    });
+  }
+
+  closeSession(
+    sessionId: string,
+    options: { readonly force: boolean },
+  ):
+    | { readonly kind: "not_found" }
+    | { readonly kind: "active_turn"; readonly turnId: string }
+    | {
+        readonly kind: "closed";
+        readonly session: AgentSession;
+        readonly milestone: MilestoneEvent;
+      } {
+    return this.#inImmediateTransaction(() => {
+      const rawSession = this.#db
+        .prepare("SELECT * FROM sessions WHERE session_id = ?")
+        .get(sessionId);
+      if (rawSession === undefined) {
+        return { kind: "not_found" };
+      }
+      const session = this.#projectSession(asPlainRow(rawSession));
+      if (session.lifecycle !== "open") {
+        const lastMilestone = this.#db
+          .prepare(
+            "SELECT * FROM milestones WHERE session_id = ? ORDER BY sequence DESC LIMIT 1",
+          )
+          .get(sessionId);
+        return {
+          kind: "closed",
+          session,
+          milestone:
+            lastMilestone !== undefined
+              ? this.#projectMilestone(asPlainRow(lastMilestone))
+              : this.#insertMilestoneInTx({
+                  sessionId,
+                  kind: "session.closed",
+                  observedAt: nowIso(),
+                  summary: `Session already ${session.lifecycle}`,
+                }),
+        };
+      }
+
+      const activeTurnRaw = this.#db
+        .prepare(
+          "SELECT turn_id FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') LIMIT 1",
+        )
+        .get(sessionId);
+      if (activeTurnRaw !== undefined && !options.force) {
+        return {
+          kind: "active_turn",
+          turnId: reqStr(asPlainRow(activeTurnRaw), "turn_id"),
+        };
+      }
+
+      const closedAt = nowIso();
+      const targetLifecycle: AgentSessionLifecycle = options.force
+        ? "aborted"
+        : "closed";
+      this.#db
+        .prepare(
+          "UPDATE sessions SET lifecycle = ?, closed_at = ?, updated_at = ? WHERE session_id = ?",
+        )
+        .run(targetLifecycle, closedAt, closedAt, sessionId);
+
+      const milestone = this.#insertMilestoneInTx({
+        sessionId,
+        kind: "session.closed",
+        observedAt: closedAt,
+        summary: `Session ${targetLifecycle}`,
+      });
+
+      const updatedRaw = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(sessionId),
+      );
+      return {
+        kind: "closed",
+        session: this.#projectSession(updatedRaw),
+        milestone,
+      };
+    });
+  }
+
+  listSessions(options: {
+    readonly repoRoot?: string;
+    readonly requestedCwd?: string;
+    readonly allRepos: boolean;
+    readonly includeClosed: boolean;
+  }): readonly AgentSession[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (!options.includeClosed) {
+      clauses.push("lifecycle = 'open'");
+    }
+    if (!options.allRepos) {
+      if (options.repoRoot !== undefined) {
+        clauses.push("repo_root = ?");
+        params.push(options.repoRoot);
+      } else if (options.requestedCwd !== undefined) {
+        clauses.push("requested_cwd = ?");
+        params.push(options.requestedCwd);
+      }
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sql = `SELECT * FROM sessions ${where} ORDER BY created_at DESC`;
+    return this.#db
+      .prepare(sql)
+      .all(...params)
+      .map((row) => this.#projectSession(asPlainRow(row)));
+  }
+
+  getSession(sessionId: string): AgentSession | undefined {
+    const row = this.#db
+      .prepare("SELECT * FROM sessions WHERE session_id = ?")
+      .get(sessionId);
+    return row === undefined
+      ? undefined
+      : this.#projectSession(asPlainRow(row));
+  }
+
+  getTurn(turnId: string): Turn | undefined {
+    const row = this.#db
+      .prepare("SELECT * FROM turns WHERE turn_id = ?")
+      .get(turnId);
+    return row === undefined ? undefined : this.#projectTurn(asPlainRow(row));
+  }
+
+  getTurnsForIds(turnIds: readonly string[]): readonly Turn[] {
+    const result: Turn[] = [];
+    const stmt = this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?");
+    for (const id of turnIds) {
+      const row = stmt.get(id);
+      if (row !== undefined) {
+        result.push(this.#projectTurn(asPlainRow(row)));
+      }
+    }
+    return result;
+  }
+
+  getSessionDetail(sessionId: string):
+    | {
+        readonly session: AgentSession;
+        readonly turns: readonly Turn[];
+        readonly latestTurn?: Turn;
+        readonly toolCalls: readonly ToolCall[];
+        readonly transcriptEntries: readonly TranscriptEntryIndex[];
+        readonly transcriptGapsCount: number;
+      }
+    | undefined {
+    const session = this.getSession(sessionId);
+    if (session === undefined) {
+      return undefined;
+    }
+    const turns = this.#db
+      .prepare("SELECT * FROM turns WHERE session_id = ? ORDER BY turn_seq ASC")
+      .all(sessionId)
+      .map((row) => this.#projectTurn(asPlainRow(row)));
+    const latestTurn = turns.at(-1);
+    const toolCalls = this.#db
+      .prepare(
+        "SELECT * FROM tool_calls WHERE session_id = ? ORDER BY started_at ASC",
+      )
+      .all(sessionId)
+      .map((row) => this.#projectToolCall(asPlainRow(row)));
+    const transcriptEntries = this.#db
+      .prepare(
+        "SELECT * FROM transcript_entries WHERE session_id = ? ORDER BY sequence ASC",
+      )
+      .all(sessionId)
+      .map((row) => this.#projectTranscriptEntryIndex(asPlainRow(row)));
+    const transcriptGapsCount = transcriptEntries.filter(
+      (entry) => entry.kind === "gap" || entry.completeness === "missing_gap",
+    ).length;
+
+    return {
+      session,
+      turns,
+      ...(latestTurn !== undefined ? { latestTurn } : {}),
+      toolCalls,
+      transcriptEntries,
+      transcriptGapsCount,
+    };
+  }
+
+  getTurnDetail(turnId: string):
+    | {
+        readonly session: AgentSession;
+        readonly turn: Turn;
+        readonly toolCalls: readonly ToolCall[];
+        readonly transcriptEntries: readonly TranscriptEntryIndex[];
+      }
+    | undefined {
+    const turn = this.getTurn(turnId);
+    if (turn === undefined) {
+      return undefined;
+    }
+    const session = this.getSession(turn.sessionId);
+    if (session === undefined) {
+      return undefined;
+    }
+    const toolCalls = this.#db
+      .prepare(
+        "SELECT * FROM tool_calls WHERE session_id = ? AND turn_id = ? ORDER BY started_at ASC",
+      )
+      .all(session.sessionId, turnId)
+      .map((row) => this.#projectToolCall(asPlainRow(row)));
+    const transcriptEntries = this.#db
+      .prepare(
+        "SELECT * FROM transcript_entries WHERE session_id = ? AND turn_id = ? ORDER BY sequence ASC",
+      )
+      .all(session.sessionId, turnId)
+      .map((row) => this.#projectTranscriptEntryIndex(asPlainRow(row)));
+
+    return {
+      session,
+      turn,
+      toolCalls,
+      transcriptEntries,
+    };
+  }
+
+  getMilestones(
+    sessionId: string,
+    options: { readonly tail?: number; readonly afterSeq?: number },
+  ): readonly MilestoneEvent[] {
+    if (options.afterSeq !== undefined) {
+      return this.#db
+        .prepare(
+          "SELECT * FROM milestones WHERE session_id = ? AND sequence > ? ORDER BY sequence ASC",
+        )
+        .all(sessionId, options.afterSeq)
+        .map((row) => this.#projectMilestone(asPlainRow(row)));
+    }
+    if (options.tail !== undefined) {
+      const rows = this.#db
+        .prepare(
+          "SELECT * FROM milestones WHERE session_id = ? ORDER BY sequence DESC LIMIT ?",
+        )
+        .all(sessionId, options.tail)
+        .map((row) => this.#projectMilestone(asPlainRow(row)));
+      return rows.toReversed();
+    }
+    return this.#db
+      .prepare(
+        "SELECT * FROM milestones WHERE session_id = ? ORDER BY sequence ASC",
+      )
+      .all(sessionId)
+      .map((row) => this.#projectMilestone(asPlainRow(row)));
+  }
+
+  getSessionTranscript(
+    sessionId: string,
+    turnId?: string,
+  ): {
+    readonly items: readonly TranscriptEntryIndex[];
+    readonly uniqueBlobCount: number;
+    readonly totalBlobBytes: number;
+    readonly toolCalls: readonly ToolCall[];
+  } {
+    const entriesRaw =
+      turnId !== undefined
+        ? this.#db
+            .prepare(
+              "SELECT * FROM transcript_entries WHERE session_id = ? AND turn_id = ? ORDER BY sequence ASC",
+            )
+            .all(sessionId, turnId)
+        : this.#db
+            .prepare(
+              "SELECT * FROM transcript_entries WHERE session_id = ? ORDER BY sequence ASC",
+            )
+            .all(sessionId);
+
+    const items = entriesRaw.map((row) =>
+      this.#projectTranscriptEntryIndex(asPlainRow(row)),
+    );
+    const blobStats = asPlainRow(
+      this.#db
+        .prepare(
+          `SELECT COUNT(DISTINCT tb.blob_hash) AS cnt, COALESCE(SUM(tb.byte_length), 0) AS bytes
+           FROM transcript_blobs tb
+           WHERE tb.blob_hash IN (
+             SELECT DISTINCT blob_hash FROM transcript_entries WHERE session_id = ? AND blob_hash IS NOT NULL
+           )`,
+        )
+        .get(sessionId),
+    );
+    const toolCallsRaw =
+      turnId !== undefined
+        ? this.#db
+            .prepare(
+              "SELECT * FROM tool_calls WHERE session_id = ? AND turn_id = ? ORDER BY started_at ASC",
+            )
+            .all(sessionId, turnId)
+        : this.#db
+            .prepare(
+              "SELECT * FROM tool_calls WHERE session_id = ? ORDER BY started_at ASC",
+            )
+            .all(sessionId);
+
+    return {
+      items,
+      uniqueBlobCount: reqNum(blobStats, "cnt"),
+      totalBlobBytes: reqNum(blobStats, "bytes"),
+      toolCalls: toolCallsRaw.map((row) =>
+        this.#projectToolCall(asPlainRow(row)),
+      ),
+    };
+  }
+
+  getTranscriptRecord(entryId: string): TranscriptRecord | undefined {
+    const raw = this.#db
+      .prepare("SELECT * FROM transcript_entries WHERE entry_id = ?")
+      .get(entryId);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    const index = this.#projectTranscriptEntryIndex(row);
+    const contentText = this.#readBlobText(index.contentBlobHash);
+    const nativePayload = parseJsonUnknown(optStr(row, "native_payload_json"));
+    const extra = parseJsonWithSchema(
+      optStr(row, "extra_json"),
+      extraRecordSchema,
+    );
+
+    return {
+      ...extra,
+      ...index,
+      ...(contentText !== undefined ? { contentText } : {}),
+      ...(nativePayload !== undefined ? { nativePayload } : {}),
+    };
+  }
+
+  getAttachmentContent(attachmentId: string):
+    | {
+        readonly attachment: TranscriptAttachmentRef;
+        readonly bytes?: Uint8Array;
+      }
+    | undefined {
+    const raw = this.#db
+      .prepare("SELECT * FROM transcript_attachments WHERE attachment_id = ?")
+      .get(attachmentId);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    const attachment = this.#projectAttachmentRow(row);
+    const bytes = this.#readBlobBytes(optStr(row, "blob_hash"));
+    return {
+      attachment,
+      ...(bytes !== undefined ? { bytes } : {}),
+    };
+  }
+
+  getSessionUsageLedger(sessionId: string): readonly UsageLedgerEntry[] {
+    return this.#db
+      .prepare(
+        "SELECT * FROM usage_ledger WHERE session_id = ? ORDER BY observed_at ASC",
+      )
+      .all(sessionId)
+      .map((row) => {
+        const plain = asPlainRow(row);
+        const harnessVersion = optStr(plain, "harness_version");
+        const provider = optStr(plain, "provider");
+        const model = optStr(plain, "model");
+        const nativeStepId = optStr(plain, "native_step_id");
+        const tokens = parseJsonWithSchema(
+          optStr(plain, "tokens_json"),
+          tokenUsageSchema,
+        );
+        const usageIncomplete = optBool(plain, "usage_incomplete");
+        const cost = parseJsonWithSchema(
+          optStr(plain, "cost_json"),
+          usageCostSchema,
+        );
+        const quotaSnapshotId = optStr(plain, "quota_snapshot_id");
+        const nativeUsage = parseJsonUnknown(
+          optStr(plain, "native_usage_json"),
+        );
+        return {
+          ledgerId: reqStr(plain, "ledger_id"),
+          nodeId: reqStr(plain, "node_id"),
+          sessionId: reqStr(plain, "session_id"),
+          turnId: reqStr(plain, "turn_id"),
+          harness: reqStr(plain, "harness"),
+          ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+          ...(provider !== undefined ? { provider } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(nativeStepId !== undefined ? { nativeStepId } : {}),
+          observedAt: reqStr(plain, "observed_at"),
+          ...(tokens !== undefined ? { tokens } : {}),
+          ...(usageIncomplete !== undefined ? { usageIncomplete } : {}),
+          ...(cost !== undefined ? { cost } : {}),
+          ...(quotaSnapshotId !== undefined ? { quotaSnapshotId } : {}),
+          ...(nativeUsage !== undefined ? { nativeUsage } : {}),
+        };
+      });
+  }
+
+  getStorageAndOutboxStats(): {
+    readonly storage: DaemonDiagnostics["storage"];
+    readonly outbox: DaemonDiagnostics["outbox"];
+    readonly transcriptGapsCount: number;
+  } {
+    let dbBytes = 0;
+    try {
+      dbBytes = statSync(this.#dbPath).size;
+    } catch {
+      dbBytes = 0;
+    }
+    const blobRow = asPlainRow(
+      this.#db
+        .prepare(
+          "SELECT COALESCE(SUM(byte_length), 0) AS total_bytes FROM transcript_blobs",
+        )
+        .get(),
+    );
+    const gapRow = asPlainRow(
+      this.#db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM transcript_entries WHERE kind = 'gap' OR completeness = 'missing_gap'",
+        )
+        .get(),
+    );
+    const outboxRow = asPlainRow(
+      this.#db
+        .prepare(
+          "SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(payload_json)), 0) AS bytes FROM outbox",
+        )
+        .get(),
+    );
+    const disk = this.#checkAvailableDiskBytes();
+
+    return {
+      storage: {
+        dbBytes,
+        blobBytes: reqNum(blobRow, "total_bytes"),
+        ...(disk.availableDiskBytes !== undefined
+          ? { availableDiskBytes: disk.availableDiskBytes }
+          : {}),
+        capacityBlocked: disk.capacityBlocked,
+      },
+      outbox: {
+        pendingCount: reqNum(outboxRow, "cnt"),
+        pendingBytes: reqNum(outboxRow, "bytes"),
+        ackedCount: 0,
+      },
+      transcriptGapsCount: reqNum(gapRow, "cnt"),
+    };
+  }
+
+  #projectToolCall(row: SqlRow): ToolCall {
+    const parentToolCallId = optStr(row, "parent_tool_call_id");
+    const endedAt = optStr(row, "ended_at");
+    const durationMs = optNum(row, "duration_ms");
+    const inputEntryId = optStr(row, "input_entry_id");
+    const outputEntryId = optStr(row, "output_entry_id");
+    return {
+      toolCallId: reqStr(row, "tool_call_id"),
+      sessionId: reqStr(row, "session_id"),
+      turnId: reqStr(row, "turn_id"),
+      ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
+      toolName: reqStr(row, "tool_name"),
+      status: toolCallStatusSchema.parse(reqStr(row, "status")),
+      startedAt: reqStr(row, "started_at"),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(inputEntryId !== undefined ? { inputEntryId } : {}),
+      ...(outputEntryId !== undefined ? { outputEntryId } : {}),
+      completeness: transcriptCompletenessSchema.parse(
+        reqStr(row, "completeness"),
+      ),
+    };
+  }
+
+  #projectMilestone(row: SqlRow): MilestoneEvent {
+    const turnId = optStr(row, "turn_id");
+    const byteLength = optNum(row, "byte_length");
+    const durationMs = optNum(row, "duration_ms");
+    const completenessRaw = optStr(row, "completeness");
+    const completeness =
+      completenessRaw !== undefined
+        ? transcriptCompletenessSchema.parse(completenessRaw)
+        : undefined;
+    const turnStatusRaw = optStr(row, "turn_status");
+    const turnStatus =
+      turnStatusRaw !== undefined
+        ? turnStatusSchema.parse(turnStatusRaw)
+        : undefined;
+    const toolCallId = optStr(row, "tool_call_id");
+    const toolName = optStr(row, "tool_name");
+    const errorCode = optStr(row, "error_code");
+    return {
+      milestoneId: reqStr(row, "milestone_id"),
+      sessionId: reqStr(row, "session_id"),
+      sequence: reqNum(row, "sequence"),
+      ...(turnId !== undefined ? { turnId } : {}),
+      kind: milestoneKindSchema.parse(reqStr(row, "kind")),
+      observedAt: reqStr(row, "observed_at"),
+      summary: reqStr(row, "summary"),
+      ...(byteLength !== undefined ? { byteLength } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(completeness !== undefined ? { completeness } : {}),
+      ...(turnStatus !== undefined ? { turnStatus } : {}),
+      ...(toolCallId !== undefined ? { toolCallId } : {}),
+      ...(toolName !== undefined ? { toolName } : {}),
+      ...(errorCode !== undefined ? { errorCode } : {}),
+    };
+  }
+
+  #projectAttachmentRow(row: SqlRow): TranscriptAttachmentRef {
+    const delivery =
+      reqStr(row, "delivery") === "inline_bytes"
+        ? "inline_bytes"
+        : "external_reference";
+    const mediaType = optStr(row, "media_type");
+    const originalName = optStr(row, "original_name");
+    const byteLength = optNum(row, "byte_length");
+    const sha256 = optStr(row, "sha256");
+    const externalUri = optStr(row, "external_uri");
+    return {
+      attachmentId: reqStr(row, "attachment_id"),
+      delivery,
+      ...(mediaType !== undefined ? { mediaType } : {}),
+      ...(originalName !== undefined ? { originalName } : {}),
+      ...(byteLength !== undefined ? { byteLength } : {}),
+      ...(sha256 !== undefined ? { sha256 } : {}),
+      ...(externalUri !== undefined ? { externalUri } : {}),
+    };
+  }
+
+  #projectTranscriptEntryIndex(row: SqlRow): TranscriptEntryIndex {
+    const turnId = optStr(row, "turn_id");
+    const harness = optStr(row, "harness");
+    const harnessVersion = optStr(row, "harness_version");
+    const nativeType = optStr(row, "native_type");
+    const nativeItemId = optStr(row, "native_item_id");
+    const toolCallId = optStr(row, "tool_call_id");
+    const parentToolCallId = optStr(row, "parent_tool_call_id");
+    const contentBlobHash = optStr(row, "blob_hash");
+    const replacesEquivalentEntryIds = parseJsonWithSchema(
+      optStr(row, "replaces_entry_ids_json"),
+      stringArraySchema,
+    );
+    const omittedBytes = optNum(row, "omitted_bytes");
+    const summary = optStr(row, "summary");
+    const attachmentId = optStr(row, "attachment_id");
+    let attachment: TranscriptAttachmentRef | undefined;
+    if (attachmentId !== undefined) {
+      const attRaw = this.#db
+        .prepare("SELECT * FROM transcript_attachments WHERE attachment_id = ?")
+        .get(attachmentId);
+      if (attRaw !== undefined) {
+        attachment = this.#projectAttachmentRow(asPlainRow(attRaw));
+      }
+    }
+
+    return {
+      entryId: reqStr(row, "entry_id"),
+      sessionId: reqStr(row, "session_id"),
+      sequence: reqNum(row, "sequence"),
+      ...(turnId !== undefined ? { turnId } : {}),
+      observedAt: reqStr(row, "observed_at"),
+      source: reqStr(row, "source") === "star" ? "star" : "harness",
+      ...(harness !== undefined ? { harness } : {}),
+      ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+      kind: transcriptEntryKindSchema.parse(reqStr(row, "kind")),
+      ...(nativeType !== undefined ? { nativeType } : {}),
+      ...(nativeItemId !== undefined ? { nativeItemId } : {}),
+      ...(toolCallId !== undefined ? { toolCallId } : {}),
+      ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
+      role: transcriptEntryRoleSchema.parse(reqStr(row, "role")),
+      ...(contentBlobHash !== undefined ? { contentBlobHash } : {}),
+      ...(replacesEquivalentEntryIds !== undefined
+        ? { replacesEquivalentEntryIds: [...replacesEquivalentEntryIds] }
+        : {}),
+      byteLength: reqNum(row, "byte_length"),
+      completeness: transcriptCompletenessSchema.parse(
+        reqStr(row, "completeness"),
+      ),
+      ...(omittedBytes !== undefined ? { omittedBytes } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+      ...(attachment !== undefined ? { attachment } : {}),
+    };
+  }
+}

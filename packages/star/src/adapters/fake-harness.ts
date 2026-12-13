@@ -1,0 +1,513 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
+
+import {
+  observedTargetSchema,
+  tokenUsageSchema,
+  toolCallStatusSchema,
+  transcriptCompletenessSchema,
+  transcriptEntryKindSchema,
+  transcriptEntryRoleSchema,
+  turnErrorSchema,
+  usageCostSchema,
+  type CatalogModel,
+  type HarnessHealth,
+} from "@star/protocol";
+import { z } from "zod";
+
+import { buildManagedHarnessEnv, resolveExecutableOnPath } from "./env.ts";
+import {
+  JsonRpcProtocolError,
+  JsonRpcStdioClient,
+  type PooledWorker,
+  type StdioWorkerPool,
+} from "./jsonrpc-stdio.ts";
+import type {
+  HarnessProbeOutcome,
+  HarnessStreamEvent,
+  HarnessTurnOutcome,
+  HarnessTurnRequest,
+} from "./types.ts";
+
+const fakeInitializeResultSchema = z.object({
+  harnessVersion: z.string().optional(),
+  authenticated: z.boolean().optional(),
+  authError: z.string().optional(),
+  models: z
+    .array(
+      z.object({
+        model: z.string(),
+        provider: z.string().optional(),
+        displayName: z.string().optional(),
+        supportedEfforts: z.array(z.string()).optional(),
+        defaultEffort: z.string().optional(),
+        enabled: z.boolean().optional(),
+      }),
+    )
+    .optional(),
+});
+
+const fakeSessionStartResultSchema = z.object({
+  nativeSessionId: z.string(),
+});
+
+const transcriptItemEventSchema = z.object({
+  kind: z.literal("transcript_item"),
+  itemKind: transcriptEntryKindSchema,
+  role: transcriptEntryRoleSchema,
+  observedAt: z.string().optional(),
+  nativeType: z.string().optional(),
+  nativeItemId: z.string().optional(),
+  toolCallId: z.string().optional(),
+  parentToolCallId: z.string().optional(),
+  contentText: z.string().optional(),
+  completeness: transcriptCompletenessSchema,
+  omittedBytes: z.number().int().positive().optional(),
+  summary: z.string().optional(),
+  attachment: z
+    .object({
+      attachmentId: z.string().optional(),
+      delivery: z.enum(["inline_bytes", "external_reference"]),
+      mediaType: z.string().optional(),
+      originalName: z.string().optional(),
+      bytesBase64: z.string().optional(),
+      externalUri: z.string().optional(),
+    })
+    .optional(),
+  nativePayload: z.unknown().optional(),
+  extraFields: z.record(z.string(), z.unknown()).optional(),
+});
+
+const toolCallEventSchema = z.object({
+  kind: z.literal("tool_call"),
+  toolCallId: z.string(),
+  parentToolCallId: z.string().optional(),
+  toolName: z.string(),
+  status: toolCallStatusSchema,
+  observedAt: z.string().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  completeness: transcriptCompletenessSchema,
+  summary: z.string().optional(),
+  inputPayload: z.unknown().optional(),
+  outputPayload: z.unknown().optional(),
+  nativePayload: z.unknown().optional(),
+});
+
+const usageEventSchema = z.object({
+  kind: z.literal("usage"),
+  observedAt: z.string(),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  nativeStepId: z.string().optional(),
+  tokens: tokenUsageSchema.optional(),
+  usageIncomplete: z.boolean().optional(),
+  cost: usageCostSchema.optional(),
+  nativeUsage: z.unknown().optional(),
+});
+
+const turnCompletedParamsSchema = z.object({
+  turnId: z.string(),
+  status: z.enum(["completed", "interrupted", "failed", "lost"]),
+  observedTarget: observedTargetSchema.optional(),
+  resultText: z.string().optional(),
+  error: turnErrorSchema.optional(),
+  nativeContextRecoverable: z.boolean().optional(),
+  hasTranscriptGap: z.boolean().optional(),
+});
+
+const turnNotificationHeaderSchema = z.object({
+  turnId: z.string(),
+});
+
+function resolveCommandSpec(
+  scriptOrCommand: string,
+  daemonEnv: Readonly<Record<string, string | undefined>>,
+):
+  | {
+      readonly kind: "ok";
+      readonly command: string;
+      readonly args: readonly string[];
+    }
+  | { readonly kind: "not_found"; readonly message: string }
+  | { readonly kind: "spawn_failed"; readonly message: string } {
+  const isPathLike =
+    scriptOrCommand.includes("/") ||
+    scriptOrCommand.includes("\\") ||
+    /\.(?:ts|mts|js|mjs|cjs)$/iu.test(scriptOrCommand);
+
+  if (isPathLike) {
+    const resolvedPath = path.resolve(scriptOrCommand);
+    if (!existsSync(resolvedPath)) {
+      return {
+        kind: "spawn_failed",
+        message: `Test harness script does not exist: ${resolvedPath}`,
+      };
+    }
+    if (/\.(?:ts|mts|js|mjs|cjs)$/iu.test(resolvedPath)) {
+      return {
+        kind: "ok",
+        command: process.execPath,
+        args: ["--disable-warning=ExperimentalWarning", resolvedPath],
+      };
+    }
+    return {
+      kind: "ok",
+      command: resolvedPath,
+      args: [],
+    };
+  }
+
+  const found = resolveExecutableOnPath(scriptOrCommand, daemonEnv.PATH);
+  if (found === undefined) {
+    return {
+      kind: "not_found",
+      message: `Command '${scriptOrCommand}' not found on daemon PATH.`,
+    };
+  }
+  return { kind: "ok", command: found, args: [] };
+}
+
+export class FakeHarnessAdapter {
+  readonly harness = "fake";
+  readonly #scriptOrCommand: string;
+  readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
+  readonly #pool: StdioWorkerPool;
+
+  constructor(options: {
+    readonly scriptOrCommand: string;
+    readonly daemonEnv: Readonly<Record<string, string | undefined>>;
+    readonly pool: StdioWorkerPool;
+  }) {
+    this.#scriptOrCommand = options.scriptOrCommand;
+    this.#daemonEnv = options.daemonEnv;
+    this.#pool = options.pool;
+  }
+
+  async probe(cwd: string): Promise<HarnessProbeOutcome> {
+    const observedAt = new Date().toISOString();
+    const spec = resolveCommandSpec(this.#scriptOrCommand, this.#daemonEnv);
+    if (spec.kind !== "ok") {
+      return {
+        health: {
+          harness: this.harness,
+          status: spec.kind,
+          command: this.#scriptOrCommand,
+          message: spec.message,
+          observedAt,
+        },
+        models: [],
+      };
+    }
+
+    const client = new JsonRpcStdioClient({
+      command: spec.command,
+      args: spec.args,
+      cwd,
+      env: buildManagedHarnessEnv(this.#daemonEnv),
+    });
+
+    try {
+      const initRaw = await client.request("initialize", { cwd });
+      const init = fakeInitializeResultSchema.parse(initRaw);
+      if (init.authenticated === false || init.authError !== undefined) {
+        const health: HarnessHealth = {
+          harness: this.harness,
+          status: "auth_failed",
+          command: spec.command,
+          ...(init.harnessVersion !== undefined
+            ? { version: init.harnessVersion }
+            : {}),
+          message: init.authError ?? "Authentication failed.",
+          observedAt,
+        };
+        return { health, models: [] };
+      }
+
+      const models: CatalogModel[] = (init.models ?? []).map((entry) => ({
+        harness: this.harness,
+        model: entry.model,
+        ...(entry.provider !== undefined ? { provider: entry.provider } : {}),
+        ...(entry.displayName !== undefined
+          ? { displayName: entry.displayName }
+          : {}),
+        supportedEfforts: [...(entry.supportedEfforts ?? [])],
+        ...(entry.defaultEffort !== undefined
+          ? { defaultEffort: entry.defaultEffort }
+          : {}),
+        enabled: entry.enabled ?? true,
+        observedAt,
+      }));
+
+      return {
+        health: {
+          harness: this.harness,
+          status: "ready",
+          command: spec.command,
+          ...(init.harnessVersion !== undefined
+            ? { version: init.harnessVersion }
+            : {}),
+          observedAt,
+        },
+        models,
+      };
+    } catch (error) {
+      const status =
+        error instanceof JsonRpcProtocolError && error.code === "PROTOCOL_ERROR"
+          ? "protocol_error"
+          : "spawn_failed";
+      return {
+        health: {
+          harness: this.harness,
+          status,
+          command: spec.command,
+          message: error instanceof Error ? error.message : String(error),
+          observedAt,
+        },
+        models: [],
+      };
+    } finally {
+      await client.terminate();
+    }
+  }
+
+  async runTurn(
+    request: HarnessTurnRequest,
+    onEvent: (event: HarnessStreamEvent) => void,
+    onWorkerAttached?: (worker: PooledWorker) => void,
+    onTurnDispatched?: (worker: PooledWorker) => void,
+  ): Promise<HarnessTurnOutcome> {
+    const spec = resolveCommandSpec(this.#scriptOrCommand, this.#daemonEnv);
+    if (spec.kind !== "ok") {
+      return {
+        status: "failed",
+        error: {
+          code: spec.kind,
+          message: spec.message,
+        },
+        nativeContextRecoverable: false,
+      };
+    }
+
+    let acquired: { readonly worker: PooledWorker; readonly cacheHit: boolean };
+    try {
+      acquired = await this.#pool.acquireWorker({
+        harness: this.harness,
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        spawnWorker: async () => {
+          const client = new JsonRpcStdioClient({
+            command: spec.command,
+            args: spec.args,
+            cwd: request.cwd,
+            env: buildManagedHarnessEnv(this.#daemonEnv),
+          });
+          try {
+            const initRaw = await client.request("initialize", {
+              cwd: request.cwd,
+            });
+            const init = fakeInitializeResultSchema.parse(initRaw);
+            if (init.authenticated === false || init.authError !== undefined) {
+              await client.terminate();
+              throw new JsonRpcProtocolError(
+                "RPC_ERROR",
+                init.authError ?? "Authentication failed.",
+                401,
+              );
+            }
+            return {
+              client,
+              ...(init.harnessVersion !== undefined
+                ? { harnessVersion: init.harnessVersion }
+                : {}),
+            };
+          } catch (error) {
+            await client.terminate();
+            throw error;
+          }
+        },
+      });
+    } catch (error) {
+      const errCode =
+        error instanceof JsonRpcProtocolError && error.rpcCode === 401
+          ? "auth_failed"
+          : "spawn_failed";
+      return {
+        status: "failed",
+        error: {
+          code: errCode,
+          message: error instanceof Error ? error.message : String(error),
+        },
+        nativeContextRecoverable: false,
+      };
+    }
+
+    const { worker } = acquired;
+    onWorkerAttached?.(worker);
+    if (request.tracingEnabled) {
+      onEvent({
+        kind: "trace",
+        phase: "worker_acquired",
+        detail: `cacheHit=${String(acquired.cacheHit)} pid=${String(worker.client.pid)}`,
+      });
+    }
+
+    try {
+      let nativeSessionId =
+        request.nativeSessionId ??
+        worker.nativeSessionIds.get(request.sessionId);
+      if (nativeSessionId === undefined) {
+        const startedRaw = await worker.client.request("session/start", {
+          sessionId: request.sessionId,
+          cwd: request.cwd,
+          model: request.target.model,
+        });
+        const started = fakeSessionStartResultSchema.parse(startedRaw);
+        nativeSessionId = started.nativeSessionId;
+        worker.nativeSessionIds.set(request.sessionId, nativeSessionId);
+      }
+
+      return await new Promise<HarnessTurnOutcome>((resolve) => {
+        let settled = false;
+
+        const finish = (outcome: HarnessTurnOutcome) => {
+          if (settled) return;
+          settled = true;
+          offNotify();
+          offExit();
+          resolve(outcome);
+        };
+
+        const offNotify = worker.client.onNotification((notification) => {
+          const header = turnNotificationHeaderSchema.safeParse(
+            notification.params,
+          );
+          if (!header.success || header.data.turnId !== request.turnId) {
+            return;
+          }
+
+          if (request.tracingEnabled) {
+            onEvent({
+              kind: "trace",
+              phase: "rpc_notification",
+              detail: notification.method,
+            });
+          }
+
+          if (notification.method === "turn/observed") {
+            const parsed = z
+              .object({ observedTarget: observedTargetSchema.optional() })
+              .safeParse(notification.params);
+            if (parsed.success && parsed.data.observedTarget !== undefined) {
+              onEvent({
+                kind: "observed_target",
+                observedTarget: parsed.data.observedTarget,
+              });
+            }
+          } else if (notification.method === "item/event") {
+            const parsed = z
+              .object({ event: transcriptItemEventSchema })
+              .safeParse(notification.params);
+            if (parsed.success) {
+              onEvent(parsed.data.event);
+            }
+          } else if (notification.method === "tool/event") {
+            const parsed = z
+              .object({ event: toolCallEventSchema })
+              .safeParse(notification.params);
+            if (parsed.success) {
+              onEvent(parsed.data.event);
+            }
+          } else if (notification.method === "turn/usage") {
+            const parsed = z
+              .object({ event: usageEventSchema })
+              .safeParse(notification.params);
+            if (parsed.success) {
+              onEvent(parsed.data.event);
+            }
+          } else if (notification.method === "turn/completed") {
+            const completed = turnCompletedParamsSchema.parse(
+              notification.params,
+            );
+            finish({
+              status: completed.status,
+              ...(completed.observedTarget !== undefined
+                ? { observedTarget: completed.observedTarget }
+                : {}),
+              ...(completed.resultText !== undefined
+                ? { resultText: completed.resultText }
+                : {}),
+              ...(completed.error !== undefined
+                ? { error: completed.error }
+                : {}),
+              nativeContextRecoverable:
+                completed.nativeContextRecoverable ?? true,
+              ...(completed.hasTranscriptGap !== undefined
+                ? { hasTranscriptGap: completed.hasTranscriptGap }
+                : {}),
+            });
+          }
+        });
+
+        const offExit = worker.client.onExit(() => {
+          void worker.client.terminate().then(() => {
+            finish({
+              status: "lost",
+              error: {
+                code: "process_crashed",
+                message:
+                  "Managed harness process exited unexpectedly before reporting turn completion.",
+              },
+              nativeContextRecoverable: false,
+              hasTranscriptGap: true,
+            });
+          });
+        });
+
+        void worker.client
+          .request("turn/start", {
+            sessionId: request.sessionId,
+            nativeSessionId,
+            turnId: request.turnId,
+            model: request.target.model,
+            ...(request.target.effort !== undefined
+              ? { effort: request.target.effort }
+              : {}),
+            prompt: request.prompt,
+            cwd: request.cwd,
+          })
+          .then(() => {
+            onTurnDispatched?.(worker);
+          })
+          .catch((error: unknown) => {
+            const code =
+              error instanceof JsonRpcProtocolError && error.rpcCode === 401
+                ? "auth_failed"
+                : error instanceof JsonRpcProtocolError && error.rpcCode === 429
+                  ? "rate_limited"
+                  : "harness_error";
+            finish({
+              status: "failed",
+              error: {
+                code,
+                message: error instanceof Error ? error.message : String(error),
+              },
+              nativeContextRecoverable: false,
+            });
+          });
+      });
+    } finally {
+      this.#pool.finishTurn(worker, request.turnId);
+    }
+  }
+
+  async interruptTurn(worker: PooledWorker, turnId: string): Promise<void> {
+    if (!worker.client.isAlive) {
+      return;
+    }
+    try {
+      await worker.client.request("turn/interrupt", { turnId }, 5000);
+    } catch {
+      // Interrupt receipt failure does not immediately settle the turn; turn waits for terminal proof.
+    }
+  }
+}
