@@ -1,0 +1,655 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+
+import { buildSafeAttachmentExportPath } from "@star/protocol";
+
+import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
+import { fakeHarnessBinPath } from "../support/test-harness.ts";
+
+function makeWorkspace(dir: string): {
+  readonly mode: "inherit";
+  readonly requestedCwd: string;
+  readonly effectiveCwd: string;
+  readonly repoRoot: string;
+  readonly dirty: {
+    readonly staged: boolean;
+    readonly unstaged: boolean;
+    readonly untrackedProtected: boolean;
+    readonly ignoredOnly: boolean;
+  };
+  readonly keepWorktree: false;
+  readonly worktreeRetained: false;
+} {
+  return {
+    mode: "inherit",
+    requestedCwd: dir,
+    effectiveCwd: dir,
+    repoRoot: dir,
+    dirty: {
+      staged: false,
+      unstaged: false,
+      untrackedProtected: false,
+      ignoredOnly: false,
+    },
+    keepWorktree: false,
+    worktreeRetained: false,
+  };
+}
+
+void describe("Capacity protection and mid-turn transcript gap degradation", () => {
+  void it("rejects new turns below threshold without SQLite writes, allows read/close/sync, and auto-recovers when space returns", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-cap-unit-"));
+    const freeBytesFile = path.join(dir, "free-bytes.txt");
+    writeFileSync(freeBytesFile, "50000\n", "utf8");
+
+    const storage = new StarStorage({
+      dbPath: path.join(dir, "star.db"),
+      stateDir: dir,
+      nodeId: "node-cap-1",
+      minFreeDiskBytes: 10_000,
+      testFreeBytesFile: freeBytesFile,
+    });
+
+    try {
+      const openSession = storage.acceptInvoke({
+        sessionId: "ses_cap_hub",
+        requestHash: "req_cap_1",
+        requestedTarget: { harness: "fake", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: makeWorkspace(dir),
+        prompt: "initial turn",
+        archiveMode: "hub",
+        archiveHubUrl: "http://hub.example.test",
+      });
+      assert.equal(openSession.kind, "accepted");
+      storage.settleTurn({
+        turnId: openSession.turn.turnId,
+        status: "completed",
+        observedTarget: { nativeSessionId: "nat_1" },
+        resultText: "ok",
+        nativeContextRecoverable: true,
+      });
+
+      // Drop simulated free bytes below 10_000 threshold.
+      writeFileSync(freeBytesFile, "4000\n", "utf8");
+      const statsBlocked = storage.getStorageAndOutboxStats();
+      assert.equal(statsBlocked.storage.capacityBlocked, true);
+      assert.equal(statsBlocked.storage.availableDiskBytes, 4000);
+
+      const rejectedInvoke = storage.acceptInvoke({
+        sessionId: "ses_cap_blocked",
+        requestHash: "req_cap_blocked",
+        requestedTarget: { harness: "fake", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: makeWorkspace(dir),
+        prompt: "should reject",
+        archiveMode: "local_only",
+      });
+      assert.equal(rejectedInvoke.kind, "insufficient_disk");
+      assert.equal(storage.getSession("ses_cap_blocked"), undefined);
+
+      const rejectedSend = storage.acceptSend({
+        sessionId: "ses_cap_hub",
+        requestHash: "req_send_blocked",
+        prompt: "send should reject",
+      });
+      assert.equal(rejectedSend.kind, "insufficient_disk");
+      assert.equal(storage.getSession("ses_cap_hub")?.turnCount, 1);
+
+      // Reads & outbox batch reading continue working during capacity block.
+      assert.equal(
+        storage.listSessions({ allRepos: true, includeClosed: false }).length,
+        1,
+      );
+      const pendingBatch = storage.readPendingOutboxBatch({
+        targetHubUrl: "http://hub.example.test",
+      });
+      assert.ok(pendingBatch !== undefined && pendingBatch.sentRows.length > 0);
+
+      // Restore capacity -> new sends accepted immediately.
+      writeFileSync(freeBytesFile, "50000\n", "utf8");
+      const recoveredSend = storage.acceptSend({
+        sessionId: "ses_cap_hub",
+        requestHash: "req_send_ok",
+        prompt: "recovered",
+      });
+      assert.equal(recoveredSend.kind, "accepted");
+
+      storage.settleTurn({
+        turnId: recoveredSend.turn.turnId,
+        status: "completed",
+        resultText: "all good",
+        nativeContextRecoverable: true,
+      });
+      const closed = storage.closeSession("ses_cap_hub");
+      assert.equal(closed.kind, "closed");
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("degrades mid-turn transcript writes into missing_gap when capacity exhausts in-flight without failing completed turn or tool calls", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-cap-inflight-"));
+    const freeBytesFile = path.join(dir, "free-bytes.txt");
+    const gateFile = path.join(dir, "continue-turn.flag");
+    const fakeCfgPath = path.join(dir, "fake.json");
+    writeFileSync(freeBytesFile, "50000\n", "utf8");
+    writeFileSync(
+      fakeCfgPath,
+      JSON.stringify({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["medium"],
+            defaultEffort: "medium",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "inflight-exhaust",
+            waitForFileBeforeTurnStart: gateFile,
+            events: [
+              {
+                method: "tool/event",
+                event: {
+                  kind: "tool_call",
+                  toolCallId: "tc_big",
+                  toolName: "shell",
+                  status: "completed",
+                  completeness: "complete",
+                  outputText: "large-tool-output-".repeat(500),
+                },
+              },
+              {
+                method: "item/event",
+                event: {
+                  kind: "transcript_item",
+                  itemKind: "assistant_message",
+                  role: "final",
+                  contentText: "large-assistant-output-".repeat(500),
+                  completeness: "complete",
+                },
+              },
+            ],
+            resultText: "final-result-body-".repeat(500),
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const storage = new StarStorage({
+      dbPath: path.join(dir, "star.db"),
+      stateDir: dir,
+      nodeId: "node-inflight-cap",
+      minFreeDiskBytes: 10_000,
+      testFreeBytesFile: freeBytesFile,
+    });
+    const coordinator = new DaemonCoordinator({
+      storage,
+      daemonEnv: {
+        ...process.env,
+        STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
+        STAR_TEST_FAKE_HARNESS_CONFIG: fakeCfgPath,
+        STAR_MIN_FREE_BYTES: "10000",
+        STAR_TEST_FREE_BYTES_FILE: freeBytesFile,
+      },
+      dbInitMs: 1,
+    });
+
+    try {
+      const invoked = await coordinator.invoke({
+        harness: "fake",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        cwd: dir,
+        prompt: "inflight-exhaust",
+      });
+      assert.equal(invoked.ok, true);
+      if (!invoked.ok) {
+        return;
+      }
+
+      // Simulate disk exhausting AFTER turn acceptance while turn is running!
+      writeFileSync(freeBytesFile, "500\n", "utf8");
+      writeFileSync(gateFile, "go\n", "utf8");
+
+      const waited = await coordinator.waitForTurns({
+        targets: [invoked.body.turn.turnId],
+        mode: "all",
+        timeoutMs: 10_000,
+      });
+      assert.equal(waited.ok, true);
+      if (!waited.ok) {
+        return;
+      }
+
+      const settledTurn = waited.body.turns[0]!;
+      assert.equal(settledTurn.status, "completed");
+      assert.equal(settledTurn.hasTranscriptGap, true);
+      // Missing result body must NOT be stored/reported as complete.
+      assert.equal(settledTurn.resultText, undefined);
+
+      const detail = coordinator.getTurnDetail(settledTurn.turnId);
+      assert.ok(detail !== undefined);
+      const tc = detail.toolCalls.find((c) => c.toolCallId === "tc_big");
+      assert.ok(tc !== undefined);
+      assert.equal(tc.status, "completed");
+      assert.equal(tc.completeness, "missing_gap");
+
+      assert.ok(
+        detail.transcriptEntries.some(
+          (e) => e.kind === "gap" && e.completeness === "missing_gap",
+        ),
+      );
+      assert.equal(
+        detail.transcriptEntries.some(
+          (e) =>
+            e.kind === "assistant_message" && e.completeness === "complete",
+        ),
+        false,
+      );
+
+      const diagnostics = await coordinator.getDiagnostics({ cwd: dir });
+      assert.equal(diagnostics.storage.capacityBlocked, true);
+      assert.ok(diagnostics.transcriptGapsCount >= 1);
+
+      // While still blocked, new invoke returns 507 CAPACITY_EXCEEDED.
+      const rejected = await coordinator.invoke({
+        harness: "fake",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        cwd: dir,
+        prompt: "inflight-exhaust",
+      });
+      assert.equal(rejected.ok, false);
+      if (!rejected.ok) {
+        assert.equal(rejected.error.status, 507);
+        assert.equal(rejected.error.body.code, "CAPACITY_EXCEEDED");
+      }
+
+      // Close continues working while capacityBlocked, and restoring free bytes reopens invoke.
+      const closed = await coordinator.closeSession(
+        invoked.body.session.sessionId,
+        {
+          force: false,
+          keepWorktree: false,
+        },
+      );
+      assert.equal(closed.ok, true);
+
+      writeFileSync(freeBytesFile, "50000\n", "utf8");
+      const reopened = await coordinator.invoke({
+        harness: "fake",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        cwd: dir,
+        prompt: "inflight-exhaust",
+      });
+      assert.equal(reopened.ok, true);
+      if (reopened.ok) {
+        await coordinator.waitForTurns({
+          targets: [reopened.body.turn.turnId],
+          mode: "all",
+          timeoutMs: 10_000,
+        });
+        await coordinator.closeSession(reopened.body.session.sessionId, {
+          force: false,
+          keepWorktree: false,
+        });
+      }
+    } finally {
+      await coordinator.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("degrades cleanly on real SQLITE_FULL triggers across in-flight writes and settleTurn, and flushes deferred gaps and settlements on recovery", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-sqlite-full-"));
+    const dbPath = path.join(dir, "star.db");
+    const gateFile = path.join(dir, "go.flag");
+    const fakeCfgPath = path.join(dir, "fake.json");
+    writeFileSync(
+      fakeCfgPath,
+      JSON.stringify({
+        harnessVersion: "fake-full-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["medium"],
+            defaultEffort: "medium",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "trigger-sqlite-full",
+            waitForFileBeforeTurnStart: gateFile,
+            events: [
+              {
+                method: "tool/event",
+                event: {
+                  kind: "tool_call",
+                  toolCallId: "tc_full_1",
+                  toolName: "shell",
+                  status: "completed",
+                  completeness: "complete",
+                  outputText: "tool-output-should-degrade",
+                },
+              },
+              {
+                method: "item/event",
+                event: {
+                  kind: "transcript_item",
+                  itemKind: "assistant_message",
+                  role: "final",
+                  contentText: "assistant-output-should-degrade",
+                  completeness: "complete",
+                },
+              },
+              {
+                method: "turn/usage",
+                event: {
+                  kind: "usage",
+                  provider: "acme",
+                  model: "acme/shared-model",
+                  observedAt: "2026-12-13T00:00:00.000Z",
+                  tokens: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+                },
+              },
+            ],
+            resultText: "final-result-should-degrade",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const storage = new StarStorage({
+      dbPath,
+      stateDir: dir,
+      nodeId: "node-sqlite-full",
+      minFreeDiskBytes: 0,
+    });
+    const coordinator = new DaemonCoordinator({
+      storage,
+      daemonEnv: {
+        ...process.env,
+        STAR_DISABLE_AGY_QUOTA: "1",
+        STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
+        STAR_TEST_FAKE_HARNESS_CONFIG: fakeCfgPath,
+      },
+      dbInitMs: 1,
+    });
+
+    const installFullTriggers = (includeTurnUpdate: boolean) => {
+      const raw = new DatabaseSync(dbPath);
+      try {
+        for (const [name, table] of [
+          ["tr_full_blobs", "transcript_blobs"],
+          ["tr_full_entries", "transcript_entries"],
+          ["tr_full_tools", "tool_calls"],
+          ["tr_full_usage", "usage_ledger"],
+          ["tr_full_milestones", "milestones"],
+        ] as const) {
+          raw.exec(
+            `CREATE TRIGGER IF NOT EXISTS ${name} BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'SQLITE_FULL: database or disk is full'); END;`,
+          );
+        }
+        if (includeTurnUpdate) {
+          raw.exec(
+            `CREATE TRIGGER IF NOT EXISTS tr_full_turns_upd BEFORE UPDATE ON turns BEGIN SELECT RAISE(ABORT, 'SQLITE_FULL: database or disk is full'); END;`,
+          );
+        }
+      } finally {
+        raw.close();
+      }
+    };
+
+    const dropFullTriggers = () => {
+      const raw = new DatabaseSync(dbPath);
+      try {
+        for (const name of [
+          "tr_full_blobs",
+          "tr_full_entries",
+          "tr_full_tools",
+          "tr_full_usage",
+          "tr_full_milestones",
+          "tr_full_turns_upd",
+        ]) {
+          raw.exec(`DROP TRIGGER IF EXISTS ${name};`);
+        }
+      } finally {
+        raw.close();
+      }
+    };
+
+    try {
+      // Case 1: Triggers block all transcript/tool/usage/milestone writes during turn + result blob on settle.
+      const inv1 = await coordinator.invoke({
+        harness: "fake",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        cwd: dir,
+        prompt: "trigger-sqlite-full",
+      });
+      assert.equal(inv1.ok, true);
+      if (!inv1.ok) return;
+
+      installFullTriggers(false);
+      writeFileSync(gateFile, "go\n", "utf8");
+
+      const wait1 = await coordinator.waitForTurns({
+        targets: [inv1.body.turn.turnId],
+        mode: "all",
+        timeoutMs: 10_000,
+      });
+      assert.equal(wait1.ok, true);
+      if (!wait1.ok) return;
+      assert.equal(wait1.body.turns[0]?.status, "completed");
+      assert.equal(wait1.body.turns[0]?.hasTranscriptGap, true);
+      assert.equal(wait1.body.turns[0]?.resultText, undefined);
+
+      dropFullTriggers();
+      storage.flushDeferredGapsIfSpaceAvailable();
+
+      const detail1 = storage.getTurnDetail(inv1.body.turn.turnId);
+      assert.ok(detail1 !== undefined);
+      assert.equal(detail1.turn.hasTranscriptGap, true);
+      assert.ok(
+        detail1.transcriptEntries.some(
+          (e) => e.kind === "gap" && e.completeness === "missing_gap",
+        ),
+      );
+      const milestones1 = storage.getMilestones(
+        inv1.body.session.sessionId,
+        {},
+      );
+      assert.ok(
+        milestones1.some(
+          (m) =>
+            m.kind === "transcript.gap_detected" &&
+            m.completeness === "missing_gap",
+        ),
+      );
+
+      // Case 2: Even UPDATE turns throws SQLITE_FULL at settleTurn -> deferred settlement still resolves waiter & flushes on recovery.
+      rmSync(gateFile, { force: true });
+      const inv2 = await coordinator.invoke({
+        harness: "fake",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        cwd: dir,
+        prompt: "trigger-sqlite-full",
+      });
+      assert.equal(inv2.ok, true);
+      if (!inv2.ok) return;
+
+      installFullTriggers(true);
+      writeFileSync(gateFile, "go\n", "utf8");
+
+      const wait2 = await coordinator.waitForTurns({
+        targets: [inv2.body.turn.turnId],
+        mode: "all",
+        timeoutMs: 10_000,
+      });
+      assert.equal(wait2.ok, true);
+      if (!wait2.ok) return;
+      assert.equal(wait2.body.turns[0]?.status, "completed");
+      assert.equal(wait2.body.turns[0]?.hasTranscriptGap, true);
+
+      dropFullTriggers();
+      storage.flushDeferredGapsIfSpaceAvailable();
+      const settledAfterFlush = storage.getTurnDetail(inv2.body.turn.turnId);
+      assert.equal(settledAfterFlush?.turn.status, "completed");
+      assert.equal(settledAfterFlush?.turn.hasTranscriptGap, true);
+      assert.ok(
+        settledAfterFlush?.transcriptEntries.some(
+          (e) => e.kind === "gap" && e.completeness === "missing_gap",
+        ),
+      );
+    } finally {
+      await coordinator.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("maintains strictly monotonic updated_at, single-enqueue per acceptInvoke/acceptSend tx, and @star/protocol attachment export paths", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-storage-invariants-"));
+    const dbPath = path.join(dir, "star.db");
+    const storage = new StarStorage({
+      dbPath,
+      stateDir: dir,
+      nodeId: "node-invariants",
+    });
+
+    try {
+      const hubUrl = "http://hub.invariants.test";
+      const inv = storage.acceptInvoke({
+        sessionId: "ses_inv_single",
+        requestHash: "req_inv_single",
+        requestedTarget: { harness: "fake", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: makeWorkspace(dir),
+        prompt: "hello",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(inv.kind, "accepted");
+
+      const rawDb = new DatabaseSync(dbPath);
+      try {
+        const invokeSessionRows = rawDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM outbox WHERE session_id = ? AND fact_kind = 'session'",
+          )
+          .get("ses_inv_single") as { readonly cnt: number };
+        assert.equal(
+          invokeSessionRows.cnt,
+          1,
+          "acceptInvoke must enqueue session once per tx",
+        );
+      } finally {
+        rawDb.close();
+      }
+
+      const attEntry = storage.appendTranscriptEntry({
+        sessionId: "ses_inv_single",
+        turnId: inv.turn.turnId,
+        source: "harness",
+        harness: "fake",
+        kind: "attachment",
+        role: "standalone",
+        completeness: "complete",
+        attachment: {
+          attachmentId: ".att_dot_id",
+          delivery: "inline_bytes",
+          mediaType: "image/png",
+          originalName: ".hidden.png",
+          bytes: new Uint8Array([1, 2, 3]),
+        },
+      });
+      assert.equal(attEntry.attachmentId, ".att_dot_id");
+      const attContent = storage.getAttachmentContent(".att_dot_id");
+      assert.equal(
+        attContent?.attachment.relativeExportPath,
+        buildSafeAttachmentExportPath(".att_dot_id", ".hidden.png"),
+      );
+      assert.equal(
+        attContent?.attachment.relativeExportPath?.startsWith("attachments/."),
+        false,
+      );
+
+      storage.settleTurn({
+        turnId: inv.turn.turnId,
+        status: "completed",
+        observedTarget: { nativeSessionId: "nat_inv_1" },
+        resultText: "done",
+        nativeContextRecoverable: true,
+      });
+
+      const send2 = storage.acceptSend({
+        sessionId: "ses_inv_single",
+        requestHash: "req_send_single",
+        prompt: "turn 2",
+      });
+      assert.equal(send2.kind, "accepted");
+      const rawDb2 = new DatabaseSync(dbPath);
+      try {
+        const sendTurnRows = rawDb2
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM outbox WHERE fact_kind = 'turn' AND fact_id = ?",
+          )
+          .get(send2.turn.turnId) as { readonly cnt: number };
+        assert.equal(
+          sendTurnRows.cnt,
+          1,
+          "acceptSend must enqueue turn once per tx",
+        );
+      } finally {
+        rawDb2.close();
+      }
+      storage.settleTurn({
+        turnId: send2.turn.turnId,
+        status: "completed",
+        resultText: "done 2",
+        nativeContextRecoverable: true,
+      });
+
+      const closed = storage.closeSession("ses_inv_single");
+      assert.equal(closed.kind, "closed");
+      if (closed.kind !== "closed") return;
+      const closedUpdatedMs = Date.parse(closed.session.updatedAt);
+
+      const patched = storage.updateSessionWorkspace("ses_inv_single", {
+        worktreeRetained: false,
+        dirty: {
+          staged: false,
+          unstaged: false,
+          untrackedProtected: false,
+          ignoredOnly: true,
+        },
+      });
+      assert.ok(patched !== undefined);
+      assert.ok(
+        Date.parse(patched.updatedAt) > closedUpdatedMs,
+        `Expected strictly monotonic updatedAt after close (${patched.updatedAt} > ${closed.session.updatedAt})`,
+      );
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

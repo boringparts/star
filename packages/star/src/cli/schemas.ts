@@ -15,6 +15,7 @@ import {
   modelSchema,
   nodeIdSchema,
   observedTargetSchema,
+  quotaResponseSchema,
   requestIdSchema,
   sessionIdSchema,
   turnErrorSchema,
@@ -137,12 +138,23 @@ export const statusInputSchema = z.object({
   id: urlSafeIdSchema,
 });
 
+export const archiveSyncStatusSchema = z.object({
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  state: z.enum(["local_only", "pending", "confirmed"]),
+  pendingCount: z.number().int().nonnegative(),
+  pendingBytes: z.number().int().nonnegative(),
+  lastSyncAt: isoTimestampSchema.optional(),
+  lastSyncError: z.string().min(1).optional(),
+});
+
 export const sessionStatusOutputSchema = z.object({
   kind: z.literal("session"),
   session: agentSessionSchema,
   latestTurn: turnSchema.optional(),
   toolCallsCount: z.number().int().nonnegative(),
   transcriptGapsCount: z.number().int().nonnegative(),
+  archiveSync: archiveSyncStatusSchema.optional(),
 });
 
 export const turnStatusOutputSchema = z.object({
@@ -150,6 +162,7 @@ export const turnStatusOutputSchema = z.object({
   session: agentSessionSchema,
   turn: turnSchema,
   toolCallsCount: z.number().int().nonnegative(),
+  archiveSync: archiveSyncStatusSchema.optional(),
 });
 
 export const listInputSchema = z.object({
@@ -217,6 +230,12 @@ export const doctorOutputSchema = z.object({
   ok: z.boolean(),
   diagnostics: daemonDiagnosticsSchema,
 });
+
+export const quotaInputSchema = z.object({
+  refresh: z.boolean().default(false),
+});
+
+export const quotaOutputSchema = quotaResponseSchema;
 
 export const cliFailurePayloadSchema = z.object({
   code: z.string().min(1),

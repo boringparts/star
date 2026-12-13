@@ -219,6 +219,9 @@ export class CodexAdapter implements HarnessAdapter {
   >();
   readonly #latestWorkerIdBySession = new Map<string, string>();
   readonly #latestWorkerBySession = new Map<string, PooledWorker>();
+  readonly #inflightQuotaClients = new Set<JsonRpcStdioClient>();
+  readonly #inflightQuotaPromises = new Set<Promise<unknown>>();
+  #shuttingDown = false;
 
   constructor(options: CodexAdapterOptions) {
     this.#daemonEnv = options.daemonEnv;
@@ -475,6 +478,9 @@ export class CodexAdapter implements HarnessAdapter {
   async probeQuota(): Promise<
     Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
   > {
+    if (this.#shuttingDown) {
+      return undefined;
+    }
     const observedAt = new Date().toISOString();
     const command = resolveExecutableOnPath(
       this.#commandName,
@@ -490,34 +496,54 @@ export class CodexAdapter implements HarnessAdapter {
       cwd: resolveQuotaWorkingDirectory(this.#daemonEnv),
       env: buildManagedHarnessEnv(this.#daemonEnv),
     });
+    this.#inflightQuotaClients.add(client);
 
-    try {
-      await this.#initializeClient(client);
-      const rawRateLimits = await client.request(
-        "account/rateLimits/read",
-        undefined,
-      );
-      return (
-        parseCodexRateLimitsToSnapshot(rawRateLimits, observedAt) ?? {
+    const run = (async (): Promise<
+      Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
+    > => {
+      try {
+        await this.#initializeClient(client);
+        const rawRateLimits = await client.request(
+          "account/rateLimits/read",
+          undefined,
+        );
+        if (this.#shuttingDown) {
+          return undefined;
+        }
+        return (
+          parseCodexRateLimitsToSnapshot(rawRateLimits, observedAt) ?? {
+            harness: this.harness,
+            observedAt,
+            rateLimitError:
+              "Codex account/rateLimits/read returned no windows.",
+            windows: [],
+          }
+        );
+      } catch (error) {
+        if (this.#shuttingDown) {
+          return undefined;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        const isAuth =
+          (error instanceof JsonRpcProtocolError && error.rpcCode === 401) ||
+          /auth|unauthorized|sign in|login/iu.test(message);
+        return {
           harness: this.harness,
           observedAt,
-          rateLimitError: "Codex account/rateLimits/read returned no windows.",
+          ...(isAuth ? { authError: message } : { rateLimitError: message }),
           windows: [],
-        }
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const isAuth =
-        (error instanceof JsonRpcProtocolError && error.rpcCode === 401) ||
-        /auth|unauthorized|sign in|login/iu.test(message);
-      return {
-        harness: this.harness,
-        observedAt,
-        ...(isAuth ? { authError: message } : { rateLimitError: message }),
-        windows: [],
-      };
+        };
+      } finally {
+        this.#inflightQuotaClients.delete(client);
+        await client.terminate();
+      }
+    })();
+
+    this.#inflightQuotaPromises.add(run);
+    try {
+      return await run;
     } finally {
-      await client.terminate();
+      this.#inflightQuotaPromises.delete(run);
     }
   }
 
@@ -1611,8 +1637,15 @@ export class CodexAdapter implements HarnessAdapter {
   }
 
   async shutdown(): Promise<void> {
+    this.#shuttingDown = true;
     this.#latestWorkerIdBySession.clear();
     this.#latestWorkerBySession.clear();
-    await this.#pool.shutdownHarness(this.harness);
+    await Promise.allSettled([
+      ...[...this.#inflightQuotaClients].map(
+        async (client) => await client.terminate(),
+      ),
+      ...this.#inflightQuotaPromises,
+      this.#pool.shutdownHarness(this.harness),
+    ]);
   }
 }

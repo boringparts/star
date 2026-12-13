@@ -3,6 +3,7 @@ import path from "node:path";
 
 import {
   observedTargetSchema,
+  quotaWindowSchema,
   tokenUsageSchema,
   toolCallStatusSchema,
   transcriptCompletenessSchema,
@@ -12,6 +13,7 @@ import {
   usageCostSchema,
   type CatalogModel,
   type HarnessHealth,
+  type QuotaSnapshot,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -41,6 +43,7 @@ const fakeInitializeResultSchema = z.object({
   harnessVersion: z.string().optional(),
   authenticated: z.boolean().optional(),
   authError: z.string().optional(),
+  supportsQuota: z.boolean().optional(),
   models: z
     .array(
       z.object({
@@ -53,6 +56,13 @@ const fakeInitializeResultSchema = z.object({
       }),
     )
     .optional(),
+});
+
+const fakeQuotaResultSchema = z.object({
+  observedAt: z.string().optional(),
+  authError: z.string().optional(),
+  rateLimitError: z.string().optional(),
+  windows: z.array(quotaWindowSchema),
 });
 
 const fakeSessionStartResultSchema = z.object({
@@ -187,6 +197,13 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   readonly #scriptOrCommand: string;
   readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
   readonly #pool: StdioWorkerPool;
+  readonly #onBackgroundQuotaSnapshot:
+    | ((snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">) => void)
+    | undefined;
+  readonly #inflightQuotaClients = new Set<JsonRpcStdioClient>();
+  readonly #inflightQuotaPromises = new Set<Promise<unknown>>();
+  #shuttingDown = false;
+  #lastQuotaRefreshMs = 0;
   readonly #activeTurnsByWorker = new WeakMap<
     PooledWorker,
     Map<
@@ -202,10 +219,14 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     readonly scriptOrCommand: string;
     readonly daemonEnv: Readonly<Record<string, string | undefined>>;
     readonly pool: StdioWorkerPool;
+    readonly onBackgroundQuotaSnapshot?: (
+      snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">,
+    ) => void;
   }) {
     this.#scriptOrCommand = options.scriptOrCommand;
     this.#daemonEnv = options.daemonEnv;
     this.#pool = options.pool;
+    this.#onBackgroundQuotaSnapshot = options.onBackgroundQuotaSnapshot;
   }
 
   async probe(cwd: string): Promise<HarnessProbeOutcome> {
@@ -263,6 +284,20 @@ export class FakeHarnessAdapter implements HarnessAdapter {
         observedAt,
       }));
 
+      if (init.supportsQuota === true && !this.#shuttingDown) {
+        const nowMs = Date.now();
+        if (nowMs - this.#lastQuotaRefreshMs >= 30_000) {
+          this.#lastQuotaRefreshMs = nowMs;
+          void this.probeQuota()
+            .then((snapshot) => {
+              if (snapshot !== undefined && !this.#shuttingDown) {
+                this.#onBackgroundQuotaSnapshot?.(snapshot);
+              }
+            })
+            .catch(() => undefined);
+        }
+      }
+
       return {
         health: {
           harness: this.harness,
@@ -292,6 +327,66 @@ export class FakeHarnessAdapter implements HarnessAdapter {
       };
     } finally {
       await client.terminate();
+    }
+  }
+
+  async probeQuota(): Promise<
+    Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
+  > {
+    if (this.#shuttingDown) {
+      return undefined;
+    }
+    this.#lastQuotaRefreshMs = Date.now();
+    const spec = resolveCommandSpec(this.#scriptOrCommand, this.#daemonEnv);
+    if (spec.kind !== "ok") {
+      return undefined;
+    }
+    const client = new JsonRpcStdioClient({
+      command: spec.command,
+      args: spec.args,
+      cwd: resolvePooledWorkerCwd(this.#daemonEnv, process.cwd()),
+      env: buildManagedHarnessEnv(this.#daemonEnv),
+    });
+    this.#inflightQuotaClients.add(client);
+    const run = (async (): Promise<
+      Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
+    > => {
+      try {
+        const initRaw = await client.request("initialize", {
+          cwd: process.cwd(),
+        });
+        const init = fakeInitializeResultSchema.parse(initRaw);
+        if (init.supportsQuota !== true || this.#shuttingDown) {
+          return undefined;
+        }
+        const quotaRaw = await client.request("quota/read", {}, 15_000);
+        if (this.#shuttingDown) {
+          return undefined;
+        }
+        const parsed = fakeQuotaResultSchema.parse(quotaRaw);
+        return {
+          harness: this.harness,
+          observedAt: parsed.observedAt ?? new Date().toISOString(),
+          ...(parsed.authError !== undefined
+            ? { authError: parsed.authError }
+            : {}),
+          ...(parsed.rateLimitError !== undefined
+            ? { rateLimitError: parsed.rateLimitError }
+            : {}),
+          windows: parsed.windows,
+        };
+      } catch {
+        return undefined;
+      } finally {
+        this.#inflightQuotaClients.delete(client);
+        await client.terminate();
+      }
+    })();
+    this.#inflightQuotaPromises.add(run);
+    try {
+      return await run;
+    } finally {
+      this.#inflightQuotaPromises.delete(run);
     }
   }
 
@@ -660,6 +755,13 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   }
 
   async shutdown(): Promise<void> {
-    await this.#pool.shutdownHarness(this.harness);
+    this.#shuttingDown = true;
+    await Promise.allSettled([
+      ...[...this.#inflightQuotaClients].map(
+        async (client) => await client.terminate(),
+      ),
+      ...this.#inflightQuotaPromises,
+      this.#pool.shutdownHarness(this.harness),
+    ]);
   }
 }

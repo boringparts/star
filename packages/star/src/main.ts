@@ -29,6 +29,7 @@ import {
   executeInterruptCommand,
   executeInvokeCommand,
   executeListCommand,
+  executeQuotaCommand,
   executeSendCommand,
   executeStatusCommand,
   executeWaitCommand,
@@ -61,6 +62,8 @@ import {
   modelsInputSchema,
   modelsOutputSchema,
   notFoundFailurePayloadSchema,
+  quotaInputSchema,
+  quotaOutputSchema,
   sendInputSchema,
   sessionStatusOutputSchema,
   statusInputSchema,
@@ -1134,6 +1137,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   session: result.session,
                   turn: result.turn,
                   toolCallsCount: result.toolCallsCount,
+                  ...(result.archiveSync !== undefined
+                    ? { archiveSync: result.archiveSync }
+                    : {}),
                 });
               }
               return outcome.data.session({
@@ -1144,6 +1150,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   : {}),
                 toolCallsCount: result.toolCallsCount,
                 transcriptGapsCount: result.transcriptGapsCount,
+                ...(result.archiveSync !== undefined
+                  ? { archiveSync: result.archiveSync }
+                  : {}),
               });
             },
           });
@@ -1161,8 +1170,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   session: (payload) => {
+                    const sync = payload.archiveSync;
+                    const syncSummary =
+                      sync === undefined
+                        ? payload.session.archiveMode
+                        : sync.state === "pending"
+                          ? `pending (count=${String(sync.pendingCount)}, bytes=${String(sync.pendingBytes)}${sync.lastSyncError !== undefined ? `, error=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}` : ""})`
+                          : sync.state === "confirmed"
+                            ? `confirmed${sync.lastSyncAt !== undefined ? ` (at=${sync.lastSyncAt})` : ""}`
+                            : "local_only";
                     const lines: [string, ...string[]] = [
-                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}`,
+                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sync=${syncSummary}`,
                       `Target: ${payload.session.executionTarget.harness}/${payload.session.executionTarget.model} (${payload.session.effortSelection})`,
                       ...buildWorkspaceStatusLines(payload.session.workspace),
                     ];
@@ -1182,8 +1200,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     return text.lines(lines);
                   },
                   turn: (payload) => {
+                    const sync = payload.archiveSync;
+                    const syncSummary =
+                      sync === undefined
+                        ? payload.session.archiveMode
+                        : sync.state === "pending"
+                          ? `pending (count=${String(sync.pendingCount)}, bytes=${String(sync.pendingBytes)}${sync.lastSyncError !== undefined ? `, error=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}` : ""})`
+                          : sync.state === "confirmed"
+                            ? `confirmed${sync.lastSyncAt !== undefined ? ` (at=${sync.lastSyncAt})` : ""}`
+                            : "local_only";
                     const lines: [string, ...string[]] = [
-                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} turnCount=${String(payload.session.turnCount)}`,
+                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sync=${syncSummary}`,
                       `Target: ${payload.turn.requestedTarget.harness}/${payload.turn.requestedTarget.model} (${payload.turn.effortSelection})`,
                       ...buildWorkspaceStatusLines(payload.session.workspace),
                     ];
@@ -1674,12 +1701,122 @@ function createStarCliContract(identity: CliCommandIdentity) {
         },
       }),
 
+      ...define.command("quota")({
+        kind: "command",
+        parent: "star",
+        name: "quota",
+        description:
+          "Inspect latest native quota snapshots reported by local harnesses.",
+        fields: {
+          refresh: {
+            kind: "flag",
+            longOption: "--refresh",
+            negatedLongOption: "--no-refresh",
+            description:
+              "Refresh native quota probes before reading snapshots.",
+          },
+        },
+        input: quotaInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                quota: {
+                  description: "Observed native quota snapshots",
+                  exitCode: 0,
+                  schema: quotaOutputSchema,
+                },
+              },
+            },
+            failures: {},
+            handler: async ({ input, dependencies, outcome }) => {
+              const result = await executeQuotaCommand(dependencies, input);
+              return outcome.data.quota(result);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable v3 envelope JSON",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  quota: (payload) => {
+                    const lines: [string, ...string[]] = [
+                      `Quota: node=${payload.nodeId} observed=${payload.observedAt} snapshots=${String(payload.snapshots.length)}`,
+                    ];
+                    for (const snap of payload.snapshots) {
+                      const errParts: string[] = [];
+                      if (snap.authError !== undefined) {
+                        errParts.push(
+                          `authError=${toSingleSafeLine(snap.authError, snap.authError)}`,
+                        );
+                      }
+                      if (snap.rateLimitError !== undefined) {
+                        errParts.push(
+                          `rateLimitError=${toSingleSafeLine(snap.rateLimitError, snap.rateLimitError)}`,
+                        );
+                      }
+                      const errSuffix =
+                        errParts.length > 0 ? ` ${errParts.join(" ")}` : "";
+                      lines.push(
+                        `Harness ${snap.harness}: observed=${snap.observedAt}${errSuffix}`,
+                      );
+                      for (const win of snap.windows) {
+                        const parts: string[] = [
+                          `  window=${win.windowKey}`,
+                          `scope=${win.scope}`,
+                        ];
+                        if (win.provider !== undefined) {
+                          parts.push(`provider=${win.provider}`);
+                        }
+                        if (win.pool !== undefined) {
+                          parts.push(`pool=${win.pool}`);
+                        }
+                        if (win.windowDurationMins !== undefined) {
+                          parts.push(
+                            `durationMins=${String(win.windowDurationMins)}`,
+                          );
+                        }
+                        if (win.usedPercent !== undefined) {
+                          parts.push(`used=${String(win.usedPercent)}%`);
+                        }
+                        if (win.remainingPercent !== undefined) {
+                          parts.push(
+                            `remaining=${String(win.remainingPercent)}%`,
+                          );
+                        }
+                        if (win.limited !== undefined) {
+                          parts.push(`limited=${String(win.limited)}`);
+                        }
+                        if (win.resetsAt !== undefined) {
+                          parts.push(`resetsAt=${win.resetsAt}`);
+                        }
+                        lines.push(parts.join(" "));
+                      }
+                    }
+                    return text.lines(lines);
+                  },
+                },
+                failures: {},
+              }),
+            },
+          };
+        },
+      }),
+
       ...define.command("doctor")({
         kind: "command",
         parent: "star",
         name: "doctor",
         description:
-          "Read-only node diagnostics covering harnesses, worker pool, timings, and storage.",
+          "Read-only node diagnostics covering harnesses, worker pool, timings, storage, and outbox sync.",
         fields: {
           cwd: {
             kind: "valueOption",
@@ -1726,15 +1863,48 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   report: ({ ok, diagnostics }) => {
+                    const timings = Object.entries(diagnostics.phaseTimingsMs)
+                      .map(([k, v]) => `${k}=${String(v)}ms`)
+                      .join(" ");
+                    const diskAvail =
+                      diagnostics.storage.availableDiskBytes !== undefined
+                        ? ` availableDiskBytes=${String(diagnostics.storage.availableDiskBytes)}`
+                        : "";
+                    const outboxHub =
+                      diagnostics.outbox.configuredHubUrl !== undefined
+                        ? ` hub=${diagnostics.outbox.configuredHubUrl}`
+                        : " hub=local_only";
+                    const outboxSynced =
+                      diagnostics.outbox.lastSyncAt !== undefined
+                        ? ` lastSyncAt=${diagnostics.outbox.lastSyncAt}`
+                        : "";
+                    const outboxErr =
+                      diagnostics.outbox.lastSyncError !== undefined
+                        ? ` lastSyncError=${toSingleSafeLine(diagnostics.outbox.lastSyncError, diagnostics.outbox.lastSyncError)}`
+                        : "";
                     const lines: [string, ...string[]] = [
                       `Doctor: ok=${String(ok)} node=${diagnostics.nodeId} pid=${String(diagnostics.pid)} tracing=${String(diagnostics.tracingEnabled)}`,
                       `WorkerPool: hits=${String(diagnostics.workerPool.hits)} misses=${String(diagnostics.workerPool.misses)} evictions=${String(diagnostics.workerPool.evictions)} managed=${String(diagnostics.workerPool.managedProcesses.length)}`,
-                      `Storage: dbBytes=${String(diagnostics.storage.dbBytes)} blobBytes=${String(diagnostics.storage.blobBytes)} capacityBlocked=${String(diagnostics.storage.capacityBlocked)} gaps=${String(diagnostics.transcriptGapsCount)}`,
+                      `PhaseTimings: ${timings || "none"}`,
+                      `Storage: dbBytes=${String(diagnostics.storage.dbBytes)} blobBytes=${String(diagnostics.storage.blobBytes)}${diskAvail} capacityBlocked=${String(diagnostics.storage.capacityBlocked)} gaps=${String(diagnostics.transcriptGapsCount)}`,
+                      `Outbox:${outboxHub} pendingCount=${String(diagnostics.outbox.pendingCount)} pendingBytes=${String(diagnostics.outbox.pendingBytes)} ackedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
                     ];
+                    for (const proc of diagnostics.workerPool
+                      .managedProcesses) {
+                      lines.push(
+                        `WorkerProcess: harness=${proc.harness} pid=${String(proc.pid)} activeSessions=${String(proc.activeSessions)}${proc.idleSince !== undefined ? ` idleSince=${proc.idleSince}` : ""}`,
+                      );
+                    }
                     for (const h of diagnostics.harnesses) {
                       const ver =
                         h.version !== undefined ? ` (${h.version})` : "";
-                      lines.push(`Harness ${h.harness}${ver}: ${h.status}`);
+                      const msg =
+                        h.message !== undefined
+                          ? ` — ${toSingleSafeLine(h.message, h.message)}`
+                          : "";
+                      lines.push(
+                        `Harness ${h.harness}${ver}: ${h.status}${msg}`,
+                      );
                     }
                     return text.lines(lines);
                   },

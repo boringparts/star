@@ -144,5 +144,48 @@ export default defineConfig({
         ],
       },
     },
+    {
+      files: ["src/sync/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              {
+                group: [
+                  "**/cli/**",
+                  "**/rpc/**",
+                  "**/daemon/**",
+                  "**/adapters/**",
+                  "**/worktree/**",
+                  "**/cli.ts",
+                  "**/main.ts",
+                ],
+                message:
+                  "Sync layer must stay decoupled from CLI, RPC, daemon, adapters, and worktree modules.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ["src/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              {
+                group: ["@star/api", "@star/api/*"],
+                allowTypeImports: true,
+                message:
+                  "@star/star must have zero runtime dependency on @star/api; use `import type` only.",
+              },
+            ],
+          },
+        ],
+      },
+    },
   ],
 });

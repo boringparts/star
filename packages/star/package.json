@@ -29,6 +29,7 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@star/api": "workspace:*",
     "@star/protocol": "workspace:*",
     "@star/tooling-config": "workspace:*",
     "@types/node": "catalog:node-24",

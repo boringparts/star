@@ -51,6 +51,25 @@ export type FakeHarnessConfig = {
   readonly harnessVersion?: string;
   readonly authenticated?: boolean;
   readonly authError?: string;
+  readonly supportsQuota?: boolean;
+  readonly quotaDelayMs?: number;
+  readonly quotaSnapshot?: {
+    readonly observedAt?: string;
+    readonly authError?: string;
+    readonly rateLimitError?: string;
+    readonly windows: readonly {
+      readonly scope: "account" | "provider" | "pool" | "unknown";
+      readonly provider?: string;
+      readonly pool?: string;
+      readonly windowKey: string;
+      readonly windowDurationMins?: number;
+      readonly usedPercent?: number;
+      readonly remainingPercent?: number;
+      readonly limited?: boolean;
+      readonly resetsAt?: string;
+      readonly nativeFields?: Readonly<Record<string, unknown>>;
+    }[];
+  };
   readonly exitBeforeInitialize?: number;
   readonly malformedInitialize?: boolean;
   readonly recordEnvPath?: string;
@@ -494,9 +513,31 @@ if (startupConfig.exitBeforeInitialize !== undefined) {
           harnessVersion: cfg.harnessVersion ?? "fake-1.0.0",
           authenticated: cfg.authenticated ?? true,
           ...(cfg.authError !== undefined ? { authError: cfg.authError } : {}),
+          ...(cfg.supportsQuota !== undefined
+            ? { supportsQuota: cfg.supportsQuota }
+            : {}),
           models: cfg.models ?? defaultConfig.models,
         });
       }
+    } else if (req.method === "quota/read") {
+      void (async () => {
+        if (cfg.quotaDelayMs !== undefined && cfg.quotaDelayMs > 0) {
+          await sleep(cfg.quotaDelayMs);
+        }
+        if (req.id !== undefined) {
+          const snap = cfg.quotaSnapshot ?? { windows: [] };
+          writeResponse(req.id, {
+            observedAt: snap.observedAt ?? new Date().toISOString(),
+            ...(snap.authError !== undefined
+              ? { authError: snap.authError }
+              : {}),
+            ...(snap.rateLimitError !== undefined
+              ? { rateLimitError: snap.rateLimitError }
+              : {}),
+            windows: snap.windows,
+          });
+        }
+      })();
     } else if (req.method === "session/start") {
       sessionSeq += 1;
       const nativeSessionId = `native_fake_${String(process.pid)}_${String(sessionSeq)}`;

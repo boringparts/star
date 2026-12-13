@@ -88,6 +88,18 @@ const journey: CliJourney = {
         {
           harnessVersion: "fake-1.0.0",
           authenticated: true,
+          supportsQuota: true,
+          quotaSnapshot: {
+            windows: [
+              {
+                scope: "provider",
+                provider: "acme",
+                windowKey: "5h",
+                remainingPercent: 75,
+                limited: false,
+              },
+            ],
+          },
           models: [
             {
               model: "acme/shared-model",
@@ -446,6 +458,43 @@ const journey: CliJourney = {
       env,
     });
     assert.equal(gcRes.exitCode, 0, gcRes.stderr);
+
+    // 10. Inspect native quota snapshots from the packed standalone CLI binary.
+    const quotaJsonRes = await exec({
+      name: "quota-json",
+      args: ["quota", "--refresh"],
+      env,
+    });
+    assert.equal(quotaJsonRes.exitCode, 0, quotaJsonRes.stderr);
+    assert.equal(quotaJsonRes.stderr, "");
+    const quotaJson = (
+      JSON.parse(quotaJsonRes.stdout) as {
+        readonly data: {
+          readonly nodeId: string;
+          readonly snapshots: readonly {
+            readonly harness: string;
+            readonly windows: readonly {
+              readonly provider?: string;
+              readonly remainingPercent?: number;
+            }[];
+          }[];
+        };
+      }
+    ).data;
+    const fakeQuota = quotaJson.snapshots.find((s) => s.harness === "fake");
+    assert.ok(fakeQuota !== undefined);
+    assert.equal(fakeQuota.windows[0]?.provider, "acme");
+    assert.equal(fakeQuota.windows[0]?.remainingPercent, 75);
+
+    const quotaTextRes = await exec({
+      name: "quota-text",
+      args: ["quota", "--output", "text"],
+      env,
+    });
+    assert.equal(quotaTextRes.exitCode, 0, quotaTextRes.stderr);
+    assert.equal(quotaTextRes.stderr, "");
+    assert.ok(quotaTextRes.stdout.includes("acme"));
+    assert.ok(quotaTextRes.stdout.includes("75%"));
   },
 
   async teardown(context: CliJourneyContext) {

@@ -1,0 +1,542 @@
+import type { HubApi } from "@star/api/rpc";
+import {
+  hubIngestBatchAckSchema,
+  type DaemonDiagnostics,
+  type HubIngestBatchAck,
+  type QuotaSnapshot,
+  type RawCatalog,
+} from "@star/protocol";
+import { hc } from "hono/client";
+
+import type { ResolvedArchiveConfig } from "../shared/env.ts";
+import type { OutboxBatchPayload, StarStorage } from "../storage/sqlite.ts";
+
+export type OutboxTelemetryPayload = {
+  readonly catalog?: RawCatalog;
+  readonly diagnostics?: DaemonDiagnostics;
+  readonly quotaSnapshots?: readonly QuotaSnapshot[];
+};
+
+export type OutboxSyncerOptions = {
+  readonly storage: StarStorage;
+  readonly getArchiveConfig: () => ResolvedArchiveConfig;
+  readonly getIngestToken?: () => string | undefined;
+  readonly getTelemetry?: () => Promise<OutboxTelemetryPayload | undefined>;
+  readonly getTelemetrySnapshot?: () => OutboxTelemetryPayload | undefined;
+  readonly warmTelemetry?: () => Promise<void>;
+  readonly fetchImpl?: typeof fetch;
+  readonly heartbeatIntervalMs?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly retryMaxDelayMs?: number;
+  readonly requestTimeoutMs?: number;
+  readonly batchMaxItems?: number;
+  readonly batchMaxBlobBytes?: number;
+  readonly onBatchSynced?: (result: {
+    readonly targetHubUrl: string;
+    readonly ackedCount: number;
+  }) => void;
+};
+
+type HubRetryState = {
+  consecutiveFailures: number;
+  nextAttemptAtMs: number;
+  lastError?: string;
+};
+
+function formatErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
+}
+
+/**
+ * Asynchronous per-hub Outbox batch syncer consuming `@star/api/rpc` via Hono's
+ * type-safe `hc<HubApi>` client without adding any runtime `@star/api` dependency.
+ */
+export class OutboxSyncer {
+  readonly #storage: StarStorage;
+  readonly #getArchiveConfig: () => ResolvedArchiveConfig;
+  readonly #getIngestToken: (() => string | undefined) | undefined;
+  readonly #getTelemetry:
+    | (() => Promise<OutboxTelemetryPayload | undefined>)
+    | undefined;
+  readonly #getTelemetrySnapshot:
+    | (() => OutboxTelemetryPayload | undefined)
+    | undefined;
+  readonly #warmTelemetry: (() => Promise<void>) | undefined;
+  readonly #fetch: typeof fetch;
+  readonly #heartbeatIntervalMs: number;
+  readonly #retryBaseDelayMs: number;
+  readonly #retryMaxDelayMs: number;
+  readonly #requestTimeoutMs: number;
+  readonly #batchMaxItems: number;
+  readonly #batchMaxBlobBytes: number;
+  readonly #onBatchSynced:
+    | ((result: {
+        readonly targetHubUrl: string;
+        readonly ackedCount: number;
+      }) => void)
+    | undefined;
+
+  readonly #retryStateByHub = new Map<string, HubRetryState>();
+  readonly #stopController = new AbortController();
+
+  #stopped = false;
+  #telemetryDirty = false;
+  #lastTelemetrySentAtMs = 0;
+  #telemetryWarmed = false;
+  #warmingTelemetry = false;
+  #rekickRequested = false;
+  #inflightPass: Promise<void> | undefined;
+  #wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  #heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+
+  constructor(options: OutboxSyncerOptions) {
+    this.#storage = options.storage;
+    this.#getArchiveConfig = options.getArchiveConfig;
+    this.#getIngestToken = options.getIngestToken;
+    this.#getTelemetry = options.getTelemetry;
+    this.#getTelemetrySnapshot = options.getTelemetrySnapshot;
+    this.#warmTelemetry = options.warmTelemetry;
+    this.#fetch = options.fetchImpl ?? globalThis.fetch;
+    this.#heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
+    this.#retryBaseDelayMs = options.retryBaseDelayMs ?? 250;
+    this.#retryMaxDelayMs = options.retryMaxDelayMs ?? 10_000;
+    this.#requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
+    this.#batchMaxItems = options.batchMaxItems ?? 200;
+    this.#batchMaxBlobBytes = options.batchMaxBlobBytes ?? 4 * 1024 * 1024;
+    this.#onBatchSynced = options.onBatchSynced;
+  }
+
+  start(): void {
+    if (this.#stopped) {
+      return;
+    }
+    this.#heartbeatTimer = setInterval(() => {
+      if (this.#stopped) {
+        return;
+      }
+      const archive = this.#getArchiveConfig();
+      const hasHub = archive.ok && archive.archiveMode === "hub";
+      const hasPending = this.#storage.listPendingHubUrls().length > 0;
+      if (hasHub) {
+        this.#telemetryDirty = true;
+      }
+      if (hasHub || hasPending) {
+        this.#scheduleWake(0);
+      }
+    }, this.#heartbeatIntervalMs);
+    this.#heartbeatTimer.unref();
+
+    const archive = this.#getArchiveConfig();
+    const hasHub = archive.ok && archive.archiveMode === "hub";
+    const hasPending = this.#storage.listPendingHubUrls().length > 0;
+    if (hasHub || hasPending) {
+      if (hasHub) {
+        this.#telemetryDirty = true;
+      }
+      this.#scheduleWake(0);
+    }
+  }
+
+  kick(options?: { readonly telemetryDirty?: boolean }): void {
+    if (this.#stopped) {
+      return;
+    }
+    if (options?.telemetryDirty === true) {
+      this.#telemetryDirty = true;
+    }
+    if (this.#inflightPass !== undefined) {
+      this.#rekickRequested = true;
+      return;
+    }
+    this.#scheduleWake(0);
+  }
+
+  async flushOnce(options?: {
+    readonly includeTelemetry?: boolean;
+    readonly respectBackoff?: boolean;
+  }): Promise<void> {
+    if (this.#stopped) {
+      return;
+    }
+    while (this.#inflightPass !== undefined) {
+      await this.#inflightPass;
+    }
+    if (this.#stopped) {
+      return;
+    }
+
+    const pass = this.#runFlushPass({
+      includeTelemetry: options?.includeTelemetry ?? false,
+      respectBackoff: options?.respectBackoff ?? false,
+    });
+    this.#inflightPass = pass;
+    try {
+      await pass;
+    } finally {
+      if (this.#inflightPass === pass) {
+        this.#inflightPass = undefined;
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    this.#stopController.abort();
+    if (this.#wakeTimer !== undefined) {
+      clearTimeout(this.#wakeTimer);
+      this.#wakeTimer = undefined;
+    }
+    if (this.#heartbeatTimer !== undefined) {
+      clearInterval(this.#heartbeatTimer);
+      this.#heartbeatTimer = undefined;
+    }
+    if (this.#inflightPass !== undefined) {
+      await Promise.allSettled([this.#inflightPass]);
+    }
+  }
+
+  #scheduleWake(delayMs: number): void {
+    if (this.#stopped) {
+      return;
+    }
+    if (this.#wakeTimer !== undefined) {
+      clearTimeout(this.#wakeTimer);
+    }
+    this.#wakeTimer = setTimeout(() => {
+      this.#wakeTimer = undefined;
+      void this.#runScheduledTick();
+    }, delayMs);
+    this.#wakeTimer.unref();
+  }
+
+  async #runScheduledTick(): Promise<void> {
+    if (this.#stopped) {
+      return;
+    }
+    try {
+      await this.flushOnce({
+        includeTelemetry:
+          this.#telemetryDirty ||
+          Date.now() - this.#lastTelemetrySentAtMs >= this.#heartbeatIntervalMs,
+        respectBackoff: true,
+      });
+    } catch {
+      // Errors are captured per-hub in storage and retry state.
+    }
+
+    if (this.#stopped) {
+      return;
+    }
+    if (this.#rekickRequested) {
+      this.#rekickRequested = false;
+      this.#scheduleWake(0);
+      return;
+    }
+
+    const nowMs = Date.now();
+    const pendingHubs = this.#storage.listPendingHubUrls();
+    let earliestRetryMs: number | undefined;
+    for (const hubUrl of pendingHubs) {
+      const state = this.#retryStateByHub.get(hubUrl);
+      const nextAt = state?.nextAttemptAtMs ?? nowMs;
+      if (earliestRetryMs === undefined || nextAt < earliestRetryMs) {
+        earliestRetryMs = nextAt;
+      }
+    }
+    if (earliestRetryMs !== undefined) {
+      this.#scheduleWake(Math.max(10, earliestRetryMs - nowMs));
+    }
+  }
+
+  async #runFlushPass(options: {
+    readonly includeTelemetry: boolean;
+    readonly respectBackoff: boolean;
+  }): Promise<void> {
+    const archive = this.#getArchiveConfig();
+    const configuredHubUrl =
+      archive.ok && archive.archiveMode === "hub"
+        ? archive.archiveHubUrl
+        : undefined;
+
+    if (!archive.ok) {
+      // Preserve config validation error cleanly without mutating old hubs' outbox.
+    }
+
+    const targetHubs = new Set<string>(this.#storage.listPendingHubUrls());
+    if (configuredHubUrl !== undefined) {
+      targetHubs.add(configuredHubUrl);
+    }
+
+    let telemetry: OutboxTelemetryPayload | undefined;
+    const telemetryWanted =
+      configuredHubUrl !== undefined &&
+      (options.includeTelemetry ||
+        this.#telemetryDirty ||
+        Date.now() - this.#lastTelemetrySentAtMs >= this.#heartbeatIntervalMs);
+    if (telemetryWanted) {
+      if (
+        this.#warmTelemetry !== undefined &&
+        !this.#telemetryWarmed &&
+        !this.#warmingTelemetry
+      ) {
+        this.#warmingTelemetry = true;
+        void this.#warmTelemetry()
+          .then(() => {
+            this.#telemetryWarmed = true;
+            this.kick({ telemetryDirty: true });
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            this.#warmingTelemetry = false;
+          });
+      }
+      if (this.#getTelemetrySnapshot !== undefined) {
+        try {
+          telemetry = this.#getTelemetrySnapshot();
+        } catch {
+          telemetry = undefined;
+        }
+      } else if (this.#getTelemetry !== undefined) {
+        try {
+          telemetry = await this.#getTelemetry();
+        } catch {
+          telemetry = undefined;
+        }
+      }
+    }
+
+    for (const targetHubUrl of targetHubs) {
+      if (this.#stopped) {
+        return;
+      }
+      if (options.respectBackoff) {
+        const retry = this.#retryStateByHub.get(targetHubUrl);
+        if (retry !== undefined && Date.now() < retry.nextAttemptAtMs) {
+          continue;
+        }
+      }
+
+      const attachTelemetryHere =
+        targetHubUrl === configuredHubUrl ? telemetry : undefined;
+      await this.#flushSingleHub(targetHubUrl, attachTelemetryHere);
+    }
+  }
+
+  async #flushSingleHub(
+    targetHubUrl: string,
+    telemetry: OutboxTelemetryPayload | undefined,
+  ): Promise<void> {
+    let pendingTelemetry = telemetry;
+    let consecutiveStalls = 0;
+
+    while (!this.#stopped) {
+      const batch = this.#storage.readPendingOutboxBatch({
+        targetHubUrl,
+        maxItems: this.#batchMaxItems,
+        maxBlobBytes: this.#batchMaxBlobBytes,
+        ...(pendingTelemetry?.catalog !== undefined
+          ? { catalog: pendingTelemetry.catalog }
+          : {}),
+        ...(pendingTelemetry?.diagnostics !== undefined
+          ? { diagnostics: pendingTelemetry.diagnostics }
+          : {}),
+        ...(pendingTelemetry?.quotaSnapshots !== undefined
+          ? { extraQuotaSnapshots: pendingTelemetry.quotaSnapshots }
+          : {}),
+      });
+
+      if (batch === undefined) {
+        return;
+      }
+
+      const outcome = await this.#postBatch(targetHubUrl, batch);
+      if (outcome.kind === "transient_error") {
+        this.#recordFailure(targetHubUrl, outcome.message);
+        return;
+      }
+
+      if (outcome.kind === "conflict") {
+        const marked = this.#storage.recordHubBatchConflicts({
+          targetHubUrl,
+          sentRows: batch.sentRows,
+          conflicts: outcome.ack.conflicts,
+          errorMessage: outcome.message,
+          syncedAt: new Date().toISOString(),
+        });
+        if (marked === 0) {
+          this.#recordFailure(targetHubUrl, outcome.message);
+          return;
+        }
+        // Continue immediately to isolate remaining non-conflicting rows.
+        continue;
+      }
+
+      // 200 OK with valid HubIngestBatchAck
+      const syncedAt = new Date().toISOString();
+      if (pendingTelemetry !== undefined) {
+        this.#telemetryDirty = false;
+        this.#lastTelemetrySentAtMs = Date.now();
+        pendingTelemetry = undefined;
+      }
+
+      this.#clearBackoff(targetHubUrl);
+
+      if (batch.sentRows.length === 0) {
+        this.#storage.recordHubTelemetrySynced(targetHubUrl, syncedAt);
+        return;
+      }
+
+      const applied = this.#storage.applyHubBatchAck({
+        targetHubUrl,
+        sentRows: batch.sentRows,
+        ack: outcome.ack,
+        syncedAt,
+      });
+
+      if (applied.deletedCount > 0) {
+        this.#onBatchSynced?.({
+          targetHubUrl,
+          ackedCount: applied.deletedCount,
+        });
+      }
+
+      // Stop spinning if nothing progressed or repeated unconfirmed stalls occur.
+      if (applied.deletedCount === 0 && applied.requeuedCount === 0) {
+        return;
+      }
+      if (applied.deletedCount === 0) {
+        consecutiveStalls += 1;
+        if (consecutiveStalls >= 2) {
+          return;
+        }
+      } else {
+        consecutiveStalls = 0;
+      }
+    }
+  }
+
+  async #postBatch(
+    targetHubUrl: string,
+    batch: OutboxBatchPayload,
+  ): Promise<
+    | { readonly kind: "ok"; readonly ack: HubIngestBatchAck }
+    | {
+        readonly kind: "conflict";
+        readonly message: string;
+        readonly ack: HubIngestBatchAck;
+      }
+    | { readonly kind: "transient_error"; readonly message: string }
+  > {
+    const client = hc<HubApi>(targetHubUrl, {
+      fetch: this.#fetch,
+      headers: () => {
+        const token = this.#getIngestToken?.()?.trim();
+        return token !== undefined && token.length > 0
+          ? { authorization: `Bearer ${token}` }
+          : {};
+      },
+    });
+
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => {
+      timeoutController.abort(
+        new Error(
+          `Hub request timed out after ${String(this.#requestTimeoutMs)}ms`,
+        ),
+      );
+    }, this.#requestTimeoutMs);
+    timer.unref?.();
+
+    const onStop = (): void => {
+      timeoutController.abort(new Error("Outbox syncer stopped."));
+    };
+    this.#stopController.signal.addEventListener("abort", onStop, {
+      once: true,
+    });
+
+    try {
+      const response = await client.api.v1.ingest.batch.$post(
+        { json: batch.request },
+        { init: { signal: timeoutController.signal } },
+      );
+
+      let parsedBody: unknown;
+      const rawText = await response.text();
+      if (rawText.length > 0) {
+        try {
+          parsedBody = JSON.parse(rawText);
+        } catch {
+          parsedBody = undefined;
+        }
+      }
+
+      if (response.status === 409) {
+        const ackParsed = hubIngestBatchAckSchema.safeParse(parsedBody);
+        if (!ackParsed.success || ackParsed.data.conflicts.length === 0) {
+          const detail = rawText.slice(0, 200) || response.statusText;
+          return {
+            kind: "transient_error",
+            message: `Hub ingest HTTP 409 without structured conflicts: ${detail || "conflict details unavailable"}`,
+          };
+        }
+        const detail = ackParsed.data.conflicts
+          .map(
+            (c) =>
+              `${c.factKind}:${c.factId} (existing=${c.existingFactHash}, incoming=${c.incomingFactHash})`,
+          )
+          .join("; ");
+        return {
+          kind: "conflict",
+          message: `Hub rejected batch with 409 conflict: ${detail}`,
+          ack: ackParsed.data,
+        };
+      }
+
+      if (!response.ok) {
+        return {
+          kind: "transient_error",
+          message: `Hub ingest HTTP ${String(response.status)}: ${rawText.slice(0, 200) || response.statusText}`,
+        };
+      }
+
+      const ackParsed = hubIngestBatchAckSchema.safeParse(parsedBody);
+      if (!ackParsed.success) {
+        return {
+          kind: "transient_error",
+          message: "Hub returned malformed HubIngestBatchAck response.",
+        };
+      }
+      return { kind: "ok", ack: ackParsed.data };
+    } catch (error) {
+      return {
+        kind: "transient_error",
+        message: `Hub sync failed: ${formatErrorMessage(error)}`,
+      };
+    } finally {
+      clearTimeout(timer);
+      this.#stopController.signal.removeEventListener("abort", onStop);
+    }
+  }
+
+  #recordFailure(targetHubUrl: string, errorMessage: string): void {
+    const prev = this.#retryStateByHub.get(targetHubUrl);
+    const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1;
+    const delay = Math.min(
+      this.#retryMaxDelayMs,
+      this.#retryBaseDelayMs * 2 ** Math.min(consecutiveFailures - 1, 10),
+    );
+    this.#retryStateByHub.set(targetHubUrl, {
+      consecutiveFailures,
+      nextAttemptAtMs: Date.now() + delay,
+      lastError: errorMessage,
+    });
+    this.#storage.recordHubSyncError(targetHubUrl, errorMessage);
+  }
+
+  #clearBackoff(targetHubUrl: string): void {
+    this.#retryStateByHub.delete(targetHubUrl);
+  }
+}

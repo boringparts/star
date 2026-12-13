@@ -203,6 +203,9 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         return c.json(detail, 200);
       },
     )
+    .get("/v1/turns/waiters", (c) =>
+      c.json({ turnIds: coordinator.getActiveWaiterTurnIds() }, 200),
+    )
     .get(
       "/v1/turns/:turnId",
       zValidator("param", turnIdParamSchema),

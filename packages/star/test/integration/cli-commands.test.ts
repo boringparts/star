@@ -86,6 +86,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           "close",
           "kill",
           "gc",
+          "quota",
           "doctor",
         ]) {
           assert.ok(rootHelp.stdout.includes(cmd), `Missing ${cmd} in --help`);
@@ -965,7 +966,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           const err = JSON.parse(rejected.stderr) as {
             readonly data: { readonly code: string };
           };
-          assert.equal(err.data.code, "INSUFFICIENT_STORAGE");
+          assert.equal(err.data.code, "CAPACITY_EXCEEDED");
 
           const doc = await runSourceCliCommand({
             args: ["doctor", "--json"],
@@ -1152,4 +1153,188 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
       });
     },
   );
+
+  void it("supports star quota, non-blocking slow quota refresh, enhanced doctor/status, and send freeze for pre-existing local_only sessions", async (t) => {
+    await withIsolatedTestEnv(
+      t,
+      {
+        fakeConfig: {
+          harnessVersion: "fake-quota-1.0.0",
+          authenticated: true,
+          supportsQuota: true,
+          quotaDelayMs: 1200,
+          quotaSnapshot: {
+            authError: "401 expired oauth token",
+            rateLimitError: "429 acme rate limit",
+            windows: [
+              {
+                scope: "provider",
+                provider: "acme",
+                windowKey: "5h",
+                windowDurationMins: 300,
+                usedPercent: 100,
+                remainingPercent: 0,
+                limited: true,
+                resetsAt: "2026-12-14T00:00:00.000Z",
+              },
+              {
+                scope: "unknown",
+                windowKey: "daily",
+                remainingPercent: 45,
+                limited: false,
+              },
+            ],
+          },
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["medium"],
+              defaultEffort: "medium",
+              enabled: true,
+            },
+          ],
+          turns: [
+            { matchPrompt: "ok", resultText: "dispatched-even-with-429" },
+          ],
+        },
+      },
+      async (envCtx) => {
+        // 1. Create a local_only session cleanly & measure non-blocking latency against 1200ms quota probe.
+        const createStart = Date.now();
+        const created = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const createElapsedMs = Date.now() - createStart;
+        assert.equal(created.exitCode, 0, created.stderr);
+        assert.ok(
+          createElapsedMs < 1100,
+          `create unexpectedly waited on quota probe (${String(createElapsedMs)}ms)`,
+        );
+        const createdSid = parseStructuredData<{ readonly sessionId: string }>(
+          created.stdout,
+        ).data.sessionId;
+
+        // 2. Refresh quota explicitly and inspect both JSON and text outputs.
+        const quotaJsonRes = await runSourceCliCommand({
+          args: ["quota", "--refresh", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(quotaJsonRes.exitCode, 0, quotaJsonRes.stderr);
+        const quotaPayload = parseStructuredData<{
+          readonly nodeId: string;
+          readonly snapshots: readonly {
+            readonly harness: string;
+            readonly authError?: string;
+            readonly rateLimitError?: string;
+            readonly windows: readonly {
+              readonly scope: string;
+              readonly provider?: string;
+              readonly pool?: string;
+              readonly windowKey: string;
+              readonly limited?: boolean;
+            }[];
+          }[];
+        }>(quotaJsonRes.stdout);
+        const fakeSnap = quotaPayload.data.snapshots.find(
+          (s) => s.harness === "fake",
+        );
+        assert.ok(
+          fakeSnap !== undefined,
+          "expected fake harness quota snapshot",
+        );
+        assert.equal(fakeSnap.authError, "401 expired oauth token");
+        assert.equal(fakeSnap.rateLimitError, "429 acme rate limit");
+        assert.equal(fakeSnap.windows.length, 2);
+        assert.equal(fakeSnap.windows[0]?.provider, "acme");
+        assert.equal(fakeSnap.windows[1]?.provider, undefined);
+        assert.equal(fakeSnap.windows[1]?.pool, undefined);
+
+        const quotaTextRes = await runSourceCliCommand({
+          args: ["quota", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(quotaTextRes.exitCode, 0, quotaTextRes.stderr);
+        assert.ok(quotaTextRes.stdout.includes("401 expired oauth token"));
+        assert.ok(quotaTextRes.stdout.includes("429 acme rate limit"));
+        assert.ok(quotaTextRes.stdout.includes("acme"));
+
+        // 3. Shut down daemon and restart with an invalid STAR_HUB_URL.
+        // Pre-existing local_only session first `send` must STILL succeed (archive freeze fix)
+        // AND never block due to exhausted/401/429 quota snapshots.
+        await envCtx.stopDaemonGracefully();
+        const badHubEnv = {
+          ...envCtx.env,
+          STAR_HUB_URL: "not-a-valid-hub-url",
+        };
+        const sendRes = await runSourceCliCommand({
+          args: ["send", createdSid, "-p", "ok"],
+          cwd: envCtx.repoDir,
+          env: badHubEnv,
+        });
+        assert.equal(sendRes.exitCode, 0, sendRes.stderr);
+        assert.equal(
+          parseStructuredData<{ readonly resultText?: string }>(sendRes.stdout)
+            .data.resultText,
+          "dispatched-even-with-429",
+        );
+
+        // 4. Verify status (JSON & text) reports local_only archiveSync cleanly.
+        const statusJson = await runSourceCliCommand({
+          args: ["status", createdSid, "--json"],
+          cwd: envCtx.repoDir,
+          env: badHubEnv,
+        });
+        assert.equal(statusJson.exitCode, 0, statusJson.stderr);
+        const statusData = parseStructuredData<{
+          readonly archiveSync?: {
+            readonly state: string;
+            readonly archiveMode: string;
+            readonly pendingCount: number;
+          };
+        }>(statusJson.stdout).data;
+        assert.equal(statusData.archiveSync?.state, "local_only");
+        assert.equal(statusData.archiveSync?.archiveMode, "local_only");
+        assert.equal(statusData.archiveSync?.pendingCount, 0);
+
+        const statusText = await runSourceCliCommand({
+          args: ["status", createdSid, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: badHubEnv,
+        });
+        assert.equal(statusText.exitCode, 0, statusText.stderr);
+        assert.ok(statusText.stdout.includes("local_only"));
+
+        // 5. Verify doctor text & JSON include outbox, storage, timings, and worker pool.
+        const doctorText = await runSourceCliCommand({
+          args: ["doctor", "--refresh", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: badHubEnv,
+        });
+        assert.equal(doctorText.exitCode, 0, doctorText.stderr);
+        assert.ok(doctorText.stdout.includes("Outbox:"));
+        assert.ok(doctorText.stdout.includes("PhaseTimings:"));
+        assert.ok(doctorText.stdout.includes("Storage:"));
+
+        const closed = await runSourceCliCommand({
+          args: ["close", createdSid],
+          cwd: envCtx.repoDir,
+          env: badHubEnv,
+        });
+        assert.equal(closed.exitCode, 0, closed.stderr);
+      },
+    );
+  });
 });
