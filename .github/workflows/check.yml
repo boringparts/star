@@ -44,13 +44,31 @@ jobs:
           CODEX_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.codex.version);')
           OPENCODE_PKG=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(`${pinnedHarnessVersions.opencode.npmPackage}@${pinnedHarnessVersions.opencode.version}`);')
           OPENCODE_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.opencode.version);')
-          npm install -g --ignore-scripts=false "$CODEX_PKG" "$OPENCODE_PKG"
+          MCODE_PKG=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(`${pinnedHarnessVersions.mcode.npmPackage}@${pinnedHarnessVersions.mcode.version}`);')
+          MCODE_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.mcode.version);')
+          AGY_URL=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.agy.linuxAmd64ArchiveUrl);')
+          AGY_SHA512=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.agy.linuxAmd64Sha512);')
+          AGY_BIN=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.agy.archiveBinaryName);')
+          AGY_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.agy.version);')
+          npm install -g --ignore-scripts=false "$CODEX_PKG" "$OPENCODE_PKG" "$MCODE_PKG"
+          AGY_STAGING=$(mktemp -d)
+          curl -fsSL -o "$AGY_STAGING/agy.tar.gz" "$AGY_URL"
+          printf '%s  %s\n' "$AGY_SHA512" "$AGY_STAGING/agy.tar.gz" | sha512sum -c -
+          tar -xzf "$AGY_STAGING/agy.tar.gz" -C "$AGY_STAGING" "$AGY_BIN"
+          install -m 0755 "$AGY_STAGING/$AGY_BIN" "$NPM_CONFIG_PREFIX/bin/agy"
+          rm -rf "$AGY_STAGING"
           ACTUAL_VER=$(codex --version)
           echo "Installed codex: $ACTUAL_VER (expected codex-cli $CODEX_VER)"
           test "$ACTUAL_VER" = "codex-cli $CODEX_VER"
           ACTUAL_OPENCODE_VER=$(opencode --version)
           echo "Installed opencode: $ACTUAL_OPENCODE_VER (expected opencode v$OPENCODE_VER)"
           test "$ACTUAL_OPENCODE_VER" = "opencode v$OPENCODE_VER"
+          ACTUAL_MCODE_VER=$(mcode --version)
+          echo "Installed mcode: $ACTUAL_MCODE_VER (expected $MCODE_VER)"
+          test "$ACTUAL_MCODE_VER" = "$MCODE_VER"
+          ACTUAL_AGY_VER=$(agy --version)
+          echo "Installed agy: $ACTUAL_AGY_VER (expected $AGY_VER)"
+          test "$ACTUAL_AGY_VER" = "$AGY_VER"
       - name: Run Heavy Check
         id: run-heavy-check
         run: node --conditions=source scripts/task-gates.ts check:heavy

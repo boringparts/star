@@ -97,6 +97,9 @@ export type HarnessStreamEvent =
       readonly observedAt?: string | undefined;
       readonly durationMs?: number | undefined;
       readonly completeness: TranscriptCompleteness;
+      readonly inputCompleteness?: TranscriptCompleteness | undefined;
+      readonly allowInputUpdate?: boolean | undefined;
+      readonly parentLinkOnly?: boolean | undefined;
       readonly omittedBytes?: number | undefined;
       readonly summary?: string | undefined;
       readonly inputPayload?: unknown;

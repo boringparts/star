@@ -19,6 +19,7 @@ import {
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import { prepareWorkspace } from "../../src/worktree/manager.ts";
+import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
 import { fakeHarnessBinPath } from "../support/test-harness.ts";
 
 function initGitRepo(dir: string): void {
@@ -300,13 +301,14 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         });
         const coordinator = new DaemonCoordinator({
           storage,
-          daemonEnv: {
-            ...process.env,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: stateDir,
+            MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
             STAR_STATE_DIR: stateDir,
             STAR_WORKTREES_DIR: worktreesDir,
             STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
             STAR_TEST_FAKE_HARNESS_CONFIG: cfgPath,
-          },
+          }),
           dbInitMs: 1,
         });
 
@@ -636,12 +638,13 @@ rl.on("line", (line) => {
         });
         const coordinator = new DaemonCoordinator({
           storage,
-          daemonEnv: {
-            ...process.env,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: stateDir,
+            MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
             STAR_STATE_DIR: stateDir,
             STAR_WORKTREES_DIR: worktreesDir,
             STAR_TEST_FAKE_HARNESS: slowInitScript,
-          },
+          }),
           dbInitMs: 1,
         });
 
@@ -750,13 +753,14 @@ rl.on("line", (line) => {
         });
         const coordinator = new DaemonCoordinator({
           storage,
-          daemonEnv: {
-            ...process.env,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: stateDir,
+            MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
             STAR_STATE_DIR: stateDir,
             STAR_WORKTREES_DIR: worktreesDir,
             STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
             STAR_TEST_FAKE_HARNESS_CONFIG: cfgPath,
-          },
+          }),
           dbInitMs: 1,
         });
 
@@ -876,13 +880,14 @@ rl.on("line", (line) => {
         });
         const coordinator = new DaemonCoordinator({
           storage,
-          daemonEnv: {
-            ...process.env,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: stateDir,
+            MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
             STAR_STATE_DIR: stateDir,
             STAR_WORKTREES_DIR: worktreesDir,
             STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
             STAR_TEST_FAKE_HARNESS_CONFIG: cfgPath,
-          },
+          }),
           dbInitMs: 1,
         });
 

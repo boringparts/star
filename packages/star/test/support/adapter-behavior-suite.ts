@@ -13,7 +13,7 @@ import type { DaemonClient } from "../../src/rpc/ensure-daemon.ts";
 export type AdapterBehaviorTarget = {
   readonly harness: string;
   readonly model: string;
-  readonly effort: string;
+  readonly effort?: string | undefined;
   readonly unsupportedEffort: string;
   readonly workspaceWriteFile?: {
     readonly relativePath: string;
@@ -107,12 +107,12 @@ export async function runMinimalAdapterBehaviorSuite(options: {
   assert.ok(tx1.items.some((e) => e.kind === "user_prompt"));
   assert.ok(tx1.items.some((e) => e.kind === "assistant_message"));
 
-  // 4. Second invocation with explicit effort reuses worker pool (hits >= 1) and can interrupt.
+  // 4. Second invocation with explicit effort (when supported) reuses worker pool (hits >= 1) and can interrupt.
   const invoke2Res = await client.v1.sessions.invoke.$post({
     json: {
       harness: target.harness,
       model: target.model,
-      effort: target.effort,
+      ...(target.effort !== undefined ? { effort: target.effort } : {}),
       workspace: "inherit",
       cwd,
       prompt: target.hangPrompt,
@@ -120,7 +120,10 @@ export async function runMinimalAdapterBehaviorSuite(options: {
   });
   assert.equal(invoke2Res.status, 201);
   const accepted2 = await invoke2Res.json();
-  assert.equal(accepted2.session.effortSelection, "explicit");
+  assert.equal(
+    accepted2.session.effortSelection,
+    target.effort !== undefined ? "explicit" : "harness_default",
+  );
 
   const intRes = await client.v1.turns[":turnId"].interrupt.$post({
     param: { turnId: accepted2.turn.turnId },
@@ -178,6 +181,8 @@ export type SharedAdapterContractOptions = {
   readonly interruptPrompt: string;
   readonly resumePrompt: string;
   readonly skipColdResume?: boolean | undefined;
+  readonly allowPartialUsage?: boolean | undefined;
+  readonly skipRetryNotificationCheck?: boolean | undefined;
   readonly onInterruptWorkerAttached?: (worker: HarnessWorkerHandle) => void;
   readonly assertInterruptWorked?: (
     outcome: HarnessTurnOutcome,
@@ -207,6 +212,8 @@ export async function runSharedAdapterContractSuite(
     willRetryPrompt,
     interruptPrompt,
     resumePrompt,
+    allowPartialUsage = false,
+    skipRetryNotificationCheck = false,
     onInterruptWorkerAttached,
     assertInterruptWorked,
     assertResumeWorked,
@@ -268,11 +275,13 @@ export async function runSharedAdapterContractSuite(
       "Expected 5-dim native usage on turn 1",
     );
     assert.equal(typeof usage1.tokens.inputTokens, "number");
-    assert.equal(typeof usage1.tokens.cachedInputTokens, "number");
-    assert.equal(typeof usage1.tokens.cacheWriteInputTokens, "number");
     assert.equal(typeof usage1.tokens.outputTokens, "number");
-    assert.equal(typeof usage1.tokens.reasoningOutputTokens, "number");
     assert.equal(typeof usage1.tokens.totalTokens, "number");
+    if (!allowPartialUsage) {
+      assert.equal(typeof usage1.tokens.cachedInputTokens, "number");
+      assert.equal(typeof usage1.tokens.cacheWriteInputTokens, "number");
+      assert.equal(typeof usage1.tokens.reasoningOutputTokens, "number");
+    }
 
     // 2. willRetry notification is recorded without adapter-level re-dispatch.
     const eventsRetry: HarnessStreamEvent[] = [];
@@ -301,16 +310,18 @@ export async function runSharedAdapterContractSuite(
     assert.equal(outcomeRetry.status, "completed");
     assert.equal(workerAttachCount, 1);
     assert.equal(turnDispatchCount, 1);
-    assert.ok(
-      eventsRetry.some(
-        (ev) =>
-          ev.kind === "transcript_item" &&
-          (ev.nativeType === "error" ||
-            ev.nativeType === "session.retry.scheduled") &&
-          ev.extraFields?.willRetry === true,
-      ),
-      "Expected transient error with willRetry=true to be preserved in transcript",
-    );
+    if (!skipRetryNotificationCheck) {
+      assert.ok(
+        eventsRetry.some(
+          (ev) =>
+            ev.kind === "transcript_item" &&
+            (ev.nativeType === "error" ||
+              ev.nativeType === "session.retry.scheduled") &&
+            ev.extraFields?.willRetry === true,
+        ),
+        "Expected transient error with willRetry=true to be preserved in transcript",
+      );
+    }
 
     // 3. Interrupt receipt is non-terminal; settles only when terminal completion arrives.
     let workerForInterrupt: HarnessWorkerHandle | undefined;
@@ -427,7 +438,9 @@ export async function runSharedAdapterContractSuite(
     );
     assert.ok(resumeUsage?.tokens !== undefined);
     assert.equal(typeof resumeUsage.tokens.inputTokens, "number");
-    assert.equal(typeof resumeUsage.tokens.cacheWriteInputTokens, "number");
+    if (!allowPartialUsage) {
+      assert.equal(typeof resumeUsage.tokens.cacheWriteInputTokens, "number");
+    }
     assertResumeWorked?.(outcomeResume, resumeEvents);
   } finally {
     await instance2.shutdown();

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
@@ -54,6 +55,12 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
     "passes the 01 reusable minimal adapter behavior suite against real codex app-server",
     { timeout: 30_000 },
     async (t) => {
+      const hostHome = os.homedir();
+      const homeEntriesBefore = new Set(readdirSync(hostHome));
+      const minimaxDir = path.join(hostHome, ".minimax");
+      const minimaxMtimeBefore = existsSync(minimaxDir)
+        ? statSync(minimaxDir).mtimeMs
+        : undefined;
       const fakeServer = await startFakeResponsesServer();
       try {
         await withIsolatedCodexTestEnv(
@@ -145,6 +152,22 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
         );
       } finally {
         await fakeServer.close();
+      }
+      const homeEntriesAfter = new Set(readdirSync(hostHome));
+      const addedHomeEntries = [...homeEntriesAfter].filter(
+        (entry) => !homeEntriesBefore.has(entry),
+      );
+      assert.deepStrictEqual(
+        addedHomeEntries,
+        [],
+        `Isolated Codex test leaked entries in host $HOME (${hostHome}): ${addedHomeEntries.join(", ")}`,
+      );
+      assert.equal(
+        existsSync(path.join(hostHome, ".agy-gem")),
+        homeEntriesBefore.has(".agy-gem"),
+      );
+      if (minimaxMtimeBefore !== undefined) {
+        assert.equal(statSync(minimaxDir).mtimeMs, minimaxMtimeBefore);
       }
     },
   );

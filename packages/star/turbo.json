@@ -58,6 +58,13 @@
       "cache": false,
       "tags": ["quality:heavy"]
     },
+    "test:agy-auth": {
+      "dependsOn": ["^build", "build"],
+      "inputs": [],
+      "outputs": [],
+      "cache": false,
+      "tags": ["quality:conditional"]
+    },
     "typecheck": {
       "dependsOn": ["^typecheck"],
       "inputs": [],

@@ -140,6 +140,10 @@ export async function withIsolatedTestEnv(
   const env = sanitizeIsolatedBaseEnv(process.env, {
     HOME: homeDir,
     CODEX_HOME: codexHome,
+    MINIMAX_DATA_DIR: path.join(rootDir, "minimax-data"),
+    STAR_AGY_APP_DATA_DIR: "agy-app",
+    STAR_AGY_GEMINI_DIR: ".agy-gem",
+    STAR_DISABLE_AGY_QUOTA: "1",
     STAR_CODEX_DISABLE_FEATURES: JSON.stringify([
       "daemon_auto_start",
       "in_app_updates",

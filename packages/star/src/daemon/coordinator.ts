@@ -37,6 +37,10 @@ import type {
 } from "@star/protocol";
 import { isTerminalTurnStatus, knownHarnessValues } from "@star/protocol";
 
+import {
+  createAgyAdapter,
+  createMcodeAdapter,
+} from "../adapters/acp-adapter.ts";
 import { CodexAdapter } from "../adapters/codex-adapter.ts";
 import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
@@ -155,6 +159,12 @@ async function terminateProcessGroupWithConfirmation(
 
 type MilestoneListener = (event: MilestoneEvent) => void;
 
+type RecordedToolInputState = {
+  readonly entryId: string;
+  readonly serialized: string;
+  readonly isPlaceholder: boolean;
+};
+
 function sha256Json(value: unknown): string {
   return createHash("sha256")
     .update(JSON.stringify(value), "utf8")
@@ -269,6 +279,27 @@ export class DaemonCoordinator {
       "opencode",
       new OpenCodeAdapter({
         daemonEnv: options.daemonEnv,
+      }),
+    );
+
+    this.#adapters.set(
+      "agy",
+      createAgyAdapter({
+        daemonEnv: options.daemonEnv,
+        pool: this.#pool,
+        onBackgroundQuotaSnapshot: (snapshot) => {
+          if (!this.#shuttingDown) {
+            this.#storage.saveQuotaSnapshot(snapshot);
+          }
+        },
+      }),
+    );
+
+    this.#adapters.set(
+      "mcode",
+      createMcodeAdapter({
+        daemonEnv: options.daemonEnv,
+        pool: this.#pool,
       }),
     );
 
@@ -1398,7 +1429,7 @@ export class DaemonCoordinator {
     }
 
     const turnStart = performance.now();
-    const toolInputEntries = new Map<string, string>();
+    const toolInputEntries = new Map<string, RecordedToolInputState>();
     const toolStartedAt = new Map<string, number>();
     const turnRuntime: {
       observedTarget: ObservedTarget | undefined;
@@ -1523,7 +1554,7 @@ export class DaemonCoordinator {
     session: AgentSession,
     turn: Turn,
     event: HarnessStreamEvent,
-    toolInputEntries: Map<string, string>,
+    toolInputEntries: Map<string, RecordedToolInputState>,
     toolStartedAt: Map<string, number>,
     turnRuntime: {
       observedTarget: ObservedTarget | undefined;
@@ -1616,6 +1647,21 @@ export class DaemonCoordinator {
     }
 
     if (event.kind === "tool_call") {
+      if (event.parentLinkOnly === true) {
+        this.#storage.upsertToolCall({
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          toolCallId: event.toolCallId,
+          ...(event.parentToolCallId !== undefined
+            ? { parentToolCallId: event.parentToolCallId }
+            : {}),
+          toolName: event.toolName,
+          status: event.status,
+          completeness: event.completeness,
+        });
+        return;
+      }
+
       const nowMs = Date.now();
       const observedAt = event.observedAt ?? new Date().toISOString();
       const isEndStatus =
@@ -1647,9 +1693,12 @@ export class DaemonCoordinator {
             ? `${event.toolName} input`
             : event.summary;
         const entryCompleteness =
-          phase === "input" &&
-          (event.outputPayload !== undefined || event.outputText !== undefined)
-            ? "complete"
+          phase === "input"
+            ? (event.inputCompleteness ??
+              (event.outputPayload !== undefined ||
+              event.outputText !== undefined
+                ? "complete"
+                : event.completeness))
             : event.completeness;
         const entryOmittedBytes =
           phase === "output" ? event.omittedBytes : undefined;
@@ -1686,11 +1735,29 @@ export class DaemonCoordinator {
         }).entryId;
       };
 
-      let inputEntryId = toolInputEntries.get(event.toolCallId);
-      if (event.inputPayload !== undefined && inputEntryId === undefined) {
-        inputEntryId = appendToolPayloadEntry(event.inputPayload, "input");
-        if (inputEntryId !== undefined) {
-          toolInputEntries.set(event.toolCallId, inputEntryId);
+      const prevInput = toolInputEntries.get(event.toolCallId);
+      let inputEntryId = prevInput?.entryId;
+      let wroteInput = false;
+      if (event.inputPayload !== undefined) {
+        const serializedInput = JSON.stringify(event.inputPayload) ?? "";
+        const shouldRecordInput =
+          prevInput === undefined ||
+          (serializedInput !== prevInput.serialized &&
+            (prevInput.isPlaceholder || event.allowInputUpdate === true));
+        if (shouldRecordInput) {
+          const nextInputEntryId = appendToolPayloadEntry(
+            event.inputPayload,
+            "input",
+          );
+          if (nextInputEntryId !== undefined) {
+            inputEntryId = nextInputEntryId;
+            wroteInput = true;
+            toolInputEntries.set(event.toolCallId, {
+              entryId: nextInputEntryId,
+              serialized: serializedInput,
+              isPlaceholder: serializedInput === "{}",
+            });
+          }
         }
       }
 
@@ -1701,6 +1768,35 @@ export class DaemonCoordinator {
               "output",
             )
           : undefined;
+      const wroteOutput = outputEntryId !== undefined;
+
+      if (!wroteInput && !wroteOutput && event.nativePayload !== undefined) {
+        this.#storage.appendTranscriptEntry({
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          observedAt,
+          source: "harness",
+          harness: session.executionTarget.harness,
+          ...(resolvedHarnessVersion !== undefined
+            ? { harnessVersion: resolvedHarnessVersion }
+            : {}),
+          kind: "tool_call",
+          ...(event.nativeType !== undefined
+            ? { nativeType: event.nativeType }
+            : {}),
+          ...(event.nativeItemId !== undefined
+            ? { nativeItemId: event.nativeItemId }
+            : {}),
+          toolCallId: event.toolCallId,
+          ...(event.parentToolCallId !== undefined
+            ? { parentToolCallId: event.parentToolCallId }
+            : {}),
+          role: "standalone",
+          completeness: event.completeness,
+          summary: event.summary ?? `${event.toolName} ${event.status}`,
+          nativePayload: event.nativePayload,
+        });
+      }
 
       if (event.status === "started") {
         toolStartedAt.set(event.toolCallId, nowMs);
