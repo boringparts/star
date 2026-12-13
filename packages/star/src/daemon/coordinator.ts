@@ -1,0 +1,1292 @@
+import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
+
+import type {
+  AgentSession,
+  CloseReceipt,
+  DaemonDiagnostics,
+  DoctorResponse,
+  InterruptResponse,
+  InvokeRequest,
+  InvokeResponse,
+  MilestoneEvent,
+  ObservedTarget,
+  RawCatalog,
+  SessionDetailResponse,
+  SessionLedgerResponse,
+  SessionListQuery,
+  SessionListResponse,
+  SessionTranscriptResponse,
+  TranscriptAttachmentRef,
+  TranscriptRecord,
+  Turn,
+  TurnDetailResponse,
+  WaitRequest,
+  WaitResponse,
+} from "@star/protocol";
+import { isTerminalTurnStatus } from "@star/protocol";
+
+import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
+import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
+import { probeCatalog } from "../adapters/probe.ts";
+import type { HarnessStreamEvent } from "../adapters/types.ts";
+import { StarStorage } from "../storage/sqlite.ts";
+import {
+  resolveExistingDirectory,
+  resolveMainRepoRoot,
+} from "../worktree/repo-root.ts";
+
+export type CoordinatorHttpError = {
+  readonly status: 404 | 409 | 422 | 507;
+  readonly body: {
+    readonly code: string;
+    readonly message: string;
+    readonly existingSessionId?: string;
+    readonly existingTurnId?: string;
+  };
+};
+
+export type InvokeOutcome =
+  | {
+      readonly ok: true;
+      readonly status: 200 | 201;
+      readonly body: InvokeResponse;
+    }
+  | { readonly ok: false; readonly error: CoordinatorHttpError };
+
+export type CloseOutcome =
+  | { readonly ok: true; readonly body: CloseReceipt }
+  | { readonly ok: false; readonly error: CoordinatorHttpError };
+
+type MilestoneListener = (event: MilestoneEvent) => void;
+
+function sha256Json(value: unknown): string {
+  return createHash("sha256")
+    .update(JSON.stringify(value), "utf8")
+    .digest("hex");
+}
+
+function mergeObservedTarget(
+  prev: ObservedTarget | undefined,
+  next: ObservedTarget,
+): ObservedTarget {
+  const harnessVersion = next.harnessVersion ?? prev?.harnessVersion;
+  const provider = next.provider ?? prev?.provider;
+  const model = next.model ?? prev?.model;
+  const effort = next.effort ?? prev?.effort;
+  const nativeSessionId = next.nativeSessionId ?? prev?.nativeSessionId;
+  return {
+    ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+  };
+}
+
+function summarizeTranscriptItem(item: {
+  readonly itemKind: string;
+  readonly summary?: string;
+  readonly contentText?: string;
+  readonly completeness: string;
+  readonly byteLength: number;
+}): string {
+  if (item.summary !== undefined && item.summary.length > 0) {
+    return item.summary;
+  }
+  const previewLen = item.byteLength;
+  return `${item.itemKind} (${String(previewLen)} bytes, ${item.completeness})`;
+}
+
+/**
+ * Single-node daemon coordinator managing harness probing, worker pool lifecycle,
+ * SQLite persistence, milestone pub/sub, and wait/interrupt coordination.
+ */
+export class DaemonCoordinator {
+  readonly #storage: StarStorage;
+  readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
+  readonly #pool: StdioWorkerPool;
+  readonly #fakeAdapter: FakeHarnessAdapter | undefined;
+  readonly #startedAt: string;
+  readonly #tracingEnabled: boolean;
+  readonly #traceEvents: {
+    readonly at: string;
+    readonly phase: string;
+    readonly detail?: string;
+  }[] = [];
+  readonly #phaseTimingsMs: Record<string, number> = {};
+  readonly #milestoneListeners = new Map<string, Set<MilestoneListener>>();
+  readonly #turnWaiters = new Map<string, Set<() => void>>();
+  readonly #pendingInterruptTurnIds = new Set<string>();
+
+  #cachedCatalog: RawCatalog | undefined;
+
+  constructor(options: {
+    readonly storage: StarStorage;
+    readonly daemonEnv: Readonly<Record<string, string | undefined>>;
+    readonly dbInitMs: number;
+  }) {
+    this.#storage = options.storage;
+    this.#daemonEnv = options.daemonEnv;
+    this.#startedAt = new Date().toISOString();
+    this.#tracingEnabled =
+      options.daemonEnv.STAR_TRACE === "1" ||
+      options.daemonEnv.STAR_TRACE === "true";
+    this.#phaseTimingsMs.dbInitMs = options.dbInitMs;
+    this.#pool = new StdioWorkerPool();
+
+    const fakeSpec = options.daemonEnv.STAR_TEST_FAKE_HARNESS?.trim();
+    this.#fakeAdapter =
+      fakeSpec !== undefined && fakeSpec.length > 0
+        ? new FakeHarnessAdapter({
+            scriptOrCommand: fakeSpec,
+            daemonEnv: options.daemonEnv,
+            pool: this.#pool,
+          })
+        : undefined;
+  }
+
+  get nodeId(): string {
+    return this.#storage.nodeId;
+  }
+
+  get activeLogSubscribersCount(): number {
+    let count = 0;
+    for (const listeners of this.#milestoneListeners.values()) {
+      count += listeners.size;
+    }
+    return count;
+  }
+
+  #recordTrace(phase: string, detail?: string): void {
+    if (!this.#tracingEnabled) {
+      return;
+    }
+    this.#traceEvents.push({
+      at: new Date().toISOString(),
+      phase,
+      ...(detail !== undefined ? { detail } : {}),
+    });
+    if (this.#traceEvents.length > 500) {
+      this.#traceEvents.shift();
+    }
+  }
+
+  #emitMilestone(event: MilestoneEvent): void {
+    const listeners = this.#milestoneListeners.get(event.sessionId);
+    if (listeners !== undefined) {
+      for (const listener of listeners) {
+        listener(event);
+      }
+    }
+  }
+
+  #notifyTurnWaiters(turnId: string): void {
+    const waiters = this.#turnWaiters.get(turnId);
+    if (waiters !== undefined) {
+      for (const wake of waiters) {
+        wake();
+      }
+    }
+  }
+
+  async getModels(options: {
+    readonly cwd: string;
+    readonly refresh: boolean;
+  }): Promise<RawCatalog> {
+    if (!options.refresh && this.#cachedCatalog !== undefined) {
+      return this.#cachedCatalog;
+    }
+    const start = performance.now();
+    const resolvedCwd = resolveExistingDirectory(options.cwd) ?? process.cwd();
+    const catalog = await probeCatalog({
+      nodeId: this.#storage.nodeId,
+      cwd: resolvedCwd,
+      daemonEnv: this.#daemonEnv,
+      ...(this.#fakeAdapter !== undefined
+        ? { fakeAdapter: this.#fakeAdapter }
+        : {}),
+    });
+    this.#phaseTimingsMs.lastCatalogProbeMs = Number(
+      (performance.now() - start).toFixed(2),
+    );
+    this.#recordTrace(
+      "catalog_probe",
+      `harnesses=${String(catalog.harnesses.length)}`,
+    );
+    this.#cachedCatalog = catalog;
+    return catalog;
+  }
+
+  async getDiagnostics(options?: {
+    readonly cwd?: string;
+    readonly refreshHarnesses?: boolean;
+  }): Promise<DaemonDiagnostics> {
+    const catalog = await this.getModels({
+      cwd: options?.cwd ?? process.cwd(),
+      refresh: options?.refreshHarnesses ?? false,
+    });
+    const storageStats = this.#storage.getStorageAndOutboxStats();
+    const poolStats = this.#pool.stats;
+
+    return {
+      nodeId: this.#storage.nodeId,
+      pid: process.pid,
+      startedAt: this.#startedAt,
+      observedAt: new Date().toISOString(),
+      tracingEnabled: this.#tracingEnabled,
+      traceEventCount: this.#traceEvents.length,
+      activeLogSubscribers: this.activeLogSubscribersCount,
+      workerPool: {
+        hits: poolStats.hits,
+        misses: poolStats.misses,
+        evictions: poolStats.evictions,
+        managedProcesses: [...poolStats.managedProcesses],
+      },
+      phaseTimingsMs: { ...this.#phaseTimingsMs },
+      storage: storageStats.storage,
+      outbox: storageStats.outbox,
+      harnesses: [...catalog.harnesses],
+      transcriptGapsCount: storageStats.transcriptGapsCount,
+    };
+  }
+
+  async doctor(options: {
+    readonly cwd?: string;
+    readonly refresh?: boolean;
+  }): Promise<DoctorResponse> {
+    const diagnostics = await this.getDiagnostics({
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      refreshHarnesses: options.refresh ?? true,
+    });
+    const ok = !diagnostics.storage.capacityBlocked;
+    return { ok, diagnostics };
+  }
+
+  async invoke(input: InvokeRequest): Promise<InvokeOutcome> {
+    const start = performance.now();
+    if (input.workspace !== "inherit") {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "UNSUPPORTED_WORKSPACE_MODE",
+            message: `Workspace mode '${input.workspace}' is not supported in this milestone; use 'inherit'.`,
+          },
+        },
+      };
+    }
+
+    const effectiveCwd = resolveExistingDirectory(input.cwd);
+    if (effectiveCwd === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "INVALID_CWD",
+            message: `Working directory does not exist or is not a directory: ${input.cwd}`,
+          },
+        },
+      };
+    }
+
+    const requestHash = sha256Json({
+      operation: "invoke",
+      harness: input.harness,
+      model: input.model,
+      effort: input.effort ?? null,
+      workspace: input.workspace,
+      cwd: effectiveCwd,
+      prompt: input.prompt,
+    });
+
+    const repoRoot = await resolveMainRepoRoot(effectiveCwd);
+    const workspace = {
+      mode: "inherit" as const,
+      requestedCwd: input.cwd,
+      effectiveCwd,
+      ...(repoRoot !== undefined ? { repoRoot } : {}),
+      keepWorktree: false,
+      worktreeRetained: false,
+    };
+
+    const effortSelection =
+      input.effort !== undefined
+        ? ("explicit" as const)
+        : ("harness_default" as const);
+
+    // Check existing idempotency before probing catalog so replays never fail on later catalog changes.
+    if (input.requestId !== undefined) {
+      const earlyCheck = this.#storage.acceptInvokeIfAlreadyRecorded(
+        input.requestId,
+        requestHash,
+      );
+      if (earlyCheck !== undefined) {
+        if (earlyCheck.kind === "replay") {
+          return {
+            ok: true,
+            status: 200,
+            body: {
+              session: earlyCheck.session,
+              turn: earlyCheck.turn,
+              idempotentReplay: true,
+            },
+          };
+        }
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "IDEMPOTENCY_CONFLICT",
+              message:
+                "A different request was already accepted with the same requestId.",
+              existingSessionId: earlyCheck.existingSessionId,
+              ...(earlyCheck.existingTurnId !== undefined
+                ? { existingTurnId: earlyCheck.existingTurnId }
+                : {}),
+            },
+          },
+        };
+      }
+    }
+
+    // Validate execution target strictly without fallback or downgrade.
+    const catalog = await this.getModels({ cwd: effectiveCwd, refresh: true });
+    const health = catalog.harnesses.find((h) => h.harness === input.harness);
+    if (health === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "HARNESS_NOT_FOUND",
+            message: `Unknown harness '${input.harness}'.`,
+          },
+        },
+      };
+    }
+    if (health.status !== "ready") {
+      const code =
+        health.status === "not_found"
+          ? "HARNESS_NOT_FOUND"
+          : health.status === "spawn_failed"
+            ? "HARNESS_SPAWN_FAILED"
+            : health.status === "auth_failed"
+              ? "HARNESS_AUTH_FAILED"
+              : "HARNESS_PROTOCOL_ERROR";
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code,
+            message:
+              health.message ??
+              `Harness '${input.harness}' is not ready (status: ${health.status}).`,
+          },
+        },
+      };
+    }
+
+    const modelEntry = catalog.models.find(
+      (m) =>
+        m.harness === input.harness && m.model === input.model && m.enabled,
+    );
+    if (modelEntry === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "MODEL_NOT_FOUND",
+            message: `Model '${input.model}' is not available on harness '${input.harness}'.`,
+          },
+        },
+      };
+    }
+
+    if (
+      input.effort !== undefined &&
+      !modelEntry.supportedEfforts.includes(input.effort)
+    ) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "EFFORT_UNSUPPORTED",
+            message: `Effort '${input.effort}' is not supported for '${input.model}' on '${input.harness}'.`,
+          },
+        },
+      };
+    }
+
+    const accepted = this.#storage.acceptInvoke({
+      ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
+      requestHash,
+      requestedTarget: {
+        harness: input.harness,
+        model: input.model,
+        ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      },
+      effortSelection,
+      workspace,
+      prompt: input.prompt,
+      archiveMode: "local_only",
+    });
+
+    this.#phaseTimingsMs.lastInvokeAcceptMs = Number(
+      (performance.now() - start).toFixed(2),
+    );
+    this.#recordTrace("invoke_accept", accepted.kind);
+
+    if (accepted.kind === "insufficient_disk") {
+      return {
+        ok: false,
+        error: {
+          status: 507,
+          body: {
+            code: "INSUFFICIENT_STORAGE",
+            message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
+          },
+        },
+      };
+    }
+    if (accepted.kind === "conflict") {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          body: {
+            code: "IDEMPOTENCY_CONFLICT",
+            message:
+              "A different request was already accepted with the same requestId.",
+            existingSessionId: accepted.existingSessionId,
+            ...(accepted.existingTurnId !== undefined
+              ? { existingTurnId: accepted.existingTurnId }
+              : {}),
+          },
+        },
+      };
+    }
+    if (accepted.kind === "replay") {
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          session: accepted.session,
+          turn: accepted.turn,
+          idempotentReplay: true,
+        },
+      };
+    }
+
+    const initialMilestones = this.#storage.getMilestones(
+      accepted.session.sessionId,
+      {},
+    );
+    for (const milestone of initialMilestones) {
+      this.#emitMilestone(milestone);
+    }
+
+    // Dispatch asynchronously so HTTP 201 returns immediately with durable IDs.
+    this.#dispatchTurnAsync(accepted.session, accepted.turn, input.prompt);
+
+    return {
+      ok: true,
+      status: 201,
+      body: {
+        session: accepted.session,
+        turn: accepted.turn,
+        idempotentReplay: false,
+      },
+    };
+  }
+
+  #dispatchTurnAsync(session: AgentSession, turn: Turn, prompt: string): void {
+    const adapter =
+      session.executionTarget.harness === "fake"
+        ? this.#fakeAdapter
+        : undefined;
+    if (adapter === undefined) {
+      const settled = this.#storage.settleTurn({
+        turnId: turn.turnId,
+        status: "failed",
+        error: {
+          code: "not_found",
+          message: `No runtime adapter registered for harness '${session.executionTarget.harness}'.`,
+        },
+        nativeContextRecoverable: false,
+      });
+      if (settled.milestone !== undefined) {
+        this.#emitMilestone(settled.milestone);
+      }
+      this.#notifyTurnWaiters(turn.turnId);
+      return;
+    }
+
+    const turnStart = performance.now();
+    const toolInputEntries = new Map<string, string>();
+    const toolStartedAt = new Map<string, number>();
+    const turnRuntime: {
+      observedTarget: ObservedTarget | undefined;
+      workerHarnessVersion: string | undefined;
+    } = {
+      observedTarget: session.observedTarget,
+      workerHarnessVersion: undefined,
+    };
+
+    void adapter
+      .runTurn(
+        {
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          ...(session.observedTarget?.nativeSessionId !== undefined
+            ? { nativeSessionId: session.observedTarget.nativeSessionId }
+            : {}),
+          target: session.executionTarget,
+          prompt,
+          cwd: session.workspace.effectiveCwd,
+          tracingEnabled: this.#tracingEnabled,
+        },
+        (event: HarnessStreamEvent) => {
+          this.#handleHarnessEvent(
+            session,
+            turn,
+            event,
+            toolInputEntries,
+            toolStartedAt,
+            turnRuntime,
+          );
+        },
+        (worker) => {
+          turnRuntime.workerHarnessVersion = worker.harnessVersion;
+          if (worker.harnessVersion !== undefined) {
+            const handshakeTarget: ObservedTarget = {
+              harnessVersion: worker.harnessVersion,
+            };
+            turnRuntime.observedTarget = mergeObservedTarget(
+              turnRuntime.observedTarget,
+              handshakeTarget,
+            );
+            this.#storage.updateObservedTarget(
+              session.sessionId,
+              turn.turnId,
+              handshakeTarget,
+            );
+          }
+          if (worker.client.pid !== undefined) {
+            this.#storage.attachTurnWorkerProcess(
+              turn.turnId,
+              worker.client.pid,
+              worker.client.pgid,
+            );
+          }
+        },
+        (worker) => {
+          if (this.#pendingInterruptTurnIds.has(turn.turnId)) {
+            void adapter.interruptTurn(worker, turn.turnId);
+          }
+        },
+      )
+      .then((outcome) => {
+        this.#pendingInterruptTurnIds.delete(turn.turnId);
+        const settled = this.#storage.settleTurn({
+          turnId: turn.turnId,
+          status: outcome.status,
+          ...(outcome.observedTarget !== undefined
+            ? { observedTarget: outcome.observedTarget }
+            : {}),
+          ...(outcome.resultText !== undefined
+            ? { resultText: outcome.resultText }
+            : {}),
+          ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+          nativeContextRecoverable: outcome.nativeContextRecoverable,
+          ...(outcome.hasTranscriptGap !== undefined
+            ? { hasTranscriptGap: outcome.hasTranscriptGap }
+            : {}),
+        });
+        this.#phaseTimingsMs.lastTurnExecutionMs = Number(
+          (performance.now() - turnStart).toFixed(2),
+        );
+        if (settled.milestone !== undefined) {
+          this.#emitMilestone(settled.milestone);
+        }
+        this.#notifyTurnWaiters(turn.turnId);
+      })
+      .catch((error: unknown) => {
+        this.#pendingInterruptTurnIds.delete(turn.turnId);
+        const settled = this.#storage.settleTurn({
+          turnId: turn.turnId,
+          status: "failed",
+          error: {
+            code: "unknown",
+            message: error instanceof Error ? error.message : String(error),
+          },
+          nativeContextRecoverable: false,
+        });
+        if (settled.milestone !== undefined) {
+          this.#emitMilestone(settled.milestone);
+        }
+        this.#notifyTurnWaiters(turn.turnId);
+      });
+  }
+
+  #handleHarnessEvent(
+    session: AgentSession,
+    turn: Turn,
+    event: HarnessStreamEvent,
+    toolInputEntries: Map<string, string>,
+    toolStartedAt: Map<string, number>,
+    turnRuntime: {
+      observedTarget: ObservedTarget | undefined;
+      workerHarnessVersion: string | undefined;
+    },
+  ): void {
+    if (event.kind === "trace") {
+      this.#recordTrace(event.phase, event.detail);
+      return;
+    }
+
+    if (event.kind === "observed_target") {
+      turnRuntime.observedTarget = mergeObservedTarget(
+        turnRuntime.observedTarget,
+        event.observedTarget,
+      );
+      this.#storage.updateObservedTarget(
+        session.sessionId,
+        turn.turnId,
+        event.observedTarget,
+      );
+      this.#recordTrace(
+        "observed_target",
+        event.observedTarget.model ?? event.observedTarget.harnessVersion,
+      );
+      return;
+    }
+
+    const resolvedHarnessVersion =
+      event.harnessVersion ??
+      turnRuntime.observedTarget?.harnessVersion ??
+      session.observedTarget?.harnessVersion ??
+      turnRuntime.workerHarnessVersion;
+
+    if (event.kind === "usage") {
+      this.#storage.appendUsageLedger({
+        sessionId: session.sessionId,
+        turnId: turn.turnId,
+        harness: session.executionTarget.harness,
+        ...(resolvedHarnessVersion !== undefined
+          ? { harnessVersion: resolvedHarnessVersion }
+          : {}),
+        ...(event.provider !== undefined ? { provider: event.provider } : {}),
+        ...(event.model !== undefined ? { model: event.model } : {}),
+        ...(event.nativeStepId !== undefined
+          ? { nativeStepId: event.nativeStepId }
+          : {}),
+        observedAt: event.observedAt,
+        ...(event.tokens !== undefined ? { tokens: event.tokens } : {}),
+        ...(event.usageIncomplete !== undefined
+          ? { usageIncomplete: event.usageIncomplete }
+          : {}),
+        ...(event.cost !== undefined ? { cost: event.cost } : {}),
+        ...(event.nativeUsage !== undefined
+          ? { nativeUsage: event.nativeUsage }
+          : {}),
+      });
+      const milestone = this.#storage.appendMilestone({
+        sessionId: session.sessionId,
+        turnId: turn.turnId,
+        kind: "turn.usage_recorded",
+        observedAt: event.observedAt,
+        summary: `Native usage recorded for turn ${String(turn.turnSeq)}`,
+      });
+      this.#emitMilestone(milestone);
+      return;
+    }
+
+    if (event.kind === "tool_call") {
+      const nowMs = Date.now();
+      const observedAt = event.observedAt ?? new Date().toISOString();
+      const appendToolPayloadEntry = (
+        payload: unknown,
+        phase: "input" | "output",
+      ): string | undefined => {
+        const text = JSON.stringify(payload);
+        if (text === undefined) {
+          return undefined;
+        }
+        const summary =
+          phase === "input" && event.outputPayload !== undefined
+            ? `${event.toolName} input`
+            : event.summary;
+        return this.#storage.appendTranscriptEntry({
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          observedAt,
+          source: "harness",
+          harness: session.executionTarget.harness,
+          ...(resolvedHarnessVersion !== undefined
+            ? { harnessVersion: resolvedHarnessVersion }
+            : {}),
+          kind: "tool_call",
+          toolCallId: event.toolCallId,
+          ...(event.parentToolCallId !== undefined
+            ? { parentToolCallId: event.parentToolCallId }
+            : {}),
+          role: "standalone",
+          contentText: text,
+          completeness: event.completeness,
+          ...(summary !== undefined ? { summary } : {}),
+          ...(event.nativePayload !== undefined
+            ? { nativePayload: event.nativePayload }
+            : {}),
+        }).entryId;
+      };
+
+      let inputEntryId = toolInputEntries.get(event.toolCallId);
+      if (event.inputPayload !== undefined && inputEntryId === undefined) {
+        inputEntryId = appendToolPayloadEntry(event.inputPayload, "input");
+        if (inputEntryId !== undefined) {
+          toolInputEntries.set(event.toolCallId, inputEntryId);
+        }
+      }
+
+      const outputEntryId =
+        event.outputPayload !== undefined
+          ? appendToolPayloadEntry(event.outputPayload, "output")
+          : undefined;
+
+      if (event.status === "started") {
+        toolStartedAt.set(event.toolCallId, nowMs);
+      }
+      const startMs = toolStartedAt.get(event.toolCallId);
+      const durationMs =
+        event.durationMs ??
+        (startMs !== undefined &&
+        (event.status === "completed" ||
+          event.status === "failed" ||
+          event.status === "interrupted")
+          ? Math.max(0, nowMs - startMs)
+          : undefined);
+
+      const isEndStatus =
+        event.status === "completed" ||
+        event.status === "failed" ||
+        event.status === "interrupted";
+
+      this.#storage.upsertToolCall({
+        sessionId: session.sessionId,
+        turnId: turn.turnId,
+        toolCallId: event.toolCallId,
+        ...(event.parentToolCallId !== undefined
+          ? { parentToolCallId: event.parentToolCallId }
+          : {}),
+        toolName: event.toolName,
+        status: event.status,
+        ...(event.status === "started" ? { startedAt: observedAt } : {}),
+        ...(isEndStatus ? { endedAt: observedAt } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(inputEntryId !== undefined ? { inputEntryId } : {}),
+        ...(outputEntryId !== undefined ? { outputEntryId } : {}),
+        completeness: event.completeness,
+      });
+
+      if (event.status === "started") {
+        const milestone = this.#storage.appendMilestone({
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          kind: "tool.started",
+          observedAt,
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          summary: `Tool ${event.toolName} started`,
+        });
+        this.#emitMilestone(milestone);
+      } else if (isEndStatus) {
+        const outputLen =
+          event.outputPayload !== undefined
+            ? Buffer.byteLength(JSON.stringify(event.outputPayload), "utf8")
+            : undefined;
+        const milestone = this.#storage.appendMilestone({
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          kind: "tool.ended",
+          observedAt,
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          completeness: event.completeness,
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(outputLen !== undefined ? { byteLength: outputLen } : {}),
+          summary: `Tool ${event.toolName} ${event.status} (${event.completeness})`,
+        });
+        this.#emitMilestone(milestone);
+      }
+      return;
+    }
+
+    // transcript_item
+    const observedAt = event.observedAt ?? new Date().toISOString();
+    const attachmentBytes =
+      event.attachment?.delivery === "inline_bytes" &&
+      event.attachment.bytesBase64 !== undefined
+        ? Buffer.from(event.attachment.bytesBase64, "base64")
+        : undefined;
+
+    this.#storage.appendTranscriptEntry({
+      sessionId: session.sessionId,
+      turnId: turn.turnId,
+      observedAt,
+      source: "harness",
+      harness: session.executionTarget.harness,
+      ...(resolvedHarnessVersion !== undefined
+        ? { harnessVersion: resolvedHarnessVersion }
+        : {}),
+      kind: event.itemKind,
+      ...(event.nativeType !== undefined
+        ? { nativeType: event.nativeType }
+        : {}),
+      ...(event.nativeItemId !== undefined
+        ? { nativeItemId: event.nativeItemId }
+        : {}),
+      ...(event.toolCallId !== undefined
+        ? { toolCallId: event.toolCallId }
+        : {}),
+      ...(event.parentToolCallId !== undefined
+        ? { parentToolCallId: event.parentToolCallId }
+        : {}),
+      role: event.role,
+      ...(event.contentText !== undefined
+        ? { contentText: event.contentText }
+        : {}),
+      completeness: event.completeness,
+      ...(event.omittedBytes !== undefined
+        ? { omittedBytes: event.omittedBytes }
+        : {}),
+      ...(event.summary !== undefined ? { summary: event.summary } : {}),
+      ...(event.nativePayload !== undefined
+        ? { nativePayload: event.nativePayload }
+        : {}),
+      ...(event.extraFields !== undefined
+        ? { extraFields: event.extraFields }
+        : {}),
+      ...(event.attachment !== undefined
+        ? {
+            attachment: {
+              ...(event.attachment.attachmentId !== undefined
+                ? { attachmentId: event.attachment.attachmentId }
+                : {}),
+              delivery: event.attachment.delivery,
+              ...(event.attachment.mediaType !== undefined
+                ? { mediaType: event.attachment.mediaType }
+                : {}),
+              ...(event.attachment.originalName !== undefined
+                ? { originalName: event.attachment.originalName }
+                : {}),
+              ...(attachmentBytes !== undefined
+                ? { bytes: attachmentBytes }
+                : {}),
+              ...(event.attachment.externalUri !== undefined
+                ? { externalUri: event.attachment.externalUri }
+                : {}),
+            },
+          }
+        : {}),
+    });
+
+    if (event.itemKind === "gap") {
+      const milestone = this.#storage.appendMilestone({
+        sessionId: session.sessionId,
+        turnId: turn.turnId,
+        kind: "transcript.gap_detected",
+        observedAt,
+        completeness: event.completeness,
+        summary: event.summary ?? "Transcript gap detected",
+      });
+      this.#emitMilestone(milestone);
+    } else if (
+      event.itemKind === "assistant_message" &&
+      (event.role === "final" || event.role === "standalone")
+    ) {
+      const byteLength =
+        event.contentText !== undefined
+          ? Buffer.byteLength(event.contentText, "utf8")
+          : 0;
+      const milestone = this.#storage.appendMilestone({
+        sessionId: session.sessionId,
+        turnId: turn.turnId,
+        kind: "message.completed",
+        observedAt,
+        byteLength,
+        completeness: event.completeness,
+        summary: summarizeTranscriptItem({
+          itemKind: event.itemKind,
+          ...(event.summary !== undefined ? { summary: event.summary } : {}),
+          completeness: event.completeness,
+          byteLength,
+        }),
+      });
+      this.#emitMilestone(milestone);
+    }
+  }
+
+  async listSessions(query: SessionListQuery): Promise<SessionListResponse> {
+    const allRepos = query.allRepos === "true";
+    const includeClosed = query.includeClosed === "true";
+    const resolvedCwd =
+      query.cwd !== undefined
+        ? (resolveExistingDirectory(query.cwd) ?? query.cwd)
+        : undefined;
+    const repoRoot =
+      !allRepos && resolvedCwd !== undefined
+        ? await resolveMainRepoRoot(resolvedCwd)
+        : undefined;
+
+    const items = this.#storage.listSessions({
+      ...(repoRoot !== undefined ? { repoRoot } : {}),
+      ...(resolvedCwd !== undefined ? { requestedCwd: resolvedCwd } : {}),
+      allRepos,
+      includeClosed,
+    });
+    return { items: [...items] };
+  }
+
+  getSessionDetail(sessionId: string): SessionDetailResponse | undefined {
+    const detail = this.#storage.getSessionDetail(sessionId);
+    if (detail === undefined) {
+      return undefined;
+    }
+    return {
+      session: detail.session,
+      turns: [...detail.turns],
+      ...(detail.latestTurn !== undefined
+        ? { latestTurn: detail.latestTurn }
+        : {}),
+      toolCalls: [...detail.toolCalls],
+      transcriptEntries: [...detail.transcriptEntries],
+      transcriptGapsCount: detail.transcriptGapsCount,
+    };
+  }
+
+  getTurnDetail(turnId: string): TurnDetailResponse | undefined {
+    const detail = this.#storage.getTurnDetail(turnId);
+    if (detail === undefined) {
+      return undefined;
+    }
+    return {
+      session: detail.session,
+      turn: detail.turn,
+      toolCalls: [...detail.toolCalls],
+      transcriptEntries: [...detail.transcriptEntries],
+    };
+  }
+
+  getSessionTranscript(
+    sessionId: string,
+    turnId?: string,
+  ): SessionTranscriptResponse | undefined {
+    if (this.#storage.getSession(sessionId) === undefined) {
+      return undefined;
+    }
+    const result = this.#storage.getSessionTranscript(sessionId, turnId);
+    return {
+      sessionId,
+      items: [...result.items],
+      uniqueBlobCount: result.uniqueBlobCount,
+      totalBlobBytes: result.totalBlobBytes,
+      toolCalls: [...result.toolCalls],
+    };
+  }
+
+  getTranscriptRecord(entryId: string): TranscriptRecord | undefined {
+    return this.#storage.getTranscriptRecord(entryId);
+  }
+
+  getAttachmentContent(attachmentId: string):
+    | {
+        readonly attachment: TranscriptAttachmentRef;
+        readonly bytes?: Uint8Array;
+      }
+    | undefined {
+    return this.#storage.getAttachmentContent(attachmentId);
+  }
+
+  getSessionLedger(sessionId: string): SessionLedgerResponse | undefined {
+    if (this.#storage.getSession(sessionId) === undefined) {
+      return undefined;
+    }
+    return {
+      sessionId,
+      items: [...this.#storage.getSessionUsageLedger(sessionId)],
+    };
+  }
+
+  async waitForTurns(
+    input: WaitRequest,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly body: WaitResponse }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    const resolvedTurnIds: string[] = [];
+    for (const target of input.targets) {
+      const directTurn = this.#storage.getTurn(target);
+      if (directTurn !== undefined) {
+        resolvedTurnIds.push(directTurn.turnId);
+        continue;
+      }
+      const sessionDetail = this.#storage.getSessionDetail(target);
+      if (sessionDetail?.latestTurn !== undefined) {
+        resolvedTurnIds.push(sessionDetail.latestTurn.turnId);
+        continue;
+      }
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TURN_OR_SESSION_NOT_FOUND",
+            message: `No turn found for target '${target}'.`,
+          },
+        },
+      };
+    }
+
+    const evaluate = (): WaitResponse & {
+      readonly hasPendingRunning: boolean;
+    } => {
+      const turns = this.#storage.getTurnsForIds(resolvedTurnIds);
+      const terminalCount = turns.filter((t) =>
+        isTerminalTurnStatus(t.status),
+      ).length;
+      const unknownTurnIds = turns
+        .filter((t) => t.status === "unknown")
+        .map((t) => t.turnId);
+      const pendingTurnIds = turns
+        .filter((t) => t.status === "running" || t.status === "stopping")
+        .map((t) => t.turnId);
+
+      const satisfied =
+        input.mode === "all"
+          ? terminalCount === turns.length
+          : terminalCount > 0;
+
+      return {
+        satisfied,
+        mode: input.mode,
+        turns: [...turns],
+        unknownTurnIds,
+        pendingTurnIds,
+        hasPendingRunning: pendingTurnIds.length > 0,
+      };
+    };
+
+    const initial = evaluate();
+    if (initial.satisfied || !initial.hasPendingRunning) {
+      return {
+        ok: true,
+        body: {
+          satisfied: initial.satisfied,
+          mode: initial.mode,
+          turns: initial.turns,
+          unknownTurnIds: initial.unknownTurnIds,
+          pendingTurnIds: initial.pendingTurnIds,
+        },
+      };
+    }
+
+    const timeoutMs = input.timeoutMs ?? 60_000;
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const cleanups: (() => void)[] = [];
+
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        for (const fn of cleanups) {
+          fn();
+        }
+        resolve();
+      };
+
+      const check = () => {
+        const state = evaluate();
+        if (state.satisfied || !state.hasPendingRunning) {
+          finish();
+        }
+      };
+
+      const timer = setTimeout(finish, timeoutMs);
+      signal?.addEventListener("abort", finish, { once: true });
+
+      for (const turnId of resolvedTurnIds) {
+        let set = this.#turnWaiters.get(turnId);
+        if (set === undefined) {
+          set = new Set();
+          this.#turnWaiters.set(turnId, set);
+        }
+        set.add(check);
+        cleanups.push(() => {
+          set.delete(check);
+          if (set.size === 0) {
+            this.#turnWaiters.delete(turnId);
+          }
+        });
+      }
+
+      // Re-check after registering listeners to eliminate missed wakeups.
+      check();
+    });
+
+    const finalState = evaluate();
+    return {
+      ok: true,
+      body: {
+        satisfied: finalState.satisfied,
+        mode: finalState.mode,
+        turns: finalState.turns,
+        unknownTurnIds: finalState.unknownTurnIds,
+        pendingTurnIds: finalState.pendingTurnIds,
+      },
+    };
+  }
+
+  async interruptTurn(
+    turnId: string,
+  ): Promise<
+    | { readonly ok: true; readonly body: InterruptResponse }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    const before = this.#storage.getTurn(turnId);
+    if (before === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TURN_NOT_FOUND",
+            message: `Turn '${turnId}' not found.`,
+          },
+        },
+      };
+    }
+
+    this.#pendingInterruptTurnIds.add(turnId);
+    const updated = this.#storage.markTurnStopping(turnId) ?? before;
+    if (before.status === "running" && updated.status === "stopping") {
+      const milestones = this.#storage.getMilestones(updated.sessionId, {});
+      const last = milestones.at(-1);
+      if (last !== undefined) {
+        this.#emitMilestone(last);
+      }
+    }
+
+    const worker = this.#pool.findWorkerForActiveTurn(turnId);
+    if (worker !== undefined && this.#fakeAdapter !== undefined) {
+      await this.#fakeAdapter.interruptTurn(worker, turnId);
+    }
+
+    const latest = this.#storage.getTurn(turnId) ?? updated;
+    return {
+      ok: true,
+      body: {
+        turnId: latest.turnId,
+        sessionId: latest.sessionId,
+        status: latest.status,
+      },
+    };
+  }
+
+  getMilestones(
+    sessionId: string,
+    options: { readonly tail?: number; readonly afterSeq?: number },
+  ): readonly MilestoneEvent[] | undefined {
+    if (this.#storage.getSession(sessionId) === undefined) {
+      return undefined;
+    }
+    return this.#storage.getMilestones(sessionId, options);
+  }
+
+  getSession(sessionId: string): AgentSession | undefined {
+    return this.#storage.getSession(sessionId);
+  }
+
+  subscribeMilestones(
+    sessionId: string,
+    listener: MilestoneListener,
+  ): () => void {
+    let listeners = this.#milestoneListeners.get(sessionId);
+    if (listeners === undefined) {
+      listeners = new Set();
+      this.#milestoneListeners.set(sessionId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) {
+        this.#milestoneListeners.delete(sessionId);
+      }
+    };
+  }
+
+  async closeSession(sessionId: string): Promise<CloseOutcome> {
+    const result = this.#storage.closeSession(sessionId);
+    if (result.kind === "not_found") {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
+    }
+    if (result.kind === "active_turn") {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          body: {
+            code: "ACTIVE_TURN_RUNNING",
+            message: `Session '${sessionId}' has active or unconfirmed turn '${result.turnId}' (${result.status}); wait for completion before closing.`,
+            existingSessionId: sessionId,
+            existingTurnId: result.turnId,
+          },
+        },
+      };
+    }
+
+    this.#emitMilestone(result.milestone);
+    await this.#pool.releaseSession(sessionId);
+
+    return {
+      ok: true,
+      body: {
+        session: result.session,
+        worktreeRetained: result.session.workspace.worktreeRetained,
+        ...(result.session.workspace.preservedGitRef !== undefined
+          ? { preservedGitRef: result.session.workspace.preservedGitRef }
+          : {}),
+      },
+    };
+  }
+
+  async shutdown(): Promise<void> {
+    this.#milestoneListeners.clear();
+    for (const waiters of this.#turnWaiters.values()) {
+      for (const wake of waiters) {
+        wake();
+      }
+    }
+    this.#turnWaiters.clear();
+    await this.#pool.shutdownAll();
+    this.#storage.close();
+  }
+}

@@ -1,0 +1,1105 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+
+import {
+  fakeHarnessBinPath,
+  packageRoot,
+  runSourceCliCommand,
+  withIsolatedTestEnv,
+} from "../support/test-harness.ts";
+
+function parseStructuredData<T>(stdout: string): {
+  readonly schemaVersion: string;
+  readonly command: string;
+  readonly outputMode: string;
+  readonly kind: string;
+  readonly variant: string;
+  readonly data: T;
+} {
+  return JSON.parse(stdout) as {
+    readonly schemaVersion: string;
+    readonly command: string;
+    readonly outputMode: string;
+    readonly kind: string;
+    readonly variant: string;
+    readonly data: T;
+  };
+}
+
+function assertContainsNoCostOrQuota(serialized: string): void {
+  assert.equal(
+    /"cost"\s*:/u.test(serialized),
+    false,
+    `Unexpected cost in ${serialized}`,
+  );
+  assert.equal(
+    /"rawAmount"\s*:/u.test(serialized),
+    false,
+    `Unexpected rawAmount in ${serialized}`,
+  );
+  assert.equal(
+    /"quota"\s*:/u.test(serialized),
+    false,
+    `Unexpected quota in ${serialized}`,
+  );
+  assert.equal(
+    /"usedPercent"\s*:/u.test(serialized),
+    false,
+    `Unexpected usedPercent in ${serialized}`,
+  );
+}
+
+void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", () => {
+  void it("exposes contract discovery, --json normalization, and keeps 'fake' out of --help", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      const version = await runSourceCliCommand({
+        args: ["--version"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(version.exitCode, 0);
+      assert.match(version.stdout, /^star /u);
+
+      const rootHelp = await runSourceCliCommand({
+        args: ["--help"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(rootHelp.exitCode, 0);
+      assert.equal(rootHelp.stdout.toLowerCase().includes("fake"), false);
+      for (const cmd of [
+        "models",
+        "invoke",
+        "status",
+        "list",
+        "logs",
+        "close",
+        "doctor",
+      ]) {
+        assert.ok(rootHelp.stdout.includes(cmd), `Missing ${cmd} in --help`);
+      }
+
+      const invokeHelp = await runSourceCliCommand({
+        args: ["invoke", "--help"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(invokeHelp.exitCode, 0);
+      assert.equal(invokeHelp.stdout.toLowerCase().includes("fake"), false);
+
+      const closeHelp = await runSourceCliCommand({
+        args: ["close", "--help"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(closeHelp.exitCode, 0);
+      assert.equal(closeHelp.stdout.includes("--force"), false);
+      assert.equal(closeHelp.stdout.includes("--keep-worktree"), false);
+
+      const rejectedForceFlag = await runSourceCliCommand({
+        args: ["close", "ses_dummy", "--force"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(rejectedForceFlag.exitCode, 2);
+
+      const rejectedKeepFlag = await runSourceCliCommand({
+        args: ["close", "ses_dummy", "--keep-worktree"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(rejectedKeepFlag.exitCode, 2);
+
+      const schemaDir = await runSourceCliCommand({
+        args: ["--schema"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(schemaDir.exitCode, 0);
+      assert.equal(JSON.parse(schemaDir.stdout).kind, "directory");
+
+      const conflict = await runSourceCliCommand({
+        args: ["models", "--json", "--output", "text"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(conflict.exitCode, 2);
+      assert.equal(JSON.parse(conflict.stderr).kind, "usageFailure");
+    });
+  });
+
+  void it("completes full local workflow without Hub: models -> invoke -> status -> list -> logs -> close -> doctor", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            displayName: "shared-model",
+            supportedEfforts: ["low", "high"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+          {
+            model: "globex/shared-model",
+            provider: "globex",
+            displayName: "shared-model",
+            supportedEfforts: ["low"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "greet-acme",
+            resultText: "Line 1 from acme\nLine 2 from acme",
+          },
+          {
+            matchPrompt: "detached-globex",
+            delayMs: 120,
+            resultText: "Finished globex detached",
+          },
+          {
+            matchPrompt: "fail-rate-limit",
+            failTurn: {
+              code: "rate_limited",
+              message: "429 Too Many Requests",
+              nativeContextRecoverable: false,
+            },
+          },
+        ],
+      });
+
+      // 1. `star models` lists independent providers, hides cost/quota, marks local_only.
+      const modelsRes = await runSourceCliCommand({
+        args: ["models", "--json"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(modelsRes.exitCode, 0);
+      assert.equal(modelsRes.stderr, "");
+      assertContainsNoCostOrQuota(modelsRes.stdout);
+      const modelsEnv = parseStructuredData<{
+        readonly archiveMode: string;
+        readonly models: readonly {
+          readonly harness: string;
+          readonly model: string;
+          readonly provider?: string;
+        }[];
+      }>(modelsRes.stdout);
+      assert.equal(modelsEnv.data.archiveMode, "local_only");
+      const fakeModels = modelsEnv.data.models.filter(
+        (m) => m.harness === "fake",
+      );
+      assert.equal(fakeModels.length, 2);
+      assert.deepStrictEqual(
+        fakeModels.map((m) => m.model),
+        ["acme/shared-model", "globex/shared-model"],
+      );
+
+      const modelsText = await runSourceCliCommand({
+        args: ["models", "--output", "text"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(modelsText.exitCode, 0);
+      assert.ok(modelsText.stdout.includes("local-only"));
+      assert.ok(modelsText.stdout.includes("acme/shared-model"));
+      assert.ok(modelsText.stdout.includes("globex/shared-model"));
+
+      // 2. Subsequent CLI call with mutated PATH still uses daemon's own process env.
+      const mutatedEnv = { ...envCtx.env, PATH: "/nonexistent" };
+      const inv1 = await runSourceCliCommand({
+        args: [
+          "invoke",
+          "--harness",
+          "fake",
+          "--model",
+          "acme/shared-model",
+          "--effort",
+          "high",
+          "--workspace",
+          "inherit",
+          "-p",
+          "greet-acme",
+        ],
+        cwd: envCtx.repoDir,
+        env: mutatedEnv,
+      });
+      assert.equal(inv1.exitCode, 0, inv1.stderr);
+      assertContainsNoCostOrQuota(inv1.stdout);
+      const inv1Data = parseStructuredData<{
+        readonly sessionId: string;
+        readonly turnId: string;
+        readonly status: string;
+        readonly effortSelection: string;
+        readonly resultText?: string;
+        readonly archiveMode: string;
+      }>(inv1.stdout);
+      assert.equal(inv1Data.data.status, "completed");
+      assert.equal(inv1Data.data.effortSelection, "explicit");
+      assert.equal(inv1Data.data.archiveMode, "local_only");
+      assert.equal(
+        inv1Data.data.resultText,
+        "Line 1 from acme\nLine 2 from acme",
+      );
+
+      // 3. Explicit unsupported effort fails without falling back or downgrading.
+      const badEffort = await runSourceCliCommand({
+        args: [
+          "invoke",
+          "--harness",
+          "fake",
+          "--model",
+          "globex/shared-model",
+          "--effort",
+          "high",
+          "--workspace",
+          "inherit",
+          "-p",
+          "should-not-run",
+        ],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(badEffort.exitCode, 1);
+
+      // 4. Harness failure is reported directly without auto-retry or target switch.
+      const rateLimitFail = await runSourceCliCommand({
+        args: [
+          "invoke",
+          "--harness",
+          "fake",
+          "--model",
+          "acme/shared-model",
+          "--workspace",
+          "inherit",
+          "-p",
+          "fail-rate-limit",
+        ],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(rateLimitFail.exitCode, 1);
+      const failedBody = JSON.parse(rateLimitFail.stderr) as {
+        readonly kind: string;
+        readonly data: {
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly status: string;
+        };
+      };
+      assert.equal(failedBody.data.status, "failed");
+
+      // 5. --detach returns immediately with sessionId & turnId and reuses worker pool (hits >= 1).
+      const detached = await runSourceCliCommand({
+        args: [
+          "invoke",
+          "--harness",
+          "fake",
+          "--model",
+          "globex/shared-model",
+          "--workspace",
+          "inherit",
+          "-p",
+          "detached-globex",
+          "--detach",
+        ],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(detached.exitCode, 0);
+      const detachedData = parseStructuredData<{
+        readonly sessionId: string;
+        readonly turnId: string;
+        readonly effortSelection: string;
+      }>(detached.stdout).data;
+      assert.equal(detachedData.effortSelection, "harness_default");
+
+      // Poll via `star status <turnId>` until completed.
+      let settledStatus = "running";
+      for (let i = 0; i < 40; i += 1) {
+        const st = await runSourceCliCommand({
+          args: ["status", detachedData.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(st.exitCode, 0);
+        assertContainsNoCostOrQuota(st.stdout);
+        const stPayload = parseStructuredData<{
+          readonly turn: {
+            readonly status: string;
+            readonly resultText?: string;
+          };
+        }>(st.stdout).data;
+        settledStatus = stPayload.turn.status;
+        if (settledStatus === "completed") {
+          assert.equal(stPayload.turn.resultText, "Finished globex detached");
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(settledStatus, "completed");
+
+      // 6. `star list` scopes to current main repository by default; verify from another repo dir.
+      const otherRepo = path.join(envCtx.rootDir, "other-repo");
+      mkdirSync(otherRepo, { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: otherRepo });
+      const listOtherRepo = await runSourceCliCommand({
+        args: ["list"],
+        cwd: otherRepo,
+        env: envCtx.env,
+      });
+      assert.equal(listOtherRepo.exitCode, 0);
+      assert.equal(
+        parseStructuredData<{ readonly items: readonly unknown[] }>(
+          listOtherRepo.stdout,
+        ).data.items.length,
+        0,
+      );
+
+      const listAllRepos = await runSourceCliCommand({
+        args: ["list", "--all-repos"],
+        cwd: otherRepo,
+        env: envCtx.env,
+      });
+      assert.equal(listAllRepos.exitCode, 0);
+      assert.equal(
+        parseStructuredData<{ readonly items: readonly unknown[] }>(
+          listAllRepos.stdout,
+        ).data.items.length,
+        3,
+      );
+
+      // 7. `star logs --tail` reads milestone summaries without cost/quota.
+      const logsRes = await runSourceCliCommand({
+        args: ["logs", inv1Data.data.sessionId, "--tail", "2"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(logsRes.exitCode, 0);
+      const logLines = logsRes.stdout
+        .trim()
+        .split(/\r?\n/u)
+        .filter(Boolean)
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              readonly kind: string;
+              readonly data: { readonly sequence: number };
+            },
+        );
+      const records = logLines.filter((l) => l.kind === "record");
+      assert.equal(records.length, 2);
+      assert.ok(records[0]!.data.sequence < records[1]!.data.sequence);
+
+      // 8. Check `star doctor --json` shows worker pool hits >= 1 before closing.
+      const docBeforeClose = await runSourceCliCommand({
+        args: ["doctor", "--json"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(docBeforeClose.exitCode, 0);
+      const docBefore = parseStructuredData<{
+        readonly diagnostics: {
+          readonly workerPool: {
+            readonly hits: number;
+            readonly misses: number;
+          };
+        };
+      }>(docBeforeClose.stdout).data;
+      assert.ok(docBefore.diagnostics.workerPool.hits >= 1);
+
+      // 9. `star close` marks closed, keeps turn/ledger readable via `status <turnId>` and `ledger`, and cleans up workers.
+      for (const sid of [
+        inv1Data.data.sessionId,
+        failedBody.data.sessionId,
+        detachedData.sessionId,
+      ]) {
+        const closed = await runSourceCliCommand({
+          args: ["close", sid, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closed.exitCode, 0, closed.stderr);
+      }
+
+      // After close, list default returns 0 active sessions, while --all includes closed.
+      const activeList = await runSourceCliCommand({
+        args: ["list"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(
+        parseStructuredData<{ readonly items: readonly unknown[] }>(
+          activeList.stdout,
+        ).data.items.length,
+        0,
+      );
+      const allList = await runSourceCliCommand({
+        args: ["list", "--all"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(
+        parseStructuredData<{ readonly items: readonly unknown[] }>(
+          allList.stdout,
+        ).data.items.length,
+        3,
+      );
+
+      // Turn status and usage ledger remain preserved after close.
+      const closedStatusByTurn = await runSourceCliCommand({
+        args: ["status", inv1Data.data.turnId],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(closedStatusByTurn.exitCode, 0);
+      const closedTurnData = parseStructuredData<{
+        readonly session: { readonly summaryStatus: string };
+        readonly turn: {
+          readonly status: string;
+          readonly resultText?: string;
+        };
+      }>(closedStatusByTurn.stdout).data;
+      assert.equal(closedTurnData.session.summaryStatus, "closed");
+      assert.equal(closedTurnData.turn.status, "completed");
+
+      const daemonClient = await envCtx.getDaemonClient();
+      const ledgerRes = await daemonClient.v1.sessions[
+        ":sessionId"
+      ].ledger.$get({
+        param: { sessionId: inv1Data.data.sessionId },
+      });
+      assert.equal(ledgerRes.status, 200);
+      const ledger = await ledgerRes.json();
+      assert.equal(ledger.items.length, 1);
+      assert.equal(ledger.items[0]?.harnessVersion, "fake-1.0.0");
+      assert.equal(ledger.items[0]?.cost?.source, "harness_reported_estimate");
+    });
+  });
+
+  void it("rejects nested invoke under STAR_MANAGED=1 while allowing read-only commands", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      const managedEnv = { ...envCtx.env, STAR_MANAGED: "1" };
+      const nested = await runSourceCliCommand({
+        args: [
+          "invoke",
+          "--harness",
+          "fake",
+          "--model",
+          "acme/shared-model",
+          "--workspace",
+          "inherit",
+          "-p",
+          "nested",
+        ],
+        cwd: envCtx.repoDir,
+        env: managedEnv,
+      });
+      assert.equal(nested.exitCode, 1);
+      const errBody = JSON.parse(nested.stderr) as {
+        readonly variant: string;
+        readonly data: { readonly code: string };
+      };
+      assert.equal(errBody.variant, "managedForbidden");
+      assert.equal(errBody.data.code, "MANAGED_RECURSION_FORBIDDEN");
+
+      const modelsStillAllowed = await runSourceCliCommand({
+        args: ["models"],
+        cwd: envCtx.repoDir,
+        env: managedEnv,
+      });
+      assert.equal(modelsStillAllowed.exitCode, 0);
+
+      const listAfter = await runSourceCliCommand({
+        args: ["list", "--all"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(
+        parseStructuredData<{ readonly items: readonly unknown[] }>(
+          listAfter.stdout,
+        ).data.items.length,
+        0,
+      );
+    });
+  });
+
+  void it("interrupts only the targeted foreground turn on AbortSignal", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["low"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "hang-foreground",
+            hangUntilInterrupt: true,
+            interruptDelayMs: 30,
+          },
+        ],
+      });
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort("SIGINT"), 180);
+      try {
+        const res = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "hang-foreground",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          signal: controller.signal,
+        });
+        assert.equal(res.exitCode, 1);
+        const failure = JSON.parse(res.stderr) as {
+          readonly data: {
+            readonly sessionId: string;
+            readonly turnId: string;
+            readonly status: string;
+          };
+        };
+        assert.equal(failure.data.status, "interrupted");
+
+        const closeRes = await runSourceCliCommand({
+          args: ["close", failure.data.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closeRes.exitCode, 0);
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  });
+
+  void it("distinguishes not_found, spawn_failed, and auth_failed in doctor diagnostics", async (t) => {
+    const emptyBin = "/tmp/star-empty-bin-nonexistent";
+    await withIsolatedTestEnv(
+      t,
+      {
+        extraEnv: {
+          PATH: emptyBin,
+          STAR_TEST_FAKE_HARNESS: "nonexistent-fake-cmd",
+        },
+      },
+      async (envCtx) => {
+        const notFoundDoc = await runSourceCliCommand({
+          args: ["doctor", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(notFoundDoc.exitCode, 0);
+        const harnesses = parseStructuredData<{
+          readonly diagnostics: {
+            readonly harnesses: readonly {
+              readonly harness: string;
+              readonly status: string;
+            }[];
+          };
+        }>(notFoundDoc.stdout).data.diagnostics.harnesses;
+        assert.equal(
+          harnesses.find((h) => h.harness === "codex")?.status,
+          "not_found",
+        );
+        assert.equal(
+          harnesses.find((h) => h.harness === "fake")?.status,
+          "not_found",
+        );
+      },
+    );
+
+    // spawn_failed via crashing binary on PATH and crashing fake script
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      const badBinDir = path.join(envCtx.rootDir, "bad-bin");
+      mkdirSync(badBinDir, { recursive: true });
+      const badCodex = path.join(badBinDir, "codex");
+      writeFileSync(badCodex, "#!/bin/sh\nexit 127\n", "utf8");
+      chmodSync(badCodex, 0o755);
+
+      envCtx.writeFakeConfig({
+        exitBeforeInitialize: 2,
+      });
+
+      // Restart daemon with bad PATH so daemon itself sees badBinDir.
+      await envCtx.stopDaemonGracefully();
+      const customEnv = {
+        ...envCtx.env,
+        PATH: `${badBinDir}:${process.env.PATH ?? ""}`,
+        STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
+      };
+      const spawnFailDoc = await runSourceCliCommand({
+        args: ["doctor", "--json"],
+        cwd: envCtx.repoDir,
+        env: customEnv,
+      });
+      assert.equal(spawnFailDoc.exitCode, 0);
+      const harnesses = parseStructuredData<{
+        readonly diagnostics: {
+          readonly harnesses: readonly {
+            readonly harness: string;
+            readonly status: string;
+          }[];
+        };
+      }>(spawnFailDoc.stdout).data.diagnostics.harnesses;
+      assert.equal(
+        harnesses.find((h) => h.harness === "codex")?.status,
+        "spawn_failed",
+      );
+      assert.equal(
+        harnesses.find((h) => h.harness === "fake")?.status,
+        "spawn_failed",
+      );
+
+      // auth_failed when fake harness reports authentication error over protocol.
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: false,
+        authError: "401 Unauthorized: login expired",
+      });
+      const authFailDoc = await runSourceCliCommand({
+        args: ["doctor", "--json"],
+        cwd: envCtx.repoDir,
+        env: customEnv,
+      });
+      assert.equal(authFailDoc.exitCode, 0);
+      const authHarnesses = parseStructuredData<{
+        readonly diagnostics: {
+          readonly harnesses: readonly {
+            readonly harness: string;
+            readonly status: string;
+          }[];
+        };
+      }>(authFailDoc.stdout).data.diagnostics.harnesses;
+      assert.equal(
+        authHarnesses.find((h) => h.harness === "fake")?.status,
+        "auth_failed",
+      );
+    });
+  });
+
+  void it("supports toggling detailed tracing off and on with comparable results and bounded overhead", async (t) => {
+    const runWithTrace = async (traceVal: "0" | "1") => {
+      let elapsedMs = 0;
+      let traceCount = 0;
+      let tracingFlag = false;
+      let resultText: string | undefined;
+
+      await withIsolatedTestEnv(
+        t,
+        { extraEnv: { STAR_TRACE: traceVal } },
+        async (envCtx) => {
+          const started = performance.now();
+          const res = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "fake",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "trace-check",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(res.exitCode, 0);
+          const payload = parseStructuredData<{
+            readonly sessionId: string;
+            readonly resultText?: string;
+          }>(res.stdout).data;
+          resultText = payload.resultText;
+
+          const doc = await runSourceCliCommand({
+            args: ["doctor", "--json"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(doc.exitCode, 0);
+          const diag = parseStructuredData<{
+            readonly diagnostics: {
+              readonly tracingEnabled: boolean;
+              readonly traceEventCount?: number;
+            };
+          }>(doc.stdout).data.diagnostics;
+          tracingFlag = diag.tracingEnabled;
+          traceCount = diag.traceEventCount ?? 0;
+
+          const closed = await runSourceCliCommand({
+            args: ["close", payload.sessionId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closed.exitCode, 0);
+          elapsedMs = performance.now() - started;
+        },
+      );
+      return { elapsedMs, traceCount, tracingFlag, resultText };
+    };
+
+    const off = await runWithTrace("0");
+    const on = await runWithTrace("1");
+
+    assert.equal(off.tracingFlag, false);
+    assert.equal(off.traceCount, 0);
+    assert.equal(on.tracingFlag, true);
+    assert.ok(on.traceCount > 0);
+    assert.equal(off.resultText, on.resultText);
+    assert.ok(on.elapsedMs < 15_000 && off.elapsedMs < 15_000);
+  });
+
+  void it("handles broken stdout pipe cleanly on logs --follow without cancelling turn and enforces disk capacity gate", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["low"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "pipe-follow-slow",
+            delayMs: 500,
+            resultText: "Completed after pipe closed",
+          },
+        ],
+      });
+
+      const det = await runSourceCliCommand({
+        args: [
+          "invoke",
+          "--harness",
+          "fake",
+          "--model",
+          "acme/shared-model",
+          "--workspace",
+          "inherit",
+          "-p",
+          "pipe-follow-slow",
+          "--detach",
+        ],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(det.exitCode, 0);
+      const { sessionId, turnId } = parseStructuredData<{
+        readonly sessionId: string;
+        readonly turnId: string;
+      }>(det.stdout).data;
+
+      // Spawn real CLI process running `logs <id> --follow` and destroy stdout pipe after receiving lines.
+      const exitCode = await new Promise<number>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            path.join(packageRoot, "src", "cli.ts"),
+            "logs",
+            sessionId,
+            "--follow",
+          ],
+          {
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let outputBuf = "";
+        let destroyed = false;
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          outputBuf += chunk;
+          const lines = outputBuf.split("\n").filter(Boolean);
+          if (!destroyed && lines.length >= 2) {
+            destroyed = true;
+            child.stdout.destroy();
+          }
+        });
+        child.once("error", reject);
+        child.once("close", (code) => resolve(code ?? 1));
+      });
+      assert.equal(exitCode, 0);
+
+      await new Promise((r) => setTimeout(r, 80));
+      const diag = await envCtx.readDiagnostics();
+      assert.equal(diag?.activeLogSubscribers, 0);
+
+      // Wait until turn finishes and close session.
+      for (let i = 0; i < 40; i += 1) {
+        const st = await runSourceCliCommand({
+          args: ["status", turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const status = parseStructuredData<{
+          readonly turn: {
+            readonly status: string;
+            readonly resultText?: string;
+          };
+        }>(st.stdout).data.turn.status;
+        if (status === "completed") break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const finalSt = await runSourceCliCommand({
+        args: ["status", turnId],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(
+        parseStructuredData<{
+          readonly turn: {
+            readonly status: string;
+            readonly resultText?: string;
+          };
+        }>(finalSt.stdout).data.turn.resultText,
+        "Completed after pipe closed",
+      );
+
+      const closed = await runSourceCliCommand({
+        args: ["close", sessionId],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(closed.exitCode, 0);
+    });
+
+    // Disk capacity check: reject new invoke with insufficient storage while preserving diagnostics/list/close.
+    await withIsolatedTestEnv(
+      t,
+      {
+        extraEnv: { STAR_MIN_FREE_DISK_BYTES: String(Number.MAX_SAFE_INTEGER) },
+      },
+      async (envCtx) => {
+        const rejected = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "blocked-by-disk",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(rejected.exitCode, 1);
+        const err = JSON.parse(rejected.stderr) as {
+          readonly data: { readonly code: string };
+        };
+        assert.equal(err.data.code, "INSUFFICIENT_STORAGE");
+
+        const doc = await runSourceCliCommand({
+          args: ["doctor", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(doc.exitCode, 0);
+        assert.equal(
+          parseStructuredData<{
+            readonly diagnostics: {
+              readonly storage: { readonly capacityBlocked: boolean };
+            };
+          }>(doc.stdout).data.diagnostics.storage.capacityBlocked,
+          true,
+        );
+      },
+    );
+  });
+
+  void it("continues polling foreground wait and post-interrupt wait across multiple wait windows without treating running/stopping as settled", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["low"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "multi-window-long-turn",
+            delayMs: 260,
+            resultText: "Completed across multiple wait windows",
+          },
+          {
+            matchPrompt: "multi-window-slow-interrupt",
+            hangUntilInterrupt: true,
+            interruptDelayMs: 180,
+          },
+          {
+            matchPrompt: "multi-window-second-signal",
+            hangUntilInterrupt: true,
+            interruptDelayMs: 350,
+          },
+        ],
+      });
+
+      // 1. Long turn exceeds single wait window (50ms) and spans multiple poll cycles -> must succeed.
+      const longRes = await runSourceCliCommand({
+        args: [
+          "invoke",
+          "--harness",
+          "fake",
+          "--model",
+          "acme/shared-model",
+          "--workspace",
+          "inherit",
+          "-p",
+          "multi-window-long-turn",
+        ],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+        waitTimeoutMs: 50,
+      });
+      assert.equal(longRes.exitCode, 0, longRes.stderr);
+      const longData = parseStructuredData<{
+        readonly sessionId: string;
+        readonly status: string;
+        readonly resultText?: string;
+      }>(longRes.stdout).data;
+      assert.equal(longData.status, "completed");
+      assert.equal(
+        longData.resultText,
+        "Completed across multiple wait windows",
+      );
+
+      // 2. Post-interrupt wait also spans multiple wait windows while status is `stopping` -> waits for `interrupted`.
+      const abortCtrl = new AbortController();
+      const abortTimer = setTimeout(() => abortCtrl.abort("SIGINT"), 80);
+      try {
+        const intRes = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "multi-window-slow-interrupt",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          signal: abortCtrl.signal,
+          waitTimeoutMs: 50,
+        });
+        assert.equal(intRes.exitCode, 1);
+        const intData = JSON.parse(intRes.stderr) as {
+          readonly data: {
+            readonly sessionId: string;
+            readonly status: string;
+          };
+        };
+        assert.equal(intData.data.status, "interrupted");
+
+        for (const sid of [longData.sessionId, intData.data.sessionId]) {
+          const closed = await runSourceCliCommand({
+            args: ["close", sid],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closed.exitCode, 0, closed.stderr);
+        }
+
+        // 3. Second cancel signal (`settleSignal`) exits post-interrupt wait cleanly while turn is `stopping`.
+        const firstSig = new AbortController();
+        const secondSig = new AbortController();
+        const t1 = setTimeout(() => firstSig.abort("SIGINT"), 60);
+        const t2 = setTimeout(() => secondSig.abort("SIGINT"), 160);
+        try {
+          const secondRes = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "fake",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "multi-window-second-signal",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            signal: firstSig.signal,
+            settleSignal: secondSig.signal,
+            waitTimeoutMs: 40,
+          });
+          assert.equal(secondRes.exitCode, 1);
+          const secondErr = JSON.parse(secondRes.stderr) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly turnId: string;
+              readonly status: string;
+            };
+          };
+          assert.equal(secondErr.data.status, "stopping");
+
+          // Wait for background turn to finish interrupting, then close cleanly.
+          const daemonClient = await envCtx.getDaemonClient();
+          const waited = await daemonClient.v1.turns.wait.$post({
+            json: {
+              targets: [secondErr.data.turnId],
+              mode: "all",
+              timeoutMs: 5000,
+            },
+          });
+          assert.equal(waited.status, 200);
+          assert.equal((await waited.json()).turns[0]?.status, "interrupted");
+
+          const closedSecond = await runSourceCliCommand({
+            args: ["close", secondErr.data.sessionId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closedSecond.exitCode, 0, closedSecond.stderr);
+        } finally {
+          clearTimeout(t1);
+          clearTimeout(t2);
+        }
+      } finally {
+        clearTimeout(abortTimer);
+      }
+    });
+  });
+});

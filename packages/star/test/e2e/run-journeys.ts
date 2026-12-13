@@ -70,16 +70,24 @@ async function runCommand(options: {
   readonly mode: CliJourneyMode;
   readonly packedBin: string | undefined;
   readonly command: CliJourneyCommand;
-  readonly cwd: string;
+  readonly defaultCwd: string;
 }): Promise<CliJourneyResult> {
   const target = invocation(options.mode, options.packedBin);
+  const childEnv: Record<string, string | undefined> = {
+    ...process.env,
+    ...options.command.env,
+  };
+  if (options.command.env?.STAR_MANAGED === undefined) {
+    delete childEnv.STAR_MANAGED;
+  }
+
   return await new Promise((resolve, reject) => {
     const child = spawn(
       target.executable,
       [...target.prefix, ...options.command.args],
       {
-        cwd: options.cwd,
-        env: { ...process.env, ...options.command.env },
+        cwd: options.command.cwd ?? options.defaultCwd,
+        env: childEnv,
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -119,21 +127,23 @@ export async function runJourneys(options: {
     const context = { mode: options.mode, packageRoot, workDir };
     try {
       await journey.setup(context);
-      const results: CliJourneyResult[] = [];
-      for (const command of journey.commands(context)) {
-        results.push(
-          await runCommand({
+      await journey.execute({
+        context,
+        exec: (command) =>
+          runCommand({
             mode: options.mode,
             packedBin: options.packedBin,
             command,
-            cwd: workDir,
+            defaultCwd: workDir,
           }),
-        );
-      }
-      await journey.assertions({ context, results });
+      });
       passed.push(`${options.mode}:${journey.name}:passed`);
     } finally {
-      await rm(workDir, { recursive: true, force: true });
+      try {
+        await journey.teardown?.(context);
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
     }
   }
   return passed;

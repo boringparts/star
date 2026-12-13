@@ -23,12 +23,6 @@ const packageRoot = path.resolve(
   "..",
 );
 
-type PnpmListNode = {
-  readonly version?: string;
-  readonly path?: string;
-  readonly dependencies?: Readonly<Record<string, PnpmListNode>>;
-};
-
 function runExec(
   command: string,
   args: readonly string[],
@@ -52,49 +46,8 @@ function packToDir(pkgDir: string, packDir: string): string {
   return tarballPath;
 }
 
-/**
- * Collects local workspace runtime dependencies (`version: "link:..."`) recursively
- * so multi-package workspaces (e.g. `ts-cli` linked to a local library) install offline
- * into the isolated consumer directory without querying npm for unpublished packages.
- */
-function collectWorkspaceRuntimeDependencies(
-  pkgDir: string,
-): ReadonlyMap<string, string> {
-  const parsed = JSON.parse(
-    runExec("pnpm", ["list", "--prod", "--depth=Infinity", "--json"], pkgDir),
-  ) as readonly PnpmListNode[];
-  const collected = new Map<string, string>();
-  const visited = new Set<string>();
-
-  const walk = (deps: Readonly<Record<string, PnpmListNode>> | undefined) => {
-    if (deps === undefined) {
-      return;
-    }
-    for (const [depName, node] of Object.entries(deps)) {
-      const visitKey = `${depName}\u0000${node.path ?? ""}`;
-      if (visited.has(visitKey)) {
-        continue;
-      }
-      visited.add(visitKey);
-      if (
-        typeof node.version === "string" &&
-        node.version.startsWith("link:") &&
-        typeof node.path === "string"
-      ) {
-        collected.set(depName, node.path);
-      }
-      walk(node.dependencies);
-    }
-  };
-
-  for (const rootNode of parsed) {
-    walk(rootNode.dependencies);
-  }
-  return collected;
-}
-
 void test(
-  "runs all packed CLI journeys in an isolated consumer under Node 24.0.0",
+  "installs single packed star tarball in an empty consumer directory under Node 24.0.0 and completes session loop",
   { timeout: 180_000 },
   async () => {
     assert.equal(process.versions.node, "24.0.0");
@@ -107,7 +60,7 @@ void test(
     };
     const identity = cliCommandIdentity(sourceManifest);
 
-    const tempRoot = mkdtempSync(path.join(tmpdir(), "ts-cli-dist-test-"));
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "star-dist-test-"));
     try {
       const packDir = path.join(tempRoot, "packed");
       const unpackDir = path.join(tempRoot, "unpacked");
@@ -117,19 +70,16 @@ void test(
       mkdirSync(consumerDir, { recursive: true });
 
       const tarballPath = packToDir(packageRoot, packDir);
-      const workspaceDeps = collectWorkspaceRuntimeDependencies(packageRoot);
-      const overrides: Record<string, string> = {};
-      for (const [depName, depDir] of workspaceDeps) {
-        const depTarballPath = packToDir(depDir, packDir);
-        overrides[depName] = `file:${depTarballPath}`;
-      }
 
       const entries = runExec("tar", ["-tzf", tarballPath], tempRoot)
         .split(/\r?\n/u)
         .filter(Boolean);
       assert.ok(entries.includes("package/dist/cli.js"));
       assert.ok(entries.includes("package/dist/main.js"));
+      assert.ok(entries.includes("package/dist/daemon/entry.js"));
+      assert.ok(entries.includes("package/dist/_protocol/index.js"));
       assert.ok(entries.includes("package/package.json"));
+
       for (const entry of entries) {
         assert.equal(
           entry.startsWith("package/src/"),
@@ -154,11 +104,20 @@ void test(
       ) as {
         readonly bin?: Readonly<Record<string, string>>;
         readonly engines?: { readonly node?: string };
+        readonly dependencies?: Readonly<Record<string, string>>;
       };
       assert.deepStrictEqual(packedManifest.bin, {
         [identity.commandName]: "./dist/cli.js",
       });
       assert.deepStrictEqual(packedManifest.engines, { node: ">=24.0.0" });
+      for (const depName of Object.keys(packedManifest.dependencies ?? {})) {
+        assert.equal(
+          depName.startsWith("@star/"),
+          false,
+          `Packed runtime dependencies must not contain workspace package ${depName}`,
+        );
+      }
+
       if (process.platform !== "win32") {
         const unpackedCliMode = statSync(
           path.join(unpackDir, "package/dist/cli.js"),
@@ -176,7 +135,6 @@ void test(
           name: "isolated-cli-consumer",
           private: true,
           type: "module",
-          ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
         }),
       );
       runExec(
@@ -186,6 +144,7 @@ void test(
           "--ignore-scripts=false",
           "--no-audit",
           "--no-fund",
+          "--prefer-offline",
           tarballPath,
         ],
         consumerDir,
@@ -210,7 +169,7 @@ void test(
       }
 
       const passed = await runJourneys({ mode: "packed", packedBin });
-      assert.notStrictEqual(passed.length, 0);
+      assert.deepStrictEqual(passed, ["packed:session-loop:passed"]);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

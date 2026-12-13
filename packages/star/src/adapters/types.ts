@@ -1,0 +1,102 @@
+import type {
+  CatalogModel,
+  ExecutionTarget,
+  HarnessHealth,
+  ObservedTarget,
+  TokenUsage,
+  ToolCallStatus,
+  TranscriptCompleteness,
+  TranscriptEntryKind,
+  TranscriptEntryRole,
+  TurnError,
+  UsageCost,
+} from "@star/protocol";
+
+export type HarnessProbeOutcome = {
+  readonly health: HarnessHealth;
+  readonly models: readonly CatalogModel[];
+};
+
+export type HarnessTurnRequest = {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly nativeSessionId?: string | undefined;
+  readonly target: ExecutionTarget;
+  readonly prompt: string;
+  readonly cwd: string;
+  readonly tracingEnabled: boolean;
+};
+
+export type HarnessStreamEvent =
+  | {
+      readonly kind: "observed_target";
+      readonly observedTarget: ObservedTarget;
+    }
+  | {
+      readonly kind: "transcript_item";
+      readonly harnessVersion?: string | undefined;
+      readonly itemKind: TranscriptEntryKind;
+      readonly role: TranscriptEntryRole;
+      readonly observedAt?: string | undefined;
+      readonly nativeType?: string | undefined;
+      readonly nativeItemId?: string | undefined;
+      readonly toolCallId?: string | undefined;
+      readonly parentToolCallId?: string | undefined;
+      readonly contentText?: string | undefined;
+      readonly completeness: TranscriptCompleteness;
+      readonly omittedBytes?: number | undefined;
+      readonly summary?: string | undefined;
+      readonly attachment?:
+        | {
+            readonly attachmentId?: string | undefined;
+            readonly delivery: "inline_bytes" | "external_reference";
+            readonly mediaType?: string | undefined;
+            readonly originalName?: string | undefined;
+            readonly bytesBase64?: string | undefined;
+            readonly externalUri?: string | undefined;
+          }
+        | undefined;
+      readonly nativePayload?: unknown;
+      readonly extraFields?: Readonly<Record<string, unknown>> | undefined;
+    }
+  | {
+      readonly kind: "tool_call";
+      readonly harnessVersion?: string | undefined;
+      readonly toolCallId: string;
+      readonly parentToolCallId?: string | undefined;
+      readonly toolName: string;
+      readonly status: ToolCallStatus;
+      readonly observedAt?: string | undefined;
+      readonly durationMs?: number | undefined;
+      readonly completeness: TranscriptCompleteness;
+      readonly summary?: string | undefined;
+      readonly inputPayload?: unknown;
+      readonly outputPayload?: unknown;
+      readonly nativePayload?: unknown;
+    }
+  | {
+      readonly kind: "usage";
+      readonly harnessVersion?: string | undefined;
+      readonly observedAt: string;
+      readonly provider?: string | undefined;
+      readonly model?: string | undefined;
+      readonly nativeStepId?: string | undefined;
+      readonly tokens?: TokenUsage | undefined;
+      readonly usageIncomplete?: boolean | undefined;
+      readonly cost?: UsageCost | undefined;
+      readonly nativeUsage?: unknown;
+    }
+  | {
+      readonly kind: "trace";
+      readonly phase: string;
+      readonly detail?: string | undefined;
+    };
+
+export type HarnessTurnOutcome = {
+  readonly status: "completed" | "interrupted" | "failed" | "lost";
+  readonly observedTarget?: ObservedTarget | undefined;
+  readonly resultText?: string | undefined;
+  readonly error?: TurnError | undefined;
+  readonly nativeContextRecoverable: boolean;
+  readonly hasTranscriptGap?: boolean | undefined;
+};

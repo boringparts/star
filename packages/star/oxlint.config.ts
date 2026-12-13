@@ -1,0 +1,148 @@
+import lintConfiguration from "@star/tooling-config/oxlint";
+import { defineConfig } from "oxlint";
+
+export default defineConfig({
+  extends: [lintConfiguration],
+  options: { typeAware: true },
+  overrides: [
+    {
+      files: ["src/cli.ts", "src/main.ts", "src/cli/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            paths: [
+              {
+                name: "node:sqlite",
+                message: "CLI layer must not import node:sqlite.",
+              },
+              {
+                name: "node:http",
+                message: "CLI layer must use src/rpc/* instead of node:http.",
+              },
+            ],
+            patterns: [
+              {
+                group: [
+                  "**/daemon/**",
+                  "**/storage/**",
+                  "**/worktree/**",
+                  "**/adapters/**",
+                  "**/sync/**",
+                ],
+                message:
+                  "CLI layer must communicate with daemon solely via src/rpc/*.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ["src/rpc/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            paths: [
+              {
+                name: "node:sqlite",
+                message: "RPC layer must not import node:sqlite.",
+              },
+            ],
+            patterns: [
+              {
+                group: [
+                  "**/storage/**",
+                  "**/worktree/**",
+                  "**/adapters/**",
+                  "**/sync/**",
+                  "**/daemon/**",
+                  "!**/daemon/app.ts",
+                ],
+                message:
+                  "RPC layer may only reference DaemonApi type from daemon/app.ts.",
+              },
+              {
+                group: ["**/daemon/app.ts"],
+                allowTypeImports: true,
+                message:
+                  "RPC layer must use `import type { DaemonApi }` from daemon/app.ts.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ["src/daemon/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              {
+                group: ["**/cli/**", "**/rpc/**", "**/cli.ts", "**/main.ts"],
+                message: "Daemon layer must not depend on CLI or RPC layers.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ["src/storage/**/*.ts", "src/worktree/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              {
+                group: [
+                  "**/cli/**",
+                  "**/rpc/**",
+                  "**/daemon/**",
+                  "**/adapters/**",
+                  "**/sync/**",
+                ],
+                message:
+                  "Storage and worktree modules must remain leaf infrastructure layers.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ["src/adapters/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            paths: [
+              {
+                name: "node:sqlite",
+                message:
+                  "Adapters emit events to coordinator; do not touch SQLite.",
+              },
+            ],
+            patterns: [
+              {
+                group: [
+                  "**/cli/**",
+                  "**/rpc/**",
+                  "**/daemon/**",
+                  "**/storage/**",
+                  "**/worktree/**",
+                  "**/sync/**",
+                ],
+                message:
+                  "Adapters must not depend on daemon, CLI, storage, or worktree modules.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ],
+});

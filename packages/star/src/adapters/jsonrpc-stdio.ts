@@ -1,0 +1,520 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+
+import type { ManagedWorkerProcess } from "@star/protocol";
+
+export type JsonRpcNotification = {
+  readonly method: string;
+  readonly params: unknown;
+};
+
+export type JsonRpcSpawnOptions = {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+};
+
+type PendingRequest = {
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+};
+
+const maxStderrRingBytes = 65_536;
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export class JsonRpcProtocolError extends Error {
+  readonly code:
+    | "SPAWN_FAILED"
+    | "PROTOCOL_ERROR"
+    | "PROCESS_EXITED"
+    | "RPC_ERROR";
+  readonly rpcCode?: number;
+
+  constructor(
+    code: "SPAWN_FAILED" | "PROTOCOL_ERROR" | "PROCESS_EXITED" | "RPC_ERROR",
+    message: string,
+    rpcCode?: number,
+  ) {
+    super(message);
+    this.name = "JsonRpcProtocolError";
+    this.code = code;
+    if (rpcCode !== undefined) {
+      this.rpcCode = rpcCode;
+    }
+  }
+}
+
+/**
+ * Stdio NDJSON JSON-RPC 2.0 client that owns a child process in an isolated
+ * process group, drains `stderr` continuously into a bounded ring buffer, and
+ * enforces deterministic process-group teardown.
+ */
+export class JsonRpcStdioClient {
+  readonly #child: ChildProcessByStdio<Writable, Readable, Readable>;
+  readonly #pending = new Map<number, PendingRequest>();
+  readonly #notificationListeners = new Set<
+    (notification: JsonRpcNotification) => void
+  >();
+  readonly #exitListeners = new Set<
+    (info: {
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }) => void
+  >();
+  readonly pgid: number | undefined;
+
+  #nextId = 1;
+  #stdoutBuffer = "";
+  #stderrRing = "";
+  #closed = false;
+  #spawnError: Error | undefined;
+  #exitInfo:
+    | { readonly code: number | null; readonly signal: NodeJS.Signals | null }
+    | undefined;
+  readonly #closePromise: Promise<void>;
+
+  constructor(options: JsonRpcSpawnOptions) {
+    this.#child = spawn(options.command, [...options.args], {
+      cwd: options.cwd,
+      env: { ...options.env },
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+    this.pgid =
+      process.platform !== "win32" && this.#child.pid !== undefined
+        ? this.#child.pid
+        : undefined;
+
+    this.#child.stderr.setEncoding("utf8");
+    this.#child.stderr.on("data", (chunk: string) => {
+      this.#stderrRing += chunk;
+      if (this.#stderrRing.length > maxStderrRingBytes) {
+        this.#stderrRing = this.#stderrRing.slice(-maxStderrRingBytes);
+      }
+    });
+
+    this.#child.stdout.setEncoding("utf8");
+    this.#child.stdout.on("data", (chunk: string) => {
+      this.#handleStdoutChunk(chunk);
+    });
+
+    this.#closePromise = new Promise((resolve) => {
+      this.#child.once("error", (error) => {
+        this.#spawnError = error;
+        this.#closed = true;
+        this.#rejectAllPending(
+          new JsonRpcProtocolError(
+            "SPAWN_FAILED",
+            `Failed to spawn child process: ${error.message}`,
+          ),
+        );
+      });
+
+      this.#child.once("close", (code, signal) => {
+        this.#closed = true;
+        this.#exitInfo = { code, signal };
+        this.#rejectAllPending(
+          new JsonRpcProtocolError(
+            "PROCESS_EXITED",
+            `Child process exited (code=${String(code)}, signal=${String(signal)})${this.#stderrRing ? `: ${this.#stderrRing.trim()}` : ""}`,
+          ),
+        );
+        for (const listener of this.#exitListeners) {
+          listener({ code, signal });
+        }
+        resolve();
+      });
+    });
+  }
+
+  get pid(): number | undefined {
+    return this.#child.pid;
+  }
+
+  get isAlive(): boolean {
+    return !this.#closed && this.#spawnError === undefined;
+  }
+
+  get stderrTail(): string {
+    return this.#stderrRing;
+  }
+
+  get exitInfo():
+    | { readonly code: number | null; readonly signal: NodeJS.Signals | null }
+    | undefined {
+    return this.#exitInfo;
+  }
+
+  onNotification(
+    listener: (notification: JsonRpcNotification) => void,
+  ): () => void {
+    this.#notificationListeners.add(listener);
+    return () => {
+      this.#notificationListeners.delete(listener);
+    };
+  }
+
+  onExit(
+    listener: (info: {
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }) => void,
+  ): () => void {
+    if (this.#exitInfo !== undefined) {
+      listener(this.#exitInfo);
+      return () => {};
+    }
+    this.#exitListeners.add(listener);
+    return () => {
+      this.#exitListeners.delete(listener);
+    };
+  }
+
+  async request(
+    method: string,
+    params: unknown,
+    timeoutMs = 15_000,
+  ): Promise<unknown> {
+    if (this.#spawnError !== undefined) {
+      throw new JsonRpcProtocolError("SPAWN_FAILED", this.#spawnError.message);
+    }
+    if (this.#closed) {
+      throw new JsonRpcProtocolError(
+        "PROCESS_EXITED",
+        "Cannot send JSON-RPC request to exited process.",
+      );
+    }
+
+    const id = this.#nextId;
+    this.#nextId += 1;
+    const payload = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
+
+    return await new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(
+          new JsonRpcProtocolError(
+            "PROTOCOL_ERROR",
+            `JSON-RPC request ${method} timed out after ${String(timeoutMs)}ms`,
+          ),
+        );
+      }, timeoutMs);
+
+      this.#pending.set(id, {
+        resolve,
+        reject,
+        timer,
+      });
+
+      this.#child.stdin.write(payload, (error) => {
+        if (error !== undefined && error !== null) {
+          const pending = this.#pending.get(id);
+          if (pending !== undefined) {
+            clearTimeout(pending.timer);
+            this.#pending.delete(id);
+            pending.reject(
+              new JsonRpcProtocolError("PROCESS_EXITED", error.message),
+            );
+          }
+        }
+      });
+    });
+  }
+
+  notify(method: string, params: unknown): void {
+    if (this.#closed || this.#spawnError !== undefined) {
+      return;
+    }
+    const payload = `${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`;
+    this.#child.stdin.write(payload);
+  }
+
+  async terminate(): Promise<void> {
+    if (this.#closed) {
+      await this.#closePromise;
+      return;
+    }
+
+    try {
+      this.#child.stdin.end();
+    } catch {
+      // Ignore write-end close failures on already terminating child.
+    }
+
+    const graceDone = await Promise.race([
+      this.#closePromise.then(() => true),
+      new Promise<boolean>((resolve) => {
+        setTimeout(() => resolve(false), 300);
+      }),
+    ]);
+    if (graceDone) {
+      return;
+    }
+
+    this.#signalProcessGroup("SIGTERM");
+    const termDone = await Promise.race([
+      this.#closePromise.then(() => true),
+      new Promise<boolean>((resolve) => {
+        setTimeout(() => resolve(false), 1500);
+      }),
+    ]);
+    if (termDone) {
+      return;
+    }
+
+    this.#signalProcessGroup("SIGKILL");
+    await this.#closePromise;
+  }
+
+  #signalProcessGroup(signal: NodeJS.Signals): void {
+    if (this.pgid !== undefined) {
+      try {
+        process.kill(-this.pgid, signal);
+        return;
+      } catch {
+        // Fall back to direct child kill if process group already disappeared.
+      }
+    }
+    try {
+      this.#child.kill(signal);
+    } catch {
+      // Ignore already exited child.
+    }
+  }
+
+  #handleStdoutChunk(chunk: string): void {
+    this.#stdoutBuffer += chunk;
+    while (true) {
+      const idx = this.#stdoutBuffer.indexOf("\n");
+      if (idx === -1) {
+        break;
+      }
+      const line = this.#stdoutBuffer.slice(0, idx).trim();
+      this.#stdoutBuffer = this.#stdoutBuffer.slice(idx + 1);
+      if (line.length === 0) {
+        continue;
+      }
+
+      let message: unknown;
+      try {
+        message = JSON.parse(line) as unknown;
+      } catch {
+        this.#rejectAllPending(
+          new JsonRpcProtocolError(
+            "PROTOCOL_ERROR",
+            `Invalid JSON-RPC line from child stdout: ${line.slice(0, 120)}`,
+          ),
+        );
+        continue;
+      }
+
+      if (!isObjectRecord(message)) {
+        continue;
+      }
+      if (typeof message.id === "number") {
+        const pending = this.#pending.get(message.id);
+        if (pending === undefined) {
+          continue;
+        }
+        clearTimeout(pending.timer);
+        this.#pending.delete(message.id);
+
+        if (isObjectRecord(message.error)) {
+          const msg =
+            typeof message.error.message === "string"
+              ? message.error.message
+              : "JSON-RPC error response";
+          const codeNum =
+            typeof message.error.code === "number"
+              ? message.error.code
+              : undefined;
+          pending.reject(new JsonRpcProtocolError("RPC_ERROR", msg, codeNum));
+        } else {
+          pending.resolve(message.result);
+        }
+      } else if (typeof message.method === "string") {
+        for (const listener of this.#notificationListeners) {
+          listener({ method: message.method, params: message.params });
+        }
+      }
+    }
+  }
+
+  #rejectAllPending(error: Error): void {
+    for (const [id, pending] of this.#pending) {
+      clearTimeout(pending.timer);
+      this.#pending.delete(id);
+      pending.reject(error);
+    }
+  }
+}
+
+export type PooledWorker = {
+  readonly workerId: string;
+  readonly harness: string;
+  readonly harnessVersion?: string;
+  readonly client: JsonRpcStdioClient;
+  readonly openSessionIds: Set<string>;
+  readonly nativeSessionIds: Map<string, string>;
+  activeTurnId: string | undefined;
+  idleSince: string | undefined;
+};
+
+/**
+ * Manages resident stdio worker processes per harness inside the adapter layer,
+ * tracking hits, misses, evictions, and clean teardown when sessions close.
+ */
+export class StdioWorkerPool {
+  readonly #workers: PooledWorker[] = [];
+  #hits = 0;
+  #misses = 0;
+  #evictions = 0;
+  #workerSeq = 0;
+
+  get stats(): {
+    readonly hits: number;
+    readonly misses: number;
+    readonly evictions: number;
+    readonly managedProcesses: readonly ManagedWorkerProcess[];
+  } {
+    const managedProcesses: ManagedWorkerProcess[] = [];
+    for (const worker of this.#workers) {
+      if (!worker.client.isAlive || worker.client.pid === undefined) {
+        continue;
+      }
+      managedProcesses.push({
+        pid: worker.client.pid,
+        harness: worker.harness,
+        activeSessions: worker.openSessionIds.size,
+        ...(worker.idleSince !== undefined && worker.activeTurnId === undefined
+          ? { idleSince: worker.idleSince }
+          : {}),
+      });
+    }
+    return {
+      hits: this.#hits,
+      misses: this.#misses,
+      evictions: this.#evictions,
+      managedProcesses,
+    };
+  }
+
+  async acquireWorker(options: {
+    readonly harness: string;
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly spawnWorker: () => Promise<{
+      readonly client: JsonRpcStdioClient;
+      readonly harnessVersion?: string;
+    }>;
+  }): Promise<{ readonly worker: PooledWorker; readonly cacheHit: boolean }> {
+    const existing = this.#workers.find(
+      (candidate) =>
+        candidate.harness === options.harness &&
+        candidate.client.isAlive &&
+        candidate.activeTurnId === undefined,
+    );
+
+    if (existing !== undefined) {
+      this.#hits += 1;
+      existing.activeTurnId = options.turnId;
+      existing.idleSince = undefined;
+      existing.openSessionIds.add(options.sessionId);
+      return { worker: existing, cacheHit: true };
+    }
+
+    this.#misses += 1;
+    const spawned = await options.spawnWorker();
+    this.#workerSeq += 1;
+    const worker: PooledWorker = {
+      workerId: `wrk_${String(this.#workerSeq)}`,
+      harness: options.harness,
+      ...(spawned.harnessVersion !== undefined
+        ? { harnessVersion: spawned.harnessVersion }
+        : {}),
+      client: spawned.client,
+      openSessionIds: new Set([options.sessionId]),
+      nativeSessionIds: new Map(),
+      activeTurnId: options.turnId,
+      idleSince: undefined,
+    };
+    this.#workers.push(worker);
+
+    spawned.client.onExit(() => {
+      const idx = this.#workers.indexOf(worker);
+      if (idx !== -1 && worker.activeTurnId === undefined) {
+        this.#workers.splice(idx, 1);
+      }
+    });
+
+    return { worker, cacheHit: false };
+  }
+
+  finishTurn(worker: PooledWorker, turnId: string): void {
+    if (worker.activeTurnId === turnId) {
+      worker.activeTurnId = undefined;
+      worker.idleSince = new Date().toISOString();
+    }
+    if (!worker.client.isAlive) {
+      const idx = this.#workers.indexOf(worker);
+      if (idx !== -1) {
+        this.#workers.splice(idx, 1);
+      }
+    }
+  }
+
+  findWorkerForActiveTurn(turnId: string): PooledWorker | undefined {
+    return this.#workers.find(
+      (worker) => worker.activeTurnId === turnId && worker.client.isAlive,
+    );
+  }
+
+  async releaseSession(sessionId: string): Promise<void> {
+    const toTerminate: PooledWorker[] = [];
+    for (const worker of this.#workers) {
+      if (worker.openSessionIds.delete(sessionId)) {
+        worker.nativeSessionIds.delete(sessionId);
+        if (
+          worker.openSessionIds.size === 0 &&
+          worker.activeTurnId === undefined
+        ) {
+          toTerminate.push(worker);
+        }
+      }
+    }
+
+    for (const worker of toTerminate) {
+      const idx = this.#workers.indexOf(worker);
+      if (idx !== -1) {
+        this.#workers.splice(idx, 1);
+      }
+      await worker.client.terminate();
+    }
+  }
+
+  async evictIdleWorkers(): Promise<number> {
+    const idle = this.#workers.filter(
+      (worker) =>
+        worker.activeTurnId === undefined && worker.openSessionIds.size === 0,
+    );
+    for (const worker of idle) {
+      const idx = this.#workers.indexOf(worker);
+      if (idx !== -1) {
+        this.#workers.splice(idx, 1);
+      }
+      this.#evictions += 1;
+      await worker.client.terminate();
+    }
+    return idle.length;
+  }
+
+  async shutdownAll(): Promise<void> {
+    const all = this.#workers.splice(0, this.#workers.length);
+    await Promise.all(all.map((worker) => worker.client.terminate()));
+  }
+}

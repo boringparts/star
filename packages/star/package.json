@@ -15,17 +15,19 @@
     "format:write": "oxfmt --write .",
     "lint": "oxlint --quiet --format=unix --ignore-pattern node_modules .",
     "lint:fix": "oxlint --format=unix . --fix",
-    "postbuild": "node -e \"if (process.platform !== 'win32') require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
+    "postbuild": "node --disable-warning=ExperimentalWarning scripts/postbuild.ts",
     "test": "node --conditions=source --test --test-reporter=spec 'test/unit/**/*.test.ts' 'test/integration/**/*.test.ts' 'test/e2e/source-journeys.test.ts'",
     "test:dist": "node --test --test-timeout=180000 --test-reporter=spec 'test/e2e/packed-journeys.test.ts'",
     "typecheck": "tsc -p tsconfig.node.json --noEmit --pretty false"
   },
   "dependencies": {
     "@boringparts/cli-contract": "catalog:",
-    "@star/protocol": "workspace:*",
+    "@hono/node-server": "catalog:",
+    "hono": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@star/protocol": "workspace:*",
     "@star/tooling-config": "workspace:*",
     "@types/node": "catalog:node-24",
     "oxfmt": "catalog:",

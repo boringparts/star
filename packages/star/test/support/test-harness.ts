@@ -1,0 +1,337 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import type { DaemonDiagnostics } from "@star/protocol";
+
+import type { CliRuntime } from "../../src/main.ts";
+import {
+  ensureDaemonClient,
+  type DaemonClient,
+} from "../../src/rpc/ensure-daemon.ts";
+import { resolveStarPaths } from "../../src/shared/paths.ts";
+import type { FakeHarnessConfig } from "./fake-harness-bin.ts";
+
+const supportDir = path.dirname(fileURLToPath(import.meta.url));
+export const packageRoot = path.resolve(supportDir, "..", "..");
+export const fakeHarnessBinPath = path.join(supportDir, "fake-harness-bin.ts");
+
+export type IsolatedTestEnv = {
+  readonly rootDir: string;
+  readonly repoDir: string;
+  readonly stateDir: string;
+  readonly socketPath: string;
+  readonly fakeConfigPath: string;
+  readonly seed: string;
+  readonly env: Record<string, string>;
+  writeFakeConfig(config: FakeHarnessConfig): void;
+  getDaemonClient(): Promise<DaemonClient>;
+  readDiagnostics(): Promise<DaemonDiagnostics | undefined>;
+  killDaemonForcefully(): Promise<void>;
+  stopDaemonGracefully(): Promise<void>;
+};
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return !isPidAlive(pid);
+}
+
+/**
+ * Allocates an isolated Git repository, state dir, short IPC socket, and fake
+ * harness config. Before cleaning up on success, verifies via public `/diagnostics`
+ * that zero managed harness subprocesses remain alive. On failure, preserves the
+ * temp directory and logs seed & diagnostic evidence for replay.
+ */
+export async function withIsolatedTestEnv(
+  t: TestContext,
+  options: {
+    readonly initGit?: boolean;
+    readonly fakeConfig?: FakeHarnessConfig;
+    readonly extraEnv?: Readonly<Record<string, string>>;
+    readonly assertCleanManagedProcesses?: boolean;
+  },
+  fn: (ctx: IsolatedTestEnv) => Promise<void>,
+): Promise<void> {
+  const seed = process.env.STAR_TEST_SEED ?? String(Date.now());
+  const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-"));
+  const repoDir = path.join(rootDir, "repo");
+  const stateDir = path.join(rootDir, "state");
+  const sockDir = mkdtempSync(path.join(tmpdir(), "ss-"));
+  const socketPath = path.join(sockDir, "d.sock");
+  const fakeConfigPath = path.join(rootDir, "fake-harness.json");
+
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+
+  if (options.initGit !== false) {
+    execFileSync("git", ["init", "-q"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "test@star.local"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "user.name", "Star Test"], { cwd: repoDir });
+    writeFileSync(path.join(repoDir, "README.md"), "# test repo\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir });
+  }
+
+  const writeFakeConfig = (config: FakeHarnessConfig) => {
+    writeFileSync(fakeConfigPath, JSON.stringify(config, null, 2), "utf8");
+  };
+  writeFakeConfig(
+    options.fakeConfig ?? {
+      harnessVersion: "fake-1.0.0",
+      authenticated: true,
+      models: [
+        {
+          model: "acme/shared-model",
+          provider: "acme",
+          displayName: "shared-model",
+          supportedEfforts: ["low", "medium", "high"],
+          defaultEffort: "medium",
+          enabled: true,
+        },
+        {
+          model: "globex/shared-model",
+          provider: "globex",
+          displayName: "shared-model",
+          supportedEfforts: ["low"],
+          defaultEffort: "low",
+          enabled: true,
+        },
+      ],
+    },
+  );
+
+  const env: Record<string, string> = {
+    ...(process.env as Record<string, string>),
+    STAR_STATE_DIR: stateDir,
+    STAR_SOCKET_PATH: socketPath,
+    STAR_NODE_NAME: "test-node",
+    STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
+    STAR_TEST_FAKE_HARNESS_CONFIG: fakeConfigPath,
+    ...options.extraEnv,
+  };
+  // Strip any outer agent marker from test base env unless explicitly injected via extraEnv.
+  if (options.extraEnv?.STAR_MANAGED === undefined) {
+    delete env.STAR_MANAGED;
+  }
+
+  const getDaemonClient = async (): Promise<DaemonClient> => {
+    const res = await ensureDaemonClient({ env });
+    return res.client;
+  };
+
+  const readDiagnostics = async (): Promise<DaemonDiagnostics | undefined> => {
+    if (!existsSync(socketPath)) {
+      return undefined;
+    }
+    try {
+      const client = await getDaemonClient();
+      const res = await client.diagnostics.$get();
+      if (res.status === 200) {
+        return await res.json();
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const stopDaemonGracefully = async (): Promise<void> => {
+    const diag = await readDiagnostics();
+    if (diag === undefined) {
+      return;
+    }
+    try {
+      process.kill(diag.pid, "SIGTERM");
+      await waitForPidExit(diag.pid, 4000);
+    } catch {
+      // Daemon already exited.
+    }
+  };
+
+  const killDaemonForcefully = async (): Promise<void> => {
+    const diag = await readDiagnostics();
+    if (diag === undefined) {
+      return;
+    }
+    try {
+      process.kill(diag.pid, "SIGKILL");
+      await waitForPidExit(diag.pid, 3000);
+    } catch {
+      // Already dead.
+    }
+  };
+
+  const ctx: IsolatedTestEnv = {
+    rootDir,
+    repoDir,
+    stateDir,
+    socketPath,
+    fakeConfigPath,
+    seed,
+    env,
+    writeFakeConfig,
+    getDaemonClient,
+    readDiagnostics,
+    killDaemonForcefully,
+    stopDaemonGracefully,
+  };
+
+  let testPassed = false;
+  try {
+    await fn(ctx);
+    if (options.assertCleanManagedProcesses !== false) {
+      const diag = await readDiagnostics();
+      if (diag !== undefined) {
+        assert.deepStrictEqual(
+          diag.workerPool.managedProcesses,
+          [],
+          "Expected zero managed harness processes after test completion",
+        );
+      }
+    }
+    testPassed = true;
+  } finally {
+    const diagBeforeCleanup = await readDiagnostics();
+    if (!testPassed) {
+      const paths = resolveStarPaths(env, process.env.HOME ?? "/tmp");
+      writeFileSync(
+        path.join(rootDir, "failure-evidence.json"),
+        JSON.stringify(
+          {
+            seed,
+            paths,
+            diagnostics: diagBeforeCleanup,
+            fakeConfig: existsSync(fakeConfigPath)
+              ? JSON.parse(readFileSync(fakeConfigPath, "utf8"))
+              : undefined,
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      t.diagnostic(
+        `Preserved failed S1 test artifacts at ${rootDir} (seed=${seed})`,
+      );
+    }
+
+    await stopDaemonGracefully();
+
+    if (testPassed) {
+      rmSync(rootDir, { recursive: true, force: true });
+      rmSync(sockDir, { recursive: true, force: true });
+    }
+  }
+}
+
+export async function runSourceCliCommand(options: {
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly signal?: AbortSignal;
+  readonly settleSignal?: AbortSignal;
+  readonly waitTimeoutMs?: number;
+}): Promise<{
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
+  const { cliCommandIdentity } =
+    await import("../../src/cli-command-identity.ts");
+  const { runCli } = await import("../../src/main.ts");
+  const manifest = JSON.parse(
+    readFileSync(path.join(packageRoot, "package.json"), "utf8"),
+  ) as {
+    readonly bin: Readonly<Record<string, string>>;
+    readonly version?: string;
+  };
+  const identity = cliCommandIdentity(manifest);
+
+  let stdout = "";
+  let stderr = "";
+  const runtime: CliRuntime = {
+    argv: ["node", identity.commandName, ...options.args],
+    cwd: options.cwd,
+    env: options.env,
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    ...(options.settleSignal !== undefined
+      ? { settleSignal: options.settleSignal }
+      : {}),
+    ...(options.waitTimeoutMs !== undefined
+      ? { waitTimeoutMs: options.waitTimeoutMs }
+      : {}),
+    identity,
+    write: ({ destination, chunk }) => {
+      if (destination === "stdout") stdout += chunk;
+      else stderr += chunk;
+    },
+  };
+  const exitCode = await runCli(runtime);
+  return { exitCode, stdout, stderr };
+}
+
+export function spawnCliProcess(options: {
+  readonly executable: string;
+  readonly prefix: readonly string[];
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): Promise<{
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      options.executable,
+      [...options.prefix, ...options.args],
+      {
+        cwd: options.cwd,
+        env: { ...options.env },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      resolve({ exitCode: code ?? 1, stdout, stderr });
+    });
+  });
+}

@@ -1,0 +1,362 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import type { CliJourney, CliJourneyContext } from "../journey.ts";
+
+type JourneyState = {
+  readonly sockDir: string;
+  readonly env: Record<string, string>;
+  daemonPid: number | undefined;
+};
+
+const states = new Map<string, JourneyState>();
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return !isPidAlive(pid);
+}
+
+const journey: CliJourney = {
+  name: "session-loop",
+  modes: ["source", "packed"],
+  async setup(context: CliJourneyContext) {
+    execFileSync("git", ["init", "-q"], { cwd: context.workDir });
+    execFileSync("git", ["config", "user.email", "e2e@star.local"], {
+      cwd: context.workDir,
+    });
+    execFileSync("git", ["config", "user.name", "Star E2E"], {
+      cwd: context.workDir,
+    });
+    writeFileSync(
+      path.join(context.workDir, "README.md"),
+      "# E2E repo\n",
+      "utf8",
+    );
+    execFileSync("git", ["add", "README.md"], { cwd: context.workDir });
+    execFileSync("git", ["commit", "-q", "-m", "initial"], {
+      cwd: context.workDir,
+    });
+
+    const stateDir = path.join(context.workDir, ".star-state");
+    mkdirSync(stateDir, { recursive: true });
+    const sockDir = mkdtempSync(path.join(tmpdir(), "se2e-"));
+    const socketPath = path.join(sockDir, "d.sock");
+    const fakeConfigPath = path.join(context.workDir, "fake-config.json");
+    const fakeHarnessBin = path.join(
+      context.packageRoot,
+      "test",
+      "support",
+      "fake-harness-bin.ts",
+    );
+
+    writeFileSync(
+      fakeConfigPath,
+      JSON.stringify(
+        {
+          harnessVersion: "fake-1.0.0",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              displayName: "shared-model",
+              supportedEfforts: ["low", "high"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+            {
+              model: "globex/shared-model",
+              provider: "globex",
+              displayName: "shared-model",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "e2e-write-file",
+              writeFile: {
+                relativePath: "e2e-artifact.txt",
+                content: "written-by-star-e2e\n",
+              },
+              resultText: "Created e2e-artifact.txt",
+            },
+            {
+              matchPrompt: "e2e-second-turn",
+              resultText: "Second turn completed",
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    states.set(context.workDir, {
+      sockDir,
+      daemonPid: undefined,
+      env: {
+        STAR_STATE_DIR: stateDir,
+        STAR_SOCKET_PATH: socketPath,
+        STAR_NODE_NAME: "e2e-node",
+        STAR_TEST_FAKE_HARNESS: fakeHarnessBin,
+        STAR_TEST_FAKE_HARNESS_CONFIG: fakeConfigPath,
+      },
+    });
+  },
+
+  async execute({ context, exec }) {
+    const state = states.get(context.workDir);
+    assert.ok(state !== undefined);
+    const { env } = state;
+
+    // 1. Version, help (no "fake"), and schema discovery.
+    const version = await exec({ name: "version", args: ["--version"], env });
+    assert.equal(version.exitCode, 0);
+    assert.equal(version.stderr, "");
+
+    const help = await exec({ name: "help", args: ["--help"], env });
+    assert.equal(help.exitCode, 0);
+    assert.equal(help.stdout.toLowerCase().includes("fake"), false);
+
+    // 2. Discover native models via `star models` (local_only, independent providers).
+    const models = await exec({ name: "models", args: ["models"], env });
+    assert.equal(models.exitCode, 0, models.stderr);
+    assert.equal(models.stderr, "");
+    const modelsJson = JSON.parse(models.stdout) as {
+      readonly data: {
+        readonly archiveMode: string;
+        readonly models: readonly {
+          readonly harness: string;
+          readonly model: string;
+        }[];
+      };
+    };
+    assert.equal(modelsJson.data.archiveMode, "local_only");
+    assert.ok(
+      modelsJson.data.models.some((m) => m.model === "acme/shared-model"),
+    );
+    assert.ok(
+      modelsJson.data.models.some((m) => m.model === "globex/shared-model"),
+    );
+
+    // 3. First invoke (cold pool miss -> spawns resident worker).
+    const invoke1 = await exec({
+      name: "invoke1",
+      args: [
+        "invoke",
+        "--harness",
+        "fake",
+        "--model",
+        "acme/shared-model",
+        "--effort",
+        "high",
+        "--workspace",
+        "inherit",
+        "-p",
+        "e2e-write-file",
+      ],
+      env,
+    });
+    assert.equal(invoke1.exitCode, 0, invoke1.stderr);
+    assert.equal(invoke1.stderr, "");
+    const inv1Data = (
+      JSON.parse(invoke1.stdout) as {
+        readonly data: {
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly status: string;
+          readonly resultText?: string;
+        };
+      }
+    ).data;
+    assert.equal(inv1Data.status, "completed");
+    assert.equal(inv1Data.resultText, "Created e2e-artifact.txt");
+    assert.equal(
+      readFileSync(path.join(context.workDir, "e2e-artifact.txt"), "utf8"),
+      "written-by-star-e2e\n",
+    );
+
+    // 4. Second invoke while first session is open -> reuses warm pool (`hits` increments).
+    const invoke2 = await exec({
+      name: "invoke2",
+      args: [
+        "invoke",
+        "--harness",
+        "fake",
+        "--model",
+        "globex/shared-model",
+        "--workspace",
+        "inherit",
+        "-p",
+        "e2e-second-turn",
+      ],
+      env,
+    });
+    assert.equal(invoke2.exitCode, 0, invoke2.stderr);
+    assert.equal(invoke2.stderr, "");
+    const inv2Data = (
+      JSON.parse(invoke2.stdout) as {
+        readonly data: {
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly status: string;
+        };
+      }
+    ).data;
+    assert.equal(inv2Data.status, "completed");
+
+    // 5. Inspect diagnostics before close: workerPool.hits >= 1 and managed worker PID is alive.
+    const docBefore = await exec({
+      name: "doctor-before-close",
+      args: ["doctor", "--json"],
+      env,
+    });
+    assert.equal(docBefore.exitCode, 0, docBefore.stderr);
+    assert.equal(docBefore.stderr, "");
+    const docBeforeData = (
+      JSON.parse(docBefore.stdout) as {
+        readonly data: {
+          readonly diagnostics: {
+            readonly pid: number;
+            readonly workerPool: {
+              readonly hits: number;
+              readonly misses: number;
+              readonly managedProcesses: readonly { readonly pid: number }[];
+            };
+          };
+        };
+      }
+    ).data.diagnostics;
+    state.daemonPid = docBeforeData.pid;
+    assert.ok(
+      docBeforeData.workerPool.hits >= 1,
+      `Expected workerPool.hits >= 1, got ${String(docBeforeData.workerPool.hits)}`,
+    );
+    assert.ok(docBeforeData.workerPool.managedProcesses.length >= 1);
+    const workerPids = docBeforeData.workerPool.managedProcesses.map(
+      (p) => p.pid,
+    );
+
+    // 6. Query status, list, and logs.
+    const status1 = await exec({
+      name: "status1",
+      args: ["status", inv1Data.sessionId],
+      env,
+    });
+    assert.equal(status1.exitCode, 0);
+    assert.equal(status1.stderr, "");
+
+    const listRes = await exec({ name: "list", args: ["list"], env });
+    assert.equal(listRes.exitCode, 0);
+    assert.equal(listRes.stderr, "");
+    const listData = (
+      JSON.parse(listRes.stdout) as {
+        readonly data: { readonly items: readonly unknown[] };
+      }
+    ).data;
+    assert.equal(listData.items.length, 2);
+
+    const logs1 = await exec({
+      name: "logs1",
+      args: ["logs", inv1Data.sessionId, "--tail", "5"],
+      env,
+    });
+    assert.equal(logs1.exitCode, 0);
+    assert.equal(logs1.stderr, "");
+    assert.ok(logs1.stdout.includes("turn.accepted"));
+
+    // 7. Close both sessions and verify zero managed worker processes leak.
+    for (const sid of [inv1Data.sessionId, inv2Data.sessionId]) {
+      const closed = await exec({
+        name: "close",
+        args: ["close", sid],
+        env,
+      });
+      assert.equal(closed.exitCode, 0, closed.stderr);
+      assert.equal(closed.stderr, "");
+    }
+
+    const docAfter = await exec({
+      name: "doctor-after-close",
+      args: ["doctor", "--json"],
+      env,
+    });
+    assert.equal(docAfter.exitCode, 0, docAfter.stderr);
+    assert.equal(docAfter.stderr, "");
+    const docAfterData = (
+      JSON.parse(docAfter.stdout) as {
+        readonly data: {
+          readonly diagnostics: {
+            readonly workerPool: {
+              readonly managedProcesses: readonly unknown[];
+            };
+          };
+        };
+      }
+    ).data.diagnostics;
+    assert.deepStrictEqual(docAfterData.workerPool.managedProcesses, []);
+    for (const pid of workerPids) {
+      assert.equal(
+        isPidAlive(pid),
+        false,
+        `Orphan managed worker PID ${String(pid)} survived close`,
+      );
+    }
+
+    // 8. Closed session turn result remains accessible by turnId.
+    const statusByTurn = await exec({
+      name: "status-by-turn",
+      args: ["status", inv1Data.turnId, "--output", "text"],
+      env,
+    });
+    assert.equal(statusByTurn.exitCode, 0);
+    assert.equal(statusByTurn.stderr, "");
+    assert.ok(statusByTurn.stdout.includes("Created e2e-artifact.txt"));
+    assert.ok(existsSync(path.join(context.workDir, "e2e-artifact.txt")));
+  },
+
+  async teardown(context: CliJourneyContext) {
+    const state = states.get(context.workDir);
+    states.delete(context.workDir);
+    if (state === undefined) return;
+    if (state.daemonPid !== undefined && isPidAlive(state.daemonPid)) {
+      try {
+        process.kill(state.daemonPid, "SIGTERM");
+        await waitForPidExit(state.daemonPid, 4000);
+      } catch {
+        // Already exited.
+      }
+    }
+    rmSync(state.sockDir, { recursive: true, force: true });
+  },
+};
+
+export default journey;
