@@ -155,7 +155,7 @@ export const SENSITIVE_VENDOR_ENV_KEYS = [
 /**
  * Copies defined entries from `baseEnv`, strips host vendor keys, inherited
  * harness settings (`OPENCODE_*`, `MINIMAX_*`, `MCODE_*`, `MAVIS_*`, `AGY_*`,
- * `ANTIGRAVITY_*`), `STAR_MANAGED`, `STAR_HUB_URL`, and fake-harness overrides,
+ * `ANTIGRAVITY_*`), `STAR_MANAGED`, `STAR_HUB_URL`, and `STAR_FAKE_ACP_CONFIG`,
  * defaults isolated `agy` subdir/quota flags, then applies explicit test `overrides`.
  */
 export function sanitizeIsolatedBaseEnv(
@@ -188,8 +188,7 @@ export function sanitizeIsolatedBaseEnv(
       blockedPrefixes.some((prefix) => k.startsWith(prefix)) ||
       k === "STAR_MANAGED" ||
       k === "STAR_HUB_URL" ||
-      k === "STAR_TEST_FAKE_HARNESS" ||
-      k === "STAR_TEST_FAKE_HARNESS_CONFIG"
+      k === "STAR_FAKE_ACP_CONFIG"
     ) {
       continue;
     }

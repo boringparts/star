@@ -18,6 +18,7 @@ import {
   quotaResponseSchema,
   requestIdSchema,
   sessionIdSchema,
+  targetDivergenceSchema,
   turnErrorSchema,
   turnIdSchema,
   turnSchema,
@@ -90,6 +91,8 @@ export const invokeAcceptedOutputSchema = z.object({
   executionTarget: executionTargetSchema,
   effortSelection: effortSelectionSchema,
   workspace: workspaceSchema,
+  observedTarget: observedTargetSchema.optional(),
+  targetDivergence: targetDivergenceSchema.optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   idempotentReplay: z.boolean(),
@@ -103,6 +106,7 @@ export const invokeCompletedOutputSchema = z.object({
   effortSelection: effortSelectionSchema,
   workspace: workspaceSchema,
   observedTarget: observedTargetSchema.optional(),
+  targetDivergence: targetDivergenceSchema.optional(),
   resultText: z.string().optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
@@ -243,6 +247,8 @@ export const cliFailurePayloadSchema = z.object({
   sessionId: sessionIdSchema.optional(),
   turnId: turnIdSchema.optional(),
   status: turnStatusSchema.optional(),
+  observedTarget: observedTargetSchema.optional(),
+  targetDivergence: targetDivergenceSchema.optional(),
   error: turnErrorSchema.optional(),
 });
 

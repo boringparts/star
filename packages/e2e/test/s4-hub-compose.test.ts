@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
 import {
   hubDiagnosticsSchema,
@@ -22,6 +22,7 @@ import {
   FAKE_S4_HARNESS_VERSION,
   FAKE_S4_MODEL,
   FAKE_S4_PROVIDER,
+  installFakeS4AcpBinaries,
 } from "./support/fake-s4-harness.ts";
 import {
   prepareInstalledS4Clis,
@@ -53,15 +54,10 @@ import {
   type StartedS4HubCompose,
 } from "./support/s4-hub-compose.ts";
 
-const FAKE_HARNESS_PATH = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "support",
-  "fake-s4-harness.ts",
-);
-
 void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed CLIs + export after SIGTERM restart", async () => {
   let clis: InstalledS4Clis | undefined;
   let hub: StartedS4HubCompose | undefined;
+  let fakeBinDir: string | undefined;
   let nodeCtx: IsolatedNodeContext | undefined;
   let daemonPid: number | undefined;
   let failureCaptured = false;
@@ -69,10 +65,16 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
   try {
     clis = await prepareInstalledS4Clis("star-s4-e2e-clis-");
     hub = await startIsolatedHubCompose({ mode: "e2e" });
+    assert.ok(
+      hub.hubImageId.startsWith("sha256:"),
+      `Expected Hub Docker image SHA-256 digest, got '${hub.hubImageId}'`,
+    );
+    fakeBinDir = await mkdtemp(path.join(tmpdir(), "star-s4-bins-"));
+    await installFakeS4AcpBinaries(fakeBinDir);
     nodeCtx = await createIsolatedNodeContext({
       mode: "fake",
       hub,
-      fakeHarnessPath: FAKE_HARNESS_PATH,
+      fakeBinDir,
     });
     const secrets = [hub.ingestToken, hub.readToken];
 
@@ -138,7 +140,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
       "star-hub must reject ingest token with non-zero exit status",
     );
 
-    // 2. Initialize standalone star daemon against fake harness and confirm Hub catalog sync.
+    // 2. Initialize standalone star daemon against ACP harness on PATH and confirm Hub catalog sync.
     const doctorRes = await runCliSubprocess(
       clis.star.binPath,
       ["doctor", "--json"],
@@ -154,11 +156,11 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     daemonPid = doctorData.diagnostics.pid;
     assert.equal(doctorData.diagnostics.nodeId, nodeCtx.nodeId);
     assert.equal(doctorData.diagnostics.outbox.configuredHubUrl, hub.baseUrl);
-    const fakeHealth = doctorData.diagnostics.harnesses.find(
-      (item) => item.harness === "fake",
+    const mcodeHealth = doctorData.diagnostics.harnesses.find(
+      (item) => item.harness === "mcode",
     );
-    assert.equal(fakeHealth?.status, "ready");
-    assert.equal(fakeHealth?.version, FAKE_S4_HARNESS_VERSION);
+    assert.equal(mcodeHealth?.status, "ready");
+    assert.equal(mcodeHealth?.version, FAKE_S4_HARNESS_VERSION);
 
     const modelsRes = await runCliSubprocess(
       clis.star.binPath,
@@ -173,13 +175,13 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     const modelsData = parseModelsOutput(modelsRes.stdout);
     assert.equal(modelsData.archiveMode, "hub");
     assert.equal(modelsData.archiveHubUrl, hub.baseUrl);
-    const fakeModel = modelsData.models.find(
+    const mcodeModel = modelsData.models.find(
       (model) =>
-        model.harness === "fake" &&
+        model.harness === "mcode" &&
         model.model === FAKE_S4_MODEL &&
         model.provider === FAKE_S4_PROVIDER,
     );
-    assert.ok(fakeModel !== undefined, "Expected fake-s4-model in catalog");
+    assert.ok(mcodeModel !== undefined, `Expected ${FAKE_S4_MODEL} in catalog`);
 
     // 3. Create a worktree session and drive two turns with tool calls, inline attachment bytes, and a gap sample.
     const createRes = await runCliSubprocess(
@@ -187,7 +189,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
       [
         "create",
         "--harness",
-        "fake",
+        "mcode",
         "--model",
         FAKE_S4_MODEL,
         "--effort",
@@ -212,7 +214,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     const worktreePath = created.workspace.worktreePath;
     assert.ok(worktreePath !== undefined, "Expected worktreePath from create");
 
-    const turn1Prompt = "S4 fake turn 1 [INLINE_ATTACHMENT]";
+    const turn1Prompt = "S4 ACP turn 1 [INLINE_ATTACHMENT]";
     const send1Res = await runCliSubprocess(
       clis.star.binPath,
       ["send", sessionId, "-p", turn1Prompt, "--detach", "--json"],
@@ -241,7 +243,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     assert.equal(wait1.satisfied, true);
     assert.equal(wait1.turns[0]?.status, "completed");
 
-    const turn2Prompt = "S4 fake turn 2 [CONTROLLED_GAP]";
+    const turn2Prompt = "S4 ACP turn 2 [CONTROLLED_GAP]";
     const send2Res = await runCliSubprocess(
       clis.star.binPath,
       ["send", sessionId, "-p", turn2Prompt, "--detach", "--json"],
@@ -288,13 +290,16 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     );
     assert.ok(sessionStatus.toolCallsCount >= 2);
     assert.ok(sessionStatus.transcriptGapsCount >= 1);
-    assert.equal(
-      sessionStatus.session.observedTarget?.nativeSessionId,
-      `native-${sessionId}`,
+    const observedNativeId =
+      sessionStatus.session.observedTarget?.nativeSessionId;
+    assert.ok(
+      observedNativeId !== undefined &&
+        observedNativeId.startsWith("native-s4-"),
+      `Expected nativeSessionId starting with native-s4-, got ${String(observedNativeId)}`,
     );
     assert.equal(
       sessionStatus.latestTurn?.observedTarget?.nativeSessionId,
-      `native-${sessionId}`,
+      observedNativeId,
     );
 
     const logsRes = await runCliSubprocess(
@@ -318,8 +323,8 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
       path.join(worktreePath, "s4-fake-worktree.log"),
       "utf8",
     );
-    assert.ok(worktreeLog.includes(turn1Id));
-    assert.ok(worktreeLog.includes(turn2Id));
+    assert.ok(worktreeLog.includes(turn1Prompt));
+    assert.ok(worktreeLog.includes(turn2Prompt));
     await assertGitRepoUnmodified(nodeCtx.repoDir, nodeCtx.originHeadSha);
 
     const closeRes = await runCliSubprocess(
@@ -355,7 +360,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
           expectedFiles: [
             {
               relativePath: "s4-fake-worktree.log",
-              requiredSubstrings: [turn1Id, turn2Id],
+              requiredSubstrings: [turn1Prompt, turn2Prompt],
             },
           ],
         },
@@ -427,14 +432,14 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     assert.ok(nodeDetailResp.sessionsCount >= 1);
 
     const modelsResp = await runStarHub(
-      ["models", "--node", nodeCtx.nodeId, "--harness", "fake"],
+      ["models", "--node", nodeCtx.nodeId, "--harness", "mcode"],
       "models",
       (raw) => hubModelsResponseSchema.parse(raw),
     );
     assert.ok(
       modelsResp.items.some(
         (item) =>
-          item.harness === "fake" &&
+          item.harness === "mcode" &&
           item.model === FAKE_S4_MODEL &&
           item.provider === FAKE_S4_PROVIDER,
       ),
@@ -490,7 +495,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
       "assistant entry",
       (raw) => transcriptRecordSchema.parse(raw),
     );
-    assert.ok(assistantEntry.contentText?.includes("S4 fake response"));
+    assert.ok(assistantEntry.contentText?.includes("S4 ACP response"));
 
     const gapEntry = await runStarHub(
       ["entry", gapIndex.entryId],
@@ -585,7 +590,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
       verifiedExport.records.some(
         (record) =>
           record.kind === "assistant_message" &&
-          record.contentText?.includes("S4 fake response"),
+          record.contentText?.includes("S4 ACP response"),
       ),
     );
   } catch (error) {
@@ -610,6 +615,11 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
       }
     }
     await nodeCtx?.cleanup().catch(() => undefined);
+    if (fakeBinDir !== undefined) {
+      await rm(fakeBinDir, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+    }
     await hub?.cleanup().catch(() => undefined);
     await clis?.cleanup().catch(() => undefined);
   }

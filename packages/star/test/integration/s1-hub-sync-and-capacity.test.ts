@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -17,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { createAdaptorServer } from "@hono/node-server";
 import type { HubApi } from "@star/api/rpc";
 import {
   buildSafeAttachmentExportPath,
@@ -28,11 +29,16 @@ import {
 } from "@star/protocol";
 import { hc } from "hono/client";
 
+import { createDaemonApp } from "../../src/daemon/app.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
-  fakeHarnessBinPath,
+  buildIsolatedPathWithoutHarnesses,
+  sanitizeIsolatedBaseEnv,
+} from "../support/codex-test-env.ts";
+import { installFakeAcpBinaries } from "../support/fake-acp-harness.ts";
+import {
   runSourceCliCommand,
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
@@ -348,6 +354,7 @@ function writeExecutableScript(filePath: string, body: string): void {
 function installFourHarnessMockBinaries(
   binDir: string,
   largeText: string,
+  pngBase64?: string,
 ): void {
   mkdirSync(binDir, { recursive: true });
 
@@ -481,6 +488,7 @@ rl.on("line", (line) => {
     path.join(binDir, "opencode"),
     `
 import http from "node:http";
+const pngBase64 = ${JSON.stringify(pngBase64 ?? "")};
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
   process.stdout.write("opencode v2.4.5\\n");
@@ -652,6 +660,7 @@ process.stdin.resume();
       path.join(binDir, name),
       `
 import readline from "node:readline";
+const pngBase64 = ${JSON.stringify(pngBase64 ?? "")};
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
   process.stdout.write(${JSON.stringify(version)} + "\\n");
@@ -719,7 +728,27 @@ if (${JSON.stringify(name)} === "agy" && args[0] === "usage" && args.includes("-
       return;
     }
     if (msg.method === "session/set_config_option" || msg.method === "session/close" || msg.method === "session/resume") {
-      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, configOptions: [] } });
+      const configOptions = ${JSON.stringify(name)} === "mcode"
+        ? [
+            { id: "permissionMode", category: "_permission", type: "select", currentValue: "bypassPermissions", options: [{ value: "bypassPermissions", name: "Full" }] },
+            {
+              id: "model",
+              category: "model",
+              type: "select",
+              currentValue: "minimax/MiniMax-M4",
+              options: [{
+                value: "minimax/MiniMax-M4",
+                name: "MiniMax M4",
+                _meta: { "minimax-code/model": { providerId: "minimax", modelId: "MiniMax-M4", providerName: "MiniMax", thinking: { mode: "switchable", defaultEffort: "high", effortOptions: ["low", "high"] } } },
+              }],
+            },
+            { id: "thinkingEffort", category: "thought_level", type: "select", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+          ]
+        : [
+            { id: "mode", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] },
+            { id: "model", category: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+          ];
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, configOptions } });
       return;
     }
     if (msg.method === "session/prompt") {
@@ -752,19 +781,52 @@ if (${JSON.stringify(name)} === "agy" && args[0] === "usage" && args.includes("-
             },
           },
         });
-      }
-      send({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sid,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            messageId: "msg_" + ${JSON.stringify(name)},
-            content: { type: "text", text: ${JSON.stringify(name)} + "-answer-ok" },
+        if (pngBase64.length > 0) {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "att_" + ${JSON.stringify(name)},
+                content: {
+                  type: "image",
+                  mimeType: "image/png",
+                  name: "diagram.png",
+                  data: pngBase64,
+                },
+              },
+            },
+          });
+        }
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "msg_" + ${JSON.stringify(name)},
+              customSampleTag: "preserved-unknown-field",
+              content: { type: "text", text: ${JSON.stringify(largeText)} },
+            },
           },
-        },
-      });
+        });
+      } else {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "msg_" + ${JSON.stringify(name)},
+              content: { type: "text", text: ${JSON.stringify(name)} + "-answer-ok" },
+            },
+          },
+        });
+      }
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -814,11 +876,15 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
       });
       const proxyA = await startFaultProxy(hubA.baseUrl);
       const binDir = path.join(hubTempDir, "mock-bins");
-      const largeOutput = `LARGE_OUT_${"A".repeat(70_000)}_END`;
-      installFourHarnessMockBinaries(binDir, largeOutput);
       const pngBytes = Uint8Array.from([
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef,
       ]);
+      const largeOutput = `LARGE_OUT_${"A".repeat(70_000)}_END`;
+      installFourHarnessMockBinaries(
+        binDir,
+        largeOutput,
+        Buffer.from(pngBytes).toString("base64"),
+      );
 
       try {
         await withIsolatedTestEnv(
@@ -830,97 +896,6 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               STAR_HUB_SYNC_INTERVAL_MS: "150",
               STAR_DISABLE_AGY_QUOTA: "0",
             },
-            fakeConfig: {
-              harnessVersion: "fake-sync-1.0.0",
-              authenticated: true,
-              supportsQuota: true,
-              quotaSnapshot: {
-                authError: "401 historical auth warn",
-                rateLimitError: "429 historical provider throttle",
-                windows: [
-                  {
-                    scope: "provider",
-                    provider: "acme",
-                    windowKey: "5h",
-                    remainingPercent: 0,
-                    limited: true,
-                  },
-                  {
-                    scope: "unknown",
-                    windowKey: "global",
-                    remainingPercent: 50,
-                    limited: false,
-                  },
-                ],
-              },
-              models: [
-                {
-                  model: "acme/shared-model",
-                  provider: "acme",
-                  supportedEfforts: ["medium"],
-                  defaultEffort: "medium",
-                  enabled: true,
-                },
-              ],
-              turns: [
-                {
-                  matchPrompt: "fake-binary-and-large",
-                  events: [
-                    {
-                      method: "item/event",
-                      event: {
-                        kind: "transcript_item",
-                        itemKind: "attachment",
-                        role: "standalone",
-                        completeness: "complete",
-                        attachment: {
-                          delivery: "inline_bytes",
-                          mediaType: "image/png",
-                          originalName: "diagram.png",
-                          bytesBase64: Buffer.from(pngBytes).toString("base64"),
-                        },
-                      },
-                    },
-                    {
-                      method: "item/event",
-                      event: {
-                        kind: "transcript_item",
-                        itemKind: "assistant_message",
-                        role: "final",
-                        contentText: largeOutput,
-                        completeness: "complete",
-                        extraFields: {
-                          customSampleTag: "preserved-unknown-field",
-                        },
-                      },
-                    },
-                    {
-                      method: "turn/usage",
-                      event: {
-                        kind: "usage",
-                        provider: "acme",
-                        model: "acme/shared-model",
-                        observedAt: new Date().toISOString(),
-                        tokens: {
-                          inputTokens: 11,
-                          cachedInputTokens: 2,
-                          cacheWriteInputTokens: 1,
-                          outputTokens: 7,
-                          reasoningOutputTokens: 3,
-                          totalTokens: 24,
-                        },
-                        cost: {
-                          rawAmount: 0.009,
-                          currency: "USD",
-                          source: "harness_reported_actual",
-                        },
-                      },
-                    },
-                  ],
-                  resultText: "fake-complete",
-                },
-              ],
-            },
           },
           async (envCtx) => {
             const hubARead = makeHubReadClient(hubA.baseUrl, READ_TOKEN_A);
@@ -931,9 +906,9 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               args: [
                 "create",
                 "--harness",
-                "fake",
+                "mcode",
                 "--model",
-                "acme/shared-model",
+                "minimax/MiniMax-M4",
                 "--workspace",
                 "inherit",
               ],
@@ -949,13 +924,13 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               args: [
                 "invoke",
                 "--harness",
-                "fake",
+                "mcode",
                 "--model",
-                "acme/shared-model",
+                "minimax/MiniMax-M4",
                 "--workspace",
                 "inherit",
                 "-p",
-                "fake-binary-and-large",
+                "mcode-binary-and-large",
               ],
               cwd: envCtx.repoDir,
               env: envCtx.env,
@@ -982,7 +957,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
 
             // Pre-existing local_only session sends now -> must NOT queue or upload to Hub!
             const localSendAfterHub = await runSourceCliCommand({
-              args: ["send", localCreatedSid, "-p", "fake-binary-and-large"],
+              args: ["send", localCreatedSid, "-p", "mcode-binary-and-large"],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -1013,11 +988,10 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                     readonly observedAt: string;
                   }[];
                 }>(qRes.stdout).data;
-                return ["codex", "opencode", "agy", "mcode", "fake"].every(
-                  (h) =>
-                    parsed.snapshots.some(
-                      (s) => s.harness === h && s.observedAt >= phase2StartIso,
-                    ),
+                return ["codex", "opencode", "agy", "mcode"].every((h) =>
+                  parsed.snapshots.some(
+                    (s) => s.harness === h && s.observedAt >= phase2StartIso,
+                  ),
                 )
                   ? parsed.snapshots
                   : undefined;
@@ -1025,12 +999,12 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               15_000,
               "default star quota populated by background telemetry warmup",
             );
-            assert.ok(warmedQuota.length >= 5);
+            assert.ok(warmedQuota.length >= 4);
             const warmedQuotaByHarness = new Map(
               warmedQuota.map((s) => [s.harness, s]),
             );
 
-            // Run turns across codex, opencode (both providers), agy, mcode, and fake while Hub A is down.
+            // Run turns across codex, opencode (both providers), agy, and mcode while Hub A is down.
             const runHarnessInvoke = async (
               harness: string,
               model: string,
@@ -1084,12 +1058,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
             const sidMcode = await runHarnessInvoke(
               "mcode",
               "minimax/MiniMax-M4",
-              "run mcode sample",
-            );
-            const sidFake = await runHarnessInvoke(
-              "fake",
-              "acme/shared-model",
-              "fake-binary-and-large",
+              "mcode-binary-and-large",
             );
 
             for (const sid of [
@@ -1097,7 +1066,6 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               sidOpenCodeMiniMax,
               sidAgy,
               sidMcode,
-              sidFake,
             ]) {
               const closed = await runSourceCliCommand({
                 args: ["close", sid],
@@ -1109,7 +1077,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
 
             // Status & doctor show pending backlog + sync error while proxy is down.
             const pendingStatusText = await runSourceCliCommand({
-              args: ["status", sidFake, "--output", "text"],
+              args: ["status", sidMcode, "--output", "text"],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -1219,7 +1187,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
             assert.equal(confirmedDiag.outbox.pendingCount, 0);
 
             const confirmedStatus = await runSourceCliCommand({
-              args: ["status", sidFake, "--json"],
+              args: ["status", sidMcode, "--json"],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -1248,7 +1216,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               404,
             );
 
-            // Verify all 4 harnesses + fake + binary PNG attachment + large output + unknown fields + non-mixed quotas on Hub A!
+            // Verify all 4 harnesses + binary PNG attachment + large output + unknown fields + non-mixed quotas on Hub A!
             const nodeA = await waitFor(
               async () => {
                 const nodeARes = await hubARead.api.v1.nodes[":nodeId"].$get({
@@ -1262,12 +1230,11 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                   "opencode",
                   "agy",
                   "mcode",
-                  "fake",
                 ].every((h) =>
                   payload.quotaSnapshots.some((q) => q.harness === h),
                 );
                 return payload.catalog !== undefined &&
-                  payload.sessionsCount === 6 &&
+                  payload.sessionsCount === 5 &&
                   hasAllQuotas
                   ? payload
                   : undefined;
@@ -1275,7 +1242,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               10_000,
               "Hub A node catalog, sessions, and all four-harness quotaSnapshots",
             );
-            assert.equal(nodeA.sessionsCount, 6);
+            assert.equal(nodeA.sessionsCount, 5);
             assert.ok(nodeA.catalog !== undefined);
             assert.equal(
               JSON.stringify(nodeA.catalog).includes("SECRET_"),
@@ -1477,10 +1444,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               hubMcode.usageLedger[0]?.quotaSnapshotId,
               warmedQuotaByHarness.get("mcode")?.snapshotId,
             );
-
-            const hubFake = await getHubSession(sidFake);
-            assertStrictlyIncreasingSequence(hubFake.transcriptEntries, "fake");
-            const inlineAttEntry = hubFake.transcriptEntries.find(
+            const inlineAttEntry = hubMcode.transcriptEntries.find(
               (e) => e.attachment?.delivery === "inline_bytes",
             );
             assert.ok(inlineAttEntry?.attachment !== undefined);
@@ -1501,6 +1465,22 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               await attDownload.arrayBuffer(),
             );
             assert.equal(sha256Bytes(downloadedBytes), sha256Bytes(pngBytes));
+            const largeMcodeEntryIdx = hubMcode.transcriptEntries.find(
+              (e) => e.kind === "assistant_message",
+            );
+            assert.ok(largeMcodeEntryIdx !== undefined);
+            const largeMcodeRec = (await (
+              await hubARead.api.v1["transcript-entries"][":entryId"].$get({
+                param: { entryId: largeMcodeEntryIdx.entryId },
+              })
+            ).json()) as TranscriptRecord & {
+              readonly customSampleTag?: string;
+            };
+            assert.equal(largeMcodeRec.contentText, largeOutput);
+            assert.equal(
+              largeMcodeRec.customSampleTag,
+              "preserved-unknown-field",
+            );
 
             // Phase 3: Queue offline turn 2 on sidCodex while Hub A rejects with 401,
             // then switch STAR_HUB_URL to Hub B and exercise out-of-order delivery
@@ -1529,13 +1509,13 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               args: [
                 "invoke",
                 "--harness",
-                "fake",
+                "mcode",
                 "--model",
-                "acme/shared-model",
+                "minimax/MiniMax-M4",
                 "--workspace",
                 "inherit",
                 "-p",
-                "fake-binary-and-large",
+                "mcode-binary-and-large",
               ],
               cwd: envCtx.repoDir,
               env: hubBEnv,
@@ -1621,7 +1601,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               "node-s1-sync",
             );
 
-            const hubAAfterWipe = await getHubSession(sidFake);
+            const hubAAfterWipe = await getHubSession(sidMcode);
             assert.equal(hubAAfterWipe.turns.length, 1);
             assert.ok(
               hubAAfterWipe.transcriptEntries.some(
@@ -1657,13 +1637,16 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
       const eqStartedGate = path.join(tempDir, "eq-delta-sent.flag");
       const releaseDiffGate = path.join(tempDir, "release-diff.flag");
 
-      // Custom gated fake-style executable emitting delta -> pause -> final
-      const gatedHarnessPath = path.join(tempDir, "gated-fake.mjs");
+      // Custom gated Codex app-server executable emitting delta -> pause -> final
+      const gatedBinDir = path.join(tempDir, "gated-bin");
+      mkdirSync(gatedBinDir, { recursive: true });
       writeExecutableScript(
-        gatedHarnessPath,
+        path.join(gatedBinDir, "codex"),
         `
 import { existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+let threadSeq = 0;
+let turnSeq = 0;
 function reply(id, result) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n"); }
 function notify(method, params) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n"); }
 async function waitFile(p) {
@@ -1675,78 +1658,103 @@ rl.on("line", (line) => {
   if (!txt) return;
   const msg = JSON.parse(txt);
   if (msg.method === "initialize") {
+    reply(msg.id, { userAgent: "codex-cli 0.177.0", codexHome: process.env.CODEX_HOME });
+    return;
+  }
+  if (msg.method === "account/read") {
+    reply(msg.id, { account: null, requiresOpenaiAuth: false });
+    return;
+  }
+  if (msg.method === "config/read") {
+    reply(msg.id, { config: { model_provider: "openai" }, origins: {} });
+    return;
+  }
+  if (msg.method === "model/list") {
     reply(msg.id, {
-      harnessVersion: "1.0.0",
-      authenticated: true,
-      models: [{ model: "acme/shared-model", provider: "acme", supportedEfforts: ["medium"], defaultEffort: "medium", enabled: true }],
+      data: [{
+        id: "gpt-5.4",
+        model: "gpt-5.4",
+        displayName: "GPT 5.4",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
+        defaultReasoningEffort: "medium",
+      }],
+      nextCursor: null,
     });
     return;
   }
-  if (msg.method === "session/start") {
-    reply(msg.id, { nativeSessionId: "nat_fold_1" });
+  if (msg.method === "thread/start") {
+    const tid = "thr_fold_" + String(++threadSeq);
+    reply(msg.id, {
+      thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "openai" },
+      model: msg.params.model,
+      modelProvider: "openai",
+      reasoningEffort: "medium",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
     return;
   }
   if (msg.method === "turn/start") {
-    reply(msg.id, { accepted: true });
+    const tid = msg.params.threadId;
+    const turnId = "trn_fold_" + String(++turnSeq);
+    reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
     void (async () => {
-      const turnId = msg.params.turnId;
-      notify("item/event", {
-        turnId,
-        event: {
-          kind: "transcript_item",
-          itemKind: "assistant_message",
-          nativeItemId: "item_eq",
-          role: "delta",
-          contentText: "identical-confirmed-body",
-          completeness: "complete",
-        },
+      notify("turn/started", {
+        threadId: tid,
+        turn: { id: turnId, items: [], status: "inProgress" },
       });
-      notify("item/event", {
+      notify("item/agentMessage/delta", {
+        threadId: tid,
         turnId,
-        event: {
-          kind: "transcript_item",
-          itemKind: "assistant_message",
-          nativeItemId: "item_diff",
-          role: "delta",
-          contentText: "draft-before-edit",
-          completeness: "complete",
-        },
+        itemId: "item_eq",
+        delta: "identical-confirmed-body",
+      });
+      notify("item/agentMessage/delta", {
+        threadId: tid,
+        turnId,
+        itemId: "item_diff",
+        delta: "draft-before-edit",
       });
       writeFileSync(${JSON.stringify(eqStartedGate)}, "1", "utf8");
       await waitFile(${JSON.stringify(releaseEqGate)});
-      notify("item/event", {
+      notify("item/completed", {
+        threadId: tid,
         turnId,
-        event: {
-          kind: "transcript_item",
-          itemKind: "assistant_message",
-          nativeItemId: "item_eq",
-          role: "final",
-          contentText: "identical-confirmed-body",
-          completeness: "complete",
+        item: {
+          id: "item_eq",
+          type: "agentMessage",
+          text: "identical-confirmed-body",
+          phase: "commentary",
         },
       });
       await waitFile(${JSON.stringify(releaseDiffGate)});
-      notify("item/event", {
+      notify("item/completed", {
+        threadId: tid,
         turnId,
-        event: {
-          kind: "transcript_item",
-          itemKind: "assistant_message",
-          nativeItemId: "item_diff",
-          role: "final",
-          contentText: "revised-distinct-final",
-          completeness: "complete",
+        item: {
+          id: "item_diff",
+          type: "agentMessage",
+          text: "revised-distinct-final",
+          phase: "final_answer",
         },
       });
       notify("turn/completed", {
+        threadId: tid,
         turnId,
-        status: "completed",
-        resultText: "done",
-        nativeContextRecoverable: true,
+        turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
       });
     })();
   }
 });
 `,
+      );
+      const gatedSanitizedPath = buildIsolatedPathWithoutHarnesses(
+        process.env.PATH,
+        new Set(["codex", "opencode", "agy", "mcode"]),
+        tempDir,
       );
 
       try {
@@ -1754,7 +1762,10 @@ rl.on("line", (line) => {
           t,
           {
             extraEnv: {
-              STAR_TEST_FAKE_HARNESS: gatedHarnessPath,
+              PATH: [
+                gatedBinDir,
+                ...(gatedSanitizedPath ? [gatedSanitizedPath] : []),
+              ].join(path.delimiter),
               STAR_HUB_URL: hub.baseUrl,
               STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
               STAR_HUB_SYNC_INTERVAL_MS: "100",
@@ -1766,9 +1777,9 @@ rl.on("line", (line) => {
               args: [
                 "invoke",
                 "--harness",
-                "fake",
+                "codex",
                 "--model",
-                "acme/shared-model",
+                "gpt-5.4",
                 "--workspace",
                 "inherit",
                 "-p",
@@ -1907,11 +1918,12 @@ rl.on("line", (line) => {
             const hubDiagAfter = (await (
               await hubRead.api.v1.diagnostics.$get()
             ).json()) as HubDiagnostics;
-            // Only the differing final ("revised-distinct-final") and turn result ("done") add blob bytes;
+            // Only the differing final ("revised-distinct-final") adds blob bytes;
             // the equivalent final reuses the already-confirmed delta's blob without duplication.
-            const expectedDeltaBytes =
-              Buffer.byteLength("revised-distinct-final", "utf8") +
-              Buffer.byteLength("done", "utf8");
+            const expectedDeltaBytes = Buffer.byteLength(
+              "revised-distinct-final",
+              "utf8",
+            );
             assert.equal(
               hubDiagAfter.storage.blobBytes,
               hubDiagBeforeFinals.storage.blobBytes + expectedDeltaBytes,
@@ -1934,7 +1946,7 @@ rl.on("line", (line) => {
   void it(
     "protects capacity in both local_only and hub-backlog modes, degrades in-flight exhaustion cleanly, and auto-resumes on recovery",
     { timeout: 60_000 },
-    async (t) => {
+    async () => {
       const tempDir = mkdtempSync(path.join(tmpdir(), "star-hub-cap-"));
       const hub = await startBuiltHubServer({
         dbPath: path.join(tempDir, "hub.sqlite"),
@@ -1942,453 +1954,548 @@ rl.on("line", (line) => {
         readToken: READ_TOKEN_A,
       });
       const proxy = await startFaultProxy(hub.baseUrl);
-      const freeBytesFile = path.join(tempDir, "free-bytes.txt");
       const gateFile = path.join(tempDir, "turn-gate.flag");
-      writeFileSync(freeBytesFile, "50000\n", "utf8");
+      const startInProcessCapacityDaemon = async (opts: {
+        readonly label: string;
+        readonly acpConfig: Readonly<Record<string, unknown>>;
+        readonly extraEnv?: Readonly<Record<string, string>>;
+        readonly freeBytesRef: { value: number };
+      }) => {
+        const rootDir = mkdtempSync(path.join(tempDir, `${opts.label}-`));
+        const sockDir = mkdtempSync(path.join("/tmp", "star-cap-s-"));
+        const repoDir = path.join(rootDir, "repo");
+        const homeDir = path.join(rootDir, "home");
+        const stateDir = path.join(rootDir, "state");
+        const binDir = path.join(rootDir, "bin");
+        const worktreesDir = path.join(rootDir, "worktrees");
+        const cfgPath = path.join(rootDir, "acp-cfg.json");
+        const socketPath = path.join(sockDir, "daemon.sock");
+        mkdirSync(repoDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        mkdirSync(stateDir, { recursive: true });
+        mkdirSync(worktreesDir, { recursive: true });
+
+        execFileSync("git", ["init", "-q"], { cwd: repoDir });
+        execFileSync("git", ["config", "user.email", "cap@star.local"], {
+          cwd: repoDir,
+        });
+        execFileSync("git", ["config", "user.name", "Capacity Test"], {
+          cwd: repoDir,
+        });
+        writeFileSync(path.join(repoDir, "README.md"), "# cap\n", "utf8");
+        execFileSync("git", ["add", "."], { cwd: repoDir });
+        execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+        installFakeAcpBinaries({ binDir, configPath: cfgPath });
+        writeFileSync(cfgPath, JSON.stringify(opts.acpConfig, null, 2), "utf8");
+        const sanitizedPath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          rootDir,
+        );
+        const isolatedPath = [
+          binDir,
+          ...(sanitizedPath ? [sanitizedPath] : []),
+        ].join(path.delimiter);
+
+        const env = sanitizeIsolatedBaseEnv(process.env, {
+          PATH: isolatedPath,
+          HOME: homeDir,
+          MINIMAX_DATA_DIR: path.join(rootDir, "minimax-data"),
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_STATE_DIR: stateDir,
+          STAR_WORKTREES_DIR: worktreesDir,
+          STAR_SOCKET_PATH: socketPath,
+          STAR_NODE_NAME: `cap-${opts.label}`,
+          STAR_FAKE_ACP_CONFIG: cfgPath,
+          STAR_MIN_FREE_BYTES: "10000",
+          ...opts.extraEnv,
+        });
+        if (opts.extraEnv?.STAR_HUB_URL === undefined) {
+          delete env.STAR_HUB_URL;
+        }
+
+        const paths = resolveStarPaths(env, homeDir);
+        const storage = new StarStorage({
+          dbPath: paths.dbPath,
+          stateDir: paths.stateDir,
+          nodeId: env.STAR_NODE_NAME ?? "cap-node",
+          minFreeDiskBytes: 10_000,
+          getAvailableDiskBytes: () => opts.freeBytesRef.value,
+        });
+        storage.reconcileInflightTurnsOnStartup();
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv: env,
+          dbInitMs: 1,
+          enableBackgroundTelemetry: true,
+        });
+        const app = createDaemonApp(coordinator);
+        const server = createAdaptorServer({ fetch: app.fetch });
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(paths.ipcEndpoint, () => {
+            server.off("error", reject);
+            resolve();
+          });
+        });
+        writeFileSync(
+          paths.endpointRecordPath,
+          `${paths.ipcEndpoint}\n`,
+          "utf8",
+        );
+
+        return {
+          repoDir,
+          env,
+          coordinator,
+          close: async () => {
+            await new Promise<void>((resolve) => {
+              server.close(() => resolve());
+            });
+            rmSync(paths.ipcEndpoint, { force: true });
+            await coordinator.shutdown();
+            rmSync(sockDir, { recursive: true, force: true });
+          },
+        };
+      };
 
       try {
-        // Test BOTH hub-backlog mode (with real proxy initially down) and local_only capacity protection.
-        await withIsolatedTestEnv(
-          t,
-          {
-            extraEnv: {
-              STAR_HUB_URL: proxy.proxyUrl,
-              STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
-              STAR_HUB_SYNC_INTERVAL_MS: "100",
-              STAR_MIN_FREE_BYTES: "10000",
-              STAR_TEST_FREE_BYTES_FILE: freeBytesFile,
-            },
-            fakeConfig: {
-              harnessVersion: "fake-cap-1.0.0",
-              authenticated: true,
-              models: [
-                {
-                  model: "acme/shared-model",
-                  provider: "acme",
-                  supportedEfforts: ["medium"],
-                  defaultEffort: "medium",
-                  enabled: true,
-                },
-              ],
-              turns: [
-                {
-                  matchPrompt: "normal-offline",
-                  resultText: "queued-offline",
-                },
-                {
-                  matchPrompt: "hang-while-cap-blocked",
-                  hangUntilInterrupt: true,
-                  resultText: "never-completed",
-                },
-                {
-                  matchPrompt: "exhaust-mid-turn",
-                  waitForFileBeforeTurnStart: gateFile,
-                  events: [
-                    {
-                      method: "tool/event",
-                      event: {
-                        kind: "tool_call",
-                        toolCallId: "tc_cap_s1",
-                        toolName: "shell",
-                        status: "completed",
-                        completeness: "complete",
-                        outputText: "X".repeat(6000),
-                      },
-                    },
-                    {
-                      method: "item/event",
-                      event: {
-                        kind: "transcript_item",
-                        itemKind: "assistant_message",
-                        role: "final",
-                        contentText: "Y".repeat(6000),
-                        completeness: "complete",
-                      },
-                    },
-                  ],
-                  resultText: "Z".repeat(6000),
-                },
-              ],
-            },
+        // Test BOTH hub-backlog mode (with real proxy initially down) and local_only capacity protection
+        // via constructor DI getAvailableDiskBytes + real UDS IPC daemon + real CLI subprocesses.
+        const hubFreeBytes = { value: 50_000 };
+        const hubDaemon = await startInProcessCapacityDaemon({
+          label: "hub",
+          freeBytesRef: hubFreeBytes,
+          extraEnv: {
+            STAR_HUB_URL: proxy.proxyUrl,
+            STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+            STAR_HUB_SYNC_INTERVAL_MS: "100",
           },
-          async (envCtx) => {
-            const hubRead = makeHubReadClient(hub.baseUrl, READ_TOKEN_A);
-            proxy.setMode("down");
-
-            // 1. Offline hub-backlog turn queued while free bytes OK.
-            const inv1 = await runSourceCliCommand({
-              args: [
-                "invoke",
-                "--harness",
-                "fake",
-                "--model",
-                "acme/shared-model",
-                "--workspace",
-                "inherit",
-                "-p",
-                "normal-offline",
-              ],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(inv1.exitCode, 0, inv1.stderr);
-            const sid1 = parseStructuredData<{ readonly sessionId: string }>(
-              inv1.stdout,
-            ).data.sessionId;
-
-            // 2. Start gated turn 2 and hanging turn 3 while space OK, then exhaust disk while both run!
-            const invHang = await runSourceCliCommand({
-              args: [
-                "invoke",
-                "--harness",
-                "fake",
-                "--model",
-                "acme/shared-model",
-                "--workspace",
-                "inherit",
-                "-p",
-                "hang-while-cap-blocked",
-                "--detach",
-              ],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(invHang.exitCode, 0, invHang.stderr);
-            const dHang = parseStructuredData<{
-              readonly sessionId: string;
-              readonly turnId: string;
-            }>(invHang.stdout).data;
-
-            const inv2 = await runSourceCliCommand({
-              args: [
-                "invoke",
-                "--harness",
-                "fake",
-                "--model",
-                "acme/shared-model",
-                "--workspace",
-                "inherit",
-                "-p",
-                "exhaust-mid-turn",
-                "--detach",
-              ],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(inv2.exitCode, 0, inv2.stderr);
-            const d2 = parseStructuredData<{
-              readonly sessionId: string;
-              readonly turnId: string;
-            }>(inv2.stdout).data;
-
-            writeFileSync(freeBytesFile, "500\n", "utf8");
-            writeFileSync(gateFile, "go\n", "utf8");
-
-            // While capacityBlocked === true, interrupting an in-flight turn MUST succeed cleanly!
-            const intBlocked = await runSourceCliCommand({
-              args: ["interrupt", dHang.turnId],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(intBlocked.exitCode, 0, intBlocked.stderr);
-            const waitedHang = await runSourceCliCommand({
-              args: ["wait", "--all", dHang.turnId],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(waitedHang.exitCode, 0, waitedHang.stderr);
-            assert.equal(
-              parseStructuredData<{
-                readonly turns: readonly { readonly status: string }[];
-              }>(waitedHang.stdout).data.turns[0]?.status,
-              "interrupted",
-            );
-            const closeHang = await runSourceCliCommand({
-              args: ["close", dHang.sessionId],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(closeHang.exitCode, 0, closeHang.stderr);
-
-            const waited2 = await runSourceCliCommand({
-              args: ["wait", "--all", d2.turnId],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(waited2.exitCode, 0, waited2.stderr);
-            const waitedData = parseStructuredData<{
-              readonly turns: readonly {
-                readonly status: string;
-                readonly hasTranscriptGap: boolean;
-              }[];
-            }>(waited2.stdout).data;
-            assert.equal(waitedData.turns[0]?.status, "completed");
-            assert.equal(waitedData.turns[0]?.hasTranscriptGap, true);
-
-            // 3. While blocked: invoke & send fail 507 CAPACITY_EXCEEDED (0 new turns written!),
-            // while status/list/logs/doctor/quota/close/outbox-sync ALL work!
-            const rejectedInvoke = await runSourceCliCommand({
-              args: [
-                "invoke",
-                "--harness",
-                "fake",
-                "--model",
-                "acme/shared-model",
-                "--workspace",
-                "inherit",
-                "-p",
-                "normal-offline",
-              ],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(rejectedInvoke.exitCode, 1);
-            assert.equal(
-              JSON.parse(rejectedInvoke.stderr).data.code,
-              "CAPACITY_EXCEEDED",
-            );
-
-            const rejectedSend = await runSourceCliCommand({
-              args: ["send", sid1, "-p", "normal-offline"],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(rejectedSend.exitCode, 1);
-            assert.equal(
-              JSON.parse(rejectedSend.stderr).data.code,
-              "CAPACITY_EXCEEDED",
-            );
-
-            assert.equal(
-              (
-                await runSourceCliCommand({
-                  args: ["list"],
-                  cwd: envCtx.repoDir,
-                  env: envCtx.env,
-                })
-              ).exitCode,
-              0,
-            );
-            assert.equal(
-              (
-                await runSourceCliCommand({
-                  args: ["logs", sid1],
-                  cwd: envCtx.repoDir,
-                  env: envCtx.env,
-                })
-              ).exitCode,
-              0,
-            );
-            assert.equal(
-              (
-                await runSourceCliCommand({
-                  args: ["quota"],
-                  cwd: envCtx.repoDir,
-                  env: envCtx.env,
-                })
-              ).exitCode,
-              0,
-            );
-            const docBlocked = await runSourceCliCommand({
-              args: ["doctor", "--no-refresh", "--json"],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(docBlocked.exitCode, 0);
-            const docData = parseStructuredData<{
-              readonly diagnostics: {
-                readonly storage: { readonly capacityBlocked: boolean };
-                readonly transcriptGapsCount: number;
-              };
-            }>(docBlocked.stdout).data.diagnostics;
-            assert.equal(docData.storage.capacityBlocked, true);
-            assert.ok(docData.transcriptGapsCount >= 1);
-
-            // Close works cleanly even under capacity block, AND outbox flushes cleanly to Hub once reachable!
-            proxy.setMode("normal");
-            await runSourceCliCommand({
-              args: ["close", sid1],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            await runSourceCliCommand({
-              args: ["close", d2.sessionId],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-
-            await waitFor(
-              async () => {
-                const r = await hubRead.api.v1.sessions[":sessionId"].$get({
-                  param: { sessionId: d2.sessionId },
-                });
-                if (r.status !== 200) return undefined;
-                const s = (await r.json()) as HubSessionDetailResponse;
-                return s.session.lifecycle === "closed" &&
-                  s.transcriptGapsCount >= 1
-                  ? s
-                  : undefined;
+          acpConfig: {
+            harnessVersion: "0.8.8",
+            authenticated: true,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["medium"],
+                defaultEffort: "medium",
+                enabled: true,
               },
-              15_000,
-              "gap-degraded turn synced cleanly to Hub while locally capacity-blocked",
-            );
-
-            // 4. Restore capacity -> node resumes accepting turns!
-            writeFileSync(freeBytesFile, "50000\n", "utf8");
-            const resumedSend = await runSourceCliCommand({
-              args: [
-                "invoke",
-                "--harness",
-                "fake",
-                "--model",
-                "acme/shared-model",
-                "--workspace",
-                "inherit",
-                "-p",
-                "normal-offline",
-              ],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(resumedSend.exitCode, 0, resumedSend.stderr);
-            const sid3 = parseStructuredData<{ readonly sessionId: string }>(
-              resumedSend.stdout,
-            ).data.sessionId;
-            await runSourceCliCommand({
-              args: ["close", sid3],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
+            ],
+            turns: [
+              {
+                matchPrompt: "normal-offline",
+                resultText: "queued-offline",
+              },
+              {
+                matchPrompt: "hang-while-cap-blocked",
+                hangUntilInterrupt: true,
+                resultText: "never-completed",
+              },
+              {
+                matchPrompt: "exhaust-mid-turn",
+                waitForFileBeforeTurnStart: gateFile,
+                emitResultAsDelta: false,
+                updates: [
+                  {
+                    sessionUpdate: "tool_call",
+                    toolCallId: "tc_cap_s1",
+                    title: "shell",
+                    status: "completed",
+                    rawOutput: { output: "X".repeat(6000) },
+                  },
+                  {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "msg_cap_s1",
+                    content: { type: "text", text: "Y".repeat(6000) },
+                  },
+                ],
+                resultText: "Z".repeat(6000),
+              },
+            ],
           },
-        );
+        });
+        try {
+          const hubRead = makeHubReadClient(hub.baseUrl, READ_TOKEN_A);
+          proxy.setMode("down");
+
+          // 1. Offline hub-backlog turn queued while free bytes OK.
+          const inv1 = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "normal-offline",
+            ],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(inv1.exitCode, 0, inv1.stderr);
+          const sid1 = parseStructuredData<{ readonly sessionId: string }>(
+            inv1.stdout,
+          ).data.sessionId;
+
+          // 2. Start gated turn 2 and hanging turn 3 while space OK, then exhaust disk while both run!
+          const invHang = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "hang-while-cap-blocked",
+              "--detach",
+            ],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(invHang.exitCode, 0, invHang.stderr);
+          const dHang = parseStructuredData<{
+            readonly sessionId: string;
+            readonly turnId: string;
+          }>(invHang.stdout).data;
+
+          const inv2 = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "exhaust-mid-turn",
+              "--detach",
+            ],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(inv2.exitCode, 0, inv2.stderr);
+          const d2 = parseStructuredData<{
+            readonly sessionId: string;
+            readonly turnId: string;
+          }>(inv2.stdout).data;
+
+          hubFreeBytes.value = 500;
+          writeFileSync(gateFile, "go\n", "utf8");
+
+          // While capacityBlocked === true, interrupting an in-flight turn MUST succeed cleanly!
+          const intBlocked = await runSourceCliCommand({
+            args: ["interrupt", dHang.turnId],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(intBlocked.exitCode, 0, intBlocked.stderr);
+          const waitedHang = await runSourceCliCommand({
+            args: ["wait", "--all", dHang.turnId],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(waitedHang.exitCode, 0, waitedHang.stderr);
+          assert.equal(
+            parseStructuredData<{
+              readonly turns: readonly { readonly status: string }[];
+            }>(waitedHang.stdout).data.turns[0]?.status,
+            "interrupted",
+          );
+          const closeHang = await runSourceCliCommand({
+            args: ["close", dHang.sessionId],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(closeHang.exitCode, 0, closeHang.stderr);
+
+          const waited2 = await runSourceCliCommand({
+            args: ["wait", "--all", d2.turnId],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(waited2.exitCode, 0, waited2.stderr);
+          const waitedData = parseStructuredData<{
+            readonly turns: readonly {
+              readonly status: string;
+              readonly hasTranscriptGap: boolean;
+            }[];
+          }>(waited2.stdout).data;
+          assert.equal(waitedData.turns[0]?.status, "completed");
+          assert.equal(waitedData.turns[0]?.hasTranscriptGap, true);
+
+          // 3. While blocked: invoke & send fail 507 CAPACITY_EXCEEDED (0 new turns written!),
+          // while status/list/logs/doctor/quota/close/outbox-sync ALL work!
+          const rejectedInvoke = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "normal-offline",
+            ],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(rejectedInvoke.exitCode, 1);
+          assert.equal(
+            JSON.parse(rejectedInvoke.stderr).data.code,
+            "CAPACITY_EXCEEDED",
+          );
+
+          const rejectedSend = await runSourceCliCommand({
+            args: ["send", sid1, "-p", "normal-offline"],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(rejectedSend.exitCode, 1);
+          assert.equal(
+            JSON.parse(rejectedSend.stderr).data.code,
+            "CAPACITY_EXCEEDED",
+          );
+
+          assert.equal(
+            (
+              await runSourceCliCommand({
+                args: ["list"],
+                cwd: hubDaemon.repoDir,
+                env: hubDaemon.env,
+              })
+            ).exitCode,
+            0,
+          );
+          assert.equal(
+            (
+              await runSourceCliCommand({
+                args: ["logs", sid1],
+                cwd: hubDaemon.repoDir,
+                env: hubDaemon.env,
+              })
+            ).exitCode,
+            0,
+          );
+          assert.equal(
+            (
+              await runSourceCliCommand({
+                args: ["quota"],
+                cwd: hubDaemon.repoDir,
+                env: hubDaemon.env,
+              })
+            ).exitCode,
+            0,
+          );
+          const docBlocked = await runSourceCliCommand({
+            args: ["doctor", "--no-refresh", "--json"],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(docBlocked.exitCode, 0);
+          const docData = parseStructuredData<{
+            readonly diagnostics: {
+              readonly storage: { readonly capacityBlocked: boolean };
+              readonly transcriptGapsCount: number;
+            };
+          }>(docBlocked.stdout).data.diagnostics;
+          assert.equal(docData.storage.capacityBlocked, true);
+          assert.ok(docData.transcriptGapsCount >= 1);
+
+          // Close works cleanly even under capacity block, AND outbox flushes cleanly to Hub once reachable!
+          proxy.setMode("normal");
+          await runSourceCliCommand({
+            args: ["close", sid1],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          await runSourceCliCommand({
+            args: ["close", d2.sessionId],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+
+          await waitFor(
+            async () => {
+              const r = await hubRead.api.v1.sessions[":sessionId"].$get({
+                param: { sessionId: d2.sessionId },
+              });
+              if (r.status !== 200) return undefined;
+              const s = (await r.json()) as HubSessionDetailResponse;
+              return s.session.lifecycle === "closed" &&
+                s.transcriptGapsCount >= 1
+                ? s
+                : undefined;
+            },
+            15_000,
+            "gap-degraded turn synced cleanly to Hub while locally capacity-blocked",
+          );
+
+          // 4. Restore capacity -> node resumes accepting turns!
+          hubFreeBytes.value = 50_000;
+          const resumedSend = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "normal-offline",
+            ],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(resumedSend.exitCode, 0, resumedSend.stderr);
+          const sid3 = parseStructuredData<{ readonly sessionId: string }>(
+            resumedSend.stdout,
+          ).data.sessionId;
+          await runSourceCliCommand({
+            args: ["close", sid3],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+        } finally {
+          await hubDaemon.close();
+        }
 
         // Also cover local_only mode capacity block, mid-turn gap degradation, and recovery.
-        const localFreeFile = path.join(tempDir, "local-free-bytes.txt");
-        writeFileSync(localFreeFile, "50000\n", "utf8");
-        await withIsolatedTestEnv(
-          t,
-          {
-            extraEnv: {
-              STAR_MIN_FREE_BYTES: "10000",
-              STAR_TEST_FREE_BYTES_FILE: localFreeFile,
-            },
-            fakeConfig: {
-              harnessVersion: "fake-local-cap-1.0.0",
-              authenticated: true,
-              models: [
-                {
-                  model: "acme/shared-model",
-                  provider: "acme",
-                  supportedEfforts: ["medium"],
-                  defaultEffort: "medium",
-                  enabled: true,
-                },
-              ],
-              turns: [
-                { matchPrompt: "ok", resultText: "local-ok" },
-                {
-                  matchPrompt: "local-mid-gap",
-                  waitForFileBeforeTurnStart: path.join(
-                    tempDir,
-                    "local-gate.flag",
-                  ),
-                  events: [
-                    {
-                      method: "item/event",
-                      event: {
-                        kind: "transcript_item",
-                        itemKind: "assistant_message",
-                        role: "final",
-                        contentText: "L".repeat(6000),
-                        completeness: "complete",
-                      },
-                    },
-                  ],
-                  resultText: "R".repeat(6000),
-                },
-              ],
-            },
+        const localFreeBytes = { value: 50_000 };
+        const localGateFile = path.join(tempDir, "local-gate.flag");
+        const localDaemon = await startInProcessCapacityDaemon({
+          label: "local",
+          freeBytesRef: localFreeBytes,
+          acpConfig: {
+            harnessVersion: "0.8.8",
+            authenticated: true,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["medium"],
+                defaultEffort: "medium",
+                enabled: true,
+              },
+            ],
+            turns: [
+              { matchPrompt: "ok", resultText: "local-ok" },
+              {
+                matchPrompt: "local-mid-gap",
+                waitForFileBeforeTurnStart: localGateFile,
+                emitResultAsDelta: false,
+                updates: [
+                  {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "msg_local_gap",
+                    content: { type: "text", text: "L".repeat(6000) },
+                  },
+                ],
+                resultText: "R".repeat(6000),
+              },
+            ],
           },
-          async (localCtx) => {
-            const invLocal = await runSourceCliCommand({
-              args: [
-                "invoke",
-                "--harness",
-                "fake",
-                "--model",
-                "acme/shared-model",
-                "--workspace",
-                "inherit",
-                "-p",
-                "local-mid-gap",
-                "--detach",
-              ],
-              cwd: localCtx.repoDir,
-              env: localCtx.env,
-            });
-            assert.equal(invLocal.exitCode, 0, invLocal.stderr);
-            const localData = parseStructuredData<{
-              readonly sessionId: string;
-              readonly turnId: string;
-            }>(invLocal.stdout).data;
+        });
+        try {
+          const invLocal = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "local-mid-gap",
+              "--detach",
+            ],
+            cwd: localDaemon.repoDir,
+            env: localDaemon.env,
+          });
+          assert.equal(invLocal.exitCode, 0, invLocal.stderr);
+          const localData = parseStructuredData<{
+            readonly sessionId: string;
+            readonly turnId: string;
+          }>(invLocal.stdout).data;
 
-            writeFileSync(localFreeFile, "100\n", "utf8");
-            writeFileSync(
-              path.join(tempDir, "local-gate.flag"),
-              "go\n",
-              "utf8",
-            );
-            const waitedLocal = await runSourceCliCommand({
-              args: ["wait", "--all", localData.turnId],
-              cwd: localCtx.repoDir,
-              env: localCtx.env,
-            });
-            assert.equal(waitedLocal.exitCode, 0);
-            const waitedTurns = parseStructuredData<{
-              readonly turns: readonly {
-                readonly status: string;
-                readonly hasTranscriptGap: boolean;
-              }[];
-            }>(waitedLocal.stdout).data.turns;
-            assert.equal(waitedTurns[0]?.status, "completed");
-            assert.equal(waitedTurns[0]?.hasTranscriptGap, true);
+          localFreeBytes.value = 100;
+          writeFileSync(localGateFile, "go\n", "utf8");
+          const waitedLocal = await runSourceCliCommand({
+            args: ["wait", "--all", localData.turnId],
+            cwd: localDaemon.repoDir,
+            env: localDaemon.env,
+          });
+          assert.equal(waitedLocal.exitCode, 0);
+          const waitedTurns = parseStructuredData<{
+            readonly turns: readonly {
+              readonly status: string;
+              readonly hasTranscriptGap: boolean;
+            }[];
+          }>(waitedLocal.stdout).data.turns;
+          assert.equal(waitedTurns[0]?.status, "completed");
+          assert.equal(waitedTurns[0]?.hasTranscriptGap, true);
 
-            const rejectedLocal = await runSourceCliCommand({
-              args: ["send", localData.sessionId, "-p", "ok"],
-              cwd: localCtx.repoDir,
-              env: localCtx.env,
-            });
-            assert.equal(rejectedLocal.exitCode, 1);
-            assert.equal(
-              JSON.parse(rejectedLocal.stderr).data.code,
-              "CAPACITY_EXCEEDED",
-            );
+          const rejectedLocal = await runSourceCliCommand({
+            args: ["send", localData.sessionId, "-p", "ok"],
+            cwd: localDaemon.repoDir,
+            env: localDaemon.env,
+          });
+          assert.equal(rejectedLocal.exitCode, 1);
+          assert.equal(
+            JSON.parse(rejectedLocal.stderr).data.code,
+            "CAPACITY_EXCEEDED",
+          );
 
-            writeFileSync(localFreeFile, "50000\n", "utf8");
-            const resumedLocal = await runSourceCliCommand({
-              args: ["send", localData.sessionId, "-p", "ok"],
-              cwd: localCtx.repoDir,
-              env: localCtx.env,
-            });
-            assert.equal(resumedLocal.exitCode, 0, resumedLocal.stderr);
-            await runSourceCliCommand({
-              args: ["close", localData.sessionId],
-              cwd: localCtx.repoDir,
-              env: localCtx.env,
-            });
-          },
-        );
+          localFreeBytes.value = 50_000;
+          const resumedLocal = await runSourceCliCommand({
+            args: ["send", localData.sessionId, "-p", "ok"],
+            cwd: localDaemon.repoDir,
+            env: localDaemon.env,
+          });
+          assert.equal(resumedLocal.exitCode, 0, resumedLocal.stderr);
+          await runSourceCliCommand({
+            args: ["close", localData.sessionId],
+            cwd: localDaemon.repoDir,
+            env: localDaemon.env,
+          });
+        } finally {
+          await localDaemon.close();
+        }
         // Also verify real SQLITE_FULL triggers -> settleTurn with hasTranscriptGap=true -> sync to real Hub ->
         // drop triggers -> flushDeferredGapsIfSpaceAvailable -> sync deferred gaps to real Hub with ZERO 409 conflict.
         const sqlFullDir = path.join(tempDir, "sqlite-full-hub-sync");
+        const sqlFullBinDir = path.join(sqlFullDir, "bin");
         mkdirSync(sqlFullDir, { recursive: true });
         const sqlFullDbPath = path.join(sqlFullDir, "star.db");
         const sqlFullGate = path.join(sqlFullDir, "go.flag");
-        const sqlFullCfg = path.join(sqlFullDir, "fake.json");
+        const sqlFullCfg = path.join(sqlFullDir, "acp.json");
+        installFakeAcpBinaries({
+          binDir: sqlFullBinDir,
+          configPath: sqlFullCfg,
+        });
+        const sqlSanitizedPath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          sqlFullDir,
+        );
+        const sqlFullPath = [
+          sqlFullBinDir,
+          ...(sqlSanitizedPath ? [sqlSanitizedPath] : []),
+        ].join(path.delimiter);
         writeFileSync(
           sqlFullCfg,
           JSON.stringify({
-            harnessVersion: "fake-full-hub-1.0.0",
+            harnessVersion: "0.8.8",
             authenticated: true,
             models: [
               {
@@ -2403,15 +2510,14 @@ rl.on("line", (line) => {
               {
                 matchPrompt: "full-hub-gap",
                 waitForFileBeforeTurnStart: sqlFullGate,
-                events: [
+                emitResultAsDelta: false,
+                updates: [
                   {
-                    method: "item/event",
-                    event: {
-                      kind: "transcript_item",
-                      itemKind: "assistant_message",
-                      role: "final",
-                      contentText: "degraded-under-sqlite-full",
-                      completeness: "complete",
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "msg_sql_full",
+                    content: {
+                      type: "text",
+                      text: "degraded-under-sqlite-full",
                     },
                   },
                 ],
@@ -2432,19 +2538,20 @@ rl.on("line", (line) => {
           storage: fullStorage,
           daemonEnv: {
             ...process.env,
+            PATH: sqlFullPath,
+            MINIMAX_DATA_DIR: path.join(sqlFullDir, "minimax-data"),
             STAR_DISABLE_AGY_QUOTA: "1",
             STAR_HUB_URL: hub.baseUrl,
             STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
             STAR_HUB_SYNC_INTERVAL_MS: "100",
-            STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
-            STAR_TEST_FAKE_HARNESS_CONFIG: sqlFullCfg,
+            STAR_FAKE_ACP_CONFIG: sqlFullCfg,
           },
           dbInitMs: 1,
         });
         const hubReadFull = makeHubReadClient(hub.baseUrl, READ_TOKEN_A);
         try {
           const invFull = await fullCoordinator.invoke({
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: sqlFullDir,

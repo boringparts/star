@@ -5,7 +5,6 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import {
-  fakeHarnessBinPath,
   packageRoot,
   runSourceCliCommand,
   withIsolatedTestEnv,
@@ -54,7 +53,7 @@ function assertContainsNoCostOrQuota(serialized: string): void {
 
 void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", () => {
   void it(
-    "exposes contract discovery, --json normalization, and keeps 'fake' out of --help",
+    "exposes contract discovery, --json normalization, and keeps internal jargon out of --help",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
@@ -72,8 +71,10 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           env: envCtx.env,
         });
         assert.equal(rootHelp.exitCode, 0);
-        assert.equal(rootHelp.stdout.toLowerCase().includes("fake"), false);
-        for (const cmd of [
+        const helpLeakPattern =
+          /(v3 envelope|v3 jsonl|local sse|process-group|nativepayload|sqlite|outbox|fake|star_test)/iu;
+        assert.equal(helpLeakPattern.test(rootHelp.stdout), false);
+        const subcommands = [
           "models",
           "create",
           "send",
@@ -84,13 +85,25 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           "list",
           "logs",
           "close",
-          "kill",
           "gc",
           "quota",
           "doctor",
-        ]) {
+        ] as const;
+        for (const cmd of subcommands) {
           assert.ok(rootHelp.stdout.includes(cmd), `Missing ${cmd} in --help`);
+          const subHelp = await runSourceCliCommand({
+            args: [cmd, "--help"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(subHelp.exitCode, 0);
+          assert.equal(
+            helpLeakPattern.test(subHelp.stdout),
+            false,
+            `Unexpected internal jargon in star ${cmd} --help:\n${subHelp.stdout}`,
+          );
         }
+        assert.ok(rootHelp.stdout.includes("kill"));
 
         const invokeHelp = await runSourceCliCommand({
           args: ["invoke", "--help"],
@@ -155,7 +168,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -179,6 +192,11 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
             {
               matchPrompt: "greet-acme",
               resultText: "Line 1 from acme\nLine 2 from acme",
+              usage: {
+                inputTokens: 10,
+                outputTokens: 5,
+                totalTokens: 15,
+              },
             },
             {
               matchPrompt: "detached-globex",
@@ -188,7 +206,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
             {
               matchPrompt: "fail-rate-limit",
               failTurn: {
-                code: "rate_limited",
+                rpcCode: 429,
                 message: "429 Too Many Requests",
                 nativeContextRecoverable: false,
               },
@@ -215,7 +233,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         }>(modelsRes.stdout);
         assert.equal(modelsEnv.data.archiveMode, "local_only");
         const fakeModels = modelsEnv.data.models.filter(
-          (m) => m.harness === "fake",
+          (m) => m.harness === "mcode",
         );
         assert.equal(fakeModels.length, 2);
         assert.deepStrictEqual(
@@ -239,7 +257,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--effort",
@@ -275,7 +293,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "globex/shared-model",
             "--effort",
@@ -295,7 +313,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -322,7 +340,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "globex/shared-model",
             "--workspace",
@@ -500,11 +518,8 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         assert.equal(ledgerRes.status, 200);
         const ledger = await ledgerRes.json();
         assert.equal(ledger.items.length, 1);
-        assert.equal(ledger.items[0]?.harnessVersion, "fake-1.0.0");
-        assert.equal(
-          ledger.items[0]?.cost?.source,
-          "harness_reported_estimate",
-        );
+        assert.equal(ledger.items[0]?.harnessVersion, "0.8.8");
+        assert.equal(ledger.items[0]?.tokens?.inputTokens, 10);
       });
     },
   );
@@ -519,7 +534,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -566,7 +581,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -593,7 +608,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
             args: [
               "invoke",
               "--harness",
-              "fake",
+              "mcode",
               "--model",
               "acme/shared-model",
               "--workspace",
@@ -638,7 +653,6 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         {
           extraEnv: {
             PATH: emptyBin,
-            STAR_TEST_FAKE_HARNESS: "nonexistent-fake-cmd",
           },
         },
         async (envCtx) => {
@@ -661,13 +675,13 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
             "not_found",
           );
           assert.equal(
-            harnesses.find((h) => h.harness === "fake")?.status,
+            harnesses.find((h) => h.harness === "mcode")?.status,
             "not_found",
           );
         },
       );
 
-      // spawn_failed via crashing binary on PATH and crashing fake script
+      // spawn_failed via crashing codex binary on PATH and crashing ACP startup
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         const badBinDir = path.join(envCtx.rootDir, "bad-bin");
         mkdirSync(badBinDir, { recursive: true });
@@ -676,15 +690,15 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         chmodSync(badCodex, 0o755);
 
         envCtx.writeFakeConfig({
-          exitBeforeInitialize: 2,
+          harnessVersion: "0.8.8",
+          versionExitCode: 2,
+          versionStderr: "binary crashed",
         });
 
-        // Restart daemon with bad PATH so daemon itself sees badBinDir.
         await envCtx.stopDaemonGracefully();
         const customEnv = {
           ...envCtx.env,
-          PATH: `${badBinDir}:${process.env.PATH ?? ""}`,
-          STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
+          PATH: `${badBinDir}:${envCtx.env.PATH ?? ""}`,
         };
         const spawnFailDoc = await runSourceCliCommand({
           args: ["doctor", "--json"],
@@ -705,18 +719,17 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           "spawn_failed",
         );
         assert.equal(
-          harnesses.find((h) => h.harness === "fake")?.status,
+          harnesses.find((h) => h.harness === "mcode")?.status,
           "spawn_failed",
         );
 
-        // auth_failed when fake harness reports authentication error over protocol.
+        // auth_failed when ACP harness reports authentication error over protocol.
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: false,
-          authError: "401 Unauthorized: login expired",
         });
         const authFailDoc = await runSourceCliCommand({
-          args: ["doctor", "--json"],
+          args: ["doctor", "--refresh", "--json"],
           cwd: envCtx.repoDir,
           env: customEnv,
         });
@@ -730,7 +743,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           };
         }>(authFailDoc.stdout).data.diagnostics.harnesses;
         assert.equal(
-          authHarnesses.find((h) => h.harness === "fake")?.status,
+          authHarnesses.find((h) => h.harness === "mcode")?.status,
           "auth_failed",
         );
       });
@@ -756,7 +769,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
               args: [
                 "invoke",
                 "--harness",
-                "fake",
+                "mcode",
                 "--model",
                 "acme/shared-model",
                 "--workspace",
@@ -819,7 +832,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -843,7 +856,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -951,7 +964,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
             args: [
               "invoke",
               "--harness",
-              "fake",
+              "mcode",
               "--model",
               "acme/shared-model",
               "--workspace",
@@ -993,7 +1006,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -1028,7 +1041,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1060,7 +1073,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
             args: [
               "invoke",
               "--harness",
-              "fake",
+              "mcode",
               "--model",
               "acme/shared-model",
               "--workspace",
@@ -1101,7 +1114,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
               args: [
                 "invoke",
                 "--harness",
-                "fake",
+                "mcode",
                 "--model",
                 "acme/shared-model",
                 "--workspace",
@@ -1158,33 +1171,25 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
     await withIsolatedTestEnv(
       t,
       {
+        installAgy: true,
         fakeConfig: {
-          harnessVersion: "fake-quota-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
-          supportsQuota: true,
           quotaDelayMs: 1200,
-          quotaSnapshot: {
-            authError: "401 expired oauth token",
-            rateLimitError: "429 acme rate limit",
-            windows: [
-              {
-                scope: "provider",
-                provider: "acme",
-                windowKey: "5h",
-                windowDurationMins: 300,
-                usedPercent: 100,
-                remainingPercent: 0,
-                limited: true,
-                resetsAt: "2026-12-14T00:00:00.000Z",
-              },
-              {
-                scope: "unknown",
-                windowKey: "daily",
-                remainingPercent: 45,
-                limited: false,
-              },
-            ],
-          },
+          quotaWindows: [
+            {
+              scope: "pool",
+              pool: "gemini",
+              windowKey: "5h",
+              remainingPercent: 0,
+              resetsAt: "2026-12-14T00:00:00.000Z",
+            },
+            {
+              scope: "unknown",
+              windowKey: "daily",
+              remainingPercent: 45,
+            },
+          ],
           models: [
             {
               model: "acme/shared-model",
@@ -1195,6 +1200,10 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
             },
           ],
           turns: [
+            {
+              matchPrompt: "trigger-429-quota",
+              failTurn: { rpcCode: 429, message: "429 acme rate limit" },
+            },
             { matchPrompt: "ok", resultText: "dispatched-even-with-429" },
           ],
         },
@@ -1206,7 +1215,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1225,9 +1234,43 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           created.stdout,
         ).data.sessionId;
 
-        // 2. Refresh quota explicitly and inspect both JSON and text outputs.
-        const quotaJsonRes = await runSourceCliCommand({
+        // 2. Refresh quota explicitly for agy windows, trigger a 429 rate-limit snapshot on mcode, and inspect JSON/text outputs.
+        const quotaRefreshRes = await runSourceCliCommand({
           args: ["quota", "--refresh", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(quotaRefreshRes.exitCode, 0, quotaRefreshRes.stderr);
+
+        const rateLimitRes = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "trigger-429-quota",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(rateLimitRes.exitCode, 1);
+        const rateLimitSid = (
+          JSON.parse(rateLimitRes.stderr) as {
+            readonly data: { readonly sessionId: string };
+          }
+        ).data.sessionId;
+        await runSourceCliCommand({
+          args: ["close", rateLimitSid],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+
+        const quotaJsonRes = await runSourceCliCommand({
+          args: ["quota", "--json"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -1247,19 +1290,20 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
             }[];
           }[];
         }>(quotaJsonRes.stdout);
-        const fakeSnap = quotaPayload.data.snapshots.find(
-          (s) => s.harness === "fake",
+        const agySnap = quotaPayload.data.snapshots.find(
+          (s) => s.harness === "agy",
         );
-        assert.ok(
-          fakeSnap !== undefined,
-          "expected fake harness quota snapshot",
+        assert.ok(agySnap !== undefined, "expected agy harness quota snapshot");
+        assert.equal(agySnap.windows.length, 2);
+        assert.equal(agySnap.windows[0]?.pool, "gemini");
+        assert.equal(agySnap.windows[0]?.limited, true);
+        assert.equal(agySnap.windows[1]?.provider, undefined);
+        assert.equal(agySnap.windows[1]?.pool, undefined);
+
+        const mcodeSnap = quotaPayload.data.snapshots.find(
+          (s) => s.harness === "mcode",
         );
-        assert.equal(fakeSnap.authError, "401 expired oauth token");
-        assert.equal(fakeSnap.rateLimitError, "429 acme rate limit");
-        assert.equal(fakeSnap.windows.length, 2);
-        assert.equal(fakeSnap.windows[0]?.provider, "acme");
-        assert.equal(fakeSnap.windows[1]?.provider, undefined);
-        assert.equal(fakeSnap.windows[1]?.pool, undefined);
+        assert.equal(mcodeSnap?.rateLimitError, "429 acme rate limit");
 
         const quotaTextRes = await runSourceCliCommand({
           args: ["quota", "--output", "text"],
@@ -1267,13 +1311,12 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           env: envCtx.env,
         });
         assert.equal(quotaTextRes.exitCode, 0, quotaTextRes.stderr);
-        assert.ok(quotaTextRes.stdout.includes("401 expired oauth token"));
         assert.ok(quotaTextRes.stdout.includes("429 acme rate limit"));
-        assert.ok(quotaTextRes.stdout.includes("acme"));
+        assert.ok(quotaTextRes.stdout.includes("gemini"));
 
         // 3. Shut down daemon and restart with an invalid STAR_HUB_URL.
         // Pre-existing local_only session first `send` must STILL succeed (archive freeze fix)
-        // AND never block due to exhausted/401/429 quota snapshots.
+        // AND never block due to exhausted/429 quota snapshots.
         await envCtx.stopDaemonGracefully();
         const badHubEnv = {
           ...envCtx.env,
@@ -1337,4 +1380,255 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
       },
     );
   });
+
+  void it(
+    "reports target_diverged milestones in logs and surfaces observedTarget/targetDivergence in JSON and --output text",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(
+        t,
+        {
+          fakeConfig: {
+            harnessVersion: "0.8.8",
+            authenticated: true,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["low", "high"],
+                defaultEffort: "high",
+                enabled: true,
+              },
+            ],
+            turns: [
+              {
+                matchPrompt: "diverge-ok",
+                observedTarget: {
+                  provider: "fallback-acme",
+                  model: "acme/fallback-model",
+                  effort: "low",
+                },
+                resultText: "served-after-diverge",
+              },
+              {
+                matchPrompt: "diverge-fail",
+                observedTarget: {
+                  provider: "fallback-acme",
+                  model: "acme/fallback-model",
+                  effort: "low",
+                },
+                failTurn: {
+                  rpcCode: -32603,
+                  message: "failed after divergence",
+                },
+              },
+            ],
+          },
+        },
+        async (envCtx) => {
+          // 1. Foreground invoke --output text prints ObservedTarget + prominent divergence warning.
+          const invokeTextRes = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--effort",
+              "high",
+              "--workspace",
+              "inherit",
+              "-p",
+              "diverge-ok",
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(invokeTextRes.exitCode, 0, invokeTextRes.stderr);
+          assert.ok(invokeTextRes.stdout.includes("ObservedTarget:"));
+          assert.ok(invokeTextRes.stdout.includes("WARNING: Target diverged"));
+          assert.ok(invokeTextRes.stdout.includes("acme/fallback-model"));
+          const textSidMatch = /Session:\s+(\S+)/u.exec(invokeTextRes.stdout);
+          const textSid = textSidMatch?.[1];
+          assert.ok(textSid !== undefined);
+
+          // 2. Structured JSON on invoke, logs, wait, and status exposes targetDivergence & target_diverged milestone.
+          const invokeJsonRes = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--effort",
+              "high",
+              "--workspace",
+              "inherit",
+              "-p",
+              "diverge-ok",
+              "--json",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(invokeJsonRes.exitCode, 0, invokeJsonRes.stderr);
+          const invData = parseStructuredData<{
+            readonly sessionId: string;
+            readonly turnId: string;
+            readonly observedTarget?: {
+              readonly provider?: string;
+              readonly model?: string;
+              readonly effort?: string;
+            };
+            readonly targetDivergence?: {
+              readonly requested: {
+                readonly model: string;
+                readonly effort?: string;
+              };
+              readonly observed: {
+                readonly provider?: string;
+                readonly model?: string;
+                readonly effort?: string;
+              };
+              readonly reason?: string;
+            };
+          }>(invokeJsonRes.stdout).data;
+          assert.equal(invData.observedTarget?.model, "acme/fallback-model");
+          assert.equal(
+            invData.targetDivergence?.requested.model,
+            "acme/shared-model",
+          );
+          assert.equal(
+            invData.targetDivergence?.observed.model,
+            "acme/fallback-model",
+          );
+          assert.equal(invData.targetDivergence?.observed.effort, "low");
+
+          const logsJsonRes = await runSourceCliCommand({
+            args: ["logs", invData.sessionId, "--tail", "30", "--json"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(logsJsonRes.exitCode, 0, logsJsonRes.stderr);
+          const milestoneKinds = logsJsonRes.stdout
+            .trim()
+            .split(/\r?\n/u)
+            .filter(Boolean)
+            .map(
+              (line) =>
+                JSON.parse(line) as {
+                  readonly kind: string;
+                  readonly data?: { readonly kind?: string };
+                },
+            )
+            .filter((item) => item.kind === "record")
+            .map((item) => item.data?.kind);
+          assert.ok(
+            milestoneKinds.includes("target_diverged"),
+            `Expected target_diverged milestone, got ${JSON.stringify(milestoneKinds)}`,
+          );
+
+          const waitJsonRes = await runSourceCliCommand({
+            args: ["wait", invData.turnId, "--json"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(waitJsonRes.exitCode, 0, waitJsonRes.stderr);
+          const waitData = parseStructuredData<{
+            readonly turns: readonly {
+              readonly targetDivergence?: {
+                readonly observed: { readonly model?: string };
+              };
+            }[];
+          }>(waitJsonRes.stdout).data;
+          assert.equal(
+            waitData.turns[0]?.targetDivergence?.observed.model,
+            "acme/fallback-model",
+          );
+
+          const waitTextRes = await runSourceCliCommand({
+            args: ["wait", invData.turnId, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(waitTextRes.exitCode, 0, waitTextRes.stderr);
+          assert.ok(waitTextRes.stdout.includes("WARNING: Target diverged"));
+
+          const statusSessionText = await runSourceCliCommand({
+            args: ["status", invData.sessionId, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(statusSessionText.exitCode, 0, statusSessionText.stderr);
+          assert.ok(statusSessionText.stdout.includes("ObservedTarget:"));
+          assert.ok(
+            statusSessionText.stdout.includes("WARNING: Target diverged"),
+          );
+
+          const statusTurnJson = await runSourceCliCommand({
+            args: ["status", invData.turnId, "--json"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(statusTurnJson.exitCode, 0, statusTurnJson.stderr);
+          const turnData = parseStructuredData<{
+            readonly turn: {
+              readonly targetDivergence?: {
+                readonly observed: { readonly model?: string };
+              };
+            };
+          }>(statusTurnJson.stdout).data;
+          assert.equal(
+            turnData.turn.targetDivergence?.observed.model,
+            "acme/fallback-model",
+          );
+
+          // 3. Failed turn after divergence also surfaces targetDivergence in failure JSON and text.
+          const sendFailText = await runSourceCliCommand({
+            args: [
+              "send",
+              invData.sessionId,
+              "-p",
+              "diverge-fail",
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(sendFailText.exitCode, 1);
+          assert.ok(sendFailText.stderr.includes("WARNING: Target diverged"));
+
+          const sendFailJson = await runSourceCliCommand({
+            args: ["send", invData.sessionId, "-p", "diverge-fail", "--json"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(sendFailJson.exitCode, 1);
+          const failPayload = JSON.parse(sendFailJson.stderr) as {
+            readonly data: {
+              readonly targetDivergence?: {
+                readonly observed: { readonly model?: string };
+              };
+            };
+          };
+          assert.equal(
+            failPayload.data.targetDivergence?.observed.model,
+            "acme/fallback-model",
+          );
+
+          for (const sid of [textSid, invData.sessionId]) {
+            const closeRes = await runSourceCliCommand({
+              args: ["close", sid],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+          }
+        },
+      );
+    },
+  );
 });

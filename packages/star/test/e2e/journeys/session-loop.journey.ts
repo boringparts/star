@@ -11,6 +11,8 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { buildIsolatedPathWithoutHarnesses } from "../../support/codex-test-env.ts";
+import { installFakeAcpBinaries } from "../../support/fake-acp-harness.ts";
 import type { CliJourney, CliJourneyContext } from "../journey.ts";
 
 type JourneyState = {
@@ -74,32 +76,30 @@ const journey: CliJourney = {
     }
     const sockDir = mkdtempSync(path.join(tmpdir(), "se2e-"));
     const socketPath = path.join(sockDir, "d.sock");
+    const binDir = path.join(context.workDir, "bin");
     const fakeConfigPath = path.join(context.workDir, "fake-config.json");
-    const fakeHarnessBin = path.join(
-      context.packageRoot,
-      "test",
-      "support",
-      "fake-harness-bin.ts",
-    );
+
+    installFakeAcpBinaries({
+      binDir,
+      configPath: fakeConfigPath,
+      installMcode: true,
+      installAgy: true,
+    });
 
     writeFileSync(
       fakeConfigPath,
       JSON.stringify(
         {
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
-          supportsQuota: true,
-          quotaSnapshot: {
-            windows: [
-              {
-                scope: "provider",
-                provider: "acme",
-                windowKey: "5h",
-                remainingPercent: 75,
-                limited: false,
-              },
-            ],
-          },
+          quotaWindows: [
+            {
+              scope: "pool",
+              pool: "gemini",
+              windowKey: "5h",
+              remainingPercent: 75,
+            },
+          ],
           models: [
             {
               model: "acme/shared-model",
@@ -139,16 +139,27 @@ const journey: CliJourney = {
       "utf8",
     );
 
+    const sanitizedPath = buildIsolatedPathWithoutHarnesses(
+      process.env.PATH,
+      new Set(["codex", "opencode", "agy", "mcode"]),
+      context.workDir,
+    );
+    const isolatedPath = [
+      binDir,
+      ...(sanitizedPath ? [sanitizedPath] : []),
+    ].join(path.delimiter);
+
     states.set(context.workDir, {
       sockDir,
       daemonPid: undefined,
       env: {
+        PATH: isolatedPath,
         HOME: homeDir,
         CODEX_HOME: codexHome,
         MINIMAX_DATA_DIR: path.join(path.dirname(codexHome), "minimax-data"),
         STAR_AGY_APP_DATA_DIR: "agy-app",
         STAR_AGY_GEMINI_DIR: ".agy-gem",
-        STAR_DISABLE_AGY_QUOTA: "1",
+        STAR_DISABLE_AGY_QUOTA: "0",
         STAR_CODEX_DISABLE_FEATURES: JSON.stringify([
           "daemon_auto_start",
           "in_app_updates",
@@ -165,8 +176,7 @@ const journey: CliJourney = {
         STAR_STATE_DIR: stateDir,
         STAR_SOCKET_PATH: socketPath,
         STAR_NODE_NAME: "e2e-node",
-        STAR_TEST_FAKE_HARNESS: fakeHarnessBin,
-        STAR_TEST_FAKE_HARNESS_CONFIG: fakeConfigPath,
+        STAR_FAKE_ACP_CONFIG: fakeConfigPath,
       },
     });
   },
@@ -212,7 +222,7 @@ const journey: CliJourney = {
       args: [
         "invoke",
         "--harness",
-        "fake",
+        "mcode",
         "--model",
         "acme/shared-model",
         "--effort",
@@ -249,7 +259,7 @@ const journey: CliJourney = {
       args: [
         "invoke",
         "--harness",
-        "fake",
+        "mcode",
         "--model",
         "globex/shared-model",
         "--workspace",
@@ -387,7 +397,7 @@ const journey: CliJourney = {
       args: [
         "create",
         "--harness",
-        "fake",
+        "mcode",
         "--model",
         "acme/shared-model",
         "--workspace",
@@ -481,10 +491,9 @@ const journey: CliJourney = {
         };
       }
     ).data;
-    const fakeQuota = quotaJson.snapshots.find((s) => s.harness === "fake");
-    assert.ok(fakeQuota !== undefined);
-    assert.equal(fakeQuota.windows[0]?.provider, "acme");
-    assert.equal(fakeQuota.windows[0]?.remainingPercent, 75);
+    const agyQuota = quotaJson.snapshots.find((s) => s.harness === "agy");
+    assert.ok(agyQuota !== undefined);
+    assert.equal(agyQuota.windows[0]?.remainingPercent, 75);
 
     const quotaTextRes = await exec({
       name: "quota-text",
@@ -493,7 +502,7 @@ const journey: CliJourney = {
     });
     assert.equal(quotaTextRes.exitCode, 0, quotaTextRes.stderr);
     assert.equal(quotaTextRes.stderr, "");
-    assert.ok(quotaTextRes.stdout.includes("acme"));
+    assert.ok(quotaTextRes.stdout.includes("gemini"));
     assert.ok(quotaTextRes.stdout.includes("75%"));
   },
 

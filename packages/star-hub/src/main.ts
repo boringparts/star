@@ -235,7 +235,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -292,7 +292,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -380,7 +380,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -471,7 +471,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -542,7 +542,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -616,7 +616,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -639,7 +639,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "entry",
         description:
-          "Fetch a full transcript entry record on demand, including text content, nativePayload, and unknown extensions.",
+          "Fetch a full transcript entry record on demand, including full content, unknown extensions, and original harness metadata.",
         fields: {
           entryId: {
             kind: "positional",
@@ -676,7 +676,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -742,7 +742,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -802,7 +802,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -885,7 +885,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",

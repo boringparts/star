@@ -1,4 +1,5 @@
 export * from "./identifiers.ts";
+export * from "./sha256.ts";
 export * from "./target.ts";
 export * from "./catalog.ts";
 export * from "./workspace.ts";

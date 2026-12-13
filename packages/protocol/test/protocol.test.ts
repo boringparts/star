@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readdirSync } from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   agentSessionSchema,
   buildSafeAttachmentExportPath,
+  canonicalJsonEqual,
+  canonicalSha256,
+  canonicalizeValue,
   canDispatchTurn,
   closeRequestSchema,
   createSessionRequestSchema,
@@ -47,6 +53,7 @@ import {
   type AgentSessionSummaryStatus,
   type TurnStatus,
 } from "@star/protocol";
+import { protocolBuildManifest } from "@star/protocol/manifest";
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -337,7 +344,7 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(diag.workerPool.hits, 1);
 
     const invoke = invokeRequestSchema.parse({
-      harness: "fake",
+      harness: "codex",
       model: "provider-a/model",
       workspace: "inherit",
       cwd: "/tmp/repo",
@@ -1022,5 +1029,71 @@ void describe("@star/protocol domain contracts", () => {
       (exportRec as Record<string, unknown>).vendorUnknownField,
       "kept",
     );
+  });
+
+  void it("supports target_diverged milestones, targetDivergence turn metadata, canonical JSON hashing, and manifest completeness", () => {
+    const milestone = milestoneEventSchema.parse({
+      milestoneId: "mil_div_1",
+      sessionId: "ses_1",
+      sequence: 4,
+      turnId: "trn_1",
+      kind: "target_diverged",
+      observedAt: "2026-04-01T00:00:00.000Z",
+      summary: "Harness ran model-b instead of requested model-a.",
+    });
+    assert.equal(milestone.kind, "target_diverged");
+
+    const parsedTurn = turnSchema.parse({
+      turnId: "trn_1",
+      sessionId: "ses_1",
+      turnSeq: 1,
+      status: "completed",
+      requestedTarget: {
+        harness: "codex",
+        model: "model-a",
+        effort: "high",
+      },
+      effortSelection: "explicit",
+      observedTarget: {
+        provider: "openai",
+        model: "model-b",
+        effort: "low",
+      },
+      targetDivergence: {
+        requested: {
+          harness: "codex",
+          model: "model-a",
+          effort: "high",
+        },
+        observed: {
+          provider: "openai",
+          model: "model-b",
+          effort: "low",
+        },
+        reason: "model_and_effort_changed",
+      },
+      hasTranscriptGap: false,
+      startedAt: "2026-04-01T00:00:00.000Z",
+    });
+    assert.equal(parsedTurn.targetDivergence?.observed.model, "model-b");
+
+    const objA = JSON.parse(
+      '{"b":1,"a":2,"__proto__":{"polluted":true},"nested":{"z":9,"y":8,"constructor":"skip"}}',
+    ) as unknown;
+    const objB = { nested: { y: 8, z: 9 }, a: 2, b: 1 };
+    assert.equal(canonicalJsonEqual(objA, objB), true);
+    assert.equal(canonicalSha256(objA), canonicalSha256(objB));
+    const canonA = canonicalizeValue(objA) as Record<string, unknown>;
+    assert.equal(Object.hasOwn(canonA, "__proto__"), false);
+
+    const srcDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../src",
+    );
+    const actualModules = readdirSync(srcDir)
+      .filter((name) => name.endsWith(".ts"))
+      .map((name) => name.replace(/\.ts$/u, ""))
+      .sort();
+    assert.deepEqual([...protocolBuildManifest.modules].sort(), actualModules);
   });
 });

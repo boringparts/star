@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,7 +9,11 @@ import { buildSafeAttachmentExportPath } from "@star/protocol";
 
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
-import { fakeHarnessBinPath } from "../support/test-harness.ts";
+import {
+  buildIsolatedPathWithoutHarnesses,
+  sanitizeIsolatedBaseEnv,
+} from "../support/codex-test-env.ts";
+import { installFakeAcpBinaries } from "../support/fake-acp-harness.ts";
 
 function makeWorkspace(dir: string): {
   readonly mode: "inherit";
@@ -44,22 +48,21 @@ function makeWorkspace(dir: string): {
 void describe("Capacity protection and mid-turn transcript gap degradation", () => {
   void it("rejects new turns below threshold without SQLite writes, allows read/close/sync, and auto-recovers when space returns", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-cap-unit-"));
-    const freeBytesFile = path.join(dir, "free-bytes.txt");
-    writeFileSync(freeBytesFile, "50000\n", "utf8");
+    let availableFreeBytes = 50_000;
 
     const storage = new StarStorage({
       dbPath: path.join(dir, "star.db"),
       stateDir: dir,
       nodeId: "node-cap-1",
       minFreeDiskBytes: 10_000,
-      testFreeBytesFile: freeBytesFile,
+      getAvailableDiskBytes: () => availableFreeBytes,
     });
 
     try {
       const openSession = storage.acceptInvoke({
         sessionId: "ses_cap_hub",
         requestHash: "req_cap_1",
-        requestedTarget: { harness: "fake", model: "acme/shared-model" },
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
         effortSelection: "harness_default",
         workspace: makeWorkspace(dir),
         prompt: "initial turn",
@@ -76,7 +79,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       });
 
       // Drop simulated free bytes below 10_000 threshold.
-      writeFileSync(freeBytesFile, "4000\n", "utf8");
+      availableFreeBytes = 4000;
       const statsBlocked = storage.getStorageAndOutboxStats();
       assert.equal(statsBlocked.storage.capacityBlocked, true);
       assert.equal(statsBlocked.storage.availableDiskBytes, 4000);
@@ -84,7 +87,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       const rejectedInvoke = storage.acceptInvoke({
         sessionId: "ses_cap_blocked",
         requestHash: "req_cap_blocked",
-        requestedTarget: { harness: "fake", model: "acme/shared-model" },
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
         effortSelection: "harness_default",
         workspace: makeWorkspace(dir),
         prompt: "should reject",
@@ -112,7 +115,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       assert.ok(pendingBatch !== undefined && pendingBatch.sentRows.length > 0);
 
       // Restore capacity -> new sends accepted immediately.
-      writeFileSync(freeBytesFile, "50000\n", "utf8");
+      availableFreeBytes = 50_000;
       const recoveredSend = storage.acceptSend({
         sessionId: "ses_cap_hub",
         requestHash: "req_send_ok",
@@ -136,14 +139,17 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
 
   void it("degrades mid-turn transcript writes into missing_gap when capacity exhausts in-flight without failing completed turn or tool calls", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-cap-inflight-"));
-    const freeBytesFile = path.join(dir, "free-bytes.txt");
+    const binDir = path.join(dir, "bin");
+    const homeDir = path.join(dir, "home");
+    mkdirSync(homeDir, { recursive: true });
+    let availableFreeBytes = 50_000;
     const gateFile = path.join(dir, "continue-turn.flag");
     const fakeCfgPath = path.join(dir, "fake.json");
-    writeFileSync(freeBytesFile, "50000\n", "utf8");
+    installFakeAcpBinaries({ binDir, configPath: fakeCfgPath });
     writeFileSync(
       fakeCfgPath,
       JSON.stringify({
-        harnessVersion: "fake-1.0.0",
+        harnessVersion: "0.8.8",
         authenticated: true,
         models: [
           {
@@ -158,29 +164,25 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
           {
             matchPrompt: "inflight-exhaust",
             waitForFileBeforeTurnStart: gateFile,
-            events: [
+            updates: [
               {
-                method: "tool/event",
-                event: {
-                  kind: "tool_call",
-                  toolCallId: "tc_big",
-                  toolName: "shell",
-                  status: "completed",
-                  completeness: "complete",
-                  outputText: "large-tool-output-".repeat(500),
-                },
+                sessionUpdate: "tool_call",
+                toolCallId: "tc_big",
+                name: "shell",
+                kind: "execute",
+                status: "completed",
+                rawOutput: "large-tool-output-".repeat(500),
               },
               {
-                method: "item/event",
-                event: {
-                  kind: "transcript_item",
-                  itemKind: "assistant_message",
-                  role: "final",
-                  contentText: "large-assistant-output-".repeat(500),
-                  completeness: "complete",
+                sessionUpdate: "agent_message_chunk",
+                messageId: "msg_big",
+                content: {
+                  type: "text",
+                  text: "large-assistant-output-".repeat(500),
                 },
               },
             ],
+            emitResultAsDelta: false,
             resultText: "final-result-body-".repeat(500),
           },
         ],
@@ -188,28 +190,34 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       "utf8",
     );
 
+    const sanitizedPath = buildIsolatedPathWithoutHarnesses(
+      process.env.PATH,
+      new Set(["codex", "opencode", "agy", "mcode"]),
+      dir,
+    );
     const storage = new StarStorage({
       dbPath: path.join(dir, "star.db"),
       stateDir: dir,
       nodeId: "node-inflight-cap",
       minFreeDiskBytes: 10_000,
-      testFreeBytesFile: freeBytesFile,
+      getAvailableDiskBytes: () => availableFreeBytes,
     });
     const coordinator = new DaemonCoordinator({
       storage,
-      daemonEnv: {
-        ...process.env,
-        STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
-        STAR_TEST_FAKE_HARNESS_CONFIG: fakeCfgPath,
+      daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+        HOME: homeDir,
+        PATH: [binDir, ...(sanitizedPath ? [sanitizedPath] : [])].join(
+          path.delimiter,
+        ),
+        STAR_FAKE_ACP_CONFIG: fakeCfgPath,
         STAR_MIN_FREE_BYTES: "10000",
-        STAR_TEST_FREE_BYTES_FILE: freeBytesFile,
-      },
+      }),
       dbInitMs: 1,
     });
 
     try {
       const invoked = await coordinator.invoke({
-        harness: "fake",
+        harness: "mcode",
         model: "acme/shared-model",
         workspace: "inherit",
         cwd: dir,
@@ -221,7 +229,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       }
 
       // Simulate disk exhausting AFTER turn acceptance while turn is running!
-      writeFileSync(freeBytesFile, "500\n", "utf8");
+      availableFreeBytes = 500;
       writeFileSync(gateFile, "go\n", "utf8");
 
       const waited = await coordinator.waitForTurns({
@@ -266,7 +274,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
 
       // While still blocked, new invoke returns 507 CAPACITY_EXCEEDED.
       const rejected = await coordinator.invoke({
-        harness: "fake",
+        harness: "mcode",
         model: "acme/shared-model",
         workspace: "inherit",
         cwd: dir,
@@ -288,9 +296,9 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       );
       assert.equal(closed.ok, true);
 
-      writeFileSync(freeBytesFile, "50000\n", "utf8");
+      availableFreeBytes = 50_000;
       const reopened = await coordinator.invoke({
-        harness: "fake",
+        harness: "mcode",
         model: "acme/shared-model",
         workspace: "inherit",
         cwd: dir,
@@ -316,13 +324,17 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
 
   void it("degrades cleanly on real SQLITE_FULL triggers across in-flight writes and settleTurn, and flushes deferred gaps and settlements on recovery", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-sqlite-full-"));
+    const binDir = path.join(dir, "bin");
+    const homeDir = path.join(dir, "home");
+    mkdirSync(homeDir, { recursive: true });
     const dbPath = path.join(dir, "star.db");
     const gateFile = path.join(dir, "go.flag");
     const fakeCfgPath = path.join(dir, "fake.json");
+    installFakeAcpBinaries({ binDir, configPath: fakeCfgPath });
     writeFileSync(
       fakeCfgPath,
       JSON.stringify({
-        harnessVersion: "fake-full-1.0.0",
+        harnessVersion: "0.9.0",
         authenticated: true,
         models: [
           {
@@ -337,39 +349,26 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
           {
             matchPrompt: "trigger-sqlite-full",
             waitForFileBeforeTurnStart: gateFile,
-            events: [
+            updates: [
               {
-                method: "tool/event",
-                event: {
-                  kind: "tool_call",
-                  toolCallId: "tc_full_1",
-                  toolName: "shell",
-                  status: "completed",
-                  completeness: "complete",
-                  outputText: "tool-output-should-degrade",
-                },
+                sessionUpdate: "tool_call",
+                toolCallId: "tc_full_1",
+                name: "shell",
+                kind: "execute",
+                status: "completed",
+                rawOutput: "tool-output-should-degrade",
               },
               {
-                method: "item/event",
-                event: {
-                  kind: "transcript_item",
-                  itemKind: "assistant_message",
-                  role: "final",
-                  contentText: "assistant-output-should-degrade",
-                  completeness: "complete",
-                },
-              },
-              {
-                method: "turn/usage",
-                event: {
-                  kind: "usage",
-                  provider: "acme",
-                  model: "acme/shared-model",
-                  observedAt: "2026-12-13T00:00:00.000Z",
-                  tokens: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+                sessionUpdate: "agent_message_chunk",
+                messageId: "msg_full",
+                content: {
+                  type: "text",
+                  text: "assistant-output-should-degrade",
                 },
               },
             ],
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            emitResultAsDelta: false,
             resultText: "final-result-should-degrade",
           },
         ],
@@ -377,6 +376,11 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       "utf8",
     );
 
+    const sanitizedFullPath = buildIsolatedPathWithoutHarnesses(
+      process.env.PATH,
+      new Set(["codex", "opencode", "agy", "mcode"]),
+      dir,
+    );
     const storage = new StarStorage({
       dbPath,
       stateDir: dir,
@@ -385,12 +389,13 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
     });
     const coordinator = new DaemonCoordinator({
       storage,
-      daemonEnv: {
-        ...process.env,
-        STAR_DISABLE_AGY_QUOTA: "1",
-        STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
-        STAR_TEST_FAKE_HARNESS_CONFIG: fakeCfgPath,
-      },
+      daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+        HOME: homeDir,
+        PATH: [binDir, ...(sanitizedFullPath ? [sanitizedFullPath] : [])].join(
+          path.delimiter,
+        ),
+        STAR_FAKE_ACP_CONFIG: fakeCfgPath,
+      }),
       dbInitMs: 1,
     });
 
@@ -439,7 +444,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
     try {
       // Case 1: Triggers block all transcript/tool/usage/milestone writes during turn + result blob on settle.
       const inv1 = await coordinator.invoke({
-        harness: "fake",
+        harness: "mcode",
         model: "acme/shared-model",
         workspace: "inherit",
         cwd: dir,
@@ -488,7 +493,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       // Case 2: Even UPDATE turns throws SQLITE_FULL at settleTurn -> deferred settlement still resolves waiter & flushes on recovery.
       rmSync(gateFile, { force: true });
       const inv2 = await coordinator.invoke({
-        harness: "fake",
+        harness: "mcode",
         model: "acme/shared-model",
         workspace: "inherit",
         cwd: dir,
@@ -540,7 +545,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       const inv = storage.acceptInvoke({
         sessionId: "ses_inv_single",
         requestHash: "req_inv_single",
-        requestedTarget: { harness: "fake", model: "acme/shared-model" },
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
         effortSelection: "harness_default",
         workspace: makeWorkspace(dir),
         prompt: "hello",
@@ -569,7 +574,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
         sessionId: "ses_inv_single",
         turnId: inv.turn.turnId,
         source: "harness",
-        harness: "fake",
+        harness: "mcode",
         kind: "attachment",
         role: "standalone",
         completeness: "complete",

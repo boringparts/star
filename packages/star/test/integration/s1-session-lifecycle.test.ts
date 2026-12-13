@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import {
-  fakeHarnessBinPath,
+  packageRoot,
   runSourceCliCommand,
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
@@ -80,7 +80,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           },
         ];
         ctx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           sessionsFile,
           emitHistoryReplayOnResume: true,
@@ -89,27 +89,16 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             {
               matchPromptIncludes: "turn1-prep",
               appendHistoryToResult: true,
-              events: [
+              updates: [
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "gap",
-                    role: "gap",
-                    completeness: "missing_gap",
-                    summary: "Simulated harmless gap inside completed turn 1",
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "gap_t1",
+                  _meta: {
+                    transcriptGap: true,
+                    gapSummary:
+                      "Simulated harmless gap inside completed turn 1",
                   },
-                },
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "msg_t1",
-                    role: "final",
-                    contentText: "TURN1_ASSISTANT_REPLY",
-                    completeness: "complete",
-                  },
+                  content: { type: "text", text: "" },
                 },
               ],
               resultText: "TURN1_ASSISTANT_REPLY",
@@ -117,27 +106,6 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             {
               matchPromptIncludes: "turn2-replay-filter",
               appendHistoryToResult: true,
-              emitReplayEvents: [
-                {
-                  itemKind: "assistant_message",
-                  role: "final",
-                  nativeItemId: "msg_t1",
-                  contentText: "TURN1_ASSISTANT_REPLY",
-                },
-              ],
-              events: [
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "msg_t2",
-                    role: "final",
-                    contentText: "TURN2_FRESH_REPLY",
-                    completeness: "complete",
-                  },
-                },
-              ],
               resultText: "TURN2_FRESH_REPLY",
             },
           ],
@@ -148,7 +116,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -173,7 +141,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -196,7 +164,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -256,7 +224,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -307,7 +275,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
 
         // 5. Catalog drift before Turn 1: only other provider `globex/shared-model` remains -> rejects pre-acceptance!
         ctx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           sessionsFile,
           models: [baseModels[1]!],
@@ -348,7 +316,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
 
         // 6. Recover catalog -> retry SAME requestId succeeds!
         ctx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           sessionsFile,
           emitHistoryReplayOnResume: true,
@@ -357,27 +325,16 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             {
               matchPromptIncludes: "turn1-prep",
               appendHistoryToResult: true,
-              events: [
+              updates: [
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "gap",
-                    role: "gap",
-                    completeness: "missing_gap",
-                    summary: "Simulated harmless gap inside completed turn 1",
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "gap_t1",
+                  _meta: {
+                    transcriptGap: true,
+                    gapSummary:
+                      "Simulated harmless gap inside completed turn 1",
                   },
-                },
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "msg_t1",
-                    role: "final",
-                    contentText: "TURN1_ASSISTANT_REPLY",
-                    completeness: "complete",
-                  },
+                  content: { type: "text", text: "" },
                 },
               ],
               resultText: "TURN1_ASSISTANT_REPLY",
@@ -385,27 +342,6 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             {
               matchPromptIncludes: "turn2-replay-filter",
               appendHistoryToResult: true,
-              emitReplayEvents: [
-                {
-                  itemKind: "assistant_message",
-                  role: "final",
-                  nativeItemId: "msg_t1",
-                  contentText: "TURN1_ASSISTANT_REPLY",
-                },
-              ],
-              events: [
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "msg_t2",
-                    role: "final",
-                    contentText: "TURN2_FRESH_REPLY",
-                    completeness: "complete",
-                  },
-                },
-              ],
               resultText: "TURN2_FRESH_REPLY",
             },
           ],
@@ -528,7 +464,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -567,7 +503,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--effort",
@@ -597,7 +533,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         writeFileSync(effortPrep, "keep-me\n", "utf8");
 
         ctx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           sessionsFile,
           emitHistoryReplayOnResume: true,
@@ -654,7 +590,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
 
         // Restore supportedEfforts -> same requestId now succeeds!
         ctx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           sessionsFile,
           emitHistoryReplayOnResume: true,
@@ -704,7 +640,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         const anyGate = path.join(ctx.rootDir, "any-gate.txt");
         const hangStartedFile = path.join(ctx.rootDir, "hang-started.txt");
         ctx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -719,7 +655,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             {
               matchPrompt: "unrec-fail",
               failTurn: {
-                code: "harness_error",
+                rpcCode: -32002,
                 message: "Fatal Turn 1 context failure",
                 nativeContextRecoverable: false,
               },
@@ -727,7 +663,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             {
               matchPrompt: "temp-fail",
               failTurn: {
-                code: "rate_limited",
+                rpcCode: 429,
                 message: "Transient 429",
                 nativeContextRecoverable: true,
               },
@@ -758,16 +694,11 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
               matchPrompt: "stopping-delay",
               hangUntilInterrupt: true,
               interruptDelayMs: 180,
-              events: [
+              updates: [
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    role: "delta",
-                    contentText: "PARTIAL_BEFORE_INTERRUPT ",
-                    completeness: "unknown",
-                  },
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "msg_partial_int",
+                  content: { type: "text", text: "PARTIAL_BEFORE_INTERRUPT " },
                 },
               ],
             },
@@ -779,7 +710,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -824,7 +755,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -871,7 +802,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -978,7 +909,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -998,16 +929,10 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           [
             "--conditions=source",
             "--experimental-strip-types",
-            path.join(
-              path.dirname(fakeHarnessBinPath),
-              "..",
-              "..",
-              "src",
-              "cli.ts",
-            ),
+            path.join(packageRoot, "src", "cli.ts"),
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1037,7 +962,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1075,7 +1000,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1169,7 +1094,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1288,7 +1213,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             args: [
               "create",
               "--harness",
-              "fake",
+              "mcode",
               "--model",
               "acme/shared-model",
               "--workspace",
@@ -1361,7 +1286,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1413,7 +1338,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (ctx) => {
         ctx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -1445,7 +1370,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1523,16 +1448,10 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           [
             "--conditions=source",
             "--experimental-strip-types",
-            path.join(
-              path.dirname(fakeHarnessBinPath),
-              "..",
-              "..",
-              "src",
-              "cli.ts",
-            ),
+            path.join(packageRoot, "src", "cli.ts"),
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1581,7 +1500,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1644,7 +1563,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             args: [
               "create",
               "--harness",
-              "fake",
+              "mcode",
               "--model",
               "acme/shared-model",
               "--workspace",
@@ -1810,7 +1729,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1869,7 +1788,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1899,7 +1818,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1918,7 +1837,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1982,7 +1901,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "create",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -2004,7 +1923,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",

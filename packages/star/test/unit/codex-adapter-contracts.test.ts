@@ -356,7 +356,7 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
       });
       const coordinator = new DaemonCoordinator({
         storage,
-        daemonEnv: { ...env, STAR_TRACE: "1", STAR_TEST_FAKE_HARNESS: "" },
+        daemonEnv: { ...env, STAR_TRACE: "1" },
         dbInitMs: 1,
       });
       try {
@@ -666,7 +666,7 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
       });
       const coordinator = new DaemonCoordinator({
         storage,
-        daemonEnv: { ...env, STAR_TEST_FAKE_HARNESS: "" },
+        daemonEnv: { ...env },
         dbInitMs: 1,
       });
 

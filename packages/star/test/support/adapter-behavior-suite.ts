@@ -25,7 +25,7 @@ export type AdapterBehaviorTarget = {
 };
 
 /**
- * Reusable minimal adapter behavior contract suite shared between S1 (`fake-harness`)
+ * Reusable minimal adapter behavior contract suite shared across S1 ACP fixtures
  * and S2 real harnesses (`codex`, `opencode`, `mcode`). Exercises health/catalog probe,
  * explicit target + default effort dispatch, workspace write + transcript + usage,
  * turn interruption, pool reuse, and clean process teardown.

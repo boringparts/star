@@ -6,7 +6,8 @@ ENV PATH="/pnpm:/pnpm/bin:${PATH}"
 ENV TURBO_TELEMETRY_DISABLED=1
 COPY --from=pnpm-bin /opt/pnpm /opt/pnpm
 RUN ln -s /opt/pnpm/pnpm /usr/local/bin/pnpm \
-  && mkdir -p /pnpm/store/v11
+  && mkdir -p /pnpm/store/v11 \
+  && test "$(pnpm store path)" = "/pnpm/store/v11"
 
 FROM pnpm-base AS pruner
 WORKDIR /repo
@@ -55,8 +56,5 @@ COPY --from=builder --chown=root:root /app/deploy/ ./
 
 USER 1001:1001
 EXPOSE 4310
-
-HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=10 \
-  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || '4310') + '/healthz').then(async (r) => { if (!r.ok) process.exit(1); const j = await r.json(); process.exit(j?.status === 'ok' ? 0 : 1); }).catch(() => process.exit(1))"]
 
 CMD ["node", "dist/server.js"]

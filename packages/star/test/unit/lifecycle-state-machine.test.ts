@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,8 +20,11 @@ import {
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import { prepareWorkspace } from "../../src/worktree/manager.ts";
-import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
-import { fakeHarnessBinPath } from "../support/test-harness.ts";
+import {
+  buildIsolatedPathWithoutHarnesses,
+  sanitizeIsolatedBaseEnv,
+} from "../support/codex-test-env.ts";
+import { installFakeAcpBinaries } from "../support/fake-acp-harness.ts";
 
 function initGitRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
@@ -60,7 +64,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         sessionId: storage.allocateSessionId(),
         requestId: "req-create-1",
         requestHash: "create-hash-1",
-        requestedTarget: { harness: "fake", model: "acme/m1" },
+        requestedTarget: { harness: "mcode", model: "acme/m1" },
         effortSelection: "harness_default",
         workspace: {
           mode: "inherit",
@@ -82,7 +86,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         sessionId: storage.allocateSessionId(),
         requestId: "req-create-1",
         requestHash: "create-hash-1",
-        requestedTarget: { harness: "fake", model: "acme/m1" },
+        requestedTarget: { harness: "mcode", model: "acme/m1" },
         effortSelection: "harness_default",
         workspace: {
           mode: "inherit",
@@ -133,7 +137,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         sessionId: created.session.sessionId,
         turnId: send1.turn.turnId,
         source: "harness",
-        harness: "fake",
+        harness: "mcode",
         kind: "gap",
         role: "gap",
         completeness: "missing_gap",
@@ -143,7 +147,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         turnId: send1.turn.turnId,
         status: "completed",
         observedTarget: {
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           nativeSessionId: "native_ses_1",
         },
         resultText: "Turn 1 done",
@@ -176,7 +180,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
       const failedSes = storage.acceptCreate({
         sessionId: storage.allocateSessionId(),
         requestHash: "create-fail-ses",
-        requestedTarget: { harness: "fake", model: "acme/m1" },
+        requestedTarget: { harness: "mcode", model: "acme/m1" },
         effortSelection: "harness_default",
         workspace: {
           mode: "inherit",
@@ -255,17 +259,28 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
       try {
         const repoDir = path.join(rootDir, "repo");
         const stateDir = path.join(rootDir, "state");
+        const binDir = path.join(rootDir, "bin");
         const worktreesDir = path.join(rootDir, "worktrees");
         const cfgPath = path.join(rootDir, "fake.json");
         initGitRepo(repoDir);
         mkdirSync(stateDir, { recursive: true });
         mkdirSync(worktreesDir, { recursive: true });
+        installFakeAcpBinaries({ binDir, configPath: cfgPath });
+        const sanitizedPath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          rootDir,
+        );
+        const isolatedPath = [
+          binDir,
+          ...(sanitizedPath ? [sanitizedPath] : []),
+        ].join(path.delimiter);
 
         const writeFakeCfg = (cfg: unknown) => {
           writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
         };
         writeFakeCfg({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -303,11 +318,11 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
           storage,
           daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
             HOME: stateDir,
+            PATH: isolatedPath,
             MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
             STAR_STATE_DIR: stateDir,
             STAR_WORKTREES_DIR: worktreesDir,
-            STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
-            STAR_TEST_FAKE_HARNESS_CONFIG: cfgPath,
+            STAR_FAKE_ACP_CONFIG: cfgPath,
           }),
           dbInitMs: 1,
         });
@@ -315,7 +330,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         try {
           // 1. Create worktree session with acme/shared-model effort=high
           const c1 = await coordinator.createSession({
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             effort: "high",
             workspace: "worktree",
@@ -330,7 +345,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
 
           // Catalog changes: acme/shared-model disappears, only globex/shared-model remains -> first send MUST reject (422) and keep `created` + worktree!
           writeFakeCfg({
-            harnessVersion: "fake-1.0.0",
+            harnessVersion: "0.8.8",
             authenticated: true,
             models: [
               {
@@ -359,7 +374,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
 
           // Catalog recovers with acme/shared-model -> SAME requestId succeeds!
           writeFakeCfg({
-            harnessVersion: "fake-1.0.0",
+            harnessVersion: "0.8.8",
             authenticated: true,
             models: [
               {
@@ -412,7 +427,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
 
           // 2. Active turn that ignores interrupt -> close --force escalates to kill process group -> marks `aborted` and cleans worktree
           const invHang = await coordinator.invoke({
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "worktree",
             cwd: repoDir,
@@ -433,7 +448,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
 
           // 3. `unknown` turn with no worker PID cannot be confirmed stopped -> close --force MUST refuse (409) and keep worktree!
           const unknownCreated = await coordinator.createSession({
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "worktree",
             cwd: repoDir,
@@ -482,7 +497,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
             env: { PATH: process.env.PATH ?? "" },
           });
           const acq = await pool.acquireWorker({
-            harness: "fake",
+            harness: "mcode",
             sessionId: "ses_pool_ttl",
             turnId: "trn_pool_ttl",
             spawnWorker: async () => ({ client }),
@@ -526,7 +541,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         let spawnedClient: JsonRpcStdioClient | undefined;
 
         const acquirePromise = pool.acquireWorker({
-          harness: "fake",
+          harness: "mcode",
           sessionId: "ses_race",
           turnId: "trn_race",
           spawnWorker: async () => {
@@ -551,7 +566,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         await assert.rejects(
           () =>
             pool.acquireWorker({
-              harness: "fake",
+              harness: "mcode",
               sessionId: "ses_race_2",
               turnId: "trn_race_2",
               spawnWorker: async () => {
@@ -568,29 +583,62 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         assert.deepStrictEqual(pool.stats.managedProcesses, []);
         assert.equal(isPidAlive(childPid), false);
 
-        // 2. Full DaemonCoordinator race: shutdown() triggered while fake harness spawnWorker initialize is pending.
+        // 2. Full DaemonCoordinator race: shutdown() triggered while ACP spawnWorker initialize is pending.
         const repoDir = path.join(rootDir, "repo");
         const stateDir = path.join(rootDir, "state");
+        const binDir = path.join(rootDir, "bin-slow-init");
         const worktreesDir = path.join(rootDir, "worktrees");
         initGitRepo(repoDir);
         mkdirSync(stateDir, { recursive: true });
+        mkdirSync(binDir, { recursive: true });
         mkdirSync(worktreesDir, { recursive: true });
 
         const counterFile = path.join(rootDir, "init-count.txt");
         const spawnedPidFile = path.join(rootDir, "spawned-pid.txt");
         const initGateFile = path.join(rootDir, "init-gate.txt");
-        const slowInitScript = path.join(rootDir, "slow-init-harness.ts");
+        const slowInitBin = path.join(binDir, "mcode");
 
         writeFileSync(
-          slowInitScript,
-          `
+          slowInitBin,
+          `#!${process.execPath}
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+if (process.argv.includes("--version")) {
+  process.stdout.write("mcode 0.8.8\\n");
+  process.exit(0);
+}
+const modelCfg = [
+  {
+    id: "model",
+    category: "model",
+    name: "Model",
+    type: "select",
+    currentValue: "acme/m1",
+    options: [
+      {
+        value: "acme/m1",
+        name: "acme/m1",
+        _meta: { "minimax-code/model": { providerId: "acme", modelId: "acme/m1", thinking: { effortOptions: ["low"], defaultEffort: "low" } } },
+      },
+    ],
+  },
+];
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   const t = line.trim();
   if (!t) return;
   const req = JSON.parse(t);
+  const sendInit = () => {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mcode", version: "0.8.8" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+      },
+    }) + "\\n");
+  };
   if (req.method === "initialize") {
     const prev = existsSync(${JSON.stringify(counterFile)})
       ? Number(readFileSync(${JSON.stringify(counterFile)}, "utf8"))
@@ -602,34 +650,44 @@ rl.on("line", (line) => {
       const timer = setInterval(() => {
         if (existsSync(${JSON.stringify(initGateFile)})) {
           clearInterval(timer);
-          process.stdout.write(JSON.stringify({
-            jsonrpc: "2.0",
-            id: req.id,
-            result: {
-              harnessVersion: "slow-init-1.0",
-              authenticated: true,
-              models: [{ model: "acme/m1", provider: "acme", supportedEfforts: ["low"], defaultEffort: "low", enabled: true }],
-            },
-          }) + "\\n");
+          sendInit();
         }
       }, 15);
       return;
     }
+    sendInit();
+    return;
+  }
+  if (req.method === "session/new") {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: req.id,
-      result: {
-        harnessVersion: "slow-init-1.0",
-        authenticated: true,
-        models: [{ model: "acme/m1", provider: "acme", supportedEfforts: ["low"], defaultEffort: "low", enabled: true }],
-      },
+      result: { sessionId: "nat_slow_1", configOptions: modelCfg },
     }) + "\\n");
+    return;
+  }
+  if (req.method === "session/set_config_option") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { configOptions: modelCfg },
+    }) + "\\n");
+    return;
+  }
+  if (req.method === "session/close") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }) + "\\n");
   }
 });
 `,
           "utf8",
         );
+        chmodSync(slowInitBin, 0o755);
 
+        const slowSanitizedPath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          rootDir,
+        );
         const dbPath = path.join(stateDir, "star.sqlite");
         const storage = new StarStorage({
           dbPath,
@@ -640,16 +698,19 @@ rl.on("line", (line) => {
           storage,
           daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
             HOME: stateDir,
+            PATH: [
+              binDir,
+              ...(slowSanitizedPath ? [slowSanitizedPath] : []),
+            ].join(path.delimiter),
             MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
             STAR_STATE_DIR: stateDir,
             STAR_WORKTREES_DIR: worktreesDir,
-            STAR_TEST_FAKE_HARNESS: slowInitScript,
           }),
           dbInitMs: 1,
         });
 
         const created = await coordinator.createSession({
-          harness: "fake",
+          harness: "mcode",
           model: "acme/m1",
           workspace: "inherit",
           cwd: repoDir,
@@ -715,7 +776,7 @@ rl.on("line", (line) => {
         writeFileSync(
           cfgPath,
           JSON.stringify({
-            harnessVersion: "fake-1.0.0",
+            harnessVersion: "0.8.8",
             authenticated: true,
             models: [
               {
@@ -746,6 +807,13 @@ rl.on("line", (line) => {
           }
         }
 
+        const gcSanitizedPath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          rootDir,
+        );
+        const gcBinDir = path.join(rootDir, "bin-gc");
+        installFakeAcpBinaries({ binDir: gcBinDir, configPath: cfgPath });
         const storage = new StarStorage({
           dbPath: path.join(stateDir, "star.sqlite"),
           stateDir,
@@ -755,11 +823,14 @@ rl.on("line", (line) => {
           storage,
           daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
             HOME: stateDir,
+            PATH: [
+              gcBinDir,
+              ...(gcSanitizedPath ? [gcSanitizedPath] : []),
+            ].join(path.delimiter),
             MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
             STAR_STATE_DIR: stateDir,
             STAR_WORKTREES_DIR: worktreesDir,
-            STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
-            STAR_TEST_FAKE_HARNESS_CONFIG: cfgPath,
+            STAR_FAKE_ACP_CONFIG: cfgPath,
           }),
           dbInitMs: 1,
         });
@@ -767,7 +838,7 @@ rl.on("line", (line) => {
         try {
           // Prepare a closed session whose retained worktree races with concurrent close(..., { keepWorktree: true }) and runGc.
           const keepTarget = await coordinator.createSession({
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "worktree",
             cwd: repoDir,
@@ -793,7 +864,7 @@ rl.on("line", (line) => {
           const createPromises = [0, 10, 25, 45].map(async (delayMs) => {
             await new Promise((r) => setTimeout(r, delayMs));
             const res = await coordinator.createSession({
-              harness: "fake",
+              harness: "mcode",
               model: "acme/shared-model",
               workspace: "worktree",
               cwd: repoDir,
@@ -858,7 +929,7 @@ rl.on("line", (line) => {
         writeFileSync(
           cfgPath,
           JSON.stringify({
-            harnessVersion: "fake-1.0.0",
+            harnessVersion: "0.8.8",
             authenticated: true,
             models: [
               {
@@ -873,6 +944,13 @@ rl.on("line", (line) => {
           "utf8",
         );
 
+        const closeIdemSanitizedPath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          rootDir,
+        );
+        const closeBinDir = path.join(rootDir, "bin-close");
+        installFakeAcpBinaries({ binDir: closeBinDir, configPath: cfgPath });
         const storage = new StarStorage({
           dbPath: path.join(stateDir, "star.sqlite"),
           stateDir,
@@ -882,18 +960,21 @@ rl.on("line", (line) => {
           storage,
           daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
             HOME: stateDir,
+            PATH: [
+              closeBinDir,
+              ...(closeIdemSanitizedPath ? [closeIdemSanitizedPath] : []),
+            ].join(path.delimiter),
             MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
             STAR_STATE_DIR: stateDir,
             STAR_WORKTREES_DIR: worktreesDir,
-            STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
-            STAR_TEST_FAKE_HARNESS_CONFIG: cfgPath,
+            STAR_FAKE_ACP_CONFIG: cfgPath,
           }),
           dbInitMs: 1,
         });
 
         try {
           const created = await coordinator.createSession({
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "worktree",
             cwd: repoDir,

@@ -95,7 +95,7 @@ export function deriveAgentSessionSummary(
   return latestTurnStatus;
 }
 
-/** Determines whether a session can accept a new turn under spec §3 rules. */
+/** Determines whether an open session can accept a subsequent turn. */
 export function canDispatchTurn(options: {
   readonly lifecycle: AgentSessionLifecycle;
   readonly latestTurnStatus: TurnStatus | undefined;
@@ -139,6 +139,13 @@ export const turnErrorSchema = z.object({
 });
 export type TurnError = z.output<typeof turnErrorSchema>;
 
+export const targetDivergenceSchema = z.object({
+  requested: executionTargetSchema,
+  observed: observedTargetSchema,
+  reason: z.string().min(1).optional(),
+});
+export type TargetDivergence = z.output<typeof targetDivergenceSchema>;
+
 export const turnSchema = z.object({
   turnId: turnIdSchema,
   sessionId: sessionIdSchema,
@@ -147,6 +154,7 @@ export const turnSchema = z.object({
   requestedTarget: executionTargetSchema,
   effortSelection: effortSelectionSchema,
   observedTarget: observedTargetSchema.optional(),
+  targetDivergence: targetDivergenceSchema.optional(),
   promptText: z.string().optional(),
   resultText: z.string().optional(),
   error: turnErrorSchema.optional(),

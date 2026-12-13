@@ -11,6 +11,7 @@ import type {
   CreateSessionResponse,
   DaemonDiagnostics,
   DoctorResponse,
+  ExecutionTarget,
   GcRequest,
   GcResponse,
   HarnessHealth,
@@ -29,6 +30,7 @@ import type {
   SessionListQuery,
   SessionListResponse,
   SessionTranscriptResponse,
+  TargetDivergence,
   TranscriptAttachmentRef,
   TranscriptRecord,
   Turn,
@@ -43,7 +45,6 @@ import {
   createMcodeAdapter,
 } from "../adapters/acp-adapter.ts";
 import { CodexAdapter } from "../adapters/codex-adapter.ts";
-import { FakeHarnessAdapter } from "../adapters/fake-harness.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
 import { OpenCodeAdapter } from "../adapters/opencode-adapter.ts";
 import { probeSingleHarness } from "../adapters/probe.ts";
@@ -212,6 +213,55 @@ function summarizeTranscriptItem(item: {
   return `${item.itemKind} (${String(previewLen)} bytes, ${item.completeness})`;
 }
 
+function detectTargetDivergence(
+  requested: ExecutionTarget,
+  observed: ObservedTarget | undefined,
+): TargetDivergence | undefined {
+  if (observed === undefined) {
+    return undefined;
+  }
+  const modelDiverged =
+    observed.model !== undefined && observed.model !== requested.model;
+  const effortDiverged =
+    requested.effort !== undefined &&
+    observed.effort !== undefined &&
+    observed.effort !== requested.effort;
+  if (!modelDiverged && !effortDiverged) {
+    return undefined;
+  }
+  const reason =
+    modelDiverged && effortDiverged
+      ? "model_and_effort_changed"
+      : modelDiverged
+        ? "model_changed"
+        : "effort_changed";
+  return {
+    requested,
+    observed,
+    reason,
+  };
+}
+
+function formatTargetDivergenceSummary(divergence: TargetDivergence): string {
+  const reqEffort =
+    divergence.requested.effort !== undefined
+      ? ` (effort=${divergence.requested.effort})`
+      : "";
+  const obsProvider =
+    divergence.observed.provider !== undefined
+      ? `[${divergence.observed.provider}] `
+      : "";
+  const obsModel = divergence.observed.model ?? divergence.requested.model;
+  const obsEffort =
+    divergence.observed.effort !== undefined
+      ? ` (effort=${divergence.observed.effort})`
+      : "";
+  return `Harness diverged from requested target ${divergence.requested.model}${reqEffort}: observed ${obsProvider}${obsModel}${obsEffort}`.slice(
+    0,
+    490,
+  );
+}
+
 /**
  * Single-node daemon coordinator managing harness probing, worker pool lifecycle,
  * SQLite persistence, milestone pub/sub, and wait/interrupt coordination.
@@ -316,23 +366,6 @@ export class DaemonCoordinator {
         pool: this.#pool,
       }),
     );
-
-    const fakeSpec = options.daemonEnv.STAR_TEST_FAKE_HARNESS?.trim();
-    if (fakeSpec !== undefined && fakeSpec.length > 0) {
-      this.#adapters.set(
-        "fake",
-        new FakeHarnessAdapter({
-          scriptOrCommand: fakeSpec,
-          daemonEnv: options.daemonEnv,
-          pool: this.#pool,
-          onBackgroundQuotaSnapshot: (snapshot) => {
-            if (!this.#shuttingDown) {
-              this.#saveQuotaSnapshotSafely(snapshot);
-            }
-          },
-        }),
-      );
-    }
 
     const syncIntervalRaw = Number.parseInt(
       options.daemonEnv.STAR_HUB_SYNC_INTERVAL_MS ?? "",
@@ -493,6 +526,39 @@ export class DaemonCoordinator {
         throw error;
       }
     }
+  }
+
+  #recordAndEmitDivergence(
+    sessionId: string,
+    turnId: string,
+    divergence: TargetDivergence,
+    turnRuntime: {
+      latestDivergence: TargetDivergence | undefined;
+      lastReportedDivergenceKey: string | undefined;
+    },
+  ): void {
+    turnRuntime.latestDivergence = divergence;
+    const divergenceKey = [
+      divergence.reason ?? "",
+      divergence.observed.provider ?? "",
+      divergence.observed.model ?? "",
+      divergence.observed.effort ?? "",
+    ].join("|");
+    if (turnRuntime.lastReportedDivergenceKey === divergenceKey) {
+      return;
+    }
+    turnRuntime.lastReportedDivergenceKey = divergenceKey;
+    this.#recordTrace(
+      "target_divergence",
+      `requested=${divergence.requested.model}/${divergence.requested.effort ?? "default"} observed=${divergence.observed.model ?? "unset"}/${divergence.observed.effort ?? "unset"}`,
+    );
+    this.#appendMilestoneSafely({
+      sessionId,
+      turnId,
+      kind: "target_diverged",
+      observedAt: new Date().toISOString(),
+      summary: formatTargetDivergenceSummary(divergence),
+    });
   }
 
   #upsertToolCallSafely(
@@ -1685,11 +1751,15 @@ export class DaemonCoordinator {
     const toolStartedAt = new Map<string, number>();
     const turnRuntime: {
       observedTarget: ObservedTarget | undefined;
+      latestDivergence: TargetDivergence | undefined;
+      lastReportedDivergenceKey: string | undefined;
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
     } = {
       observedTarget: session.observedTarget,
+      latestDivergence: undefined,
+      lastReportedDivergenceKey: undefined,
       workerHarnessVersion: undefined,
       latestQuotaSnapshotId: undefined,
       hasTranscriptGap: false,
@@ -1762,11 +1832,34 @@ export class DaemonCoordinator {
       )
       .then(async (outcome) => {
         this.#pendingInterruptTurnIds.delete(turn.turnId);
+        const settledObserved =
+          outcome.observedTarget !== undefined
+            ? turnRuntime.observedTarget !== undefined
+              ? mergeObservedTarget(
+                  turnRuntime.observedTarget,
+                  outcome.observedTarget,
+                )
+              : outcome.observedTarget
+            : turnRuntime.observedTarget;
+        const finalDivergence =
+          detectTargetDivergence(turn.requestedTarget, settledObserved) ??
+          turnRuntime.latestDivergence;
+        if (finalDivergence !== undefined) {
+          this.#recordAndEmitDivergence(
+            session.sessionId,
+            turn.turnId,
+            finalDivergence,
+            turnRuntime,
+          );
+        }
         const settled = this.#storage.settleTurn({
           turnId: turn.turnId,
           status: outcome.status,
           ...(outcome.observedTarget !== undefined
             ? { observedTarget: outcome.observedTarget }
+            : {}),
+          ...(finalDivergence !== undefined
+            ? { targetDivergence: finalDivergence }
             : {}),
           ...(outcome.resultText !== undefined
             ? { resultText: outcome.resultText }
@@ -1825,6 +1918,8 @@ export class DaemonCoordinator {
     toolStartedAt: Map<string, number>,
     turnRuntime: {
       observedTarget: ObservedTarget | undefined;
+      latestDivergence: TargetDivergence | undefined;
+      lastReportedDivergenceKey: string | undefined;
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
@@ -1848,11 +1943,16 @@ export class DaemonCoordinator {
         turnRuntime.observedTarget,
         event.observedTarget,
       );
+      const divergence = detectTargetDivergence(
+        turn.requestedTarget,
+        turnRuntime.observedTarget,
+      );
       try {
         this.#storage.updateObservedTarget(
           session.sessionId,
           turn.turnId,
           event.observedTarget,
+          divergence,
         );
       } catch (error) {
         if (!isDiskFullError(error)) {
@@ -1863,17 +1963,12 @@ export class DaemonCoordinator {
         "observed_target",
         event.observedTarget.model ?? event.observedTarget.harnessVersion,
       );
-      const modelDiverged =
-        event.observedTarget.model !== undefined &&
-        event.observedTarget.model !== session.executionTarget.model;
-      const effortDiverged =
-        session.executionTarget.effort !== undefined &&
-        event.observedTarget.effort !== undefined &&
-        event.observedTarget.effort !== session.executionTarget.effort;
-      if (modelDiverged || effortDiverged) {
-        this.#recordTrace(
-          "target_divergence",
-          `requested=${session.executionTarget.model}/${session.executionTarget.effort ?? "default"} observed=${event.observedTarget.model ?? "unset"}/${event.observedTarget.effort ?? "unset"}`,
+      if (divergence !== undefined) {
+        this.#recordAndEmitDivergence(
+          session.sessionId,
+          turn.turnId,
+          divergence,
+          turnRuntime,
         );
       }
       return;
