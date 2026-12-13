@@ -12,6 +12,11 @@ import type {
   HubIngestBatchRequest,
   RawCatalog,
 } from "@star/protocol";
+import {
+  buildSafeAttachmentExportPath,
+  hubExportRecordSchema,
+  isSafeRelativeExportPath,
+} from "@star/protocol";
 import { hc } from "hono/client";
 
 import { createHubApp } from "../src/runtime.ts";
@@ -171,7 +176,74 @@ export async function verifyHubRpcCompileContracts(
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
 
+  // Positive compile-time checks for ticket 08 list & export endpoints.
+  const nodesRes = await client.api.v1.nodes.$get(
+    { query: { nodeId: "node-a", limit: "10" } },
+    { headers: makeAuthHeaders(READ_TOKEN) },
+  );
+  if (nodesRes.status === 200) {
+    const nodesBody = await nodesRes.json();
+    assert.ok(Array.isArray(nodesBody.items));
+    // @ts-expect-error nonExistentNodesProp does not exist on HubNodesResponse
+    const badNodesProp: unknown = nodesBody.nonExistentNodesProp;
+    assert.equal(badNodesProp, undefined);
+  }
+
+  const modelsRes = await client.api.v1.models.$get(
+    { query: { model: "vendor/same/id+v #1", provider: "star-one" } },
+    { headers: makeAuthHeaders(READ_TOKEN) },
+  );
+  if (modelsRes.status === 200) {
+    const modelsBody = await modelsRes.json();
+    assert.ok(Array.isArray(modelsBody.items));
+    // @ts-expect-error accountQuota must never be copied onto catalog models
+    const badModelQuota: unknown = modelsBody.items[0]?.quota;
+    assert.equal(badModelQuota, undefined);
+  }
+
+  const sessionsRes = await client.api.v1.sessions.$get(
+    { query: { summaryStatus: "idle", model: "vendor/same/id+v #1" } },
+    { headers: makeAuthHeaders(READ_TOKEN) },
+  );
+  if (sessionsRes.status === 200) {
+    const sessionsBody = await sessionsRes.json();
+    assert.ok(Array.isArray(sessionsBody.items));
+    // @ts-expect-error transcriptEntries must never appear on session list items
+    const badListEntries: unknown = sessionsBody.items[0]?.transcriptEntries;
+    assert.equal(badListEntries, undefined);
+  }
+
+  await client.api.v1.export.jsonl.$get(
+    { query: { nodeId: "node-a", from: "2026-12-13T00:00:00Z" } },
+    { headers: makeAuthHeaders(READ_TOKEN) },
+  );
+
   // Negative compile-time checks.
+  await client.api.v1.nodes.$get({
+    // @ts-expect-error misspelled query parameter on /api/v1/nodes
+    query: { node: "node-a" },
+  });
+
+  await client.api.v1.models.$get({
+    // @ts-expect-error misspelled query parameter on /api/v1/models
+    query: { modelName: "gpt-5" },
+  });
+
+  await client.api.v1.sessions.$get({
+    // @ts-expect-error invalid summaryStatus literal on /api/v1/sessions
+    query: { summaryStatus: "bogus_status" },
+  });
+
+  await client.api.v1.export.jsonl.$get({
+    // @ts-expect-error misspelled query parameter on /api/v1/export/jsonl
+    query: { startAt: "2026-12-13T00:00:00Z" },
+  });
+
+  // @ts-expect-error /api/v1/nodes exposes GET only, not POST
+  await client.api.v1.nodes.$post();
+
+  // @ts-expect-error /api/v1/export/jsonl exposes GET only, not POST
+  await client.api.v1.export.jsonl.$post();
   // @ts-expect-error missing required path parameter `sessionId`
   await client.api.v1.sessions[":sessionId"].$get({ param: {} });
 
@@ -2730,6 +2802,1603 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
       assert.equal(tamperedClosedRes.status, 409);
+    },
+  );
+
+  void it(
+    "serves paginated nodes, lossless multi-slash models, gap-aware derived sessions without bodies, and filtered streaming JSONL export",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startTempHubServer();
+      t.after(async () => {
+        await hub.close();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-13T08:00:00.000Z";
+      const t1 = "2026-12-13T08:01:00.000Z";
+      const t2 = "2026-12-13T08:02:00.000Z";
+      const t3 = "2026-12-13T08:03:00.000Z";
+      const t4 = "2026-12-13T08:04:00.000Z";
+      const t5 = "2026-12-13T08:05:00.000Z";
+
+      const multiSlashModel = "vendor/same/id+v #1";
+      const largeBody = "LARGE-BODY-SHOULD-NOT-APPEAR-IN-LIST-".repeat(250);
+      const largeBuf = Buffer.from(largeBody, "utf8");
+      const largeHash = sha256Hex(largeBuf);
+
+      const thoughtText = "Reasoning text for turn 1";
+      const thoughtBuf = Buffer.from(thoughtText, "utf8");
+      const thoughtHash = sha256Hex(thoughtBuf);
+
+      const attBytes = Buffer.from(
+        "ATTACHMENT-BYTES-\u0000\u00ff-08",
+        "binary",
+      );
+      const attHash = sha256Hex(attBytes);
+
+      // Auth check on new endpoints: missing -> 401, ingest token -> 403, invalid query -> 400.
+      for (const routePath of [
+        "/api/v1/nodes",
+        "/api/v1/models",
+        "/api/v1/sessions",
+        "/api/v1/export/jsonl",
+      ]) {
+        const unauth = await fetch(new URL(routePath, hub.baseUrl));
+        assert.equal(unauth.status, 401);
+        const wrongRole = await fetch(new URL(routePath, hub.baseUrl), {
+          headers: makeAuthHeaders(INGEST_TOKEN),
+        });
+        assert.equal(wrongRole.status, 403);
+      }
+
+      const badLimit = await fetch(
+        new URL("/api/v1/nodes?limit=0", hub.baseUrl),
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(badLimit.status, 400);
+
+      const badCursor = await fetch(
+        new URL("/api/v1/sessions?cursor=not-a-valid-cursor", hub.baseUrl),
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(badCursor.status, 400);
+
+      const badRange = await fetch(
+        new URL(
+          `/api/v1/export/jsonl?from=${encodeURIComponent(t3)}&to=${encodeURIComponent(t1)}`,
+          hub.baseUrl,
+        ),
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(badRange.status, 400);
+
+      // Ingest Node A (codex account-only quota + opencode single-provider quota & dual-provider models).
+      const batchA: HubIngestBatchRequest = {
+        nodeId: "node-alpha",
+        sentAt: t3,
+        blobs: [
+          {
+            blobHash: largeHash,
+            byteLength: largeBuf.byteLength,
+            encoding: "base64",
+            contentBase64: largeBuf.toString("base64"),
+          },
+          {
+            blobHash: thoughtHash,
+            byteLength: thoughtBuf.byteLength,
+            encoding: "base64",
+            contentBase64: thoughtBuf.toString("base64"),
+          },
+          {
+            blobHash: attHash,
+            byteLength: attBytes.byteLength,
+            encoding: "base64",
+            contentBase64: attBytes.toString("base64"),
+          },
+        ],
+        attachments: [
+          {
+            attachmentId: "att_export_1",
+            sessionId: "ses_alpha_1",
+            turnId: "trn_alpha_1",
+            delivery: "inline_bytes",
+            mediaType: "application/octet-stream",
+            originalName: "../dir/trace (v1).bin",
+            byteLength: attBytes.byteLength,
+            sha256: attHash,
+            blobHash: attHash,
+          },
+          {
+            attachmentId: "att_export_ext",
+            sessionId: "ses_alpha_1",
+            turnId: "trn_alpha_2",
+            delivery: "external_reference",
+            mediaType: "text/plain",
+            originalName: "remote.log",
+            externalUri: "https://127.0.0.1:9/must-not-fetch.log",
+          },
+        ],
+        sessions: [
+          {
+            factHash: sha256Hex("ses_alpha_1"),
+            session: {
+              sessionId: "ses_alpha_1",
+              nodeId: "node-alpha",
+              lifecycle: "open",
+              // Stale summaryStatus; Hub must derive "lost" from latest turn.
+              summaryStatus: "running",
+              executionTarget: {
+                harness: "opencode",
+                model: multiSlashModel,
+                effort: "high",
+              },
+              effortSelection: "explicit",
+              observedTarget: {
+                harnessVersion: "2.4.5",
+                provider: "star-one",
+                model: multiSlashModel,
+                effort: "high",
+                nativeSessionId: "oc_alpha_1",
+              },
+              workspace: {
+                mode: "worktree",
+                requestedCwd: "/repo",
+                effectiveCwd: "/wt/ses_alpha_1",
+                worktreePath: "/wt/ses_alpha_1",
+                baseCommit: "1111111",
+                headCommit: "2222222",
+                keepWorktree: true,
+                worktreeRetained: true,
+              },
+              archiveMode: "hub",
+              archiveHubUrl: hub.baseUrl,
+              nativeContextRecoverable: true,
+              turnCount: 2,
+              latestTurnId: "trn_alpha_2",
+              latestTurnStatus: "lost",
+              createdAt: t0,
+              updatedAt: t2,
+            },
+          },
+          {
+            factHash: sha256Hex("ses_alpha_2"),
+            session: {
+              sessionId: "ses_alpha_2",
+              nodeId: "node-alpha",
+              lifecycle: "open",
+              summaryStatus: "idle",
+              executionTarget: {
+                harness: "codex",
+                model: "gpt-5-codex",
+              },
+              effortSelection: "harness_default",
+              observedTarget: {
+                harnessVersion: "0.177.0",
+                model: "gpt-5-codex",
+                effort: "medium",
+                nativeSessionId: "thr_alpha_2",
+              },
+              workspace: {
+                mode: "inherit",
+                requestedCwd: "/repo",
+                effectiveCwd: "/repo",
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              archiveMode: "hub",
+              archiveHubUrl: hub.baseUrl,
+              nativeContextRecoverable: true,
+              turnCount: 1,
+              latestTurnId: "trn_alpha_3",
+              latestTurnStatus: "completed",
+              createdAt: t1,
+              updatedAt: t3,
+            },
+          },
+        ],
+        turns: [
+          {
+            factHash: sha256Hex("trn_alpha_1"),
+            turn: {
+              turnId: "trn_alpha_1",
+              sessionId: "ses_alpha_1",
+              turnSeq: 1,
+              status: "completed",
+              requestedTarget: {
+                harness: "opencode",
+                model: multiSlashModel,
+                effort: "high",
+              },
+              effortSelection: "explicit",
+              observedTarget: {
+                harnessVersion: "2.4.5",
+                provider: "star-one",
+                model: multiSlashModel,
+                effort: "high",
+                nativeSessionId: "oc_alpha_1",
+              },
+              promptText: largeBody,
+              resultText: largeBody,
+              hasTranscriptGap: false,
+              startedAt: t0,
+              endedAt: t1,
+            },
+          },
+          {
+            factHash: sha256Hex("trn_alpha_2"),
+            turn: {
+              turnId: "trn_alpha_2",
+              sessionId: "ses_alpha_1",
+              turnSeq: 2,
+              status: "lost",
+              requestedTarget: {
+                harness: "opencode",
+                model: multiSlashModel,
+                effort: "high",
+              },
+              effortSelection: "explicit",
+              error: {
+                code: "process_crashed",
+                message: "Worker crashed mid-turn",
+              },
+              hasTranscriptGap: true,
+              startedAt: t1,
+              endedAt: t2,
+            },
+          },
+          {
+            factHash: sha256Hex("trn_alpha_3"),
+            turn: {
+              turnId: "trn_alpha_3",
+              sessionId: "ses_alpha_2",
+              turnSeq: 1,
+              status: "completed",
+              requestedTarget: {
+                harness: "codex",
+                model: "gpt-5-codex",
+              },
+              effortSelection: "harness_default",
+              observedTarget: {
+                harnessVersion: "0.177.0",
+                model: "gpt-5-codex",
+                effort: "medium",
+              },
+              promptText: "Run codex task",
+              resultText: "Codex done",
+              hasTranscriptGap: false,
+              startedAt: t1,
+              endedAt: t3,
+            },
+          },
+        ],
+        toolCalls: [
+          {
+            factHash: sha256Hex("tc_a_p"),
+            toolCall: {
+              toolCallId: "tc_a_p",
+              sessionId: "ses_alpha_1",
+              turnId: "trn_alpha_1",
+              toolName: "run_code",
+              status: "completed",
+              startedAt: t0,
+              endedAt: t1,
+              durationMs: 80,
+              completeness: "complete",
+            },
+          },
+          {
+            factHash: sha256Hex("tc_a_c"),
+            toolCall: {
+              toolCallId: "tc_a_c",
+              sessionId: "ses_alpha_1",
+              turnId: "trn_alpha_1",
+              parentToolCallId: "tc_a_p",
+              toolName: "tools.read",
+              status: "completed",
+              startedAt: t0,
+              endedAt: t1,
+              durationMs: 20,
+              completeness: "truncated_by_harness",
+            },
+          },
+        ],
+        transcriptEntries: [
+          {
+            factHash: sha256Hex("ent_a_1"),
+            entry: {
+              entryId: "ent_a_1",
+              sessionId: "ses_alpha_1",
+              sequence: 1,
+              turnId: "trn_alpha_1",
+              observedAt: t0,
+              source: "harness",
+              harness: "opencode",
+              harnessVersion: "2.4.5",
+              kind: "thought",
+              role: "standalone",
+              contentBlobHash: thoughtHash,
+              byteLength: thoughtBuf.byteLength,
+              completeness: "complete",
+              nativePayload: { phase: "reasoning" },
+              customTag: "alpha-1",
+            },
+          },
+          {
+            factHash: sha256Hex("ent_a_2"),
+            entry: {
+              entryId: "ent_a_2",
+              sessionId: "ses_alpha_1",
+              sequence: 2,
+              turnId: "trn_alpha_1",
+              observedAt: t1,
+              source: "harness",
+              harness: "opencode",
+              harnessVersion: "2.4.5",
+              kind: "assistant_message",
+              role: "final",
+              contentBlobHash: largeHash,
+              byteLength: largeBuf.byteLength,
+              completeness: "complete",
+            },
+          },
+          {
+            factHash: sha256Hex("ent_a_3"),
+            entry: {
+              entryId: "ent_a_3",
+              sessionId: "ses_alpha_1",
+              sequence: 3,
+              turnId: "trn_alpha_1",
+              observedAt: t1,
+              source: "harness",
+              harness: "opencode",
+              kind: "attachment",
+              role: "standalone",
+              contentBlobHash: attHash,
+              byteLength: attBytes.byteLength,
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_export_1",
+                delivery: "inline_bytes",
+                mediaType: "application/octet-stream",
+                originalName: "../dir/trace (v1).bin",
+                byteLength: attBytes.byteLength,
+                sha256: attHash,
+              },
+            },
+          },
+          {
+            factHash: sha256Hex("ent_a_4"),
+            entry: {
+              entryId: "ent_a_4",
+              sessionId: "ses_alpha_1",
+              sequence: 4,
+              turnId: "trn_alpha_2",
+              observedAt: t2,
+              source: "star",
+              kind: "gap",
+              role: "gap",
+              byteLength: 0,
+              completeness: "missing_gap",
+              summary: "Output lost when worker crashed",
+            },
+          },
+          {
+            factHash: sha256Hex("ent_a_5"),
+            entry: {
+              entryId: "ent_a_5",
+              sessionId: "ses_alpha_1",
+              sequence: 5,
+              turnId: "trn_alpha_2",
+              observedAt: t2,
+              source: "harness",
+              harness: "opencode",
+              kind: "attachment",
+              role: "standalone",
+              byteLength: 0,
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_export_ext",
+                delivery: "external_reference",
+                mediaType: "text/plain",
+                originalName: "remote.log",
+                externalUri: "https://127.0.0.1:9/must-not-fetch.log",
+              },
+            },
+          },
+          {
+            factHash: sha256Hex("ent_a2_1"),
+            entry: {
+              entryId: "ent_a2_1",
+              sessionId: "ses_alpha_2",
+              sequence: 1,
+              turnId: "trn_alpha_3",
+              observedAt: t3,
+              source: "harness",
+              harness: "codex",
+              harnessVersion: "0.177.0",
+              kind: "native_other",
+              nativeType: "codex.custom_notice",
+              nativeItemId: "ni_codex_1",
+              role: "standalone",
+              byteLength: 0,
+              completeness: "unknown",
+              nativePayload: { notice: "counts_only", reasoningTokens: 77 },
+            },
+          },
+        ],
+        milestones: [],
+        usageLedger: [
+          {
+            factHash: sha256Hex("ldg_a_1"),
+            entry: {
+              ledgerId: "ldg_a_1",
+              nodeId: "node-alpha",
+              sessionId: "ses_alpha_1",
+              turnId: "trn_alpha_1",
+              harness: "opencode",
+              harnessVersion: "2.4.5",
+              provider: "star-one",
+              model: multiSlashModel,
+              observedAt: t1,
+              tokens: {
+                inputTokens: 120,
+                outputTokens: 45,
+                reasoningOutputTokens: 18,
+                totalTokens: 165,
+              },
+              cost: {
+                rawAmount: 0.004,
+                currency: "USD",
+                source: "harness_reported_actual",
+              },
+              quotaSnapshotId: "qsn_alpha_oc",
+            },
+          },
+        ],
+        quotaSnapshots: [
+          {
+            snapshotId: "qsn_alpha_codex",
+            nodeId: "node-alpha",
+            harness: "codex",
+            observedAt: t3,
+            windows: [
+              {
+                scope: "account",
+                windowKey: "primary_5h",
+                windowDurationMins: 300,
+                usedPercent: 25,
+                remainingPercent: 75,
+                resetsAt: t5,
+              },
+            ],
+          },
+          {
+            snapshotId: "qsn_alpha_oc",
+            nodeId: "node-alpha",
+            harness: "opencode",
+            observedAt: t3,
+            rateLimitError: "Provider opencode-go near rolling limit",
+            windows: [
+              {
+                scope: "provider",
+                provider: "star-one",
+                windowKey: "rolling",
+                usedPercent: 40,
+                limited: false,
+                resetsAt: t5,
+              },
+            ],
+          },
+        ],
+        catalog: {
+          nodeId: "node-alpha",
+          observedAt: t3,
+          harnesses: [
+            {
+              harness: "opencode",
+              status: "ready",
+              version: "2.4.5",
+              observedAt: t3,
+            },
+            {
+              harness: "codex",
+              status: "ready",
+              version: "0.177.0",
+              observedAt: t3,
+            },
+          ],
+          models: [
+            {
+              harness: "opencode",
+              model: multiSlashModel,
+              provider: "star-one",
+              displayName: "same/id+v #1",
+              supportedEfforts: ["low", "high"],
+              defaultEffort: "low",
+              enabled: true,
+              observedAt: t3,
+            },
+            {
+              harness: "opencode",
+              model: "star-two/same/id",
+              provider: "star-two",
+              displayName: "same/id+v #1",
+              supportedEfforts: [],
+              enabled: true,
+              observedAt: t3,
+            },
+            {
+              harness: "codex",
+              model: "gpt-5-codex",
+              supportedEfforts: ["medium", "high"],
+              enabled: true,
+              observedAt: t3,
+            },
+          ],
+        },
+        diagnostics: makeDaemonDiagnostics({
+          nodeId: "node-alpha",
+          observedAt: t3,
+          pendingCount: 2,
+          gapsCount: 1,
+          harnesses: [
+            {
+              harness: "opencode",
+              status: "ready",
+              version: "2.4.5",
+              observedAt: t3,
+            },
+            {
+              harness: "codex",
+              status: "ready",
+              version: "0.177.0",
+              observedAt: t3,
+            },
+          ],
+        }),
+      };
+
+      // Ingest Node Beta and Node Gamma to test node sorting & pagination.
+      const makeSimpleNodeBatch = (
+        nodeId: string,
+        sessionId: string,
+        turnId: string,
+        entryId: string,
+        createdAt: string,
+        model: string,
+      ): HubIngestBatchRequest => ({
+        nodeId,
+        sentAt: createdAt,
+        blobs: [],
+        attachments: [],
+        sessions: [
+          {
+            factHash: sha256Hex(sessionId),
+            session: {
+              sessionId,
+              nodeId,
+              lifecycle: "open",
+              summaryStatus: "unknown",
+              executionTarget: { harness: "mcode", model },
+              effortSelection: "harness_default",
+              observedTarget: {
+                harnessVersion: "0.8.8",
+                provider: "minimax",
+                model,
+              },
+              workspace: {
+                mode: "inherit",
+                requestedCwd: "/repo",
+                effectiveCwd: "/repo",
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              archiveMode: "hub",
+              nativeContextRecoverable: false,
+              turnCount: 1,
+              latestTurnId: turnId,
+              latestTurnStatus: "unknown",
+              createdAt,
+              updatedAt: createdAt,
+            },
+          },
+        ],
+        turns: [
+          {
+            factHash: sha256Hex(turnId),
+            turn: {
+              turnId,
+              sessionId,
+              turnSeq: 1,
+              status: "unknown",
+              requestedTarget: { harness: "mcode", model },
+              effortSelection: "harness_default",
+              hasTranscriptGap: false,
+              startedAt: createdAt,
+            },
+          },
+        ],
+        toolCalls: [],
+        transcriptEntries: [
+          {
+            factHash: sha256Hex(entryId),
+            entry: {
+              entryId,
+              sessionId,
+              sequence: 1,
+              turnId,
+              observedAt: createdAt,
+              source: "star",
+              kind: "user_prompt",
+              role: "standalone",
+              contentText: `Prompt on ${nodeId}`,
+              byteLength: Buffer.byteLength(`Prompt on ${nodeId}`),
+              completeness: "complete",
+            },
+          },
+        ],
+        milestones: [],
+        usageLedger: [],
+        quotaSnapshots: [
+          {
+            snapshotId: `qsn_${nodeId}`,
+            nodeId,
+            harness: "agy",
+            observedAt: createdAt,
+            authError: "OAuth expired on node",
+            windows: [],
+          },
+        ],
+        catalog: {
+          nodeId,
+          observedAt: createdAt,
+          harnesses: [
+            {
+              harness: "mcode",
+              status: "ready",
+              version: "0.8.8",
+              observedAt: createdAt,
+            },
+            {
+              harness: "agy",
+              status: "auth_failed",
+              message: "OAuth expired on node",
+              observedAt: createdAt,
+            },
+          ],
+          models: [
+            {
+              harness: "mcode",
+              model,
+              provider: "minimax",
+              supportedEfforts: [],
+              enabled: true,
+              observedAt: createdAt,
+            },
+          ],
+        },
+      });
+
+      const batchB = makeSimpleNodeBatch(
+        "node-beta",
+        "ses_beta_1",
+        "trn_beta_1",
+        "ent_b_1",
+        t4,
+        "custom/mcode-model",
+      );
+      const batchC = makeSimpleNodeBatch(
+        "node-gamma",
+        "ses_gamma_1",
+        "trn_gamma_1",
+        "ent_c_1",
+        t5,
+        "custom/mcode-gamma",
+      );
+
+      for (const b of [batchA, batchB, batchC]) {
+        const res = await client.api.v1.ingest.batch.$post(
+          { json: b },
+          { headers: makeAuthHeaders(INGEST_TOKEN) },
+        );
+        assert.equal(res.status, 200);
+      }
+
+      // 1. Paginated /api/v1/nodes (stable nodeId ASC sort, quota isolation).
+      const nodesPage1 = await client.api.v1.nodes.$get(
+        { query: { limit: "2" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(nodesPage1.status, 200);
+      if (nodesPage1.status !== 200) return;
+      const np1 = await nodesPage1.json();
+      assert.equal(np1.totalCount, 3);
+      assert.deepStrictEqual(
+        np1.items.map((n) => n.nodeId),
+        ["node-alpha", "node-beta"],
+      );
+      assert.ok(np1.nextCursor !== undefined);
+
+      const nodesPage2 = await client.api.v1.nodes.$get(
+        { query: { cursor: np1.nextCursor, limit: "2" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(nodesPage2.status, 200);
+      if (nodesPage2.status !== 200) return;
+      const np2 = await nodesPage2.json();
+      assert.deepStrictEqual(
+        np2.items.map((n) => n.nodeId),
+        ["node-gamma"],
+      );
+      assert.equal(np2.nextCursor, undefined);
+
+      const alphaNode = np1.items[0]!;
+      assert.equal(alphaNode.quotaSnapshots.length, 2);
+      const ocQuota = alphaNode.quotaSnapshots.find(
+        (q) => q.harness === "opencode",
+      )!;
+      assert.equal(ocQuota.windows.length, 1);
+      assert.equal(ocQuota.windows[0]?.provider, "star-one");
+      // star-two must NOT have a fabricated quota window!
+      assert.equal(
+        ocQuota.windows.some((w) => w.provider === "star-two"),
+        false,
+      );
+      const codexQuota = alphaNode.quotaSnapshots.find(
+        (q) => q.harness === "codex",
+      )!;
+      assert.equal(codexQuota.windows[0]?.scope, "account");
+
+      // 2. /api/v1/models lossless multi-slash filter, dual-provider separation, and pagination.
+      const modelsAll1 = await client.api.v1.models.$get(
+        { query: { limit: "3" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(modelsAll1.status, 200);
+      if (modelsAll1.status !== 200) return;
+      const mp1 = await modelsAll1.json();
+      assert.equal(mp1.totalCount, 5);
+      assert.equal(mp1.items.length, 3);
+      assert.ok(mp1.nextCursor !== undefined);
+
+      const modelsAll2 = await client.api.v1.models.$get(
+        { query: { cursor: mp1.nextCursor, limit: "3" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(modelsAll2.status, 200);
+      if (modelsAll2.status !== 200) return;
+      const mp2 = await modelsAll2.json();
+      assert.equal(mp2.items.length, 2);
+      assert.equal(mp2.nextCursor, undefined);
+
+      const slashModelRes = await client.api.v1.models.$get(
+        { query: { model: multiSlashModel } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(slashModelRes.status, 200);
+      if (slashModelRes.status !== 200) return;
+      const slashModels = await slashModelRes.json();
+      assert.equal(slashModels.totalCount, 1);
+      assert.equal(slashModels.items[0]?.model, multiSlashModel);
+      assert.equal(slashModels.items[0]?.provider, "star-one");
+      assert.deepStrictEqual(slashModels.items[0]?.supportedEfforts, [
+        "low",
+        "high",
+      ]);
+
+      // 3. /api/v1/sessions filtering, pagination, derived summaryStatus, and ZERO large bodies.
+      const sessionsPage1 = await client.api.v1.sessions.$get(
+        { query: { limit: "2" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(sessionsPage1.status, 200);
+      if (sessionsPage1.status !== 200) return;
+      const sp1 = await sessionsPage1.json();
+      const sp1RawText = JSON.stringify(sp1);
+      assert.equal(
+        sp1RawText.includes("LARGE-BODY-SHOULD-NOT-APPEAR-IN-LIST"),
+        false,
+      );
+      assert.equal(sp1.totalCount, 4);
+      assert.equal(sp1.items.length, 2);
+      assert.ok(sp1.nextCursor !== undefined);
+
+      const sessionsPage2 = await client.api.v1.sessions.$get(
+        { query: { cursor: sp1.nextCursor, limit: "2" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(sessionsPage2.status, 200);
+      if (sessionsPage2.status !== 200) return;
+      const sp2 = await sessionsPage2.json();
+      assert.equal(sp2.items.length, 2);
+      assert.equal(sp2.nextCursor, undefined);
+
+      const lostSessionsRes = await client.api.v1.sessions.$get(
+        {
+          query: {
+            nodeId: "node-alpha",
+            summaryStatus: "lost",
+            harness: "opencode",
+            provider: "star-one",
+            model: multiSlashModel,
+          },
+        },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(lostSessionsRes.status, 200);
+      if (lostSessionsRes.status !== 200) return;
+      const lostSessions = await lostSessionsRes.json();
+      assert.equal(lostSessions.totalCount, 1);
+      assert.equal(lostSessions.items[0]?.sessionId, "ses_alpha_1");
+      assert.equal(lostSessions.items[0]?.summaryStatus, "lost");
+      assert.equal(lostSessions.items[0]?.transcriptGapsCount, 1);
+
+      // 4. Streaming /api/v1/export/jsonl with deterministic order and filters.
+      const exportAllRes = await client.api.v1.export.jsonl.$get(
+        { query: { nodeId: "node-alpha" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(exportAllRes.status, 200);
+      assert.match(
+        exportAllRes.headers.get("content-type") ?? "",
+        /application\/x-ndjson/u,
+      );
+      const ndjsonText = await exportAllRes.text();
+      const lines = ndjsonText.trim().split("\n").filter(Boolean);
+      assert.equal(lines.length, 6);
+      const parsedRecords = lines.map((line) => {
+        const raw: unknown = JSON.parse(line);
+        return hubExportRecordSchema.parse(raw);
+      });
+      assert.deepStrictEqual(
+        parsedRecords.map((r) => `${r.sessionId}:${String(r.sequence)}`),
+        [
+          "ses_alpha_1:1",
+          "ses_alpha_1:2",
+          "ses_alpha_1:3",
+          "ses_alpha_1:4",
+          "ses_alpha_1:5",
+          "ses_alpha_2:1",
+        ],
+      );
+      assert.equal(parsedRecords[0]?.contentText, thoughtText);
+      assert.equal(parsedRecords[0]?.usageLedger?.length, 1);
+      assert.equal(parsedRecords[0]?.customTag, "alpha-1");
+      assert.equal(
+        parsedRecords[2]?.attachment?.relativeExportPath,
+        buildSafeAttachmentExportPath("att_export_1", "../dir/trace (v1).bin"),
+      );
+      assert.equal(parsedRecords[3]?.kind, "gap");
+      assert.equal(parsedRecords[3]?.turnStatus, "lost");
+      assert.equal(
+        parsedRecords[4]?.attachment?.delivery,
+        "external_reference",
+      );
+      assert.equal(parsedRecords[4]?.attachment?.relativeExportPath, undefined);
+      assert.equal(parsedRecords[5]?.nativeType, "codex.custom_notice");
+
+      // Time-window + session filter on export.
+      const exportWindowRes = await client.api.v1.export.jsonl.$get(
+        {
+          query: {
+            sessionId: "ses_alpha_1",
+            from: t2,
+            to: t2,
+          },
+        },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(exportWindowRes.status, 200);
+      const winLines = (await exportWindowRes.text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => {
+          const raw: unknown = JSON.parse(line);
+          return hubExportRecordSchema.parse(raw);
+        });
+      assert.deepStrictEqual(
+        winLines.map((r) => r.entryId),
+        ["ent_a_4", "ent_a_5"],
+      );
+    },
+  );
+
+  void it(
+    "normalizes colliding, transcript-overwriting, leading-dot, and long-prefix inline attachment export paths into unique attachments/* paths",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startTempHubServer();
+      t.after(async () => {
+        await hub.close();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-13T09:00:00.000Z";
+      const longPrefix = "a".repeat(82);
+      const cases = [
+        {
+          sessionId: "ses_att_1",
+          turnId: "trn_att_1",
+          entryId: "ent_att_1",
+          attachmentId: ".att_dup",
+          originalName: "report.png",
+          relativeExportPath: "transcript.jsonl",
+          payload: "payload-dot-1",
+        },
+        {
+          sessionId: "ses_att_2",
+          turnId: "trn_att_2",
+          entryId: "ent_att_2",
+          attachmentId: "..att_dup",
+          originalName: "report.png",
+          relativeExportPath: "attachments/report.png",
+          payload: "payload-dot-2",
+        },
+        {
+          sessionId: "ses_att_3",
+          turnId: "trn_att_3",
+          entryId: "ent_att_3",
+          attachmentId: `${longPrefix}_1`,
+          originalName: "report.png",
+          relativeExportPath: "attachments/report.png",
+          payload: "payload-long-1",
+        },
+        {
+          sessionId: "ses_att_4",
+          turnId: "trn_att_4",
+          entryId: "ent_att_4",
+          attachmentId: `${longPrefix}_2`,
+          originalName: "report.png",
+          relativeExportPath: "attachments/foo/bar.bin",
+          payload: "payload-long-2",
+        },
+      ] as const;
+
+      const workspace = {
+        mode: "inherit" as const,
+        requestedCwd: "/tmp/ws",
+        effectiveCwd: "/tmp/ws",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+      const target = { harness: "codex", model: "gpt-5-codex" };
+
+      const ingestRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-att",
+            sentAt: t0,
+            blobs: cases.map((c) => {
+              const buf = Buffer.from(c.payload, "utf8");
+              return {
+                blobHash: sha256Hex(buf),
+                byteLength: buf.byteLength,
+                encoding: "base64" as const,
+                contentBase64: buf.toString("base64"),
+              };
+            }),
+            attachments: cases.map((c) => {
+              const buf = Buffer.from(c.payload, "utf8");
+              const sha = sha256Hex(buf);
+              return {
+                attachmentId: c.attachmentId,
+                sessionId: c.sessionId,
+                turnId: c.turnId,
+                delivery: "inline_bytes" as const,
+                mediaType: "application/octet-stream",
+                originalName: c.originalName,
+                byteLength: buf.byteLength,
+                sha256: sha,
+                blobHash: sha,
+                relativeExportPath: c.relativeExportPath,
+              };
+            }),
+            sessions: cases.map((c) => ({
+              factHash: sha256Hex(c.sessionId),
+              session: {
+                sessionId: c.sessionId,
+                nodeId: "node-att",
+                lifecycle: "open" as const,
+                summaryStatus: "idle" as const,
+                executionTarget: target,
+                effortSelection: "harness_default" as const,
+                workspace,
+                archiveMode: "hub" as const,
+                nativeContextRecoverable: true,
+                turnCount: 1,
+                latestTurnId: c.turnId,
+                latestTurnStatus: "completed" as const,
+                createdAt: t0,
+                updatedAt: t0,
+              },
+            })),
+            turns: cases.map((c) => ({
+              factHash: sha256Hex(c.turnId),
+              turn: {
+                turnId: c.turnId,
+                sessionId: c.sessionId,
+                turnSeq: 1,
+                status: "completed" as const,
+                requestedTarget: target,
+                effortSelection: "harness_default" as const,
+                hasTranscriptGap: false,
+                startedAt: t0,
+                endedAt: t0,
+              },
+            })),
+            transcriptEntries: cases.map((c) => {
+              const buf = Buffer.from(c.payload, "utf8");
+              return {
+                factHash: sha256Hex(c.entryId),
+                entry: {
+                  entryId: c.entryId,
+                  sessionId: c.sessionId,
+                  sequence: 1,
+                  turnId: c.turnId,
+                  observedAt: t0,
+                  source: "harness" as const,
+                  harness: "codex",
+                  kind: "attachment" as const,
+                  role: "standalone" as const,
+                  contentBlobHash: sha256Hex(buf),
+                  byteLength: buf.byteLength,
+                  completeness: "complete" as const,
+                  attachment: {
+                    attachmentId: c.attachmentId,
+                    delivery: "inline_bytes" as const,
+                    originalName: c.originalName,
+                    byteLength: buf.byteLength,
+                    sha256: sha256Hex(buf),
+                    relativeExportPath: c.relativeExportPath,
+                  },
+                },
+              };
+            }),
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(ingestRes.status, 200);
+
+      const exportRes = await client.api.v1.export.jsonl.$get(
+        { query: { nodeId: "node-att" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(exportRes.status, 200);
+      const exported = (await exportRes.text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+      assert.equal(exported.length, 4);
+
+      const relPaths = new Set<string>();
+      for (const rec of exported) {
+        const rel = rec.attachment?.relativeExportPath;
+        assert.ok(rel !== undefined);
+        assert.equal(isSafeRelativeExportPath(rel), true, `Unsafe rel: ${rel}`);
+        assert.notEqual(rel, "transcript.jsonl");
+        assert.equal(
+          rel,
+          buildSafeAttachmentExportPath(
+            rec.attachment!.attachmentId,
+            rec.attachment!.originalName,
+          ),
+        );
+        relPaths.add(rel);
+      }
+      assert.equal(relPaths.size, 4);
+    },
+  );
+
+  void it(
+    "preserves newer session turn summaries under out-of-order batches and aligns cross-timezone / mixed-format ISO sorting with pagination cursors",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startTempHubServer();
+      t.after(async () => {
+        await hub.close();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-13T10:00:00.000Z";
+      const t1 = "2026-12-13T10:01:00.000Z";
+      const target = { harness: "codex", model: "gpt-5-codex" };
+      const workspace = {
+        mode: "inherit" as const,
+        requestedCwd: "/tmp/ws-ooo",
+        effectiveCwd: "/tmp/ws-ooo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+
+      // 1. Out-of-order session snapshots vs hub_turns:
+      // 1a: ses_ooo_newer has turn 1 completed in hub_turns, then receives session snapshot turnCount=2, latestTurnId=trn_ooo_2, status=lost BEFORE trn_ooo_2 arrives.
+      // 1b: ses_ooo_same_turn has turn 1 running in hub_turns, then receives session snapshot turnCount=1, latestTurnId=trn_same_1, status=lost.
+      // 1c: ses_ooo_seq2_first receives reportedTurnCount=0 initially, then turnSeq=2 arrives before turnSeq=1.
+      const batch1 = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-ooo",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_ooo_newer_1"),
+                session: {
+                  sessionId: "ses_ooo_newer",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_ooo_1",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+              {
+                factHash: sha256Hex("ses_ooo_same_1"),
+                session: {
+                  sessionId: "ses_ooo_same_turn",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "running",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  latestTurnId: "trn_same_1",
+                  latestTurnStatus: "running",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+              {
+                factHash: sha256Hex("ses_ooo_seq2_init"),
+                session: {
+                  sessionId: "ses_ooo_seq2_first",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "created",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 0,
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex("trn_ooo_1"),
+                turn: {
+                  turnId: "trn_ooo_1",
+                  sessionId: "ses_ooo_newer",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t0,
+                },
+              },
+              {
+                factHash: sha256Hex("trn_same_1_run"),
+                turn: {
+                  turnId: "trn_same_1",
+                  sessionId: "ses_ooo_same_turn",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: sha256Hex("ent_ooo_1"),
+                entry: {
+                  entryId: "ent_ooo_1",
+                  sessionId: "ses_ooo_newer",
+                  sequence: 1,
+                  turnId: "trn_ooo_1",
+                  observedAt: t0,
+                  source: "star",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentText: "hello",
+                  byteLength: 5,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(batch1.status, 200);
+
+      const batch2 = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-ooo",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_ooo_newer_2_lost"),
+                session: {
+                  sessionId: "ses_ooo_newer",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "lost",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 2,
+                  latestTurnId: "trn_ooo_2",
+                  latestTurnStatus: "lost",
+                  createdAt: t0,
+                  updatedAt: t1,
+                },
+              },
+              {
+                factHash: sha256Hex("ses_ooo_same_2_lost"),
+                session: {
+                  sessionId: "ses_ooo_same_turn",
+                  nodeId: "node-ooo",
+                  lifecycle: "open",
+                  summaryStatus: "lost",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  latestTurnId: "trn_same_1",
+                  latestTurnStatus: "lost",
+                  createdAt: t0,
+                  updatedAt: t1,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex("trn_seq2_only"),
+                turn: {
+                  turnId: "trn_seq2_only",
+                  sessionId: "ses_ooo_seq2_first",
+                  turnSeq: 2,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t1,
+                  endedAt: t1,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(batch2.status, 200);
+
+      const lostSessionsRes = await client.api.v1.sessions.$get(
+        { query: { nodeId: "node-ooo", summaryStatus: "lost" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(lostSessionsRes.status, 200);
+      if (lostSessionsRes.status === 200) {
+        const lostData = await lostSessionsRes.json();
+        assert.deepStrictEqual(
+          lostData.items.map((s) => s.sessionId),
+          ["ses_ooo_newer", "ses_ooo_same_turn"],
+        );
+        assert.equal(lostData.items[0]?.turnCount, 2);
+        assert.equal(lostData.items[0]?.latestTurnId, "trn_ooo_2");
+        assert.equal(lostData.items[0]?.latestTurnStatus, "lost");
+        assert.equal(lostData.items[1]?.latestTurnStatus, "lost");
+      }
+
+      const seq2SessionRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_ooo_seq2_first" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(seq2SessionRes.status, 200);
+      if (seq2SessionRes.status === 200) {
+        const seq2Detail = await seq2SessionRes.json();
+        assert.equal(seq2Detail.session.turnCount, 2);
+        assert.equal(seq2Detail.session.latestTurnId, "trn_seq2_only");
+        assert.equal(seq2Detail.session.summaryStatus, "idle");
+      }
+
+      const oooExportRes = await client.api.v1.export.jsonl.$get(
+        { query: { sessionId: "ses_ooo_newer" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(oooExportRes.status, 200);
+      const oooExported = (await oooExportRes.text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+      assert.equal(oooExported[0]?.sessionSummaryStatus, "lost");
+
+      // 2. Cross-timezone & mixed-format ISO timestamps sorting + pagination cursor consistency.
+      const tzSessions = [
+        { id: "ses_tz_oldest", createdAt: "2026-12-13T18:00:00+08:00" }, // 10:00:00.000Z
+        { id: "ses_tz_mid_no_ms", createdAt: "2026-12-13T10:30:00Z" }, // 10:30:00.000Z
+        { id: "ses_tz_mid_with_ms", createdAt: "2026-12-13T10:30:00.500Z" }, // 10:30:00.500Z
+        { id: "ses_tz_tie_plus", createdAt: "2026-12-13T11:00:00+00:00" }, // 11:00:00.000Z
+        { id: "ses_tz_tie_minus", createdAt: "2026-12-13T11:00:00-00:00" }, // 11:00:00.000Z
+        { id: "ses_tz_tie_ms", createdAt: "2026-12-13T11:00:00.000+00:00" }, // 11:00:00.000Z
+      ] as const;
+
+      const tzBatchRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-tz",
+            sentAt: "2026-12-13T12:00:00Z",
+            blobs: [],
+            attachments: [],
+            sessions: tzSessions.map((s) => ({
+              factHash: sha256Hex(s.id),
+              session: {
+                sessionId: s.id,
+                nodeId: "node-tz",
+                lifecycle: "open" as const,
+                summaryStatus: "idle" as const,
+                executionTarget: target,
+                effortSelection: "harness_default" as const,
+                workspace,
+                archiveMode: "hub" as const,
+                nativeContextRecoverable: true,
+                turnCount: 1,
+                latestTurnId: `trn_${s.id}`,
+                latestTurnStatus: "completed" as const,
+                createdAt: s.createdAt,
+                updatedAt: s.createdAt,
+              },
+            })),
+            turns: [
+              {
+                factHash: sha256Hex("trn_tz_oldest"),
+                turn: {
+                  turnId: "trn_ses_tz_oldest",
+                  sessionId: "ses_tz_oldest",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: "2026-12-13T18:00:00+08:00",
+                  endedAt: "2026-12-13T19:00:00+08:00",
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: sha256Hex("ent_tz_out"),
+                entry: {
+                  entryId: "ent_tz_out",
+                  sessionId: "ses_tz_oldest",
+                  sequence: 1,
+                  turnId: "trn_ses_tz_oldest",
+                  observedAt: "2026-12-13T18:00:00+08:00", // 10:00Z (outside window)
+                  source: "star",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentText: "out-of-window",
+                  byteLength: 13,
+                  completeness: "complete",
+                },
+              },
+              {
+                factHash: sha256Hex("ent_tz_in"),
+                entry: {
+                  entryId: "ent_tz_in",
+                  sessionId: "ses_tz_oldest",
+                  sequence: 2,
+                  turnId: "trn_ses_tz_oldest",
+                  observedAt: "2026-12-13T10:30:00.500Z", // inside window
+                  source: "star",
+                  kind: "assistant_message",
+                  role: "final",
+                  contentText: "in-window",
+                  byteLength: 9,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [
+              {
+                factHash: sha256Hex("tc_tz_4"),
+                toolCall: {
+                  toolCallId: "tc_tz_4",
+                  sessionId: "ses_tz_oldest",
+                  turnId: "trn_ses_tz_oldest",
+                  toolName: "t4",
+                  status: "completed",
+                  startedAt: "2026-12-13T19:00:00+08:00", // 11:00:00Z
+                  completeness: "complete",
+                },
+              },
+              {
+                factHash: sha256Hex("tc_tz_1"),
+                toolCall: {
+                  toolCallId: "tc_tz_1",
+                  sessionId: "ses_tz_oldest",
+                  turnId: "trn_ses_tz_oldest",
+                  toolName: "t1",
+                  status: "completed",
+                  startedAt: "2026-12-13T18:00:00+08:00", // 10:00:00Z
+                  completeness: "complete",
+                },
+              },
+              {
+                factHash: sha256Hex("tc_tz_3"),
+                toolCall: {
+                  toolCallId: "tc_tz_3",
+                  sessionId: "ses_tz_oldest",
+                  turnId: "trn_ses_tz_oldest",
+                  toolName: "t3",
+                  status: "completed",
+                  startedAt: "2026-12-13T10:30:00.500Z", // 10:30:00.500Z
+                  completeness: "complete",
+                },
+              },
+              {
+                factHash: sha256Hex("tc_tz_2"),
+                toolCall: {
+                  toolCallId: "tc_tz_2",
+                  sessionId: "ses_tz_oldest",
+                  turnId: "trn_ses_tz_oldest",
+                  toolName: "t2",
+                  status: "completed",
+                  startedAt: "2026-12-13T10:30:00Z", // 10:30:00.000Z
+                  completeness: "complete",
+                },
+              },
+            ],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(tzBatchRes.status, 200);
+
+      const expectedTzSessionOrder = [
+        "ses_tz_tie_ms",
+        "ses_tz_tie_minus",
+        "ses_tz_tie_plus",
+        "ses_tz_mid_with_ms",
+        "ses_tz_mid_no_ms",
+        "ses_tz_oldest",
+      ];
+
+      // Paginate limit=1 across all 6 sessions; must yield exact order with zero skips or duplicates.
+      const pagedIds: string[] = [];
+      let cursor: string | undefined;
+      for (let i = 0; i < 10; i += 1) {
+        const pageRes = await client.api.v1.sessions.$get(
+          {
+            query: {
+              nodeId: "node-tz",
+              limit: "1",
+              ...(cursor !== undefined ? { cursor } : {}),
+            },
+          },
+          { headers: makeAuthHeaders(READ_TOKEN) },
+        );
+        assert.equal(pageRes.status, 200);
+        if (pageRes.status !== 200) break;
+        const page = await pageRes.json();
+        pagedIds.push(...page.items.map((item) => item.sessionId));
+        if (page.nextCursor === undefined) {
+          break;
+        }
+        cursor = page.nextCursor;
+      }
+      assert.deepStrictEqual(pagedIds, expectedTzSessionOrder);
+
+      // Node detail sessions order must match listSessions order.
+      const tzNodeRes = await client.api.v1.nodes[":nodeId"].$get(
+        { param: { nodeId: "node-tz" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(tzNodeRes.status, 200);
+      if (tzNodeRes.status === 200) {
+        const nodeDetail = await tzNodeRes.json();
+        assert.deepStrictEqual(
+          nodeDetail.sessions.map((s) => s.sessionId),
+          expectedTzSessionOrder,
+        );
+      }
+
+      // getSessionDetail and getTurnDetail toolCalls must sort by UTC instant ASC.
+      const tzSesDetailRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_tz_oldest" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(tzSesDetailRes.status, 200);
+      if (tzSesDetailRes.status === 200) {
+        const detail = await tzSesDetailRes.json();
+        assert.deepStrictEqual(
+          detail.toolCalls.map((tc) => tc.toolCallId),
+          ["tc_tz_1", "tc_tz_2", "tc_tz_3", "tc_tz_4"],
+        );
+      }
+
+      const tzTurnDetailRes = await client.api.v1.turns[":turnId"].$get(
+        { param: { turnId: "trn_ses_tz_oldest" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(tzTurnDetailRes.status, 200);
+      if (tzTurnDetailRes.status === 200) {
+        const detail = await tzTurnDetailRes.json();
+        assert.deepStrictEqual(
+          detail.toolCalls.map((tc) => tc.toolCallId),
+          ["tc_tz_1", "tc_tz_2", "tc_tz_3", "tc_tz_4"],
+        );
+      }
+
+      // Cross-timezone window export filtering.
+      const tzExportRes = await client.api.v1.export.jsonl.$get(
+        {
+          query: {
+            nodeId: "node-tz",
+            from: "2026-12-13T18:30:00+08:00",
+            to: "2026-12-13T10:30:00.500Z",
+          },
+        },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(tzExportRes.status, 200);
+      const tzExported = (await tzExportRes.text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+      assert.deepStrictEqual(
+        tzExported.map((r) => r.entryId),
+        ["ent_tz_in"],
+      );
     },
   );
 });

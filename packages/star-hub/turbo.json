@@ -22,7 +22,7 @@
       "tags": ["work:repair"]
     },
     "lint": {
-      "dependsOn": ["^lint"],
+      "dependsOn": ["^lint", "@star/api#build"],
       "inputs": [],
       "outputs": [],
       "tags": ["quality:light"]
@@ -52,7 +52,7 @@
       "tags": ["quality:heavy"]
     },
     "typecheck": {
-      "dependsOn": ["^typecheck"],
+      "dependsOn": ["^typecheck", "@star/api#build"],
       "inputs": [],
       "outputs": [],
       "tags": ["quality:light"]

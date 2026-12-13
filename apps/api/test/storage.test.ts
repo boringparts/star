@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import type { HubIngestBatchRequest } from "@star/protocol";
@@ -697,6 +698,165 @@ void describe("HubStorage SQLite archive engine", () => {
         }
         assert.equal(storage.getNodeDetail("node-other"), undefined);
         assert.equal(storage.getTurnDetail("trn_cross_pollute"), undefined);
+      } finally {
+        storage.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  void it(
+    "skips blob decompression for out-of-window rows while advancing batch keyset sequence in iterateExportRecords",
+    { timeout: 15_000 },
+    () => {
+      const { dir, dbPath } = makeTempDbPath();
+      const storage = new HubStorage({ dbPath });
+      const tOut = "2026-12-13T08:00:00.000Z";
+      const tIn = "2026-12-13T09:00:00.000Z";
+      const outText = "out-of-window-compressible-payload-".repeat(20);
+      const outBuf = Buffer.from(outText, "utf8");
+      const outHash = sha256Hex(outBuf);
+      const inText = "in-window-payload";
+      const inBuf = Buffer.from(inText, "utf8");
+      const inHash = sha256Hex(inBuf);
+      const target = { harness: "codex", model: "gpt-5-codex" };
+      const workspace = {
+        mode: "inherit" as const,
+        requestedCwd: "/tmp/ws-exp",
+        effectiveCwd: "/tmp/ws-exp",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+
+      try {
+        const outEntries = Array.from({ length: 105 }, (_, idx) => {
+          const seq = idx + 1;
+          const entryId = `ent_skip_${String(seq).padStart(3, "0")}`;
+          return {
+            factHash: sha256Hex(entryId),
+            entry: {
+              entryId,
+              sessionId: "ses_skip",
+              sequence: seq,
+              turnId: "trn_skip",
+              observedAt: tOut,
+              source: "harness" as const,
+              harness: "codex",
+              kind: "assistant_message" as const,
+              role: "standalone" as const,
+              contentBlobHash: outHash,
+              byteLength: outBuf.byteLength,
+              completeness: "complete" as const,
+            },
+          };
+        });
+
+        const ingest = storage.ingestBatch({
+          nodeId: "node-skip",
+          sentAt: tIn,
+          blobs: [
+            {
+              blobHash: outHash,
+              byteLength: outBuf.byteLength,
+              encoding: "base64",
+              contentBase64: outBuf.toString("base64"),
+            },
+            {
+              blobHash: inHash,
+              byteLength: inBuf.byteLength,
+              encoding: "base64",
+              contentBase64: inBuf.toString("base64"),
+            },
+          ],
+          attachments: [],
+          sessions: [
+            {
+              factHash: sha256Hex("ses_skip"),
+              session: {
+                sessionId: "ses_skip",
+                nodeId: "node-skip",
+                lifecycle: "open",
+                summaryStatus: "idle",
+                executionTarget: target,
+                effortSelection: "harness_default",
+                workspace,
+                archiveMode: "hub",
+                nativeContextRecoverable: true,
+                turnCount: 1,
+                latestTurnId: "trn_skip",
+                latestTurnStatus: "completed",
+                createdAt: tOut,
+                updatedAt: tIn,
+              },
+            },
+          ],
+          turns: [
+            {
+              factHash: sha256Hex("trn_skip"),
+              turn: {
+                turnId: "trn_skip",
+                sessionId: "ses_skip",
+                turnSeq: 1,
+                status: "completed",
+                requestedTarget: target,
+                effortSelection: "harness_default",
+                hasTranscriptGap: false,
+                startedAt: tOut,
+                endedAt: tIn,
+              },
+            },
+          ],
+          transcriptEntries: [
+            ...outEntries,
+            {
+              factHash: sha256Hex("ent_keep_in_window"),
+              entry: {
+                entryId: "ent_keep_in_window",
+                sessionId: "ses_skip",
+                sequence: 106,
+                turnId: "trn_skip",
+                observedAt: tIn,
+                source: "harness",
+                harness: "codex",
+                kind: "assistant_message",
+                role: "final",
+                contentBlobHash: inHash,
+                byteLength: inBuf.byteLength,
+                completeness: "complete",
+              },
+            },
+          ],
+          toolCalls: [],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+        });
+        assert.equal(ingest.ok, true);
+        storage.close();
+
+        // Tamper with ONLY the out-of-window blob in SQLite; export within [tIn, tIn] must not touch it.
+        const rawDb = new DatabaseSync(dbPath);
+        try {
+          rawDb
+            .prepare("UPDATE hub_blobs SET content = ? WHERE blob_hash = ?")
+            .run(Buffer.from("corrupted-out-of-window-bytes"), outHash);
+        } finally {
+          rawDb.close();
+        }
+
+        const reopened = new HubStorage({ dbPath });
+        try {
+          const exported = [
+            ...reopened.iterateExportRecords({ from: tIn, to: tIn }),
+          ];
+          assert.deepStrictEqual(
+            exported.map((r) => r.entryId),
+            ["ent_keep_in_window"],
+          );
+          assert.equal(exported[0]?.contentText, inText);
+        } finally {
+          reopened.close();
+        }
       } finally {
         storage.close();
         rmSync(dir, { recursive: true, force: true });

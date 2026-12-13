@@ -1,0 +1,247 @@
+import type { HubApi } from "@star/api/rpc";
+import { hubErrorBodySchema, validationErrorBodySchema } from "@star/protocol";
+import { hc } from "hono/client";
+
+export type HubClient = ReturnType<typeof hc<HubApi>>;
+
+export type HubCliDependencies = {
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly signal?: AbortSignal;
+};
+
+export type HubConnectionFailure = {
+  readonly kind: "failure";
+  readonly code:
+    | "MISSING_HUB_URL"
+    | "INVALID_HUB_URL"
+    | "HUB_UNREACHABLE"
+    | "UNAUTHORIZED"
+    | "FORBIDDEN"
+    | "NOT_FOUND"
+    | "BAD_REQUEST"
+    | "UNPROCESSABLE_ENTITY"
+    | "HTTP_ERROR"
+    | "ABORTED"
+    | "INVALID_RESPONSE"
+    | "WRITE_FAILED"
+    | "EXPORT_FAILED";
+  readonly message: string;
+  readonly statusCode?: number;
+};
+
+export type ResolvedHubConnection =
+  | {
+      readonly ok: true;
+      readonly baseUrl: string;
+      readonly headers: Readonly<Record<string, string>>;
+      readonly client: HubClient;
+    }
+  | {
+      readonly ok: false;
+      readonly failure: HubConnectionFailure;
+    };
+
+/**
+ * Resolves the Hub base URL (`--hub-url` first, then `STAR_HUB_URL`) and
+ * read-only bearer token (`--token` first, then `STAR_HUB_READ_TOKEN`).
+ * Never falls back when an explicit override is invalid or unreachable.
+ */
+export function resolveHubConnection(options: {
+  readonly hubUrl?: string | undefined;
+  readonly token?: string | undefined;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): ResolvedHubConnection {
+  const rawUrl =
+    options.hubUrl !== undefined
+      ? options.hubUrl.trim()
+      : options.env.STAR_HUB_URL?.trim();
+
+  if (rawUrl === undefined || rawUrl.length === 0) {
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        code: "MISSING_HUB_URL",
+        message:
+          "Hub URL is required. Pass --hub-url <url> or set the STAR_HUB_URL environment variable.",
+      },
+    };
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        code: "INVALID_HUB_URL",
+        message: `Invalid Hub URL '${rawUrl}'. Provide a valid http:// or https:// URL via --hub-url or STAR_HUB_URL.`,
+      },
+    };
+  }
+
+  if (
+    (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") ||
+    parsedUrl.hostname.length === 0
+  ) {
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        code: "INVALID_HUB_URL",
+        message: `Invalid Hub URL '${rawUrl}'. Only http:// and https:// URLs with a host are supported.`,
+      },
+    };
+  }
+
+  if (
+    parsedUrl.search.length > 0 ||
+    parsedUrl.hash.length > 0 ||
+    rawUrl.includes("?") ||
+    rawUrl.includes("#")
+  ) {
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        code: "INVALID_HUB_URL",
+        message: `Invalid Hub URL '${rawUrl}'. Hub base URL must not include a query string (?...) or fragment (#...).`,
+      },
+    };
+  }
+
+  const normalizedUrl = parsedUrl.toString().replace(/\/+$/u, "");
+  const resolvedToken =
+    options.token !== undefined
+      ? options.token.trim()
+      : options.env.STAR_HUB_READ_TOKEN?.trim();
+
+  const headers: Record<string, string> = {};
+  if (resolvedToken !== undefined && resolvedToken.length > 0) {
+    headers.authorization = `Bearer ${resolvedToken}`;
+  }
+
+  return {
+    ok: true,
+    baseUrl: normalizedUrl,
+    headers,
+    client: hc<HubApi>(normalizedUrl),
+  };
+}
+
+/** Formats network / abort errors caught around `hc<HubApi>` calls into structured failures. */
+export function mapHubRequestException(
+  error: unknown,
+  baseUrl: string,
+  signal?: AbortSignal,
+): HubConnectionFailure {
+  if (
+    signal?.aborted ||
+    (error instanceof Error && error.name === "AbortError")
+  ) {
+    return {
+      kind: "failure",
+      code: "ABORTED",
+      message: `Request to Hub '${baseUrl}' was aborted.`,
+    };
+  }
+  const causeMessage =
+    error instanceof Error
+      ? error.cause instanceof Error
+        ? `${error.message} (${error.cause.message})`
+        : error.message
+      : String(error);
+  return {
+    kind: "failure",
+    code: "HUB_UNREACHABLE",
+    message: `Unable to reach Hub at '${baseUrl}': ${causeMessage}`,
+  };
+}
+
+/** Parses non-200 HTTP responses from Hub read endpoints into consistent CLI failures. */
+export async function readHubHttpFailure(
+  response: { readonly status: number; json(): Promise<unknown> },
+  baseUrl: string,
+): Promise<HubConnectionFailure> {
+  let serverMessage: string | undefined;
+  let serverCode: string | undefined;
+
+  try {
+    const raw: unknown = await response.json();
+    const hubErr = hubErrorBodySchema.safeParse(raw);
+    if (hubErr.success) {
+      serverCode = hubErr.data.code;
+      serverMessage = hubErr.data.message;
+    } else {
+      const valErr = validationErrorBodySchema.safeParse(raw);
+      if (valErr.success) {
+        serverCode = valErr.data.code;
+        const issueMsg = valErr.data.issues
+          ?.map((i) => `${i.path.join(".") || "input"}: ${i.message}`)
+          .join("; ");
+        serverMessage =
+          issueMsg !== undefined && issueMsg.length > 0
+            ? `${valErr.data.message} (${issueMsg})`
+            : valErr.data.message;
+      }
+    }
+  } catch {
+    // Response may not contain JSON body.
+  }
+
+  if (response.status === 401) {
+    return {
+      kind: "failure",
+      code: "UNAUTHORIZED",
+      statusCode: 401,
+      message: `Hub authentication failed at '${baseUrl}' (HTTP 401): ${serverMessage ?? "Missing or invalid read token."} Provide a valid --token or STAR_HUB_READ_TOKEN.`,
+    };
+  }
+  if (response.status === 403) {
+    return {
+      kind: "failure",
+      code: "FORBIDDEN",
+      statusCode: 403,
+      message: `Hub access forbidden at '${baseUrl}' (HTTP 403): ${serverMessage ?? "Token lacks read-only permissions."} Use a read-only token (--token or STAR_HUB_READ_TOKEN), not an ingest token.`,
+    };
+  }
+  if (response.status === 404) {
+    return {
+      kind: "failure",
+      code: "NOT_FOUND",
+      statusCode: 404,
+      message: serverMessage ?? "Requested resource was not found on the Hub.",
+    };
+  }
+  if (response.status === 422) {
+    return {
+      kind: "failure",
+      code: "UNPROCESSABLE_ENTITY",
+      statusCode: 422,
+      message:
+        serverMessage ??
+        "Hub cannot serve inline content for an external reference.",
+    };
+  }
+  if (response.status === 400) {
+    return {
+      kind: "failure",
+      code: "BAD_REQUEST",
+      statusCode: 400,
+      message:
+        serverMessage ??
+        `Hub rejected query parameters (HTTP 400)${serverCode ? ` [${serverCode}]` : ""}.`,
+    };
+  }
+  return {
+    kind: "failure",
+    code: "HTTP_ERROR",
+    statusCode: response.status,
+    message:
+      serverMessage ??
+      `Hub at '${baseUrl}' returned unexpected HTTP status ${String(response.status)}.`,
+  };
+}
