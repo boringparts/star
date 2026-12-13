@@ -40,7 +40,7 @@ import {
   JsonRpcProtocolError,
   JsonRpcStdioClient,
   type PooledWorker,
-  type StdioWorkerPool,
+  StdioWorkerPool,
 } from "./jsonrpc-stdio.ts";
 import type {
   HarnessAdapter,
@@ -71,6 +71,7 @@ export type AcpAdapterOptions = {
     | ((snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">) => void)
     | undefined;
   readonly quotaRefreshIntervalMs?: number | undefined;
+  readonly sessionRestoreMethod?: "resume" | "load" | undefined;
 };
 
 type CachedAcpSessionState = {
@@ -198,11 +199,14 @@ export class AcpAdapter implements HarnessAdapter {
     | ((snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">) => void)
     | undefined;
   readonly #quotaRefreshIntervalMs: number;
+  readonly #sessionRestoreMethod: "resume" | "load";
   readonly #workerMeta = new WeakMap<PooledWorker, WorkerMetadata>();
   readonly #initByClient = new WeakMap<JsonRpcStdioClient, AcpInitializeInfo>();
   readonly #latestWorkerBySession = new Map<string, PooledWorker>();
   readonly #latestWorkerIdBySession = new Map<string, string>();
   readonly #inflightTurnsBySession = new Map<string, Promise<unknown>>();
+  readonly #activeQuotaAbortControllers = new Set<AbortController>();
+  readonly #activeQuotaPromises = new Set<Promise<unknown>>();
   #lastQuotaRefreshMs = 0;
   #quotaRefreshPromise: Promise<void> | undefined;
   #latestQuotaSnapshot:
@@ -219,6 +223,7 @@ export class AcpAdapter implements HarnessAdapter {
     this.#onBackgroundQuotaSnapshot = options.onBackgroundQuotaSnapshot;
     this.#quotaRefreshIntervalMs =
       options.quotaRefreshIntervalMs ?? DEFAULT_QUOTA_REFRESH_INTERVAL_MS;
+    this.#sessionRestoreMethod = options.sessionRestoreMethod ?? "resume";
 
     if (this.#flavor === "agy") {
       this.#appDataDir = validateRelativeSubdirName(
@@ -308,7 +313,7 @@ export class AcpAdapter implements HarnessAdapter {
   async #fetchAgyQuota(): Promise<
     Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
   > {
-    if (this.#flavor !== "agy") {
+    if (this.#flavor !== "agy" || this.#shuttingDown) {
       return undefined;
     }
     const observedAt = new Date().toISOString();
@@ -319,31 +324,133 @@ export class AcpAdapter implements HarnessAdapter {
     if (command === undefined) {
       return undefined;
     }
+    const controller = new AbortController();
+    this.#activeQuotaAbortControllers.add(controller);
     try {
-      const { stdout } = await execFileAsync(command, ["usage", "--json"], {
-        cwd: resolvePooledWorkerCwd(
-          this.#daemonEnv,
-          this.#daemonEnv.HOME ?? "/",
-        ),
-        env: buildManagedHarnessEnv(this.#daemonEnv),
-        timeout: AGY_USAGE_TIMEOUT_MS,
-        maxBuffer: 2 * 1024 * 1024,
+      const { stdout: usageStdout } = await new Promise<{
+        readonly stdout: string;
+        readonly stderr: string;
+      }>((resolve, reject) => {
+        let settled = false;
+        let childExited = false;
+        let pendingOutcome:
+          | {
+              readonly ok: true;
+              readonly stdout: string;
+              readonly stderr: string;
+            }
+          | {
+              readonly ok: false;
+              readonly error: unknown;
+              readonly stdout: string;
+              readonly stderr: string;
+            }
+          | undefined;
+
+        const finishIfReady = () => {
+          if (settled || !childExited || pendingOutcome === undefined) {
+            return;
+          }
+          settled = true;
+          if (pendingOutcome.ok) {
+            resolve({
+              stdout: pendingOutcome.stdout,
+              stderr: pendingOutcome.stderr,
+            });
+          } else {
+            const err =
+              pendingOutcome.error instanceof Error
+                ? pendingOutcome.error
+                : new Error(String(pendingOutcome.error));
+            Object.assign(err, {
+              stdout: pendingOutcome.stdout,
+              stderr: pendingOutcome.stderr,
+            });
+            reject(err);
+          }
+        };
+
+        const child = execFile(
+          command,
+          ["usage", "--json"],
+          {
+            cwd: resolvePooledWorkerCwd(
+              this.#daemonEnv,
+              this.#daemonEnv.HOME ?? "/",
+            ),
+            env: buildManagedHarnessEnv(this.#daemonEnv),
+            timeout: AGY_USAGE_TIMEOUT_MS,
+            maxBuffer: 2 * 1024 * 1024,
+            signal: controller.signal,
+          },
+          (error, childStdout, childStderr) => {
+            if (error !== null) {
+              pendingOutcome = {
+                ok: false,
+                error,
+                stdout: childStdout,
+                stderr: childStderr,
+              };
+              // Node's execFile resolves AbortError immediately upon signalling SIGTERM;
+              // wait briefly for the child to exit (escalating to SIGKILL if needed) so shutdown leaves zero processes.
+              if (
+                childExited ||
+                child.exitCode !== null ||
+                child.signalCode !== null
+              ) {
+                childExited = true;
+                finishIfReady();
+              } else {
+                const escalate = setTimeout(() => {
+                  try {
+                    child.kill("SIGKILL");
+                  } catch {
+                    // Already gone.
+                  }
+                }, 400);
+                escalate.unref();
+                child.once("close", () => {
+                  clearTimeout(escalate);
+                });
+              }
+              return;
+            }
+            pendingOutcome = {
+              ok: true,
+              stdout: childStdout,
+              stderr: childStderr,
+            };
+            finishIfReady();
+          },
+        );
+
+        child.once("close", () => {
+          childExited = true;
+          finishIfReady();
+        });
       });
-      const parsed = parseAgyUsageOutput(stdout, observedAt);
+      const parsed = parseAgyUsageOutput(usageStdout, observedAt);
       if (parsed !== undefined) {
         this.#latestQuotaSnapshot = parsed;
       }
       return parsed;
     } catch (error) {
+      if (this.#shuttingDown || controller.signal.aborted) {
+        return undefined;
+      }
       const errObj = isPlainRecord(error) ? error : undefined;
       const stderr =
         typeof errObj?.stderr === "string" ? errObj.stderr.trim() : "";
+      const stdout =
+        typeof errObj?.stdout === "string" ? errObj.stdout.trim() : "";
       const message =
         stderr.length > 0
           ? stderr
-          : error instanceof Error
-            ? error.message
-            : String(error);
+          : stdout.length > 0
+            ? stdout
+            : error instanceof Error
+              ? error.message
+              : String(error);
       const kind = classifyAcpRpcAuthOrRecoverableError({ message });
       if (kind === "auth_failed" || kind === "rate_limited") {
         return {
@@ -356,7 +463,37 @@ export class AcpAdapter implements HarnessAdapter {
         };
       }
       return undefined;
+    } finally {
+      this.#activeQuotaAbortControllers.delete(controller);
     }
+  }
+
+  #trackQuotaPromise<T>(promise: Promise<T>): Promise<T> {
+    this.#activeQuotaPromises.add(promise);
+    return promise.finally(() => {
+      this.#activeQuotaPromises.delete(promise);
+    });
+  }
+
+  #emitQuotaErrorSnapshot(
+    errCode: "auth_failed" | "rate_limited" | "not_found" | "harness_error",
+    message: string,
+    onEvent: (event: HarnessStreamEvent) => void,
+  ): void {
+    if (errCode !== "auth_failed" && errCode !== "rate_limited") {
+      return;
+    }
+    onEvent({
+      kind: "quota_snapshot",
+      snapshot: {
+        harness: this.harness,
+        observedAt: new Date().toISOString(),
+        ...(errCode === "auth_failed"
+          ? { authError: message }
+          : { rateLimitError: message }),
+        windows: this.#latestQuotaSnapshot?.windows ?? [],
+      },
+    });
   }
 
   #maybeTriggerBackgroundQuotaRefresh(): void {
@@ -371,24 +508,24 @@ export class AcpAdapter implements HarnessAdapter {
       return;
     }
     this.#lastQuotaRefreshMs = now;
-    const task = (async () => {
-      const snapshot = await this.#fetchAgyQuota();
-      if (
-        snapshot !== undefined &&
-        !this.#shuttingDown &&
-        this.#onBackgroundQuotaSnapshot !== undefined
-      ) {
-        this.#onBackgroundQuotaSnapshot(snapshot);
-      }
-    })()
-      .catch(() => {
-        // Background quota observation must never throw unhandled errors.
-      })
-      .finally(() => {
-        if (this.#quotaRefreshPromise === task) {
-          this.#quotaRefreshPromise = undefined;
+    const task = this.#trackQuotaPromise(
+      (async () => {
+        const snapshot = await this.#fetchAgyQuota();
+        if (
+          snapshot !== undefined &&
+          !this.#shuttingDown &&
+          this.#onBackgroundQuotaSnapshot !== undefined
+        ) {
+          this.#onBackgroundQuotaSnapshot(snapshot);
         }
-      });
+      })().catch(() => {
+        // Background quota observation must never throw unhandled errors.
+      }),
+    ).finally(() => {
+      if (this.#quotaRefreshPromise === task) {
+        this.#quotaRefreshPromise = undefined;
+      }
+    });
     this.#quotaRefreshPromise = task;
   }
 
@@ -542,12 +679,13 @@ export class AcpAdapter implements HarnessAdapter {
   > {
     if (
       this.#flavor !== "agy" ||
+      this.#shuttingDown ||
       nonEmptyTrimmed(this.#daemonEnv.STAR_DISABLE_AGY_QUOTA) === "1"
     ) {
       return undefined;
     }
     this.#lastQuotaRefreshMs = Date.now();
-    return await this.#fetchAgyQuota();
+    return await this.#trackQuotaPromise(this.#fetchAgyQuota());
   }
 
   async runTurn(
@@ -675,14 +813,7 @@ export class AcpAdapter implements HarnessAdapter {
       this.#latestWorkerIdBySession.set(request.sessionId, worker.workerId);
       this.#latestWorkerBySession.set(request.sessionId, worker);
 
-      const workerHandle = {
-        workerId: worker.workerId,
-        harness: worker.harness,
-        ...(worker.client.pid !== undefined ? { pid: worker.client.pid } : {}),
-        ...(worker.harnessVersion !== undefined
-          ? { harnessVersion: worker.harnessVersion }
-          : {}),
-      } satisfies HarnessWorkerHandle;
+      const workerHandle = StdioWorkerPool.toWorkerHandle(worker);
 
       const activeTurnState: ActiveAcpTurnState = {
         starTurnId: request.turnId,
@@ -778,10 +909,16 @@ export class AcpAdapter implements HarnessAdapter {
       });
 
       try {
-        // 1. Establish or resume ACP session.
+        // 1. Establish or restore ACP session.
         if (sessionState === undefined) {
           if (request.nativeSessionId !== undefined) {
-            if (!workerMeta.init.capabilities.supportsResume) {
+            const useLoadRestore =
+              this.#sessionRestoreMethod === "load" &&
+              workerMeta.init.capabilities.supportsLoadSession;
+            if (
+              !useLoadRestore &&
+              !workerMeta.init.capabilities.supportsResume
+            ) {
               return {
                 status: "failed",
                 observedTarget: {
@@ -796,9 +933,12 @@ export class AcpAdapter implements HarnessAdapter {
               };
             }
             currentTargetNativeSessionId = request.nativeSessionId;
+            const restoreMethod = useLoadRestore
+              ? "session/load"
+              : "session/resume";
             try {
               const rawResume = await worker.client.request(
-                "session/resume",
+                restoreMethod,
                 {
                   sessionId: request.nativeSessionId,
                   cwd: request.cwd,
@@ -838,6 +978,9 @@ export class AcpAdapter implements HarnessAdapter {
                   error: {
                     code: kind === "not_found" ? "not_found" : "harness_error",
                     message,
+                    ...(rpcCode !== undefined
+                      ? { detail: `rpcCode=${String(rpcCode)}` }
+                      : {}),
                   },
                   nativeContextRecoverable: false,
                 };
@@ -1222,21 +1365,7 @@ export class AcpAdapter implements HarnessAdapter {
                 message,
               });
               const observed = emitDivergenceAndFinalTarget(undefined);
-              const observedAt = new Date().toISOString();
-
-              if (errCode === "auth_failed" || errCode === "rate_limited") {
-                onEvent({
-                  kind: "quota_snapshot",
-                  snapshot: {
-                    harness: this.harness,
-                    observedAt,
-                    ...(errCode === "auth_failed"
-                      ? { authError: message }
-                      : { rateLimitError: message }),
-                    windows: this.#latestQuotaSnapshot?.windows ?? [],
-                  },
-                });
-              }
+              this.#emitQuotaErrorSnapshot(errCode, message, onEvent);
 
               const wasCancelled =
                 activeTurnState.interruptRequested &&
@@ -1273,7 +1402,7 @@ export class AcpAdapter implements HarnessAdapter {
                   code: mappedCode,
                   message,
                   ...(rpcCode !== undefined
-                    ? { nativeCode: String(rpcCode) }
+                    ? { detail: `rpcCode=${String(rpcCode)}` }
                     : {}),
                 },
                 nativeContextRecoverable: true,
@@ -1289,6 +1418,7 @@ export class AcpAdapter implements HarnessAdapter {
           error instanceof JsonRpcProtocolError ? error.rpcCode : undefined;
         const message = error instanceof Error ? error.message : String(error);
         const kind = classifyAcpRpcAuthOrRecoverableError({ rpcCode, message });
+        this.#emitQuotaErrorSnapshot(kind, message, onEvent);
         return {
           status: "failed",
           observedTarget: {
@@ -1300,6 +1430,9 @@ export class AcpAdapter implements HarnessAdapter {
           error: {
             code: kind,
             message,
+            ...(rpcCode !== undefined
+              ? { detail: `rpcCode=${String(rpcCode)}` }
+              : {}),
           },
           nativeContextRecoverable:
             !resumeRejected && (sessionState?.promptEverDispatched ?? false),
@@ -1376,9 +1509,15 @@ export class AcpAdapter implements HarnessAdapter {
 
   async shutdown(): Promise<void> {
     this.#shuttingDown = true;
+    for (const controller of this.#activeQuotaAbortControllers) {
+      controller.abort();
+    }
     this.#latestWorkerIdBySession.clear();
     this.#latestWorkerBySession.clear();
-    await this.#pool.shutdownHarness(this.harness);
+    await Promise.all([
+      this.#pool.shutdownHarness(this.harness),
+      ...Array.from(this.#activeQuotaPromises, (p) => p.catch(() => undefined)),
+    ]);
   }
 }
 

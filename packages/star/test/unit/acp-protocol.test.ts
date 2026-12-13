@@ -8,6 +8,7 @@ import {
   extractAcpCatalogFromConfigOptions,
   extractAcpObservedTarget,
   extractAcpToolCallParentId,
+  extractToolOutputText,
   isAcpReplayUpdate,
   mapAcpSessionUpdate,
   parseAcpInitializeResult,
@@ -718,18 +719,258 @@ void describe("acp-protocol tool call linking, replay suppression, usage, and ta
     const gWeekly = snapshot.windows.find(
       (w) => w.windowKey === "gemini:weekly",
     );
+    assert.equal(gWeekly?.scope, "pool");
+    assert.equal(gWeekly?.pool, "gemini");
     assert.equal(gWeekly?.remainingPercent, 88);
     assert.equal(gWeekly?.usedPercent, 12);
     assert.equal(gWeekly?.resetsAt, "2026-12-20T00:17:34Z");
     assert.equal(gWeekly?.windowDurationMins, 10080);
 
     const g5h = snapshot.windows.find((w) => w.windowKey === "gemini:5h");
+    assert.equal(g5h?.scope, "pool");
+    assert.equal(g5h?.pool, "gemini");
     assert.equal(g5h?.remainingPercent, 94);
     assert.equal(g5h?.windowDurationMins, 300);
 
     const pWeekly = snapshot.windows.find((w) => w.windowKey === "3p:weekly");
+    assert.equal(pWeekly?.scope, "pool");
+    assert.equal(pWeekly?.pool, "3p");
     assert.equal(pWeekly?.remainingPercent, 100);
     assert.equal(pWeekly?.resetsAt, undefined);
+
+    const unknownPoolSnap = parseAgyUsageOutput(
+      JSON.stringify({
+        groups: [
+          {
+            name: "Experimental Unmapped",
+            buckets: [
+              { id: "mystery-5h", window: "5h", remaining_fraction: 0.5 },
+            ],
+          },
+        ],
+      }),
+      "2026-12-13T08:05:00.000Z",
+    );
+    assert.equal(unknownPoolSnap?.windows[0]?.scope, "unknown");
+    assert.equal(unknownPoolSnap?.windows[0]?.pool, undefined);
+  });
+
+  void it("preserves unknown sessionUpdate as native_other, handles top-level content/diff/locations, and keeps ptc.child_calls backfill link-only", () => {
+    const toolStates = new Map<string, AcpToolCallState>();
+
+    // Unknown sessionUpdate maps to native_other with nativeType and nativePayload.
+    const unknownUpdate = mapAcpSessionUpdate(
+      {
+        sessionId: "s_unk",
+        update: {
+          sessionUpdate: "future_telemetry_event",
+          id: "ft_1",
+          detail: { step: 2 },
+        },
+      },
+      {
+        harnessVersion: "1.5.30",
+        observedAt: "2026-12-13T00:00:00.000Z",
+        toolStates,
+      },
+    );
+    assert.equal(unknownUpdate.events.length, 1);
+    assert.equal(unknownUpdate.events[0]?.kind, "transcript_item");
+    if (unknownUpdate.events[0]?.kind === "transcript_item") {
+      assert.equal(unknownUpdate.events[0].itemKind, "native_other");
+      assert.equal(
+        unknownUpdate.events[0].nativeType,
+        "future_telemetry_event",
+      );
+      assert.deepEqual(unknownUpdate.events[0].nativePayload, {
+        sessionId: "s_unk",
+        update: {
+          sessionUpdate: "future_telemetry_event",
+          id: "ft_1",
+          detail: { step: 2 },
+        },
+      });
+    }
+
+    // Standard ACP top-level update.content with content & diff blocks + locations.
+    const topContentUpdate = mapAcpSessionUpdate(
+      {
+        sessionId: "s_unk",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_diff",
+          title: "edit",
+          status: "completed",
+          content: [
+            {
+              type: "content",
+              content: { type: "text", text: "Applied edit cleanly" },
+            },
+            {
+              type: "diff",
+              path: "src/app.ts",
+              oldText: "oldVal",
+              newText: "newVal",
+            },
+          ],
+        },
+      },
+      {
+        harnessVersion: "1.5.30",
+        observedAt: "2026-12-13T00:00:01.000Z",
+        toolStates,
+      },
+    );
+    assert.equal(topContentUpdate.events[0]?.kind, "tool_call");
+    if (topContentUpdate.events[0]?.kind === "tool_call") {
+      assert.ok(
+        topContentUpdate.events[0].outputText?.includes("Applied edit cleanly"),
+      );
+      assert.ok(topContentUpdate.events[0].outputText?.includes("src/app.ts"));
+      assert.ok(topContentUpdate.events[0].outputText?.includes("newVal"));
+    }
+
+    const locOnlyUpdate = mapAcpSessionUpdate(
+      {
+        sessionId: "s_unk",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_loc",
+          title: "search",
+          status: "completed",
+          locations: [{ path: "src/main.ts", line: 42 }],
+        },
+      },
+      {
+        harnessVersion: "1.5.30",
+        observedAt: "2026-12-13T00:00:02.000Z",
+        toolStates,
+      },
+    );
+    if (locOnlyUpdate.events[0]?.kind === "tool_call") {
+      assert.equal(locOnlyUpdate.events[0].outputText, "src/main.ts:42");
+    }
+
+    // Completed child without parent, then parent completes with ptc.child_calls -> backfill must NOT emit synthetic output!
+    mapAcpSessionUpdate(
+      {
+        sessionId: "s_unk",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_orphan_child",
+          title: "read",
+          status: "completed",
+          rawInput: { path: "a.txt" },
+          rawOutput: { content: [{ type: "text", text: "CHILD_DATA" }] },
+        },
+      },
+      {
+        harnessVersion: "0.8.8",
+        observedAt: "2026-12-13T00:00:03.000Z",
+        toolStates,
+      },
+    );
+    const parentBackfill = mapAcpSessionUpdate(
+      {
+        sessionId: "s_unk",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_ptc_parent",
+          title: "run_code",
+          status: "completed",
+          rawOutput: {
+            content: [{ type: "text", text: "PARENT_DATA" }],
+            details: {
+              ptc: {
+                child_calls: [
+                  {
+                    child_tool_call_id: "tc_orphan_child",
+                    parent_tool_call_id: "tc_ptc_parent",
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      {
+        harnessVersion: "0.8.8",
+        observedAt: "2026-12-13T00:00:04.000Z",
+        toolStates,
+      },
+    );
+    assert.equal(parentBackfill.events.length, 2);
+    const backfillEvent = parentBackfill.events[1];
+    assert.equal(backfillEvent?.kind, "tool_call");
+    if (backfillEvent?.kind === "tool_call") {
+      assert.equal(backfillEvent.toolCallId, "tc_orphan_child");
+      assert.equal(backfillEvent.parentToolCallId, "tc_ptc_parent");
+      assert.equal(backfillEvent.parentLinkOnly, true);
+      assert.equal(backfillEvent.inputPayload, undefined);
+      assert.equal(backfillEvent.outputPayload, undefined);
+      assert.equal(backfillEvent.outputText, undefined);
+    }
+
+    // Direct extractToolOutputText check across rawOutput, top-level content/diff, and locations.
+    assert.equal(
+      extractToolOutputText(undefined, [
+        { type: "content", content: { type: "text", text: "ok-block" } },
+      ]),
+      "ok-block",
+    );
+    assert.equal(
+      extractToolOutputText(undefined, [
+        { type: "diff", path: "a.ts", oldText: "1", newText: "2" },
+      ]),
+      "--- a.ts\n+++ a.ts\n- 1\n+ 2",
+    );
+    assert.equal(
+      extractToolOutputText(undefined, undefined, [{ path: "b.ts", line: 7 }]),
+      "b.ts:7",
+    );
+
+    // Placeholder rawInput `{}` sets inputCompleteness="unknown", then real update sets allowInputUpdate=true & inputCompleteness="complete".
+    const placeholderInit = mapAcpSessionUpdate(
+      {
+        sessionId: "s_unk",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_ph_unit",
+          title: "read",
+          status: "pending",
+          rawInput: {},
+        },
+      },
+      {
+        harnessVersion: "1.5.30",
+        observedAt: "2026-12-13T00:00:05.000Z",
+        toolStates,
+      },
+    );
+    if (placeholderInit.events[0]?.kind === "tool_call") {
+      assert.equal(placeholderInit.events[0].inputCompleteness, "unknown");
+      assert.equal(placeholderInit.events[0].allowInputUpdate, undefined);
+    }
+    const placeholderFilled = mapAcpSessionUpdate(
+      {
+        sessionId: "s_unk",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_ph_unit",
+          status: "in_progress",
+          rawInput: { path: "real.txt" },
+        },
+      },
+      {
+        harnessVersion: "1.5.30",
+        observedAt: "2026-12-13T00:00:06.000Z",
+        toolStates,
+      },
+    );
+    if (placeholderFilled.events[0]?.kind === "tool_call") {
+      assert.equal(placeholderFilled.events[0].inputCompleteness, "complete");
+      assert.equal(placeholderFilled.events[0].allowInputUpdate, true);
+    }
   });
 
   void it("classifies -32000 auth errors and -32002 missing native session errors", () => {

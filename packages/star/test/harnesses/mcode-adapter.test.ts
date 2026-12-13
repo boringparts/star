@@ -4,7 +4,12 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import { createMcodeAdapter } from "../../src/adapters/acp-adapter.ts";
-import { StdioWorkerPool } from "../../src/adapters/jsonrpc-stdio.ts";
+import { acpSessionCreateOrLoadResultSchema } from "../../src/adapters/acp-protocol.ts";
+import { buildManagedHarnessEnv } from "../../src/adapters/env.ts";
+import {
+  JsonRpcStdioClient,
+  StdioWorkerPool,
+} from "../../src/adapters/jsonrpc-stdio.ts";
 import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
 import { withIsolatedMcodeTestEnv } from "../support/acp-test-env.ts";
 import { runSharedAdapterContractSuite } from "../support/adapter-behavior-suite.ts";
@@ -196,11 +201,41 @@ void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Complet
   );
 
   void it(
-    "handoff §4.5: marks -32002 missing/empty session unrecoverable vs restores prior turn context on cold resume, and recovers HTTP 400 retry + session/cancel across restart",
+    "handoff §4.5: marks real pre-allocated empty session -32002 unrecoverable, isolates real session/load replay, restores prior turn context on cold resume, and recovers HTTP 400 retry + session/cancel across restart",
     { timeout: 120_000 },
     async () => {
       await withIsolatedMcodeTestEnv(async (ctx) => {
-        // 1. Unprompted / nonexistent native session fails session/resume with -32002 and nativeContextRecoverable=false.
+        // 1. Pre-allocate a real mcode session via session/new WITHOUT sending session/prompt,
+        //    close/terminate process, then verify cold session/resume returns real -32002 and nativeContextRecoverable=false.
+        const preallocClient = new JsonRpcStdioClient({
+          command: ctx.mcodePath,
+          args: ["acp"],
+          cwd: ctx.repoDir,
+          env: buildManagedHarnessEnv(ctx.env),
+        });
+        let preallocatedSessionId = "";
+        try {
+          await preallocClient.request(
+            "initialize",
+            {
+              protocolVersion: 1,
+              clientCapabilities: {},
+              clientInfo: { name: "star-s2-prealloc", version: "1.0.0" },
+            },
+            15_000,
+          );
+          const createdRaw = await preallocClient.request(
+            "session/new",
+            { cwd: ctx.repoDir, mcpServers: [] },
+            15_000,
+          );
+          const created = acpSessionCreateOrLoadResultSchema.parse(createdRaw);
+          assert.ok(created.sessionId !== undefined);
+          preallocatedSessionId = created.sessionId;
+        } finally {
+          await preallocClient.terminate();
+        }
+
         const adapterA = createMcodeAdapter({
           pool: new StdioWorkerPool(),
           daemonEnv: ctx.env,
@@ -210,7 +245,7 @@ void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Complet
             {
               sessionId: "s_empty_resume",
               turnId: "t_empty_resume",
-              nativeSessionId: "mvs_00000000000000000000000000000000",
+              nativeSessionId: preallocatedSessionId,
               target: {
                 harness: "mcode",
                 model: "custom_provider:star-local/star-local",
@@ -223,6 +258,7 @@ void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Complet
           );
           assert.equal(emptyResume.status, "failed");
           assert.equal(emptyResume.error?.code, "not_found");
+          assert.equal(emptyResume.error?.detail, "rpcCode=-32002");
           assert.equal(emptyResume.nativeContextRecoverable, false);
 
           // 2. Completed Turn 1 -> shut down process -> Turn 2 resumes via session/resume with prior context intact.
@@ -294,6 +330,88 @@ void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Complet
               true,
               "Cold session/resume must carry Turn 1 assistant message back to the LLM",
             );
+
+            // 2b. Verify real mcode 0.8.8 `session/load` pushes Turn 1 history replay chunks AND AcpAdapter isolates them from Turn 2b transcript.
+            const loadProbeClient = new JsonRpcStdioClient({
+              command: ctx.mcodePath,
+              args: ["acp"],
+              cwd: ctx.repoDir,
+              env: buildManagedHarnessEnv(ctx.env),
+            });
+            const loadReplayNotifications: unknown[] = [];
+            loadProbeClient.onNotification((notif) => {
+              if (notif.method === "session/update") {
+                loadReplayNotifications.push(notif.params);
+              }
+            });
+            try {
+              await loadProbeClient.request(
+                "initialize",
+                {
+                  protocolVersion: 1,
+                  clientCapabilities: {},
+                  clientInfo: { name: "star-s2-load-probe", version: "1.0.0" },
+                },
+                15_000,
+              );
+              await loadProbeClient.request(
+                "session/load",
+                {
+                  sessionId: persistedNativeId,
+                  cwd: ctx.repoDir,
+                  mcpServers: [],
+                },
+                15_000,
+              );
+            } finally {
+              await loadProbeClient.terminate();
+            }
+            const serializedLoadReplay = JSON.stringify(
+              loadReplayNotifications,
+            );
+            assert.equal(
+              serializedLoadReplay.includes("REPLY:FIRST_TURN_CONTEXT"),
+              true,
+              "Expected real mcode 0.8.8 session/load to emit Turn 1 assistant replay notification",
+            );
+
+            const adapterLoad = createMcodeAdapter({
+              pool: new StdioWorkerPool(),
+              daemonEnv: ctx.env,
+              sessionRestoreMethod: "load",
+            });
+            try {
+              const loadTurnEvents: HarnessStreamEvent[] = [];
+              const turnLoad = await adapterLoad.runTurn(
+                {
+                  sessionId: "s_persist_load",
+                  turnId: "t_persist_load",
+                  nativeSessionId: persistedNativeId,
+                  target: {
+                    harness: "mcode",
+                    model: "custom_provider:star-local/star-local",
+                  },
+                  prompt: "marker:LOAD_REPLAY_ISOLATED",
+                  cwd: ctx.repoDir,
+                  tracingEnabled: false,
+                },
+                (ev) => loadTurnEvents.push(ev),
+              );
+              assert.equal(turnLoad.status, "completed");
+              assert.equal(turnLoad.resultText, "REPLY:LOAD_REPLAY_ISOLATED");
+              assert.equal(
+                loadTurnEvents.some(
+                  (ev) =>
+                    ev.kind === "transcript_item" &&
+                    (ev.contentText?.includes("FIRST_TURN_CONTEXT") ||
+                      ev.contentText?.includes("REPLY:FIRST_TURN_CONTEXT")),
+                ),
+                false,
+                "Real mcode session/load replay must never be recorded as new turn transcript items",
+              );
+            } finally {
+              await adapterLoad.shutdown();
+            }
 
             // 3. HTTP 400 retry loop interrupted once via session/cancel -> stopReason=cancelled & usageIncomplete=true -> resume again!
             let canceled = false;

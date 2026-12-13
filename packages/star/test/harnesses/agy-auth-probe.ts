@@ -60,10 +60,66 @@ void describe("quality:conditional authenticated agy ACP probe (no session/promp
         const baseConfig = created.configOptions ?? [];
         const modelOpt = findAcpConfigOption(baseConfig, "model");
         assert.ok(modelOpt !== undefined);
-        assert.ok((modelOpt.options?.length ?? 0) > 0);
+        const modelOptions = modelOpt.options ?? [];
+        assert.ok(modelOptions.length > 0);
 
-        const effortOpt = findAcpConfigOption(baseConfig, "effort");
-        assert.ok(effortOpt !== undefined);
+        // Scan/switch models via session/set_config_option to locate one exposing an effort option
+        // (supports default models like gemini-pro-orchestrator that omit thought_level).
+        const perModelConfigs = new Map<string, typeof baseConfig>();
+        if (modelOpt.currentValue !== undefined) {
+          perModelConfigs.set(modelOpt.currentValue, baseConfig);
+        }
+        let effortModelValue: string | undefined = findAcpConfigOption(
+          baseConfig,
+          "effort",
+        )?.options?.length
+          ? modelOpt.currentValue
+          : undefined;
+        let effortOpt = findAcpConfigOption(baseConfig, "effort");
+        let switchedModelViaRpc = false;
+
+        const orderedCandidates = [
+          ...modelOptions.filter((o) => o.value !== modelOpt.currentValue),
+          ...modelOptions.filter((o) => o.value === modelOpt.currentValue),
+        ];
+        for (const candidate of orderedCandidates) {
+          if (
+            effortOpt !== undefined &&
+            (effortOpt.options?.length ?? 0) > 0 &&
+            switchedModelViaRpc
+          ) {
+            break;
+          }
+          const rawSwitched = await client.request(
+            "session/set_config_option",
+            {
+              sessionId,
+              configId: modelOpt.id,
+              value: candidate.value,
+            },
+            15_000,
+          );
+          switchedModelViaRpc = true;
+          const switched = acpSetConfigOptionResultSchema.parse(rawSwitched);
+          perModelConfigs.set(candidate.value, switched.configOptions);
+          const candidateEffort = findAcpConfigOption(
+            switched.configOptions,
+            "effort",
+          );
+          if (
+            candidateEffort !== undefined &&
+            (candidateEffort.options?.length ?? 0) > 0
+          ) {
+            effortModelValue = candidate.value;
+            effortOpt = candidateEffort;
+            break;
+          }
+        }
+
+        assert.ok(
+          effortOpt !== undefined && (effortOpt.options?.length ?? 0) > 0,
+          "Expected at least one agy model advertising an effort option",
+        );
         const validEffort = effortOpt.options?.[0]?.value;
         assert.ok(validEffort !== undefined);
 
@@ -106,7 +162,11 @@ void describe("quality:conditional authenticated agy ACP probe (no session/promp
         }
         assert.equal(rejectedCode, -32602);
 
-        const models = extractAcpCatalogFromConfigOptions("agy", baseConfig);
+        const models = extractAcpCatalogFromConfigOptions(
+          "agy",
+          baseConfig,
+          perModelConfigs,
+        );
         assert.equal(models.length > 0, true);
 
         await client.request("session/close", { sessionId }, 10_000);
@@ -119,6 +179,7 @@ void describe("quality:conditional authenticated agy ACP probe (no session/promp
             harness: "agy",
             version: init.harnessVersion,
             modelsDiscovered: models.map((m) => m.model),
+            testedModel: effortModelValue ?? modelOpt.currentValue,
             testedEffortSet: validEffort,
             invalidEffortErrorCode: rejectedCode,
             invalidEffortMessage: rejectedMessage,

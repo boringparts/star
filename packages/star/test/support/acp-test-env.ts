@@ -117,7 +117,7 @@ export async function assertPinnedAgyBinary(
   const resolved = resolveExecutableOnPath("agy", pathEnv);
   if (resolved === undefined) {
     throw new Error(
-      `Pinned agy binary (${expected}) not found on PATH (${pathEnv ?? ""}). Install via ${pinnedHarnessVersions.agy.installScriptUrl}.`,
+      `Pinned agy binary (${expected}) not found on PATH (${pathEnv ?? ""}). Install from ${pinnedHarnessVersions.agy.linuxAmd64ArchiveUrl}.`,
     );
   }
   const { stdout } = await execFileAsync(resolved, ["--version"], {

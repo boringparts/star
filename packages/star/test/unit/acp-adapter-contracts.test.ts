@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   mkdtempSync,
@@ -11,15 +12,22 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 
+import { z } from "zod";
+
 import {
   AcpAdapter,
   createAgyAdapter,
   createMcodeAdapter,
 } from "../../src/adapters/acp-adapter.ts";
 import { StdioWorkerPool } from "../../src/adapters/jsonrpc-stdio.ts";
-import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
+import type {
+  HarnessStreamEvent,
+  HarnessWorkerHandle,
+} from "../../src/adapters/types.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
+import { ensureDaemonClient } from "../../src/rpc/ensure-daemon.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
+import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
 
 const tempDirs: string[] = [];
 
@@ -33,6 +41,21 @@ function writeExecutableScript(filePath: string, body: string): void {
   writeFileSync(filePath, body, "utf8");
   chmodSync(filePath, 0o755);
 }
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const argvLogEntrySchema = z.object({
+  argv: z.array(z.string()).optional(),
+  pid: z.number().optional(),
+  grandchildPid: z.number().optional(),
+});
 
 /**
  * Installs a configurable fake ACP binary (supporting `acp`, `--version`, and
@@ -52,6 +75,7 @@ function installFakeAcpBinary(
   const targetPath = path.join(binDir, commandName);
   const script = `#!${process.execPath}
 import { appendFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import readline from "node:readline";
 
 const args = process.argv.slice(2);
@@ -68,6 +92,10 @@ if (args.includes("--version")) {
 }
 
 if (args[0] === "usage") {
+  if (scenario === "usage_stdout_429") {
+    process.stdout.write(JSON.stringify({ error: { code: 429, message: "HTTP 429 quota exceeded in stdout" } }) + "\\n");
+    process.exit(1);
+  }
   const delay = ${String(options.usageDelayMs ?? 0)};
   await new Promise((r) => setTimeout(r, delay));
   process.stdout.write(JSON.stringify({
@@ -251,6 +279,10 @@ rl.on("line", (line) => {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
       return;
     }
+    if (scenario === "new_rate_limited") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: 429, message: "HTTP 429 Too Many Requests during session/new" } });
+      return;
+    }
     const sid = ${JSON.stringify(commandName)} + "_sess_" + (++sessionSeq);
     sessionCwds.set(sid, msg.params.cwd);
     const defaultModel = ${JSON.stringify(commandName)} === "mcode" ? "custom_provider:star-local/star-local" : "gemini-4-neon";
@@ -270,6 +302,10 @@ rl.on("line", (line) => {
   if (msg.method === "session/resume") {
     if (scenario === "resume_not_found") {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "Resource not found: " + msg.params.sessionId } });
+      return;
+    }
+    if (scenario === "resume_auth_failed") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required on session/resume" } });
       return;
     }
     const sid = msg.params.sessionId;
@@ -302,6 +338,10 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/set_config_option") {
+    if (scenario === "config_rate_limited" && msg.params.configId === "model") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: 429, message: "HTTP 429 quota exceeded during set_config_option" } });
+      return;
+    }
     const sid = msg.params.sessionId;
     const cfg = sessionConfigs.get(sid) || { model: "gemini-4-neon", effort: "high", perm: "default" };
     if (scenario === "diverge_config" && msg.params.configId === "model") {
@@ -337,6 +377,34 @@ rl.on("line", (line) => {
     if (active) {
       clearTimeout(active.timer);
       activePrompts.delete(msg.params.sessionId);
+      if (scenario === "cancel_loses_to_end_turn") {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: msg.params.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "msg_natural_win",
+              content: { type: "text", text: "NATURAL_END_TURN_WON" },
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: active.rpcId,
+          result: { stopReason: "end_turn" },
+        });
+        return;
+      }
+      if (scenario === "cancel_loses_to_error") {
+        send({
+          jsonrpc: "2.0",
+          id: active.rpcId,
+          error: { code: -32603, message: "Natural backend inference failure" },
+        });
+        return;
+      }
       send({
         jsonrpc: "2.0",
         id: active.rpcId,
@@ -353,6 +421,194 @@ rl.on("line", (line) => {
     const sid = msg.params.sessionId;
     const cwd = sessionCwds.get(sid) || process.cwd();
     const curPrompt = ++promptSeq;
+
+    if (scenario === "spawn_group_and_hang") {
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });
+      if (argvLogPath && child.pid !== undefined) {
+        appendFileSync(argvLogPath, JSON.stringify({ grandchildPid: child.pid, pid: process.pid }) + "\\n");
+      }
+      const timer = setTimeout(() => {}, 60000);
+      activePrompts.set(sid, { rpcId: msg.id, timer });
+      return;
+    }
+
+    if (scenario === "cancel_loses_to_end_turn" || scenario === "cancel_loses_to_error") {
+      const timer = setTimeout(() => {
+        activePrompts.delete(sid);
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 5000);
+      activePrompts.set(sid, { rpcId: msg.id, timer });
+      return;
+    }
+
+    if (scenario === "rich_acp_frames") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_meta_only",
+            title: "inspect",
+            kind: "read",
+            _meta: { traceTag: "meta-only-frame" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_placeholder",
+            title: "edit",
+            kind: "edit",
+            status: "pending",
+            rawInput: {},
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_placeholder",
+            status: "in_progress",
+            rawInput: { path: "sample.txt" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_placeholder",
+            status: "completed",
+            content: [
+              { type: "content", content: { type: "text", text: "DIFF_APPLIED" } },
+              { type: "diff", path: "sample.txt", oldText: "old", newText: "new" },
+            ],
+            locations: [{ path: "sample.txt", line: 10 }],
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_inprog_only",
+            title: "search",
+            kind: "search",
+            _meta: { stage: "start" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_inprog_only",
+            status: "in_progress",
+            rawInput: { query: "needle" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_inprog_only",
+            status: "completed",
+            rawOutput: { matches: 2 },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_orphan_child",
+            title: "read",
+            kind: "read",
+            status: "completed",
+            rawInput: { path: "child.txt" },
+            rawOutput: { content: [{ type: "text", text: "CHILD_OUT" }] },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_ptc_parent",
+            title: "run_code",
+            kind: "other",
+            status: "completed",
+            rawInput: { code: "tools.read()" },
+            rawOutput: {
+              content: [{ type: "text", text: "PARENT_OUT" }],
+              details: {
+                ptc: {
+                  child_calls: [
+                    { child_tool_call_id: "tc_orphan_child", parent_tool_call_id: "tc_ptc_parent" },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "custom_vendor_update",
+            id: "cv_1",
+            vendorFlag: true,
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "msg_rich",
+            content: { type: "text", text: "RICH_OK" },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
 
     if (scenario === "crash_mid_turn") {
       send({
@@ -1258,6 +1514,551 @@ void describe("acp-adapter contracts", () => {
       ]);
     } finally {
       await adapter.shutdown();
+    }
+  });
+
+  void it("MF-1: reports pgid on workerHandle and lets close --force / kill terminate unknown ACP turn process groups", async () => {
+    const dir = createTempDir("acp-mf1-pgid-");
+    const binDir = path.join(dir, "bin");
+    const repoDir = path.join(dir, "repo");
+    const stateDir = path.join(dir, "state");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "t@star.local"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "user.name", "Star Test"], { cwd: repoDir });
+    writeFileSync(path.join(repoDir, "README.md"), "# mf1\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+    const rpcLogPath = path.join(dir, "rpc.log");
+    const argvLogPath = path.join(dir, "argv.log");
+    installFakeAcpBinary(binDir, "agy", {
+      versionString: "agy 1.5.30",
+      scenario: "spawn_group_and_hang",
+      rpcLogPath,
+      argvLogPath,
+    });
+
+    // 1. Direct adapter workerHandle check: pgid must be populated on Linux.
+    const pool = new StdioWorkerPool();
+    const adapter = createAgyAdapter({
+      pool,
+      daemonEnv: { PATH: binDir, HOME: dir, STAR_DISABLE_AGY_QUOTA: "1" },
+    });
+    let resolveHandle!: (h: HarnessWorkerHandle) => void;
+    const handlePromise = new Promise<HarnessWorkerHandle>((resolve) => {
+      resolveHandle = resolve;
+    });
+    try {
+      const turnPromise = adapter.runTurn(
+        {
+          sessionId: "s_pgid_unit",
+          turnId: "t_pgid_unit",
+          target: { harness: "agy", model: "gemini-4-neon" },
+          prompt: "hang",
+          cwd: repoDir,
+          tracingEnabled: false,
+        },
+        () => {},
+        (h) => {
+          resolveHandle(h);
+        },
+      );
+      const capturedHandle = await Promise.race([
+        handlePromise,
+        new Promise<never>((_, reject) => {
+          setTimeout(
+            () => reject(new Error("Timed out waiting for workerHandle")),
+            3000,
+          );
+        }),
+      ]);
+      assert.ok(capturedHandle.pid !== undefined && capturedHandle.pid > 0);
+      if (process.platform !== "win32") {
+        assert.equal(capturedHandle.pgid, capturedHandle.pid);
+      }
+      await adapter.shutdown();
+      await turnPromise;
+    } finally {
+      await adapter.shutdown();
+    }
+
+    // 2. Full daemon crash -> restart reconcile (`unknown`) -> `close --force` (`aborted`) kills -pgid group including grandchild!
+    const daemonBinDir = path.join(dir, "daemon-bin");
+    mkdirSync(daemonBinDir, { recursive: true });
+    const daemonArgvLogPath = path.join(dir, "daemon-argv.log");
+    installFakeAcpBinary(daemonBinDir, "agy", {
+      versionString: "agy 1.5.30",
+      scenario: "spawn_group_and_hang",
+      rpcLogPath: path.join(dir, "daemon-rpc.log"),
+      argvLogPath: daemonArgvLogPath,
+    });
+    const sockDir = mkdtempSync(path.join(os.tmpdir(), "acp-mf1-sock-"));
+    tempDirs.push(sockDir);
+    const socketPath = path.join(sockDir, "d.sock");
+    const daemonEnv = sanitizeIsolatedBaseEnv(process.env, {
+      HOME: dir,
+      MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+      CODEX_HOME: path.join(dir, "codex-home"),
+      STAR_STATE_DIR: stateDir,
+      STAR_WORKTREES_DIR: path.join(dir, "worktrees"),
+      STAR_SOCKET_PATH: socketPath,
+      STAR_DISABLE_AGY_QUOTA: "1",
+      PATH: `${daemonBinDir}${path.delimiter}${process.env.PATH ?? ""}`,
+    });
+
+    const daemon1 = await ensureDaemonClient({ env: daemonEnv });
+    const diag1Res = await daemon1.client.diagnostics.$get();
+    assert.equal(diag1Res.status, 200);
+    const daemon1Pid = (await diag1Res.json()).pid;
+
+    const invRes = await daemon1.client.v1.sessions.invoke.$post({
+      json: {
+        harness: "agy",
+        model: "gemini-4-neon",
+        workspace: "inherit",
+        cwd: repoDir,
+        prompt: "spawn-group",
+      },
+    });
+    assert.equal(invRes.status, 201);
+    const inv = await invRes.json();
+    const sessionId = inv.session.sessionId;
+    const turnId = inv.turn.turnId;
+
+    let workerPid = 0;
+    let grandchildPid = 0;
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      try {
+        const lines = readFileSync(daemonArgvLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => argvLogEntrySchema.parse(JSON.parse(l)));
+        const found = lines.findLast((l) => l.grandchildPid !== undefined);
+        if (found?.grandchildPid !== undefined && found.pid !== undefined) {
+          grandchildPid = found.grandchildPid;
+          workerPid = found.pid;
+          break;
+        }
+      } catch {
+        // Wait for fake binary to spawn grandchild.
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(workerPid > 0 && isPidAlive(workerPid));
+    assert.ok(grandchildPid > 0 && isPidAlive(grandchildPid));
+
+    // Crash daemon1 via SIGKILL without touching the ACP worker process group.
+    process.kill(daemon1Pid, "SIGKILL");
+    const exitDeadline = Date.now() + 4000;
+    while (Date.now() < exitDeadline && isPidAlive(daemon1Pid)) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(isPidAlive(daemon1Pid), false);
+
+    // Reconnect via daemon2 -> runs reconcileInflightTurnsOnStartup() -> turn is `unknown`.
+    const daemon2 = await ensureDaemonClient({ env: daemonEnv });
+    const diag2Res = await daemon2.client.diagnostics.$get();
+    assert.equal(diag2Res.status, 200);
+    const daemon2Pid = (await diag2Res.json()).pid;
+    try {
+      const statusRes = await daemon2.client.v1.turns[":turnId"].$get({
+        param: { turnId },
+      });
+      assert.equal(statusRes.status, 200);
+      const statusData = await statusRes.json();
+      assert.equal(statusData.turn.status, "unknown");
+
+      const closeRes = await daemon2.client.v1.sessions[
+        ":sessionId"
+      ].close.$post({
+        param: { sessionId },
+        json: { force: true },
+      });
+      assert.equal(closeRes.status, 200);
+      const closed = await closeRes.json();
+      assert.equal(closed.session.lifecycle, "aborted");
+      assert.equal(closed.session.summaryStatus, "aborted");
+      assert.equal(isPidAlive(workerPid), false);
+      assert.equal(isPidAlive(grandchildPid), false);
+    } finally {
+      try {
+        process.kill(daemon2Pid, "SIGTERM");
+      } catch {
+        // Already dead.
+      }
+      const stopDeadline = Date.now() + 4000;
+      while (Date.now() < stopDeadline && isPidAlive(daemon2Pid)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+  });
+
+  void it("MF-3: persists placeholder rawInput updates, in_progress input completeness=complete, no-rawInput/Output frames, native_other, and link-only ptc.child_calls in SQLite", async () => {
+    const dir = createTempDir("acp-mf3-coord-");
+    const binDir = path.join(dir, "bin");
+    const repoDir = path.join(dir, "repo");
+    const stateDir = path.join(dir, "state");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "t@star.local"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "user.name", "Star Test"], { cwd: repoDir });
+    writeFileSync(path.join(repoDir, "README.md"), "# mf3\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+    const rpcLogPath = path.join(dir, "rpc.log");
+    installFakeAcpBinary(binDir, "mcode", {
+      versionString: "mcode 0.8.8",
+      scenario: "rich_acp_frames",
+      rpcLogPath,
+    });
+
+    const storage = new StarStorage({
+      dbPath: path.join(stateDir, "star.sqlite"),
+      stateDir,
+      nodeId: "node-mf3",
+      minFreeDiskBytes: 0,
+    });
+    const coordinator = new DaemonCoordinator({
+      storage,
+      daemonEnv: {
+        PATH: binDir,
+        HOME: dir,
+        STAR_STATE_DIR: stateDir,
+      },
+      dbInitMs: 1,
+    });
+
+    try {
+      const inv = await coordinator.invoke({
+        harness: "mcode",
+        model: "custom_provider:star-local/star-local",
+        workspace: "inherit",
+        cwd: repoDir,
+        prompt: "rich-acp",
+      });
+      assert.equal(inv.ok, true);
+      if (!inv.ok) return;
+
+      const wait = await coordinator.waitForTurns({
+        targets: [inv.body.turn.turnId],
+        mode: "all",
+        timeoutMs: 10_000,
+      });
+      assert.equal(wait.ok, true);
+      if (!wait.ok) return;
+      assert.equal(wait.body.turns[0]?.status, "completed");
+
+      const tx = storage.getSessionTranscript(
+        inv.body.session.sessionId,
+        inv.body.turn.turnId,
+      );
+
+      // 1. Placeholder `{}` then real `{ path: "sample.txt" }` -> tool_calls.input_entry_id points to `{ path: "sample.txt" }` and completeness is `complete`.
+      const placeholderTc = tx.toolCalls.find(
+        (t) => t.toolCallId === "tc_placeholder",
+      );
+      assert.ok(placeholderTc?.inputEntryId !== undefined);
+      const placeholderInRec = storage.getTranscriptRecord(
+        placeholderTc.inputEntryId,
+      );
+      assert.deepEqual(JSON.parse(placeholderInRec?.contentText ?? ""), {
+        path: "sample.txt",
+      });
+      assert.equal(placeholderInRec?.completeness, "complete");
+
+      // Also top-level ACP `update.content` (content + diff) produced outputEntryId with DIFF_APPLIED and diff text.
+      assert.ok(placeholderTc.outputEntryId !== undefined);
+      const placeholderOutRec = storage.getTranscriptRecord(
+        placeholderTc.outputEntryId,
+      );
+      assert.ok(placeholderOutRec?.contentText?.includes("DIFF_APPLIED"));
+      assert.ok(placeholderOutRec?.contentText?.includes("new"));
+
+      // 2. Tool with `rawInput` delivered ONLY on `in_progress` frame gets input entry completeness === "complete".
+      const inprogTc = tx.toolCalls.find(
+        (t) => t.toolCallId === "tc_inprog_only",
+      );
+      assert.ok(inprogTc?.inputEntryId !== undefined);
+      const inprogInRec = storage.getTranscriptRecord(inprogTc.inputEntryId);
+      assert.equal(inprogInRec?.completeness, "complete");
+
+      // 3. Tool frame without rawInput/rawOutput carrying `_meta` (`tc_meta_only`) retains its `nativePayload` in transcript_entries.
+      const metaOnlyEntry = tx.items.find(
+        (i) => i.toolCallId === "tc_meta_only",
+      );
+      assert.ok(metaOnlyEntry !== undefined);
+      const metaOnlyRec = storage.getTranscriptRecord(metaOnlyEntry.entryId);
+      assert.equal(
+        JSON.stringify(metaOnlyRec?.nativePayload ?? null).includes(
+          "meta-only-frame",
+        ),
+        true,
+      );
+
+      // 4. Unknown sessionUpdate `custom_vendor_update` persisted as kind="native_other".
+      const nativeOtherItem = tx.items.find(
+        (i) =>
+          i.kind === "native_other" && i.nativeType === "custom_vendor_update",
+      );
+      assert.ok(nativeOtherItem !== undefined);
+      const nativeOtherRec = storage.getTranscriptRecord(
+        nativeOtherItem.entryId,
+      );
+      assert.ok(nativeOtherRec?.nativePayload !== undefined);
+
+      // 5. `ptc.child_calls` backfill updates `parentToolCallId` WITHOUT inserting duplicate output entry or dropping `nativePayload`.
+      const childTc = tx.toolCalls.find(
+        (t) => t.toolCallId === "tc_orphan_child",
+      );
+      assert.equal(childTc?.parentToolCallId, "tc_ptc_parent");
+      assert.ok(childTc?.outputEntryId !== undefined);
+      const childOutRec = storage.getTranscriptRecord(childTc.outputEntryId);
+      assert.ok(
+        childOutRec?.nativePayload !== undefined,
+        "Child output_entry_id must NOT be overwritten by synthetic entry lacking nativePayload",
+      );
+      const childEntries = tx.items.filter(
+        (i) => i.toolCallId === "tc_orphan_child",
+      );
+      const childOutputEntriesWithOutText = childEntries.filter((i) => {
+        const rec = storage.getTranscriptRecord(i.entryId);
+        return rec?.contentText === "CHILD_OUT";
+      });
+      assert.equal(
+        childOutputEntriesWithOutText.length,
+        1,
+        "Child completion output must not be duplicated during ptc.child_calls backfill",
+      );
+    } finally {
+      await coordinator.shutdown();
+      storage.close();
+    }
+  });
+
+  void it("MF-5 & Optional #2: records pre-prompt 401/429 quota_snapshot, aborts agy usage on shutdown without 20s tail, and falls back to stdout on error", async () => {
+    const dir = createTempDir("acp-mf5-");
+    const binDir = path.join(dir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const rpcLogPath = path.join(dir, "rpc.log");
+    const argvLogPath = path.join(dir, "argv.log");
+
+    // 1. Outer catch 429 on session/new, -32000 on session/resume, 429 on session/set_config_option emit quota_snapshot.
+    for (const [scenario, nativeSessionId, model, expectedField] of [
+      ["new_rate_limited", undefined, "gemini-4-neon", "rateLimitError"],
+      ["resume_auth_failed", "agy_prev_sess", "gemini-4-neon", "authError"],
+      [
+        "config_rate_limited",
+        undefined,
+        "gemini-pro-orchestrator",
+        "rateLimitError",
+      ],
+    ] as const) {
+      installFakeAcpBinary(binDir, "agy", {
+        versionString: "agy 1.5.30",
+        scenario,
+        rpcLogPath,
+        argvLogPath,
+      });
+      const adapter = createAgyAdapter({
+        pool: new StdioWorkerPool(),
+        daemonEnv: { PATH: binDir, HOME: dir, STAR_DISABLE_AGY_QUOTA: "1" },
+      });
+      try {
+        const events: HarnessStreamEvent[] = [];
+        const outcome = await adapter.runTurn(
+          {
+            sessionId: `s_${scenario}`,
+            turnId: `t_${scenario}`,
+            ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+            target: { harness: "agy", model },
+            prompt: "hi",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          (e) => events.push(e),
+        );
+        assert.equal(outcome.status, "failed");
+        const snapEvent = events.find((e) => e.kind === "quota_snapshot");
+        assert.ok(
+          snapEvent !== undefined && snapEvent.kind === "quota_snapshot",
+          `Expected quota_snapshot on ${scenario}`,
+        );
+        assert.ok(snapEvent.snapshot[expectedField] !== undefined);
+      } finally {
+        await adapter.shutdown();
+      }
+    }
+
+    // 2. Slow `agy usage --json` (15s) aborts immediately on `shutdown()` and terminates child process.
+    installFakeAcpBinary(binDir, "agy", {
+      versionString: "agy 1.5.30",
+      usageDelayMs: 15_000,
+      scenario: "normal",
+      rpcLogPath,
+      argvLogPath,
+    });
+    const slowQuotaAdapter = createAgyAdapter({
+      pool: new StdioWorkerPool(),
+      daemonEnv: { PATH: binDir, HOME: dir },
+    });
+    const probeRes = await slowQuotaAdapter.probe(dir);
+    assert.equal(probeRes.health.status, "ready");
+    // Wait briefly so background `agy usage --json` child process starts and logs its PID.
+    let usagePid = 0;
+    const waitPidDeadline = Date.now() + 2000;
+    while (Date.now() < waitPidDeadline) {
+      const entries = readFileSync(argvLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => argvLogEntrySchema.parse(JSON.parse(l)));
+      const usageEntry = entries.findLast((e) => e.argv?.[0] === "usage");
+      if (usageEntry?.pid !== undefined) {
+        usagePid = usageEntry.pid;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(usagePid > 0);
+    const tShutdownStart = Date.now();
+    await slowQuotaAdapter.shutdown();
+    const shutdownElapsedMs = Date.now() - tShutdownStart;
+    assert.equal(
+      shutdownElapsedMs < 2000,
+      true,
+      `shutdown took ${shutdownElapsedMs}ms (did not abort agy usage --json!)`,
+    );
+    let usageStillAlive = true;
+    try {
+      process.kill(usagePid, 0);
+    } catch {
+      usageStillAlive = false;
+    }
+    assert.equal(
+      usageStillAlive,
+      false,
+      "agy usage --json child process leaked after shutdown()",
+    );
+
+    // 3. Optional #2: empty stderr + 429 on stdout falls back to stdout in probeQuota().
+    installFakeAcpBinary(binDir, "agy", {
+      versionString: "agy 1.5.30",
+      scenario: "usage_stdout_429",
+      rpcLogPath,
+      argvLogPath,
+    });
+    const stdoutErrAdapter = createAgyAdapter({
+      pool: new StdioWorkerPool(),
+      daemonEnv: { PATH: binDir, HOME: dir },
+    });
+    try {
+      const snap = await stdoutErrAdapter.probeQuota();
+      assert.ok(snap !== undefined);
+      assert.ok(snap.rateLimitError?.includes("429"));
+    } finally {
+      await stdoutErrAdapter.shutdown();
+    }
+  });
+
+  void it("Evidence 3: settles cancel-vs-end_turn as completed and cancel-vs-natural-error as failed", async () => {
+    const dir = createTempDir("acp-cancel-race-");
+    const binDir = path.join(dir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const rpcLogPath = path.join(dir, "rpc.log");
+
+    // 1. session/cancel sent, harness returns stopReason="end_turn" -> completed.
+    installFakeAcpBinary(binDir, "mcode", {
+      versionString: "mcode 0.8.8",
+      scenario: "cancel_loses_to_end_turn",
+      rpcLogPath,
+    });
+    const adapterEndTurn = createMcodeAdapter({
+      pool: new StdioWorkerPool(),
+      daemonEnv: { PATH: binDir, HOME: dir },
+    });
+    try {
+      const res = await adapterEndTurn.runTurn(
+        {
+          sessionId: "s_race_1",
+          turnId: "t_race_1",
+          target: {
+            harness: "mcode",
+            model: "custom_provider:star-local/star-local",
+          },
+          prompt: "race-end-turn",
+          cwd: dir,
+          tracingEnabled: false,
+        },
+        () => {},
+        () => {
+          setTimeout(() => {
+            void adapterEndTurn.interruptTurn("t_race_1");
+          }, 40);
+        },
+      );
+      assert.equal(res.status, "completed");
+      assert.equal(res.resultText, "NATURAL_END_TURN_WON");
+      assert.equal(
+        readRpcLog(rpcLogPath).some((c) => c.method === "session/cancel"),
+        true,
+      );
+    } finally {
+      await adapterEndTurn.shutdown();
+    }
+
+    // 2. session/cancel sent, harness rejects with natural backend RPC error (-32603) -> failed.
+    installFakeAcpBinary(binDir, "mcode", {
+      versionString: "mcode 0.8.8",
+      scenario: "cancel_loses_to_error",
+      rpcLogPath,
+    });
+    const adapterErr = createMcodeAdapter({
+      pool: new StdioWorkerPool(),
+      daemonEnv: { PATH: binDir, HOME: dir },
+    });
+    try {
+      const beforeCount = readRpcLog(rpcLogPath).length;
+      const res = await adapterErr.runTurn(
+        {
+          sessionId: "s_race_2",
+          turnId: "t_race_2",
+          target: {
+            harness: "mcode",
+            model: "custom_provider:star-local/star-local",
+          },
+          prompt: "race-error",
+          cwd: dir,
+          tracingEnabled: false,
+        },
+        () => {},
+        () => {
+          setTimeout(() => {
+            void adapterErr.interruptTurn("t_race_2");
+          }, 40);
+        },
+      );
+      assert.equal(res.status, "failed");
+      assert.equal(res.error?.code, "harness_error");
+      assert.equal(
+        readRpcLog(rpcLogPath)
+          .slice(beforeCount)
+          .some((c) => c.method === "session/cancel"),
+        true,
+      );
+    } finally {
+      await adapterErr.shutdown();
     }
   });
 });

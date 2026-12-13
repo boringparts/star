@@ -46,10 +46,17 @@ jobs:
           OPENCODE_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.opencode.version);')
           MCODE_PKG=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(`${pinnedHarnessVersions.mcode.npmPackage}@${pinnedHarnessVersions.mcode.version}`);')
           MCODE_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.mcode.version);')
-          AGY_URL=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.agy.installScriptUrl);')
+          AGY_URL=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.agy.linuxAmd64ArchiveUrl);')
+          AGY_SHA512=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.agy.linuxAmd64Sha512);')
+          AGY_BIN=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.agy.archiveBinaryName);')
           AGY_VER=$(node --input-type=module -e 'import { pinnedHarnessVersions } from "./packages/tooling-config/harness-versions.ts"; process.stdout.write(pinnedHarnessVersions.agy.version);')
           npm install -g --ignore-scripts=false "$CODEX_PKG" "$OPENCODE_PKG" "$MCODE_PKG"
-          curl -fsSL "$AGY_URL" | bash -s -- --dir "$NPM_CONFIG_PREFIX/bin"
+          AGY_STAGING=$(mktemp -d)
+          curl -fsSL -o "$AGY_STAGING/agy.tar.gz" "$AGY_URL"
+          printf '%s  %s\n' "$AGY_SHA512" "$AGY_STAGING/agy.tar.gz" | sha512sum -c -
+          tar -xzf "$AGY_STAGING/agy.tar.gz" -C "$AGY_STAGING" "$AGY_BIN"
+          install -m 0755 "$AGY_STAGING/$AGY_BIN" "$NPM_CONFIG_PREFIX/bin/agy"
+          rm -rf "$AGY_STAGING"
           ACTUAL_VER=$(codex --version)
           echo "Installed codex: $ACTUAL_VER (expected codex-cli $CODEX_VER)"
           test "$ACTUAL_VER" = "codex-cli $CODEX_VER"

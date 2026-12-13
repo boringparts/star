@@ -10,7 +10,11 @@ import { StdioWorkerPool } from "../../src/adapters/jsonrpc-stdio.ts";
 import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
-import { withPackageTempDir } from "../support/codex-test-env.ts";
+import {
+  buildIsolatedPathWithoutHarnesses,
+  sanitizeIsolatedBaseEnv,
+  withPackageTempDir,
+} from "../support/codex-test-env.ts";
 
 function writeMockCodexBinary(binDir: string, scriptBody: string): string {
   const binPath = path.join(binDir, "codex");
@@ -293,18 +297,26 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
   void it("never echoes requested effort on failure and updates observedTarget + records divergence on thread/settings/updated and model/rerouted", async () => {
     await withPackageTempDir("codex-unit-obs-", async (dir) => {
       const binDir = path.join(dir, "bin");
+      const homeDir = path.join(dir, "home");
       const codexHome = path.join(dir, "codex-home");
       const stateDir = path.join(dir, "state");
       mkdirSync(binDir, { recursive: true });
+      mkdirSync(homeDir, { recursive: true });
       mkdirSync(codexHome, { recursive: true });
       mkdirSync(stateDir, { recursive: true });
       writeMockCodexBinary(binDir, statefulMockCodexScript);
 
-      const env = {
-        ...process.env,
-        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+      const env = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: homeDir,
+        MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+        STAR_STATE_DIR: stateDir,
+        PATH: buildIsolatedPathWithoutHarnesses(
+          `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          new Set(["agy", "mcode"]),
+          dir,
+        ),
         CODEX_HOME: codexHome,
-      };
+      });
       const pool = new StdioWorkerPool();
       const adapter = new CodexAdapter({ daemonEnv: env, pool });
 
@@ -421,16 +433,24 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
   void it("invalidates stale worker thread cache across concurrent sessions so thread/resume is never skipped", async () => {
     await withPackageTempDir("codex-unit-pool-race-", async (dir) => {
       const binDir = path.join(dir, "bin");
+      const homeDir = path.join(dir, "home");
       const codexHome = path.join(dir, "codex-home");
       mkdirSync(binDir, { recursive: true });
+      mkdirSync(homeDir, { recursive: true });
       mkdirSync(codexHome, { recursive: true });
       writeMockCodexBinary(binDir, statefulMockCodexScript);
 
-      const env = {
-        ...process.env,
-        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+      const env = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: homeDir,
+        MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+        STAR_STATE_DIR: path.join(dir, "state"),
+        PATH: buildIsolatedPathWithoutHarnesses(
+          `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          new Set(["agy", "mcode"]),
+          dir,
+        ),
         CODEX_HOME: codexHome,
-      };
+      });
       const pool = new StdioWorkerPool();
       const adapter = new CodexAdapter({
         daemonEnv: env,
@@ -606,19 +626,27 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
   void it("folds equivalent commandExecution outputDelta, retains mismatches/empty reasoning/notLoaded items, falls back PWD in probeQuota, and drains shutdown", async () => {
     await withPackageTempDir("codex-unit-fold-", async (dir) => {
       const binDir = path.join(dir, "bin");
+      const homeDir = path.join(dir, "home");
       const codexHome = path.join(dir, "codex-home");
       const stateDir = path.join(dir, "state");
       mkdirSync(binDir, { recursive: true });
+      mkdirSync(homeDir, { recursive: true });
       mkdirSync(codexHome, { recursive: true });
       mkdirSync(stateDir, { recursive: true });
       writeMockCodexBinary(binDir, statefulMockCodexScript);
 
-      const env = {
-        ...process.env,
-        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+      const env = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: homeDir,
+        MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+        STAR_STATE_DIR: stateDir,
+        PATH: buildIsolatedPathWithoutHarnesses(
+          `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          new Set(["agy", "mcode"]),
+          dir,
+        ),
         CODEX_HOME: codexHome,
         PWD: path.join(dir, "deleted-nonexistent-cwd"),
-      };
+      });
 
       // Optional 1: probeQuota succeeds even when PWD does not exist
       const quotaPool = new StdioWorkerPool();

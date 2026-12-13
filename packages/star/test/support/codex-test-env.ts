@@ -4,7 +4,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -283,10 +285,67 @@ export type IsolatedCodexTestEnv = {
   stopDaemonGracefully(): Promise<void>;
 };
 
+function directoryContainsAnyCommand(
+  dir: string,
+  commands: ReadonlySet<string>,
+): boolean {
+  const exts =
+    process.platform === "win32" ? ["", ".exe", ".cmd", ".bat", ".com"] : [""];
+  for (const cmd of commands) {
+    for (const ext of exts) {
+      if (existsSync(path.join(dir, `${cmd}${ext}`))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Mirrors only PATH entries that contain `agy` or `mcode`, stripping those
+ * executables so Codex S2 tests (which retain host `$HOME` for `fnm`) never
+ * probe or create state under host `~/.agy-gem` or `~/.minimax`.
+ */
+export function buildIsolatedPathWithoutHarnesses(
+  rawPath: string | undefined,
+  excludedCommands: ReadonlySet<string>,
+  scratchRoot: string,
+): string {
+  if (rawPath === undefined || rawPath.trim().length === 0) {
+    return "";
+  }
+  const entries = rawPath.split(path.delimiter).filter((d) => d.length > 0);
+  const mirrorBase = path.join(scratchRoot, "isolated-bin");
+  const outDirs: string[] = [];
+
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    const dir = entries[idx]!;
+    if (!directoryContainsAnyCommand(dir, excludedCommands)) {
+      outDirs.push(dir);
+      continue;
+    }
+    const mirrorDir = path.join(mirrorBase, String(idx));
+    mkdirSync(mirrorDir, { recursive: true });
+    for (const name of readdirSync(dir)) {
+      const base =
+        process.platform === "win32"
+          ? name.replace(/\.(?:exe|cmd|bat|com)$/iu, "").toLowerCase()
+          : name;
+      if (excludedCommands.has(base)) {
+        continue;
+      }
+      symlinkSync(path.join(dir, name), path.join(mirrorDir, name));
+    }
+    outDirs.push(mirrorDir);
+  }
+  return outDirs.join(path.delimiter);
+}
+
 /**
  * Provisions an empty isolated `CODEX_HOME` inside `packages/star/test-results/`
- * (outside `/tmp`), retains the host `$HOME`, initializes an isolated git repo,
- * and ensures all daemon-managed `codex` worker processes exit cleanly on teardown.
+ * (outside `/tmp`), retains the host `$HOME`, isolates `MINIMAX_DATA_DIR`, excludes
+ * `agy`/`mcode` from `PATH`, initializes an isolated git repo, and ensures all
+ * daemon-managed `codex` worker processes exit cleanly on teardown.
  */
 export async function withIsolatedCodexTestEnv(
   t: TestContext,
@@ -301,6 +360,7 @@ export async function withIsolatedCodexTestEnv(
   const base = ensurePackageTestResultsDir();
   const rootDir = mkdtempSync(path.join(base, "codex-home-"));
   const codexHome = path.join(rootDir, "codex-home");
+  const minimaxDataDir = path.join(rootDir, "minimax-data");
   const opencodeXdg = path.join(rootDir, "opencode-xdg");
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
@@ -308,6 +368,7 @@ export async function withIsolatedCodexTestEnv(
   const socketPath = path.join(sockDir, "d.sock");
 
   mkdirSync(codexHome, { recursive: true });
+  mkdirSync(minimaxDataDir, { recursive: true });
   for (const sub of ["data", "config", "state", "cache"]) {
     mkdirSync(path.join(opencodeXdg, sub), { recursive: true });
   }
@@ -325,8 +386,15 @@ export async function withIsolatedCodexTestEnv(
   execFileSync("git", ["add", "README.md"], { cwd: repoDir });
   execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir });
 
+  const isolatedPath = buildIsolatedPathWithoutHarnesses(
+    options.extraEnv?.PATH ?? process.env.PATH,
+    new Set(["agy", "mcode"]),
+    rootDir,
+  );
+
   const env = sanitizeIsolatedBaseEnv(process.env, {
     CODEX_HOME: codexHome,
+    MINIMAX_DATA_DIR: minimaxDataDir,
     XDG_DATA_HOME: path.join(opencodeXdg, "data"),
     XDG_CONFIG_HOME: path.join(opencodeXdg, "config"),
     XDG_STATE_HOME: path.join(opencodeXdg, "state"),
@@ -344,6 +412,7 @@ export async function withIsolatedCodexTestEnv(
         }
       : {}),
     ...options.extraEnv,
+    PATH: isolatedPath,
   });
 
   const getDaemonClient = async (): Promise<DaemonClient> => {

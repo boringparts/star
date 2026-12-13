@@ -108,6 +108,7 @@ export type AcpToolCallState = {
   nativeType?: string | undefined;
   parentToolCallId?: string | undefined;
   status: ToolCallStatus;
+  completeness?: TranscriptCompleteness | undefined;
   rawInput?: unknown;
   rawOutput?: unknown;
   outputText?: string | undefined;
@@ -604,12 +605,70 @@ function mapAcpToolStatus(
   return isUpdateNotification ? (previousStatus ?? "in_progress") : "started";
 }
 
+function extractAcpDiffText(part: Record<string, unknown>): string | undefined {
+  if (typeof part.diff === "string" && part.diff.length > 0) {
+    return part.diff;
+  }
+  const diffPath = nonEmptyTrimmed(part.path);
+  const oldText =
+    typeof part.oldText === "string"
+      ? part.oldText
+      : typeof part.old_text === "string"
+        ? part.old_text
+        : undefined;
+  const newText =
+    typeof part.newText === "string"
+      ? part.newText
+      : typeof part.new_text === "string"
+        ? part.new_text
+        : undefined;
+  if (
+    diffPath === undefined &&
+    oldText === undefined &&
+    newText === undefined
+  ) {
+    return undefined;
+  }
+  const lines: string[] = [];
+  if (diffPath !== undefined) {
+    lines.push(`--- ${diffPath}`, `+++ ${diffPath}`);
+  }
+  if (oldText !== undefined) {
+    lines.push(`- ${oldText}`);
+  }
+  if (newText !== undefined) {
+    lines.push(`+ ${newText}`);
+  }
+  return lines.join("\n");
+}
+
 function extractAcpTextContent(content: unknown): string {
   if (typeof content === "string") {
     return content;
   }
   if (isPlainRecord(content)) {
-    return typeof content.text === "string" ? content.text : "";
+    if (typeof content.text === "string") {
+      return content.text;
+    }
+    if (
+      content.type === "diff" ||
+      content.newText !== undefined ||
+      content.new_text !== undefined ||
+      typeof content.diff === "string"
+    ) {
+      return extractAcpDiffText(content) ?? "";
+    }
+    if (content.content !== undefined) {
+      return extractAcpTextContent(content.content);
+    }
+    if (
+      content.type === "terminal" &&
+      typeof content.terminalId === "string" &&
+      content.terminalId.length > 0
+    ) {
+      return `[terminal:${content.terminalId}]`;
+    }
+    return "";
   }
   if (Array.isArray(content)) {
     return content
@@ -620,11 +679,42 @@ function extractAcpTextContent(content: unknown): string {
   return "";
 }
 
-function extractToolOutputText(rawOutput: unknown): string | undefined {
-  if (typeof rawOutput === "string") {
-    return rawOutput.length > 0 ? rawOutput : undefined;
+function extractAcpLocationsText(locations: unknown): string | undefined {
+  if (!Array.isArray(locations) || locations.length === 0) {
+    return undefined;
   }
-  if (isPlainRecord(rawOutput)) {
+  const lines: string[] = [];
+  for (const loc of locations) {
+    if (!isPlainRecord(loc)) {
+      continue;
+    }
+    const filePath = nonEmptyTrimmed(loc.path);
+    if (filePath === undefined) {
+      continue;
+    }
+    const lineNum =
+      typeof loc.line === "number" && Number.isInteger(loc.line)
+        ? `:${String(loc.line)}`
+        : "";
+    lines.push(`${filePath}${lineNum}`);
+  }
+  return lines.length > 0 ? lines.join("\n") : undefined;
+}
+
+/**
+ * Extracts readable output text from ACP `rawOutput`, falling back to standard
+ * top-level `update.content` (including `content`/`diff` blocks) and `locations`.
+ */
+export function extractToolOutputText(
+  rawOutput: unknown,
+  updateContent?: unknown,
+  updateLocations?: unknown,
+): string | undefined {
+  if (typeof rawOutput === "string") {
+    if (rawOutput.length > 0) {
+      return rawOutput;
+    }
+  } else if (isPlainRecord(rawOutput)) {
     const contentText = extractAcpTextContent(rawOutput.content);
     if (contentText.length > 0) {
       return contentText;
@@ -636,7 +726,11 @@ function extractToolOutputText(rawOutput: unknown): string | undefined {
       return rawOutput.output;
     }
   }
-  return undefined;
+  const topContentText = extractAcpTextContent(updateContent);
+  if (topContentText.length > 0) {
+    return topContentText;
+  }
+  return extractAcpLocationsText(updateLocations);
 }
 
 function toJsonPayloadRecord(
@@ -831,21 +925,51 @@ export function mapAcpSessionUpdate(
     const nextParentId =
       extractAcpToolCallParentId(update) ?? existing?.parentToolCallId;
     const status = mapAcpToolStatus(update.status, isUpdate, existing?.status);
+    const hasOwnRawInput =
+      update.rawInput !== undefined || update.input !== undefined;
     const rawInput =
       update.rawInput !== undefined
         ? update.rawInput
         : update.input !== undefined
           ? update.input
           : existing?.rawInput;
+    const hasOwnRawOutput =
+      update.rawOutput !== undefined || update.output !== undefined;
+    const hasOwnOutputContent = update.content !== undefined;
     const rawOutput =
       update.rawOutput !== undefined
         ? update.rawOutput
         : update.output !== undefined
           ? update.output
           : existing?.rawOutput;
-    const outputText = extractToolOutputText(rawOutput) ?? existing?.outputText;
+    const rawExtractedOutputText = extractToolOutputText(
+      rawOutput,
+      update.content,
+      update.locations,
+    );
+    const outputText =
+      rawExtractedOutputText ??
+      (hasOwnRawOutput || hasOwnOutputContent
+        ? undefined
+        : existing?.outputText);
     const isTerminal =
       status === "completed" || status === "failed" || status === "interrupted";
+    const completeness: TranscriptCompleteness = isTerminal
+      ? "complete"
+      : "unknown";
+    const inputPayload = toJsonPayloadRecord(rawInput, "input");
+    const outputPayload = toJsonPayloadRecord(rawOutput, "output");
+    const isEmptyPlaceholderInput =
+      isPlainRecord(rawInput) &&
+      Object.keys(rawInput).length === 0 &&
+      !isTerminal;
+    const inputCompleteness: TranscriptCompleteness = isEmptyPlaceholderInput
+      ? "unknown"
+      : "complete";
+    const allowInputUpdate =
+      hasOwnRawInput &&
+      existing !== undefined &&
+      JSON.stringify(rawInput) !== JSON.stringify(existing.rawInput);
 
     const nextState: AcpToolCallState = {
       toolCallId,
@@ -853,6 +977,7 @@ export function mapAcpSessionUpdate(
       nativeType,
       ...(nextParentId !== undefined ? { parentToolCallId: nextParentId } : {}),
       status,
+      completeness,
       ...(rawInput !== undefined ? { rawInput } : {}),
       ...(rawOutput !== undefined ? { rawOutput } : {}),
       ...(outputText !== undefined ? { outputText } : {}),
@@ -861,11 +986,6 @@ export function mapAcpSessionUpdate(
     };
     context.toolStates.set(toolCallId, nextState);
 
-    const completeness: TranscriptCompleteness = isTerminal
-      ? "complete"
-      : "unknown";
-    const inputPayload = toJsonPayloadRecord(rawInput, "input");
-    const outputPayload = toJsonPayloadRecord(rawOutput, "output");
     const events: HarnessStreamEvent[] = [
       {
         kind: "tool_call",
@@ -880,6 +1000,8 @@ export function mapAcpSessionUpdate(
         status,
         observedAt: context.observedAt,
         completeness,
+        ...(inputPayload !== undefined ? { inputCompleteness } : {}),
+        ...(allowInputUpdate ? { allowInputUpdate: true } : {}),
         ...(inputPayload !== undefined ? { inputPayload } : {}),
         ...(outputText !== undefined ? { outputText } : {}),
         ...(outputPayload !== undefined ? { outputPayload } : {}),
@@ -887,7 +1009,7 @@ export function mapAcpSessionUpdate(
       },
     ];
 
-    // If a parent tool completion arrives with `ptc.child_calls`, backfill any earlier child missing its parent link.
+    // If a parent tool completion arrives with `ptc.child_calls`, emit a link-only update so existing child outputs are never overwritten.
     for (const childId of extractPtcChildLinks(update, toolCallId)) {
       const childState = context.toolStates.get(childId);
       if (
@@ -895,8 +1017,6 @@ export function mapAcpSessionUpdate(
         childState.parentToolCallId === undefined
       ) {
         childState.parentToolCallId = toolCallId;
-        const childInput = toJsonPayloadRecord(childState.rawInput, "input");
-        const childOutput = toJsonPayloadRecord(childState.rawOutput, "output");
         events.push({
           kind: "tool_call",
           ...versionField,
@@ -909,12 +1029,10 @@ export function mapAcpSessionUpdate(
           toolName: childState.toolName,
           status: childState.status,
           observedAt: context.observedAt,
-          completeness: childState.settled ? "complete" : "unknown",
-          ...(childInput !== undefined ? { inputPayload: childInput } : {}),
-          ...(childState.outputText !== undefined
-            ? { outputText: childState.outputText }
-            : {}),
-          ...(childOutput !== undefined ? { outputPayload: childOutput } : {}),
+          completeness:
+            childState.completeness ??
+            (childState.settled ? "complete" : "unknown"),
+          parentLinkOnly: true,
         });
       }
     }
@@ -922,7 +1040,31 @@ export function mapAcpSessionUpdate(
     return { events };
   }
 
-  return { events: [] };
+  const nativeItemId =
+    nonEmptyTrimmed(update.messageId) ??
+    nonEmptyTrimmed(update.id) ??
+    nonEmptyTrimmed(update.toolCallId);
+  const extraFields = extractExtraFields(
+    update,
+    new Set(["sessionUpdate", "messageId", "id", "toolCallId"]),
+  );
+  return {
+    events: [
+      {
+        kind: "transcript_item",
+        ...versionField,
+        itemKind: "native_other",
+        role: "final",
+        observedAt: context.observedAt,
+        nativeType: updateType,
+        ...(nativeItemId !== undefined ? { nativeItemId } : {}),
+        contentText: JSON.stringify(rawParams),
+        completeness: "complete",
+        ...(extraFields !== undefined ? { extraFields } : {}),
+        nativePayload: rawParams,
+      },
+    ],
+  };
 }
 
 function readNonNegInt(
@@ -1326,7 +1468,7 @@ export function parseAgyUsageOutput(
           : undefined;
 
       windows.push({
-        scope: "account",
+        scope: pool !== undefined ? "pool" : "unknown",
         ...(pool !== undefined ? { pool } : {}),
         windowKey,
         ...(windowDurationMins !== undefined ? { windowDurationMins } : {}),

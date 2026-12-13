@@ -257,6 +257,7 @@ export async function withIsolatedOpenCodeTestEnv(
 
   const env = sanitizeIsolatedBaseEnv(process.env, {
     HOME: homeDir,
+    MINIMAX_DATA_DIR: path.join(rootDir, "minimax-data"),
     XDG_DATA_HOME: xdgData,
     XDG_CONFIG_HOME: xdgConfig,
     XDG_STATE_HOME: xdgState,
