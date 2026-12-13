@@ -1,4 +1,9 @@
-import type { Env, MiddlewareHandler, ValidationTargets } from "hono";
+import type {
+  Env,
+  MiddlewareHandler,
+  TypedResponse,
+  ValidationTargets,
+} from "hono";
 import { validator } from "hono/validator";
 import type { z } from "zod";
 
@@ -46,7 +51,8 @@ export function zValidator<
   {
     in: OptionalTargetIfNoRequiredKeys<Target, z.input<Schema>>;
     out: { [K in Target]: z.output<Schema> };
-  }
+  },
+  Response & TypedResponse<ValidationErrorBody, 400, "json">
 > {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Binds Zod input/output types into Hono's route schema for hc<HubApi> inference.
   return validator(target, (value, context) => {
@@ -83,6 +89,7 @@ export function zValidator<
     {
       in: OptionalTargetIfNoRequiredKeys<Target, z.input<Schema>>;
       out: { [K in Target]: z.output<Schema> };
-    }
+    },
+    Response & TypedResponse<ValidationErrorBody, 400, "json">
   >;
 }

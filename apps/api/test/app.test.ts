@@ -158,6 +158,12 @@ export async function verifyHubRpcCompileContracts(
     // @ts-expect-error nonExistentField does not exist on HubSessionDetailResponse
     const badSessionField: unknown = detail.nonExistentField;
     assert.equal(badSessionField, undefined);
+  } else if (sessionRes.status === 400) {
+    const err = await sessionRes.json();
+    assert.equal(typeof err.code, "string");
+    // @ts-expect-error nonExistentValidationProp does not exist on ValidationErrorBody
+    const badValField: unknown = err.nonExistentValidationProp;
+    assert.equal(badValField, undefined);
   }
 
   await client.api.v1.sessions[":sessionId"].$get(
@@ -1666,6 +1672,1064 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
         assert.equal(nodeDetail.sessionsCount, 2);
         assert.equal(nodeDetail.sessions.length, 2);
       }
+    },
+  );
+
+  void it(
+    "guards same-timestamp session turnStatusRank, allows active observedTarget rerouting, enforces atomic 409 rollback, and rejects invalid createHubApp tokens",
+    { timeout: 30_000 },
+    async (t) => {
+      const { dir, dbPath } = (() => {
+        const tmp = mkdtempSync(path.join(tmpdir(), "star-api-guard-"));
+        return { dir: tmp, dbPath: path.join(tmp, "hub.sqlite") };
+      })();
+      const tokenCheckStorage = new HubStorage({ dbPath });
+      try {
+        assert.throws(
+          () =>
+            createHubApp({
+              storage: tokenCheckStorage,
+              ingestToken: "   ",
+              readToken: READ_TOKEN,
+            }),
+          /ingestToken/i,
+        );
+        assert.throws(
+          () =>
+            createHubApp({
+              storage: tokenCheckStorage,
+              ingestToken: INGEST_TOKEN,
+              readToken: "",
+            }),
+          /readToken/i,
+        );
+        assert.throws(
+          () =>
+            createHubApp({
+              storage: tokenCheckStorage,
+              ingestToken: "same-token",
+              readToken: "same-token",
+            }),
+          /distinct/i,
+        );
+      } finally {
+        tokenCheckStorage.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+
+      const hub = await startTempHubServer();
+      t.after(async () => {
+        await hub.close();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-13T07:00:00.000Z";
+      const t1 = "2026-12-13T07:01:00.000Z";
+      const t2 = "2026-12-13T07:02:00.000Z";
+      const requestedTarget = {
+        harness: "codex",
+        model: "gpt-5-codex",
+        effort: "high",
+      };
+      const workspace = {
+        mode: "inherit" as const,
+        requestedCwd: "/tmp/ws-reroute",
+        effectiveCwd: "/tmp/ws-reroute",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+
+      // 1. Same updatedAt & turnCount out-of-order: unknown arrives first, running arrives second (hub_turns absent).
+      const unknownFirstRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_unknown_first",
+                session: {
+                  sessionId: "ses_same_ts",
+                  nodeId: "node-order",
+                  lifecycle: "open",
+                  summaryStatus: "unknown",
+                  executionTarget: requestedTarget,
+                  effortSelection: "explicit",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_pending_arrival",
+                  latestTurnStatus: "unknown",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(unknownFirstRes.status, 200);
+
+      const runningLateSameTsRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_running_late",
+                session: {
+                  sessionId: "ses_same_ts",
+                  nodeId: "node-order",
+                  lifecycle: "open",
+                  summaryStatus: "running",
+                  executionTarget: requestedTarget,
+                  effortSelection: "explicit",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  latestTurnId: "trn_pending_arrival",
+                  latestTurnStatus: "running",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(runningLateSameTsRes.status, 200);
+
+      const sameTsSessionRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_same_ts" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(sameTsSessionRes.status, 200);
+      if (sameTsSessionRes.status === 200) {
+        const detail = await sameTsSessionRes.json();
+        assert.equal(detail.session.summaryStatus, "unknown");
+        assert.equal(detail.session.latestTurnStatus, "unknown");
+        assert.equal(detail.session.nativeContextRecoverable, true);
+      }
+
+      // 2. Active running turn accepts model/rerouted observedTarget evolution (200) and updates readback.
+      const turnStartRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_reroute_1",
+                session: {
+                  sessionId: "ses_reroute",
+                  nodeId: "node-order",
+                  lifecycle: "open",
+                  summaryStatus: "running",
+                  executionTarget: requestedTarget,
+                  effortSelection: "explicit",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    provider: "openai",
+                    model: "gpt-5-codex",
+                    effort: "high",
+                    nativeSessionId: "thr_reroute",
+                  },
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  latestTurnId: "trn_reroute_1",
+                  latestTurnStatus: "running",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: "h_trn_reroute_initial",
+                turn: {
+                  turnId: "trn_reroute_1",
+                  sessionId: "ses_reroute",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget,
+                  effortSelection: "explicit",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    provider: "openai",
+                    model: "gpt-5-codex",
+                    effort: "high",
+                    nativeSessionId: "thr_reroute",
+                  },
+                  promptText: "Start task",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(turnStartRes.status, 200);
+
+      const reroutedRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_reroute_updated",
+                turn: {
+                  turnId: "trn_reroute_1",
+                  sessionId: "ses_reroute",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget,
+                  effortSelection: "explicit",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    provider: "openai",
+                    model: "gpt-5-codex-mini",
+                    effort: "medium",
+                    nativeSessionId: "thr_reroute",
+                  },
+                  promptText: "Start task",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(reroutedRes.status, 200);
+
+      const reroutedTurnRead = await client.api.v1.turns[":turnId"].$get(
+        { param: { turnId: "trn_reroute_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(reroutedTurnRead.status, 200);
+      if (reroutedTurnRead.status === 200) {
+        const turnDetail = await reroutedTurnRead.json();
+        assert.equal(turnDetail.turn.observedTarget?.model, "gpt-5-codex-mini");
+        assert.equal(turnDetail.turn.observedTarget?.effort, "medium");
+        assert.equal(turnDetail.turn.requestedTarget.model, "gpt-5-codex");
+      }
+
+      // 3. Forged factHash tampering on immutable entry returns 409, while incremental merge + full-row replay returns 200.
+      const entInitRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_reroute_done_delta",
+                turn: {
+                  turnId: "trn_reroute_1",
+                  sessionId: "ses_reroute",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget,
+                  effortSelection: "explicit",
+                  resultText: "Rerouted completion",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t1,
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: "forged-same-hash",
+                entry: {
+                  entryId: "ent_forged_1",
+                  sessionId: "ses_reroute",
+                  sequence: 1,
+                  turnId: "trn_reroute_1",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentText: "Start task",
+                  byteLength: 10,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(entInitRes.status, 200);
+
+      // Full-row terminal replay with different factHash succeeds idempotently.
+      const fullTurnReplayRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_reroute_full_row_hash",
+                turn: {
+                  turnId: "trn_reroute_1",
+                  sessionId: "ses_reroute",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget,
+                  effortSelection: "explicit",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    provider: "openai",
+                    model: "gpt-5-codex-mini",
+                    effort: "medium",
+                    nativeSessionId: "thr_reroute",
+                  },
+                  promptText: "Start task",
+                  resultText: "Rerouted completion",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t1,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(fullTurnReplayRes.status, 200);
+
+      // 4. Mixed batch with 409 conflict rolls back ALL writes atomically (heartbeat, new session, polluted child turn, tampered entry).
+      const mixedConflictBatch = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t2,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_new_uncommitted",
+                session: {
+                  sessionId: "ses_uncommitted_new",
+                  nodeId: "node-order",
+                  lifecycle: "open",
+                  summaryStatus: "created",
+                  executionTarget: requestedTarget,
+                  effortSelection: "explicit",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 0,
+                  createdAt: t2,
+                  updatedAt: t2,
+                },
+              },
+              {
+                factHash: "h_ses_conflict_harness",
+                session: {
+                  sessionId: "ses_reroute",
+                  nodeId: "node-order",
+                  lifecycle: "open",
+                  summaryStatus: "running",
+                  executionTarget: {
+                    harness: "opencode",
+                    model: "other/model",
+                  },
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 2,
+                  createdAt: t0,
+                  updatedAt: t2,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: "h_trn_polluted",
+                turn: {
+                  turnId: "trn_polluted",
+                  sessionId: "ses_reroute",
+                  turnSeq: 2,
+                  status: "running",
+                  requestedTarget: {
+                    harness: "opencode",
+                    model: "other/model",
+                  },
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t2,
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: "forged-same-hash",
+                entry: {
+                  entryId: "ent_forged_1",
+                  sessionId: "ses_reroute",
+                  sequence: 1,
+                  turnId: "trn_reroute_1",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentText: "TAMPERED TASK",
+                  byteLength: 13,
+                  completeness: "missing_gap",
+                },
+              },
+            ],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(mixedConflictBatch.status, 409);
+      if (mixedConflictBatch.status === 409) {
+        const body = await mixedConflictBatch.json();
+        assert.deepStrictEqual(body.acked, []);
+        assert.deepStrictEqual(body.unconfirmed, []);
+        assert.equal(body.conflicts.length, 2);
+      }
+
+      // Verify zero DB side effects after 409 rollback.
+      const nodeOrderRes = await client.api.v1.nodes[":nodeId"].$get(
+        { param: { nodeId: "node-order" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(nodeOrderRes.status, 200);
+      if (nodeOrderRes.status === 200) {
+        const nodeDetail = await nodeOrderRes.json();
+        assert.equal(nodeDetail.lastHeartbeatAt, t1);
+        assert.equal(nodeDetail.sessionsCount, 2);
+      }
+
+      const uncommittedSessionRes = await client.api.v1.sessions[
+        ":sessionId"
+      ].$get(
+        { param: { sessionId: "ses_uncommitted_new" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(uncommittedSessionRes.status, 404);
+
+      const pollutedTurnRes = await client.api.v1.turns[":turnId"].$get(
+        { param: { turnId: "trn_polluted" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(pollutedTurnRes.status, 404);
+
+      const rerouteSessionRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_reroute" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(rerouteSessionRes.status, 200);
+      if (rerouteSessionRes.status === 200) {
+        const detail = await rerouteSessionRes.json();
+        assert.equal(detail.turns.length, 1);
+        assert.equal(detail.session.executionTarget.harness, "codex");
+      }
+
+      const originalEntryRes = await client.api.v1["transcript-entries"][
+        ":entryId"
+      ].$get(
+        { param: { entryId: "ent_forged_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(originalEntryRes.status, 200);
+      if (originalEntryRes.status === 200) {
+        const rec = await originalEntryRes.json();
+        assert.equal(rec.contentText, "Start task");
+      }
+
+      // 5. Same-timestamp forward progression (running -> stopping -> unknown) and late stopping guard.
+      const t3 = "2026-12-13T07:03:00.000Z";
+      const t4 = "2026-12-13T07:04:00.000Z";
+      for (const step of [
+        {
+          factHash: "h_fwd_running",
+          status: "running" as const,
+          recoverable: false,
+        },
+        {
+          factHash: "h_fwd_stopping",
+          status: "stopping" as const,
+          recoverable: false,
+        },
+        {
+          factHash: "h_fwd_unknown",
+          status: "unknown" as const,
+          recoverable: true,
+        },
+        {
+          factHash: "h_fwd_late_stopping",
+          status: "stopping" as const,
+          recoverable: false,
+        },
+      ]) {
+        const stepRes = await client.api.v1.ingest.batch.$post(
+          {
+            json: {
+              nodeId: "node-order",
+              sentAt: t1,
+              blobs: [],
+              attachments: [],
+              sessions: [
+                {
+                  factHash: step.factHash,
+                  session: {
+                    sessionId: "ses_same_ts_fwd",
+                    nodeId: "node-order",
+                    lifecycle: "open",
+                    summaryStatus: step.status,
+                    executionTarget: requestedTarget,
+                    effortSelection: "explicit",
+                    workspace,
+                    archiveMode: "hub",
+                    nativeContextRecoverable: step.recoverable,
+                    turnCount: 1,
+                    latestTurnId: "trn_fwd_1",
+                    latestTurnStatus: step.status,
+                    createdAt: t0,
+                    updatedAt: t0,
+                  },
+                },
+              ],
+              turns: [],
+              transcriptEntries: [],
+              toolCalls: [],
+              milestones: [],
+              usageLedger: [],
+              quotaSnapshots: [],
+            },
+          },
+          { headers: makeAuthHeaders(INGEST_TOKEN) },
+        );
+        assert.equal(stepRes.status, 200);
+      }
+
+      const fwdSessionRead = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_same_ts_fwd" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(fwdSessionRead.status, 200);
+      if (fwdSessionRead.status === 200) {
+        const detail = await fwdSessionRead.json();
+        assert.equal(detail.session.summaryStatus, "unknown");
+        assert.equal(detail.session.nativeContextRecoverable, true);
+      }
+
+      // 6. Active requestedTarget mutation -> 409; post-terminal observedTarget & tampered terminal resultText (forged factHash) -> 409; dup turnSeq -> 409.
+      const activeReqMutRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t3,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_active_init",
+                turn: {
+                  turnId: "trn_active_guard",
+                  sessionId: "ses_same_ts_fwd",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget,
+                  effortSelection: "explicit",
+                  hasTranscriptGap: false,
+                  startedAt: t1,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(activeReqMutRes.status, 200);
+
+      const badReqTargetRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t3,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_active_tampered_req",
+                turn: {
+                  turnId: "trn_active_guard",
+                  sessionId: "ses_same_ts_fwd",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget: { harness: "codex", model: "gpt-5.4" },
+                  effortSelection: "explicit",
+                  hasTranscriptGap: false,
+                  startedAt: t1,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(badReqTargetRes.status, 409);
+
+      const postTerminalObservedTamper = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t3,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_reroute_full_row_hash",
+                turn: {
+                  turnId: "trn_reroute_1",
+                  sessionId: "ses_reroute",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget,
+                  effortSelection: "explicit",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    provider: "openai",
+                    model: "gpt-tampered-after-close",
+                    effort: "medium",
+                    nativeSessionId: "thr_reroute",
+                  },
+                  promptText: "Start task",
+                  resultText: "TAMPERED completion",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t1,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(postTerminalObservedTamper.status, 409);
+
+      const dupSeqHttpRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t3,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_dup_seq_http",
+                turn: {
+                  turnId: "trn_dup_seq_http",
+                  sessionId: "ses_reroute",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget,
+                  effortSelection: "explicit",
+                  hasTranscriptGap: false,
+                  startedAt: t3,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(dupSeqHttpRes.status, 409);
+
+      // 7. Cross-node child-only batch returns 409 (not 400) and rolls back node-cross-http.
+      const crossNodeChildHttpRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-cross-http",
+            sentAt: t3,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_cross_child_only",
+                turn: {
+                  turnId: "trn_cross_child_only",
+                  sessionId: "ses_reroute",
+                  turnSeq: 2,
+                  status: "running",
+                  requestedTarget,
+                  effortSelection: "explicit",
+                  hasTranscriptGap: false,
+                  startedAt: t3,
+                },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(crossNodeChildHttpRes.status, 409);
+
+      const crossNodeRead = await client.api.v1.nodes[":nodeId"].$get(
+        { param: { nodeId: "node-cross-http" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(crossNodeRead.status, 404);
+
+      // 8. Closed session replay (stale summaryStatus), post-close workspace GC evolution (200), and tampered closed session (409).
+      const closeSessionRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t3,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_closed_v1",
+                session: {
+                  sessionId: "ses_reroute",
+                  nodeId: "node-order",
+                  lifecycle: "closed",
+                  summaryStatus: "closed",
+                  executionTarget: requestedTarget,
+                  effortSelection: "explicit",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    provider: "openai",
+                    model: "gpt-5-codex-mini",
+                    effort: "medium",
+                    nativeSessionId: "thr_reroute",
+                  },
+                  workspace: {
+                    mode: "worktree",
+                    requestedCwd: "/tmp/ws-reroute",
+                    effectiveCwd: "/tmp/wt-reroute",
+                    repoRoot: "/tmp/ws-reroute",
+                    worktreePath: "/tmp/wt-reroute",
+                    baseCommit: "aaa111",
+                    keepWorktree: true,
+                    worktreeRetained: true,
+                  },
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_reroute_1",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t3,
+                  closedAt: t3,
+                },
+              },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      // Note: changing workspace.mode/worktreePath on ses_reroute (which started as inherit) must conflict 409!
+      assert.equal(closeSessionRes.status, 409);
+
+      const closeValidRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t3,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_closed_valid_v1",
+                session: {
+                  sessionId: "ses_reroute",
+                  nodeId: "node-order",
+                  lifecycle: "closed",
+                  summaryStatus: "closed",
+                  executionTarget: requestedTarget,
+                  effortSelection: "explicit",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    provider: "openai",
+                    model: "gpt-5-codex-mini",
+                    effort: "medium",
+                    nativeSessionId: "thr_reroute",
+                  },
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_reroute_1",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t3,
+                  closedAt: t3,
+                },
+              },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(closeValidRes.status, 200);
+
+      const replayClosedDiffHash = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t3,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_closed_replay_diff_hash",
+                session: {
+                  sessionId: "ses_reroute",
+                  nodeId: "node-order",
+                  lifecycle: "closed",
+                  summaryStatus: "idle",
+                  executionTarget: requestedTarget,
+                  effortSelection: "explicit",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    provider: "openai",
+                    model: "gpt-5-codex-mini",
+                    effort: "medium",
+                    nativeSessionId: "thr_reroute",
+                  },
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_reroute_1",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t3,
+                  closedAt: t3,
+                },
+              },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(replayClosedDiffHash.status, 200);
+
+      const postCloseGcUpdate = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t4,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_closed_gc_update",
+                session: {
+                  sessionId: "ses_reroute",
+                  nodeId: "node-order",
+                  lifecycle: "closed",
+                  summaryStatus: "closed",
+                  executionTarget: requestedTarget,
+                  effortSelection: "explicit",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    provider: "openai",
+                    model: "gpt-5-codex-mini",
+                    effort: "medium",
+                    nativeSessionId: "thr_reroute",
+                  },
+                  workspace: {
+                    ...workspace,
+                    headCommit: "gc-final-sha",
+                  },
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_reroute_1",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t4,
+                  closedAt: t3,
+                },
+              },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(postCloseGcUpdate.status, 200);
+
+      const afterGcSessionRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_reroute" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(afterGcSessionRes.status, 200);
+      if (afterGcSessionRes.status === 200) {
+        const detail = await afterGcSessionRes.json();
+        assert.equal(detail.session.workspace.headCommit, "gc-final-sha");
+        assert.equal(detail.session.summaryStatus, "closed");
+      }
+
+      const tamperedClosedRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-order",
+            sentAt: t4,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_closed_gc_update",
+                session: {
+                  sessionId: "ses_reroute",
+                  nodeId: "node-order",
+                  lifecycle: "closed",
+                  summaryStatus: "closed",
+                  executionTarget: requestedTarget,
+                  effortSelection: "explicit",
+                  workspace: {
+                    ...workspace,
+                    headCommit: "gc-final-sha",
+                  },
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  latestTurnId: "trn_reroute_1",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t4,
+                  closedAt: t3,
+                },
+              },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(tamperedClosedRes.status, 409);
     },
   );
 });

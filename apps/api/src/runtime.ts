@@ -44,7 +44,19 @@ function createAttachmentByteStream(
  * status codes so `@star/api/rpc` (`HubApi`) preserves strict `hc<HubApi>` types.
  */
 export function createHubApp(options: HubAppOptions) {
-  const { storage, ingestToken, readToken } = options;
+  const { storage } = options;
+  const ingestToken = options.ingestToken.trim();
+  const readToken = options.readToken.trim();
+  if (ingestToken.length === 0) {
+    throw new Error("Hub ingestToken must be a non-empty string.");
+  }
+  if (readToken.length === 0) {
+    throw new Error("Hub readToken must be a non-empty string.");
+  }
+  if (ingestToken === readToken) {
+    throw new Error("Hub ingestToken and readToken must be distinct.");
+  }
+
   const requireIngestAuth = createTokenAuthMiddleware({
     requiredRole: "ingest",
     ingestToken,
