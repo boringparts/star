@@ -3,7 +3,11 @@ import type { Readable, Writable } from "node:stream";
 
 import type { ManagedWorkerProcess } from "@star/protocol";
 
-import type { HarnessWorkerHandle, HarnessWorkerPoolStats } from "./types.ts";
+import type {
+  HarnessWorkerEvictionResult,
+  HarnessWorkerHandle,
+  HarnessWorkerPoolStats,
+} from "./types.ts";
 
 export type JsonRpcNotification = {
   readonly method: string;
@@ -533,6 +537,8 @@ export class StdioWorkerPool {
   readonly #hitsByHarness = new Map<string, number>();
   readonly #missesByHarness = new Map<string, number>();
   readonly #evictionsByHarness = new Map<string, number>();
+  readonly #inflightSpawns = new Set<Promise<PooledWorker>>();
+  #shuttingDown = false;
   #hits = 0;
   #misses = 0;
   #evictions = 0;
@@ -616,6 +622,10 @@ export class StdioWorkerPool {
       readonly harnessVersion?: string;
     }>;
   }): Promise<{ readonly worker: PooledWorker; readonly cacheHit: boolean }> {
+    if (this.#shuttingDown) {
+      throw new Error("Worker pool is shutting down.");
+    }
+
     const preferredWorkerId = this.#latestWorkerIdBySession.get(
       options.sessionId,
     );
@@ -659,33 +669,48 @@ export class StdioWorkerPool {
       options.harness,
       (this.#missesByHarness.get(options.harness) ?? 0) + 1,
     );
-    const spawned = await options.spawnWorker();
-    this.#workerSeq += 1;
-    const worker: PooledWorker = {
-      workerId: `wrk_${String(this.#workerSeq)}`,
-      harness: options.harness,
-      ...(spawned.harnessVersion !== undefined
-        ? { harnessVersion: spawned.harnessVersion }
-        : {}),
-      client: spawned.client,
-      openSessionIds: new Set([options.sessionId]),
-      nativeSessionIds: new Map(),
-      activeTurnIds: new Set([options.turnId]),
-      idleSince: undefined,
-    };
-    this.#workers.push(worker);
-    this.#latestWorkerIdBySession.set(options.sessionId, worker.workerId);
-    this.#invalidateOtherWorkersForSession(options.sessionId, worker);
-
-    spawned.client.onExit(() => {
-      this.#clearLatestWorkerReferences(worker.workerId);
-      const idx = this.#workers.indexOf(worker);
-      if (idx !== -1 && worker.activeTurnIds.size === 0) {
-        this.#workers.splice(idx, 1);
+    // Register the whole spawn+attach promise so shutdownAll awaits in-flight spawns and terminates any late child before returning.
+    const spawnTask = (async (): Promise<PooledWorker> => {
+      const spawned = await options.spawnWorker();
+      if (this.#shuttingDown) {
+        await spawned.client.terminate();
+        throw new Error("Worker pool is shutting down.");
       }
-    });
 
-    return { worker, cacheHit: false };
+      this.#workerSeq += 1;
+      const worker: PooledWorker = {
+        workerId: `wrk_${String(this.#workerSeq)}`,
+        harness: options.harness,
+        ...(spawned.harnessVersion !== undefined
+          ? { harnessVersion: spawned.harnessVersion }
+          : {}),
+        client: spawned.client,
+        openSessionIds: new Set([options.sessionId]),
+        nativeSessionIds: new Map(),
+        activeTurnIds: new Set([options.turnId]),
+        idleSince: undefined,
+      };
+      this.#workers.push(worker);
+      this.#latestWorkerIdBySession.set(options.sessionId, worker.workerId);
+      this.#invalidateOtherWorkersForSession(options.sessionId, worker);
+
+      spawned.client.onExit(() => {
+        this.#clearLatestWorkerReferences(worker.workerId);
+        const idx = this.#workers.indexOf(worker);
+        if (idx !== -1 && worker.activeTurnIds.size === 0) {
+          this.#workers.splice(idx, 1);
+        }
+      });
+
+      return worker;
+    })();
+    this.#inflightSpawns.add(spawnTask);
+    try {
+      const worker = await spawnTask;
+      return { worker, cacheHit: false };
+    } finally {
+      this.#inflightSpawns.delete(spawnTask);
+    }
   }
 
   finishTurn(worker: PooledWorker, turnId: string): void {
@@ -746,14 +771,40 @@ export class StdioWorkerPool {
     }
   }
 
-  async evictIdleWorkers(harness?: string): Promise<number> {
-    const idle = this.#workers.filter(
-      (worker) =>
-        (harness === undefined || worker.harness === harness) &&
-        worker.activeTurnIds.size === 0 &&
-        worker.openSessionIds.size === 0,
-    );
+  async evictIdleWorkers(options?: {
+    readonly harness?: string | undefined;
+    readonly maxIdleMs?: number | undefined;
+  }): Promise<HarnessWorkerEvictionResult> {
+    const harness = options?.harness;
+    const maxIdleMs = options?.maxIdleMs;
+    const now = Date.now();
+    const idle = this.#workers.filter((worker) => {
+      if (harness !== undefined && worker.harness !== harness) {
+        return false;
+      }
+      if (worker.activeTurnIds.size > 0) {
+        return false;
+      }
+      if (worker.openSessionIds.size === 0) {
+        if (maxIdleMs === undefined) {
+          return true;
+        }
+        const idleSinceMs =
+          worker.idleSince !== undefined ? Date.parse(worker.idleSince) : now;
+        return Number.isNaN(idleSinceMs) || now - idleSinceMs >= maxIdleMs;
+      }
+      if (maxIdleMs === undefined || worker.idleSince === undefined) {
+        return false;
+      }
+      const idleSinceMs = Date.parse(worker.idleSince);
+      return !Number.isNaN(idleSinceMs) && now - idleSinceMs >= maxIdleMs;
+    });
+    const evictedPids: number[] = [];
     for (const worker of idle) {
+      const pid = worker.client.pid;
+      if (pid !== undefined) {
+        evictedPids.push(pid);
+      }
       this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
       if (idx !== -1) {
@@ -766,7 +817,10 @@ export class StdioWorkerPool {
       );
       await worker.client.terminate();
     }
-    return idle.length;
+    return {
+      evictedCount: idle.length,
+      evictedPids,
+    };
   }
 
   async shutdownHarness(harness: string): Promise<void> {
@@ -785,8 +839,16 @@ export class StdioWorkerPool {
   }
 
   async shutdownAll(): Promise<void> {
+    this.#shuttingDown = true;
     this.#latestWorkerIdBySession.clear();
-    const all = this.#workers.splice(0, this.#workers.length);
-    await Promise.all(all.map((worker) => worker.client.terminate()));
+    while (this.#workers.length > 0 || this.#inflightSpawns.size > 0) {
+      const all = this.#workers.splice(0, this.#workers.length);
+      if (all.length > 0) {
+        await Promise.all(all.map((worker) => worker.client.terminate()));
+      }
+      if (this.#inflightSpawns.size > 0) {
+        await Promise.allSettled(this.#inflightSpawns);
+      }
+    }
   }
 }

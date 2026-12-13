@@ -1,7 +1,46 @@
-import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import {
+  accessSync,
+  constants as fsConstants,
+  mkdirSync,
+  statSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import { stripParentAgentPollution } from "../shared/env.ts";
+import { resolveExistingDirectory, resolveStarPaths } from "../shared/paths.ts";
+
+/**
+ * Selects a durable working directory outside transient session worktrees
+ * for spawning shared pooled harness worker processes.
+ */
+export function resolvePooledWorkerCwd(
+  daemonEnv: Readonly<Record<string, string | undefined>>,
+  fallbackCwd: string,
+): string {
+  const { stateDir } = resolveStarPaths(daemonEnv, homedir());
+  try {
+    mkdirSync(stateDir, { recursive: true });
+  } catch {
+    // Fallback candidates below handle unwritable state paths.
+  }
+  for (const candidate of [
+    stateDir,
+    daemonEnv.HOME,
+    homedir(),
+    tmpdir(),
+    fallbackCwd,
+  ]) {
+    if (candidate === undefined) {
+      continue;
+    }
+    const resolved = resolveExistingDirectory(candidate);
+    if (resolved !== undefined) {
+      return resolved;
+    }
+  }
+  return fallbackCwd;
+}
 
 /**
  * Builds the child environment for any managed harness subprocess strictly from

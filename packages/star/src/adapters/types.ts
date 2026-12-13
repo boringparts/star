@@ -33,6 +33,11 @@ export type HarnessWorkerPoolStats = {
   readonly managedProcesses: readonly ManagedWorkerProcess[];
 };
 
+export type HarnessWorkerEvictionResult = {
+  readonly evictedCount: number;
+  readonly evictedPids: readonly number[];
+};
+
 export type HarnessProbeOutcome = {
   readonly health: HarnessHealth;
   readonly models: readonly CatalogModel[];
@@ -147,7 +152,7 @@ export type HarnessAdapter = {
   ): Promise<HarnessTurnOutcome>;
   interruptTurn(turnId: string): Promise<void>;
   closeSession?(sessionId: string): Promise<void>;
-  evictIdleWorkers?(): Promise<number>;
+  evictIdleWorkers?(maxIdleMs?: number): Promise<HarnessWorkerEvictionResult>;
   getWorkerPoolStats?(): HarnessWorkerPoolStats;
   getCatalogRevision?(): number;
   isCatalogMonitored?(): boolean;

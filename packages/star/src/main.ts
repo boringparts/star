@@ -10,16 +10,31 @@ import {
   type WriteCliOutput,
 } from "@boringparts/cli-contract";
 import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
+import type {
+  AgentSession,
+  ExecutionTarget,
+  ObservedTarget,
+  Turn,
+  TurnError,
+  TurnStatus,
+  Workspace,
+} from "@star/protocol";
 
 import type { CliCommandIdentity } from "./cli-command-identity.ts";
 import {
   executeCloseCommand,
+  executeCreateCommand,
   executeDoctorCommand,
+  executeGcCommand,
+  executeInterruptCommand,
   executeInvokeCommand,
   executeListCommand,
+  executeSendCommand,
   executeStatusCommand,
+  executeWaitCommand,
   fetchModelsCatalog,
   streamSessionMilestones,
+  type InvokeCommandResult,
   type StarCliDependencies,
 } from "./cli/handlers.ts";
 import { normalizeCliArgv } from "./cli/normalize-argv.ts";
@@ -27,11 +42,18 @@ import {
   cliFailurePayloadSchema,
   closeInputSchema,
   closeOutputSchema,
+  createInputSchema,
+  createOutputSchema,
   doctorInputSchema,
   doctorOutputSchema,
+  gcInputSchema,
+  gcOutputSchema,
+  interruptInputSchema,
+  interruptOutputSchema,
   invokeAcceptedOutputSchema,
   invokeCompletedOutputSchema,
   invokeInputSchema,
+  killInputSchema,
   listInputSchema,
   listOutputSchema,
   logsInputSchema,
@@ -39,11 +61,239 @@ import {
   modelsInputSchema,
   modelsOutputSchema,
   notFoundFailurePayloadSchema,
+  sendInputSchema,
   sessionStatusOutputSchema,
   statusInputSchema,
   turnStatusOutputSchema,
+  waitInputSchema,
+  waitOutputSchema,
 } from "./cli/schemas.ts";
 import { toSafeTextLines, toSingleSafeLine } from "./cli/text-helpers.ts";
+
+function formatTurnOutcomeFailureText(payload: {
+  readonly turnId?: string | undefined;
+  readonly status?: string | undefined;
+  readonly message: string;
+}): string {
+  return toSingleSafeLine(
+    `Turn ${payload.turnId ?? ""} (${payload.status ?? "failed"}): ${payload.message}`,
+    "Turn failed.",
+  );
+}
+
+function buildWorkspaceStatusLines(ws: Workspace): string[] {
+  const lines: string[] = [
+    `Workspace: mode=${ws.mode} cwd=${ws.effectiveCwd} worktreeRetained=${String(ws.worktreeRetained)} keepWorktree=${String(ws.keepWorktree)}`,
+  ];
+  if (ws.worktreePath !== undefined) {
+    lines.push(`WorktreePath: ${ws.worktreePath}`);
+  }
+  if (ws.baseCommit !== undefined || ws.headCommit !== undefined) {
+    lines.push(
+      `Commits: baseCommit=${ws.baseCommit ?? "-"} headCommit=${ws.headCommit ?? "-"}`,
+    );
+  }
+  if (ws.dirty !== undefined) {
+    const anyDirty =
+      ws.dirty.staged || ws.dirty.unstaged || ws.dirty.untrackedProtected;
+    lines.push(
+      `Dirty: any=${String(anyDirty)} staged=${String(ws.dirty.staged)} unstaged=${String(ws.dirty.unstaged)} untrackedProtected=${String(ws.dirty.untrackedProtected)} ignoredOnly=${String(ws.dirty.ignoredOnly)}`,
+    );
+  }
+  if (ws.preservedGitRef !== undefined) {
+    lines.push(`PreservedGitRef: ${ws.preservedGitRef}`);
+  }
+  return lines;
+}
+
+function formatArchiveLabel(
+  archiveMode: string,
+  archiveHubUrl?: string,
+): string {
+  return archiveMode === "hub" && archiveHubUrl !== undefined
+    ? `${archiveMode} (${archiveHubUrl})`
+    : archiveMode;
+}
+
+function buildAcceptedTurnText(payload: {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly status: string;
+  readonly executionTarget: ExecutionTarget;
+  readonly effortSelection: string;
+  readonly archiveMode: string;
+  readonly archiveHubUrl?: string | undefined;
+}) {
+  return text.lines([
+    `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: ${payload.status}`,
+    `Target: ${payload.executionTarget.harness}/${payload.executionTarget.model} (${payload.effortSelection}) | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
+  ]);
+}
+
+function buildCompletedTurnText(payload: {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly resultText?: string | undefined;
+  readonly archiveMode: string;
+  readonly archiveHubUrl?: string | undefined;
+}) {
+  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`;
+  const replyLines = toSafeTextLines(
+    payload.resultText,
+    "(No text result returned.)",
+  );
+  return text.lines([header, ...replyLines]);
+}
+
+function presentInvokeOrSendResult<
+  TAccepted,
+  TCompleted,
+  TConflict,
+  TRejected,
+  TTurnFailed,
+  TManaged = never,
+>(
+  result: InvokeCommandResult,
+  outcome: {
+    readonly data: {
+      accepted: (p: {
+        readonly sessionId: string;
+        readonly turnId: string;
+        readonly status: TurnStatus;
+        readonly executionTarget: ExecutionTarget;
+        readonly effortSelection: AgentSession["effortSelection"];
+        readonly workspace: Workspace;
+        readonly archiveMode: AgentSession["archiveMode"];
+        readonly archiveHubUrl?: string;
+        readonly idempotentReplay: boolean;
+      }) => TAccepted;
+      completed: (p: {
+        readonly sessionId: string;
+        readonly turnId: string;
+        readonly status: "completed";
+        readonly executionTarget: ExecutionTarget;
+        readonly effortSelection: AgentSession["effortSelection"];
+        readonly workspace: Workspace;
+        readonly observedTarget?: ObservedTarget;
+        readonly resultText?: string;
+        readonly archiveMode: AgentSession["archiveMode"];
+        readonly archiveHubUrl?: string;
+        readonly idempotentReplay: boolean;
+      }) => TCompleted;
+    };
+    readonly failure: {
+      readonly managedForbidden?: (p: {
+        readonly code: string;
+        readonly message: string;
+      }) => TManaged;
+      readonly conflict: (p: {
+        readonly code: string;
+        readonly message: string;
+        readonly sessionId?: string;
+        readonly turnId?: string;
+      }) => TConflict;
+      readonly rejected: (p: {
+        readonly code: string;
+        readonly message: string;
+        readonly sessionId?: string;
+        readonly turnId?: string;
+      }) => TRejected;
+      readonly turnFailed: (p: {
+        readonly code: string;
+        readonly message: string;
+        readonly sessionId: string;
+        readonly turnId: string;
+        readonly status: TurnStatus;
+        readonly error?: TurnError;
+      }) => TTurnFailed;
+    };
+  },
+): TAccepted | TCompleted | TConflict | TRejected | TTurnFailed | TManaged {
+  if (result.kind === "rejected") {
+    if (result.statusCode === 403 && outcome.failure.managedForbidden) {
+      return outcome.failure.managedForbidden({
+        code: result.code,
+        message: result.message,
+      });
+    }
+    if (result.statusCode === 409) {
+      return outcome.failure.conflict({
+        code: result.code,
+        message: result.message,
+        ...(result.existingSessionId !== undefined
+          ? { sessionId: result.existingSessionId }
+          : {}),
+        ...(result.existingTurnId !== undefined
+          ? { turnId: result.existingTurnId }
+          : {}),
+      });
+    }
+    return outcome.failure.rejected({
+      code: result.code,
+      message: result.message,
+      ...(result.existingSessionId !== undefined
+        ? { sessionId: result.existingSessionId }
+        : {}),
+      ...(result.existingTurnId !== undefined
+        ? { turnId: result.existingTurnId }
+        : {}),
+    });
+  }
+
+  if (result.kind === "accepted_detached") {
+    return outcome.data.accepted({
+      sessionId: result.session.sessionId,
+      turnId: result.turn.turnId,
+      status: result.turn.status,
+      executionTarget: result.session.executionTarget,
+      effortSelection: result.session.effortSelection,
+      workspace: result.session.workspace,
+      archiveMode: result.session.archiveMode,
+      ...(result.session.archiveHubUrl !== undefined
+        ? { archiveHubUrl: result.session.archiveHubUrl }
+        : {}),
+      idempotentReplay: result.idempotentReplay,
+    });
+  }
+
+  if (result.kind === "completed") {
+    return outcome.data.completed({
+      sessionId: result.session.sessionId,
+      turnId: result.turn.turnId,
+      status: "completed",
+      executionTarget: result.session.executionTarget,
+      effortSelection: result.session.effortSelection,
+      workspace: result.session.workspace,
+      ...(result.turn.observedTarget !== undefined
+        ? { observedTarget: result.turn.observedTarget }
+        : {}),
+      ...(result.turn.resultText !== undefined
+        ? { resultText: result.turn.resultText }
+        : {}),
+      archiveMode: result.session.archiveMode,
+      ...(result.session.archiveHubUrl !== undefined
+        ? { archiveHubUrl: result.session.archiveHubUrl }
+        : {}),
+      idempotentReplay: result.idempotentReplay,
+    });
+  }
+
+  const fallbackMessage =
+    result.turn.status === "unknown"
+      ? "Turn status is 'unknown' after daemon restart; verification required."
+      : result.turn.status === "running" || result.turn.status === "stopping"
+        ? `Turn interrupt requested; current status is '${result.turn.status}'.`
+        : `Turn settled with status '${result.turn.status}'.`;
+
+  return outcome.failure.turnFailed({
+    code: result.turn.error?.code ?? result.turn.status,
+    message: result.turn.error?.message ?? fallbackMessage,
+    sessionId: result.session.sessionId,
+    turnId: result.turn.turnId,
+    status: result.turn.status,
+    ...(result.turn.error !== undefined ? { error: result.turn.error } : {}),
+  });
+}
 
 export type CliRuntime = {
   readonly argv: readonly string[];
@@ -78,6 +328,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         choices: "{usage} (choices: {choices})",
         default: "{usage} (default: {value})",
         choicesAndDefault: "{usage} (choices: {choices}, default: {value})",
+        countAtMost: "Specify at most {max} of {fields}.",
         list: "{left}, {right}",
       },
     }),
@@ -134,10 +385,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             failures: {},
             handler: async ({ input, dependencies, outcome }) => {
               const catalog = await fetchModelsCatalog(dependencies, input);
-              return outcome.data.catalog({
-                ...catalog,
-                archiveMode: "local_only",
-              });
+              return outcome.data.catalog(catalog);
             },
           });
           return {
@@ -153,8 +401,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   catalog: (payload) => {
+                    const archiveText =
+                      payload.archiveMode === "hub"
+                        ? `hub (${payload.archiveHubUrl ?? "configured"})`
+                        : payload.archiveConfigError !== undefined
+                          ? `local-only (${toSingleSafeLine(payload.archiveConfigError, "invalid STAR_HUB_URL")})`
+                          : "local-only (no Hub configured)";
                     const lines: [string, ...string[]] = [
-                      `Node: ${payload.nodeId} | Archive: local-only (no Hub configured)`,
+                      `Node: ${payload.nodeId} | Archive: ${archiveText}`,
                     ];
                     for (const h of payload.harnesses) {
                       const ver =
@@ -194,6 +448,281 @@ function createStarCliContract(identity: CliCommandIdentity) {
         },
       }),
 
+      ...define.command("create")({
+        kind: "command",
+        parent: "star",
+        name: "create",
+        description:
+          "Create an unstarted agent session with a fixed execution target and workspace.",
+        fields: {
+          harness: {
+            kind: "valueOption",
+            longOption: "--harness",
+            placeholder: "harness",
+            description:
+              "Target harness name (e.g. codex, agy, opencode, mcode).",
+          },
+          model: {
+            kind: "valueOption",
+            longOption: "--model",
+            placeholder: "model",
+            description: "Native model identifier from `star models`.",
+          },
+          effort: {
+            kind: "valueOption",
+            longOption: "--effort",
+            placeholder: "effort",
+            description:
+              "Optional explicit reasoning effort; omit to use the harness default.",
+          },
+          workspace: {
+            kind: "valueOption",
+            longOption: "--workspace",
+            placeholder: "mode",
+            description: "Workspace isolation mode (worktree or inherit).",
+          },
+          cwd: {
+            kind: "valueOption",
+            longOption: "--cwd",
+            placeholder: "dir",
+            description: "Working directory for the session.",
+          },
+          requestId: {
+            kind: "valueOption",
+            longOption: "--request-id",
+            placeholder: "id",
+            description: "Optional idempotency request identifier.",
+          },
+        },
+        input: createInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                created: {
+                  description: "Created unstarted session",
+                  exitCode: 0,
+                  schema: createOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description:
+                  "Nested session creation from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "Idempotency requestId collided with different parameters",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              rejected: {
+                description: "Target or workspace validation failed",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeCreateCommand(dependencies, input);
+              if (res.kind === "rejected") {
+                if (res.statusCode === 403) {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                if (res.statusCode === 409) {
+                  return outcome.failure.conflict({
+                    code: res.code,
+                    message: res.message,
+                    ...(res.existingSessionId !== undefined
+                      ? { sessionId: res.existingSessionId }
+                      : {}),
+                    ...(res.existingTurnId !== undefined
+                      ? { turnId: res.existingTurnId }
+                      : {}),
+                  });
+                }
+                return outcome.failure.rejected({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              return outcome.data.created({
+                sessionId: res.session.sessionId,
+                lifecycle: res.session.lifecycle,
+                summaryStatus: res.session.summaryStatus,
+                executionTarget: res.session.executionTarget,
+                effortSelection: res.session.effortSelection,
+                workspace: res.session.workspace,
+                archiveMode: res.session.archiveMode,
+                ...(res.session.archiveHubUrl !== undefined
+                  ? { archiveHubUrl: res.session.archiveHubUrl }
+                  : {}),
+                turnCount: res.session.turnCount,
+                idempotentReplay: res.idempotentReplay,
+              });
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable v3 envelope JSON",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  created: (payload) =>
+                    text.lines([
+                      `Session: ${payload.sessionId} | Status: ${payload.summaryStatus} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
+                      `Target: ${payload.executionTarget.harness}/${payload.executionTarget.model} (${payload.effortSelection})`,
+                      ...buildWorkspaceStatusLines(payload.workspace),
+                    ]),
+                },
+                failures: {
+                  managedForbidden: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Managed recursion forbidden.",
+                      ),
+                    ),
+                  conflict: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Idempotency conflict.",
+                      ),
+                    ),
+                  rejected: (payload) =>
+                    text.line(
+                      toSingleSafeLine(payload.message, "Create rejected."),
+                    ),
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("send")({
+        kind: "command",
+        parent: "star",
+        name: "send",
+        description:
+          "Send a prompt turn to an existing agent session without changing its execution target.",
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "sessionId",
+            description: "Session ID.",
+          },
+          prompt: {
+            kind: "valueOption",
+            longOption: "--prompt",
+            shortAlias: "-p",
+            placeholder: "text",
+            description: "Prompt text for the turn.",
+          },
+          detach: {
+            kind: "flag",
+            longOption: "--detach",
+            description:
+              "Return immediately after durable acceptance with sessionId and turnId.",
+          },
+          requestId: {
+            kind: "valueOption",
+            longOption: "--request-id",
+            placeholder: "id",
+            description: "Optional idempotency request identifier.",
+          },
+        },
+        input: sendInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                accepted: {
+                  description:
+                    "Turn accepted and running asynchronously (--detach)",
+                  exitCode: 0,
+                  schema: invokeAcceptedOutputSchema,
+                },
+                completed: {
+                  description: "Turn completed and result retrieved",
+                  exitCode: 0,
+                  schema: invokeCompletedOutputSchema,
+                },
+              },
+            },
+            failures: {
+              conflict: {
+                description:
+                  "Idempotency conflict, active turn, closed session, or unrecoverable context",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              rejected: {
+                description: "Target validation or workspace failure",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              turnFailed: {
+                description: "Accepted turn settled in a non-completed state",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) =>
+              presentInvokeOrSendResult(
+                await executeSendCommand(dependencies, input),
+                outcome,
+              ),
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable v3 envelope JSON",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  accepted: (payload) => buildAcceptedTurnText(payload),
+                  completed: (payload) => buildCompletedTurnText(payload),
+                },
+                failures: {
+                  conflict: (payload) =>
+                    text.line(
+                      toSingleSafeLine(payload.message, "Turn conflict."),
+                    ),
+                  rejected: (payload) =>
+                    text.line(
+                      toSingleSafeLine(payload.message, "Send rejected."),
+                    ),
+                  turnFailed: (payload) =>
+                    text.line(formatTurnOutcomeFailureText(payload)),
+                },
+              }),
+            },
+          };
+        },
+      }),
+
       ...define.command("invoke")({
         kind: "command",
         parent: "star",
@@ -225,7 +754,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "valueOption",
             longOption: "--workspace",
             placeholder: "mode",
-            description: "Workspace isolation mode.",
+            description: "Workspace isolation mode (worktree or inherit).",
           },
           cwd: {
             kind: "valueOption",
@@ -296,82 +825,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 schema: cliFailurePayloadSchema,
               },
             },
-            handler: async ({ input, dependencies, outcome }) => {
-              const result = await executeInvokeCommand(dependencies, input);
-              if (result.kind === "rejected") {
-                if (result.statusCode === 403) {
-                  return outcome.failure.managedForbidden({
-                    code: result.code,
-                    message: result.message,
-                  });
-                }
-                if (result.statusCode === 409) {
-                  return outcome.failure.conflict({
-                    code: result.code,
-                    message: result.message,
-                    ...(result.existingSessionId !== undefined
-                      ? { sessionId: result.existingSessionId }
-                      : {}),
-                    ...(result.existingTurnId !== undefined
-                      ? { turnId: result.existingTurnId }
-                      : {}),
-                  });
-                }
-                return outcome.failure.rejected({
-                  code: result.code,
-                  message: result.message,
-                });
-              }
-
-              if (result.kind === "accepted_detached") {
-                return outcome.data.accepted({
-                  sessionId: result.session.sessionId,
-                  turnId: result.turn.turnId,
-                  status: result.turn.status,
-                  executionTarget: result.session.executionTarget,
-                  effortSelection: result.session.effortSelection,
-                  archiveMode: result.session.archiveMode,
-                  idempotentReplay: result.idempotentReplay,
-                });
-              }
-
-              if (result.kind === "completed") {
-                return outcome.data.completed({
-                  sessionId: result.session.sessionId,
-                  turnId: result.turn.turnId,
-                  status: "completed",
-                  executionTarget: result.session.executionTarget,
-                  effortSelection: result.session.effortSelection,
-                  ...(result.turn.observedTarget !== undefined
-                    ? { observedTarget: result.turn.observedTarget }
-                    : {}),
-                  ...(result.turn.resultText !== undefined
-                    ? { resultText: result.turn.resultText }
-                    : {}),
-                  archiveMode: result.session.archiveMode,
-                  idempotentReplay: result.idempotentReplay,
-                });
-              }
-
-              const fallbackMessage =
-                result.turn.status === "unknown"
-                  ? "Turn status is 'unknown' after daemon restart; verification required."
-                  : result.turn.status === "running" ||
-                      result.turn.status === "stopping"
-                    ? `Turn interrupt requested; current status is '${result.turn.status}'.`
-                    : `Turn settled with status '${result.turn.status}'.`;
-
-              return outcome.failure.turnFailed({
-                code: result.turn.error?.code ?? result.turn.status,
-                message: result.turn.error?.message ?? fallbackMessage,
-                sessionId: result.session.sessionId,
-                turnId: result.turn.turnId,
-                status: result.turn.status,
-                ...(result.turn.error !== undefined
-                  ? { error: result.turn.error }
-                  : {}),
-              });
-            },
+            handler: async ({ input, dependencies, outcome }) =>
+              presentInvokeOrSendResult(
+                await executeInvokeCommand(dependencies, input),
+                outcome,
+              ),
           });
 
           return {
@@ -386,19 +844,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
-                  accepted: (payload) =>
-                    text.lines([
-                      `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: ${payload.status}`,
-                      `Target: ${payload.executionTarget.harness}/${payload.executionTarget.model} (${payload.effortSelection}) | Archive: ${payload.archiveMode}`,
-                    ]),
-                  completed: (payload) => {
-                    const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${payload.archiveMode}`;
-                    const replyLines = toSafeTextLines(
-                      payload.resultText,
-                      "(No text result returned.)",
-                    );
-                    return text.lines([header, ...replyLines]);
-                  },
+                  accepted: (payload) => buildAcceptedTurnText(payload),
+                  completed: (payload) => buildCompletedTurnText(payload),
                 },
                 failures: {
                   managedForbidden: (payload) =>
@@ -420,12 +867,214 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       toSingleSafeLine(payload.message, "Invoke rejected."),
                     ),
                   turnFailed: (payload) =>
+                    text.line(formatTurnOutcomeFailureText(payload)),
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("interrupt")({
+        kind: "command",
+        parent: "star",
+        name: "interrupt",
+        description:
+          "Request interruption of a running turn or a session's active turn.",
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          turn: {
+            kind: "valueOption",
+            longOption: "--turn",
+            placeholder: "turnId",
+            description: "Optional explicit turn ID to interrupt.",
+          },
+        },
+        input: interruptInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                interrupted: {
+                  description: "Interrupt receipt and current turn state",
+                  exitCode: 0,
+                  schema: interruptOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "No session or turn matched the target",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              conflict: {
+                description: "Target conflict or session has no turns",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeInterruptCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id: input.turn ?? input.id,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "conflict") {
+                return outcome.failure.conflict({
+                  code: res.code,
+                  message: res.message,
+                  ...(res.sessionId !== undefined
+                    ? { sessionId: res.sessionId }
+                    : {}),
+                });
+              }
+              return outcome.data.interrupted(res.result);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable v3 envelope JSON",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  interrupted: (payload) =>
                     text.line(
-                      toSingleSafeLine(
-                        `Turn ${payload.turnId ?? ""} (${payload.status ?? "failed"}): ${payload.message}`,
-                        "Turn failed.",
-                      ),
+                      `Turn ${payload.turnId} (session ${payload.sessionId}): status=${payload.status}`,
                     ),
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  conflict: (payload) =>
+                    text.line(
+                      toSingleSafeLine(payload.message, "Interrupt conflict."),
+                    ),
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("wait")({
+        kind: "command",
+        parent: "star",
+        name: "wait",
+        description:
+          "Wait until all or any specified session or turn targets settle.",
+        fields: {
+          all: {
+            kind: "flag",
+            longOption: "--all",
+            description: "Wait until all specified targets settle (default).",
+          },
+          any: {
+            kind: "flag",
+            longOption: "--any",
+            description: "Return as soon as any specified target settles.",
+          },
+          targets: {
+            kind: "variadicPositional",
+            placeholder: "id...",
+            description: "One or more session IDs or turn IDs.",
+          },
+        },
+        usageConstraints: [{ kind: "count", fields: ["all", "any"], max: 1 }],
+        input: waitInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                waited: {
+                  description: "Wait condition satisfied",
+                  exitCode: 0,
+                  schema: waitOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "One or more wait targets were not found",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              unsettled: {
+                description:
+                  "Wait condition could not be satisfied due to unknown or incomplete targets",
+                exitCode: 1,
+                schema: waitOutputSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeWaitCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id: input.targets.join(","),
+                  message: res.message,
+                });
+              }
+              if (res.kind === "unsettled") {
+                return outcome.failure.unsettled(res.result);
+              }
+              return outcome.data.waited(res.result);
+            },
+          });
+
+          const formatWaitLines = (payload: {
+            readonly satisfied: boolean;
+            readonly mode?: string | undefined;
+            readonly unknownTurnIds: readonly string[];
+            readonly pendingTurnIds: readonly string[];
+            readonly turns: readonly Turn[];
+          }) => {
+            const lines: [string, ...string[]] = [
+              `Wait (${payload.mode ?? "all"}): satisfied=${String(payload.satisfied)} turns=${String(payload.turns.length)} pending=${String(payload.pendingTurnIds.length)} unknown=${String(payload.unknownTurnIds.length)}`,
+            ];
+            if (payload.unknownTurnIds.length > 0) {
+              lines.push(
+                `UnverifiedTargets: ${payload.unknownTurnIds.join(", ")}`,
+              );
+            }
+            for (const turn of payload.turns) {
+              lines.push(`${turn.turnId} (${turn.sessionId}): ${turn.status}`);
+            }
+            return text.lines(lines);
+          };
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable v3 envelope JSON",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  waited: formatWaitLines,
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  unsettled: formatWaitLines,
                 },
               }),
             },
@@ -513,9 +1162,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 success: {
                   session: (payload) => {
                     const lines: [string, ...string[]] = [
-                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${payload.session.archiveMode}`,
+                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}`,
                       `Target: ${payload.session.executionTarget.harness}/${payload.session.executionTarget.model} (${payload.session.effortSelection})`,
-                      `Workspace: mode=${payload.session.workspace.mode} cwd=${payload.session.workspace.effectiveCwd}`,
+                      ...buildWorkspaceStatusLines(payload.session.workspace),
                     ];
                     if (payload.latestTurn !== undefined) {
                       lines.push(
@@ -534,8 +1183,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   },
                   turn: (payload) => {
                     const lines: [string, ...string[]] = [
-                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status}`,
+                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} turnCount=${String(payload.session.turnCount)}`,
                       `Target: ${payload.turn.requestedTarget.harness}/${payload.turn.requestedTarget.model} (${payload.turn.effortSelection})`,
+                      ...buildWorkspaceStatusLines(payload.session.workspace),
                     ];
                     if (payload.turn.resultText !== undefined) {
                       lines.push(
@@ -625,7 +1275,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     }
                     const lines = payload.items.map(
                       (s) =>
-                        `${s.sessionId}  ${s.summaryStatus}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${s.archiveMode}`,
+                        `${s.sessionId}  ${s.summaryStatus}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}`,
                     );
                     const first = lines[0]!;
                     return text.lines([first, ...lines.slice(1)]);
@@ -740,6 +1390,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
             placeholder: "id",
             description: "Session ID to close.",
           },
+          force: {
+            kind: "flag",
+            longOption: "--force",
+            description:
+              "Stop any active turn (escalating to process-group kill if needed) and mark aborted once confirmed.",
+          },
+          keepWorktree: {
+            kind: "flag",
+            longOption: "--keep-worktree",
+            description:
+              "Retain the session's isolated worktree even if clean or containing ignored files only.",
+          },
         },
         input: closeInputSchema,
         outputs: (mode) => {
@@ -806,9 +1468,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   closed: (payload) =>
-                    text.line(
-                      `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${payload.session.archiveMode}).`,
-                    ),
+                    text.lines([
+                      `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
+                      ...(payload.preservedGitRef !== undefined
+                        ? [`PreservedGitRef: ${payload.preservedGitRef}`]
+                        : []),
+                    ]),
                 },
                 failures: {
                   notFound: (payload) =>
@@ -821,6 +1486,188 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       ),
                     ),
                 },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("kill")({
+        kind: "command",
+        parent: "star",
+        name: "kill",
+        description:
+          "Force-stop any active execution on a session and close it (`close --force` equivalent).",
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID to force-stop and close.",
+          },
+          keepWorktree: {
+            kind: "flag",
+            longOption: "--keep-worktree",
+            description:
+              "Retain the session's isolated worktree even if clean or containing ignored files only.",
+          },
+        },
+        input: killInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                closed: {
+                  description: "Session killed/closed receipt",
+                  exitCode: 0,
+                  schema: closeOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "Session not found",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "Execution could not be confirmed stopped; session and worktree retained",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeCloseCommand(dependencies, {
+                id: input.id,
+                force: true,
+                keepWorktree: input.keepWorktree,
+              });
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id: input.id,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "conflict") {
+                return outcome.failure.conflict({
+                  code: res.code,
+                  message: res.message,
+                  sessionId: input.id,
+                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                });
+              }
+              return outcome.data.closed({
+                session: res.session,
+                worktreeRetained: res.worktreeRetained,
+                ...(res.preservedGitRef !== undefined
+                  ? { preservedGitRef: res.preservedGitRef }
+                  : {}),
+              });
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable v3 envelope JSON",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  closed: (payload) =>
+                    text.lines([
+                      `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
+                      ...(payload.preservedGitRef !== undefined
+                        ? [`PreservedGitRef: ${payload.preservedGitRef}`]
+                        : []),
+                    ]),
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  conflict: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Active turn conflict.",
+                      ),
+                    ),
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("gc")({
+        kind: "command",
+        parent: "star",
+        name: "gc",
+        description:
+          "Evict expired idle harness workers and reclaim safe closed or orphan worktrees.",
+        fields: {
+          idleMs: {
+            kind: "valueOption",
+            longOption: "--idle-ms",
+            placeholder: "ms",
+            description:
+              "Override idle worker eviction threshold in milliseconds.",
+          },
+        },
+        input: gcInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                cleaned: {
+                  description: "Garbage collection summary",
+                  exitCode: 0,
+                  schema: gcOutputSchema,
+                },
+              },
+            },
+            failures: {},
+            handler: async ({ input, dependencies, outcome }) => {
+              const result = await executeGcCommand(dependencies, input);
+              return outcome.data.cleaned(result);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable v3 envelope JSON",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  cleaned: (payload) => {
+                    const lines: [string, ...string[]] = [
+                      `GC (${payload.nodeId}): evictedWorkers=${String(payload.evictedWorkerCount)} removedWorktrees=${String(payload.removedWorktreePaths.length)} retainedWorktrees=${String(payload.retainedWorktreePaths.length)} preservedGitRefs=${String(payload.preservedGitRefs.length)}`,
+                    ];
+                    for (const p of payload.removedWorktreePaths) {
+                      lines.push(`Removed: ${p}`);
+                    }
+                    for (const p of payload.retainedWorktreePaths) {
+                      lines.push(`Retained: ${p}`);
+                    }
+                    for (const r of payload.preservedGitRefs) {
+                      lines.push(`PreservedGitRef: ${r}`);
+                    }
+                    return text.lines(lines);
+                  },
+                },
+                failures: {},
               }),
             },
           };

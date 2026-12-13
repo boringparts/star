@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -556,7 +557,11 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         });
         const coordinator = new DaemonCoordinator({
           storage,
-          daemonEnv: { PATH: `${binDir}:${process.env.PATH ?? ""}` },
+          daemonEnv: {
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+            HOME: tmpDir,
+            STAR_STATE_DIR: stateDir,
+          },
           dbInitMs: 1,
         });
 
@@ -1124,7 +1129,11 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           stateDir,
           nodeId: "node-mf1",
         });
-        const daemonEnv = { PATH: `${binDir}:${process.env.PATH ?? ""}` };
+        const daemonEnv = {
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          HOME: tmpDir,
+          STAR_STATE_DIR: stateDir,
+        };
         const coordinator = new DaemonCoordinator({
           storage,
           daemonEnv,
@@ -2018,7 +2027,11 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         });
         const coordinator = new DaemonCoordinator({
           storage,
-          daemonEnv: { PATH: `${binDir}:${process.env.PATH ?? ""}` },
+          daemonEnv: {
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+            HOME: tmpDir,
+            STAR_STATE_DIR: stateDir,
+          },
           dbInitMs: 1,
         });
 
@@ -2167,6 +2180,181 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         });
         await new Promise((r) => setTimeout(r, 80));
         await client.terminate();
+      });
+    },
+  );
+
+  void it(
+    "spawns OpenCode server in durable cwd (not transient worktree) and evicts idle persistent-DB lease via coordinator.runGc(maxIdleMs)",
+    { timeout: 30_000 },
+    async () => {
+      await withPackageTempDir("oc-s1-gc-cwd-", async (tmpDir) => {
+        const binDir = path.join(tmpDir, "bin");
+        const repoDir = path.join(tmpDir, "repo");
+        const stateDir = path.join(tmpDir, "star-state");
+        const dbFilePath = path.join(tmpDir, "opencode.db");
+        const spawnCwdLog = path.join(tmpDir, "spawn-cwd.txt");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(repoDir, { recursive: true });
+        mkdirSync(stateDir, { recursive: true });
+
+        execFileSync("git", ["init", "-q"], { cwd: repoDir });
+        execFileSync("git", ["config", "user.email", "oc-gc@star.local"], {
+          cwd: repoDir,
+        });
+        execFileSync("git", ["config", "user.name", "Star OC GC"], {
+          cwd: repoDir,
+        });
+        writeFileSync(path.join(repoDir, "README.md"), "# oc gc\n", "utf8");
+        execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+        execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+        writeMockOpenCodeBinary(
+          binDir,
+          `${mockOpenCodeServerPreamble}
+fs.writeFileSync(${JSON.stringify(spawnCwdLog)}, process.cwd(), "utf8");
+const dbFile = process.env.OPENCODE_DB || "";
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) { res.statusCode = 401; return res.end(); }
+  const u = new URL(req.url, "http://127.0.0.1");
+  res.setHeader("content-type", "application/json");
+  if (u.pathname === "/api/info") return res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+  if (u.pathname === "/api/event") {
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "e0", type: "server.connected", data: { stream: "s" } }) + "\\n\\n");
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") return res.end(JSON.stringify({ data: [{ id: "b", state: { status: "active" } }] }));
+  if (u.pathname === "/api/provider") return res.end(JSON.stringify({ data: [{ id: "star-one", activation: "enabled" }] }));
+  if (u.pathname === "/api/model") {
+    return res.end(JSON.stringify({
+      data: [{ id: "same/id", modelID: "same/id", providerID: "star-one", type: "chat", enabled: true, status: "active", variants: [], cost: [] }],
+    }));
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    const body = await readJson(req);
+    fs.writeFileSync(dbFile, JSON.stringify({ id: "ses_gc_1", model: body.model }));
+    return res.end(JSON.stringify({ data: { id: "ses_gc_1", model: body.model, location: body.location } }));
+  }
+  if (req.method === "GET" && u.pathname === "/api/session/ses_gc_1") {
+    return res.end(JSON.stringify(JSON.parse(fs.readFileSync(dbFile, "utf8")).id ? { data: JSON.parse(fs.readFileSync(dbFile, "utf8")) } : {}));
+  }
+  if (req.method === "GET" && u.pathname === "/api/session/ses_gc_1/message") {
+    return res.end(JSON.stringify({ data: [] }));
+  }
+  if (req.method === "POST" && u.pathname === "/api/session/ses_gc_1/prompt") {
+    const body = await readJson(req);
+    res.end(JSON.stringify({ data: { id: "inb_" + body.text, sessionID: "ses_gc_1" } }));
+    emitSse({ id: "1_" + body.text, type: "session.execution.started", data: { sessionID: "ses_gc_1" } });
+    emitSse({ id: "2_" + body.text, type: "session.inbox.delivered", data: { sessionID: "ses_gc_1", inboxID: "inb_" + body.text } });
+    emitSse({ id: "3_" + body.text, type: "session.text.ended", data: { sessionID: "ses_gc_1", assistantMessageID: "m_" + body.text, ordinal: 0, text: "reply:" + body.text } });
+    emitSse({ id: "4_" + body.text, type: "session.execution.succeeded", data: { sessionID: "ses_gc_1" } });
+    return;
+  }
+  res.statusCode = 404;
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + server.address().port }) + "\\n");
+});
+process.stdin.resume();
+process.stdin.on("end", () => { server.closeAllConnections(); server.close(() => process.exit(0)); });
+`,
+        );
+
+        const storage = new StarStorage({
+          dbPath: path.join(stateDir, "star.sqlite"),
+          stateDir,
+          nodeId: "node-oc-gc",
+        });
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv: {
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+            HOME: tmpDir,
+            STAR_STATE_DIR: stateDir,
+            OPENCODE_DB: dbFilePath,
+          },
+          dbInitMs: 1,
+        });
+
+        try {
+          const created = await coordinator.createSession({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+          });
+          assert.equal(created.ok, true);
+          if (!created.ok) return;
+          const wtPath = created.body.session.workspace.worktreePath!;
+
+          const turn1 = await coordinator.sendTurn(
+            created.body.session.sessionId,
+            {
+              prompt: "turn1",
+            },
+          );
+          assert.equal(turn1.ok, true);
+          if (!turn1.ok) return;
+          const wait1 = await coordinator.waitForTurns({
+            targets: [turn1.body.turn.turnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(wait1.ok, true);
+          if (!wait1.ok) return;
+          assert.equal(wait1.body.turns[0]?.status, "completed");
+
+          const spawnedCwd = readFileSync(spawnCwdLog, "utf8").trim();
+          assert.notEqual(spawnedCwd, wtPath);
+          assert.equal(spawnedCwd, stateDir);
+
+          const diagBefore = await coordinator.getDiagnostics({ cwd: repoDir });
+          assert.equal(diagBefore.workerPool.managedProcesses.length, 1);
+          const ocPid = diagBefore.workerPool.managedProcesses[0]!.pid;
+
+          // High TTL keeps the live resident OpenCode server alive.
+          const gcHold = await coordinator.runGc({
+            idleWorkerMaxAgeMs: 60_000,
+          });
+          assert.equal(gcHold.evictedWorkerCount, 0);
+
+          // Expired TTL evicts the idle persistent-DB OpenCode server cleanly.
+          await new Promise((r) => setTimeout(r, 25));
+          const gcEvict = await coordinator.runGc({ idleWorkerMaxAgeMs: 10 });
+          assert.equal(gcEvict.evictedWorkerCount, 1);
+          assert.deepStrictEqual(gcEvict.evictedWorkerPids, [ocPid]);
+
+          // Follow-up send cold-resumes from persistent OPENCODE_DB after GC eviction.
+          const turn2 = await coordinator.sendTurn(
+            created.body.session.sessionId,
+            {
+              prompt: "turn2",
+            },
+          );
+          assert.equal(turn2.ok, true);
+          if (!turn2.ok) return;
+          const wait2 = await coordinator.waitForTurns({
+            targets: [turn2.body.turn.turnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(wait2.ok, true);
+          if (!wait2.ok) return;
+          assert.equal(wait2.body.turns[0]?.status, "completed");
+          assert.equal(wait2.body.turns[0]?.resultText, "reply:turn2");
+
+          const closed = await coordinator.closeSession(
+            created.body.session.sessionId,
+          );
+          assert.equal(closed.ok, true);
+        } finally {
+          await coordinator.shutdown();
+        }
       });
     },
   );

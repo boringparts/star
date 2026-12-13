@@ -149,8 +149,8 @@ export const SENSITIVE_VENDOR_ENV_KEYS = [
 
 /**
  * Copies defined entries from `baseEnv`, strips host vendor keys, inherited
- * `OPENCODE_*` settings, `STAR_MANAGED`, and fake-harness overrides, then applies
- * explicit test `overrides`.
+ * `OPENCODE_*` settings, `STAR_MANAGED`, `STAR_HUB_URL`, and fake-harness
+ * overrides, then applies explicit test `overrides`.
  */
 export function sanitizeIsolatedBaseEnv(
   baseEnv: NodeJS.ProcessEnv | Readonly<Record<string, string | undefined>>,
@@ -166,6 +166,7 @@ export function sanitizeIsolatedBaseEnv(
       blocked.has(k) ||
       k.startsWith("OPENCODE_") ||
       k === "STAR_MANAGED" ||
+      k === "STAR_HUB_URL" ||
       k === "STAR_TEST_FAKE_HARNESS" ||
       k === "STAR_TEST_FAKE_HARNESS_CONFIG"
     ) {

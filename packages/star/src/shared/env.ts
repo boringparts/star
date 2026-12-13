@@ -53,3 +53,65 @@ export function isManagedCallerEnv(
   const raw = env.STAR_MANAGED;
   return raw === "1" || raw === "true";
 }
+
+export type ResolvedArchiveConfig =
+  | { readonly ok: true; readonly archiveMode: "local_only" }
+  | {
+      readonly ok: true;
+      readonly archiveMode: "hub";
+      readonly archiveHubUrl: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_HUB_URL";
+      readonly message: string;
+    };
+
+/**
+ * Resolves and validates node archive destination from `STAR_HUB_URL`.
+ * Unset or empty selects `local_only`; non-empty values must be valid `http:` or `https:` URLs.
+ */
+export function resolveArchiveConfig(
+  env: Readonly<Record<string, string | undefined>>,
+): ResolvedArchiveConfig {
+  const raw = env.STAR_HUB_URL;
+  if (raw === undefined || raw === "") {
+    return { ok: true, archiveMode: "local_only" };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_HUB_URL",
+      message:
+        "Invalid STAR_HUB_URL: expected an http:// or https:// URL, received whitespace only.",
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      code: "INVALID_HUB_URL",
+      message: `Invalid STAR_HUB_URL '${trimmed}': expected a valid http:// or https:// URL.`,
+    };
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.hostname.length === 0
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_HUB_URL",
+      message: `Invalid STAR_HUB_URL '${trimmed}': only http:// and https:// URLs with a hostname are supported.`,
+    };
+  }
+  const normalizedPathname =
+    parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/u, "");
+  return {
+    ok: true,
+    archiveMode: "hub",
+    archiveHubUrl: `${parsed.origin}${normalizedPathname}${parsed.search}`,
+  };
+}

@@ -26,7 +26,11 @@ import {
   parseCodexTokenBreakdown,
   sumTokenUsages,
 } from "./codex-protocol.ts";
-import { buildManagedHarnessEnv, resolveExecutableOnPath } from "./env.ts";
+import {
+  buildManagedHarnessEnv,
+  resolveExecutableOnPath,
+  resolvePooledWorkerCwd,
+} from "./env.ts";
 import {
   JsonRpcProtocolError,
   JsonRpcStdioClient,
@@ -39,6 +43,7 @@ import type {
   HarnessStreamEvent,
   HarnessTurnOutcome,
   HarnessTurnRequest,
+  HarnessWorkerEvictionResult,
   HarnessWorkerHandle,
   HarnessWorkerPoolStats,
 } from "./types.ts";
@@ -550,7 +555,7 @@ export class CodexAdapter implements HarnessAdapter {
           const client = new JsonRpcStdioClient({
             command,
             args: this.buildSpawnArgs(),
-            cwd: request.cwd,
+            cwd: resolvePooledWorkerCwd(this.#daemonEnv, request.cwd),
             env: buildManagedHarnessEnv(this.#daemonEnv),
           });
           try {
@@ -574,7 +579,7 @@ export class CodexAdapter implements HarnessAdapter {
           code: "spawn_failed",
           message: error instanceof Error ? error.message : String(error),
         },
-        nativeContextRecoverable: false,
+        nativeContextRecoverable: request.nativeSessionId !== undefined,
       };
     }
 
@@ -627,6 +632,7 @@ export class CodexAdapter implements HarnessAdapter {
       });
     }
 
+    let resumeRejected = false;
     try {
       const workerThreads = this.#getWorkerThreadMap(worker);
       const hasValidPoolThread = worker.nativeSessionIds.has(request.sessionId);
@@ -650,14 +656,26 @@ export class CodexAdapter implements HarnessAdapter {
           resumedFromCold = true;
           // Cold resume: perform thread/resume BEFORE attaching turn notification handlers
           // so any replayed historical thread/tokenUsage/updated stays excluded.
-          const rawResume = await worker.client.request("thread/resume", {
-            threadId: request.nativeSessionId,
-            cwd: request.cwd,
-            model: request.target.model,
-            approvalPolicy: "never",
-            sandbox: "danger-full-access",
-            excludeTurns: true,
-          });
+          let rawResume: unknown;
+          try {
+            rawResume = await worker.client.request("thread/resume", {
+              threadId: request.nativeSessionId,
+              cwd: request.cwd,
+              model: request.target.model,
+              approvalPolicy: "never",
+              sandbox: "danger-full-access",
+              excludeTurns: true,
+            });
+          } catch (error) {
+            if (
+              !(error instanceof JsonRpcProtocolError) ||
+              (error.code !== "PROCESS_EXITED" &&
+                !error.message.toLowerCase().includes("timed out"))
+            ) {
+              resumeRejected = true;
+            }
+            throw error;
+          }
           const resumed = codexThreadEnvelopeSchema.parse(rawResume);
           nativeSessionId = resumed.thread.id;
           harnessVersion = resumed.thread.cliVersion ?? harnessVersion;
@@ -1477,7 +1495,7 @@ export class CodexAdapter implements HarnessAdapter {
                 message:
                   "Managed Codex app-server exited unexpectedly before reporting turn completion.",
               },
-              nativeContextRecoverable: false,
+              nativeContextRecoverable: request.nativeSessionId !== undefined,
               hasTranscriptGap: true,
             });
           });
@@ -1535,7 +1553,8 @@ export class CodexAdapter implements HarnessAdapter {
           code: classifyTurnRpcErrorCode(error),
           message: error instanceof Error ? error.message : String(error),
         },
-        nativeContextRecoverable: false,
+        nativeContextRecoverable:
+          request.nativeSessionId !== undefined && !resumeRejected,
       };
     } finally {
       activeTurnState.settled = true;
@@ -1578,8 +1597,13 @@ export class CodexAdapter implements HarnessAdapter {
     await this.#pool.releaseSession(sessionId, this.harness);
   }
 
-  async evictIdleWorkers(): Promise<number> {
-    return await this.#pool.evictIdleWorkers(this.harness);
+  async evictIdleWorkers(
+    maxIdleMs?: number,
+  ): Promise<HarnessWorkerEvictionResult> {
+    return await this.#pool.evictIdleWorkers({
+      harness: this.harness,
+      maxIdleMs,
+    });
   }
 
   getWorkerPoolStats(): HarnessWorkerPoolStats {

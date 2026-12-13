@@ -1,5 +1,7 @@
 import {
+  agentSessionLifecycleSchema,
   agentSessionSchema,
+  agentSessionSummaryStatusSchema,
   archiveModeSchema,
   catalogModelSchema,
   daemonDiagnosticsSchema,
@@ -20,6 +22,8 @@ import {
   turnSchema,
   turnStatusSchema,
   urlSafeIdSchema,
+  workspaceModeSchema,
+  workspaceSchema,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -32,15 +36,46 @@ export const modelsOutputSchema = z.object({
   nodeId: nodeIdSchema,
   observedAt: isoTimestampSchema,
   archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  archiveConfigError: z.string().min(1).optional(),
   harnesses: z.array(harnessHealthSchema),
   models: z.array(catalogModelSchema),
+});
+
+export const createInputSchema = z.object({
+  harness: harnessSchema,
+  model: modelSchema,
+  effort: effortSchema.optional(),
+  workspace: workspaceModeSchema,
+  cwd: z.string().min(1).optional(),
+  requestId: requestIdSchema.optional(),
+});
+
+export const createOutputSchema = z.object({
+  sessionId: sessionIdSchema,
+  lifecycle: agentSessionLifecycleSchema,
+  summaryStatus: agentSessionSummaryStatusSchema,
+  executionTarget: executionTargetSchema,
+  effortSelection: effortSelectionSchema,
+  workspace: workspaceSchema,
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  turnCount: z.number().int().nonnegative(),
+  idempotentReplay: z.boolean(),
+});
+
+export const sendInputSchema = z.object({
+  id: sessionIdSchema,
+  prompt: z.string().min(1),
+  detach: z.boolean().default(false),
+  requestId: requestIdSchema.optional(),
 });
 
 export const invokeInputSchema = z.object({
   harness: harnessSchema,
   model: modelSchema,
   effort: effortSchema.optional(),
-  workspace: z.enum(["inherit"]),
+  workspace: workspaceModeSchema,
   cwd: z.string().min(1).optional(),
   prompt: z.string().min(1),
   detach: z.boolean().default(false),
@@ -53,7 +88,9 @@ export const invokeAcceptedOutputSchema = z.object({
   status: turnStatusSchema,
   executionTarget: executionTargetSchema,
   effortSelection: effortSelectionSchema,
+  workspace: workspaceSchema,
   archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
   idempotentReplay: z.boolean(),
 });
 
@@ -63,10 +100,37 @@ export const invokeCompletedOutputSchema = z.object({
   status: z.literal("completed"),
   executionTarget: executionTargetSchema,
   effortSelection: effortSelectionSchema,
+  workspace: workspaceSchema,
   observedTarget: observedTargetSchema.optional(),
   resultText: z.string().optional(),
   archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
   idempotentReplay: z.boolean(),
+});
+
+export const interruptInputSchema = z.object({
+  id: urlSafeIdSchema,
+  turn: turnIdSchema.optional(),
+});
+
+export const interruptOutputSchema = z.object({
+  turnId: turnIdSchema,
+  sessionId: sessionIdSchema,
+  status: turnStatusSchema,
+});
+
+export const waitInputSchema = z.object({
+  all: z.boolean().default(false),
+  any: z.boolean().default(false),
+  targets: z.array(urlSafeIdSchema).min(1),
+});
+
+export const waitOutputSchema = z.object({
+  satisfied: z.boolean(),
+  mode: z.enum(["all", "any"]),
+  turns: z.array(turnSchema),
+  unknownTurnIds: z.array(turnIdSchema),
+  pendingTurnIds: z.array(turnIdSchema),
 });
 
 export const statusInputSchema = z.object({
@@ -112,12 +176,36 @@ export const milestoneRecordSchema = milestoneEventSchema;
 
 export const closeInputSchema = z.object({
   id: urlSafeIdSchema,
+  force: z.boolean().default(false),
+  keepWorktree: z.boolean().default(false),
+});
+
+export const killInputSchema = z.object({
+  id: urlSafeIdSchema,
+  keepWorktree: z.boolean().default(false),
 });
 
 export const closeOutputSchema = z.object({
   session: agentSessionSchema,
   worktreeRetained: z.boolean(),
   preservedGitRef: z.string().min(1).optional(),
+});
+
+export const gcInputSchema = z.object({
+  idleMs: z
+    .string()
+    .regex(/^\d+$/u, "Must be a non-negative integer.")
+    .optional(),
+});
+
+export const gcOutputSchema = z.object({
+  nodeId: nodeIdSchema,
+  observedAt: isoTimestampSchema,
+  evictedWorkerCount: z.number().int().nonnegative(),
+  evictedWorkerPids: z.array(z.number().int().positive()),
+  removedWorktreePaths: z.array(z.string().min(1)),
+  retainedWorktreePaths: z.array(z.string().min(1)),
+  preservedGitRefs: z.array(z.string().min(1)),
 });
 
 export const doctorInputSchema = z.object({

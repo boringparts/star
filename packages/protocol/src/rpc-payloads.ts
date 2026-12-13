@@ -50,6 +50,30 @@ export const daemonErrorBodySchema = z.object({
 });
 export type DaemonErrorBody = z.output<typeof daemonErrorBodySchema>;
 
+export const createSessionRequestSchema = z.strictObject({
+  harness: harnessSchema,
+  model: modelSchema,
+  effort: effortSchema.optional(),
+  workspace: workspaceModeSchema,
+  cwd: z.string().min(1),
+  requestId: requestIdSchema.optional(),
+});
+export type CreateSessionRequest = z.output<typeof createSessionRequestSchema>;
+
+export const createSessionResponseSchema = z.object({
+  session: agentSessionSchema,
+  idempotentReplay: z.boolean(),
+});
+export type CreateSessionResponse = z.output<
+  typeof createSessionResponseSchema
+>;
+
+export const sendTurnRequestSchema = z.strictObject({
+  prompt: z.string().min(1),
+  requestId: requestIdSchema.optional(),
+});
+export type SendTurnRequest = z.output<typeof sendTurnRequestSchema>;
+
 export const invokeRequestSchema = z.object({
   harness: harnessSchema,
   model: modelSchema,
@@ -67,6 +91,9 @@ export const invokeResponseSchema = z.object({
   idempotentReplay: z.boolean(),
 });
 export type InvokeResponse = z.output<typeof invokeResponseSchema>;
+
+export const sendTurnResponseSchema = invokeResponseSchema;
+export type SendTurnResponse = InvokeResponse;
 
 export const modelsQuerySchema = z.object({
   cwd: z.string().min(1),
@@ -132,7 +159,10 @@ export type MilestonesListResponse = z.output<
   typeof milestonesListResponseSchema
 >;
 
-export const closeRequestSchema = z.strictObject({});
+export const closeRequestSchema = z.strictObject({
+  force: z.boolean().optional(),
+  keepWorktree: z.boolean().optional(),
+});
 export type CloseRequest = z.output<typeof closeRequestSchema>;
 
 export const closeReceiptSchema = z.object({
@@ -141,6 +171,22 @@ export const closeReceiptSchema = z.object({
   preservedGitRef: z.string().min(1).optional(),
 });
 export type CloseReceipt = z.output<typeof closeReceiptSchema>;
+
+export const gcRequestSchema = z.strictObject({
+  idleWorkerMaxAgeMs: z.number().int().nonnegative().optional(),
+});
+export type GcRequest = z.output<typeof gcRequestSchema>;
+
+export const gcResponseSchema = z.object({
+  nodeId: nodeIdSchema,
+  observedAt: isoTimestampSchema,
+  evictedWorkerCount: z.number().int().nonnegative(),
+  evictedWorkerPids: z.array(z.number().int().positive()),
+  removedWorktreePaths: z.array(z.string().min(1)),
+  retainedWorktreePaths: z.array(z.string().min(1)),
+  preservedGitRefs: z.array(z.string().min(1)),
+});
+export type GcResponse = z.output<typeof gcResponseSchema>;
 
 export const sessionDetailResponseSchema = z.object({
   session: agentSessionSchema,

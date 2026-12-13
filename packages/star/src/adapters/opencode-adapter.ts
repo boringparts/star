@@ -15,7 +15,11 @@ import type {
 } from "@star/protocol";
 import { z } from "zod";
 
-import { buildManagedHarnessEnv, resolveExecutableOnPath } from "./env.ts";
+import {
+  buildManagedHarnessEnv,
+  resolveExecutableOnPath,
+  resolvePooledWorkerCwd,
+} from "./env.ts";
 import {
   assertOpenCodeV2CompatibleVersion,
   classifyOpenCodeStepCost,
@@ -53,6 +57,7 @@ import type {
   HarnessStreamEvent,
   HarnessTurnOutcome,
   HarnessTurnRequest,
+  HarnessWorkerEvictionResult,
   HarnessWorkerHandle,
   HarnessWorkerPoolStats,
 } from "./types.ts";
@@ -465,6 +470,9 @@ class OpenCodeServerLease {
           `opencode serve reported incompatible server version '${info.version}'.`,
         );
       }
+      // Drain subsequent plugin output on stdout/stderr once handshake finishes so pipe buffers never fill up.
+      child.stdout.resume();
+      child.stderr.resume();
       return lease;
     } catch (error) {
       await lease.terminate();
@@ -843,6 +851,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
   #residentLease: OpenCodeServerLease | undefined;
   #spawnInFlight: Promise<OpenCodeServerLease> | undefined;
+  #shuttingDown = false;
   #workerSeq = 0;
   #hits = 0;
   #misses = 0;
@@ -967,6 +976,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
     readonly cacheHit: boolean;
   }> {
     while (true) {
+      if (this.#shuttingDown) {
+        throw new Error("OpenCode adapter is shutting down.");
+      }
+
       if (this.#residentLease?.isAlive) {
         const lease = this.#residentLease;
         lease.acquireBorrow();
@@ -997,7 +1010,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
           workerId,
           command: preflight.command,
           harnessVersion: preflight.version,
-          cwd,
+          cwd: resolvePooledWorkerCwd(this.#daemonEnv, cwd),
           daemonEnv: this.#daemonEnv,
           onCatalogEvent: (dir) => {
             this.#catalogRevision += 1;
@@ -1034,6 +1047,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
           },
         });
         leaseRef = lease;
+        if (this.#shuttingDown) {
+          await this.#terminateAndRecord(lease);
+          throw new Error("OpenCode adapter is shutting down.");
+        }
         lease.acquireBorrow();
         this.#residentLease = lease;
         if (mode === "session") {
@@ -1264,7 +1281,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
     let lease: OpenCodeServerLease | undefined;
     try {
       const acquired = await this.#acquireBorrowedLease(
-        process.cwd(),
+        this.#daemonEnv.HOME ?? "/",
         "ephemeral",
       );
       lease = acquired.lease;
@@ -1404,7 +1421,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
   #closeDanglingTools(
     turn: ActiveOpenCodeTurn,
-    status: "failed" | "interrupted",
+    status: "completed" | "failed" | "interrupted",
     completeness: TranscriptCompleteness,
   ): void {
     const observedAt = new Date().toISOString();
@@ -1748,6 +1765,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         }
         if (isTurnTerminal) {
           if (outcome === "succeeded") {
+            this.#closeDanglingTools(turn, "completed", "unknown");
             turn.finish({
               status: "completed",
               observedTarget: turn.observedTarget,
@@ -2947,28 +2965,69 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
   }
 
-  async evictIdleWorkers(): Promise<number> {
+  async evictIdleWorkers(
+    maxIdleMs?: number,
+  ): Promise<HarnessWorkerEvictionResult> {
     const lease = this.#residentLease;
     if (
-      lease !== undefined &&
-      lease.activeBorrows === 0 &&
-      lease.openSessionIds.size === 0 &&
-      lease.activeTurnIds.size === 0
+      lease === undefined ||
+      lease.activeBorrows > 0 ||
+      lease.activeTurnIds.size > 0
     ) {
-      this.#evictions += 1;
-      await this.#releaseLeaseIfIdle(lease);
-      return 1;
+      return { evictedCount: 0, evictedPids: [] };
     }
-    return 0;
+    const now = Date.now();
+    let shouldEvict = false;
+    if (lease.openSessionIds.size === 0) {
+      if (maxIdleMs === undefined) {
+        shouldEvict = true;
+      } else {
+        const idleSinceMs =
+          lease.idleSince !== undefined ? Date.parse(lease.idleSince) : now;
+        shouldEvict =
+          Number.isNaN(idleSinceMs) || now - idleSinceMs >= maxIdleMs;
+      }
+    } else if (
+      !lease.isMemoryDb &&
+      maxIdleMs !== undefined &&
+      lease.idleSince !== undefined
+    ) {
+      const idleSinceMs = Date.parse(lease.idleSince);
+      shouldEvict =
+        !Number.isNaN(idleSinceMs) && now - idleSinceMs >= maxIdleMs;
+    }
+    if (!shouldEvict) {
+      return { evictedCount: 0, evictedPids: [] };
+    }
+    const pid = lease.isAlive ? lease.pid : undefined;
+    this.#evictions += 1;
+    if (this.#residentLease === lease) {
+      this.#residentLease = undefined;
+      this.#invalidateCatalogCache();
+    }
+    await this.#terminateAndRecord(lease);
+    return {
+      evictedCount: 1,
+      evictedPids: pid !== undefined ? [pid] : [],
+    };
   }
 
   async shutdown(): Promise<void> {
+    this.#shuttingDown = true;
     this.#sessionIdsOpen.clear();
-    const lease = this.#residentLease;
-    this.#residentLease = undefined;
     this.#invalidateCatalogCache();
-    if (lease !== undefined) {
-      await this.#terminateAndRecord(lease);
+    while (
+      this.#residentLease !== undefined ||
+      this.#spawnInFlight !== undefined
+    ) {
+      const lease = this.#residentLease;
+      this.#residentLease = undefined;
+      if (lease !== undefined) {
+        await this.#terminateAndRecord(lease);
+      }
+      if (this.#spawnInFlight !== undefined) {
+        await this.#spawnInFlight.catch(() => {});
+      }
     }
   }
 }
