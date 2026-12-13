@@ -50,6 +50,8 @@ export type CliRuntime = {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly signal?: AbortSignal;
+  readonly settleSignal?: AbortSignal;
+  readonly waitTimeoutMs?: number;
   readonly write: WriteCliOutput;
   readonly identity: CliCommandIdentity;
 };
@@ -351,11 +353,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 });
               }
 
+              const fallbackMessage =
+                result.turn.status === "unknown"
+                  ? "Turn status is 'unknown' after daemon restart; verification required."
+                  : result.turn.status === "running" ||
+                      result.turn.status === "stopping"
+                    ? `Turn interrupt requested; current status is '${result.turn.status}'.`
+                    : `Turn settled with status '${result.turn.status}'.`;
+
               return outcome.failure.turnFailed({
                 code: result.turn.error?.code ?? result.turn.status,
-                message:
-                  result.turn.error?.message ??
-                  `Turn settled with status '${result.turn.status}'.`,
+                message: result.turn.error?.message ?? fallbackMessage,
                 sessionId: result.session.sessionId,
                 turnId: result.turn.turnId,
                 status: result.turn.status,
@@ -732,16 +740,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             placeholder: "id",
             description: "Session ID to close.",
           },
-          force: {
-            kind: "flag",
-            longOption: "--force",
-            description: "Interrupt any active turn and mark session aborted.",
-          },
-          keepWorktree: {
-            kind: "flag",
-            longOption: "--keep-worktree",
-            description: "Retain any derived worktree directory.",
-          },
         },
         input: closeInputSchema,
         outputs: (mode) => {
@@ -763,7 +761,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 schema: notFoundFailurePayloadSchema,
               },
               conflict: {
-                description: "Active turn is still running without --force",
+                description:
+                  "Session has an active or unconfirmed turn that has not stopped",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
@@ -917,6 +916,12 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
       cwd: runtime.cwd,
       env: runtime.env,
       ...(runtime.signal !== undefined ? { signal: runtime.signal } : {}),
+      ...(runtime.settleSignal !== undefined
+        ? { settleSignal: runtime.settleSignal }
+        : {}),
+      ...(runtime.waitTimeoutMs !== undefined
+        ? { waitTimeoutMs: runtime.waitTimeoutMs }
+        : {}),
     };
     const result =
       invocation.kind === "parsed"

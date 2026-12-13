@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
@@ -8,10 +8,14 @@ export type FakeTurnRule = {
   readonly matchModel?: string;
   readonly delayMs?: number;
   readonly hangUntilInterrupt?: boolean;
+  readonly keepAliveOnStdinEof?: boolean;
   readonly interruptDelayMs?: number;
   readonly raceCompleteOnInterrupt?: boolean;
   readonly ignoreInterrupt?: boolean;
   readonly crashMidTurn?: boolean;
+  readonly waitForFileBeforeTurnStart?: string;
+  readonly turnStartedFile?: string;
+  readonly waitForFileBeforeTurnComplete?: string;
   readonly writeFile?: {
     readonly relativePath: string;
     readonly content: string;
@@ -103,6 +107,19 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+async function waitForFileGate(
+  filePath: string,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) {
+      return;
+    }
+    await sleep(15);
+  }
+}
+
 function findRule(
   config: FakeHarnessConfig,
   params: { readonly prompt: string; readonly model: string },
@@ -140,6 +157,10 @@ async function executeTurn(params: {
 }): Promise<void> {
   const config = loadConfig();
   const rule = findRule(config, params);
+  if (rule.turnStartedFile !== undefined) {
+    mkdirSync(path.dirname(rule.turnStartedFile), { recursive: true });
+    writeFileSync(rule.turnStartedFile, `${params.turnId}\n`, "utf8");
+  }
   const harnessVersion = config.harnessVersion ?? "fake-1.0.0";
   const modelMeta = (config.models ?? defaultConfig.models ?? []).find(
     (m) => m.model === params.model,
@@ -185,13 +206,22 @@ async function executeTurn(params: {
   }
 
   if (rule.hangUntilInterrupt) {
-    if (!pendingInterrupts.delete(params.turnId)) {
-      await new Promise<void>((resolve) => {
-        interruptHandlers.set(params.turnId, () => {
-          interruptHandlers.delete(params.turnId);
-          resolve();
+    const keepAliveTimer = rule.keepAliveOnStdinEof
+      ? setInterval(() => {}, 60_000)
+      : undefined;
+    try {
+      if (!pendingInterrupts.delete(params.turnId)) {
+        await new Promise<void>((resolve) => {
+          interruptHandlers.set(params.turnId, () => {
+            interruptHandlers.delete(params.turnId);
+            resolve();
+          });
         });
-      });
+      }
+    } finally {
+      if (keepAliveTimer !== undefined) {
+        clearInterval(keepAliveTimer);
+      }
     }
     if (rule.ignoreInterrupt) {
       return;
@@ -224,6 +254,9 @@ async function executeTurn(params: {
 
   if (rule.delayMs !== undefined && rule.delayMs > 0) {
     await sleep(rule.delayMs);
+  }
+  if (rule.waitForFileBeforeTurnComplete !== undefined) {
+    await waitForFileGate(rule.waitForFileBeforeTurnComplete);
   }
 
   if (rule.failTurn !== undefined) {
@@ -338,9 +371,6 @@ if (startupConfig.exitBeforeInitialize !== undefined) {
         });
       }
     } else if (req.method === "turn/start") {
-      if (req.id !== undefined) {
-        writeResponse(req.id, { accepted: true });
-      }
       const params = req.params as {
         readonly sessionId: string;
         readonly nativeSessionId: string;
@@ -350,7 +380,16 @@ if (startupConfig.exitBeforeInitialize !== undefined) {
         readonly prompt: string;
         readonly cwd: string;
       };
-      void executeTurn(params);
+      const rule = findRule(cfg, params);
+      void (async () => {
+        if (rule.waitForFileBeforeTurnStart !== undefined) {
+          await waitForFileGate(rule.waitForFileBeforeTurnStart);
+        }
+        if (req.id !== undefined) {
+          writeResponse(req.id, { accepted: true });
+        }
+        await executeTurn(params);
+      })();
     } else if (req.method === "turn/interrupt") {
       const rawTurnId = req.params?.turnId;
       const turnId = typeof rawTurnId === "string" ? rawTurnId : "";

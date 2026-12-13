@@ -261,6 +261,36 @@ function parseArchiveMode(raw: string): ArchiveMode {
   return raw === "hub" ? "hub" : "local_only";
 }
 
+function isSignalTargetAlive(target: number): boolean {
+  try {
+    process.kill(target, 0);
+    return true;
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { readonly code?: unknown }).code
+        : undefined;
+    // Only ESRCH proves the process or process group does not exist.
+    return code !== "ESRCH";
+  }
+}
+
+function isWorkerProcessOrGroupAlive(
+  pid: number | undefined,
+  pgid: number | undefined,
+): boolean {
+  if (pid === undefined || pid <= 0) {
+    return true;
+  }
+  if (isSignalTargetAlive(pid)) {
+    return true;
+  }
+  if (process.platform !== "win32" && pgid !== undefined && pgid > 0) {
+    return isSignalTargetAlive(-pgid);
+  }
+  return false;
+}
+
 /**
  * Local SQLite persistence for `@star/star` daemon using Node 24.0.0 `DatabaseSync`
  * intersection (`WAL`, `STRICT` tables, explicit plain-object row projection).
@@ -1169,6 +1199,63 @@ export class StarStorage {
       .run(pid, pgid ?? null, turnId);
   }
 
+  /**
+   * Incrementally persists harness-observed target details while the turn is
+   * still active so a mid-turn crash to `lost` preserves `harnessVersion` and
+   * `nativeSessionId`.
+   */
+  updateObservedTarget(
+    sessionId: string,
+    turnId: string,
+    observedTarget: ObservedTarget,
+  ): void {
+    this.#inImmediateTransaction(() => {
+      const updatedAt = nowIso();
+      const result = this.#db
+        .prepare(
+          `UPDATE turns SET
+            observed_harness_version = COALESCE(?, observed_harness_version),
+            observed_provider = COALESCE(?, observed_provider),
+            observed_model = COALESCE(?, observed_model),
+            observed_effort = COALESCE(?, observed_effort),
+            observed_native_session_id = COALESCE(?, observed_native_session_id)
+           WHERE turn_id = ? AND status IN ('running', 'stopping')`,
+        )
+        .run(
+          observedTarget.harnessVersion ?? null,
+          observedTarget.provider ?? null,
+          observedTarget.model ?? null,
+          observedTarget.effort ?? null,
+          observedTarget.nativeSessionId ?? null,
+          turnId,
+        );
+      if (result.changes === 0) {
+        return;
+      }
+
+      this.#db
+        .prepare(
+          `UPDATE sessions SET
+            observed_harness_version = COALESCE(?, observed_harness_version),
+            observed_provider = COALESCE(?, observed_provider),
+            observed_model = COALESCE(?, observed_model),
+            observed_effort = COALESCE(?, observed_effort),
+            observed_native_session_id = COALESCE(?, observed_native_session_id),
+            updated_at = ?
+           WHERE session_id = ?`,
+        )
+        .run(
+          observedTarget.harnessVersion ?? null,
+          observedTarget.provider ?? null,
+          observedTarget.model ?? null,
+          observedTarget.effort ?? null,
+          observedTarget.nativeSessionId ?? null,
+          updatedAt,
+          sessionId,
+        );
+    });
+  }
+
   appendMilestone(options: {
     readonly sessionId: string;
     readonly turnId?: string;
@@ -1709,8 +1796,9 @@ export class StarStorage {
 
   /**
    * Reconciles any turns still marked `running` or `stopping` on daemon startup
-   * (after an ungraceful previous daemon termination). Marks them `unknown`
-   * because the live process stdio handle was lost without terminal proof.
+   * (after an ungraceful previous daemon termination). Checks the recorded
+   * worker PID/PGID: marks `lost` when confirmed exited (`ESRCH`), or `unknown`
+   * when still alive or unrecorded.
    */
   reconcileInflightTurnsOnStartup(): readonly Turn[] {
     return this.#inImmediateTransaction(() => {
@@ -1727,33 +1815,85 @@ export class StarStorage {
       for (const row of inflightRows) {
         const turnId = reqStr(row, "turn_id");
         const sessionId = reqStr(row, "session_id");
-        this.#db
-          .prepare(
-            "UPDATE turns SET status = 'unknown', has_transcript_gap = 1 WHERE turn_id = ?",
-          )
-          .run(turnId);
+        const turnSeq = reqNum(row, "turn_seq");
+        const workerPid = optNum(row, "worker_pid");
+        const workerPgid = optNum(row, "worker_pgid");
+        const stillAlive = isWorkerProcessOrGroupAlive(workerPid, workerPgid);
 
-        this.#insertTranscriptEntryRowInTx({
-          sessionId,
-          turnId,
-          observedAt,
-          source: "star",
-          kind: "gap",
-          role: "gap",
-          byteLength: 0,
-          completeness: "missing_gap",
-          summary:
-            "Daemon restarted while turn was in progress; execution state is unknown.",
-        });
+        if (stillAlive) {
+          this.#db
+            .prepare(
+              "UPDATE turns SET status = 'unknown', has_transcript_gap = 1 WHERE turn_id = ?",
+            )
+            .run(turnId);
 
-        this.#insertMilestoneInTx({
-          sessionId,
-          turnId,
-          kind: "turn.status_changed",
-          observedAt,
-          turnStatus: "unknown",
-          summary: `Turn ${String(reqNum(row, "turn_seq"))} reconciled to unknown after daemon restart`,
-        });
+          this.#insertTranscriptEntryRowInTx({
+            sessionId,
+            turnId,
+            observedAt,
+            source: "star",
+            kind: "gap",
+            role: "gap",
+            byteLength: 0,
+            completeness: "missing_gap",
+            summary:
+              "Daemon restarted while turn was in progress; execution state is unknown.",
+          });
+
+          this.#insertMilestoneInTx({
+            sessionId,
+            turnId,
+            kind: "turn.status_changed",
+            observedAt,
+            turnStatus: "unknown",
+            summary: `Turn ${String(turnSeq)} reconciled to unknown after daemon restart`,
+          });
+        } else {
+          const lostError: TurnError = {
+            code: "process_crashed",
+            message:
+              "Daemon restarted after harness worker process exited without reporting terminal result.",
+          };
+          this.#db
+            .prepare(
+              `UPDATE turns SET
+                status = 'lost',
+                has_transcript_gap = 1,
+                ended_at = COALESCE(ended_at, ?),
+                error_json = COALESCE(error_json, ?)
+               WHERE turn_id = ?`,
+            )
+            .run(observedAt, JSON.stringify(lostError), turnId);
+
+          this.#db
+            .prepare(
+              "UPDATE sessions SET native_context_recoverable = 0, updated_at = ? WHERE session_id = ?",
+            )
+            .run(observedAt, sessionId);
+
+          this.#insertTranscriptEntryRowInTx({
+            sessionId,
+            turnId,
+            observedAt,
+            source: "star",
+            kind: "gap",
+            role: "gap",
+            byteLength: 0,
+            completeness: "missing_gap",
+            summary:
+              "Daemon restarted after harness worker process exited without terminal result; turn reconciled to lost.",
+          });
+
+          this.#insertMilestoneInTx({
+            sessionId,
+            turnId,
+            kind: "turn.status_changed",
+            observedAt,
+            turnStatus: "lost",
+            errorCode: lostError.code,
+            summary: `Turn ${String(turnSeq)} reconciled to lost after worker process exited`,
+          });
+        }
 
         const reloaded = asPlainRow(
           this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
@@ -1765,12 +1905,13 @@ export class StarStorage {
     });
   }
 
-  closeSession(
-    sessionId: string,
-    options: { readonly force: boolean },
-  ):
+  closeSession(sessionId: string):
     | { readonly kind: "not_found" }
-    | { readonly kind: "active_turn"; readonly turnId: string }
+    | {
+        readonly kind: "active_turn";
+        readonly turnId: string;
+        readonly status: TurnStatus;
+      }
     | {
         readonly kind: "closed";
         readonly session: AgentSession;
@@ -1807,31 +1948,30 @@ export class StarStorage {
 
       const activeTurnRaw = this.#db
         .prepare(
-          "SELECT turn_id FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') LIMIT 1",
+          "SELECT turn_id, status FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') LIMIT 1",
         )
         .get(sessionId);
-      if (activeTurnRaw !== undefined && !options.force) {
+      if (activeTurnRaw !== undefined) {
+        const activePlain = asPlainRow(activeTurnRaw);
         return {
           kind: "active_turn",
-          turnId: reqStr(asPlainRow(activeTurnRaw), "turn_id"),
+          turnId: reqStr(activePlain, "turn_id"),
+          status: parseTurnStatus(reqStr(activePlain, "status")),
         };
       }
 
       const closedAt = nowIso();
-      const targetLifecycle: AgentSessionLifecycle = options.force
-        ? "aborted"
-        : "closed";
       this.#db
         .prepare(
-          "UPDATE sessions SET lifecycle = ?, closed_at = ?, updated_at = ? WHERE session_id = ?",
+          "UPDATE sessions SET lifecycle = 'closed', closed_at = ?, updated_at = ? WHERE session_id = ?",
         )
-        .run(targetLifecycle, closedAt, closedAt, sessionId);
+        .run(closedAt, closedAt, sessionId);
 
       const milestone = this.#insertMilestoneInTx({
         sessionId,
         kind: "session.closed",
         observedAt: closedAt,
-        summary: `Session ${targetLifecycle}`,
+        summary: "Session closed",
       });
 
       const updatedRaw = asPlainRow(

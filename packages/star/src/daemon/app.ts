@@ -273,11 +273,8 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       zValidator("json", closeRequestSchema),
       async (c) => {
         const { sessionId } = c.req.valid("param");
-        const body = c.req.valid("json");
-        const outcome = await coordinator.closeSession(sessionId, {
-          force: body.force ?? false,
-          keepWorktree: body.keepWorktree ?? false,
-        });
+        c.req.valid("json");
+        const outcome = await coordinator.closeSession(sessionId);
         if (!outcome.ok) {
           return outcome.error.status === 404
             ? c.json(outcome.error.body, 404)

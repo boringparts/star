@@ -90,6 +90,29 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
       assert.equal(invokeHelp.exitCode, 0);
       assert.equal(invokeHelp.stdout.toLowerCase().includes("fake"), false);
 
+      const closeHelp = await runSourceCliCommand({
+        args: ["close", "--help"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(closeHelp.exitCode, 0);
+      assert.equal(closeHelp.stdout.includes("--force"), false);
+      assert.equal(closeHelp.stdout.includes("--keep-worktree"), false);
+
+      const rejectedForceFlag = await runSourceCliCommand({
+        args: ["close", "ses_dummy", "--force"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(rejectedForceFlag.exitCode, 2);
+
+      const rejectedKeepFlag = await runSourceCliCommand({
+        args: ["close", "ses_dummy", "--keep-worktree"],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+      });
+      assert.equal(rejectedKeepFlag.exitCode, 2);
+
       const schemaDir = await runSourceCliCommand({
         args: ["--schema"],
         cwd: envCtx.repoDir,
@@ -456,6 +479,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
       assert.equal(ledgerRes.status, 200);
       const ledger = await ledgerRes.json();
       assert.equal(ledger.items.length, 1);
+      assert.equal(ledger.items[0]?.harnessVersion, "fake-1.0.0");
       assert.equal(ledger.items[0]?.cost?.source, "harness_reported_estimate");
     });
   });
@@ -914,5 +938,168 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         );
       },
     );
+  });
+
+  void it("continues polling foreground wait and post-interrupt wait across multiple wait windows without treating running/stopping as settled", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["low"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "multi-window-long-turn",
+            delayMs: 260,
+            resultText: "Completed across multiple wait windows",
+          },
+          {
+            matchPrompt: "multi-window-slow-interrupt",
+            hangUntilInterrupt: true,
+            interruptDelayMs: 180,
+          },
+          {
+            matchPrompt: "multi-window-second-signal",
+            hangUntilInterrupt: true,
+            interruptDelayMs: 350,
+          },
+        ],
+      });
+
+      // 1. Long turn exceeds single wait window (50ms) and spans multiple poll cycles -> must succeed.
+      const longRes = await runSourceCliCommand({
+        args: [
+          "invoke",
+          "--harness",
+          "fake",
+          "--model",
+          "acme/shared-model",
+          "--workspace",
+          "inherit",
+          "-p",
+          "multi-window-long-turn",
+        ],
+        cwd: envCtx.repoDir,
+        env: envCtx.env,
+        waitTimeoutMs: 50,
+      });
+      assert.equal(longRes.exitCode, 0, longRes.stderr);
+      const longData = parseStructuredData<{
+        readonly sessionId: string;
+        readonly status: string;
+        readonly resultText?: string;
+      }>(longRes.stdout).data;
+      assert.equal(longData.status, "completed");
+      assert.equal(
+        longData.resultText,
+        "Completed across multiple wait windows",
+      );
+
+      // 2. Post-interrupt wait also spans multiple wait windows while status is `stopping` -> waits for `interrupted`.
+      const abortCtrl = new AbortController();
+      const abortTimer = setTimeout(() => abortCtrl.abort("SIGINT"), 80);
+      try {
+        const intRes = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "fake",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "multi-window-slow-interrupt",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          signal: abortCtrl.signal,
+          waitTimeoutMs: 50,
+        });
+        assert.equal(intRes.exitCode, 1);
+        const intData = JSON.parse(intRes.stderr) as {
+          readonly data: {
+            readonly sessionId: string;
+            readonly status: string;
+          };
+        };
+        assert.equal(intData.data.status, "interrupted");
+
+        for (const sid of [longData.sessionId, intData.data.sessionId]) {
+          const closed = await runSourceCliCommand({
+            args: ["close", sid],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closed.exitCode, 0, closed.stderr);
+        }
+
+        // 3. Second cancel signal (`settleSignal`) exits post-interrupt wait cleanly while turn is `stopping`.
+        const firstSig = new AbortController();
+        const secondSig = new AbortController();
+        const t1 = setTimeout(() => firstSig.abort("SIGINT"), 60);
+        const t2 = setTimeout(() => secondSig.abort("SIGINT"), 160);
+        try {
+          const secondRes = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "fake",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "multi-window-second-signal",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            signal: firstSig.signal,
+            settleSignal: secondSig.signal,
+            waitTimeoutMs: 40,
+          });
+          assert.equal(secondRes.exitCode, 1);
+          const secondErr = JSON.parse(secondRes.stderr) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly turnId: string;
+              readonly status: string;
+            };
+          };
+          assert.equal(secondErr.data.status, "stopping");
+
+          // Wait for background turn to finish interrupting, then close cleanly.
+          const daemonClient = await envCtx.getDaemonClient();
+          const waited = await daemonClient.v1.turns.wait.$post({
+            json: {
+              targets: [secondErr.data.turnId],
+              mode: "all",
+              timeoutMs: 5000,
+            },
+          });
+          assert.equal(waited.status, 200);
+          assert.equal((await waited.json()).turns[0]?.status, "interrupted");
+
+          const closedSecond = await runSourceCliCommand({
+            args: ["close", secondErr.data.sessionId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closedSecond.exitCode, 0, closedSecond.stderr);
+        } finally {
+          clearTimeout(t1);
+          clearTimeout(t2);
+        }
+      } finally {
+        clearTimeout(abortTimer);
+      }
+    });
   });
 });

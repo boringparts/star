@@ -112,8 +112,6 @@ export const milestoneRecordSchema = milestoneEventSchema;
 
 export const closeInputSchema = z.object({
   id: urlSafeIdSchema,
-  force: z.boolean().default(false),
-  keepWorktree: z.boolean().default(false),
 });
 
 export const closeOutputSchema = z.object({

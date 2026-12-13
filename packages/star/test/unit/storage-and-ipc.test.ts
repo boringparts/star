@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -136,6 +137,11 @@ void describe("IPC endpoint and SQLite storage", () => {
         contentText: "world",
         completeness: "unknown",
       });
+      const beforeFoldTx = storage.getSessionTranscript(
+        first.session.sessionId,
+      );
+      assert.equal(beforeFoldTx.uniqueBlobCount, 3);
+
       storage.appendTranscriptEntry({
         sessionId: first.session.sessionId,
         turnId: first.turn.turnId,
@@ -155,6 +161,15 @@ void describe("IPC endpoint and SQLite storage", () => {
       );
       assert.equal(assistantEntries.length, 1);
       assert.equal(assistantEntries[0]?.role, "final");
+      assert.equal(tx.uniqueBlobCount, 2);
+      const expectedFoldedBlobBytes =
+        Buffer.byteLength("hello", "utf8") +
+        Buffer.byteLength("Hello world", "utf8");
+      assert.equal(tx.totalBlobBytes, expectedFoldedBlobBytes);
+      assert.equal(
+        storage.getStorageAndOutboxStats().storage.blobBytes,
+        expectedFoldedBlobBytes,
+      );
 
       const fullRecord = storage.getTranscriptRecord(
         assistantEntries[0].entryId,
@@ -165,20 +180,151 @@ void describe("IPC endpoint and SQLite storage", () => {
         "v1",
       );
 
-      // Reconcile on restart marks leftover running turns as unknown.
-      storage.close();
-      const reopened = new StarStorage({
-        dbPath,
-        stateDir: dir,
-        nodeId: "node-test",
-        minFreeDiskBytes: 0,
+      // Reconcile on restart:
+      // 1) Turn with missing worker PID -> `unknown`
+      // 2) Turn with still-alive worker PID -> `unknown`
+      // 3) Turn with exited worker PID (ESRCH) -> `lost`
+      const aliveSession = storage.acceptInvoke({
+        requestHash: "hash-alive",
+        requestedTarget: { harness: "fake", model: "prov-a/model-1" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          repoRoot: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "alive-worker",
+        archiveMode: "local_only",
       });
-      const reconciled = reopened.reconcileInflightTurnsOnStartup();
-      assert.equal(reconciled.length, 1);
-      assert.equal(reconciled[0]?.status, "unknown");
-      const sessionDetail = reopened.getSessionDetail(first.session.sessionId);
-      assert.equal(sessionDetail?.session.summaryStatus, "unknown");
-      reopened.close();
+      assert.equal(aliveSession.kind, "accepted");
+      if (aliveSession.kind !== "accepted") return;
+
+      const deadSession = storage.acceptInvoke({
+        requestHash: "hash-dead",
+        requestedTarget: { harness: "fake", model: "prov-a/model-1" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          repoRoot: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "dead-worker",
+        archiveMode: "local_only",
+      });
+      assert.equal(deadSession.kind, "accepted");
+      if (deadSession.kind !== "accepted") return;
+
+      const deadRun = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      assert.ok(deadRun.pid !== undefined && deadRun.pid > 0);
+      storage.attachTurnWorkerProcess(
+        deadSession.turn.turnId,
+        deadRun.pid,
+        deadRun.pid,
+      );
+
+      const liveChild = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 10000)"],
+        {
+          detached: true,
+          stdio: "ignore",
+        },
+      );
+      assert.ok(liveChild.pid !== undefined && liveChild.pid > 0);
+      storage.attachTurnWorkerProcess(
+        aliveSession.turn.turnId,
+        liveChild.pid,
+        liveChild.pid,
+      );
+
+      try {
+        storage.close();
+        const reopened = new StarStorage({
+          dbPath,
+          stateDir: dir,
+          nodeId: "node-test",
+          minFreeDiskBytes: 0,
+        });
+        const reconciled = reopened.reconcileInflightTurnsOnStartup();
+        assert.equal(reconciled.length, 3);
+
+        const byTurn = new Map(reconciled.map((turn) => [turn.turnId, turn]));
+        assert.equal(byTurn.get(first.turn.turnId)?.status, "unknown");
+        assert.equal(byTurn.get(aliveSession.turn.turnId)?.status, "unknown");
+        assert.equal(byTurn.get(deadSession.turn.turnId)?.status, "lost");
+        assert.equal(
+          byTurn.get(deadSession.turn.turnId)?.hasTranscriptGap,
+          true,
+        );
+        assert.ok(byTurn.get(deadSession.turn.turnId)?.endedAt !== undefined);
+
+        const sessionDetail = reopened.getSessionDetail(
+          first.session.sessionId,
+        );
+        assert.equal(sessionDetail?.session.summaryStatus, "unknown");
+        const deadDetail = reopened.getSessionDetail(
+          deadSession.session.sessionId,
+        );
+        assert.equal(deadDetail?.session.summaryStatus, "lost");
+
+        // State machine truth table for closeSession:
+        // - unknown / running / stopping -> rejected (`active_turn`)
+        // - lost / completed -> allowed (`closed`)
+        assert.equal(
+          reopened.closeSession(first.session.sessionId).kind,
+          "active_turn",
+        );
+
+        const stoppingCheck = reopened.acceptInvoke({
+          requestHash: "hash-stopping",
+          requestedTarget: { harness: "fake", model: "prov-a/model-1" },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "inherit",
+            requestedCwd: dir,
+            effectiveCwd: dir,
+            repoRoot: dir,
+            keepWorktree: false,
+            worktreeRetained: false,
+          },
+          prompt: "stopping-close-check",
+          archiveMode: "local_only",
+        });
+        assert.equal(stoppingCheck.kind, "accepted");
+        if (stoppingCheck.kind === "accepted") {
+          assert.equal(
+            reopened.closeSession(stoppingCheck.session.sessionId).kind,
+            "active_turn",
+          );
+          reopened.markTurnStopping(stoppingCheck.turn.turnId);
+          assert.equal(
+            reopened.closeSession(stoppingCheck.session.sessionId).kind,
+            "active_turn",
+          );
+        }
+
+        const closedLost = reopened.closeSession(deadSession.session.sessionId);
+        assert.equal(closedLost.kind, "closed");
+        if (closedLost.kind === "closed") {
+          assert.equal(closedLost.session.lifecycle, "closed");
+          assert.equal(closedLost.session.summaryStatus, "closed");
+        }
+        reopened.close();
+      } finally {
+        if (liveChild.pid !== undefined) {
+          try {
+            process.kill(-liveChild.pid, "SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

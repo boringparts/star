@@ -33,32 +33,28 @@ async function runDaemon(): Promise<void> {
     });
   }
 
-  const dbStart = performance.now();
-  const minFreeDiskBytes = parseMinFreeDiskBytes(daemonEnv);
-  const preferredNodeId =
-    daemonEnv.STAR_NODE_NAME?.trim() ||
-    path.basename(process.cwd()) ||
-    "local-node";
-
-  const storage = new StarStorage({
-    dbPath: paths.dbPath,
-    stateDir: paths.stateDir,
-    nodeId: preferredNodeId,
-    ...(minFreeDiskBytes !== undefined ? { minFreeDiskBytes } : {}),
-  });
-  storage.reconcileInflightTurnsOnStartup();
-  const dbInitMs = Number((performance.now() - dbStart).toFixed(2));
-
-  const coordinator = new DaemonCoordinator({
-    storage,
-    daemonEnv,
-    dbInitMs,
-  });
-  const app = createDaemonApp(coordinator);
-  const server = createAdaptorServer({ fetch: app.fetch });
-
+  let storage: StarStorage | undefined;
+  let coordinator: DaemonCoordinator | undefined;
+  let app: ReturnType<typeof createDaemonApp> | undefined;
   let boundBySelf = false;
   let shuttingDown = false;
+
+  let readyResolve!: () => void;
+  let readyReject!: (error: unknown) => void;
+  const readyPromise = new Promise<void>((resolve, reject) => {
+    readyResolve = resolve;
+    readyReject = reject;
+  });
+  readyPromise.catch(() => {
+    // Prevent unhandled rejection when startup aborts before any request arrives.
+  });
+
+  const server = createAdaptorServer({
+    fetch: async (request, env) => {
+      await readyPromise;
+      return await app!.fetch(request, env);
+    },
+  });
 
   const cleanupAndDrain = async () => {
     if (shuttingDown) {
@@ -74,7 +70,11 @@ async function runDaemon(): Promise<void> {
     if (boundBySelf && process.platform !== "win32") {
       rmSync(paths.ipcEndpoint, { force: true });
     }
-    await coordinator.shutdown();
+    if (coordinator !== undefined) {
+      await coordinator.shutdown();
+    } else if (storage !== undefined) {
+      storage.close();
+    }
   };
 
   const onSignal = () => {
@@ -83,21 +83,51 @@ async function runDaemon(): Promise<void> {
 
   server.once("error", (error: NodeJS.ErrnoException) => {
     if (error.code === "EADDRINUSE") {
-      // Another daemon already owns the active IPC endpoint; exit quietly without deleting it.
+      // Another daemon owns the IPC endpoint; exit quietly without touching SQLite or deleting the socket.
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
-      void coordinator.shutdown();
       return;
     }
     process.exitCode = 1;
+    readyReject(error);
     void cleanupAndDrain();
   });
 
   server.once("listening", () => {
     boundBySelf = true;
-    writeFileSync(paths.endpointRecordPath, `${paths.ipcEndpoint}\n`, "utf8");
-    process.on("SIGINT", onSignal);
-    process.on("SIGTERM", onSignal);
+    try {
+      // Open shared SQLite and reconcile only AFTER exclusively owning the IPC endpoint.
+      const dbStart = performance.now();
+      const minFreeDiskBytes = parseMinFreeDiskBytes(daemonEnv);
+      const preferredNodeId =
+        daemonEnv.STAR_NODE_NAME?.trim() ||
+        path.basename(process.cwd()) ||
+        "local-node";
+
+      storage = new StarStorage({
+        dbPath: paths.dbPath,
+        stateDir: paths.stateDir,
+        nodeId: preferredNodeId,
+        ...(minFreeDiskBytes !== undefined ? { minFreeDiskBytes } : {}),
+      });
+      storage.reconcileInflightTurnsOnStartup();
+      const dbInitMs = Number((performance.now() - dbStart).toFixed(2));
+
+      coordinator = new DaemonCoordinator({
+        storage,
+        daemonEnv,
+        dbInitMs,
+      });
+      app = createDaemonApp(coordinator);
+      writeFileSync(paths.endpointRecordPath, `${paths.ipcEndpoint}\n`, "utf8");
+      process.on("SIGINT", onSignal);
+      process.on("SIGTERM", onSignal);
+      readyResolve();
+    } catch (error) {
+      process.exitCode = 1;
+      readyReject(error);
+      void cleanupAndDrain();
+    }
   });
 
   server.listen(paths.ipcEndpoint);

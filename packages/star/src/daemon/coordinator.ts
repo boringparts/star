@@ -10,6 +10,7 @@ import type {
   InvokeRequest,
   InvokeResponse,
   MilestoneEvent,
+  ObservedTarget,
   RawCatalog,
   SessionDetailResponse,
   SessionLedgerResponse,
@@ -63,6 +64,24 @@ function sha256Json(value: unknown): string {
   return createHash("sha256")
     .update(JSON.stringify(value), "utf8")
     .digest("hex");
+}
+
+function mergeObservedTarget(
+  prev: ObservedTarget | undefined,
+  next: ObservedTarget,
+): ObservedTarget {
+  const harnessVersion = next.harnessVersion ?? prev?.harnessVersion;
+  const provider = next.provider ?? prev?.provider;
+  const model = next.model ?? prev?.model;
+  const effort = next.effort ?? prev?.effort;
+  const nativeSessionId = next.nativeSessionId ?? prev?.nativeSessionId;
+  return {
+    ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+  };
 }
 
 function summarizeTranscriptItem(item: {
@@ -512,6 +531,13 @@ export class DaemonCoordinator {
     const turnStart = performance.now();
     const toolInputEntries = new Map<string, string>();
     const toolStartedAt = new Map<string, number>();
+    const turnRuntime: {
+      observedTarget: ObservedTarget | undefined;
+      workerHarnessVersion: string | undefined;
+    } = {
+      observedTarget: session.observedTarget,
+      workerHarnessVersion: undefined,
+    };
 
     void adapter
       .runTurn(
@@ -533,9 +559,25 @@ export class DaemonCoordinator {
             event,
             toolInputEntries,
             toolStartedAt,
+            turnRuntime,
           );
         },
         (worker) => {
+          turnRuntime.workerHarnessVersion = worker.harnessVersion;
+          if (worker.harnessVersion !== undefined) {
+            const handshakeTarget: ObservedTarget = {
+              harnessVersion: worker.harnessVersion,
+            };
+            turnRuntime.observedTarget = mergeObservedTarget(
+              turnRuntime.observedTarget,
+              handshakeTarget,
+            );
+            this.#storage.updateObservedTarget(
+              session.sessionId,
+              turn.turnId,
+              handshakeTarget,
+            );
+          }
           if (worker.client.pid !== undefined) {
             this.#storage.attachTurnWorkerProcess(
               turn.turnId,
@@ -599,6 +641,10 @@ export class DaemonCoordinator {
     event: HarnessStreamEvent,
     toolInputEntries: Map<string, string>,
     toolStartedAt: Map<string, number>,
+    turnRuntime: {
+      observedTarget: ObservedTarget | undefined;
+      workerHarnessVersion: string | undefined;
+    },
   ): void {
     if (event.kind === "trace") {
       this.#recordTrace(event.phase, event.detail);
@@ -606,7 +652,15 @@ export class DaemonCoordinator {
     }
 
     if (event.kind === "observed_target") {
-      // Observed target is finalized on settleTurn; record trace if enabled.
+      turnRuntime.observedTarget = mergeObservedTarget(
+        turnRuntime.observedTarget,
+        event.observedTarget,
+      );
+      this.#storage.updateObservedTarget(
+        session.sessionId,
+        turn.turnId,
+        event.observedTarget,
+      );
       this.#recordTrace(
         "observed_target",
         event.observedTarget.model ?? event.observedTarget.harnessVersion,
@@ -614,13 +668,19 @@ export class DaemonCoordinator {
       return;
     }
 
+    const resolvedHarnessVersion =
+      event.harnessVersion ??
+      turnRuntime.observedTarget?.harnessVersion ??
+      session.observedTarget?.harnessVersion ??
+      turnRuntime.workerHarnessVersion;
+
     if (event.kind === "usage") {
       this.#storage.appendUsageLedger({
         sessionId: session.sessionId,
         turnId: turn.turnId,
         harness: session.executionTarget.harness,
-        ...(session.observedTarget?.harnessVersion !== undefined
-          ? { harnessVersion: session.observedTarget.harnessVersion }
+        ...(resolvedHarnessVersion !== undefined
+          ? { harnessVersion: resolvedHarnessVersion }
           : {}),
         ...(event.provider !== undefined ? { provider: event.provider } : {}),
         ...(event.model !== undefined ? { model: event.model } : {}),
@@ -651,19 +711,27 @@ export class DaemonCoordinator {
     if (event.kind === "tool_call") {
       const nowMs = Date.now();
       const observedAt = event.observedAt ?? new Date().toISOString();
-      let entryId: string | undefined;
-
-      if (
-        event.inputPayload !== undefined ||
-        event.outputPayload !== undefined
-      ) {
-        const text = JSON.stringify(event.outputPayload ?? event.inputPayload);
-        const inserted = this.#storage.appendTranscriptEntry({
+      const appendToolPayloadEntry = (
+        payload: unknown,
+        phase: "input" | "output",
+      ): string | undefined => {
+        const text = JSON.stringify(payload);
+        if (text === undefined) {
+          return undefined;
+        }
+        const summary =
+          phase === "input" && event.outputPayload !== undefined
+            ? `${event.toolName} input`
+            : event.summary;
+        return this.#storage.appendTranscriptEntry({
           sessionId: session.sessionId,
           turnId: turn.turnId,
           observedAt,
           source: "harness",
           harness: session.executionTarget.harness,
+          ...(resolvedHarnessVersion !== undefined
+            ? { harnessVersion: resolvedHarnessVersion }
+            : {}),
           kind: "tool_call",
           toolCallId: event.toolCallId,
           ...(event.parentToolCallId !== undefined
@@ -672,16 +740,25 @@ export class DaemonCoordinator {
           role: "standalone",
           contentText: text,
           completeness: event.completeness,
-          ...(event.summary !== undefined ? { summary: event.summary } : {}),
+          ...(summary !== undefined ? { summary } : {}),
           ...(event.nativePayload !== undefined
             ? { nativePayload: event.nativePayload }
             : {}),
-        });
-        entryId = inserted.entryId;
-        if (event.status === "started") {
-          toolInputEntries.set(event.toolCallId, entryId);
+        }).entryId;
+      };
+
+      let inputEntryId = toolInputEntries.get(event.toolCallId);
+      if (event.inputPayload !== undefined && inputEntryId === undefined) {
+        inputEntryId = appendToolPayloadEntry(event.inputPayload, "input");
+        if (inputEntryId !== undefined) {
+          toolInputEntries.set(event.toolCallId, inputEntryId);
         }
       }
+
+      const outputEntryId =
+        event.outputPayload !== undefined
+          ? appendToolPayloadEntry(event.outputPayload, "output")
+          : undefined;
 
       if (event.status === "started") {
         toolStartedAt.set(event.toolCallId, nowMs);
@@ -696,7 +773,6 @@ export class DaemonCoordinator {
           ? Math.max(0, nowMs - startMs)
           : undefined);
 
-      const inputEntryId = toolInputEntries.get(event.toolCallId);
       const isEndStatus =
         event.status === "completed" ||
         event.status === "failed" ||
@@ -715,9 +791,7 @@ export class DaemonCoordinator {
         ...(isEndStatus ? { endedAt: observedAt } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(inputEntryId !== undefined ? { inputEntryId } : {}),
-        ...(isEndStatus && entryId !== undefined
-          ? { outputEntryId: entryId }
-          : {}),
+        ...(outputEntryId !== undefined ? { outputEntryId } : {}),
         completeness: event.completeness,
       });
 
@@ -768,6 +842,9 @@ export class DaemonCoordinator {
       observedAt,
       source: "harness",
       harness: session.executionTarget.harness,
+      ...(resolvedHarnessVersion !== undefined
+        ? { harnessVersion: resolvedHarnessVersion }
+        : {}),
       kind: event.itemKind,
       ...(event.nativeType !== undefined
         ? { nativeType: event.nativeType }
@@ -1157,29 +1234,8 @@ export class DaemonCoordinator {
     };
   }
 
-  async closeSession(
-    sessionId: string,
-    options: { readonly force: boolean; readonly keepWorktree: boolean },
-  ): Promise<CloseOutcome> {
-    if (options.force) {
-      const detail = this.#storage.getSessionDetail(sessionId);
-      if (
-        detail?.latestTurn !== undefined &&
-        (detail.latestTurn.status === "running" ||
-          detail.latestTurn.status === "stopping")
-      ) {
-        await this.interruptTurn(detail.latestTurn.turnId);
-        await this.waitForTurns({
-          targets: [detail.latestTurn.turnId],
-          mode: "all",
-          timeoutMs: 5000,
-        });
-      }
-    }
-
-    const result = this.#storage.closeSession(sessionId, {
-      force: options.force,
-    });
+  async closeSession(sessionId: string): Promise<CloseOutcome> {
+    const result = this.#storage.closeSession(sessionId);
     if (result.kind === "not_found") {
       return {
         ok: false,
@@ -1199,7 +1255,7 @@ export class DaemonCoordinator {
           status: 409,
           body: {
             code: "ACTIVE_TURN_RUNNING",
-            message: `Session '${sessionId}' has active turn '${result.turnId}'. Wait for completion or force-close.`,
+            message: `Session '${sessionId}' has active or unconfirmed turn '${result.turnId}' (${result.status}); wait for completion before closing.`,
             existingSessionId: sessionId,
             existingTurnId: result.turnId,
           },

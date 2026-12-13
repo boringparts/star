@@ -19,6 +19,8 @@ export type StarCliDependencies = {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly signal?: AbortSignal;
+  readonly settleSignal?: AbortSignal;
+  readonly waitTimeoutMs?: number;
 };
 
 function isAbortError(error: unknown): boolean {
@@ -46,6 +48,75 @@ function linkAbortSignals(
   return () => {
     parent.removeEventListener("abort", onAbort);
   };
+}
+
+async function fetchLatestSession(
+  client: DaemonClient,
+  sessionId: string,
+  fallbackSession: AgentSession,
+): Promise<AgentSession> {
+  const res = await client.v1.sessions[":sessionId"].$get({
+    param: { sessionId },
+  });
+  return res.status === 200 ? (await res.json()).session : fallbackSession;
+}
+
+async function waitForTurnSettlement(options: {
+  readonly client: DaemonClient;
+  readonly turnId: string;
+  readonly fallbackTurn: Turn;
+  readonly pollTimeoutMs: number;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<
+  | { readonly kind: "settled"; readonly turn: Turn }
+  | { readonly kind: "aborted" }
+> {
+  const timeoutMs = Math.min(
+    Math.max(Math.trunc(options.pollTimeoutMs), 1),
+    300_000,
+  );
+  while (true) {
+    if (options.signal?.aborted) {
+      return { kind: "aborted" };
+    }
+    try {
+      const waitRes = await options.client.v1.turns.wait.$post(
+        {
+          json: {
+            targets: [options.turnId],
+            mode: "all",
+            timeoutMs,
+          },
+        },
+        options.signal !== undefined
+          ? { init: { signal: options.signal } }
+          : undefined,
+      );
+      if (waitRes.status !== 200) {
+        const turnRes = await options.client.v1.turns[":turnId"].$get({
+          param: { turnId: options.turnId },
+        });
+        if (turnRes.status === 200) {
+          return { kind: "settled", turn: (await turnRes.json()).turn };
+        }
+        return { kind: "settled", turn: options.fallbackTurn };
+      }
+
+      const waited = await waitRes.json();
+      const latestTurn = waited.turns[0] ?? options.fallbackTurn;
+      if (waited.satisfied || waited.unknownTurnIds.length > 0) {
+        return { kind: "settled", turn: latestTurn };
+      }
+      if (latestTurn.status !== "running" && latestTurn.status !== "stopping") {
+        return { kind: "settled", turn: latestTurn };
+      }
+    } catch (error) {
+      if (isAbortError(error) || options.signal?.aborted) {
+        return { kind: "aborted" };
+      }
+      throw error;
+    }
+  }
 }
 
 export async function connectDaemon(
@@ -195,94 +266,75 @@ export async function executeInvokeCommand(
     };
   }
 
-  let waitFailedBySignal = false;
-  try {
-    const waitRes = await client.v1.turns.wait.$post(
-      {
-        json: {
-          targets: [accepted.turn.turnId],
-          mode: "all",
-          timeoutMs: 120_000,
-        },
-      },
-      deps.signal !== undefined ? { init: { signal: deps.signal } } : undefined,
+  const firstWait = await waitForTurnSettlement({
+    client,
+    turnId: accepted.turn.turnId,
+    fallbackTurn: accepted.turn,
+    pollTimeoutMs: deps.waitTimeoutMs ?? 120_000,
+    signal: deps.signal,
+  });
+
+  if (firstWait.kind === "settled") {
+    const latestSession = await fetchLatestSession(
+      client,
+      accepted.session.sessionId,
+      accepted.session,
     );
-    if (waitRes.status === 200) {
-      const waited = await waitRes.json();
-      const settledTurn = waited.turns[0] ?? accepted.turn;
-      const latestSessionRes = await client.v1.sessions[":sessionId"].$get({
-        param: { sessionId: accepted.session.sessionId },
-      });
-      const latestSession =
-        latestSessionRes.status === 200
-          ? (await latestSessionRes.json()).session
-          : accepted.session;
-
-      if (settledTurn.status === "completed") {
-        return {
-          kind: "completed",
-          session: latestSession,
-          turn: settledTurn,
-          idempotentReplay: accepted.idempotentReplay,
-        };
-      }
-      return {
-        kind: "turn_not_completed",
-        session: latestSession,
-        turn: settledTurn,
-      };
-    }
-  } catch (error) {
-    if (isAbortError(error) || deps.signal?.aborted) {
-      waitFailedBySignal = true;
-    } else {
-      throw error;
-    }
-  }
-
-  if (waitFailedBySignal) {
-    // Only explicit AbortSignal (SIGINT/SIGTERM) interrupts this exact turnId.
-    await client.v1.turns[":turnId"].interrupt.$post({
-      param: { turnId: accepted.turn.turnId },
-    });
-    const settleRes = await client.v1.turns.wait.$post({
-      json: {
-        targets: [accepted.turn.turnId],
-        mode: "all",
-        timeoutMs: 15_000,
-      },
-    });
-    const settledTurn =
-      settleRes.status === 200
-        ? ((await settleRes.json()).turns[0] ?? accepted.turn)
-        : accepted.turn;
-    const latestSessionRes = await client.v1.sessions[":sessionId"].$get({
-      param: { sessionId: accepted.session.sessionId },
-    });
-    const latestSession =
-      latestSessionRes.status === 200
-        ? (await latestSessionRes.json()).session
-        : accepted.session;
-
-    if (settledTurn.status === "completed") {
+    if (firstWait.turn.status === "completed") {
       return {
         kind: "completed",
         session: latestSession,
-        turn: settledTurn,
+        turn: firstWait.turn,
         idempotentReplay: accepted.idempotentReplay,
       };
     }
     return {
       kind: "turn_not_completed",
       session: latestSession,
-      turn: settledTurn,
+      turn: firstWait.turn,
     };
   }
 
+  // Only explicit AbortSignal (SIGINT/SIGTERM) interrupts this exact turnId.
+  await client.v1.turns[":turnId"].interrupt.$post({
+    param: { turnId: accepted.turn.turnId },
+  });
+  const settleWait = await waitForTurnSettlement({
+    client,
+    turnId: accepted.turn.turnId,
+    fallbackTurn: accepted.turn,
+    pollTimeoutMs: deps.waitTimeoutMs ?? 15_000,
+    signal: deps.settleSignal,
+  });
+
+  let settledTurn: Turn;
+  if (settleWait.kind === "settled") {
+    settledTurn = settleWait.turn;
+  } else {
+    const turnRes = await client.v1.turns[":turnId"].$get({
+      param: { turnId: accepted.turn.turnId },
+    });
+    settledTurn =
+      turnRes.status === 200 ? (await turnRes.json()).turn : accepted.turn;
+  }
+  const latestSession = await fetchLatestSession(
+    client,
+    accepted.session.sessionId,
+    accepted.session,
+  );
+
+  if (settledTurn.status === "completed") {
+    return {
+      kind: "completed",
+      session: latestSession,
+      turn: settledTurn,
+      idempotentReplay: accepted.idempotentReplay,
+    };
+  }
   return {
     kind: "turn_not_completed",
-    session: accepted.session,
-    turn: accepted.turn,
+    session: latestSession,
+    turn: settledTurn,
   };
 }
 
@@ -487,8 +539,6 @@ export async function executeCloseCommand(
   deps: StarCliDependencies,
   input: {
     readonly id: string;
-    readonly force: boolean;
-    readonly keepWorktree: boolean;
   },
 ): Promise<
   | {
@@ -508,10 +558,7 @@ export async function executeCloseCommand(
   const client = await connectDaemon(deps);
   const res = await client.v1.sessions[":sessionId"].close.$post({
     param: { sessionId: input.id },
-    json: {
-      force: input.force,
-      keepWorktree: input.keepWorktree,
-    },
+    json: {},
   });
   if (res.status === 404) {
     const err = await res.json();

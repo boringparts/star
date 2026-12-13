@@ -34,6 +34,7 @@ export type HarnessStreamEvent =
     }
   | {
       readonly kind: "transcript_item";
+      readonly harnessVersion?: string | undefined;
       readonly itemKind: TranscriptEntryKind;
       readonly role: TranscriptEntryRole;
       readonly observedAt?: string | undefined;
@@ -60,6 +61,7 @@ export type HarnessStreamEvent =
     }
   | {
       readonly kind: "tool_call";
+      readonly harnessVersion?: string | undefined;
       readonly toolCallId: string;
       readonly parentToolCallId?: string | undefined;
       readonly toolName: string;
@@ -74,6 +76,7 @@ export type HarnessStreamEvent =
     }
   | {
       readonly kind: "usage";
+      readonly harnessVersion?: string | undefined;
       readonly observedAt: string;
       readonly provider?: string | undefined;
       readonly model?: string | undefined;

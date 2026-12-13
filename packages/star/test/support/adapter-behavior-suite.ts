@@ -144,7 +144,7 @@ export async function runMinimalAdapterBehaviorSuite(options: {
   ]) {
     const closeRes = await client.v1.sessions[":sessionId"].close.$post({
       param: { sessionId },
-      json: { force: false },
+      json: {},
     });
     assert.equal(closeRes.status, 200);
   }

@@ -8,9 +8,22 @@ import { runCli } from "./main.ts";
 
 const require = createRequire(import.meta.url);
 const controller = new AbortController();
+const settleController = new AbortController();
 
-const onSigint = () => controller.abort("SIGINT");
-const onSigterm = () => controller.abort("SIGTERM");
+const onSigint = () => {
+  if (!controller.signal.aborted) {
+    controller.abort("SIGINT");
+  } else {
+    settleController.abort("SIGINT");
+  }
+};
+const onSigterm = () => {
+  if (!controller.signal.aborted) {
+    controller.abort("SIGTERM");
+  } else {
+    settleController.abort("SIGTERM");
+  }
+};
 process.on("SIGINT", onSigint);
 process.on("SIGTERM", onSigterm);
 
@@ -20,6 +33,7 @@ try {
     cwd: process.cwd(),
     env: process.env,
     signal: controller.signal,
+    settleSignal: settleController.signal,
     write: nodeCliOutput({ stdout: process.stdout, stderr: process.stderr }),
     // Keep manifest reading and identity validation inside runCli's unexpected-failure boundary.
     get identity() {

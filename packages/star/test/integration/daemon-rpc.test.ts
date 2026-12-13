@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
+import path from "node:path";
 import { describe, it } from "node:test";
 
 import { hc } from "hono/client";
@@ -10,7 +13,63 @@ import { ensureDaemonClient } from "../../src/rpc/ensure-daemon.ts";
 import { createIpcFetch } from "../../src/rpc/ipc-fetch.ts";
 import { parseSseStream } from "../../src/rpc/sse.ts";
 import { runMinimalAdapterBehaviorSuite } from "../support/adapter-behavior-suite.ts";
-import { withIsolatedTestEnv } from "../support/test-harness.ts";
+import {
+  packageRoot,
+  spawnCliProcess,
+  withIsolatedTestEnv,
+} from "../support/test-harness.ts";
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+async function waitForManagedWorkerPid(
+  readDiagnostics: () => Promise<
+    | {
+        readonly workerPool: {
+          readonly managedProcesses: readonly { readonly pid: number }[];
+        };
+      }
+    | undefined
+  >,
+): Promise<number> {
+  for (let i = 0; i < 40; i += 1) {
+    const diag = await readDiagnostics();
+    const proc = diag?.workerPool.managedProcesses[0];
+    if (proc !== undefined) {
+      return proc.pid;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error("Expected managed worker process to appear in /diagnostics");
+}
+
+function killProcessOrGroup(pid: number): void {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already dead.
+    }
+  }
+}
 
 function rawUnixHttpRequest(options: {
   readonly socketPath: string;
@@ -86,6 +145,12 @@ export async function verifyDaemonRpcCompileContracts(
 
   // @ts-expect-error invoke does not expose $get
   await client.v1.sessions.invoke.$get();
+
+  await client.v1.sessions[":sessionId"].close.$post({
+    param: { sessionId: "ses_1" },
+    // @ts-expect-error force is not accepted in ticket 01 close contract
+    json: { force: true },
+  });
 }
 
 void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
@@ -107,6 +172,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           {
             matchPrompt: "hang-crash-test",
             hangUntilInterrupt: true,
+            keepAliveOnStdinEof: true,
           },
         ],
       });
@@ -192,39 +258,69 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
       assert.equal(invRes.status, 201);
       const accepted = await invRes.json();
 
+      const orphanWorkerPid = await waitForManagedWorkerPid(() =>
+        envCtx.readDiagnostics(),
+      );
+
       // Forceful SIGKILL leaves stale socket on disk; next call removes stale socket & reconciles turn to unknown.
       await envCtx.killDaemonForcefully();
       assert.equal(existsSync(envCtx.socketPath), true);
 
-      const clientAfterCrash = await envCtx.getDaemonClient();
-      const statusRes = await clientAfterCrash.v1.sessions[":sessionId"].$get({
-        param: { sessionId: accepted.session.sessionId },
-      });
-      assert.equal(statusRes.status, 200);
-      const statusDetail = await statusRes.json();
-      assert.equal(statusDetail.session.summaryStatus, "unknown");
-      assert.equal(statusDetail.latestTurn?.status, "unknown");
+      try {
+        const clientAfterCrash = await envCtx.getDaemonClient();
+        const statusRes = await clientAfterCrash.v1.sessions[":sessionId"].$get(
+          {
+            param: { sessionId: accepted.session.sessionId },
+          },
+        );
+        assert.equal(statusRes.status, 200);
+        const statusDetail = await statusRes.json();
+        assert.equal(statusDetail.session.summaryStatus, "unknown");
+        assert.equal(statusDetail.latestTurn?.status, "unknown");
 
-      // Wait on unknown turn returns promptly with satisfied=false and unknownTurnIds populated.
-      const waitUnknown = await clientAfterCrash.v1.turns.wait.$post({
-        json: {
-          targets: [accepted.turn.turnId],
-          mode: "all",
-          timeoutMs: 2000,
-        },
-      });
-      assert.equal(waitUnknown.status, 200);
-      const waitBody = await waitUnknown.json();
-      assert.equal(waitBody.satisfied, false);
-      assert.deepStrictEqual(waitBody.unknownTurnIds, [accepted.turn.turnId]);
+        // Wait on unknown turn returns promptly with satisfied=false and unknownTurnIds populated.
+        const waitUnknown = await clientAfterCrash.v1.turns.wait.$post({
+          json: {
+            targets: [accepted.turn.turnId],
+            mode: "all",
+            timeoutMs: 2000,
+          },
+        });
+        assert.equal(waitUnknown.status, 200);
+        const waitBody = await waitUnknown.json();
+        assert.equal(waitBody.satisfied, false);
+        assert.deepStrictEqual(waitBody.unknownTurnIds, [accepted.turn.turnId]);
 
-      const closeRes = await clientAfterCrash.v1.sessions[
-        ":sessionId"
-      ].close.$post({
-        param: { sessionId: accepted.session.sessionId },
-        json: { force: true },
-      });
-      assert.equal(closeRes.status, 200);
+        const closeRes = await clientAfterCrash.v1.sessions[
+          ":sessionId"
+        ].close.$post({
+          param: { sessionId: accepted.session.sessionId },
+          json: {},
+        });
+        assert.equal(closeRes.status, 409);
+
+        const stillOpenRes = await clientAfterCrash.v1.sessions[
+          ":sessionId"
+        ].$get({
+          param: { sessionId: accepted.session.sessionId },
+        });
+        assert.equal(stillOpenRes.status, 200);
+        const stillOpen = await stillOpenRes.json();
+        assert.equal(stillOpen.session.lifecycle, "open");
+        assert.equal(stillOpen.session.summaryStatus, "unknown");
+
+        const rawForceClose = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "POST",
+          path: `/v1/sessions/${accepted.session.sessionId}/close`,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ force: true }),
+        });
+        assert.equal(rawForceClose.status, 400);
+      } finally {
+        killProcessOrGroup(orphanWorkerPid);
+        await waitForPidExit(orphanWorkerPid);
+      }
     });
   });
 
@@ -306,7 +402,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
 
       const closeRes = await client.v1.sessions[":sessionId"].close.$post({
         param: { sessionId: accepted.session.sessionId },
-        json: { force: false },
+        json: {},
       });
       assert.equal(closeRes.status, 200);
     });
@@ -410,5 +506,331 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         assert.equal(childEnv.OPENCODE, undefined);
       },
     );
+  });
+
+  void it("connects two concurrent OS star child processes to the same daemon and protects active endpoint & inflight turns", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["low"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "race-inflight",
+            hangUntilInterrupt: true,
+            interruptDelayMs: 20,
+          },
+        ],
+      });
+
+      // 1. Two independent OS `star` child processes cold-start concurrently.
+      const cliPrefix = [
+        "--disable-warning=ExperimentalWarning",
+        "--conditions=source",
+        path.join(packageRoot, "src", "cli.ts"),
+      ];
+      const [p1, p2] = await Promise.all([
+        spawnCliProcess({
+          executable: process.execPath,
+          prefix: cliPrefix,
+          args: ["doctor", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        }),
+        spawnCliProcess({
+          executable: process.execPath,
+          prefix: cliPrefix,
+          args: ["doctor", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        }),
+      ]);
+      assert.equal(p1.exitCode, 0, p1.stderr);
+      assert.equal(p2.exitCode, 0, p2.stderr);
+      const d1 = JSON.parse(p1.stdout) as {
+        readonly data: { readonly diagnostics: { readonly pid: number } };
+      };
+      const d2 = JSON.parse(p2.stdout) as {
+        readonly data: { readonly diagnostics: { readonly pid: number } };
+      };
+      assert.equal(d1.data.diagnostics.pid, d2.data.diagnostics.pid);
+
+      // 2. While a turn is actively running, spawning a second daemon entry must hit EADDRINUSE
+      // and exit quietly WITHOUT opening SQLite, deleting socket, or corrupting the inflight turn.
+      const client = await envCtx.getDaemonClient();
+      const invRes = await client.v1.sessions.invoke.$post({
+        json: {
+          harness: "fake",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          cwd: envCtx.repoDir,
+          prompt: "race-inflight",
+        },
+      });
+      assert.equal(invRes.status, 201);
+      const accepted = await invRes.json();
+
+      // Wait until worker is attached.
+      await waitForManagedWorkerPid(() => envCtx.readDiagnostics());
+
+      const socketInoBefore = statSync(envCtx.socketPath).ino;
+      const racingDaemonExit = await new Promise<number>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            path.join(packageRoot, "src", "daemon", "entry.ts"),
+          ],
+          {
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        child.once("error", reject);
+        child.once("close", (code) => resolve(code ?? 1));
+      });
+      assert.equal(racingDaemonExit, 0);
+      assert.equal(existsSync(envCtx.socketPath), true);
+      assert.equal(statSync(envCtx.socketPath).ino, socketInoBefore);
+
+      // Inflight turn must STILL be running (NOT flipped to `unknown` by the EADDRINUSE racer!).
+      const duringRes = await client.v1.turns[":turnId"].$get({
+        param: { turnId: accepted.turn.turnId },
+      });
+      assert.equal(duringRes.status, 200);
+      const duringDetail = await duringRes.json();
+      assert.equal(duringDetail.turn.status, "running");
+
+      // Cleanly interrupt and close so worker pool empties.
+      await client.v1.turns[":turnId"].interrupt.$post({
+        param: { turnId: accepted.turn.turnId },
+      });
+      const waitEnd = await client.v1.turns.wait.$post({
+        json: { targets: [accepted.turn.turnId], mode: "all", timeoutMs: 5000 },
+      });
+      assert.equal(waitEnd.status, 200);
+      assert.equal((await waitEnd.json()).turns[0]?.status, "interrupted");
+      const closeRes = await client.v1.sessions[":sessionId"].close.$post({
+        param: { sessionId: accepted.session.sessionId },
+        json: {},
+      });
+      assert.equal(closeRes.status, 200);
+    });
+  });
+
+  void it("does not delete active socket or spawn duplicate daemon when health probe times out", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      // Listen on the target Unix socket, stall the first two /healthz probes past 850ms (> lockedProbe 800ms),
+      // and verify ensureDaemonClient retries safely without deleting the socket or spawning a daemon.
+      let probeAttempts = 0;
+      const activeSockets = new Set<net.Socket>();
+      const fakeBusyServer = http.createServer((req, res) => {
+        if (req.url === "/healthz") {
+          probeAttempts += 1;
+          if (probeAttempts <= 2) {
+            // Hold connection open past timeout without replying.
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({ status: "ok", pid: process.pid, nodeId: "busy" }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      fakeBusyServer.on("connection", (sock) => {
+        activeSockets.add(sock);
+        sock.once("close", () => activeSockets.delete(sock));
+      });
+      await new Promise<void>((resolve) => {
+        fakeBusyServer.listen(envCtx.socketPath, resolve);
+      });
+
+      const inoBefore = statSync(envCtx.socketPath).ino;
+      const dbPath = path.join(envCtx.stateDir, "star.sqlite");
+      try {
+        const clientRes = await ensureDaemonClient({ env: envCtx.env });
+        const health = await clientRes.client.healthz.$get();
+        assert.equal(health.status, 200);
+        const healthBody = await health.json();
+        // Must have connected to our existing listener rather than spawning a second daemon!
+        assert.equal(healthBody.pid, process.pid);
+        assert.equal(statSync(envCtx.socketPath).ino, inoBefore);
+        assert.equal(
+          existsSync(dbPath),
+          false,
+          "Must not spawn a second daemon process when probe times out on an active socket",
+        );
+
+        // Now force persistent probe timeout/503 on an active socket: must reject diagnostically without touching socket or spawning daemon.
+        probeAttempts = 0;
+        const rejectDir = path.join(envCtx.rootDir, "reject-state");
+        const rejectEnv = { ...envCtx.env, STAR_STATE_DIR: rejectDir };
+        const persistentServer = fakeBusyServer;
+        persistentServer.removeAllListeners("request");
+        persistentServer.on("request", (_req, res) => {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "busy" }));
+        });
+        await assert.rejects(
+          () => ensureDaemonClient({ env: rejectEnv }),
+          /refusing to remove|active.*endpoint|health/iu,
+        );
+        assert.equal(existsSync(envCtx.socketPath), true);
+        assert.equal(statSync(envCtx.socketPath).ino, inoBefore);
+        assert.equal(existsSync(path.join(rejectDir, "star.sqlite")), false);
+      } finally {
+        for (const sock of activeSockets) {
+          sock.destroy();
+        }
+        await new Promise<void>((resolve) => {
+          fakeBusyServer.close(() => resolve());
+        });
+      }
+    });
+  });
+
+  void it("distinguishes unknown (live orphan worker) vs lost (exited worker) on daemon crash recovery", async (t) => {
+    // Scenario A: Worker survives daemon SIGKILL -> reconciled to `unknown`, close rejected (409), orphan explicitly reaped.
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["low"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "survive-daemon-crash",
+            hangUntilInterrupt: true,
+            keepAliveOnStdinEof: true,
+          },
+        ],
+      });
+
+      const client = await envCtx.getDaemonClient();
+      const invRes = await client.v1.sessions.invoke.$post({
+        json: {
+          harness: "fake",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          cwd: envCtx.repoDir,
+          prompt: "survive-daemon-crash",
+        },
+      });
+      assert.equal(invRes.status, 201);
+      const accepted = await invRes.json();
+
+      const orphanWorkerPid = await waitForManagedWorkerPid(() =>
+        envCtx.readDiagnostics(),
+      );
+      assert.equal(isPidAlive(orphanWorkerPid), true);
+
+      await envCtx.killDaemonForcefully();
+      assert.equal(existsSync(envCtx.socketPath), true);
+      // Confirm the worker from the crashed daemon actually stayed alive!
+      assert.equal(isPidAlive(orphanWorkerPid), true);
+
+      try {
+        const recoveredClient = await envCtx.getDaemonClient();
+        const detailRes = await recoveredClient.v1.sessions[":sessionId"].$get({
+          param: { sessionId: accepted.session.sessionId },
+        });
+        assert.equal(detailRes.status, 200);
+        const detail = await detailRes.json();
+        assert.equal(detail.session.summaryStatus, "unknown");
+        assert.equal(detail.latestTurn?.status, "unknown");
+        assert.equal(detail.latestTurn?.hasTranscriptGap, true);
+      } finally {
+        killProcessOrGroup(orphanWorkerPid);
+        await waitForPidExit(orphanWorkerPid);
+        assert.equal(isPidAlive(orphanWorkerPid), false);
+      }
+    });
+
+    // Scenario B: Worker exited before/when daemon crashed -> reconciled to `lost`, allows normal close.
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      envCtx.writeFakeConfig({
+        harnessVersion: "fake-1.0.0",
+        authenticated: true,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            supportedEfforts: ["low"],
+            defaultEffort: "low",
+            enabled: true,
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "exit-on-daemon-crash",
+            hangUntilInterrupt: true,
+            keepAliveOnStdinEof: false,
+          },
+        ],
+      });
+
+      const client = await envCtx.getDaemonClient();
+      const invRes = await client.v1.sessions.invoke.$post({
+        json: {
+          harness: "fake",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          cwd: envCtx.repoDir,
+          prompt: "exit-on-daemon-crash",
+        },
+      });
+      assert.equal(invRes.status, 201);
+      const accepted = await invRes.json();
+
+      const workerPid = await waitForManagedWorkerPid(() =>
+        envCtx.readDiagnostics(),
+      );
+
+      await envCtx.killDaemonForcefully();
+      await waitForPidExit(workerPid);
+      assert.equal(isPidAlive(workerPid), false);
+
+      const recoveredClient = await envCtx.getDaemonClient();
+      const detailRes = await recoveredClient.v1.sessions[":sessionId"].$get({
+        param: { sessionId: accepted.session.sessionId },
+      });
+      assert.equal(detailRes.status, 200);
+      const detail = await detailRes.json();
+      assert.equal(detail.session.summaryStatus, "lost");
+      assert.equal(detail.latestTurn?.status, "lost");
+      assert.equal(detail.latestTurn?.hasTranscriptGap, true);
+      assert.ok(detail.transcriptGapsCount >= 1);
+
+      const closeRes = await recoveredClient.v1.sessions[
+        ":sessionId"
+      ].close.$post({
+        param: { sessionId: accepted.session.sessionId },
+        json: {},
+      });
+      assert.equal(closeRes.status, 200);
+      const closedBody = await closeRes.json();
+      assert.equal(closedBody.session.lifecycle, "closed");
+      assert.equal(closedBody.session.summaryStatus, "closed");
+    });
   });
 });

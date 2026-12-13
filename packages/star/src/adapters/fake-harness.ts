@@ -53,6 +53,7 @@ const fakeSessionStartResultSchema = z.object({
 
 const transcriptItemEventSchema = z.object({
   kind: z.literal("transcript_item"),
+  harnessVersion: z.string().optional(),
   itemKind: transcriptEntryKindSchema,
   role: transcriptEntryRoleSchema,
   observedAt: z.string().optional(),
@@ -80,6 +81,7 @@ const transcriptItemEventSchema = z.object({
 
 const toolCallEventSchema = z.object({
   kind: z.literal("tool_call"),
+  harnessVersion: z.string().optional(),
   toolCallId: z.string(),
   parentToolCallId: z.string().optional(),
   toolName: z.string(),
@@ -95,6 +97,7 @@ const toolCallEventSchema = z.object({
 
 const usageEventSchema = z.object({
   kind: z.literal("usage"),
+  harnessVersion: z.string().optional(),
   observedAt: z.string(),
   provider: z.string().optional(),
   model: z.string().optional(),
@@ -364,6 +367,20 @@ export class FakeHarnessAdapter {
         const started = fakeSessionStartResultSchema.parse(startedRaw);
         nativeSessionId = started.nativeSessionId;
         worker.nativeSessionIds.set(request.sessionId, nativeSessionId);
+      }
+      if (
+        worker.harnessVersion !== undefined ||
+        nativeSessionId !== undefined
+      ) {
+        onEvent({
+          kind: "observed_target",
+          observedTarget: {
+            ...(worker.harnessVersion !== undefined
+              ? { harnessVersion: worker.harnessVersion }
+              : {}),
+            ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+          },
+        });
       }
 
       return await new Promise<HarnessTurnOutcome>((resolve) => {

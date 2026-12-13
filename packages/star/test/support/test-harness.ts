@@ -257,6 +257,8 @@ export async function runSourceCliCommand(options: {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly signal?: AbortSignal;
+  readonly settleSignal?: AbortSignal;
+  readonly waitTimeoutMs?: number;
 }): Promise<{
   readonly exitCode: number;
   readonly stdout: string;
@@ -280,6 +282,12 @@ export async function runSourceCliCommand(options: {
     cwd: options.cwd,
     env: options.env,
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    ...(options.settleSignal !== undefined
+      ? { settleSignal: options.settleSignal }
+      : {}),
+    ...(options.waitTimeoutMs !== undefined
+      ? { waitTimeoutMs: options.waitTimeoutMs }
+      : {}),
     identity,
     write: ({ destination, chunk }) => {
       if (destination === "stdout") stdout += chunk;

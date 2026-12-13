@@ -20,6 +20,14 @@ import { createIpcFetch } from "./ipc-fetch.ts";
 
 export type DaemonClient = ReturnType<typeof hc<DaemonApi>>;
 
+type ProbeOutcome = {
+  readonly healthy: boolean;
+  readonly errorCode?: string;
+  readonly httpStatus?: number;
+  readonly timedOut?: boolean;
+  readonly detail?: string;
+};
+
 function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -52,10 +60,27 @@ function getErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+function isConfirmedNoDaemon(probe: ProbeOutcome): boolean {
+  return probe.errorCode === "ENOENT" || probe.errorCode === "ECONNREFUSED";
+}
+
+function formatProbeDiagnostic(probe: ProbeOutcome): string {
+  if (probe.errorCode !== undefined) {
+    return `code=${probe.errorCode}`;
+  }
+  if (probe.httpStatus !== undefined) {
+    return `HTTP ${String(probe.httpStatus)}`;
+  }
+  if (probe.timedOut) {
+    return "probe timed out";
+  }
+  return probe.detail ?? "unknown error";
+}
+
 async function probeHealthz(
   ipcFetch: typeof fetch,
   timeoutMs = 1500,
-): Promise<{ readonly healthy: boolean; readonly errorCode?: string }> {
+): Promise<ProbeOutcome> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -66,12 +91,20 @@ async function probeHealthz(
     if (response.status === 200) {
       return { healthy: true };
     }
-    return { healthy: false };
+    return {
+      healthy: false,
+      httpStatus: response.status,
+      detail: `HTTP ${String(response.status)}`,
+    };
   } catch (error) {
     const errorCode = getErrorCode(error);
+    const timedOut = error instanceof Error && error.name === "AbortError";
+    const detail = error instanceof Error ? error.message : String(error);
     return {
       healthy: false,
       ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(timedOut ? { timedOut: true } : {}),
+      detail,
     };
   } finally {
     clearTimeout(timer);
@@ -119,6 +152,7 @@ function readLockPid(lockPath: string): number | undefined {
 export async function ensureDaemonClient(options: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly homeDir?: string;
+  readonly probeTimeoutMs?: number;
 }): Promise<{
   readonly client: DaemonClient;
   readonly ipcEndpoint: string;
@@ -127,9 +161,10 @@ export async function ensureDaemonClient(options: {
   const paths = resolveStarPaths(options.env, options.homeDir ?? homedir());
   const ipcFetch = createIpcFetch(paths.ipcEndpoint);
   const client = hc<DaemonApi>("http://star.local", { fetch: ipcFetch });
+  const probeTimeoutMs = options.probeTimeoutMs ?? 1500;
 
   // Step 1: Lock-free fast path.
-  const initialProbe = await probeHealthz(ipcFetch);
+  const initialProbe = await probeHealthz(ipcFetch, probeTimeoutMs);
   if (initialProbe.healthy) {
     return { client, ipcEndpoint: paths.ipcEndpoint, stateDir: paths.stateDir };
   }
@@ -179,7 +214,10 @@ export async function ensureDaemonClient(options: {
           rmSync(paths.lockPath, { force: true });
           continue;
         }
-        const probeWhileWaiting = await probeHealthz(ipcFetch, 500);
+        const probeWhileWaiting = await probeHealthz(
+          ipcFetch,
+          Math.min(probeTimeoutMs, 500),
+        );
         if (probeWhileWaiting.healthy) {
           return {
             client,
@@ -196,13 +234,37 @@ export async function ensureDaemonClient(options: {
 
     // Lock acquired: double-check health before touching socket or spawning.
     try {
-      const lockedProbe = await probeHealthz(ipcFetch, 800);
+      let lockedProbe = await probeHealthz(ipcFetch, probeTimeoutMs);
       if (lockedProbe.healthy) {
         return {
           client,
           ipcEndpoint: paths.ipcEndpoint,
           stateDir: paths.stateDir,
         };
+      }
+
+      if (!isConfirmedNoDaemon(lockedProbe)) {
+        // Endpoint may belong to a busy active daemon; retry safely without deleting socket or spawning.
+        for (const delayMs of [100, 200, 400]) {
+          await sleep(delayMs);
+          lockedProbe = await probeHealthz(ipcFetch, probeTimeoutMs);
+          if (lockedProbe.healthy) {
+            return {
+              client,
+              ipcEndpoint: paths.ipcEndpoint,
+              stateDir: paths.stateDir,
+            };
+          }
+          if (isConfirmedNoDaemon(lockedProbe)) {
+            break;
+          }
+        }
+
+        if (!isConfirmedNoDaemon(lockedProbe)) {
+          throw new Error(
+            `Active daemon IPC endpoint '${paths.ipcEndpoint}' failed health probe (${formatProbeDiagnostic(lockedProbe)}) without ENOENT or ECONNREFUSED; refusing to remove endpoint or spawn a duplicate daemon.`,
+          );
+        }
       }
 
       if (
@@ -229,7 +291,10 @@ export async function ensureDaemonClient(options: {
       let pollMs = 20;
       const startDeadline = Date.now() + 6_000;
       while (Date.now() < startDeadline) {
-        const ready = await probeHealthz(ipcFetch, 500);
+        const ready = await probeHealthz(
+          ipcFetch,
+          Math.min(probeTimeoutMs, 500),
+        );
         if (ready.healthy) {
           return {
             client,
@@ -239,7 +304,10 @@ export async function ensureDaemonClient(options: {
         }
         if (childExited) {
           // One final check in case a racing daemon won bind and this child exited silently on EADDRINUSE.
-          const raceCheck = await probeHealthz(ipcFetch, 500);
+          const raceCheck = await probeHealthz(
+            ipcFetch,
+            Math.min(probeTimeoutMs, 500),
+          );
           if (raceCheck.healthy) {
             return {
               client,

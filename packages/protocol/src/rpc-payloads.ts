@@ -132,10 +132,7 @@ export type MilestonesListResponse = z.output<
   typeof milestonesListResponseSchema
 >;
 
-export const closeRequestSchema = z.object({
-  force: z.boolean().optional(),
-  keepWorktree: z.boolean().optional(),
-});
+export const closeRequestSchema = z.strictObject({});
 export type CloseRequest = z.output<typeof closeRequestSchema>;
 
 export const closeReceiptSchema = z.object({
