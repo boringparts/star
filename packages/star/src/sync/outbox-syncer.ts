@@ -330,13 +330,12 @@ export class OutboxSyncer {
     telemetry: OutboxTelemetryPayload | undefined,
   ): Promise<void> {
     let pendingTelemetry = telemetry;
-    let currentMaxItems = this.#batchMaxItems;
     let consecutiveStalls = 0;
 
     while (!this.#stopped) {
       const batch = this.#storage.readPendingOutboxBatch({
         targetHubUrl,
-        maxItems: currentMaxItems,
+        maxItems: this.#batchMaxItems,
         maxBlobBytes: this.#batchMaxBlobBytes,
         ...(pendingTelemetry?.catalog !== undefined
           ? { catalog: pendingTelemetry.catalog }
@@ -360,47 +359,19 @@ export class OutboxSyncer {
       }
 
       if (outcome.kind === "conflict") {
-        const ack = outcome.ack;
-        if (ack !== undefined && ack.conflicts.length > 0) {
-          this.#storage.recordHubBatchConflicts({
-            targetHubUrl,
-            sentRows: batch.sentRows,
-            conflicts: ack.conflicts,
-            errorMessage: outcome.message,
-            syncedAt: new Date().toISOString(),
-          });
-          // Continue immediately to isolate remaining non-conflicting rows.
-          currentMaxItems = this.#batchMaxItems;
-          continue;
+        const marked = this.#storage.recordHubBatchConflicts({
+          targetHubUrl,
+          sentRows: batch.sentRows,
+          conflicts: outcome.ack.conflicts,
+          errorMessage: outcome.message,
+          syncedAt: new Date().toISOString(),
+        });
+        if (marked === 0) {
+          this.#recordFailure(targetHubUrl, outcome.message);
+          return;
         }
-
-        if (batch.sentRows.length > 1) {
-          currentMaxItems = Math.max(1, Math.floor(batch.sentRows.length / 2));
-          continue;
-        }
-
-        if (batch.sentRows.length === 1) {
-          const solo = batch.sentRows[0]!;
-          this.#storage.recordHubBatchConflicts({
-            targetHubUrl,
-            sentRows: [solo],
-            conflicts: [
-              {
-                factKind: solo.factKind,
-                factId: solo.factId,
-                existingFactHash: "unknown",
-                incomingFactHash: solo.factHash,
-              },
-            ],
-            errorMessage: outcome.message,
-            syncedAt: new Date().toISOString(),
-          });
-          currentMaxItems = this.#batchMaxItems;
-          continue;
-        }
-
-        this.#recordFailure(targetHubUrl, outcome.message);
-        return;
+        // Continue immediately to isolate remaining non-conflicting rows.
+        continue;
       }
 
       // 200 OK with valid HubIngestBatchAck
@@ -444,8 +415,6 @@ export class OutboxSyncer {
       } else {
         consecutiveStalls = 0;
       }
-
-      currentMaxItems = this.#batchMaxItems;
     }
   }
 
@@ -457,7 +426,7 @@ export class OutboxSyncer {
     | {
         readonly kind: "conflict";
         readonly message: string;
-        readonly ack?: HubIngestBatchAck;
+        readonly ack: HubIngestBatchAck;
       }
     | { readonly kind: "transient_error"; readonly message: string }
   > {
@@ -506,18 +475,23 @@ export class OutboxSyncer {
 
       if (response.status === 409) {
         const ackParsed = hubIngestBatchAckSchema.safeParse(parsedBody);
-        const detail = ackParsed.success
-          ? ackParsed.data.conflicts
-              .map(
-                (c) =>
-                  `${c.factKind}:${c.factId} (existing=${c.existingFactHash}, incoming=${c.incomingFactHash})`,
-              )
-              .join("; ")
-          : rawText.slice(0, 200);
+        if (!ackParsed.success || ackParsed.data.conflicts.length === 0) {
+          const detail = rawText.slice(0, 200) || response.statusText;
+          return {
+            kind: "transient_error",
+            message: `Hub ingest HTTP 409 without structured conflicts: ${detail || "conflict details unavailable"}`,
+          };
+        }
+        const detail = ackParsed.data.conflicts
+          .map(
+            (c) =>
+              `${c.factKind}:${c.factId} (existing=${c.existingFactHash}, incoming=${c.incomingFactHash})`,
+          )
+          .join("; ");
         return {
           kind: "conflict",
-          message: `Hub rejected batch with 409 conflict: ${detail || "conflict details unavailable"}`,
-          ...(ackParsed.success ? { ack: ackParsed.data } : {}),
+          message: `Hub rejected batch with 409 conflict: ${detail}`,
+          ack: ackParsed.data,
         };
       }
 

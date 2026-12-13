@@ -126,6 +126,7 @@ async function runDaemon(): Promise<void> {
         storage,
         daemonEnv,
         dbInitMs,
+        enableBackgroundTelemetry: true,
       });
       app = createDaemonApp(coordinator);
       writeFileSync(paths.endpointRecordPath, `${paths.ipcEndpoint}\n`, "utf8");

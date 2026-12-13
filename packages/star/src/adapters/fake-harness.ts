@@ -201,6 +201,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     | ((snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">) => void)
     | undefined;
   readonly #inflightQuotaClients = new Set<JsonRpcStdioClient>();
+  readonly #inflightQuotaPromises = new Set<Promise<unknown>>();
   #shuttingDown = false;
   #lastQuotaRefreshMs = 0;
   readonly #activeTurnsByWorker = new WeakMap<
@@ -335,6 +336,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     if (this.#shuttingDown) {
       return undefined;
     }
+    this.#lastQuotaRefreshMs = Date.now();
     const spec = resolveCommandSpec(this.#scriptOrCommand, this.#daemonEnv);
     if (spec.kind !== "ok") {
       return undefined;
@@ -346,32 +348,45 @@ export class FakeHarnessAdapter implements HarnessAdapter {
       env: buildManagedHarnessEnv(this.#daemonEnv),
     });
     this.#inflightQuotaClients.add(client);
-    try {
-      const initRaw = await client.request("initialize", {
-        cwd: process.cwd(),
-      });
-      const init = fakeInitializeResultSchema.parse(initRaw);
-      if (init.supportsQuota !== true) {
+    const run = (async (): Promise<
+      Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
+    > => {
+      try {
+        const initRaw = await client.request("initialize", {
+          cwd: process.cwd(),
+        });
+        const init = fakeInitializeResultSchema.parse(initRaw);
+        if (init.supportsQuota !== true || this.#shuttingDown) {
+          return undefined;
+        }
+        const quotaRaw = await client.request("quota/read", {}, 15_000);
+        if (this.#shuttingDown) {
+          return undefined;
+        }
+        const parsed = fakeQuotaResultSchema.parse(quotaRaw);
+        return {
+          harness: this.harness,
+          observedAt: parsed.observedAt ?? new Date().toISOString(),
+          ...(parsed.authError !== undefined
+            ? { authError: parsed.authError }
+            : {}),
+          ...(parsed.rateLimitError !== undefined
+            ? { rateLimitError: parsed.rateLimitError }
+            : {}),
+          windows: parsed.windows,
+        };
+      } catch {
         return undefined;
+      } finally {
+        this.#inflightQuotaClients.delete(client);
+        await client.terminate();
       }
-      const quotaRaw = await client.request("quota/read", {}, 15_000);
-      const parsed = fakeQuotaResultSchema.parse(quotaRaw);
-      return {
-        harness: this.harness,
-        observedAt: parsed.observedAt ?? new Date().toISOString(),
-        ...(parsed.authError !== undefined
-          ? { authError: parsed.authError }
-          : {}),
-        ...(parsed.rateLimitError !== undefined
-          ? { rateLimitError: parsed.rateLimitError }
-          : {}),
-        windows: parsed.windows,
-      };
-    } catch {
-      return undefined;
+    })();
+    this.#inflightQuotaPromises.add(run);
+    try {
+      return await run;
     } finally {
-      this.#inflightQuotaClients.delete(client);
-      await client.terminate();
+      this.#inflightQuotaPromises.delete(run);
     }
   }
 
@@ -741,11 +756,12 @@ export class FakeHarnessAdapter implements HarnessAdapter {
 
   async shutdown(): Promise<void> {
     this.#shuttingDown = true;
-    await Promise.all(
-      [...this.#inflightQuotaClients].map(
+    await Promise.allSettled([
+      ...[...this.#inflightQuotaClients].map(
         async (client) => await client.terminate(),
       ),
-    );
-    await this.#pool.shutdownHarness(this.harness);
+      ...this.#inflightQuotaPromises,
+      this.#pool.shutdownHarness(this.harness),
+    ]);
   }
 }

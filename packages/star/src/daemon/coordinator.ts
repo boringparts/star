@@ -20,6 +20,7 @@ import type {
   MilestoneEvent,
   ObservedTarget,
   QuotaResponse,
+  QuotaSnapshot,
   RawCatalog,
   SendTurnRequest,
   SendTurnResponse,
@@ -56,7 +57,11 @@ import {
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
 import { resolveStarPaths } from "../shared/paths.ts";
-import { isWorkerProcessOrGroupAlive, StarStorage } from "../storage/sqlite.ts";
+import {
+  isDiskFullError,
+  isWorkerProcessOrGroupAlive,
+  StarStorage,
+} from "../storage/sqlite.ts";
 import {
   OutboxSyncer,
   type OutboxTelemetryPayload,
@@ -235,6 +240,9 @@ export class DaemonCoordinator {
   readonly #closingSessionIds = new Set<string>();
   readonly #creatingSessionIds = new Set<string>();
   readonly #syncer: OutboxSyncer;
+  readonly #quotaRefreshIntervalMs: number;
+  #quotaRefreshInFlight: Promise<void> | undefined;
+  #quotaRefreshTimer: ReturnType<typeof setInterval> | undefined;
 
   readonly #cachedCatalogByCwd = new Map<
     string,
@@ -252,6 +260,7 @@ export class DaemonCoordinator {
     readonly storage: StarStorage;
     readonly daemonEnv: Readonly<Record<string, string | undefined>>;
     readonly dbInitMs: number;
+    readonly enableBackgroundTelemetry?: boolean | undefined;
   }) {
     this.#storage = options.storage;
     this.#daemonEnv = options.daemonEnv;
@@ -294,13 +303,7 @@ export class DaemonCoordinator {
         pool: this.#pool,
         onBackgroundQuotaSnapshot: (snapshot) => {
           if (!this.#shuttingDown) {
-            const archive = this.getArchiveConfig();
-            this.#storage.saveQuotaSnapshot(
-              snapshot,
-              archive.ok && archive.archiveMode === "hub"
-                ? { targetHubUrl: archive.archiveHubUrl }
-                : undefined,
-            );
+            this.#saveQuotaSnapshotSafely(snapshot);
           }
         },
       }),
@@ -324,13 +327,7 @@ export class DaemonCoordinator {
           pool: this.#pool,
           onBackgroundQuotaSnapshot: (snapshot) => {
             if (!this.#shuttingDown) {
-              const archive = this.getArchiveConfig();
-              this.#storage.saveQuotaSnapshot(
-                snapshot,
-                archive.ok && archive.archiveMode === "hub"
-                  ? { targetHubUrl: archive.archiveHubUrl }
-                  : undefined,
-              );
+              this.#saveQuotaSnapshotSafely(snapshot);
             }
           },
         }),
@@ -351,16 +348,29 @@ export class DaemonCoordinator {
       ? Math.min(10_000, Math.max(heartbeatIntervalMs * 2, 250))
       : 10_000;
 
+    const quotaIntervalRaw = Number.parseInt(
+      options.daemonEnv.STAR_QUOTA_REFRESH_INTERVAL_MS ?? "",
+      10,
+    );
+    this.#quotaRefreshIntervalMs =
+      Number.isFinite(quotaIntervalRaw) && quotaIntervalRaw >= 50
+        ? quotaIntervalRaw
+        : 5 * 60 * 1000;
+
     this.#syncer = new OutboxSyncer({
       storage: this.#storage,
       getArchiveConfig: () => this.getArchiveConfig(),
       getIngestToken: () => this.#daemonEnv.STAR_HUB_INGEST_TOKEN,
       getTelemetrySnapshot: () => this.#collectCachedSyncTelemetry(),
       warmTelemetry: async () => {
-        await this.getModels({
-          cwd: process.cwd(),
-          refresh: false,
-        });
+        this.#ensurePeriodicQuotaRefreshTimer();
+        await Promise.allSettled([
+          this.getModels({
+            cwd: process.cwd(),
+            refresh: false,
+          }),
+          this.#refreshQuotaSnapshotsInBackground(),
+        ]);
       },
       heartbeatIntervalMs,
       retryBaseDelayMs,
@@ -378,6 +388,158 @@ export class DaemonCoordinator {
       }
     });
     this.#syncer.start();
+    if (options.enableBackgroundTelemetry === true) {
+      this.startBackgroundTelemetry();
+    }
+  }
+
+  /**
+   * Starts non-blocking background quota warmup and periodic refresh for the
+   * daemon without blocking session creation or turn dispatch.
+   */
+  startBackgroundTelemetry(): void {
+    if (this.#shuttingDown) {
+      return;
+    }
+    this.#ensurePeriodicQuotaRefreshTimer();
+    void this.#refreshQuotaSnapshotsInBackground();
+  }
+
+  #ensurePeriodicQuotaRefreshTimer(): void {
+    if (this.#shuttingDown || this.#quotaRefreshTimer !== undefined) {
+      return;
+    }
+    this.#quotaRefreshTimer = setInterval(() => {
+      if (!this.#shuttingDown) {
+        void this.#refreshQuotaSnapshotsInBackground();
+      }
+    }, this.#quotaRefreshIntervalMs);
+    this.#quotaRefreshTimer.unref();
+  }
+
+  async #probeAndStoreAllQuotas(options?: {
+    readonly refresh?: boolean;
+  }): Promise<void> {
+    if (this.#shuttingDown) {
+      return;
+    }
+    const snapshots = await Promise.all(
+      [...this.#adapters.values()].map(async (adapter) => {
+        if (this.#shuttingDown || adapter.probeQuota === undefined) {
+          return undefined;
+        }
+        try {
+          return await adapter.probeQuota(
+            options?.refresh !== undefined
+              ? { refresh: options.refresh }
+              : undefined,
+          );
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    if (this.#shuttingDown) {
+      return;
+    }
+    let savedAny = false;
+    for (const snapshot of snapshots) {
+      if (snapshot === undefined || this.#shuttingDown) {
+        continue;
+      }
+      if (this.#saveQuotaSnapshotSafely(snapshot) !== undefined) {
+        savedAny = true;
+      }
+    }
+    const archive = this.getArchiveConfig();
+    const targetHubUrl =
+      archive.ok && archive.archiveMode === "hub"
+        ? archive.archiveHubUrl
+        : undefined;
+    if (savedAny && targetHubUrl !== undefined && !this.#shuttingDown) {
+      this.#syncer.kick({ telemetryDirty: true });
+    }
+  }
+
+  #saveQuotaSnapshotSafely(
+    snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">,
+  ): QuotaSnapshot | undefined {
+    const archive = this.getArchiveConfig();
+    const targetHubUrl =
+      archive.ok && archive.archiveMode === "hub"
+        ? archive.archiveHubUrl
+        : undefined;
+    try {
+      return this.#storage.saveQuotaSnapshot(
+        snapshot,
+        targetHubUrl !== undefined ? { targetHubUrl } : undefined,
+      );
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+      return undefined;
+    }
+  }
+
+  #appendMilestoneSafely(
+    options: Parameters<StarStorage["appendMilestone"]>[0],
+  ): void {
+    try {
+      const milestone = this.#storage.appendMilestone(options);
+      this.#emitMilestone(milestone);
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+    }
+  }
+
+  #upsertToolCallSafely(
+    input: Parameters<StarStorage["upsertToolCall"]>[0],
+    turnRuntime: { hasTranscriptGap: boolean },
+    alreadyRecordedGap: boolean,
+    observedAt: string,
+  ): boolean {
+    try {
+      this.#storage.upsertToolCall(input);
+      return true;
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+      turnRuntime.hasTranscriptGap = true;
+      if (!alreadyRecordedGap) {
+        this.#storage.recordDeferredCapacityGap({
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          observedAt,
+          summary: `Tool call '${input.toolName}' metadata omitted after disk write failure.`,
+        });
+      }
+      return false;
+    }
+  }
+
+  async #refreshQuotaSnapshotsInBackground(): Promise<void> {
+    if (this.#shuttingDown) {
+      return;
+    }
+    if (this.#quotaRefreshInFlight !== undefined) {
+      await this.#quotaRefreshInFlight;
+      return;
+    }
+    const task = this.#probeAndStoreAllQuotas()
+      .catch(() => {
+        // Background quota observation must never throw unhandled errors.
+      })
+      .finally(() => {
+        if (this.#quotaRefreshInFlight === task) {
+          this.#quotaRefreshInFlight = undefined;
+        }
+      });
+    this.#quotaRefreshInFlight = task;
+    await task;
   }
 
   #collectCachedSyncTelemetry(): OutboxTelemetryPayload {
@@ -615,6 +777,9 @@ export class DaemonCoordinator {
     readonly cwd?: string;
     readonly refresh?: boolean;
   }): Promise<DoctorResponse> {
+    if (options.refresh ?? true) {
+      void this.#refreshQuotaSnapshotsInBackground();
+    }
     const diagnostics = await this.getDiagnostics({
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       refreshHarnesses: options.refresh ?? true,
@@ -627,26 +792,7 @@ export class DaemonCoordinator {
     readonly refresh: boolean;
   }): Promise<QuotaResponse> {
     if (options.refresh) {
-      const results = await Promise.all(
-        [...this.#adapters.values()].map(async (adapter) =>
-          adapter.probeQuota !== undefined
-            ? await adapter.probeQuota()
-            : undefined,
-        ),
-      );
-      const archive = this.getArchiveConfig();
-      const targetHubUrl =
-        archive.ok && archive.archiveMode === "hub"
-          ? archive.archiveHubUrl
-          : undefined;
-      for (const snapshot of results) {
-        if (snapshot !== undefined) {
-          this.#storage.saveQuotaSnapshot(
-            snapshot,
-            targetHubUrl !== undefined ? { targetHubUrl } : undefined,
-          );
-        }
-      }
+      await this.#probeAndStoreAllQuotas({ refresh: true });
     }
     return {
       nodeId: this.#storage.nodeId,
@@ -1582,18 +1728,30 @@ export class DaemonCoordinator {
               turnRuntime.observedTarget,
               handshakeTarget,
             );
-            this.#storage.updateObservedTarget(
-              session.sessionId,
-              turn.turnId,
-              handshakeTarget,
-            );
+            try {
+              this.#storage.updateObservedTarget(
+                session.sessionId,
+                turn.turnId,
+                handshakeTarget,
+              );
+            } catch (error) {
+              if (!isDiskFullError(error)) {
+                throw error;
+              }
+            }
           }
           if (worker.pid !== undefined) {
-            this.#storage.attachTurnWorkerProcess(
-              turn.turnId,
-              worker.pid,
-              worker.pgid,
-            );
+            try {
+              this.#storage.attachTurnWorkerProcess(
+                turn.turnId,
+                worker.pid,
+                worker.pgid,
+              );
+            } catch (error) {
+              if (!isDiskFullError(error)) {
+                throw error;
+              }
+            }
           }
         },
         () => {
@@ -1644,6 +1802,7 @@ export class DaemonCoordinator {
             message: error instanceof Error ? error.message : String(error),
           },
           nativeContextRecoverable: false,
+          ...(turnRuntime.hasTranscriptGap ? { hasTranscriptGap: true } : {}),
         });
         if (settled.milestone !== undefined) {
           this.#emitMilestone(settled.milestone);
@@ -1677,14 +1836,10 @@ export class DaemonCoordinator {
     }
 
     if (event.kind === "quota_snapshot") {
-      const archive = this.getArchiveConfig();
-      const saved = this.#storage.saveQuotaSnapshot(
-        event.snapshot,
-        archive.ok && archive.archiveMode === "hub"
-          ? { targetHubUrl: archive.archiveHubUrl }
-          : undefined,
-      );
-      turnRuntime.latestQuotaSnapshotId = saved.snapshotId;
+      const saved = this.#saveQuotaSnapshotSafely(event.snapshot);
+      if (saved !== undefined) {
+        turnRuntime.latestQuotaSnapshotId = saved.snapshotId;
+      }
       return;
     }
 
@@ -1693,11 +1848,17 @@ export class DaemonCoordinator {
         turnRuntime.observedTarget,
         event.observedTarget,
       );
-      this.#storage.updateObservedTarget(
-        session.sessionId,
-        turn.turnId,
-        event.observedTarget,
-      );
+      try {
+        this.#storage.updateObservedTarget(
+          session.sessionId,
+          turn.turnId,
+          event.observedTarget,
+        );
+      } catch (error) {
+        if (!isDiskFullError(error)) {
+          throw error;
+        }
+      }
       this.#recordTrace(
         "observed_target",
         event.observedTarget.model ?? event.observedTarget.harnessVersion,
@@ -1725,55 +1886,77 @@ export class DaemonCoordinator {
       turnRuntime.workerHarnessVersion;
 
     if (event.kind === "usage") {
-      this.#storage.appendUsageLedger({
-        sessionId: session.sessionId,
-        turnId: turn.turnId,
-        harness: session.executionTarget.harness,
-        ...(resolvedHarnessVersion !== undefined
-          ? { harnessVersion: resolvedHarnessVersion }
-          : {}),
-        ...(event.provider !== undefined ? { provider: event.provider } : {}),
-        ...(event.model !== undefined ? { model: event.model } : {}),
-        ...(event.nativeStepId !== undefined
-          ? { nativeStepId: event.nativeStepId }
-          : {}),
-        observedAt: event.observedAt,
-        ...(event.tokens !== undefined ? { tokens: event.tokens } : {}),
-        ...(event.usageIncomplete !== undefined
-          ? { usageIncomplete: event.usageIncomplete }
-          : {}),
-        ...(event.cost !== undefined ? { cost: event.cost } : {}),
-        ...(turnRuntime.latestQuotaSnapshotId !== undefined
-          ? { quotaSnapshotId: turnRuntime.latestQuotaSnapshotId }
-          : {}),
-        ...(event.nativeUsage !== undefined
-          ? { nativeUsage: event.nativeUsage }
-          : {}),
-      });
-      const milestone = this.#storage.appendMilestone({
+      const quotaSnapshotId =
+        turnRuntime.latestQuotaSnapshotId ??
+        this.#storage.getLatestQuotaSnapshotForHarness(
+          session.executionTarget.harness,
+        )?.snapshotId;
+      try {
+        this.#storage.appendUsageLedger({
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          harness: session.executionTarget.harness,
+          ...(resolvedHarnessVersion !== undefined
+            ? { harnessVersion: resolvedHarnessVersion }
+            : {}),
+          ...(event.provider !== undefined ? { provider: event.provider } : {}),
+          ...(event.model !== undefined ? { model: event.model } : {}),
+          ...(event.nativeStepId !== undefined
+            ? { nativeStepId: event.nativeStepId }
+            : {}),
+          observedAt: event.observedAt,
+          ...(event.tokens !== undefined ? { tokens: event.tokens } : {}),
+          ...(event.usageIncomplete !== undefined
+            ? { usageIncomplete: event.usageIncomplete }
+            : {}),
+          ...(event.cost !== undefined ? { cost: event.cost } : {}),
+          ...(quotaSnapshotId !== undefined ? { quotaSnapshotId } : {}),
+          ...(event.nativeUsage !== undefined
+            ? { nativeUsage: event.nativeUsage }
+            : {}),
+        });
+      } catch (error) {
+        if (!isDiskFullError(error)) {
+          throw error;
+        }
+        turnRuntime.hasTranscriptGap = true;
+        this.#storage.recordDeferredCapacityGap({
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          observedAt: event.observedAt,
+          summary:
+            "Native usage ledger entry omitted after disk write failure.",
+        });
+        return;
+      }
+      this.#appendMilestoneSafely({
         sessionId: session.sessionId,
         turnId: turn.turnId,
         kind: "turn.usage_recorded",
         observedAt: event.observedAt,
         summary: `Native usage recorded for turn ${String(turn.turnSeq)}`,
       });
-      this.#emitMilestone(milestone);
       return;
     }
 
     if (event.kind === "tool_call") {
       if (event.parentLinkOnly === true) {
-        this.#storage.upsertToolCall({
-          sessionId: session.sessionId,
-          turnId: turn.turnId,
-          toolCallId: event.toolCallId,
-          ...(event.parentToolCallId !== undefined
-            ? { parentToolCallId: event.parentToolCallId }
-            : {}),
-          toolName: event.toolName,
-          status: event.status,
-          completeness: event.completeness,
-        });
+        this.#upsertToolCallSafely(
+          {
+            sessionId: session.sessionId,
+            turnId: turn.turnId,
+            toolCallId: event.toolCallId,
+            ...(event.parentToolCallId !== undefined
+              ? { parentToolCallId: event.parentToolCallId }
+              : {}),
+            toolName: event.toolName,
+            status: event.status,
+            completeness: event.completeness,
+          },
+          turnRuntime,
+          false,
+          event.observedAt ?? new Date().toISOString(),
+        );
         return;
       }
 
@@ -1893,7 +2076,7 @@ export class DaemonCoordinator {
       const wroteOutput = outputEntryId !== undefined;
 
       if (!wroteInput && !wroteOutput && event.nativePayload !== undefined) {
-        this.#storage.appendTranscriptEntry({
+        const metaAppended = this.#storage.appendTranscriptEntry({
           sessionId: session.sessionId,
           turnId: turn.turnId,
           observedAt,
@@ -1918,6 +2101,10 @@ export class DaemonCoordinator {
           summary: event.summary ?? `${event.toolName} ${event.status}`,
           nativePayload: event.nativePayload,
         });
+        if (metaAppended.degradedToGap) {
+          toolHadGap = true;
+          turnRuntime.hasTranscriptGap = true;
+        }
       }
 
       if (event.status === "started") {
@@ -1933,25 +2120,30 @@ export class DaemonCoordinator {
       const effectiveToolCompleteness = toolHadGap
         ? ("missing_gap" as const)
         : event.completeness;
-      this.#storage.upsertToolCall({
-        sessionId: session.sessionId,
-        turnId: turn.turnId,
-        toolCallId: event.toolCallId,
-        ...(event.parentToolCallId !== undefined
-          ? { parentToolCallId: event.parentToolCallId }
-          : {}),
-        toolName: event.toolName,
-        status: event.status,
-        ...(event.status === "started" ? { startedAt: observedAt } : {}),
-        ...(isEndStatus ? { endedAt: observedAt } : {}),
-        ...(durationMs !== undefined ? { durationMs } : {}),
-        ...(inputEntryId !== undefined ? { inputEntryId } : {}),
-        ...(outputEntryId !== undefined ? { outputEntryId } : {}),
-        completeness: effectiveToolCompleteness,
-      });
+      this.#upsertToolCallSafely(
+        {
+          sessionId: session.sessionId,
+          turnId: turn.turnId,
+          toolCallId: event.toolCallId,
+          ...(event.parentToolCallId !== undefined
+            ? { parentToolCallId: event.parentToolCallId }
+            : {}),
+          toolName: event.toolName,
+          status: event.status,
+          ...(event.status === "started" ? { startedAt: observedAt } : {}),
+          ...(isEndStatus ? { endedAt: observedAt } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(inputEntryId !== undefined ? { inputEntryId } : {}),
+          ...(outputEntryId !== undefined ? { outputEntryId } : {}),
+          completeness: effectiveToolCompleteness,
+        },
+        turnRuntime,
+        toolHadGap,
+        observedAt,
+      );
 
       if (event.status === "started") {
-        const milestone = this.#storage.appendMilestone({
+        this.#appendMilestoneSafely({
           sessionId: session.sessionId,
           turnId: turn.turnId,
           kind: "tool.started",
@@ -1960,7 +2152,6 @@ export class DaemonCoordinator {
           toolName: event.toolName,
           summary: `Tool ${event.toolName} started`,
         });
-        this.#emitMilestone(milestone);
       } else if (isEndStatus) {
         const outputLen =
           event.outputText !== undefined
@@ -1968,7 +2159,7 @@ export class DaemonCoordinator {
             : event.outputPayload !== undefined
               ? Buffer.byteLength(JSON.stringify(event.outputPayload), "utf8")
               : undefined;
-        const milestone = this.#storage.appendMilestone({
+        this.#appendMilestoneSafely({
           sessionId: session.sessionId,
           turnId: turn.turnId,
           kind: "tool.ended",
@@ -1980,10 +2171,9 @@ export class DaemonCoordinator {
           ...(outputLen !== undefined ? { byteLength: outputLen } : {}),
           summary: `Tool ${event.toolName} ${event.status} (${effectiveToolCompleteness})`,
         });
-        this.#emitMilestone(milestone);
       }
       if (toolHadGap) {
-        const gapMilestone = this.#storage.appendMilestone({
+        this.#appendMilestoneSafely({
           sessionId: session.sessionId,
           turnId: turn.turnId,
           kind: "transcript.gap_detected",
@@ -1993,7 +2183,6 @@ export class DaemonCoordinator {
           toolName: event.toolName,
           summary: `Tool ${event.toolName} output omitted due to insufficient storage capacity`,
         });
-        this.#emitMilestone(gapMilestone);
       }
       return;
     }
@@ -2069,7 +2258,7 @@ export class DaemonCoordinator {
 
     if (event.itemKind === "gap" || appended.degradedToGap) {
       turnRuntime.hasTranscriptGap = true;
-      const milestone = this.#storage.appendMilestone({
+      this.#appendMilestoneSafely({
         sessionId: session.sessionId,
         turnId: turn.turnId,
         kind: "transcript.gap_detected",
@@ -2079,7 +2268,6 @@ export class DaemonCoordinator {
           ? "Transcript content omitted due to insufficient storage capacity"
           : (event.summary ?? "Transcript gap detected"),
       });
-      this.#emitMilestone(milestone);
     } else if (
       event.itemKind === "assistant_message" &&
       (event.role === "final" || event.role === "standalone")
@@ -2088,7 +2276,7 @@ export class DaemonCoordinator {
         event.contentText !== undefined
           ? Buffer.byteLength(event.contentText, "utf8")
           : 0;
-      const milestone = this.#storage.appendMilestone({
+      this.#appendMilestoneSafely({
         sessionId: session.sessionId,
         turnId: turn.turnId,
         kind: "message.completed",
@@ -2102,7 +2290,6 @@ export class DaemonCoordinator {
           byteLength,
         }),
       });
-      this.#emitMilestone(milestone);
     }
   }
 
@@ -2224,11 +2411,19 @@ export class DaemonCoordinator {
 
   async #refreshWorkspaceLive(session: AgentSession): Promise<void> {
     const live = await inspectWorkspaceLiveState(session.workspace);
-    this.#storage.updateSessionWorkspace(session.sessionId, {
-      ...(live.headCommit !== undefined ? { headCommit: live.headCommit } : {}),
-      dirty: live.dirty ?? null,
-      worktreeRetained: live.worktreeRetained,
-    });
+    try {
+      this.#storage.updateSessionWorkspace(session.sessionId, {
+        ...(live.headCommit !== undefined
+          ? { headCommit: live.headCommit }
+          : {}),
+        dirty: live.dirty ?? null,
+        worktreeRetained: live.worktreeRetained,
+      });
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+    }
   }
 
   async getSessionDetailLive(sessionId: string): Promise<
@@ -2912,6 +3107,10 @@ export class DaemonCoordinator {
 
   async shutdown(): Promise<void> {
     this.#shuttingDown = true;
+    if (this.#quotaRefreshTimer !== undefined) {
+      clearInterval(this.#quotaRefreshTimer);
+      this.#quotaRefreshTimer = undefined;
+    }
     this.#milestoneListeners.clear();
     for (const waiters of this.#turnWaiters.values()) {
       for (const wake of waiters) {
@@ -2924,6 +3123,9 @@ export class DaemonCoordinator {
         await adapter.shutdown?.();
       }),
     );
+    if (this.#quotaRefreshInFlight !== undefined) {
+      await Promise.allSettled([this.#quotaRefreshInFlight]);
+    }
     await this.#pool.shutdownAll();
     while (this.#inflightTurnPromises.size > 0) {
       await Promise.allSettled(this.#inflightTurnPromises);

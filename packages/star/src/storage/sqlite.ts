@@ -11,8 +11,10 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 import {
   agentSessionSchema,
+  buildSafeAttachmentExportPath,
   deriveAgentSessionSummary,
   hubIngestAttachmentSchema,
+  isTerminalTurnStatus,
   milestoneEventSchema,
   milestoneKindSchema,
   observedTargetSchema,
@@ -323,38 +325,6 @@ function canonicalSha256(value: unknown): string {
     .digest("hex");
 }
 
-function sanitizeExportSegment(name: string): string {
-  const base = path.posix.basename(name.replaceAll("\\", "/"));
-  const cleaned = base
-    .replaceAll(/[^A-Za-z0-9._-]/gu, "_")
-    .replace(/^[.-]+/u, "");
-  return cleaned.slice(0, 64);
-}
-
-function buildRelativeExportPath(
-  attachmentId: string,
-  originalName: string | undefined,
-  mediaType: string | undefined,
-): string {
-  if (originalName !== undefined) {
-    const safeName = sanitizeExportSegment(originalName);
-    if (safeName.length > 0) {
-      return `attachments/${attachmentId}-${safeName}`;
-    }
-  }
-  let ext = ".bin";
-  if (mediaType === "image/png") {
-    ext = ".png";
-  } else if (mediaType === "image/jpeg") {
-    ext = ".jpg";
-  } else if (mediaType === "application/json") {
-    ext = ".json";
-  } else if (mediaType === "text/plain") {
-    ext = ".txt";
-  }
-  return `attachments/${attachmentId}${ext}`;
-}
-
 function makeOutboxFactKey(
   factKind: HubIngestFactKind,
   factId: string,
@@ -362,23 +332,28 @@ function makeOutboxFactKey(
   return `${factKind}:${factId}`;
 }
 
-function isDiskFullError(error: unknown): boolean {
+/** Returns true when a Node/SQLite error indicates filesystem or SQLite page exhaustion. */
+export function isDiskFullError(error: unknown): boolean {
   if (typeof error === "object" && error !== null) {
     const record = error as {
       readonly code?: unknown;
       readonly errcode?: unknown;
+      readonly errstr?: unknown;
       readonly message?: unknown;
     };
     if (
       record.code === "ENOSPC" ||
       record.code === "EDQUOT" ||
-      record.errcode === 13
+      record.code === "SQLITE_FULL" ||
+      (typeof record.errcode === "number" && (record.errcode & 0xff) === 13)
     ) {
       return true;
     }
     if (
-      typeof record.message === "string" &&
-      /SQLITE_FULL|ENOSPC|database or disk is full/iu.test(record.message)
+      (typeof record.message === "string" &&
+        /SQLITE_FULL|ENOSPC|database or disk is full/iu.test(record.message)) ||
+      (typeof record.errstr === "string" &&
+        /SQLITE_FULL|ENOSPC|database or disk is full/iu.test(record.errstr))
     ) {
       return true;
     }
@@ -561,6 +536,11 @@ export class StarStorage {
     readonly summary: string;
   }[] = [];
   readonly #deferredGapTurnIds = new Set<string>();
+  readonly #deferredOutboxTurnIds = new Set<string>();
+  readonly #pendingDeferredSettlements = new Map<
+    string,
+    { readonly input: SettleTurnInput; readonly endedAt: string }
+  >();
   #onOutboxEnqueued: (() => void) | undefined;
   #enqueuedInCurrentTx = false;
 
@@ -903,6 +883,29 @@ export class StarStorage {
     }
   }
 
+  #nextSessionUpdatedAtInTx(sessionId: string, candidateIso?: string): string {
+    const candidate = candidateIso ?? nowIso();
+    const row = this.#db
+      .prepare("SELECT updated_at FROM sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (row === undefined) {
+      return candidate;
+    }
+    const prevUpdatedAt = optStr(asPlainRow(row), "updated_at");
+    if (prevUpdatedAt === undefined) {
+      return candidate;
+    }
+    const prevMs = Date.parse(prevUpdatedAt);
+    const candMs = Date.parse(candidate);
+    if (
+      Number.isFinite(prevMs) &&
+      (!Number.isFinite(candMs) || candMs <= prevMs)
+    ) {
+      return new Date(prevMs + 1).toISOString();
+    }
+    return candidate;
+  }
+
   #getSessionHubUrlInTx(sessionId: string): string | undefined {
     const raw = this.#db
       .prepare(
@@ -1103,8 +1106,30 @@ export class StarStorage {
     }
   }
 
+  recordDeferredCapacityGap(options: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly observedAt?: string;
+    readonly omittedBytes?: number;
+    readonly summary: string;
+  }): string {
+    return this.#recordCapacityGapOrDefer({
+      sessionId: options.sessionId,
+      ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+      observedAt: options.observedAt ?? nowIso(),
+      ...(options.omittedBytes !== undefined
+        ? { omittedBytes: options.omittedBytes }
+        : {}),
+      summary: options.summary,
+    });
+  }
+
   flushDeferredGapsIfSpaceAvailable(): void {
-    if (this.#pendingDeferredGaps.length === 0) {
+    if (
+      this.#pendingDeferredSettlements.size === 0 &&
+      this.#pendingDeferredGaps.length === 0 &&
+      this.#deferredOutboxTurnIds.size === 0
+    ) {
       return;
     }
     if (this.#checkAvailableDiskBytes().capacityBlocked) {
@@ -1112,14 +1137,108 @@ export class StarStorage {
     }
     try {
       this.#inImmediateTransaction(() => {
+        for (const [turnId, deferred] of this.#pendingDeferredSettlements) {
+          const turnRaw = this.#db
+            .prepare(
+              "SELECT session_id, turn_seq, status FROM turns WHERE turn_id = ?",
+            )
+            .get(turnId);
+          if (turnRaw !== undefined) {
+            const existing = asPlainRow(turnRaw);
+            const sessionId = reqStr(existing, "session_id");
+            const currentStatus = parseTurnStatus(reqStr(existing, "status"));
+            if (!isTerminalTurnStatus(currentStatus)) {
+              const { input, endedAt } = deferred;
+              const sessionUpdatedAt = this.#nextSessionUpdatedAtInTx(
+                sessionId,
+                endedAt,
+              );
+              this.#db
+                .prepare(
+                  `UPDATE turns SET
+                    status = ?,
+                    observed_harness_version = COALESCE(?, observed_harness_version),
+                    observed_provider = COALESCE(?, observed_provider),
+                    observed_model = COALESCE(?, observed_model),
+                    observed_effort = COALESCE(?, observed_effort),
+                    observed_native_session_id = COALESCE(?, observed_native_session_id),
+                    error_json = COALESCE(?, error_json),
+                    has_transcript_gap = 1,
+                    ended_at = ?
+                   WHERE turn_id = ?`,
+                )
+                .run(
+                  input.status,
+                  input.observedTarget?.harnessVersion ?? null,
+                  input.observedTarget?.provider ?? null,
+                  input.observedTarget?.model ?? null,
+                  input.observedTarget?.effort ?? null,
+                  input.observedTarget?.nativeSessionId ?? null,
+                  input.error !== undefined
+                    ? JSON.stringify(input.error)
+                    : null,
+                  endedAt,
+                  turnId,
+                );
+              const recoverable =
+                input.nativeContextRecoverable === undefined
+                  ? undefined
+                  : input.nativeContextRecoverable
+                    ? 1
+                    : 0;
+              this.#db
+                .prepare(
+                  `UPDATE sessions SET
+                    observed_harness_version = COALESCE(?, observed_harness_version),
+                    observed_provider = COALESCE(?, observed_provider),
+                    observed_model = COALESCE(?, observed_model),
+                    observed_effort = COALESCE(?, observed_effort),
+                    observed_native_session_id = COALESCE(?, observed_native_session_id),
+                    native_context_recoverable = COALESCE(?, native_context_recoverable),
+                    updated_at = ?
+                   WHERE session_id = ?`,
+                )
+                .run(
+                  input.observedTarget?.harnessVersion ?? null,
+                  input.observedTarget?.provider ?? null,
+                  input.observedTarget?.model ?? null,
+                  input.observedTarget?.effort ?? null,
+                  input.observedTarget?.nativeSessionId ?? null,
+                  recoverable ?? null,
+                  sessionUpdatedAt,
+                  sessionId,
+                );
+              this.#insertMilestoneInTx({
+                sessionId,
+                turnId,
+                kind: "turn.status_changed",
+                observedAt: endedAt,
+                turnStatus: input.status,
+                completeness: "missing_gap",
+                ...(input.error !== undefined
+                  ? { errorCode: input.error.code }
+                  : {}),
+                summary:
+                  input.error !== undefined
+                    ? `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}: ${input.error.message}`
+                    : `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}`,
+              });
+              this.#enqueueSessionByIdInTx(sessionId, endedAt);
+              this.#enqueueTurnByIdInTx(turnId, endedAt);
+            }
+          }
+        }
+
         for (const gap of this.#pendingDeferredGaps) {
           if (gap.turnId !== undefined) {
-            this.#db
+            const res = this.#db
               .prepare(
-                "UPDATE turns SET has_transcript_gap = 1 WHERE turn_id = ?",
+                "UPDATE turns SET has_transcript_gap = 1 WHERE turn_id = ? AND has_transcript_gap = 0",
               )
               .run(gap.turnId);
-            this.#enqueueTurnByIdInTx(gap.turnId, gap.observedAt);
+            if (res.changes > 0) {
+              this.#enqueueTurnByIdInTx(gap.turnId, gap.observedAt);
+            }
           }
           this.#insertTranscriptEntryRowInTx({
             sessionId: gap.sessionId,
@@ -1144,9 +1263,24 @@ export class StarStorage {
             summary: gap.summary,
           });
         }
+
+        for (const turnId of this.#deferredOutboxTurnIds) {
+          const turnRaw = this.#db
+            .prepare("SELECT session_id, ended_at FROM turns WHERE turn_id = ?")
+            .get(turnId);
+          if (turnRaw !== undefined) {
+            const plain = asPlainRow(turnRaw);
+            const sessionId = reqStr(plain, "session_id");
+            const syncedAt = optStr(plain, "ended_at") ?? nowIso();
+            this.#enqueueSessionByIdInTx(sessionId, syncedAt);
+            this.#enqueueTurnByIdInTx(turnId, syncedAt);
+          }
+        }
       });
+      this.#pendingDeferredSettlements.clear();
       this.#pendingDeferredGaps.length = 0;
       this.#deferredGapTurnIds.clear();
+      this.#deferredOutboxTurnIds.clear();
     } catch (error) {
       if (!isDiskFullError(error)) {
         throw error;
@@ -1242,6 +1376,7 @@ export class StarStorage {
 
   #projectTurn(rawRow: SqlRow): Turn {
     const row = asPlainRow(rawRow);
+    const turnId = reqStr(row, "turn_id");
     const requestedEffort = optStr(row, "requested_effort");
     const observedTarget = this.#projectObservedTarget(row);
     const promptText = this.#readBlobText(optStr(row, "prompt_blob_hash"));
@@ -1251,27 +1386,41 @@ export class StarStorage {
       turnErrorSchema,
     );
     const endedAt = optStr(row, "ended_at");
+    const deferred = this.#pendingDeferredSettlements.get(turnId);
+    const mergedObserved =
+      deferred?.input.observedTarget !== undefined
+        ? {
+            ...observedTarget,
+            ...deferred.input.observedTarget,
+          }
+        : observedTarget;
+    const effectiveError = deferred?.input.error ?? error;
+    const effectiveEndedAt = deferred?.endedAt ?? endedAt;
 
     return {
-      turnId: reqStr(row, "turn_id"),
+      turnId,
       sessionId: reqStr(row, "session_id"),
       turnSeq: reqNum(row, "turn_seq"),
-      status: parseTurnStatus(reqStr(row, "status")),
+      status: deferred?.input.status ?? parseTurnStatus(reqStr(row, "status")),
       requestedTarget: {
         harness: reqStr(row, "requested_harness"),
         model: reqStr(row, "requested_model"),
         ...(requestedEffort !== undefined ? { effort: requestedEffort } : {}),
       },
       effortSelection: parseEffortSelection(reqStr(row, "effort_selection")),
-      ...(observedTarget !== undefined ? { observedTarget } : {}),
+      ...(mergedObserved !== undefined
+        ? { observedTarget: mergedObserved }
+        : {}),
       ...(promptText !== undefined ? { promptText } : {}),
-      ...(resultText !== undefined ? { resultText } : {}),
-      ...(error !== undefined ? { error } : {}),
+      ...(deferred === undefined && resultText !== undefined
+        ? { resultText }
+        : {}),
+      ...(effectiveError !== undefined ? { error: effectiveError } : {}),
       hasTranscriptGap:
         reqBool(row, "has_transcript_gap") ||
-        this.#deferredGapTurnIds.has(reqStr(row, "turn_id")),
+        this.#deferredGapTurnIds.has(turnId),
       startedAt: reqStr(row, "started_at"),
-      ...(endedAt !== undefined ? { endedAt } : {}),
+      ...(effectiveEndedAt !== undefined ? { endedAt: effectiveEndedAt } : {}),
     };
   }
 
@@ -1288,12 +1437,17 @@ export class StarStorage {
       latestTurnRow !== undefined ? asPlainRow(latestTurnRow) : undefined;
     const latestTurnId =
       latestPlain !== undefined ? optStr(latestPlain, "turn_id") : undefined;
+    const deferredLatest =
+      latestTurnId !== undefined
+        ? this.#pendingDeferredSettlements.get(latestTurnId)
+        : undefined;
     const latestTurnStatusRaw =
       latestPlain !== undefined ? optStr(latestPlain, "status") : undefined;
     const latestTurnStatus =
-      latestTurnStatusRaw !== undefined
+      deferredLatest?.input.status ??
+      (latestTurnStatusRaw !== undefined
         ? parseTurnStatus(latestTurnStatusRaw)
-        : undefined;
+        : undefined);
 
     const countRow = asPlainRow(
       this.#db
@@ -1369,12 +1523,16 @@ export class StarStorage {
     readonly toolName?: string;
     readonly errorCode?: string;
   }): MilestoneEvent {
+    const sessionUpdatedAt = this.#nextSessionUpdatedAtInTx(
+      options.sessionId,
+      options.observedAt,
+    );
     const seqUpdate = asPlainRow(
       this.#db
         .prepare(
           "UPDATE sessions SET milestone_seq_counter = milestone_seq_counter + 1, updated_at = ? WHERE session_id = ? RETURNING milestone_seq_counter",
         )
-        .get(options.observedAt, options.sessionId),
+        .get(sessionUpdatedAt, options.sessionId),
     );
     const sequence = reqNum(seqUpdate, "milestone_seq_counter");
     const milestoneId = makeId("mil");
@@ -1472,12 +1630,16 @@ export class StarStorage {
     readonly nativePayload?: unknown;
     readonly extraFields?: Readonly<Record<string, unknown>>;
   }): string {
+    const sessionUpdatedAt = this.#nextSessionUpdatedAtInTx(
+      options.sessionId,
+      options.observedAt,
+    );
     const seqRow = asPlainRow(
       this.#db
         .prepare(
           "UPDATE sessions SET transcript_seq_counter = transcript_seq_counter + 1, updated_at = ? WHERE session_id = ? RETURNING transcript_seq_counter",
         )
-        .get(options.observedAt, options.sessionId),
+        .get(sessionUpdatedAt, options.sessionId),
     );
     const sequence = reqNum(seqRow, "transcript_seq_counter");
     const entryId = makeId("ent");
@@ -1800,6 +1962,7 @@ export class StarStorage {
     readonly archiveHubUrl?: string;
     readonly turnSeqCounter: number;
     readonly timestamp: string;
+    readonly enqueueOutbox?: boolean;
   }): void {
     this.#db
       .prepare(
@@ -1840,7 +2003,9 @@ export class StarStorage {
         options.timestamp,
         options.timestamp,
       );
-    this.#enqueueSessionByIdInTx(options.sessionId, options.timestamp);
+    if (options.enqueueOutbox !== false) {
+      this.#enqueueSessionByIdInTx(options.sessionId, options.timestamp);
+    }
   }
 
   #insertAcceptedTurnInTx(options: {
@@ -1896,9 +2061,6 @@ export class StarStorage {
         );
     }
 
-    this.#enqueueSessionByIdInTx(options.sessionId, options.timestamp);
-    this.#enqueueTurnByIdInTx(options.turnId, options.timestamp);
-
     this.#insertTranscriptEntryRowInTx({
       sessionId: options.sessionId,
       turnId: options.turnId,
@@ -1921,6 +2083,9 @@ export class StarStorage {
       summary: `Turn ${String(options.turnSeq)} accepted (${String(promptBytes.byteLength)} prompt bytes)`,
       byteLength: promptBytes.byteLength,
     });
+
+    this.#enqueueSessionByIdInTx(options.sessionId, options.timestamp);
+    this.#enqueueTurnByIdInTx(options.turnId, options.timestamp);
   }
 
   /**
@@ -2040,17 +2205,12 @@ export class StarStorage {
         return { kind: "closed", lifecycle: session.lifecycle };
       }
 
-      const activeTurnRaw = this.#db
-        .prepare(
-          "SELECT turn_id, status FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') LIMIT 1",
-        )
-        .get(input.sessionId);
-      if (activeTurnRaw !== undefined) {
-        const activePlain = asPlainRow(activeTurnRaw);
+      const activeTurn = this.getActiveTurnForSession(input.sessionId);
+      if (activeTurn !== undefined) {
         return {
           kind: "active_turn",
-          turnId: reqStr(activePlain, "turn_id"),
-          status: parseTurnStatus(reqStr(activePlain, "status")),
+          turnId: activeTurn.turnId,
+          status: activeTurn.status,
         };
       }
 
@@ -2073,6 +2233,10 @@ export class StarStorage {
       }
 
       const timestamp = nowIso();
+      const sessionUpdatedAt = this.#nextSessionUpdatedAtInTx(
+        input.sessionId,
+        timestamp,
+      );
       const nextTurnSeq = turnSeqCounter + 1;
       const turnId = makeId("trn");
 
@@ -2080,7 +2244,7 @@ export class StarStorage {
         .prepare(
           "UPDATE sessions SET turn_seq_counter = ?, updated_at = ? WHERE session_id = ?",
         )
-        .run(nextTurnSeq, timestamp, input.sessionId);
+        .run(nextTurnSeq, sessionUpdatedAt, input.sessionId);
 
       this.#insertAcceptedTurnInTx({
         turnId,
@@ -2105,8 +2269,6 @@ export class StarStorage {
       const turnRow = asPlainRow(
         this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
       );
-      this.#enqueueSessionByIdInTx(input.sessionId, timestamp);
-      this.#enqueueTurnByIdInTx(turnId, timestamp);
       return {
         kind: "accepted",
         session: this.#projectSession(updatedSessionRow),
@@ -2168,6 +2330,7 @@ export class StarStorage {
           : {}),
         turnSeqCounter: 1,
         timestamp,
+        enqueueOutbox: false,
       });
 
       this.#insertMilestoneInTx({
@@ -2254,6 +2417,10 @@ export class StarStorage {
         return;
       }
 
+      const sessionUpdatedAt = this.#nextSessionUpdatedAtInTx(
+        sessionId,
+        updatedAt,
+      );
       this.#db
         .prepare(
           `UPDATE sessions SET
@@ -2271,10 +2438,10 @@ export class StarStorage {
           observedTarget.model ?? null,
           observedTarget.effort ?? null,
           observedTarget.nativeSessionId ?? null,
-          updatedAt,
+          sessionUpdatedAt,
           sessionId,
         );
-      this.#enqueueSessionByIdInTx(sessionId, updatedAt);
+      this.#enqueueSessionByIdInTx(sessionId, sessionUpdatedAt);
       this.#enqueueTurnByIdInTx(turnId, updatedAt);
     });
   }
@@ -2375,10 +2542,9 @@ export class StarStorage {
           const relativeExportPath =
             input.attachment.relativeExportPath ??
             (input.attachment.delivery === "inline_bytes"
-              ? buildRelativeExportPath(
+              ? buildSafeAttachmentExportPath(
                   attachmentId,
                   input.attachment.originalName,
-                  input.attachment.mediaType,
                 )
               : undefined);
           this.#db
@@ -2885,160 +3051,370 @@ export class StarStorage {
     readonly changed: boolean;
     readonly milestone?: MilestoneEvent;
   } {
-    return this.#inImmediateTransaction(() => {
-      const raw = this.#db
-        .prepare("SELECT * FROM turns WHERE turn_id = ?")
-        .get(input.turnId);
-      if (raw === undefined) {
-        throw new Error(`Unknown turn: ${input.turnId}`);
-      }
-      const existing = asPlainRow(raw);
-      const sessionId = reqStr(existing, "session_id");
-      const currentStatus = parseTurnStatus(reqStr(existing, "status"));
+    const rawPrecheck = this.#db
+      .prepare("SELECT * FROM turns WHERE turn_id = ?")
+      .get(input.turnId);
+    if (rawPrecheck === undefined) {
+      throw new Error(`Unknown turn: ${input.turnId}`);
+    }
+    const existingPrecheck = asPlainRow(rawPrecheck);
+    const precheckSessionId = reqStr(existingPrecheck, "session_id");
+    const precheckStatus = parseTurnStatus(reqStr(existingPrecheck, "status"));
+    if (
+      isTerminalTurnStatus(precheckStatus) ||
+      this.#pendingDeferredSettlements.has(input.turnId)
+    ) {
+      const sessionRow = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(precheckSessionId),
+      );
+      return {
+        turn: this.#projectTurn(existingPrecheck),
+        session: this.#projectSession(sessionRow),
+        changed: false,
+      };
+    }
 
-      if (
-        currentStatus === "completed" ||
-        currentStatus === "interrupted" ||
-        currentStatus === "failed" ||
-        currentStatus === "lost"
-      ) {
-        const sessionRow = asPlainRow(
+    const endedAt = nowIso();
+    const initialHasGap =
+      input.hasTranscriptGap === true ||
+      this.#deferredGapTurnIds.has(input.turnId);
+    const resultBytes =
+      input.resultText !== undefined
+        ? Buffer.byteLength(input.resultText, "utf8")
+        : 0;
+
+    try {
+      return this.#inImmediateTransaction(() => {
+        const raw = this.#db
+          .prepare("SELECT * FROM turns WHERE turn_id = ?")
+          .get(input.turnId);
+        if (raw === undefined) {
+          throw new Error(`Unknown turn: ${input.turnId}`);
+        }
+        const existing = asPlainRow(raw);
+        const sessionId = reqStr(existing, "session_id");
+        const currentStatus = parseTurnStatus(reqStr(existing, "status"));
+
+        if (isTerminalTurnStatus(currentStatus)) {
+          const sessionRow = asPlainRow(
+            this.#db
+              .prepare("SELECT * FROM sessions WHERE session_id = ?")
+              .get(sessionId),
+          );
+          return {
+            turn: this.#projectTurn(existing),
+            session: this.#projectSession(sessionRow),
+            changed: false,
+          };
+        }
+
+        let resultBlobHash: string | undefined;
+        let capacityGapDetected = false;
+        if (input.resultText !== undefined) {
+          if (
+            resultBytes > 0 &&
+            this.#checkAvailableDiskBytes(resultBytes).capacityBlocked
+          ) {
+            capacityGapDetected = true;
+            this.#insertTranscriptEntryRowInTx({
+              sessionId,
+              turnId: input.turnId,
+              observedAt: endedAt,
+              source: "star",
+              kind: "gap",
+              role: "gap",
+              byteLength: 0,
+              completeness: "missing_gap",
+              omittedBytes: resultBytes,
+              summary:
+                "Turn final result text omitted due to insufficient storage capacity.",
+            });
+          } else {
+            resultBlobHash = this.#insertBlobIfMissing(
+              Buffer.from(input.resultText, "utf8"),
+              "utf8",
+            );
+          }
+        }
+
+        const effectiveHasGap = initialHasGap || capacityGapDetected;
+        this.#db
+          .prepare(
+            `UPDATE turns SET
+              status = ?,
+              observed_harness_version = COALESCE(?, observed_harness_version),
+              observed_provider = COALESCE(?, observed_provider),
+              observed_model = COALESCE(?, observed_model),
+              observed_effort = COALESCE(?, observed_effort),
+              observed_native_session_id = COALESCE(?, observed_native_session_id),
+              result_blob_hash = COALESCE(?, result_blob_hash),
+              error_json = COALESCE(?, error_json),
+              has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
+              ended_at = ?
+             WHERE turn_id = ?`,
+          )
+          .run(
+            input.status,
+            input.observedTarget?.harnessVersion ?? null,
+            input.observedTarget?.provider ?? null,
+            input.observedTarget?.model ?? null,
+            input.observedTarget?.effort ?? null,
+            input.observedTarget?.nativeSessionId ?? null,
+            resultBlobHash ?? null,
+            input.error !== undefined ? JSON.stringify(input.error) : null,
+            effectiveHasGap ? 1 : 0,
+            endedAt,
+            input.turnId,
+          );
+
+        const recoverable =
+          input.nativeContextRecoverable === undefined
+            ? undefined
+            : input.nativeContextRecoverable
+              ? 1
+              : 0;
+        const sessionUpdatedAt = this.#nextSessionUpdatedAtInTx(
+          sessionId,
+          endedAt,
+        );
+
+        this.#db
+          .prepare(
+            `UPDATE sessions SET
+              observed_harness_version = COALESCE(?, observed_harness_version),
+              observed_provider = COALESCE(?, observed_provider),
+              observed_model = COALESCE(?, observed_model),
+              observed_effort = COALESCE(?, observed_effort),
+              observed_native_session_id = COALESCE(?, observed_native_session_id),
+              native_context_recoverable = COALESCE(?, native_context_recoverable),
+              updated_at = ?
+             WHERE session_id = ?`,
+          )
+          .run(
+            input.observedTarget?.harnessVersion ?? null,
+            input.observedTarget?.provider ?? null,
+            input.observedTarget?.model ?? null,
+            input.observedTarget?.effort ?? null,
+            input.observedTarget?.nativeSessionId ?? null,
+            recoverable ?? null,
+            sessionUpdatedAt,
+            sessionId,
+          );
+
+        const milestone = this.#insertMilestoneInTx({
+          sessionId,
+          turnId: input.turnId,
+          kind: "turn.status_changed",
+          observedAt: endedAt,
+          turnStatus: input.status,
+          completeness: effectiveHasGap ? "missing_gap" : "complete",
+          ...(input.error !== undefined ? { errorCode: input.error.code } : {}),
+          summary:
+            input.error !== undefined
+              ? `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}: ${input.error.message}`
+              : `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}`,
+        });
+
+        const updatedTurn = asPlainRow(
+          this.#db
+            .prepare("SELECT * FROM turns WHERE turn_id = ?")
+            .get(input.turnId),
+        );
+        const updatedSession = asPlainRow(
           this.#db
             .prepare("SELECT * FROM sessions WHERE session_id = ?")
             .get(sessionId),
         );
+        this.#enqueueSessionByIdInTx(sessionId, endedAt);
+        this.#enqueueTurnByIdInTx(input.turnId, endedAt);
         return {
-          turn: this.#projectTurn(existing),
+          turn: this.#projectTurn(updatedTurn),
+          session: this.#projectSession(updatedSession),
+          changed: true,
+          milestone,
+        };
+      });
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+
+      if (resultBytes > 0) {
+        this.#pendingDeferredGaps.push({
+          sessionId: precheckSessionId,
+          turnId: input.turnId,
+          observedAt: endedAt,
+          omittedBytes: resultBytes,
+          summary: "Turn final result text omitted after disk write failure.",
+        });
+        this.#deferredGapTurnIds.add(input.turnId);
+      } else if (!this.#deferredGapTurnIds.has(input.turnId)) {
+        this.#pendingDeferredGaps.push({
+          sessionId: precheckSessionId,
+          turnId: input.turnId,
+          observedAt: endedAt,
+          summary:
+            "Turn settlement artifacts omitted after disk write failure.",
+        });
+        this.#deferredGapTurnIds.add(input.turnId);
+      }
+
+      try {
+        return this.#inImmediateTransaction(() => {
+          const existing = asPlainRow(
+            this.#db
+              .prepare("SELECT * FROM turns WHERE turn_id = ?")
+              .get(input.turnId),
+          );
+          const sessionId = reqStr(existing, "session_id");
+          const recoverable =
+            input.nativeContextRecoverable === undefined
+              ? undefined
+              : input.nativeContextRecoverable
+                ? 1
+                : 0;
+          const sessionUpdatedAt = this.#nextSessionUpdatedAtInTx(
+            sessionId,
+            endedAt,
+          );
+
+          this.#db
+            .prepare(
+              `UPDATE turns SET
+                status = ?,
+                observed_harness_version = COALESCE(?, observed_harness_version),
+                observed_provider = COALESCE(?, observed_provider),
+                observed_model = COALESCE(?, observed_model),
+                observed_effort = COALESCE(?, observed_effort),
+                observed_native_session_id = COALESCE(?, observed_native_session_id),
+                error_json = COALESCE(?, error_json),
+                has_transcript_gap = 1,
+                ended_at = ?
+               WHERE turn_id = ?`,
+            )
+            .run(
+              input.status,
+              input.observedTarget?.harnessVersion ?? null,
+              input.observedTarget?.provider ?? null,
+              input.observedTarget?.model ?? null,
+              input.observedTarget?.effort ?? null,
+              input.observedTarget?.nativeSessionId ?? null,
+              input.error !== undefined ? JSON.stringify(input.error) : null,
+              endedAt,
+              input.turnId,
+            );
+
+          this.#db
+            .prepare(
+              `UPDATE sessions SET
+                observed_harness_version = COALESCE(?, observed_harness_version),
+                observed_provider = COALESCE(?, observed_provider),
+                observed_model = COALESCE(?, observed_model),
+                observed_effort = COALESCE(?, observed_effort),
+                observed_native_session_id = COALESCE(?, observed_native_session_id),
+                native_context_recoverable = COALESCE(?, native_context_recoverable),
+                updated_at = ?
+               WHERE session_id = ?`,
+            )
+            .run(
+              input.observedTarget?.harnessVersion ?? null,
+              input.observedTarget?.provider ?? null,
+              input.observedTarget?.model ?? null,
+              input.observedTarget?.effort ?? null,
+              input.observedTarget?.nativeSessionId ?? null,
+              recoverable ?? null,
+              sessionUpdatedAt,
+              sessionId,
+            );
+
+          let milestone: MilestoneEvent | undefined;
+          this.#db.exec("SAVEPOINT sp_settle_milestone");
+          try {
+            milestone = this.#insertMilestoneInTx({
+              sessionId,
+              turnId: input.turnId,
+              kind: "turn.status_changed",
+              observedAt: endedAt,
+              turnStatus: input.status,
+              completeness: "missing_gap",
+              ...(input.error !== undefined
+                ? { errorCode: input.error.code }
+                : {}),
+              summary:
+                input.error !== undefined
+                  ? `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}: ${input.error.message}`
+                  : `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}`,
+            });
+            this.#db.exec("RELEASE sp_settle_milestone");
+          } catch (milestoneErr) {
+            if (!isDiskFullError(milestoneErr) || !this.#db.isTransaction) {
+              throw milestoneErr;
+            }
+            this.#db.exec("ROLLBACK TO sp_settle_milestone");
+            this.#db.exec("RELEASE sp_settle_milestone");
+          }
+
+          this.#db.exec("SAVEPOINT sp_settle_outbox");
+          try {
+            this.#enqueueSessionByIdInTx(sessionId, endedAt);
+            this.#enqueueTurnByIdInTx(input.turnId, endedAt);
+            this.#db.exec("RELEASE sp_settle_outbox");
+          } catch (outboxErr) {
+            if (!isDiskFullError(outboxErr) || !this.#db.isTransaction) {
+              throw outboxErr;
+            }
+            this.#db.exec("ROLLBACK TO sp_settle_outbox");
+            this.#db.exec("RELEASE sp_settle_outbox");
+            this.#deferredOutboxTurnIds.add(input.turnId);
+          }
+
+          const updatedTurn = asPlainRow(
+            this.#db
+              .prepare("SELECT * FROM turns WHERE turn_id = ?")
+              .get(input.turnId),
+          );
+          const updatedSession = asPlainRow(
+            this.#db
+              .prepare("SELECT * FROM sessions WHERE session_id = ?")
+              .get(sessionId),
+          );
+          return {
+            turn: this.#projectTurn(updatedTurn),
+            session: this.#projectSession(updatedSession),
+            changed: true,
+            ...(milestone !== undefined ? { milestone } : {}),
+          };
+        });
+      } catch (fallbackError) {
+        if (!isDiskFullError(fallbackError)) {
+          throw fallbackError;
+        }
+        this.#pendingDeferredSettlements.set(input.turnId, {
+          input: { ...input, hasTranscriptGap: true },
+          endedAt,
+        });
+        this.#deferredGapTurnIds.add(input.turnId);
+        this.#deferredOutboxTurnIds.add(input.turnId);
+
+        const turnRow = asPlainRow(
+          this.#db
+            .prepare("SELECT * FROM turns WHERE turn_id = ?")
+            .get(input.turnId),
+        );
+        const sessionRow = asPlainRow(
+          this.#db
+            .prepare("SELECT * FROM sessions WHERE session_id = ?")
+            .get(precheckSessionId),
+        );
+        return {
+          turn: this.#projectTurn(turnRow),
           session: this.#projectSession(sessionRow),
-          changed: false,
+          changed: true,
         };
       }
-
-      const endedAt = nowIso();
-      let resultBlobHash: string | undefined;
-      let capacityGapDetected = false;
-      const resultBytes =
-        input.resultText !== undefined
-          ? Buffer.byteLength(input.resultText, "utf8")
-          : 0;
-      if (input.resultText !== undefined) {
-        if (
-          resultBytes > 0 &&
-          this.#checkAvailableDiskBytes(resultBytes).capacityBlocked
-        ) {
-          capacityGapDetected = true;
-          this.#insertTranscriptEntryRowInTx({
-            sessionId,
-            turnId: input.turnId,
-            observedAt: endedAt,
-            source: "star",
-            kind: "gap",
-            role: "gap",
-            byteLength: 0,
-            completeness: "missing_gap",
-            omittedBytes: resultBytes,
-            summary:
-              "Turn final result text omitted due to insufficient storage capacity.",
-          });
-        } else {
-          resultBlobHash = this.#insertBlobIfMissing(
-            Buffer.from(input.resultText, "utf8"),
-            "utf8",
-          );
-        }
-      }
-
-      this.#db
-        .prepare(
-          `UPDATE turns SET
-            status = ?,
-            observed_harness_version = COALESCE(?, observed_harness_version),
-            observed_provider = COALESCE(?, observed_provider),
-            observed_model = COALESCE(?, observed_model),
-            observed_effort = COALESCE(?, observed_effort),
-            observed_native_session_id = COALESCE(?, observed_native_session_id),
-            result_blob_hash = COALESCE(?, result_blob_hash),
-            error_json = COALESCE(?, error_json),
-            has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
-            ended_at = ?
-           WHERE turn_id = ?`,
-        )
-        .run(
-          input.status,
-          input.observedTarget?.harnessVersion ?? null,
-          input.observedTarget?.provider ?? null,
-          input.observedTarget?.model ?? null,
-          input.observedTarget?.effort ?? null,
-          input.observedTarget?.nativeSessionId ?? null,
-          resultBlobHash ?? null,
-          input.error !== undefined ? JSON.stringify(input.error) : null,
-          input.hasTranscriptGap === true || capacityGapDetected ? 1 : 0,
-          endedAt,
-          input.turnId,
-        );
-
-      const recoverable =
-        input.nativeContextRecoverable === undefined
-          ? undefined
-          : input.nativeContextRecoverable
-            ? 1
-            : 0;
-
-      this.#db
-        .prepare(
-          `UPDATE sessions SET
-            observed_harness_version = COALESCE(?, observed_harness_version),
-            observed_provider = COALESCE(?, observed_provider),
-            observed_model = COALESCE(?, observed_model),
-            observed_effort = COALESCE(?, observed_effort),
-            observed_native_session_id = COALESCE(?, observed_native_session_id),
-            native_context_recoverable = COALESCE(?, native_context_recoverable),
-            updated_at = ?
-           WHERE session_id = ?`,
-        )
-        .run(
-          input.observedTarget?.harnessVersion ?? null,
-          input.observedTarget?.provider ?? null,
-          input.observedTarget?.model ?? null,
-          input.observedTarget?.effort ?? null,
-          input.observedTarget?.nativeSessionId ?? null,
-          recoverable ?? null,
-          endedAt,
-          sessionId,
-        );
-
-      const milestone = this.#insertMilestoneInTx({
-        sessionId,
-        turnId: input.turnId,
-        kind: "turn.status_changed",
-        observedAt: endedAt,
-        turnStatus: input.status,
-        ...(input.error !== undefined ? { errorCode: input.error.code } : {}),
-        summary:
-          input.error !== undefined
-            ? `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}: ${input.error.message}`
-            : `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}`,
-      });
-
-      const updatedTurn = asPlainRow(
-        this.#db
-          .prepare("SELECT * FROM turns WHERE turn_id = ?")
-          .get(input.turnId),
-      );
-      const updatedSession = asPlainRow(
-        this.#db
-          .prepare("SELECT * FROM sessions WHERE session_id = ?")
-          .get(sessionId),
-      );
-      this.#enqueueSessionByIdInTx(sessionId, endedAt);
-      this.#enqueueTurnByIdInTx(input.turnId, endedAt);
-      return {
-        turn: this.#projectTurn(updatedTurn),
-        session: this.#projectSession(updatedSession),
-        changed: true,
-        milestone,
-      };
-    });
+    }
   }
 
   /**
@@ -3126,13 +3502,17 @@ export class StarStorage {
               )
               .get(turnSeq, sessionId),
           );
+          const sessionUpdatedAtAfterLost = this.#nextSessionUpdatedAtInTx(
+            sessionId,
+            observedAt,
+          );
           this.#db
             .prepare(
               "UPDATE sessions SET native_context_recoverable = ?, updated_at = ? WHERE session_id = ?",
             )
             .run(
               reqNum(recoverableAfterLostRow, "keep_recoverable"),
-              observedAt,
+              sessionUpdatedAtAfterLost,
               sessionId,
             );
 
@@ -3213,26 +3593,25 @@ export class StarStorage {
         };
       }
 
-      const activeTurnRaw = this.#db
-        .prepare(
-          "SELECT turn_id, status FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') LIMIT 1",
-        )
-        .get(sessionId);
-      if (activeTurnRaw !== undefined) {
-        const activePlain = asPlainRow(activeTurnRaw);
+      const activeTurn = this.getActiveTurnForSession(sessionId);
+      if (activeTurn !== undefined) {
         return {
           kind: "active_turn",
-          turnId: reqStr(activePlain, "turn_id"),
-          status: parseTurnStatus(reqStr(activePlain, "status")),
+          turnId: activeTurn.turnId,
+          status: activeTurn.status,
         };
       }
 
       const closedAt = nowIso();
+      const closedUpdatedAt = this.#nextSessionUpdatedAtInTx(
+        sessionId,
+        closedAt,
+      );
       this.#db
         .prepare(
           "UPDATE sessions SET lifecycle = 'closed', closed_at = ?, updated_at = ? WHERE session_id = ?",
         )
-        .run(closedAt, closedAt, sessionId);
+        .run(closedAt, closedUpdatedAt, sessionId);
 
       const milestone = this.#insertMilestoneInTx({
         sessionId,
@@ -3279,6 +3658,10 @@ export class StarStorage {
 
         const nextKeepWorktree =
           existing.workspace.keepWorktree || input.keepWorktree;
+        const closedUpdatedAt = this.#nextSessionUpdatedAtInTx(
+          input.sessionId,
+          observedAt,
+        );
         this.#db
           .prepare(
             `UPDATE sessions SET
@@ -3296,7 +3679,7 @@ export class StarStorage {
             nextKeepWorktree ? 1 : 0,
             input.worktreeRetained ? 1 : 0,
             input.preservedGitRef ?? null,
-            observedAt,
+            closedUpdatedAt,
             input.sessionId,
           );
         const refreshed = asPlainRow(
@@ -3353,18 +3736,17 @@ export class StarStorage {
         }
       }
 
-      const activeTurnRaw = this.#db
-        .prepare(
-          "SELECT turn_id, status FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') LIMIT 1",
-        )
-        .get(input.sessionId);
-      if (activeTurnRaw !== undefined) {
-        const active = asPlainRow(activeTurnRaw);
+      const activeTurnFinal = this.getActiveTurnForSession(input.sessionId);
+      if (activeTurnFinal !== undefined) {
         throw new Error(
-          `Cannot finalize close for session ${input.sessionId} while turn ${reqStr(active, "turn_id")} is ${reqStr(active, "status")}`,
+          `Cannot finalize close for session ${input.sessionId} while turn ${activeTurnFinal.turnId} is ${activeTurnFinal.status}`,
         );
       }
 
+      const finalSessionUpdatedAt = this.#nextSessionUpdatedAtInTx(
+        input.sessionId,
+        observedAt,
+      );
       this.#db
         .prepare(
           `UPDATE sessions SET
@@ -3386,7 +3768,7 @@ export class StarStorage {
           input.worktreeRetained ? 1 : 0,
           input.preservedGitRef ?? null,
           observedAt,
-          observedAt,
+          finalSessionUpdatedAt,
           input.sessionId,
         );
 
@@ -3423,7 +3805,11 @@ export class StarStorage {
         "SELECT * FROM turns WHERE session_id = ? AND status IN ('running', 'stopping', 'unknown') ORDER BY turn_seq DESC LIMIT 1",
       )
       .get(sessionId);
-    return raw === undefined ? undefined : this.#projectTurn(asPlainRow(raw));
+    if (raw === undefined) {
+      return undefined;
+    }
+    const turn = this.#projectTurn(asPlainRow(raw));
+    return isTerminalTurnStatus(turn.status) ? undefined : turn;
   }
 
   getLatestTurnForSession(sessionId: string): Turn | undefined {
@@ -3513,7 +3899,7 @@ export class StarStorage {
         return this.#projectSession(existing);
       }
 
-      const updatedAt = nowIso();
+      const updatedAt = this.#nextSessionUpdatedAtInTx(sessionId, nowIso());
       this.#db
         .prepare(
           `UPDATE sessions SET
@@ -3628,6 +4014,7 @@ export class StarStorage {
         readonly transcriptGapsCount: number;
       }
     | undefined {
+    this.flushDeferredGapsIfSpaceAvailable();
     const session = this.getSession(sessionId);
     if (session === undefined) {
       return undefined;
@@ -3675,6 +4062,7 @@ export class StarStorage {
         readonly transcriptEntries: readonly TranscriptEntryIndex[];
       }
     | undefined {
+    this.flushDeferredGapsIfSpaceAvailable();
     const turn = this.getTurn(turnId);
     if (turn === undefined) {
       return undefined;
@@ -3742,6 +4130,7 @@ export class StarStorage {
     readonly totalBlobBytes: number;
     readonly toolCalls: readonly ToolCall[];
   } {
+    this.flushDeferredGapsIfSpaceAvailable();
     const entriesRaw =
       turnId !== undefined
         ? this.#db
@@ -3882,6 +4271,39 @@ export class StarStorage {
       });
   }
 
+  #projectQuotaSnapshotRow(row: SqlRow): QuotaSnapshot {
+    const authError = optStr(row, "auth_error");
+    const rateLimitError = optStr(row, "rate_limit_error");
+    const windows =
+      parseJsonWithSchema(
+        optStr(row, "windows_json"),
+        z.array(quotaWindowSchema),
+      ) ?? [];
+    return {
+      snapshotId: reqStr(row, "snapshot_id"),
+      nodeId: reqStr(row, "node_id"),
+      harness: reqStr(row, "harness"),
+      observedAt: reqStr(row, "observed_at"),
+      ...(authError !== undefined ? { authError } : {}),
+      ...(rateLimitError !== undefined ? { rateLimitError } : {}),
+      windows,
+    };
+  }
+
+  getLatestQuotaSnapshotForHarness(harness: string): QuotaSnapshot | undefined {
+    const raw = this.#db
+      .prepare(
+        `SELECT * FROM quota_snapshots
+         WHERE harness = ?
+         ORDER BY observed_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(harness);
+    return raw === undefined
+      ? undefined
+      : this.#projectQuotaSnapshotRow(asPlainRow(raw));
+  }
+
   getLatestQuotaSnapshots(): readonly QuotaSnapshot[] {
     const rows = this.#db
       .prepare(
@@ -3897,22 +4319,7 @@ export class StarStorage {
       if (latestByHarness.has(harness)) {
         continue;
       }
-      const authError = optStr(row, "auth_error");
-      const rateLimitError = optStr(row, "rate_limit_error");
-      const windows =
-        parseJsonWithSchema(
-          optStr(row, "windows_json"),
-          z.array(quotaWindowSchema),
-        ) ?? [];
-      latestByHarness.set(harness, {
-        snapshotId: reqStr(row, "snapshot_id"),
-        nodeId: reqStr(row, "node_id"),
-        harness,
-        observedAt: reqStr(row, "observed_at"),
-        ...(authError !== undefined ? { authError } : {}),
-        ...(rateLimitError !== undefined ? { rateLimitError } : {}),
-        windows,
-      });
+      latestByHarness.set(harness, this.#projectQuotaSnapshotRow(row));
     }
     return [...latestByHarness.values()];
   }
@@ -4029,40 +4436,66 @@ export class StarStorage {
     readonly diagnostics?: HubIngestBatchRequest["diagnostics"];
     readonly extraQuotaSnapshots?: readonly QuotaSnapshot[];
   }): OutboxBatchPayload | undefined {
-    const maxItems = options.maxItems ?? 200;
+    const maxItems = Math.max(1, options.maxItems ?? 200);
     const maxBlobBytes = options.maxBlobBytes ?? 4 * 1024 * 1024;
-    const rows = this.#db
-      .prepare(
-        `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
-         FROM outbox
-         WHERE target_hub_url = ? AND conflict_error IS NULL
-         ORDER BY outbox_seq ASC
-         LIMIT ?`,
-      )
-      .all(options.targetHubUrl, maxItems + 64)
-      .map((raw): OutboxQueuedEntry => {
-        const plain = asPlainRow(raw);
-        const sessionId = optStr(plain, "session_id");
-        return {
-          outboxSeq: reqNum(plain, "outbox_seq"),
-          targetHubUrl: reqStr(plain, "target_hub_url"),
-          ...(sessionId !== undefined ? { sessionId } : {}),
-          factKind: reqStr(plain, "fact_kind") as HubIngestFactKind,
-          factId: reqStr(plain, "fact_id"),
-          factHash: reqStr(plain, "fact_hash"),
-          payloadJson: reqStr(plain, "payload_json"),
-          createdAt: reqStr(plain, "created_at"),
-        };
-      });
+    const hasAnyOutboxRow =
+      this.#db
+        .prepare(
+          "SELECT 1 FROM outbox WHERE target_hub_url = ? AND conflict_error IS NULL LIMIT 1",
+        )
+        .get(options.targetHubUrl) !== undefined;
 
     if (
-      rows.length === 0 &&
+      !hasAnyOutboxRow &&
       options.catalog === undefined &&
       options.diagnostics === undefined &&
       (options.extraQuotaSnapshots?.length ?? 0) === 0
     ) {
       return undefined;
     }
+
+    const parseOutboxRow = (raw: unknown): OutboxQueuedEntry => {
+      const plain = asPlainRow(raw);
+      const sessionId = optStr(plain, "session_id");
+      return {
+        outboxSeq: reqNum(plain, "outbox_seq"),
+        targetHubUrl: reqStr(plain, "target_hub_url"),
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        factKind: reqStr(plain, "fact_kind") as HubIngestFactKind,
+        factId: reqStr(plain, "fact_id"),
+        factHash: reqStr(plain, "fact_hash"),
+        payloadJson: reqStr(plain, "payload_json"),
+        createdAt: reqStr(plain, "created_at"),
+      };
+    };
+
+    const selectPageStmt = this.#db.prepare(
+      `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
+       FROM outbox
+       WHERE target_hub_url = ? AND conflict_error IS NULL AND outbox_seq > ?
+       ORDER BY outbox_seq ASC
+       LIMIT ?`,
+    );
+    const findPendingBlobStmt = this.#db.prepare(
+      `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
+       FROM outbox
+       WHERE target_hub_url = ? AND fact_kind = 'blob' AND fact_id = ? AND conflict_error IS NULL
+       ORDER BY outbox_seq ASC
+       LIMIT 1`,
+    );
+    const findPendingAttachmentStmt = this.#db.prepare(
+      `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
+       FROM outbox
+       WHERE target_hub_url = ? AND fact_kind = 'attachment' AND fact_id = ? AND conflict_error IS NULL
+       ORDER BY outbox_seq ASC
+       LIMIT 1`,
+    );
+    const isAckedBlobStmt = this.#db.prepare(
+      "SELECT 1 FROM hub_acked_blobs WHERE target_hub_url = ? AND blob_hash = ?",
+    );
+    const markOutboxConflictStmt = this.#db.prepare(
+      "UPDATE outbox SET conflict_error = ? WHERE outbox_seq = ? AND conflict_error IS NULL",
+    );
 
     const blobs: HubIngestBlob[] = [];
     const attachments: HubIngestAttachment[] = [];
@@ -4078,11 +4511,13 @@ export class StarStorage {
 
     const sentRows: OutboxQueuedEntry[] = [];
     const sentSeqsByFactKey = new Map<string, number[]>();
+    const includedOutboxSeqs = new Set<number>();
     const includedBlobs = new Set<string>();
     const includedAttachments = new Set<string>();
     let accumulatedBlobBytes = 0;
 
     const recordSent = (row: OutboxQueuedEntry): void => {
+      includedOutboxSeqs.add(row.outboxSeq);
       sentRows.push(row);
       const key = makeOutboxFactKey(row.factKind, row.factId);
       const list = sentSeqsByFactKey.get(key) ?? [];
@@ -4090,170 +4525,251 @@ export class StarStorage {
       sentSeqsByFactKey.set(key, list);
     };
 
-    const hasPendingUnincludedBlob = (blobHash: string): boolean => {
-      if (includedBlobs.has(blobHash)) {
-        return false;
+    const includeBlobRow = (
+      blobRow: OutboxQueuedEntry,
+    ): "included" | "skipped_missing" | "stop_batch" => {
+      if (includedOutboxSeqs.has(blobRow.outboxSeq)) {
+        return "included";
       }
-      const acked = this.#db
-        .prepare(
-          "SELECT 1 FROM hub_acked_blobs WHERE target_hub_url = ? AND blob_hash = ?",
-        )
-        .get(options.targetHubUrl, blobHash);
-      if (acked !== undefined) {
-        return false;
+      const ref = outboxBlobRefSchema.parse(JSON.parse(blobRow.payloadJson));
+      if (includedBlobs.has(ref.blobHash)) {
+        includedOutboxSeqs.add(blobRow.outboxSeq);
+        return "included";
       }
-      return (
-        this.#db
-          .prepare(
-            "SELECT 1 FROM outbox WHERE target_hub_url = ? AND fact_kind = 'blob' AND fact_id = ? AND conflict_error IS NULL LIMIT 1",
-          )
-          .get(options.targetHubUrl, blobHash) !== undefined
-      );
-    };
-
-    const hasPendingUnincludedAttachment = (attachmentId: string): boolean => {
-      if (includedAttachments.has(attachmentId)) {
-        return false;
-      }
-      return (
-        this.#db
-          .prepare(
-            "SELECT 1 FROM outbox WHERE target_hub_url = ? AND fact_kind = 'attachment' AND fact_id = ? AND conflict_error IS NULL LIMIT 1",
-          )
-          .get(options.targetHubUrl, attachmentId) !== undefined
-      );
-    };
-
-    for (const row of rows) {
       if (sentRows.length >= maxItems) {
+        return "stop_batch";
+      }
+      if (
+        blobs.length > 0 &&
+        accumulatedBlobBytes + ref.byteLength > maxBlobBytes
+      ) {
+        return "stop_batch";
+      }
+      const bytes = this.#readBlobBytes(ref.blobHash);
+      if (bytes === undefined) {
+        // Unreadable/missing local blob bytes must not wedge the head of the queue.
+        markOutboxConflictStmt.run(
+          `Local blob bytes missing for '${ref.blobHash}'.`,
+          blobRow.outboxSeq,
+        );
+        includedOutboxSeqs.add(blobRow.outboxSeq);
+        return "skipped_missing";
+      }
+      if (
+        blobs.length > 0 &&
+        accumulatedBlobBytes + bytes.byteLength > maxBlobBytes
+      ) {
+        return "stop_batch";
+      }
+      blobs.push({
+        blobHash: ref.blobHash,
+        byteLength: bytes.byteLength,
+        encoding: "base64",
+        contentBase64:
+          bytes.byteLength === 0 ? "" : Buffer.from(bytes).toString("base64"),
+      });
+      includedBlobs.add(ref.blobHash);
+      accumulatedBlobBytes += bytes.byteLength;
+      recordSent(blobRow);
+      return "included";
+    };
+
+    // Pull pending dependency rows directly by fact key so an unconfirmed requeue
+    // with a higher AUTOINCREMENT outbox_seq can ship before its dependent entry.
+    const ensureBlobIncluded = (blobHash: string): boolean => {
+      if (includedBlobs.has(blobHash)) {
+        return true;
+      }
+      if (isAckedBlobStmt.get(options.targetHubUrl, blobHash) !== undefined) {
+        return true;
+      }
+      const rawBlobRow = findPendingBlobStmt.get(
+        options.targetHubUrl,
+        blobHash,
+      );
+      if (rawBlobRow === undefined) {
+        return true;
+      }
+      return includeBlobRow(parseOutboxRow(rawBlobRow)) !== "stop_batch";
+    };
+
+    const includeAttachmentRow = (
+      attRow: OutboxQueuedEntry,
+    ): "included" | "stop_batch" => {
+      if (includedOutboxSeqs.has(attRow.outboxSeq)) {
+        return "included";
+      }
+      const attachment = hubIngestAttachmentSchema.parse(
+        JSON.parse(attRow.payloadJson),
+      );
+      if (includedAttachments.has(attachment.attachmentId)) {
+        includedOutboxSeqs.add(attRow.outboxSeq);
+        return "included";
+      }
+      if (
+        attachment.delivery === "inline_bytes" &&
+        attachment.blobHash !== undefined &&
+        !ensureBlobIncluded(attachment.blobHash)
+      ) {
+        return "stop_batch";
+      }
+      if (sentRows.length >= maxItems) {
+        return "stop_batch";
+      }
+      attachments.push(attachment);
+      includedAttachments.add(attachment.attachmentId);
+      recordSent(attRow);
+      return "included";
+    };
+
+    const ensureAttachmentIncluded = (attachmentId: string): boolean => {
+      if (includedAttachments.has(attachmentId)) {
+        return true;
+      }
+      const rawAttRow = findPendingAttachmentStmt.get(
+        options.targetHubUrl,
+        attachmentId,
+      );
+      if (rawAttRow === undefined) {
+        return true;
+      }
+      return includeAttachmentRow(parseOutboxRow(rawAttRow)) !== "stop_batch";
+    };
+
+    const pageSize = maxItems + 64;
+    let cursorSeq = 0;
+    let stopBatch = false;
+
+    while (!stopBatch && sentRows.length < maxItems) {
+      const page = selectPageStmt
+        .all(options.targetHubUrl, cursorSeq, pageSize)
+        .map(parseOutboxRow);
+      if (page.length === 0) {
         break;
       }
+      cursorSeq = page[page.length - 1]!.outboxSeq;
 
-      if (row.factKind === "blob") {
-        const ref = outboxBlobRefSchema.parse(JSON.parse(row.payloadJson));
-        if (
-          blobs.length > 0 &&
-          accumulatedBlobBytes + ref.byteLength > maxBlobBytes
-        ) {
+      for (const row of page) {
+        if (sentRows.length >= maxItems) {
+          stopBatch = true;
           break;
         }
-        const bytes = this.#readBlobBytes(ref.blobHash);
-        if (bytes === undefined) {
+        if (includedOutboxSeqs.has(row.outboxSeq)) {
           continue;
         }
-        blobs.push({
-          blobHash: ref.blobHash,
-          byteLength: bytes.byteLength,
-          encoding: "base64",
-          contentBase64:
-            bytes.byteLength === 0 ? "" : Buffer.from(bytes).toString("base64"),
-        });
-        includedBlobs.add(ref.blobHash);
-        accumulatedBlobBytes += bytes.byteLength;
-        recordSent(row);
-        continue;
-      }
 
-      if (row.factKind === "attachment") {
-        const attachment = hubIngestAttachmentSchema.parse(
-          JSON.parse(row.payloadJson),
-        );
-        if (
-          attachment.delivery === "inline_bytes" &&
-          attachment.blobHash !== undefined &&
-          hasPendingUnincludedBlob(attachment.blobHash)
-        ) {
-          break;
+        if (row.factKind === "blob") {
+          if (includeBlobRow(row) === "stop_batch") {
+            stopBatch = true;
+            break;
+          }
+          continue;
         }
-        attachments.push(attachment);
-        includedAttachments.add(attachment.attachmentId);
-        recordSent(row);
-        continue;
-      }
 
-      if (row.factKind === "session") {
-        sessions.push({
-          factHash: row.factHash,
-          session: agentSessionSchema.parse(JSON.parse(row.payloadJson)),
-        });
-        recordSent(row);
-        continue;
-      }
-
-      if (row.factKind === "turn") {
-        const parsed = outboxTurnPayloadSchema.parse(
-          JSON.parse(row.payloadJson),
-        );
-        const turn = turnSchema.parse(parsed.turn);
-        const observedTarget =
-          parsed.observedTarget !== undefined
-            ? observedTargetSchema.parse(parsed.observedTarget)
-            : undefined;
-        turns.push({
-          factHash: row.factHash,
-          turn,
-          ...(observedTarget !== undefined ? { observedTarget } : {}),
-        });
-        recordSent(row);
-        continue;
-      }
-
-      if (row.factKind === "transcript_entry") {
-        const entry = transcriptRecordSchema.parse(JSON.parse(row.payloadJson));
-        if (
-          entry.contentBlobHash !== undefined &&
-          hasPendingUnincludedBlob(entry.contentBlobHash)
-        ) {
-          break;
+        if (row.factKind === "attachment") {
+          if (includeAttachmentRow(row) === "stop_batch") {
+            stopBatch = true;
+            break;
+          }
+          continue;
         }
-        if (
-          entry.attachment !== undefined &&
-          hasPendingUnincludedAttachment(entry.attachment.attachmentId)
-        ) {
-          break;
+
+        if (row.factKind === "session") {
+          sessions.push({
+            factHash: row.factHash,
+            session: agentSessionSchema.parse(JSON.parse(row.payloadJson)),
+          });
+          recordSent(row);
+          continue;
         }
-        transcriptEntries.push({
-          factHash: row.factHash,
-          entry,
-        });
-        recordSent(row);
-        continue;
-      }
 
-      if (row.factKind === "tool_call") {
-        toolCalls.push({
-          factHash: row.factHash,
-          toolCall: toolCallSchema.parse(JSON.parse(row.payloadJson)),
-        });
-        recordSent(row);
-        continue;
-      }
-
-      if (row.factKind === "milestone") {
-        milestones.push({
-          factHash: row.factHash,
-          milestone: milestoneEventSchema.parse(JSON.parse(row.payloadJson)),
-        });
-        recordSent(row);
-        continue;
-      }
-
-      if (row.factKind === "usage_ledger") {
-        usageLedger.push({
-          factHash: row.factHash,
-          entry: usageLedgerEntrySchema.parse(JSON.parse(row.payloadJson)),
-        });
-        recordSent(row);
-        continue;
-      }
-
-      if (row.factKind === "quota_snapshot") {
-        const snap = quotaSnapshotSchema.parse(JSON.parse(row.payloadJson));
-        if (!seenQuotaIds.has(snap.snapshotId)) {
-          seenQuotaIds.add(snap.snapshotId);
-          quotaSnapshots.push(snap);
+        if (row.factKind === "turn") {
+          const parsed = outboxTurnPayloadSchema.parse(
+            JSON.parse(row.payloadJson),
+          );
+          const turn = turnSchema.parse(parsed.turn);
+          const observedTarget =
+            parsed.observedTarget !== undefined
+              ? observedTargetSchema.parse(parsed.observedTarget)
+              : undefined;
+          turns.push({
+            factHash: row.factHash,
+            turn,
+            ...(observedTarget !== undefined ? { observedTarget } : {}),
+          });
+          recordSent(row);
+          continue;
         }
-        recordSent(row);
+
+        if (row.factKind === "transcript_entry") {
+          const entry = transcriptRecordSchema.parse(
+            JSON.parse(row.payloadJson),
+          );
+          if (
+            entry.contentBlobHash !== undefined &&
+            !ensureBlobIncluded(entry.contentBlobHash)
+          ) {
+            stopBatch = true;
+            break;
+          }
+          if (
+            entry.attachment !== undefined &&
+            !ensureAttachmentIncluded(entry.attachment.attachmentId)
+          ) {
+            stopBatch = true;
+            break;
+          }
+          if (sentRows.length >= maxItems) {
+            stopBatch = true;
+            break;
+          }
+          transcriptEntries.push({
+            factHash: row.factHash,
+            entry,
+          });
+          recordSent(row);
+          continue;
+        }
+
+        if (row.factKind === "tool_call") {
+          toolCalls.push({
+            factHash: row.factHash,
+            toolCall: toolCallSchema.parse(JSON.parse(row.payloadJson)),
+          });
+          recordSent(row);
+          continue;
+        }
+
+        if (row.factKind === "milestone") {
+          milestones.push({
+            factHash: row.factHash,
+            milestone: milestoneEventSchema.parse(JSON.parse(row.payloadJson)),
+          });
+          recordSent(row);
+          continue;
+        }
+
+        if (row.factKind === "usage_ledger") {
+          usageLedger.push({
+            factHash: row.factHash,
+            entry: usageLedgerEntrySchema.parse(JSON.parse(row.payloadJson)),
+          });
+          recordSent(row);
+          continue;
+        }
+
+        if (row.factKind === "quota_snapshot") {
+          const snap = quotaSnapshotSchema.parse(JSON.parse(row.payloadJson));
+          if (!seenQuotaIds.has(snap.snapshotId)) {
+            seenQuotaIds.add(snap.snapshotId);
+            quotaSnapshots.push(snap);
+          }
+          recordSent(row);
+        }
+      }
+
+      if (page.length < pageSize) {
+        break;
       }
     }
 
@@ -4427,7 +4943,7 @@ export class StarStorage {
         const conflictRow = hasConflict.get(targetHubUrl, "blob", blobHash);
         if (conflictRow !== undefined) {
           markDepConflict.run(
-            `Dependency blob '${blobHash}' has a permanent conflict on Hub.`,
+            `Dependency blob '${blobHash}' could not be delivered.`,
             targetHubUrl,
             item.factKind,
             item.factId,
@@ -4435,6 +4951,15 @@ export class StarStorage {
           return false;
         }
         const ackedDeleted = deleteAckedBlob.run(targetHubUrl, blobHash);
+        if (this.#readBlobBytes(blobHash) === undefined) {
+          markDepConflict.run(
+            `Dependency blob '${blobHash}' bytes are missing locally.`,
+            targetHubUrl,
+            item.factKind,
+            item.factId,
+          );
+          return false;
+        }
         const existingPendingBlob = findOutboxRow.get(
           targetHubUrl,
           "blob",
@@ -4463,8 +4988,11 @@ export class StarStorage {
 
       if (item.factKind === "transcript_entry") {
         const entry = transcriptRecordSchema.parse(JSON.parse(payloadJson));
-        if (entry.contentBlobHash !== undefined) {
-          requeueBlobHash(entry.contentBlobHash);
+        if (
+          entry.contentBlobHash !== undefined &&
+          !requeueBlobHash(entry.contentBlobHash)
+        ) {
+          continue;
         }
         if (entry.attachment !== undefined) {
           const attConflict = hasConflict.get(
@@ -4474,19 +5002,33 @@ export class StarStorage {
           );
           if (attConflict !== undefined) {
             markDepConflict.run(
-              `Dependency attachment '${entry.attachment.attachmentId}' has a permanent conflict on Hub.`,
+              `Dependency attachment '${entry.attachment.attachmentId}' could not be delivered.`,
               targetHubUrl,
               item.factKind,
               item.factId,
             );
             continue;
           }
+          const attRow = this.#db
+            .prepare(
+              "SELECT blob_hash FROM transcript_attachments WHERE attachment_id = ?",
+            )
+            .get(entry.attachment.attachmentId);
           const attInOutbox = findOutboxRow.get(
             targetHubUrl,
             "attachment",
             entry.attachment.attachmentId,
           );
           if (attInOutbox === undefined) {
+            if (attRow === undefined) {
+              markDepConflict.run(
+                `Dependency attachment '${entry.attachment.attachmentId}' is missing locally.`,
+                targetHubUrl,
+                item.factKind,
+                item.factId,
+              );
+              continue;
+            }
             requeuedCount += 1;
             this.#enqueueAttachmentByIdInTx(
               targetHubUrl,
@@ -4495,11 +5037,6 @@ export class StarStorage {
             );
           }
           if (entry.attachment.delivery === "inline_bytes") {
-            const attRow = this.#db
-              .prepare(
-                "SELECT blob_hash FROM transcript_attachments WHERE attachment_id = ?",
-              )
-              .get(entry.attachment.attachmentId);
             const attBlobHash =
               attRow !== undefined
                 ? optStr(asPlainRow(attRow), "blob_hash")

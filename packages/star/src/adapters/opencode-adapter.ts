@@ -862,6 +862,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
   readonly #catalogCacheByDir = new Map<string, CachedWorkspaceCatalog>();
   readonly #modelHasCostByDirAndModel = new Map<string, boolean>();
   readonly #sessionIdsOpen = new Set<string>();
+  readonly #inflightQuotaPromises = new Set<Promise<unknown>>();
 
   constructor(options: OpenCodeAdapterOptions) {
     this.#daemonEnv = options.daemonEnv;
@@ -1272,43 +1273,63 @@ export class OpenCodeAdapter implements HarnessAdapter {
   async probeQuota(): Promise<
     Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
   > {
-    const observedAt = new Date().toISOString();
-    const preflight = await this.#preflightBinary();
-    if (preflight.kind !== "ok") {
+    if (this.#shuttingDown) {
       return undefined;
     }
+    const observedAt = new Date().toISOString();
+    const run = (async (): Promise<
+      Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
+    > => {
+      const preflight = await this.#preflightBinary();
+      if (preflight.kind !== "ok" || this.#shuttingDown) {
+        return undefined;
+      }
 
-    let lease: OpenCodeServerLease | undefined;
+      let lease: OpenCodeServerLease | undefined;
+      try {
+        const acquired = await this.#acquireBorrowedLease(
+          this.#daemonEnv.HOME ?? "/",
+          "ephemeral",
+        );
+        lease = acquired.lease;
+        const raw = await lease.getJson(
+          "/api/experimental/usage/limits",
+          openCodeUsageLimitsResponseSchema,
+        );
+        if (this.#shuttingDown) {
+          return undefined;
+        }
+        return parseOpenCodeUsageLimits(raw.data, observedAt);
+      } catch (error) {
+        if (this.#shuttingDown) {
+          return undefined;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        if (
+          error instanceof OpenCodeHttpError &&
+          (error.status === 401 || error.status === 403)
+        ) {
+          return {
+            harness: this.harness,
+            observedAt,
+            authError: message,
+            windows: [],
+          };
+        }
+        return undefined;
+      } finally {
+        if (lease !== undefined) {
+          lease.releaseBorrow();
+          await this.#releaseLeaseIfIdle(lease);
+        }
+      }
+    })();
+
+    this.#inflightQuotaPromises.add(run);
     try {
-      const acquired = await this.#acquireBorrowedLease(
-        this.#daemonEnv.HOME ?? "/",
-        "ephemeral",
-      );
-      lease = acquired.lease;
-      const raw = await lease.getJson(
-        "/api/experimental/usage/limits",
-        openCodeUsageLimitsResponseSchema,
-      );
-      return parseOpenCodeUsageLimits(raw.data, observedAt);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (
-        error instanceof OpenCodeHttpError &&
-        (error.status === 401 || error.status === 403)
-      ) {
-        return {
-          harness: this.harness,
-          observedAt,
-          authError: message,
-          windows: [],
-        };
-      }
-      return undefined;
+      return await run;
     } finally {
-      if (lease !== undefined) {
-        lease.releaseBorrow();
-        await this.#releaseLeaseIfIdle(lease);
-      }
+      this.#inflightQuotaPromises.delete(run);
     }
   }
 
@@ -3028,6 +3049,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
       if (this.#spawnInFlight !== undefined) {
         await this.#spawnInFlight.catch(() => {});
       }
+    }
+    if (this.#inflightQuotaPromises.size > 0) {
+      await Promise.allSettled(this.#inflightQuotaPromises);
     }
   }
 }

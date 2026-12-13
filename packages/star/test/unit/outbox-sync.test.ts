@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import type { HubApi } from "@star/api/rpc";
@@ -681,6 +682,472 @@ void describe("Outbox storage and OutboxSyncer", () => {
           .getStorageAndOutboxStats()
           .outbox.lastSyncError?.includes(entryGood.entryId),
       );
+      await syncer.stop();
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("requeues and delivers missing blobs/attachments even when requeued outbox_seq exceeds dependent entry seq, and skips missing local blob bytes without wedging", async () => {
+    const { dir, storage } = createTempStorage("node-requeue-order");
+    try {
+      const hubUrl = "http://hub-requeue.test";
+      const invoked = storage.acceptInvoke({
+        sessionId: "ses_requeue",
+        requestHash: "req_requeue",
+        requestedTarget: { harness: "codex", model: "gpt-5.4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "requeue test prompt",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(invoked.kind, "accepted");
+
+      const sharedContent = "shared content payload for blob ack test";
+      const sharedAttachmentBytes = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d,
+      ]);
+
+      storage.appendTranscriptEntry({
+        sessionId: "ses_requeue",
+        turnId: invoked.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: sharedContent,
+        completeness: "complete",
+      });
+
+      storage.appendTranscriptEntry({
+        sessionId: "ses_requeue",
+        turnId: invoked.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "attachment",
+        role: "standalone",
+        completeness: "complete",
+        attachment: {
+          delivery: "inline_bytes",
+          mediaType: "image/png",
+          originalName: "seed.png",
+          bytes: sharedAttachmentBytes,
+        },
+      });
+
+      const hubBlobs = new Map<
+        string,
+        HubIngestBatchRequest["blobs"][number]
+      >();
+      const hubAttachments = new Set<string>();
+      let batchCount = 0;
+
+      const syncer = new OutboxSyncer({
+        storage,
+        getArchiveConfig: () => ({
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: hubUrl,
+        }),
+        fetchImpl: async (_input, init) => {
+          batchCount += 1;
+          const payload = JSON.parse(
+            typeof init?.body === "string" ? init.body : "",
+          ) as HubIngestBatchRequest;
+
+          for (const blob of payload.blobs) {
+            hubBlobs.set(blob.blobHash, blob);
+          }
+
+          const acked: HubIngestBatchAck["acked"][number][] = [
+            ...payload.blobs.map((b) => ({
+              factKind: "blob" as const,
+              factId: b.blobHash,
+              factHash: b.blobHash,
+            })),
+            ...payload.sessions.map((s) => ({
+              factKind: "session" as const,
+              factId: s.session.sessionId,
+              factHash: s.factHash,
+            })),
+            ...payload.turns.map((t) => ({
+              factKind: "turn" as const,
+              factId: t.turn.turnId,
+              factHash: t.factHash,
+            })),
+            ...payload.milestones.map((m) => ({
+              factKind: "milestone" as const,
+              factId: m.milestone.milestoneId,
+              factHash: m.factHash,
+            })),
+          ];
+          const unconfirmed: HubIngestBatchAck["unconfirmed"][number][] = [];
+
+          for (const att of payload.attachments) {
+            if (
+              att.delivery === "inline_bytes" &&
+              (att.blobHash === undefined || !hubBlobs.has(att.blobHash))
+            ) {
+              unconfirmed.push({
+                factKind: "attachment",
+                factId: att.attachmentId,
+                reason: "MISSING_BLOB_OR_ATTACHMENT",
+              });
+            } else {
+              hubAttachments.add(att.attachmentId);
+              acked.push({
+                factKind: "attachment",
+                factId: att.attachmentId,
+                factHash: `att_${att.attachmentId}`,
+              });
+            }
+          }
+
+          for (const item of payload.transcriptEntries) {
+            const entry = item.entry;
+            const missingBlob =
+              entry.contentBlobHash !== undefined &&
+              !hubBlobs.has(entry.contentBlobHash);
+            const missingAtt =
+              entry.attachment !== undefined &&
+              !hubAttachments.has(entry.attachment.attachmentId);
+            if (missingBlob || missingAtt) {
+              unconfirmed.push({
+                factKind: "transcript_entry",
+                factId: entry.entryId,
+                reason: "MISSING_BLOB_OR_ATTACHMENT",
+              });
+            } else {
+              acked.push({
+                factKind: "transcript_entry",
+                factId: entry.entryId,
+                factHash: item.factHash,
+              });
+            }
+          }
+
+          return new Response(
+            JSON.stringify({
+              acked,
+              unconfirmed,
+              conflicts: [],
+            } satisfies HubIngestBatchAck),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+
+      // Round 1: confirm initial blobs/entries so blobs enter hub_acked_blobs and leave outbox.
+      await syncer.flushOnce();
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_requeue").state,
+        "confirmed",
+      );
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 0);
+
+      // Simulate Hub losing previously confirmed blobs.
+      hubBlobs.clear();
+      hubAttachments.clear();
+
+      // Append a new transcript_entry and a new attachment whose blobs match already-acked hashes.
+      const followEntry = storage.appendTranscriptEntry({
+        sessionId: "ses_requeue",
+        turnId: invoked.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: sharedContent,
+        completeness: "complete",
+      });
+      const followAttachment = storage.appendTranscriptEntry({
+        sessionId: "ses_requeue",
+        turnId: invoked.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "attachment",
+        role: "standalone",
+        completeness: "complete",
+        attachment: {
+          delivery: "inline_bytes",
+          mediaType: "image/png",
+          originalName: "reused.png",
+          bytes: sharedAttachmentBytes,
+        },
+      });
+
+      // Round 2: Hub rejects unconfirmed -> triggers requeue with larger outbox_seq -> must converge!
+      await syncer.flushOnce();
+      assert.ok(batchCount >= 3);
+      assert.equal(
+        storage.isTranscriptEntryHubConfirmed(followEntry.entryId),
+        true,
+      );
+      assert.equal(
+        storage.isTranscriptEntryHubConfirmed(followAttachment.entryId),
+        true,
+      );
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_requeue").state,
+        "confirmed",
+      );
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 0);
+
+      // Also verify maxItems=1 converges cleanly when a blob has larger outbox_seq than its entry.
+      hubBlobs.clear();
+      const singleBatchEntry = storage.appendTranscriptEntry({
+        sessionId: "ses_requeue",
+        turnId: invoked.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: sharedContent,
+        completeness: "complete",
+      });
+      const singleSyncer = new OutboxSyncer({
+        storage,
+        batchMaxItems: 1,
+        getArchiveConfig: () => ({
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: hubUrl,
+        }),
+        fetchImpl: async (_input, init) => {
+          const payload = JSON.parse(
+            typeof init?.body === "string" ? init.body : "",
+          ) as HubIngestBatchRequest;
+          for (const blob of payload.blobs) {
+            hubBlobs.set(blob.blobHash, blob);
+          }
+          const acked: HubIngestBatchAck["acked"][number][] = payload.blobs.map(
+            (b) => ({
+              factKind: "blob" as const,
+              factId: b.blobHash,
+              factHash: b.blobHash,
+            }),
+          );
+          const unconfirmed: HubIngestBatchAck["unconfirmed"][number][] = [];
+          for (const item of payload.transcriptEntries) {
+            if (
+              item.entry.contentBlobHash !== undefined &&
+              !hubBlobs.has(item.entry.contentBlobHash)
+            ) {
+              unconfirmed.push({
+                factKind: "transcript_entry",
+                factId: item.entry.entryId,
+                reason: "MISSING_BLOB_OR_ATTACHMENT",
+              });
+            } else {
+              acked.push({
+                factKind: "transcript_entry",
+                factId: item.entry.entryId,
+                factHash: item.factHash,
+              });
+            }
+          }
+          return new Response(
+            JSON.stringify({
+              acked,
+              unconfirmed,
+              conflicts: [],
+            } satisfies HubIngestBatchAck),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      await singleSyncer.flushOnce();
+      assert.equal(
+        storage.isTranscriptEntryHubConfirmed(singleBatchEntry.entryId),
+        true,
+      );
+      await singleSyncer.stop();
+
+      // Verify missing local blob bytes on a corrupt blob row does not wedge subsequent healthy sessions.
+      const broken = storage.appendTranscriptEntry({
+        sessionId: "ses_requeue",
+        turnId: invoked.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: "corrupt-blob-content-to-delete",
+        completeness: "complete",
+      });
+      const brokenRecord = storage.getTranscriptRecord(broken.entryId);
+      assert.ok(brokenRecord?.contentBlobHash !== undefined);
+
+      const rawDb = new DatabaseSync(path.join(dir, "star.db"));
+      try {
+        rawDb.exec("PRAGMA foreign_keys = OFF");
+        rawDb
+          .prepare("DELETE FROM transcript_blobs WHERE blob_hash = ?")
+          .run(brokenRecord.contentBlobHash);
+      } finally {
+        rawDb.close();
+      }
+
+      const healthySession = storage.acceptInvoke({
+        sessionId: "ses_healthy_after_corrupt",
+        requestHash: "req_healthy_after_corrupt",
+        requestedTarget: { harness: "codex", model: "gpt-5.4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "healthy after missing blob",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(healthySession.kind, "accepted");
+
+      await syncer.flushOnce();
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_healthy_after_corrupt").state,
+        "confirmed",
+      );
+      assert.equal(storage.listPendingHubUrls().length, 0);
+      await syncer.stop();
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("treats HTTP 409 without non-empty structured conflicts as transient error and never poisons healthy outbox rows", async () => {
+    const { dir, storage } = createTempStorage("node-409-proxy");
+    try {
+      const hubUrl = "http://hub-409.test";
+      const invoked = storage.acceptInvoke({
+        sessionId: "ses_409_healthy",
+        requestHash: "req_409_healthy",
+        requestedTarget: { harness: "codex", model: "gpt-5.4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "healthy prompt",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(invoked.kind, "accepted");
+
+      const entry1 = storage.appendTranscriptEntry({
+        sessionId: "ses_409_healthy",
+        turnId: invoked.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: "first healthy message",
+        completeness: "complete",
+      });
+      const entry2 = storage.appendTranscriptEntry({
+        sessionId: "ses_409_healthy",
+        turnId: invoked.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: "second healthy message",
+        completeness: "complete",
+      });
+
+      const initialPendingCount =
+        storage.getStorageAndOutboxStats().outbox.pendingCount;
+      assert.ok(initialPendingCount >= 5);
+
+      let mode: "html_409" | "empty_conflicts_409" | "ok" = "html_409";
+      const syncer = new OutboxSyncer({
+        storage,
+        getArchiveConfig: () => ({
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: hubUrl,
+        }),
+        fetchImpl: async (_input, init) => {
+          if (mode === "html_409") {
+            return new Response("<html><body>409 Conflict</body></html>", {
+              status: 409,
+              headers: { "content-type": "text/html" },
+            });
+          }
+          if (mode === "empty_conflicts_409") {
+            return new Response(
+              JSON.stringify({
+                acked: [],
+                unconfirmed: [],
+                conflicts: [],
+              } satisfies HubIngestBatchAck),
+              {
+                status: 409,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+
+          const payload = JSON.parse(
+            typeof init?.body === "string" ? init.body : "",
+          ) as HubIngestBatchRequest;
+          return new Response(
+            JSON.stringify({
+              acked: [
+                ...payload.blobs.map((b) => ({
+                  factKind: "blob" as const,
+                  factId: b.blobHash,
+                  factHash: b.blobHash,
+                })),
+                ...payload.sessions.map((s) => ({
+                  factKind: "session" as const,
+                  factId: s.session.sessionId,
+                  factHash: s.factHash,
+                })),
+                ...payload.turns.map((t) => ({
+                  factKind: "turn" as const,
+                  factId: t.turn.turnId,
+                  factHash: t.factHash,
+                })),
+                ...payload.transcriptEntries.map((e) => ({
+                  factKind: "transcript_entry" as const,
+                  factId: e.entry.entryId,
+                  factHash: e.factHash,
+                })),
+                ...payload.milestones.map((m) => ({
+                  factKind: "milestone" as const,
+                  factId: m.milestone.milestoneId,
+                  factHash: m.factHash,
+                })),
+              ],
+              unconfirmed: [],
+              conflicts: [],
+            } satisfies HubIngestBatchAck),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+
+      await syncer.flushOnce({ respectBackoff: false });
+      assert.equal(
+        storage.getStorageAndOutboxStats().outbox.pendingCount,
+        initialPendingCount,
+      );
+      assert.equal(storage.listPendingHubUrls().length, 1);
+
+      mode = "empty_conflicts_409";
+      await syncer.flushOnce({ respectBackoff: false });
+      assert.equal(
+        storage.getStorageAndOutboxStats().outbox.pendingCount,
+        initialPendingCount,
+      );
+      assert.equal(storage.listPendingHubUrls().length, 1);
+
+      mode = "ok";
+      await syncer.flushOnce({ respectBackoff: false });
+      assert.equal(storage.getStorageAndOutboxStats().outbox.pendingCount, 0);
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_409_healthy").state,
+        "confirmed",
+      );
+      assert.equal(storage.isTranscriptEntryHubConfirmed(entry1.entryId), true);
+      assert.equal(storage.isTranscriptEntryHubConfirmed(entry2.entryId), true);
       await syncer.stop();
     } finally {
       storage.close();

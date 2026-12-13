@@ -677,9 +677,25 @@ export class AcpAdapter implements HarnessAdapter {
   async probeQuota(): Promise<
     Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
   > {
+    if (this.#shuttingDown) {
+      return undefined;
+    }
+    if (this.#flavor === "mcode") {
+      const command = resolveExecutableOnPath(
+        this.#commandName,
+        this.#daemonEnv.PATH,
+      );
+      if (command === undefined) {
+        return undefined;
+      }
+      return {
+        harness: this.harness,
+        observedAt: new Date().toISOString(),
+        windows: [],
+      };
+    }
     if (
       this.#flavor !== "agy" ||
-      this.#shuttingDown ||
       nonEmptyTrimmed(this.#daemonEnv.STAR_DISABLE_AGY_QUOTA) === "1"
     ) {
       return undefined;
