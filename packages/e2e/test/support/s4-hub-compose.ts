@@ -20,6 +20,7 @@ export type S4ContainerRuntimeEvidence = {
 export type StartedS4HubCompose = {
   readonly projectName: string;
   readonly imageTag: string;
+  readonly hubImageId: string;
   readonly bindHost: string;
   readonly port: number;
   readonly baseUrl: string;
@@ -230,6 +231,7 @@ export async function startIsolatedHubCompose(options: {
 
   let activePort = await allocateCandidatePort(bindHost);
   let activeContainerId = "";
+  let hubImageId = "";
   let cleanedUp = false;
 
   const makeComposeEnv = (
@@ -375,6 +377,23 @@ export async function startIsolatedHubCompose(options: {
       );
     }
 
+    const inspectImageRes = await runDockerCommand(
+      ["image", "inspect", "--format", "{{.Id}}", imageTag],
+      process.env,
+      15_000,
+    );
+    if (inspectImageRes.exitCode !== 0) {
+      throw new Error(
+        `docker image inspect failed for ${imageTag}:\n${inspectImageRes.stderr}`,
+      );
+    }
+    hubImageId = inspectImageRes.stdout.trim();
+    if (!hubImageId.startsWith("sha256:")) {
+      throw new Error(
+        `Unexpected docker image ID for ${imageTag}: '${hubImageId}'`,
+      );
+    }
+
     let started = false;
     let lastStartError = "";
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -419,6 +438,7 @@ export async function startIsolatedHubCompose(options: {
   return {
     projectName,
     imageTag,
+    hubImageId,
     bindHost,
     port: activePort,
     baseUrl: `http://${bindHost}:${String(activePort)}`,

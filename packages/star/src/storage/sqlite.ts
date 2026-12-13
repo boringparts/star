@@ -1,17 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  statfsSync,
-  statSync,
-} from "node:fs";
+import { existsSync, mkdirSync, statfsSync, statSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 import {
   agentSessionSchema,
   buildSafeAttachmentExportPath,
+  canonicalSha256,
+  canonicalizeValue,
   deriveAgentSessionSummary,
   hubIngestAttachmentSchema,
   isTerminalToolCallStatus,
@@ -22,6 +18,7 @@ import {
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   quotaWindowSchema,
+  targetDivergenceSchema,
   tokenUsageSchema,
   toolCallSchema,
   toolCallStatusRank,
@@ -51,6 +48,7 @@ import {
   type MilestoneKind,
   type ObservedTarget,
   type QuotaSnapshot,
+  type TargetDivergence,
   type ToolCall,
   type ToolCallStatus,
   type TranscriptAttachmentRef,
@@ -74,7 +72,7 @@ export type StarStorageOptions = {
   readonly stateDir: string;
   readonly nodeId: string;
   readonly minFreeDiskBytes?: number;
-  readonly testFreeBytesFile?: string;
+  readonly getAvailableDiskBytes?: () => number;
   readonly onOutboxEnqueued?: () => void;
 };
 
@@ -285,6 +283,7 @@ export type SettleTurnInput = {
   readonly turnId: string;
   readonly status: "completed" | "interrupted" | "failed" | "lost";
   readonly observedTarget?: ObservedTarget;
+  readonly targetDivergence?: TargetDivergence;
   readonly resultText?: string;
   readonly error?: TurnError;
   readonly nativeContextRecoverable?: boolean;
@@ -295,36 +294,6 @@ type SqlRow = Record<string, unknown>;
 
 function sha256Buffer(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-function canonicalizeValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeValue(item));
-  }
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    const entries = Object.entries(value).toSorted(([left], [right]) =>
-      left.localeCompare(right),
-    );
-    for (const [key, prop] of entries) {
-      if (prop !== undefined && key !== "__proto__" && key !== "constructor") {
-        Object.defineProperty(out, key, {
-          value: canonicalizeValue(prop),
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        });
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-function canonicalSha256(value: unknown): string {
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalizeValue(value)), "utf8")
-    .digest("hex");
 }
 
 function makeOutboxFactKey(
@@ -529,7 +498,7 @@ export class StarStorage {
   readonly #stateDir: string;
   readonly #nodeId: string;
   readonly #minFreeDiskBytes: number;
-  readonly #testFreeBytesFile: string | undefined;
+  readonly #getAvailableDiskBytes: (() => number) | undefined;
   readonly #pendingDeferredGaps: {
     readonly sessionId: string;
     readonly turnId?: string;
@@ -550,7 +519,7 @@ export class StarStorage {
     this.#dbPath = options.dbPath;
     this.#stateDir = options.stateDir;
     this.#minFreeDiskBytes = options.minFreeDiskBytes ?? 1_048_576;
-    this.#testFreeBytesFile = options.testFreeBytesFile;
+    this.#getAvailableDiskBytes = options.getAvailableDiskBytes;
     this.#onOutboxEnqueued = options.onOutboxEnqueued;
 
     const isNewDb = !existsSync(this.#dbPath);
@@ -644,6 +613,7 @@ export class StarStorage {
         observed_model TEXT,
         observed_effort TEXT,
         observed_native_session_id TEXT,
+        target_divergence_json TEXT,
         prompt_blob_hash TEXT,
         result_blob_hash TEXT,
         error_json TEXT,
@@ -830,6 +800,7 @@ export class StarStorage {
     );
     this.#ensureColumn("outbox", "session_id", "TEXT");
     this.#ensureColumn("outbox", "conflict_error", "TEXT");
+    this.#ensureColumn("turns", "target_divergence_json", "TEXT");
   }
 
   #ensureColumn(table: string, column: string, definition: string): void {
@@ -1079,18 +1050,18 @@ export class StarStorage {
     readonly availableDiskBytes: number | undefined;
     readonly capacityBlocked: boolean;
   } {
-    if (this.#testFreeBytesFile !== undefined) {
+    if (this.#getAvailableDiskBytes !== undefined) {
       try {
-        const raw = readFileSync(this.#testFreeBytesFile, "utf8").trim();
-        const parsed = Number(raw);
-        if (Number.isFinite(parsed) && parsed >= 0) {
+        const available = this.#getAvailableDiskBytes();
+        if (Number.isFinite(available) && available >= 0) {
           return {
-            availableDiskBytes: parsed,
-            capacityBlocked: parsed - additionalBytes < this.#minFreeDiskBytes,
+            availableDiskBytes: available,
+            capacityBlocked:
+              available - additionalBytes < this.#minFreeDiskBytes,
           };
         }
       } catch {
-        // Fall through to real filesystem check if override file disappears.
+        // Fall through to real filesystem check if injected probe throws.
       }
     }
     try {
@@ -1164,6 +1135,7 @@ export class StarStorage {
                     observed_model = COALESCE(?, observed_model),
                     observed_effort = COALESCE(?, observed_effort),
                     observed_native_session_id = COALESCE(?, observed_native_session_id),
+                    target_divergence_json = COALESCE(?, target_divergence_json),
                     error_json = COALESCE(?, error_json),
                     has_transcript_gap = 1,
                     ended_at = ?
@@ -1176,6 +1148,9 @@ export class StarStorage {
                   input.observedTarget?.model ?? null,
                   input.observedTarget?.effort ?? null,
                   input.observedTarget?.nativeSessionId ?? null,
+                  input.targetDivergence !== undefined
+                    ? JSON.stringify(input.targetDivergence)
+                    : null,
                   input.error !== undefined
                     ? JSON.stringify(input.error)
                     : null,
@@ -1381,6 +1356,10 @@ export class StarStorage {
     const turnId = reqStr(row, "turn_id");
     const requestedEffort = optStr(row, "requested_effort");
     const observedTarget = this.#projectObservedTarget(row);
+    const persistedDivergence = parseJsonWithSchema(
+      optStr(row, "target_divergence_json"),
+      targetDivergenceSchema,
+    );
     const promptText = this.#readBlobText(optStr(row, "prompt_blob_hash"));
     const resultText = this.#readBlobText(optStr(row, "result_blob_hash"));
     const error = parseJsonWithSchema(
@@ -1396,6 +1375,8 @@ export class StarStorage {
             ...deferred.input.observedTarget,
           }
         : observedTarget;
+    const effectiveDivergence =
+      deferred?.input.targetDivergence ?? persistedDivergence;
     const effectiveError = deferred?.input.error ?? error;
     const effectiveEndedAt = deferred?.endedAt ?? endedAt;
 
@@ -1412,6 +1393,9 @@ export class StarStorage {
       effortSelection: parseEffortSelection(reqStr(row, "effort_selection")),
       ...(mergedObserved !== undefined
         ? { observedTarget: mergedObserved }
+        : {}),
+      ...(effectiveDivergence !== undefined
+        ? { targetDivergence: effectiveDivergence }
         : {}),
       ...(promptText !== undefined ? { promptText } : {}),
       ...(deferred === undefined && resultText !== undefined
@@ -2394,6 +2378,7 @@ export class StarStorage {
     sessionId: string,
     turnId: string,
     observedTarget: ObservedTarget,
+    targetDivergence?: TargetDivergence,
   ): void {
     this.#inImmediateTransaction(() => {
       const updatedAt = nowIso();
@@ -2404,7 +2389,8 @@ export class StarStorage {
             observed_provider = COALESCE(?, observed_provider),
             observed_model = COALESCE(?, observed_model),
             observed_effort = COALESCE(?, observed_effort),
-            observed_native_session_id = COALESCE(?, observed_native_session_id)
+            observed_native_session_id = COALESCE(?, observed_native_session_id),
+            target_divergence_json = COALESCE(?, target_divergence_json)
            WHERE turn_id = ? AND status IN ('running', 'stopping')`,
         )
         .run(
@@ -2413,6 +2399,9 @@ export class StarStorage {
           observedTarget.model ?? null,
           observedTarget.effort ?? null,
           observedTarget.nativeSessionId ?? null,
+          targetDivergence !== undefined
+            ? JSON.stringify(targetDivergence)
+            : null,
           turnId,
         );
       if (result.changes === 0) {
@@ -2815,18 +2804,6 @@ export class StarStorage {
     }
   }
 
-  /** Test/sync helper for locking transcript entries when queued for Hub sync. */
-  markTranscriptEntriesOutboxLocked(entryIds: readonly string[]): void {
-    this.#inImmediateTransaction(() => {
-      const stmt = this.#db.prepare(
-        "UPDATE transcript_entries SET outbox_locked = 1 WHERE entry_id = ?",
-      );
-      for (const id of entryIds) {
-        stmt.run(id);
-      }
-    });
-  }
-
   upsertToolCall(input: UpsertToolCallInput): ToolCall {
     return this.#inImmediateTransaction(() => {
       const existingRaw = this.#db
@@ -3192,6 +3169,7 @@ export class StarStorage {
               observed_model = COALESCE(?, observed_model),
               observed_effort = COALESCE(?, observed_effort),
               observed_native_session_id = COALESCE(?, observed_native_session_id),
+              target_divergence_json = COALESCE(?, target_divergence_json),
               result_blob_hash = COALESCE(?, result_blob_hash),
               error_json = COALESCE(?, error_json),
               has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
@@ -3205,6 +3183,9 @@ export class StarStorage {
             input.observedTarget?.model ?? null,
             input.observedTarget?.effort ?? null,
             input.observedTarget?.nativeSessionId ?? null,
+            input.targetDivergence !== undefined
+              ? JSON.stringify(input.targetDivergence)
+              : null,
             resultBlobHash ?? null,
             input.error !== undefined ? JSON.stringify(input.error) : null,
             effectiveHasGap ? 1 : 0,
@@ -3332,6 +3313,7 @@ export class StarStorage {
                 observed_model = COALESCE(?, observed_model),
                 observed_effort = COALESCE(?, observed_effort),
                 observed_native_session_id = COALESCE(?, observed_native_session_id),
+                target_divergence_json = COALESCE(?, target_divergence_json),
                 error_json = COALESCE(?, error_json),
                 has_transcript_gap = 1,
                 ended_at = ?
@@ -3344,6 +3326,9 @@ export class StarStorage {
               input.observedTarget?.model ?? null,
               input.observedTarget?.effort ?? null,
               input.observedTarget?.nativeSessionId ?? null,
+              input.targetDivergence !== undefined
+                ? JSON.stringify(input.targetDivergence)
+                : null,
               input.error !== undefined ? JSON.stringify(input.error) : null,
               endedAt,
               input.turnId,

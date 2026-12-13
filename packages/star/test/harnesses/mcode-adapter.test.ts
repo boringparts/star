@@ -73,7 +73,7 @@ void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Complet
   );
 
   void it(
-    "handoff §4.4: discovers dynamic configOptions without effort guessing, links run_code -> tools.read parent/child, and omits missing usage fields",
+    "discovers dynamic configOptions without effort guessing, links run_code -> tools.read parent/child, and omits missing usage fields",
     { timeout: 45_000 },
     async () => {
       await withIsolatedMcodeTestEnv(async (ctx) => {
@@ -201,7 +201,7 @@ void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Complet
   );
 
   void it(
-    "handoff §4.5: marks real pre-allocated empty session -32002 unrecoverable, isolates real session/load replay, restores prior turn context on cold resume, and recovers HTTP 400 retry + session/cancel across restart",
+    "marks real pre-allocated empty session -32002 unrecoverable, isolates real session/load replay, restores prior turn context on cold resume, and recovers HTTP 400 retry + session/cancel across restart",
     { timeout: 120_000 },
     async () => {
       await withIsolatedMcodeTestEnv(async (ctx) => {

@@ -677,7 +677,7 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
       }
     >();
 
-    // 2. Execute each of the five live paths sequentially: 1 session, 2 turns per Testing Decisions §4.
+    // 2. Execute each of the five live paths sequentially (1 session, 2 turns per path).
     for (const target of targets) {
       let currentSessionId: string | undefined;
       let currentWorktreePath: string | undefined;
@@ -1491,6 +1491,7 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
       overallStatus,
       artifacts: {
         hubImageTag: hub?.imageTag ?? null,
+        hubImageId: hub?.hubImageId ?? null,
         starTarball:
           clis !== undefined
             ? {

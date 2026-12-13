@@ -14,6 +14,7 @@ import type {
   AgentSession,
   ExecutionTarget,
   ObservedTarget,
+  TargetDivergence,
   Turn,
   TurnError,
   TurnStatus,
@@ -73,15 +74,72 @@ import {
 } from "./cli/schemas.ts";
 import { toSafeTextLines, toSingleSafeLine } from "./cli/text-helpers.ts";
 
+function formatObservedTargetLabel(observed: ObservedTarget): string {
+  const parts: string[] = [];
+  if (observed.provider !== undefined) {
+    parts.push(`provider=${observed.provider}`);
+  }
+  if (observed.model !== undefined) {
+    parts.push(`model=${observed.model}`);
+  }
+  if (observed.effort !== undefined) {
+    parts.push(`effort=${observed.effort}`);
+  }
+  if (observed.harnessVersion !== undefined) {
+    parts.push(`version=${observed.harnessVersion}`);
+  }
+  if (parts.length === 0 && observed.nativeSessionId !== undefined) {
+    parts.push(`nativeSessionId=${observed.nativeSessionId}`);
+  }
+  return parts.join(" ");
+}
+
+function formatTargetObservationLines(options: {
+  readonly observedTarget?: ObservedTarget | undefined;
+  readonly targetDivergence?: TargetDivergence | undefined;
+}): string[] {
+  const lines: string[] = [];
+  const effectiveObserved =
+    options.observedTarget ?? options.targetDivergence?.observed;
+  if (effectiveObserved !== undefined) {
+    const label = formatObservedTargetLabel(effectiveObserved);
+    if (label.length > 0) {
+      lines.push(`ObservedTarget: ${toSingleSafeLine(label, label)}`);
+    }
+  }
+  if (options.targetDivergence !== undefined) {
+    const { requested, observed, reason } = options.targetDivergence;
+    const reqEffort =
+      requested.effort !== undefined ? ` effort=${requested.effort}` : "";
+    const obsLabel = formatObservedTargetLabel(observed);
+    const reasonTag = reason !== undefined ? ` (${reason})` : "";
+    lines.push(
+      toSingleSafeLine(
+        `WARNING: Target diverged${reasonTag}: requested=${requested.harness}/${requested.model}${reqEffort} observed=${obsLabel}`,
+        "WARNING: Harness diverged from requested target.",
+      ),
+    );
+  }
+  return lines;
+}
+
 function formatTurnOutcomeFailureText(payload: {
   readonly turnId?: string | undefined;
   readonly status?: string | undefined;
+  readonly observedTarget?: ObservedTarget | undefined;
+  readonly targetDivergence?: TargetDivergence | undefined;
   readonly message: string;
-}): string {
-  return toSingleSafeLine(
-    `Turn ${payload.turnId ?? ""} (${payload.status ?? "failed"}): ${payload.message}`,
-    "Turn failed.",
-  );
+}) {
+  return text.lines([
+    toSingleSafeLine(
+      `Turn ${payload.turnId ?? ""} (${payload.status ?? "failed"}): ${payload.message}`,
+      "Turn failed.",
+    ),
+    ...formatTargetObservationLines({
+      observedTarget: payload.observedTarget,
+      targetDivergence: payload.targetDivergence,
+    }),
+  ]);
 }
 
 function buildWorkspaceStatusLines(ws: Workspace): string[] {
@@ -124,28 +182,41 @@ function buildAcceptedTurnText(payload: {
   readonly status: string;
   readonly executionTarget: ExecutionTarget;
   readonly effortSelection: string;
+  readonly observedTarget?: ObservedTarget | undefined;
+  readonly targetDivergence?: TargetDivergence | undefined;
   readonly archiveMode: string;
   readonly archiveHubUrl?: string | undefined;
 }) {
   return text.lines([
     `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: ${payload.status}`,
     `Target: ${payload.executionTarget.harness}/${payload.executionTarget.model} (${payload.effortSelection}) | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
+    ...formatTargetObservationLines({
+      observedTarget: payload.observedTarget,
+      targetDivergence: payload.targetDivergence,
+    }),
   ]);
 }
 
 function buildCompletedTurnText(payload: {
   readonly sessionId: string;
   readonly turnId: string;
+  readonly executionTarget: ExecutionTarget;
+  readonly observedTarget?: ObservedTarget | undefined;
+  readonly targetDivergence?: TargetDivergence | undefined;
   readonly resultText?: string | undefined;
   readonly archiveMode: string;
   readonly archiveHubUrl?: string | undefined;
 }) {
   const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`;
+  const observationLines = formatTargetObservationLines({
+    observedTarget: payload.observedTarget,
+    targetDivergence: payload.targetDivergence,
+  });
   const replyLines = toSafeTextLines(
     payload.resultText,
     "(No text result returned.)",
   );
-  return text.lines([header, ...replyLines]);
+  return text.lines([header, ...observationLines, ...replyLines]);
 }
 
 function presentInvokeOrSendResult<
@@ -166,6 +237,8 @@ function presentInvokeOrSendResult<
         readonly executionTarget: ExecutionTarget;
         readonly effortSelection: AgentSession["effortSelection"];
         readonly workspace: Workspace;
+        readonly observedTarget?: ObservedTarget;
+        readonly targetDivergence?: TargetDivergence;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
         readonly idempotentReplay: boolean;
@@ -178,6 +251,7 @@ function presentInvokeOrSendResult<
         readonly effortSelection: AgentSession["effortSelection"];
         readonly workspace: Workspace;
         readonly observedTarget?: ObservedTarget;
+        readonly targetDivergence?: TargetDivergence;
         readonly resultText?: string;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
@@ -207,6 +281,8 @@ function presentInvokeOrSendResult<
         readonly sessionId: string;
         readonly turnId: string;
         readonly status: TurnStatus;
+        readonly observedTarget?: ObservedTarget;
+        readonly targetDivergence?: TargetDivergence;
         readonly error?: TurnError;
       }) => TTurnFailed;
     };
@@ -251,6 +327,12 @@ function presentInvokeOrSendResult<
       executionTarget: result.session.executionTarget,
       effortSelection: result.session.effortSelection,
       workspace: result.session.workspace,
+      ...(result.turn.observedTarget !== undefined
+        ? { observedTarget: result.turn.observedTarget }
+        : {}),
+      ...(result.turn.targetDivergence !== undefined
+        ? { targetDivergence: result.turn.targetDivergence }
+        : {}),
       archiveMode: result.session.archiveMode,
       ...(result.session.archiveHubUrl !== undefined
         ? { archiveHubUrl: result.session.archiveHubUrl }
@@ -269,6 +351,9 @@ function presentInvokeOrSendResult<
       workspace: result.session.workspace,
       ...(result.turn.observedTarget !== undefined
         ? { observedTarget: result.turn.observedTarget }
+        : {}),
+      ...(result.turn.targetDivergence !== undefined
+        ? { targetDivergence: result.turn.targetDivergence }
         : {}),
       ...(result.turn.resultText !== undefined
         ? { resultText: result.turn.resultText }
@@ -294,6 +379,12 @@ function presentInvokeOrSendResult<
     sessionId: result.session.sessionId,
     turnId: result.turn.turnId,
     status: result.turn.status,
+    ...(result.turn.observedTarget !== undefined
+      ? { observedTarget: result.turn.observedTarget }
+      : {}),
+    ...(result.turn.targetDivergence !== undefined
+      ? { targetDivergence: result.turn.targetDivergence }
+      : {}),
     ...(result.turn.error !== undefined ? { error: result.turn.error } : {}),
   });
 }
@@ -395,7 +486,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -576,7 +667,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -697,7 +788,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -718,7 +809,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       toSingleSafeLine(payload.message, "Send rejected."),
                     ),
                   turnFailed: (payload) =>
-                    text.line(formatTurnOutcomeFailureText(payload)),
+                    formatTurnOutcomeFailureText(payload),
                 },
               }),
             },
@@ -839,7 +930,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -870,7 +961,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       toSingleSafeLine(payload.message, "Invoke rejected."),
                     ),
                   turnFailed: (payload) =>
-                    text.line(formatTurnOutcomeFailureText(payload)),
+                    formatTurnOutcomeFailureText(payload),
                 },
               }),
             },
@@ -947,7 +1038,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -1056,6 +1147,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
             }
             for (const turn of payload.turns) {
               lines.push(`${turn.turnId} (${turn.sessionId}): ${turn.status}`);
+              lines.push(
+                ...formatTargetObservationLines({
+                  observedTarget: turn.observedTarget,
+                  targetDivergence: turn.targetDivergence,
+                }),
+              );
             }
             return text.lines(lines);
           };
@@ -1064,7 +1161,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -1161,7 +1258,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -1182,6 +1279,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     const lines: [string, ...string[]] = [
                       `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sync=${syncSummary}`,
                       `Target: ${payload.session.executionTarget.harness}/${payload.session.executionTarget.model} (${payload.session.effortSelection})`,
+                      ...formatTargetObservationLines({
+                        observedTarget:
+                          payload.latestTurn?.observedTarget ??
+                          payload.session.observedTarget,
+                        targetDivergence: payload.latestTurn?.targetDivergence,
+                      }),
                       ...buildWorkspaceStatusLines(payload.session.workspace),
                     ];
                     if (payload.latestTurn !== undefined) {
@@ -1212,6 +1315,10 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     const lines: [string, ...string[]] = [
                       `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sync=${syncSummary}`,
                       `Target: ${payload.turn.requestedTarget.harness}/${payload.turn.requestedTarget.model} (${payload.turn.effortSelection})`,
+                      ...formatTargetObservationLines({
+                        observedTarget: payload.turn.observedTarget,
+                        targetDivergence: payload.turn.targetDivergence,
+                      }),
                       ...buildWorkspaceStatusLines(payload.session.workspace),
                     ];
                     if (payload.turn.resultText !== undefined) {
@@ -1288,7 +1395,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -1320,7 +1427,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "logs",
         description:
-          "Read structured milestone summaries for a session or stream live milestones via local SSE.",
+          "Read structured milestone summaries for a session or stream live milestones.",
         fields: {
           id: {
             kind: "positional",
@@ -1337,7 +1444,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--follow",
             shortAlias: "-f",
-            description: "Follow live milestone updates over local SSE.",
+            description: "Stream live session milestone updates.",
           },
         },
         input: logsInputSchema,
@@ -1378,7 +1485,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 JSONL stream",
+                description: "Streaming JSONL output",
               }),
               json: execution.structured({
                 description: "Alias of structured JSONL stream",
@@ -1421,7 +1528,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--force",
             description:
-              "Stop any active turn (escalating to process-group kill if needed) and mark aborted once confirmed.",
+              "Force-stop any active turn and terminate its managed process before closing the session.",
           },
           keepWorktree: {
             kind: "flag",
@@ -1486,7 +1593,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -1598,7 +1705,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -1670,7 +1777,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -1739,7 +1846,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",
@@ -1816,7 +1923,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "doctor",
         description:
-          "Read-only node diagnostics covering harnesses, worker pool, timings, storage, and outbox sync.",
+          "Read-only node diagnostics covering harnesses, worker pool, timings, storage, and archive sync.",
         fields: {
           cwd: {
             kind: "valueOption",
@@ -1854,7 +1961,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             default: "structured",
             modes: {
               structured: execution.structured({
-                description: "Machine-readable v3 envelope JSON",
+                description: "Machine-readable structured result",
               }),
               json: execution.structured({
                 description: "Alias of structured JSON output",

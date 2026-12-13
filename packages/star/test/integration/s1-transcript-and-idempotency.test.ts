@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
@@ -39,7 +39,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         );
 
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-2.1.0",
+          harnessVersion: "2.1.0",
           authenticated: true,
           models: [
             {
@@ -54,197 +54,122 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
             {
               matchPrompt: "full-transcript-matrix",
               observedTarget: {
-                harnessVersion: "fake-2.1.0",
                 provider: "acme",
                 model: "acme/shared-model",
                 effort: "medium",
               },
-              events: [
+              emitResultAsDelta: false,
+              updates: [
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "thought_summary",
-                    role: "standalone",
-                    contentText: "Summarized reasoning step",
-                    completeness: "complete",
-                  },
+                  sessionUpdate: "agent_thought_chunk",
+                  messageId: "thought_1",
+                  content: { type: "text", text: "Summarized reasoning step" },
                 },
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "plan",
-                    role: "standalone",
-                    contentText: "1. Inspect files\n2. Apply patch",
-                    completeness: "complete",
-                  },
+                  sessionUpdate: "plan",
+                  entries: [
+                    {
+                      content: "1. Inspect files\n2. Apply patch",
+                      status: "completed",
+                      priority: "high",
+                    },
+                  ],
                 },
                 {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "tc_parent",
-                    toolName: "run_code",
-                    status: "started",
-                    completeness: "unknown",
-                    inputPayload: { script: "read()" },
-                  },
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_parent",
+                  title: "run_code",
+                  kind: "execute",
+                  status: "in_progress",
+                  rawInput: { script: "read()" },
                 },
                 {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "tc_child",
-                    parentToolCallId: "tc_parent",
-                    toolName: "tools.read",
-                    status: "completed",
-                    durationMs: 7,
-                    completeness: "truncated_by_harness",
-                    outputPayload: { preview: "truncated output" },
-                  },
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_child",
+                  parentToolCallId: "tc_parent",
+                  title: "tools.read",
+                  kind: "read",
+                  status: "completed",
+                  omittedBytes: 128,
+                  rawOutput: { preview: "truncated output" },
                 },
                 {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "tc_parent",
-                    toolName: "run_code",
-                    status: "completed",
-                    durationMs: 12,
-                    completeness: "empty",
-                    outputPayload: "",
-                  },
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc_parent",
+                  status: "completed",
+                  rawOutput: "",
                 },
                 {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "tc_sync",
-                    toolName: "list_dir",
-                    status: "completed",
-                    durationMs: 4,
-                    completeness: "complete",
-                    inputPayload: { dir: ".", recursive: false },
-                    outputPayload: { entries: ["README.md"] },
-                  },
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_sync",
+                  title: "list_dir",
+                  status: "completed",
+                  rawInput: { dir: ".", recursive: false },
+                  rawOutput: { entries: ["README.md"] },
                 },
                 {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "tc_late_input",
-                    toolName: "read_file",
-                    status: "started",
-                    completeness: "unknown",
-                  },
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_late_input",
+                  title: "read_file",
+                  status: "in_progress",
                 },
                 {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "tc_late_input",
-                    toolName: "read_file",
-                    status: "completed",
-                    durationMs: 5,
-                    completeness: "complete",
-                    inputPayload: { path: "README.md" },
-                    outputPayload: { content: "# test repo\n" },
-                  },
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc_late_input",
+                  status: "completed",
+                  rawInput: { path: "README.md" },
+                  rawOutput: { fileBody: "# test repo\n" },
                 },
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "patch",
-                    role: "standalone",
-                    contentText: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n",
-                    completeness: "complete",
-                  },
-                },
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "attachment",
-                    role: "standalone",
-                    completeness: "complete",
-                    attachment: {
-                      delivery: "inline_bytes",
-                      mediaType: "application/octet-stream",
-                      originalName: "artifact.bin",
-                      bytesBase64: inlineAttachmentBytes.toString("base64"),
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "att_inline",
+                  content: {
+                    type: "resource",
+                    resource: {
+                      uri: "file:///artifact.bin",
+                      mimeType: "application/octet-stream",
+                      blob: inlineAttachmentBytes.toString("base64"),
                     },
                   },
                 },
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "attachment",
-                    role: "standalone",
-                    completeness: "unknown",
-                    attachment: {
-                      delivery: "external_reference",
-                      mediaType: "image/png",
-                      originalName: "remote.png",
-                      externalUri: "https://example.invalid/not-fetched.png",
-                    },
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "att_ext",
+                  content: {
+                    type: "resource_link",
+                    uri: "https://example.invalid/not-fetched.png",
+                    mimeType: "image/png",
+                    name: "remote.png",
                   },
                 },
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "native_other",
-                    nativeType: "vendor.telemetry_v9",
-                    role: "standalone",
-                    contentText: "vendor custom text",
-                    completeness: "truncated_by_harness",
-                    omittedBytes: 251434,
-                    nativePayload: { rawVendorCode: 77 },
-                    extraFields: {
-                      futureExtensionFlag: true,
-                      nestedMeta: { tag: "alpha" },
-                    },
-                  },
+                  sessionUpdate: "vendor.telemetry_v9",
+                  id: "telemetry_1",
+                  omittedBytes: 251434,
+                  futureExtensionFlag: true,
+                  nestedMeta: { tag: "alpha" },
+                  rawVendorCode: 77,
                 },
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "gap",
-                    role: "gap",
-                    completeness: "missing_gap",
-                    summary: "Simulated stream gap",
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "gap_stream",
+                  _meta: {
+                    transcriptGap: true,
+                    gapSummary: "Simulated stream gap",
                   },
+                  content: { type: "text", text: "" },
                 },
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "msg_large",
-                    role: "final",
-                    contentText: largeOutput,
-                    completeness: "complete",
-                  },
-                },
-                {
-                  method: "turn/usage",
-                  event: {
-                    kind: "usage",
-                    observedAt: "2026-12-13T03:00:00.000Z",
-                    provider: "acme",
-                    model: "acme/shared-model",
-                    tokens: {
-                      inputTokens: 10,
-                      outputTokens: 5,
-                      totalTokens: 15,
-                    },
-                  },
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "msg_large",
+                  content: { type: "text", text: largeOutput },
                 },
               ],
+              usage: {
+                inputTokens: 10,
+                outputTokens: 5,
+                totalTokens: 15,
+              },
               resultText: largeOutput,
             },
           ],
@@ -254,7 +179,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -279,10 +204,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         };
         assert.equal(completed.data.effortSelection, "harness_default");
         assert.equal(completed.data.observedTarget?.effort, "medium");
-        assert.equal(
-          completed.data.observedTarget?.harnessVersion,
-          "fake-2.1.0",
-        );
+        assert.equal(completed.data.observedTarget?.harnessVersion, "2.1.0");
 
         const client = await envCtx.getDaemonClient();
         const txRes = await client.v1.sessions[":sessionId"].transcript.$get({
@@ -300,7 +222,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         for (const entry of harnessEntries) {
           assert.equal(
             entry.harnessVersion,
-            "fake-2.1.0",
+            "2.1.0",
             `Missing or mismatched harnessVersion on ${entry.entryId} (${entry.kind})`,
           );
         }
@@ -312,7 +234,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         assert.equal(ledgerRes.status, 200);
         const ledger = await ledgerRes.json();
         assert.equal(ledger.items.length, 1);
-        assert.equal(ledger.items[0]?.harnessVersion, "fake-2.1.0");
+        assert.equal(ledger.items[0]?.harnessVersion, "2.1.0");
 
         // Verify parent-child toolCalls.
         const childTool = tx.toolCalls.find(
@@ -335,7 +257,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           {
             toolCallId: "tc_late_input",
             expectedInput: { path: "README.md" },
-            expectedOutput: { content: "# test repo\n" },
+            expectedOutput: { fileBody: "# test repo\n" },
           },
         ]) {
           const tc = tx.toolCalls.find(
@@ -359,7 +281,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           });
           assert.equal(inRecRes.status, 200);
           const inRec = await inRecRes.json();
-          assert.equal(inRec.harnessVersion, "fake-2.1.0");
+          assert.equal(inRec.harnessVersion, "2.1.0");
           assert.deepStrictEqual(
             JSON.parse(inRec.contentText ?? ""),
             expectedTool.expectedInput,
@@ -372,7 +294,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           });
           assert.equal(outRecRes.status, 200);
           const outRec = await outRecRes.json();
-          assert.equal(outRec.harnessVersion, "fake-2.1.0");
+          assert.equal(outRec.harnessVersion, "2.1.0");
           assert.deepStrictEqual(
             JSON.parse(outRec.contentText ?? ""),
             expectedTool.expectedOutput,
@@ -397,9 +319,12 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         >;
         assert.equal(nativeOtherRec.futureExtensionFlag, true);
         assert.deepStrictEqual(nativeOtherRec.nestedMeta, { tag: "alpha" });
-        assert.deepStrictEqual(nativeOtherRec.nativePayload, {
-          rawVendorCode: 77,
-        });
+        const nativePayloadUpdate = (
+          nativeOtherRec.nativePayload as {
+            readonly update?: Record<string, unknown>;
+          }
+        )?.update;
+        assert.equal(nativePayloadUpdate?.rawVendorCode, 77);
 
         // Verify inline attachment raw bytes & sha256 vs external reference attachment.
         const inlineIdx = tx.items.find(
@@ -465,8 +390,114 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        writeFileSync(
+          path.join(envCtx.binDir, "codex"),
+          `#!${process.execPath}
+import { createInterface } from "node:readline";
+let threadSeq = 0;
+let turnSeq = 0;
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const txt = line.trim();
+  if (!txt) return;
+  const msg = JSON.parse(txt);
+  if (msg.method === "initialize") {
+    reply(msg.id, { userAgent: "codex-cli/0.177.0 (Linux)" });
+  } else if (msg.method === "account/read") {
+    reply(msg.id, { account: null, requiresOpenaiAuth: false });
+  } else if (msg.method === "config/read") {
+    reply(msg.id, { config: { model_provider: "mock" }, origins: {} });
+  } else if (msg.method === "model/list") {
+    reply(msg.id, {
+      data: [{
+        id: "m1",
+        model: "mock-model",
+        displayName: "Mock Model",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+        defaultReasoningEffort: "low",
+      }],
+      nextCursor: null,
+    });
+  } else if (msg.method === "thread/start") {
+    threadSeq += 1;
+    const tid = "thr_fold_" + String(process.pid) + "_" + String(threadSeq);
+    reply(msg.id, {
+      thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: "low",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+  } else if (msg.method === "turn/start") {
+    turnSeq += 1;
+    const tid = msg.params.threadId;
+    const turnId = "trn_fold_" + String(turnSeq);
+    reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+    notify("turn/started", { threadId: tid, turn: { id: turnId, items: [], status: "inProgress" } });
+    notify("item/agentMessage/delta", { threadId: tid, turnId, itemId: "eq-item", delta: "Equiv " });
+    notify("item/agentMessage/delta", { threadId: tid, turnId, itemId: "eq-item", delta: "Message" });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: { id: "eq-item", type: "agentMessage", text: "Equiv Message", phase: "final_answer" },
+    });
+    notify("item/agentMessage/delta", { threadId: tid, turnId, itemId: "interleave-a", delta: "A1-" });
+    notify("item/reasoning/summaryTextDelta", { threadId: tid, turnId, itemId: "interleave-b", delta: "B1-" });
+    notify("item/agentMessage/delta", { threadId: tid, turnId, itemId: "interleave-a", delta: "A2" });
+    notify("item/agentMessage/delta", { threadId: tid, turnId, itemId: "mismatch-item", delta: "draft-text" });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: { id: "mismatch-item", type: "agentMessage", text: "revised-final-text", phase: "final_answer" },
+    });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: {
+        id: "dup_1",
+        type: "commandExecution",
+        command: "echo same",
+        status: "completed",
+        exitCode: 0,
+        aggregatedOutput: "same-payload",
+      },
+    });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: {
+        id: "dup_2",
+        type: "commandExecution",
+        command: "echo same",
+        status: "completed",
+        exitCode: 0,
+        aggregatedOutput: "same-payload",
+      },
+    });
+    notify("turn/completed", {
+      threadId: tid,
+      turnId,
+      turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+    });
+  }
+});
+`,
+          "utf8",
+        );
+        chmodSync(path.join(envCtx.binDir, "codex"), 0o755);
+
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -479,145 +510,19 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           ],
           turns: [
             {
-              matchPrompt: "folding-matrix",
-              events: [
-                // 1. Equivalent deltas + final -> folds into 1 final entry, 1 blob.
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "eq-item",
-                    role: "delta",
-                    contentText: "Equiv ",
-                    completeness: "unknown",
-                  },
-                },
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "eq-item",
-                    role: "delta",
-                    contentText: "Message",
-                    completeness: "unknown",
-                  },
-                },
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "eq-item",
-                    role: "final",
-                    contentText: "Equiv Message",
-                    completeness: "complete",
-                  },
-                },
-                // 2. Interleaved delta-only items -> preserved in observed order without mixing.
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "interleave-a",
-                    role: "delta",
-                    contentText: "A1-",
-                    completeness: "unknown",
-                  },
-                },
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "thought",
-                    nativeItemId: "interleave-b",
-                    role: "delta",
-                    contentText: "B1-",
-                    completeness: "unknown",
-                  },
-                },
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "interleave-a",
-                    role: "delta",
-                    contentText: "A2",
-                    completeness: "unknown",
-                  },
-                },
-                // 3. Mismatching delta + final -> both preserved in observed order.
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "mismatch-item",
-                    role: "delta",
-                    contentText: "draft-text",
-                    completeness: "unknown",
-                  },
-                },
-                {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "mismatch-item",
-                    role: "final",
-                    contentText: "revised-final-text",
-                    completeness: "complete",
-                  },
-                },
-                // 4. Two independent calls with identical payload -> two distinct entryIds & sequences.
-                {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "dup_1",
-                    toolName: "echo",
-                    status: "completed",
-                    completeness: "complete",
-                    outputPayload: { same: "payload" },
-                  },
-                },
-                {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "dup_2",
-                    toolName: "echo",
-                    status: "completed",
-                    completeness: "complete",
-                    outputPayload: { same: "payload" },
-                  },
-                },
-              ],
-              resultText: "done",
-            },
-            {
               matchPrompt: "crash-lost",
               crashMidTurn: true,
+              crashDelayMs: 30,
               observedTarget: {
-                harnessVersion: "fake-1.0.0",
                 provider: "acme",
                 model: "acme/shared-model",
                 effort: "high",
               },
-              events: [
+              updates: [
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    nativeItemId: "partial-crash",
-                    role: "delta",
-                    contentText: "partial before crash",
-                    completeness: "partial_interrupted",
-                  },
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "partial-crash",
+                  content: { type: "text", text: "partial before crash" },
                 },
               ],
             },
@@ -628,9 +533,9 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "codex",
             "--model",
-            "acme/shared-model",
+            "mock-model",
             "--workspace",
             "inherit",
             "-p",
@@ -639,7 +544,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
-        assert.equal(foldRes.exitCode, 0);
+        assert.equal(foldRes.exitCode, 0, foldRes.stderr);
         const foldSid = (
           JSON.parse(foldRes.stdout) as {
             readonly data: { readonly sessionId: string };
@@ -659,14 +564,14 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         );
         assert.ok(foldHarnessEntries.length > 0);
         for (const entry of foldHarnessEntries) {
-          assert.equal(entry.harnessVersion, "fake-1.0.0");
+          assert.equal(entry.harnessVersion, "0.177.0");
         }
 
-        // Equivalent item folded into 1 final entry and pruned delta blobs (1 prompt + 1 folded + 3 interleaved + 2 mismatch + 1 shared dup = 8).
+        // Equivalent item folded into 1 final entry and pruned delta blobs (1 prompt + 1 folded + 3 interleaved + 2 mismatch + 2 shared dup in/out = 9).
         const eqEntries = tx.items.filter((i) => i.nativeItemId === "eq-item");
         assert.equal(eqEntries.length, 1);
         assert.equal(eqEntries[0]?.role, "final");
-        assert.equal(tx.uniqueBlobCount, 8);
+        assert.equal(tx.uniqueBlobCount, 9);
 
         // Interleaved delta-only entries remain in observed sequence order.
         const interleaveEntries = tx.items.filter(
@@ -690,22 +595,30 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         );
 
         // Two identical tool calls keep separate records while sharing content blob hash.
-        const dupToolEntries = tx.items.filter(
-          (i) => i.toolCallId === "dup_1" || i.toolCallId === "dup_2",
+        const dupToolCalls = tx.toolCalls.filter(
+          (tc) => tc.toolCallId === "dup_1" || tc.toolCallId === "dup_2",
         );
-        assert.equal(dupToolEntries.length, 2);
+        assert.equal(dupToolCalls.length, 2);
+        const dupToolEntries = dupToolCalls.map((tc) => {
+          const entry = tx.items.find((i) => i.entryId === tc.outputEntryId);
+          assert.ok(
+            entry !== undefined,
+            `Missing output entry for ${tc.toolCallId}`,
+          );
+          return entry;
+        });
         assert.notEqual(dupToolEntries[0]?.entryId, dupToolEntries[1]?.entryId);
         assert.equal(
           dupToolEntries[0]?.contentBlobHash,
           dupToolEntries[1]?.contentBlobHash,
         );
 
-        // Crash mid-turn settles turn to `lost` while preserving partial delta.
+        // Crash mid-turn settles turn to `lost` while preserving observedTarget & nativeSessionId reported before crash.
         const crashRes = await runSourceCliCommand({
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -733,7 +646,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         const lostDetail = await lostDetailRes.json();
         assert.equal(
           lostDetail.session.observedTarget?.harnessVersion,
-          "fake-1.0.0",
+          "0.8.8",
         );
         assert.equal(lostDetail.session.observedTarget?.provider, "acme");
         assert.equal(
@@ -768,7 +681,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -801,7 +714,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         const [r1, r2] = await Promise.all([
           client.v1.sessions.invoke.$post({
             json: {
-              harness: "fake",
+              harness: "mcode",
               model: "acme/shared-model",
               workspace: "inherit",
               cwd: envCtx.repoDir,
@@ -811,7 +724,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           }),
           client.v1.sessions.invoke.$post({
             json: {
-              harness: "fake",
+              harness: "mcode",
               model: "acme/shared-model",
               workspace: "inherit",
               cwd: envCtx.repoDir,
@@ -840,7 +753,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         // 2. Changing only the provider with the same requestId returns 409 conflict.
         const providerConflict = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "globex/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -857,7 +770,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         const { readFileSync } = await import("node:fs");
         const pathMod = await import("node:path");
         const manifest = JSON.parse(
-          readFileSync(pathMod.join(process.cwd(), "package.json"), "utf8"),
+          readFileSync(pathMod.join(packageRoot, "package.json"), "utf8"),
         ) as {
           readonly bin: Readonly<Record<string, string>>;
           readonly version?: string;
@@ -869,7 +782,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
             identity.commandName,
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -893,7 +806,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -949,7 +862,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         const epipeDoneGate = path.join(envCtx.rootDir, "epipe.done");
 
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -986,7 +899,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         // 1. Acceptance & requestId durability BEFORE harness turn/start completes.
         const acceptRes = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -1006,7 +919,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
 
         const preDeliveryReplay = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -1021,7 +934,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
 
         const preDeliveryConflict = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -1058,7 +971,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
             cliEntry,
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1087,7 +1000,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
         // Verify turn was NOT interrupted and is still running until gate releases.
         const midReplay = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -1105,7 +1018,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1142,7 +1055,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
             cliEntry,
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1166,7 +1079,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
 
         const midEpipeReplay = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -1189,7 +1102,7 @@ void describe("S1 transcript completeness, folding, and invoke requestId idempot
           args: [
             "invoke",
             "--harness",
-            "fake",
+            "mcode",
             "--model",
             "acme/shared-model",
             "--workspace",

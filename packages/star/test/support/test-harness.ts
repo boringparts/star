@@ -21,22 +21,28 @@ import {
   type DaemonClient,
 } from "../../src/rpc/ensure-daemon.ts";
 import { resolveStarPaths } from "../../src/shared/paths.ts";
-import type { FakeHarnessConfig } from "./fake-harness-bin.ts";
-import { sanitizeIsolatedBaseEnv } from "./opencode-test-env.ts";
+import {
+  buildIsolatedPathWithoutHarnesses,
+  sanitizeIsolatedBaseEnv,
+} from "./codex-test-env.ts";
+import {
+  installFakeAcpBinaries,
+  type FakeAcpConfig,
+} from "./fake-acp-harness.ts";
 
 const supportDir = path.dirname(fileURLToPath(import.meta.url));
 export const packageRoot = path.resolve(supportDir, "..", "..");
-export const fakeHarnessBinPath = path.join(supportDir, "fake-harness-bin.ts");
 
 export type IsolatedTestEnv = {
   readonly rootDir: string;
   readonly repoDir: string;
   readonly stateDir: string;
+  readonly binDir: string;
   readonly socketPath: string;
   readonly fakeConfigPath: string;
   readonly seed: string;
   readonly env: Record<string, string>;
-  writeFakeConfig(config: FakeHarnessConfig): void;
+  writeFakeConfig(config: FakeAcpConfig): void;
   getDaemonClient(): Promise<DaemonClient>;
   readDiagnostics(): Promise<DaemonDiagnostics | undefined>;
   killDaemonForcefully(): Promise<void>;
@@ -65,15 +71,16 @@ async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<boolean> {
 
 /**
  * Allocates an isolated Git repository, state dir, short IPC socket, and fake
- * harness config. Before cleaning up on success, verifies via public `/diagnostics`
- * that zero managed harness subprocesses remain alive. On failure, preserves the
- * temp directory and logs seed & diagnostic evidence for replay.
+ * ACP harness binaries on `PATH`. Before cleaning up on success, verifies via
+ * public `/diagnostics` that zero managed harness subprocesses remain alive.
  */
 export async function withIsolatedTestEnv(
   t: TestContext,
   options: {
     readonly initGit?: boolean;
-    readonly fakeConfig?: FakeHarnessConfig;
+    readonly fakeConfig?: FakeAcpConfig;
+    readonly installMcode?: boolean;
+    readonly installAgy?: boolean;
     readonly extraEnv?: Readonly<Record<string, string>>;
     readonly assertCleanManagedProcesses?: boolean;
   },
@@ -84,6 +91,7 @@ export async function withIsolatedTestEnv(
   const homeDir = path.join(rootDir, "home");
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
+  const binDir = path.join(rootDir, "bin");
   const codexHome = path.join(rootDir, "codex-home");
   const opencodeXdg = path.join(rootDir, "opencode-xdg");
   const sockDir = mkdtempSync(path.join(tmpdir(), "ss-"));
@@ -109,12 +117,19 @@ export async function withIsolatedTestEnv(
     execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir });
   }
 
-  const writeFakeConfig = (config: FakeHarnessConfig) => {
+  installFakeAcpBinaries({
+    binDir,
+    configPath: fakeConfigPath,
+    installMcode: options.installMcode,
+    installAgy: options.installAgy,
+  });
+
+  const writeFakeConfig = (config: FakeAcpConfig) => {
     writeFileSync(fakeConfigPath, JSON.stringify(config, null, 2), "utf8");
   };
   writeFakeConfig(
     options.fakeConfig ?? {
-      harnessVersion: "fake-1.0.0",
+      harnessVersion: "0.8.8",
       authenticated: true,
       models: [
         {
@@ -137,13 +152,23 @@ export async function withIsolatedTestEnv(
     },
   );
 
+  const sanitizedPath = buildIsolatedPathWithoutHarnesses(
+    process.env.PATH,
+    new Set(["codex", "opencode", "agy", "mcode"]),
+    rootDir,
+  );
+  const isolatedPath = [binDir, ...(sanitizedPath ? [sanitizedPath] : [])].join(
+    path.delimiter,
+  );
+
   const env = sanitizeIsolatedBaseEnv(process.env, {
+    PATH: isolatedPath,
     HOME: homeDir,
     CODEX_HOME: codexHome,
     MINIMAX_DATA_DIR: path.join(rootDir, "minimax-data"),
     STAR_AGY_APP_DATA_DIR: "agy-app",
     STAR_AGY_GEMINI_DIR: ".agy-gem",
-    STAR_DISABLE_AGY_QUOTA: "1",
+    STAR_DISABLE_AGY_QUOTA: options.installAgy === true ? "0" : "1",
     STAR_CODEX_DISABLE_FEATURES: JSON.stringify([
       "daemon_auto_start",
       "in_app_updates",
@@ -160,8 +185,7 @@ export async function withIsolatedTestEnv(
     STAR_STATE_DIR: stateDir,
     STAR_SOCKET_PATH: socketPath,
     STAR_NODE_NAME: "test-node",
-    STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
-    STAR_TEST_FAKE_HARNESS_CONFIG: fakeConfigPath,
+    STAR_FAKE_ACP_CONFIG: fakeConfigPath,
     ...options.extraEnv,
   });
   if (options.extraEnv?.STAR_HUB_URL === undefined) {
@@ -219,6 +243,7 @@ export async function withIsolatedTestEnv(
     rootDir,
     repoDir,
     stateDir,
+    binDir,
     socketPath,
     fakeConfigPath,
     seed,

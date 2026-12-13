@@ -758,11 +758,133 @@ function extractExtraFields(
   return Object.keys(extra).length > 0 ? extra : undefined;
 }
 
+type ExtractedAcpAttachment = {
+  readonly delivery: "inline_bytes" | "external_reference";
+  readonly mediaType?: string | undefined;
+  readonly originalName?: string | undefined;
+  readonly bytesBase64?: string | undefined;
+  readonly externalUri?: string | undefined;
+};
+
+function basenameFromUri(uri: string | undefined): string | undefined {
+  if (uri === undefined || uri.length === 0) {
+    return undefined;
+  }
+  const clean = uri.split(/[?#]/u)[0] ?? "";
+  const tail = clean.split("/").pop();
+  return tail !== undefined && tail.length > 0 ? tail : undefined;
+}
+
+function readPositiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : undefined;
+}
+
+function extractAcpOmittedBytes(
+  update: Record<string, unknown>,
+): number | undefined {
+  const direct = readPositiveInt(update.omittedBytes);
+  if (direct !== undefined) {
+    return direct;
+  }
+  if (isPlainRecord(update._meta)) {
+    return readPositiveInt(update._meta.omittedBytes);
+  }
+  return undefined;
+}
+
+function extractAcpAttachmentFromBlock(
+  block: unknown,
+): ExtractedAcpAttachment | undefined {
+  if (!isPlainRecord(block)) {
+    return undefined;
+  }
+  if (block.type === "content" && block.content !== undefined) {
+    return extractAcpAttachmentFromBlock(block.content);
+  }
+  const metaName =
+    isPlainRecord(block._meta) && typeof block._meta.name === "string"
+      ? nonEmptyTrimmed(block._meta.name)
+      : undefined;
+  const blockName = nonEmptyTrimmed(block.name) ?? metaName;
+
+  if (
+    block.type === "image" &&
+    typeof block.data === "string" &&
+    block.data.length > 0
+  ) {
+    const mediaType = nonEmptyTrimmed(block.mimeType);
+    return {
+      delivery: "inline_bytes",
+      ...(mediaType !== undefined ? { mediaType } : {}),
+      ...(blockName !== undefined ? { originalName: blockName } : {}),
+      bytesBase64: block.data,
+    };
+  }
+
+  if (block.type === "resource" && isPlainRecord(block.resource)) {
+    const res = block.resource;
+    const uri = nonEmptyTrimmed(res.uri);
+    const mediaType = nonEmptyTrimmed(res.mimeType);
+    const originalName = blockName ?? basenameFromUri(uri);
+    if (typeof res.blob === "string" && res.blob.length > 0) {
+      return {
+        delivery: "inline_bytes",
+        ...(mediaType !== undefined ? { mediaType } : {}),
+        ...(originalName !== undefined ? { originalName } : {}),
+        bytesBase64: res.blob,
+      };
+    }
+    if (uri !== undefined && typeof res.text !== "string") {
+      return {
+        delivery: "external_reference",
+        externalUri: uri,
+        ...(mediaType !== undefined ? { mediaType } : {}),
+        ...(originalName !== undefined ? { originalName } : {}),
+      };
+    }
+  }
+
+  if (block.type === "resource_link") {
+    const uri = nonEmptyTrimmed(block.uri);
+    if (uri !== undefined) {
+      const mediaType = nonEmptyTrimmed(block.mimeType);
+      const originalName = blockName ?? basenameFromUri(uri);
+      return {
+        delivery: "external_reference",
+        externalUri: uri,
+        ...(mediaType !== undefined ? { mediaType } : {}),
+        ...(originalName !== undefined ? { originalName } : {}),
+      };
+    }
+  }
+  return undefined;
+}
+
+function extractAcpAttachmentBlocks(
+  content: unknown,
+): readonly ExtractedAcpAttachment[] {
+  if (Array.isArray(content)) {
+    const out: ExtractedAcpAttachment[] = [];
+    for (const part of content) {
+      const att = extractAcpAttachmentFromBlock(part);
+      if (att !== undefined) {
+        out.push(att);
+      }
+    }
+    return out;
+  }
+  const single = extractAcpAttachmentFromBlock(content);
+  return single !== undefined ? [single] : [];
+}
+
 export type MappedAcpSessionUpdate = {
   readonly events: readonly HarnessStreamEvent[];
   readonly assistantTextDelta?: string | undefined;
   readonly updatedConfigOptions?: readonly AcpConfigOption[] | undefined;
   readonly contextUpdate?: AcpContextWindowUpdate | undefined;
+  readonly gapDetected?: boolean | undefined;
 };
 
 /**
@@ -833,28 +955,83 @@ export function mapAcpSessionUpdate(
 
   if (updateType === "agent_message_chunk") {
     const text = extractAcpTextContent(update.content);
+    const attachments = extractAcpAttachmentBlocks(update.content);
+    const omittedBytes = extractAcpOmittedBytes(update);
+    const hasMetaGap =
+      omittedBytes !== undefined ||
+      (isPlainRecord(update._meta) && update._meta.transcriptGap === true);
     const nativeItemId = nonEmptyTrimmed(update.messageId);
     const extraFields = extractExtraFields(
       update,
       new Set(["sessionUpdate", "messageId", "content"]),
     );
+    const events: HarnessStreamEvent[] = [];
+    if (text.length > 0 || (attachments.length === 0 && !hasMetaGap)) {
+      events.push({
+        kind: "transcript_item",
+        ...versionField,
+        itemKind: "assistant_message",
+        role: "delta",
+        observedAt: context.observedAt,
+        nativeType: "agent_message_chunk",
+        ...(nativeItemId !== undefined ? { nativeItemId } : {}),
+        contentText: text,
+        completeness: "unknown",
+        ...(extraFields !== undefined ? { extraFields } : {}),
+        nativePayload: rawParams,
+      });
+    }
+    for (const [attIdx, att] of attachments.entries()) {
+      const attNativeId =
+        nativeItemId !== undefined
+          ? attachments.length === 1 && text.length === 0
+            ? nativeItemId
+            : `${nativeItemId}:attachment:${String(attIdx)}`
+          : undefined;
+      events.push({
+        kind: "transcript_item",
+        ...versionField,
+        itemKind: "attachment",
+        role: "standalone",
+        observedAt: context.observedAt,
+        nativeType: "agent_message_chunk",
+        ...(attNativeId !== undefined ? { nativeItemId: attNativeId } : {}),
+        contentText:
+          att.originalName !== undefined
+            ? `Attached ${att.originalName}`
+            : "Attached binary content",
+        completeness: "complete",
+        attachment: att,
+        ...(extraFields !== undefined ? { extraFields } : {}),
+        nativePayload: rawParams,
+      });
+    }
+    if (hasMetaGap) {
+      const metaGapSummary =
+        isPlainRecord(update._meta) &&
+        typeof update._meta.gapSummary === "string" &&
+        update._meta.gapSummary.trim().length > 0
+          ? update._meta.gapSummary.trim()
+          : "Harness reported omitted transcript chunk.";
+      events.push({
+        kind: "transcript_item",
+        ...versionField,
+        itemKind: "gap",
+        role: "gap",
+        observedAt: context.observedAt,
+        nativeType: "agent_message_chunk",
+        completeness: "missing_gap",
+        ...(omittedBytes !== undefined ? { omittedBytes } : {}),
+        summary: metaGapSummary,
+        nativePayload: rawParams,
+      });
+    }
     return {
-      assistantTextDelta: text,
-      events: [
-        {
-          kind: "transcript_item",
-          ...versionField,
-          itemKind: "assistant_message",
-          role: "delta",
-          observedAt: context.observedAt,
-          nativeType: "agent_message_chunk",
-          ...(nativeItemId !== undefined ? { nativeItemId } : {}),
-          contentText: text,
-          completeness: "unknown",
-          ...(extraFields !== undefined ? { extraFields } : {}),
-          nativePayload: rawParams,
-        },
-      ],
+      ...(text.length > 0 || (attachments.length === 0 && !hasMetaGap)
+        ? { assistantTextDelta: text }
+        : {}),
+      ...(hasMetaGap ? { gapDetected: true } : {}),
+      events,
     };
   }
 
@@ -953,9 +1130,25 @@ export function mapAcpSessionUpdate(
         : existing?.outputText);
     const isTerminal =
       status === "completed" || status === "failed" || status === "interrupted";
-    const completeness: TranscriptCompleteness = isTerminal
-      ? "complete"
-      : "unknown";
+    const omittedBytes = extractAcpOmittedBytes(update);
+    const hasTruncatedMeta =
+      omittedBytes !== undefined ||
+      (isPlainRecord(update._meta) && update._meta.truncated === true);
+    const completeness: TranscriptCompleteness =
+      status === "interrupted"
+        ? "partial_interrupted"
+        : hasTruncatedMeta
+          ? "truncated_by_harness"
+          : isTerminal
+            ? hasOwnRawOutput &&
+              rawOutput === "" &&
+              update.content === undefined &&
+              update.locations === undefined &&
+              status === "completed"
+              ? "empty"
+              : "complete"
+            : "unknown";
+    const toolAttachments = extractAcpAttachmentBlocks(update.content);
     const inputPayload = toJsonPayloadRecord(rawInput, "input");
     const outputPayload = toJsonPayloadRecord(rawOutput, "output");
     const isEmptyPlaceholderInput =
@@ -999,6 +1192,7 @@ export function mapAcpSessionUpdate(
         status,
         observedAt: context.observedAt,
         completeness,
+        ...(omittedBytes !== undefined ? { omittedBytes } : {}),
         ...(inputPayload !== undefined ? { inputCompleteness } : {}),
         ...(allowInputUpdate ? { allowInputUpdate: true } : {}),
         ...(inputPayload !== undefined ? { inputPayload } : {}),
@@ -1007,6 +1201,25 @@ export function mapAcpSessionUpdate(
         nativePayload: rawParams,
       },
     ];
+    for (const [attIdx, att] of toolAttachments.entries()) {
+      events.push({
+        kind: "transcript_item",
+        ...versionField,
+        itemKind: "attachment",
+        role: "standalone",
+        observedAt: context.observedAt,
+        nativeType: updateType,
+        nativeItemId: `${toolCallId}:attachment:${String(attIdx)}`,
+        toolCallId,
+        contentText:
+          att.originalName !== undefined
+            ? `Attached ${att.originalName}`
+            : "Attached binary content",
+        completeness: "complete",
+        attachment: att,
+        nativePayload: rawParams,
+      });
+    }
 
     // If a parent tool completion arrives with `ptc.child_calls`, emit a link-only update so existing child outputs are never overwritten.
     for (const childId of extractPtcChildLinks(update, toolCallId)) {
@@ -1043,6 +1256,7 @@ export function mapAcpSessionUpdate(
     nonEmptyTrimmed(update.messageId) ??
     nonEmptyTrimmed(update.id) ??
     nonEmptyTrimmed(update.toolCallId);
+  const omittedBytes = extractAcpOmittedBytes(update);
   const extraFields = extractExtraFields(
     update,
     new Set(["sessionUpdate", "messageId", "id", "toolCallId"]),
@@ -1058,7 +1272,9 @@ export function mapAcpSessionUpdate(
         nativeType: updateType,
         ...(nativeItemId !== undefined ? { nativeItemId } : {}),
         contentText: JSON.stringify(rawParams),
-        completeness: "complete",
+        completeness:
+          omittedBytes !== undefined ? "truncated_by_harness" : "complete",
+        ...(omittedBytes !== undefined ? { omittedBytes } : {}),
         ...(extraFields !== undefined ? { extraFields } : {}),
         nativePayload: rawParams,
       },

@@ -14,6 +14,8 @@ import type {
 } from "@star/protocol";
 import {
   buildSafeAttachmentExportPath,
+  canonicalSha256,
+  hubDiagnosticsSchema,
   hubExportRecordSchema,
   isSafeRelativeExportPath,
 } from "@star/protocol";
@@ -176,7 +178,7 @@ export async function verifyHubRpcCompileContracts(
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
 
-  // Positive compile-time checks for ticket 08 list & export endpoints.
+  // Positive compile-time checks for node list, model catalog, session list, and export endpoints.
   const nodesRes = await client.api.v1.nodes.$get(
     { query: { nodeId: "node-a", limit: "10" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
@@ -4401,4 +4403,215 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
       );
     },
   );
+
+  void it("exposes GET /diagnostics on root path with read-only auth and preserves turn targetDivergence across ingest/readback/export", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "hub-diag-div-"));
+    const storage = new HubStorage({
+      dbPath: path.join(dir, "hub.sqlite"),
+    });
+    const app = createHubApp({
+      storage,
+      ingestToken: INGEST_TOKEN,
+      readToken: READ_TOKEN,
+    });
+    const client = hc<HubApi>("http://hub.local", {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+        Promise.resolve(app.request(input, init)),
+    });
+
+    try {
+      const noAuth = await app.request("/diagnostics");
+      assert.equal(noAuth.status, 401);
+
+      const wrongRole = await app.request("/diagnostics", {
+        headers: makeAuthHeaders(INGEST_TOKEN),
+      });
+      assert.equal(wrongRole.status, 403);
+
+      const okRoot = await app.request("/diagnostics", {
+        headers: makeAuthHeaders(READ_TOKEN),
+      });
+      assert.equal(okRoot.status, 200);
+      const okV1 = await client.api.v1.diagnostics.$get(undefined, {
+        headers: makeAuthHeaders(READ_TOKEN),
+      });
+      assert.equal(okV1.status, 200);
+      const rootBody = hubDiagnosticsSchema.parse(await okRoot.json());
+      const v1Body = hubDiagnosticsSchema.parse(await okV1.json());
+      assert.deepStrictEqual(rootBody.storage, v1Body.storage);
+      assert.deepStrictEqual(rootBody.nodes, v1Body.nodes);
+
+      const baseTarget = {
+        harness: "codex" as const,
+        model: "model-requested",
+        effort: "high" as const,
+      };
+      const divergedObserved = {
+        harnessVersion: "1.0.0",
+        provider: "rerouted",
+        model: "model-actual",
+        effort: "low" as const,
+      };
+      const divergence = {
+        requested: baseTarget,
+        observed: divergedObserved,
+        reason: "model_and_effort_changed",
+      };
+      const ts = "2026-12-13T11:00:00.000Z";
+      const sessionObj = {
+        sessionId: "ses_div_1",
+        nodeId: "node-div",
+        lifecycle: "open" as const,
+        summaryStatus: "idle" as const,
+        executionTarget: baseTarget,
+        effortSelection: "explicit" as const,
+        observedTarget: divergedObserved,
+        workspace: {
+          mode: "inherit" as const,
+          requestedCwd: "/repo",
+          effectiveCwd: "/repo",
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        archiveMode: "hub" as const,
+        archiveHubUrl: "http://hub.local",
+        nativeContextRecoverable: true,
+        turnCount: 1,
+        latestTurnStatus: "completed" as const,
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      const turnObj = {
+        turnId: "trn_div_1",
+        sessionId: "ses_div_1",
+        turnSeq: 1,
+        status: "completed" as const,
+        requestedTarget: baseTarget,
+        effortSelection: "explicit" as const,
+        observedTarget: divergedObserved,
+        targetDivergence: divergence,
+        resultText: "done",
+        hasTranscriptGap: false,
+        startedAt: ts,
+        endedAt: ts,
+      };
+      const entryObj = {
+        entryId: "ent_div_1",
+        sessionId: "ses_div_1",
+        sequence: 1,
+        turnId: "trn_div_1",
+        observedAt: ts,
+        source: "harness" as const,
+        harness: "codex" as const,
+        kind: "assistant_message" as const,
+        role: "final" as const,
+        byteLength: 4,
+        completeness: "complete" as const,
+        contentText: "done",
+      };
+      const milestoneObj = {
+        milestoneId: "mil_div_1",
+        sessionId: "ses_div_1",
+        sequence: 1,
+        turnId: "trn_div_1",
+        kind: "target_diverged" as const,
+        observedAt: ts,
+        summary:
+          "Harness switched target from model-requested to model-actual.",
+      };
+      const batch: HubIngestBatchRequest = {
+        nodeId: "node-div",
+        sentAt: ts,
+        diagnostics: makeDaemonDiagnostics({
+          nodeId: "node-div",
+          observedAt: ts,
+          pendingCount: 0,
+          gapsCount: 0,
+          harnesses: [],
+        }),
+        sessions: [
+          {
+            factHash: canonicalSha256(sessionObj),
+            session: sessionObj,
+          },
+        ],
+        turns: [
+          {
+            factHash: canonicalSha256(turnObj),
+            turn: turnObj,
+            observedTarget: divergedObserved,
+          },
+        ],
+        toolCalls: [],
+        transcriptEntries: [
+          {
+            factHash: canonicalSha256(entryObj),
+            entry: entryObj,
+          },
+        ],
+        blobs: [],
+        attachments: [],
+        milestones: [
+          {
+            factHash: canonicalSha256(milestoneObj),
+            milestone: milestoneObj,
+          },
+        ],
+        usageLedger: [],
+        quotaSnapshots: [],
+      };
+
+      const ingestRes = await client.api.v1.ingest.batch.$post(
+        { json: batch },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(ingestRes.status, 200);
+
+      // Identical re-ingest with targetDivergence deduplicates without conflict.
+      const dedupRes = await client.api.v1.ingest.batch.$post(
+        { json: { ...batch, sentAt: "2026-12-13T11:00:05.000Z" } },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(dedupRes.status, 200);
+
+      const turnDetailRes = await client.api.v1.turns[":turnId"].$get(
+        { param: { turnId: "trn_div_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(turnDetailRes.status, 200);
+      if (turnDetailRes.status === 200) {
+        const turnDetail = await turnDetailRes.json();
+        assert.deepStrictEqual(turnDetail.turn.targetDivergence, divergence);
+        assert.equal(turnDetail.milestones[0]?.kind, "target_diverged");
+      }
+
+      const sesDetailRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_div_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(sesDetailRes.status, 200);
+      if (sesDetailRes.status === 200) {
+        const sesDetail = await sesDetailRes.json();
+        assert.deepStrictEqual(
+          sesDetail.turns[0]?.targetDivergence,
+          divergence,
+        );
+      }
+
+      const exportRes = await client.api.v1.export.jsonl.$get(
+        { query: { sessionId: "ses_div_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(exportRes.status, 200);
+      const exported = (await exportRes.text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+      assert.deepStrictEqual(exported[0]?.targetDivergence, divergence);
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

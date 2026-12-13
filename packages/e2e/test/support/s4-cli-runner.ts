@@ -9,7 +9,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import {
@@ -291,12 +291,13 @@ function parseArchiveSync(
 }
 
 function buildLivePath(currentPath: string | undefined): string {
+  const userHome = homedir();
   const candidates = [
     path.dirname(process.execPath),
-    "/root/.local/share/pnpm/bin",
-    "/root/.opencode/bin",
-    "/root/.minimax-code/bin",
-    "/root/.local/bin",
+    path.join(userHome, ".local", "share", "pnpm", "bin"),
+    path.join(userHome, ".opencode", "bin"),
+    path.join(userHome, ".minimax-code", "bin"),
+    path.join(userHome, ".local", "bin"),
     ...(currentPath !== undefined && currentPath.length > 0
       ? currentPath.split(path.delimiter)
       : []),
@@ -697,7 +698,7 @@ async function seedIsolatedGitRepo(repoDir: string): Promise<string> {
 export async function createIsolatedNodeContext(options: {
   readonly mode: "fake" | "live";
   readonly hub: StartedS4HubCompose;
-  readonly fakeHarnessPath?: string;
+  readonly fakeBinDir?: string;
   readonly syncIntervalMs?: number;
 }): Promise<IsolatedNodeContext> {
   // Keep root prefix short so Unix domain socket paths always remain under 96 UTF-8 bytes.
@@ -729,9 +730,8 @@ export async function createIsolatedNodeContext(options: {
       // Do not pass STAR_DISABLE_AGY_QUOTA=1 or inject mock model configs in live mode.
     } else {
       assert.ok(
-        options.fakeHarnessPath !== undefined &&
-          options.fakeHarnessPath.length > 0,
-        "fakeHarnessPath is required when mode === 'fake'",
+        options.fakeBinDir !== undefined && options.fakeBinDir.length > 0,
+        "fakeBinDir is required when mode === 'fake'",
       );
       const fakeHomeDir = path.join(rootDir, "fake-home");
       await Promise.all([
@@ -739,13 +739,18 @@ export async function createIsolatedNodeContext(options: {
         mkdir(path.join(fakeHomeDir, ".local", "share"), { recursive: true }),
         mkdir(path.join(fakeHomeDir, ".codex"), { recursive: true }),
       ]);
-      starEnv.PATH = `${path.dirname(process.execPath)}${path.delimiter}/usr/local/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
+      starEnv.PATH = [
+        options.fakeBinDir,
+        path.dirname(process.execPath),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+      ].join(path.delimiter);
       starEnv.HOME = fakeHomeDir;
       starEnv.XDG_CONFIG_HOME = path.join(fakeHomeDir, ".config");
       starEnv.XDG_DATA_HOME = path.join(fakeHomeDir, ".local", "share");
       starEnv.CODEX_HOME = path.join(fakeHomeDir, ".codex");
-      starEnv.STAR_DISABLE_AGY_QUOTA = "1";
-      starEnv.STAR_TEST_FAKE_HARNESS = options.fakeHarnessPath;
+      starEnv.MINIMAX_DATA_DIR = path.join(fakeHomeDir, "minimax-data");
     }
 
     starEnv.STAR_STATE_DIR = stateDir;

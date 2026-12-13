@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { resolveStarPaths } from "../../src/rpc/ipc-endpoint.ts";
+import { resolveStarPaths } from "../../src/shared/paths.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 
 void describe("IPC endpoint and SQLite storage", () => {

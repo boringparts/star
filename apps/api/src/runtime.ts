@@ -160,6 +160,9 @@ export function createHubApp(options: HubAppOptions) {
         return context.json(outcome.ack, 200);
       },
     )
+    .get("/diagnostics", requireReadAuth, (context) =>
+      context.json(storage.getDiagnostics(), 200),
+    )
     .get("/api/v1/diagnostics", requireReadAuth, (context) =>
       context.json(storage.getDiagnostics(), 200),
     )

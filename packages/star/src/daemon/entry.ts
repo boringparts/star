@@ -22,13 +22,6 @@ function parseMinFreeDiskBytes(
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-function parseTestFreeBytesFile(
-  env: Readonly<Record<string, string | undefined>>,
-): string | undefined {
-  const raw = env.STAR_TEST_FREE_BYTES_FILE?.trim();
-  return raw !== undefined && raw.length > 0 ? raw : undefined;
-}
-
 async function runDaemon(): Promise<void> {
   const daemonEnv = stripParentAgentPollution(process.env);
   const paths = resolveStarPaths(daemonEnv, homedir());
@@ -106,7 +99,6 @@ async function runDaemon(): Promise<void> {
       // Open shared SQLite and reconcile only AFTER exclusively owning the IPC endpoint.
       const dbStart = performance.now();
       const minFreeDiskBytes = parseMinFreeDiskBytes(daemonEnv);
-      const testFreeBytesFile = parseTestFreeBytesFile(daemonEnv);
       const preferredNodeId =
         daemonEnv.STAR_NODE_NAME?.trim() ||
         path.basename(process.cwd()) ||
@@ -117,7 +109,6 @@ async function runDaemon(): Promise<void> {
         stateDir: paths.stateDir,
         nodeId: preferredNodeId,
         ...(minFreeDiskBytes !== undefined ? { minFreeDiskBytes } : {}),
-        ...(testFreeBytesFile !== undefined ? { testFreeBytesFile } : {}),
       });
       storage.reconcileInflightTurnsOnStartup();
       const dbInitMs = Number((performance.now() - dbStart).toFixed(2));

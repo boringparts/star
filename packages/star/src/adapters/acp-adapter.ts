@@ -878,6 +878,7 @@ export class AcpAdapter implements HarnessAdapter {
       const emittedDivergences = new Set<string>();
       let hasStreamedTranscript = false;
       let allowTurnUpdates = false;
+      let hasTranscriptGap = false;
       let latestContextUpdate: AcpContextWindowUpdate | undefined;
       let updatedConfigOptions: readonly AcpConfigOption[] | undefined;
       let currentTargetNativeSessionId: string | undefined =
@@ -911,6 +912,9 @@ export class AcpAdapter implements HarnessAdapter {
         if (!allowTurnUpdates) {
           // Strictly ignore notifications arriving before `session/prompt` starts (e.g. resume replay).
           return;
+        }
+        if (mapped.gapDetected === true) {
+          hasTranscriptGap = true;
         }
         if (mapped.contextUpdate !== undefined) {
           latestContextUpdate = mapped.contextUpdate;
@@ -1359,10 +1363,15 @@ export class AcpAdapter implements HarnessAdapter {
               }
 
               closeDanglingTools("failed", "unknown");
+              const resultMetaGap =
+                isPlainRecord(resultRec._meta) &&
+                resultRec._meta.transcriptGap === true;
+              const effectiveGap = hasTranscriptGap || resultMetaGap;
               settleOnce({
                 status: "completed",
                 observedTarget: observed,
                 ...(resultText !== undefined ? { resultText } : {}),
+                ...(effectiveGap ? { hasTranscriptGap: true } : {}),
                 nativeContextRecoverable: true,
               });
             })
@@ -1386,6 +1395,28 @@ export class AcpAdapter implements HarnessAdapter {
               const wasCancelled =
                 activeTurnState.interruptRequested &&
                 (/cancel/iu.test(message) || rpcCode === -32800);
+              if (
+                !wasCancelled &&
+                ((error instanceof JsonRpcProtocolError &&
+                  error.code === "PROCESS_EXITED") ||
+                  !worker.client.isAlive)
+              ) {
+                closeDanglingTools("failed", "unknown");
+                void worker.client.terminate().then(() => {
+                  settleOnce({
+                    status: "lost",
+                    observedTarget: observed,
+                    error: {
+                      code: "process_crashed",
+                      message: `Managed ${this.#commandName} ACP process exited unexpectedly before settling turn.`,
+                    },
+                    nativeContextRecoverable:
+                      request.nativeSessionId !== undefined,
+                    hasTranscriptGap: true,
+                  });
+                });
+                return;
+              }
               closeDanglingTools(
                 wasCancelled ? "interrupted" : "failed",
                 wasCancelled ? "partial_interrupted" : "unknown",
@@ -1410,7 +1441,16 @@ export class AcpAdapter implements HarnessAdapter {
                   ? "auth_failed"
                   : errCode === "rate_limited"
                     ? "rate_limited"
-                    : "harness_error";
+                    : errCode === "not_found"
+                      ? "not_found"
+                      : "harness_error";
+              const promptRecoverable =
+                rpcCode !== -32002 &&
+                !(
+                  mappedCode === "auth_failed" &&
+                  request.nativeSessionId === undefined &&
+                  !hasStreamedTranscript
+                );
               settleOnce({
                 status: "failed",
                 observedTarget: observed,
@@ -1421,8 +1461,10 @@ export class AcpAdapter implements HarnessAdapter {
                     ? { detail: `rpcCode=${String(rpcCode)}` }
                     : {}),
                 },
-                nativeContextRecoverable: true,
-                ...(hasStreamedTranscript ? { hasTranscriptGap: true } : {}),
+                nativeContextRecoverable: promptRecoverable,
+                ...(hasStreamedTranscript || hasTranscriptGap
+                  ? { hasTranscriptGap: true }
+                  : {}),
               });
             });
         });

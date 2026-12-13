@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 
 import { hc } from "hono/client";
 
-import { FakeHarnessAdapter } from "../../src/adapters/fake-harness.ts";
+import { createMcodeAdapter } from "../../src/adapters/acp-adapter.ts";
 import { StdioWorkerPool } from "../../src/adapters/jsonrpc-stdio.ts";
 import type { DaemonApi } from "../../src/daemon/app.ts";
 import { ensureDaemonClient } from "../../src/rpc/ensure-daemon.ts";
@@ -174,7 +174,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -216,7 +216,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           path: "/v1/sessions/invoke",
           headers: { "content-type": "text/plain" },
           body: JSON.stringify({
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -243,7 +243,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
             "x-star-managed-caller": "1",
           },
           body: JSON.stringify({
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -265,7 +265,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         const clientAfterGraceful = await envCtx.getDaemonClient();
         const invRes = await clientAfterGraceful.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -350,7 +350,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -373,7 +373,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         const client = await envCtx.getDaemonClient();
         const invRes = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -444,12 +444,12 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
   );
 
   void it(
-    "passes the reusable minimal adapter behavior contract suite on fake-harness",
+    "passes the reusable minimal adapter behavior contract suite on ACP mcode fixture",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -482,7 +482,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           client,
           cwd: envCtx.repoDir,
           target: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             effort: "high",
             unsupportedEffort: "ultra-nonexistent",
@@ -500,17 +500,15 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
   );
 
   void it(
-    "passes the shared S1/S2 adapter contract suite on fake-harness",
+    "passes the shared S1/S2 adapter contract suite on ACP mcode fixture",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
-        const fakeBin = path.join(
-          packageRoot,
-          "test/support/fake-harness-bin.ts",
-        );
+        const sessionsFile = path.join(envCtx.rootDir, "acp-sessions.json");
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
+          sessionsFile,
           models: [
             {
               model: "acme/shared-model",
@@ -527,125 +525,82 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
                 relativePath: "shared-contract/file.txt",
                 content: "shared-s1-s2\n",
               },
-              events: [
+              updates: [
                 {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "tc_contract_1",
-                    toolName: "exec_command",
-                    status: "started",
-                    completeness: "unknown",
-                    inputPayload: { command: "write file" },
-                  },
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_contract_1",
+                  name: "exec_command",
+                  kind: "execute",
+                  status: "started",
+                  rawInput: { command: "write file" },
                 },
                 {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "tc_contract_1",
-                    toolName: "exec_command",
-                    status: "completed",
-                    completeness: "complete",
-                    outputPayload: { exitCode: 0 },
-                  },
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc_contract_1",
+                  status: "completed",
+                  rawOutput: { exitCode: 0 },
                 },
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    role: "final",
-                    nativeItemId: "msg_contract_1",
-                    contentText: "Shell write completed",
-                    completeness: "complete",
-                  },
-                },
-                {
-                  method: "turn/usage",
-                  event: {
-                    kind: "usage",
-                    observedAt: new Date().toISOString(),
-                    model: "acme/shared-model",
-                    tokens: {
-                      inputTokens: 100,
-                      cachedInputTokens: 20,
-                      cacheWriteInputTokens: 5,
-                      outputTokens: 15,
-                      reasoningOutputTokens: 3,
-                      totalTokens: 120,
-                    },
-                  },
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "msg_contract_1",
+                  content: { type: "text", text: "Shell write completed" },
                 },
               ],
+              usage: {
+                inputTokens: 100,
+                cachedInputTokens: 20,
+                cacheWriteInputTokens: 5,
+                outputTokens: 15,
+                reasoningOutputTokens: 3,
+                totalTokens: 120,
+              },
+              emitResultAsDelta: false,
               resultText: "Shell write completed",
             },
             {
               matchPrompt: "contract-will-retry",
-              events: [
+              updates: [
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "native_other",
-                    role: "standalone",
-                    nativeType: "error",
-                    contentText: "Transient error; retrying...",
-                    completeness: "complete",
-                    extraFields: { willRetry: true },
-                  },
+                  sessionUpdate: "error",
+                  messageId: "err_retry_1",
+                  willRetry: true,
+                  message: "Transient error; retrying...",
                 },
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    role: "final",
-                    nativeItemId: "msg_retry_1",
-                    contentText: "Recovered after transient retry",
-                    completeness: "complete",
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "msg_retry_1",
+                  content: {
+                    type: "text",
+                    text: "Recovered after transient retry",
                   },
                 },
               ],
+              emitResultAsDelta: false,
               resultText: "Recovered after transient retry",
             },
             {
               matchPrompt: "contract-hang-interrupt",
-              events: [
+              updates: [
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "thought_summary",
-                    role: "final",
-                    nativeItemId: "rs_before_int",
-                    contentText: "Preparing interruptible command",
-                    completeness: "complete",
+                  sessionUpdate: "agent_thought_chunk",
+                  messageId: "rs_before_int",
+                  content: {
+                    type: "text",
+                    text: "Preparing interruptible command",
                   },
                 },
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    role: "final",
-                    nativeItemId: "msg_commentary_int",
-                    contentText: "Launching long command...",
-                    completeness: "complete",
-                  },
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "msg_commentary_int",
+                  content: { type: "text", text: "Launching long command..." },
                 },
                 {
-                  method: "tool/event",
-                  event: {
-                    kind: "tool_call",
-                    toolCallId: "call_hang_int",
-                    nativeType: "exec_command",
-                    nativeItemId: "call_hang_int",
-                    toolName: "exec_command",
-                    status: "started",
-                    completeness: "unknown",
-                    inputPayload: { command: "sleep 15" },
-                  },
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_hang_int",
+                  name: "exec_command",
+                  kind: "execute",
+                  status: "started",
+                  rawInput: { command: "sleep 15" },
                 },
               ],
               hangUntilInterrupt: true,
@@ -653,48 +608,34 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
             },
             {
               matchPrompt: "contract-cold-resume",
-              events: [
+              updates: [
                 {
-                  method: "item/event",
-                  event: {
-                    kind: "transcript_item",
-                    itemKind: "assistant_message",
-                    role: "final",
-                    nativeItemId: "msg_resume_1",
-                    contentText: "Resumed session cleanly",
-                    completeness: "complete",
-                  },
-                },
-                {
-                  method: "turn/usage",
-                  event: {
-                    kind: "usage",
-                    observedAt: new Date().toISOString(),
-                    model: "acme/shared-model",
-                    tokens: {
-                      inputTokens: 40,
-                      cachedInputTokens: 5,
-                      cacheWriteInputTokens: 1,
-                      outputTokens: 10,
-                      reasoningOutputTokens: 2,
-                      totalTokens: 52,
-                    },
-                  },
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "msg_resume_1",
+                  content: { type: "text", text: "Resumed session cleanly" },
                 },
               ],
+              usage: {
+                inputTokens: 40,
+                cachedInputTokens: 5,
+                cacheWriteInputTokens: 1,
+                outputTokens: 10,
+                reasoningOutputTokens: 2,
+                totalTokens: 52,
+              },
+              emitResultAsDelta: false,
               resultText: "Resumed session cleanly",
             },
           ],
         });
 
         await runSharedAdapterContractSuite({
-          harness: "fake",
+          harness: "mcode",
           model: "acme/shared-model",
           cwd: envCtx.repoDir,
           createAdapterInstance: async () => {
             const pool = new StdioWorkerPool();
-            const adapter = new FakeHarnessAdapter({
-              scriptOrCommand: fakeBin,
+            const adapter = createMcodeAdapter({
               daemonEnv: envCtx.env,
               pool,
             });
@@ -737,7 +678,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         async (envCtx) => {
           const envDumpPath = `${envCtx.rootDir}/env-dump.json`;
           envCtx.writeFakeConfig({
-            harnessVersion: "fake-1.0.0",
+            harnessVersion: "0.8.8",
             authenticated: true,
             recordEnvPath: envDumpPath,
             models: [
@@ -776,7 +717,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -833,7 +774,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         const client = await envCtx.getDaemonClient();
         const invRes = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -989,7 +930,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
       // Scenario A: Worker survives daemon SIGKILL -> reconciled to `unknown`, close rejected (409), orphan explicitly reaped.
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -1012,7 +953,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         const client = await envCtx.getDaemonClient();
         const invRes = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -1054,7 +995,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
       // Scenario B: Worker exited before/when daemon crashed -> reconciled to `lost`, allows normal close.
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         envCtx.writeFakeConfig({
-          harnessVersion: "fake-1.0.0",
+          harnessVersion: "0.8.8",
           authenticated: true,
           models: [
             {
@@ -1077,7 +1018,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         const client = await envCtx.getDaemonClient();
         const invRes = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "fake",
+            harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,

@@ -8,6 +8,8 @@ import {
   agentSessionLifecycleSchema,
   archiveModeSchema,
   buildSafeAttachmentExportPath,
+  canonicalJsonEqual,
+  canonicalSha256,
   daemonDiagnosticsSchema,
   deriveAgentSessionSummary,
   effortSelectionSchema,
@@ -18,6 +20,7 @@ import {
   milestoneKindSchema,
   quotaWindowSchema,
   rawCatalogSchema,
+  targetDivergenceSchema,
   tokenUsageSchema,
   toolCallStatusRank,
   toolCallStatusSchema,
@@ -59,6 +62,7 @@ import {
   type ObservedTarget,
   type QuotaSnapshot,
   type RawCatalog,
+  type TargetDivergence,
   type ToolCall,
   type TranscriptAttachmentRef,
   type TranscriptEntryIndex,
@@ -229,42 +233,6 @@ function nowIso(): string {
 
 function sha256Bytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-function canonicalizeValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeValue(item));
-  }
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    const entries = Object.entries(value).toSorted(([left], [right]) =>
-      left.localeCompare(right),
-    );
-    for (const [key, prop] of entries) {
-      if (prop !== undefined) {
-        Object.defineProperty(out, key, {
-          value: canonicalizeValue(prop),
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        });
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-function canonicalJsonEqual(left: unknown, right: unknown): boolean {
-  return (
-    JSON.stringify(canonicalizeValue(left)) ===
-    JSON.stringify(canonicalizeValue(right))
-  );
-}
-
-function canonicalSha256(value: unknown): string {
-  const json = JSON.stringify(canonicalizeValue(value));
-  return createHash("sha256").update(json, "utf8").digest("hex");
 }
 
 function compareIsoTimestamps(left: string, right: string): number {
@@ -489,11 +457,26 @@ function normalizeSessionForHash(
   };
 }
 
+function normalizeTargetDivergence(
+  divergence: TargetDivergence | undefined,
+): TargetDivergence | undefined {
+  if (divergence === undefined) {
+    return undefined;
+  }
+  const normalizedObserved = normalizeObservedTarget(divergence.observed) ?? {};
+  return {
+    requested: normalizeExecutionTarget(divergence.requested),
+    observed: normalizedObserved,
+    ...(divergence.reason !== undefined ? { reason: divergence.reason } : {}),
+  };
+}
+
 function normalizeTurnForHash(
   turn: Turn,
   observedTarget: ObservedTarget | undefined,
 ): Record<string, unknown> {
   const normalizedObserved = normalizeObservedTarget(observedTarget);
+  const normalizedDivergence = normalizeTargetDivergence(turn.targetDivergence);
   return {
     turnId: turn.turnId,
     sessionId: turn.sessionId,
@@ -503,6 +486,9 @@ function normalizeTurnForHash(
     effortSelection: turn.effortSelection,
     ...(normalizedObserved !== undefined
       ? { observedTarget: normalizedObserved }
+      : {}),
+    ...(normalizedDivergence !== undefined
+      ? { targetDivergence: normalizedDivergence }
       : {}),
     ...(turn.promptText !== undefined ? { promptText: turn.promptText } : {}),
     ...(turn.resultText !== undefined ? { resultText: turn.resultText } : {}),
@@ -761,6 +747,7 @@ export class HubStorage {
         observed_model TEXT,
         observed_effort TEXT,
         observed_native_session_id TEXT,
+        target_divergence_json TEXT,
         prompt_blob_hash TEXT REFERENCES hub_blobs(blob_hash),
         result_blob_hash TEXT REFERENCES hub_blobs(blob_hash),
         error_json TEXT,
@@ -871,6 +858,19 @@ export class HubStorage {
       CREATE INDEX IF NOT EXISTS idx_hub_usage_turn
         ON hub_usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
     `);
+
+    this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
+  }
+
+  #ensureColumn(table: string, column: string, columnDef: string): void {
+    const columns = this.#db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all()
+      .map((row) => asPlainRow(row))
+      .map((row) => reqStr(row, "name"));
+    if (!columns.includes(column)) {
+      this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
+    }
   }
 
   #inImmediateTransaction<T>(fn: () => T): T {
@@ -2083,9 +2083,10 @@ export class HubStorage {
             requested_target_json, effort_selection,
             observed_harness_version, observed_provider, observed_model,
             observed_effort, observed_native_session_id,
+            target_divergence_json,
             prompt_blob_hash, result_blob_hash, error_json,
             has_transcript_gap, started_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           turn.turnId,
@@ -2100,6 +2101,9 @@ export class HubStorage {
           incomingObserved?.model ?? null,
           incomingObserved?.effort ?? null,
           incomingObserved?.nativeSessionId ?? null,
+          turn.targetDivergence !== undefined
+            ? JSON.stringify(turn.targetDivergence)
+            : null,
           promptBlobHash ?? null,
           resultBlobHash ?? null,
           turn.error !== undefined ? JSON.stringify(turn.error) : null,
@@ -2162,6 +2166,10 @@ export class HubStorage {
         (existingTurn.resultText ?? undefined) ===
           (turn.resultText ?? undefined) &&
         canonicalJsonEqual(existingTurn.error, turn.error) &&
+        canonicalJsonEqual(
+          existingTurn.targetDivergence,
+          turn.targetDivergence,
+        ) &&
         existingTurn.hasTranscriptGap === turn.hasTranscriptGap &&
         (turn.promptText === undefined ||
           existingTurn.promptText === turn.promptText) &&
@@ -2213,6 +2221,8 @@ export class HubStorage {
         : undefined);
     const nextPromptText = existingTurn.promptText ?? turn.promptText;
     const nextResultText = existingTurn.resultText ?? turn.resultText;
+    const nextTargetDivergence =
+      turn.targetDivergence ?? existingTurn.targetDivergence;
     const nextError = existingTurn.error ?? turn.error;
     const nextHasGap = existingTurn.hasTranscriptGap || turn.hasTranscriptGap;
     const nextEndedAt = existingTurn.endedAt ?? turn.endedAt;
@@ -2226,6 +2236,9 @@ export class HubStorage {
       effortSelection: existingTurn.effortSelection,
       ...(mergedObserved !== undefined
         ? { observedTarget: mergedObserved }
+        : {}),
+      ...(nextTargetDivergence !== undefined
+        ? { targetDivergence: nextTargetDivergence }
         : {}),
       ...(nextPromptText !== undefined ? { promptText: nextPromptText } : {}),
       ...(nextResultText !== undefined ? { resultText: nextResultText } : {}),
@@ -2261,6 +2274,7 @@ export class HubStorage {
           observed_model = ?,
           observed_effort = ?,
           observed_native_session_id = ?,
+          target_divergence_json = ?,
           prompt_blob_hash = ?,
           result_blob_hash = ?,
           error_json = COALESCE(error_json, ?),
@@ -2276,6 +2290,9 @@ export class HubStorage {
         mergedObserved?.model ?? null,
         mergedObserved?.effort ?? null,
         mergedObserved?.nativeSessionId ?? null,
+        nextTargetDivergence !== undefined
+          ? JSON.stringify(nextTargetDivergence)
+          : null,
         promptBlobHash ?? null,
         resultBlobHash ?? null,
         turn.error !== undefined ? JSON.stringify(turn.error) : null,
@@ -3638,6 +3655,9 @@ export class HubStorage {
               ? {
                   turnSeq: turn.turnSeq,
                   turnStatus: turn.status,
+                  ...(turn.targetDivergence !== undefined
+                    ? { targetDivergence: turn.targetDivergence }
+                    : {}),
                   ...(turn.error !== undefined
                     ? { turnError: turn.error }
                     : {}),
@@ -3726,6 +3746,10 @@ export class HubStorage {
       executionTargetSchema,
     )!;
     const observedTarget = this.#projectObservedTarget(row);
+    const targetDivergence = parseJsonWithSchema(
+      optStr(row, "target_divergence_json"),
+      targetDivergenceSchema,
+    );
     const error = parseJsonWithSchema(
       optStr(row, "error_json"),
       turnErrorSchema,
@@ -3742,6 +3766,7 @@ export class HubStorage {
         reqStr(row, "effort_selection"),
       ),
       ...(observedTarget !== undefined ? { observedTarget } : {}),
+      ...(targetDivergence !== undefined ? { targetDivergence } : {}),
       ...(error !== undefined ? { error } : {}),
       hasTranscriptGap: reqBool(row, "has_transcript_gap"),
       startedAt: reqStr(row, "started_at"),

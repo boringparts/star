@@ -14,6 +14,7 @@ export const milestoneKindSchema = z.enum([
   "session.created",
   "turn.accepted",
   "turn.status_changed",
+  "target_diverged",
   "tool.started",
   "tool.ended",
   "message.completed",

@@ -18,8 +18,11 @@ import {
 
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
-import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
-import { fakeHarnessBinPath } from "../support/test-harness.ts";
+import {
+  buildIsolatedPathWithoutHarnesses,
+  sanitizeIsolatedBaseEnv,
+} from "../support/codex-test-env.ts";
+import { installFakeAcpBinaries } from "../support/fake-acp-harness.ts";
 
 function hashSeed(seed: string): number {
   let h = 2166136261 >>> 0;
@@ -91,6 +94,7 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
         const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-fuzz-"));
         const repoDir = path.join(rootDir, "repo");
         const stateDir = path.join(rootDir, "state");
+        const binDir = path.join(rootDir, "bin");
         const worktreesDir = path.join(rootDir, "worktrees");
         const cfgPath = path.join(rootDir, "fake.json");
         const sessionsFile = path.join(rootDir, "fake-sessions.json");
@@ -99,6 +103,16 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
         mkdirSync(repoDir, { recursive: true });
         mkdirSync(stateDir, { recursive: true });
         mkdirSync(worktreesDir, { recursive: true });
+        installFakeAcpBinaries({ binDir, configPath: cfgPath });
+        const fuzzSanitizedPath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          rootDir,
+        );
+        const fuzzIsolatedPath = [
+          binDir,
+          ...(fuzzSanitizedPath ? [fuzzSanitizedPath] : []),
+        ].join(path.delimiter);
         git(repoDir, "init", "-q");
         git(repoDir, "config", "user.email", "fuzz@star.local");
         git(repoDir, "config", "user.name", "Fuzz Test");
@@ -111,7 +125,7 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
           cfgPath,
           JSON.stringify(
             {
-              harnessVersion: "fake-1.0.0",
+              harnessVersion: "0.8.8",
               authenticated: true,
               sessionsFile,
               emitHistoryReplayOnResume: true,
@@ -134,7 +148,7 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
                 {
                   matchPromptIncludes: "unrec-fail",
                   failTurn: {
-                    code: "harness_error",
+                    rpcCode: -32002,
                     message: "Fuzz fatal Turn 1 failure",
                     nativeContextRecoverable: false,
                   },
@@ -166,11 +180,11 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
             storage,
             daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
               HOME: stateDir,
+              PATH: fuzzIsolatedPath,
               MINIMAX_DATA_DIR: path.join(stateDir, "minimax-data"),
               STAR_STATE_DIR: stateDir,
               STAR_WORKTREES_DIR: worktreesDir,
-              STAR_TEST_FAKE_HARNESS: fakeHarnessBinPath,
-              STAR_TEST_FAKE_HARNESS_CONFIG: cfgPath,
+              STAR_FAKE_ACP_CONFIG: cfgPath,
             }),
             dbInitMs: 1,
           });
@@ -322,7 +336,10 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
               ) {
                 if (
                   detail.latestTurn.status === "completed" ||
-                  detail.latestTurn.status === "interrupted"
+                  (detail.latestTurn.status === "interrupted" &&
+                    detail.session.nativeContextRecoverable &&
+                    detail.session.observedTarget?.nativeSessionId !==
+                      undefined)
                 ) {
                   ref.definitelyRecoverable = true;
                 } else {
@@ -449,7 +466,7 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
                       detail: { reqId, mode: reqMode },
                     });
                     const res = await coordinator.createSession({
-                      harness: "fake",
+                      harness: "mcode",
                       model: "acme/shared-model",
                       workspace: reqMode,
                       cwd: repoDir,
@@ -636,12 +653,18 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
                         waitedTurn.turnSeq === 1 &&
                         !ref.definitelyUnrecoverable
                       ) {
+                        const waitedDetail = coordinator.getSessionDetail(sid);
                         if (
                           waitedTurn.status === "completed" ||
-                          waitedTurn.status === "interrupted"
+                          (waitedTurn.status === "interrupted" &&
+                            waitedDetail?.session.nativeContextRecoverable ===
+                              true &&
+                            waitedDetail.session.observedTarget
+                              ?.nativeSessionId !== undefined)
                         ) {
                           ref.definitelyRecoverable = true;
                         } else if (
+                          waitedTurn.status === "interrupted" ||
                           waitedTurn.status === "failed" ||
                           waitedTurn.status === "lost"
                         ) {

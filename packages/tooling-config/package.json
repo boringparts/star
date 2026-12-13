@@ -8,6 +8,7 @@
     "./node.json": "./node.json",
     "./oxfmt": "./oxfmt.config.ts",
     "./oxlint": "./oxlint.config.ts",
+    "./postbuild": "./postbuild.ts",
     "./verule": "./verule.ts",
     "./harness-versions": "./harness-versions.ts",
     "./rules/cli-no-global-output": "./rules/cli-no-global-output.ts",

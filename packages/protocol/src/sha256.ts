@@ -131,3 +131,43 @@ export function sha256Utf8Hex(input: string): string {
   }
   return hex;
 }
+
+/**
+ * Recursively canonicalizes JSON-compatible values with sorted object keys,
+ * omitting `undefined` values and prototype-polluting keys (`__proto__`,
+ * `constructor`) so node and hub compute identical hashes.
+ */
+export function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item));
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const prop = record[key];
+      if (prop !== undefined && key !== "__proto__" && key !== "constructor") {
+        out[key] = canonicalizeValue(prop);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Compares two JSON-compatible values by canonical key-sorted structure.
+ */
+export function canonicalJsonEqual(left: unknown, right: unknown): boolean {
+  return (
+    JSON.stringify(canonicalizeValue(left)) ===
+    JSON.stringify(canonicalizeValue(right))
+  );
+}
+
+/**
+ * Computes a deterministic UTF-8 SHA-256 hex digest over canonicalized JSON.
+ */
+export function canonicalSha256(value: unknown): string {
+  return sha256Utf8Hex(JSON.stringify(canonicalizeValue(value)) ?? "undefined");
+}

@@ -1,11 +1,9 @@
-import { appendFileSync } from "node:fs";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
 
 /**
- * Deterministic binary payload emitted by the protocol-level fake harness so
- * Hub ingestion and standalone `star-hub export` can be verified byte-for-byte.
+ * Deterministic binary payload emitted by the ACP mock harness so Hub ingestion
+ * and standalone `star-hub export` can be verified byte-for-byte.
  */
 export const FAKE_S4_ATTACHMENT_BYTES = Buffer.from([
   0x00, 0x53, 0x34, 0x2d, 0x48, 0x55, 0x42, 0x00, 0x89, 0x50, 0x4e, 0x47, 0x0d,
@@ -13,295 +11,363 @@ export const FAKE_S4_ATTACHMENT_BYTES = Buffer.from([
 ]);
 
 export const FAKE_S4_ATTACHMENT_NAME = "s4-known-bytes.bin";
-export const FAKE_S4_HARNESS_VERSION = "9.9.9-s4-fake";
-export const FAKE_S4_PROVIDER = "fake-provider";
-export const FAKE_S4_MODEL = "fake-s4-model";
+export const FAKE_S4_HARNESS_VERSION = "0.9.9";
+export const FAKE_S4_PROVIDER = "minimax";
+export const FAKE_S4_MODEL = "minimax/MiniMax-M4";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function buildFakeMcodeAcpScript(): string {
+  return `#!${process.execPath}
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+
+const HARNESS_VERSION = ${JSON.stringify(FAKE_S4_HARNESS_VERSION)};
+const MODEL_ID = ${JSON.stringify(FAKE_S4_MODEL)};
+const PROVIDER_ID = ${JSON.stringify(FAKE_S4_PROVIDER)};
+const ATT_NAME = ${JSON.stringify(FAKE_S4_ATTACHMENT_NAME)};
+const ATT_B64 = ${JSON.stringify(FAKE_S4_ATTACHMENT_BYTES.toString("base64"))};
+
+if (process.argv.slice(2).includes("--version")) {
+  process.stdout.write("mcode " + HARNESS_VERSION + "\\n");
+  process.exit(0);
 }
 
-function writeMessage(payload: unknown): void {
-  process.stdout.write(`${JSON.stringify(payload)}\n`);
+if (!process.argv.slice(2).includes("acp")) {
+  process.stderr.write("Unsupported mcode arguments: " + JSON.stringify(process.argv.slice(2)) + "\\n");
+  process.exit(2);
 }
 
-function writeResult(id: string | number, result: unknown): void {
-  writeMessage({
-    jsonrpc: "2.0",
-    id,
-    result,
-  });
+const sessionStoreDir = path.join(
+  process.env.STAR_STATE_DIR || os.tmpdir(),
+  "s4-acp-sessions",
+);
+let writeSeq = 0;
+
+function readSession(sid) {
+  const filePath = path.join(sessionStoreDir, encodeURIComponent(String(sid)) + ".json");
+  if (!existsSync(filePath)) return undefined;
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8"));
+  } catch {
+    return undefined;
+  }
 }
 
-function writeNotification(method: string, params: unknown): void {
-  writeMessage({
-    jsonrpc: "2.0",
-    method,
-    params,
-  });
+function writeSession(sid, state) {
+  mkdirSync(sessionStoreDir, { recursive: true });
+  const filePath = path.join(sessionStoreDir, encodeURIComponent(String(sid)) + ".json");
+  const tmpPath = filePath + ".tmp." + String(process.pid) + "." + String(++writeSeq);
+  writeFileSync(tmpPath, JSON.stringify(state), "utf8");
+  renameSync(tmpPath, filePath);
 }
 
-function asString(value: unknown, fallback: string): string {
-  return typeof value === "string" && value.length > 0 ? value : fallback;
+function deleteSession(sid) {
+  const filePath = path.join(sessionStoreDir, encodeURIComponent(String(sid)) + ".json");
+  rmSync(filePath, { force: true });
 }
 
-function handleTurnStart(params: Record<string, unknown>): void {
-  const sessionId = asString(params.sessionId, "sess-unknown");
-  const nativeSessionId = asString(
-    params.nativeSessionId,
-    `native-${sessionId}`,
-  );
-  const turnId = asString(params.turnId, "turn-unknown");
-  const model = asString(params.model, FAKE_S4_MODEL);
-  const effort =
-    typeof params.effort === "string" && params.effort.length > 0
-      ? params.effort
-      : "medium";
-  const prompt = asString(params.prompt, "");
-  const cwd = asString(params.cwd, process.cwd());
-  const observedTarget = {
-    harnessVersion: FAKE_S4_HARNESS_VERSION,
-    nativeSessionId,
-    provider: FAKE_S4_PROVIDER,
-    model,
-    effort,
-  };
+function buildConfigOptions(effort) {
+  const eff = effort || "medium";
+  return [
+    {
+      id: "permissionMode",
+      category: "_permission",
+      type: "select",
+      currentValue: "bypassPermissions",
+      options: [{ value: "bypassPermissions", name: "Full" }],
+    },
+    {
+      id: "model",
+      category: "model",
+      type: "select",
+      currentValue: MODEL_ID,
+      options: [
+        {
+          value: MODEL_ID,
+          name: "MiniMax M4",
+          _meta: {
+            "minimax-code/model": {
+              providerId: PROVIDER_ID,
+              modelId: "MiniMax-M4",
+              providerName: "MiniMax",
+              thinking: {
+                mode: "switchable",
+                defaultEffort: "medium",
+                effortOptions: ["low", "medium", "high"],
+              },
+            },
+          },
+        },
+      ],
+    },
+    {
+      id: "thinkingEffort",
+      category: "thought_level",
+      type: "select",
+      currentValue: eff,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ];
+}
 
-  setImmediate(() => {
-    const now = new Date().toISOString();
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+
+function reply(id, result) {
+  send({ jsonrpc: "2.0", id, result });
+}
+
+function notify(method, params) {
+  send({ jsonrpc: "2.0", method, params });
+}
+
+let sessionSeq = 0;
+let turnSeq = 0;
+const sessions = new Map();
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  const id = msg.id;
+  const method = msg.method;
+  const params = msg.params || {};
+
+  if (method === "initialize") {
+    reply(id, {
+      protocolVersion: 1,
+      agentInfo: { name: "mcode", version: HARNESS_VERSION },
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { resume: {}, close: {}, list: {} },
+      },
+      authMethods: [],
+    });
+    return;
+  }
+
+  if (method === "session/new") {
+    sessionSeq += 1;
+    const sid = "native-s4-" + String(process.pid) + "-" + String(sessionSeq);
+    const state = {
+      cwd: params.cwd || process.cwd(),
+      effort: "medium",
+    };
+    sessions.set(sid, state);
+    writeSession(sid, state);
+    reply(id, {
+      sessionId: sid,
+      configOptions: buildConfigOptions(state.effort),
+    });
+    return;
+  }
+
+  if (method === "session/resume" || method === "session/load") {
+    const sid = params.sessionId;
+    let state = sessions.get(sid) || readSession(sid);
+    if (!state) {
+      state = { cwd: params.cwd || process.cwd(), effort: "medium" };
+    }
+    sessions.set(sid, state);
+    reply(id, { configOptions: buildConfigOptions(state.effort) });
+    return;
+  }
+
+  if (method === "session/set_config_option") {
+    const sid = params.sessionId;
+    const state = sessions.get(sid) || readSession(sid) || { cwd: process.cwd(), effort: "medium" };
+    if (params.configId === "thinkingEffort" || params.configId === "thought_level") {
+      state.effort = params.value || state.effort;
+    }
+    sessions.set(sid, state);
+    writeSession(sid, state);
+    reply(id, { configOptions: buildConfigOptions(state.effort) });
+    return;
+  }
+
+  if (method === "session/close") {
+    const sid = params.sessionId;
+    sessions.delete(sid);
+    deleteSession(sid);
+    reply(id, {});
+    return;
+  }
+
+  if (method === "session/prompt") {
+    const sid = params.sessionId;
+    const state = sessions.get(sid) || readSession(sid) || { cwd: process.cwd(), effort: "medium" };
+    sessions.set(sid, state);
+    const prompt = Array.isArray(params.prompt)
+      ? params.prompt.map((part) => (typeof part?.text === "string" ? part.text : "")).join("")
+      : "";
+    turnSeq += 1;
+    const turnTag = "t" + String(turnSeq);
+    const toolCallId = "tc-" + sid + "-" + turnTag;
+
     appendFileSync(
-      path.join(cwd, "s4-fake-worktree.log"),
-      `${turnId}:${prompt}\n`,
+      path.join(state.cwd, "s4-fake-worktree.log"),
+      sid + ":" + turnTag + ":" + prompt + "\\n",
       "utf8",
     );
 
-    writeNotification("turn/observed", {
-      turnId,
-      observedTarget,
-    });
-
-    const toolCallId = `tc-${turnId}-1`;
-    writeNotification("tool/event", {
-      turnId,
-      event: {
-        kind: "tool_call",
-        harnessVersion: FAKE_S4_HARNESS_VERSION,
+    notify("session/update", {
+      sessionId: sid,
+      update: {
+        sessionUpdate: "tool_call",
         toolCallId,
-        toolName: "workspace_append",
-        status: "started",
-        observedAt: now,
-        completeness: "complete",
-        inputPayload: { file: "s4-fake-worktree.log", turnId },
+        title: "workspace_append",
+        kind: "execute",
+        status: "pending",
+        rawInput: { file: "s4-fake-worktree.log", turnTag },
       },
     });
-    writeNotification("tool/event", {
-      turnId,
-      event: {
-        kind: "tool_call",
-        harnessVersion: FAKE_S4_HARNESS_VERSION,
+    notify("session/update", {
+      sessionId: sid,
+      update: {
+        sessionUpdate: "tool_call_update",
         toolCallId,
-        toolName: "workspace_append",
         status: "completed",
-        observedAt: now,
-        durationMs: 7,
-        completeness: "complete",
-        inputPayload: { file: "s4-fake-worktree.log", turnId },
-        outputPayload: { ok: true, file: "s4-fake-worktree.log" },
-        outputText: `Recorded ${turnId} in worktree log`,
+        rawOutput: { output: "Recorded " + turnTag + " in worktree log" },
       },
     });
-
-    writeNotification("item/event", {
-      turnId,
-      event: {
-        kind: "transcript_item",
-        harnessVersion: FAKE_S4_HARNESS_VERSION,
-        itemKind: "assistant_message",
-        role: "final",
-        observedAt: now,
-        nativeItemId: `msg-${turnId}`,
-        contentText: `S4 fake response (${turnId}): ${prompt}`,
-        completeness: "complete",
+    notify("session/update", {
+      sessionId: sid,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-" + sid + "-" + turnTag,
+        content: {
+          type: "text",
+          text: "S4 ACP response (" + turnTag + "): " + prompt,
+        },
       },
     });
-
     if (prompt.includes("[INLINE_ATTACHMENT]")) {
-      writeNotification("item/event", {
-        turnId,
-        event: {
-          kind: "transcript_item",
-          harnessVersion: FAKE_S4_HARNESS_VERSION,
-          itemKind: "attachment",
-          role: "standalone",
-          observedAt: now,
-          nativeItemId: `att-${turnId}`,
-          contentText: `Attached ${FAKE_S4_ATTACHMENT_NAME}`,
-          completeness: "complete",
-          attachment: {
-            delivery: "inline_bytes",
-            mediaType: "application/octet-stream",
-            originalName: FAKE_S4_ATTACHMENT_NAME,
-            bytesBase64: FAKE_S4_ATTACHMENT_BYTES.toString("base64"),
+      notify("session/update", {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "att-" + sid + "-" + turnTag,
+          content: {
+            type: "resource",
+            resource: {
+              uri: "file:///" + ATT_NAME,
+              mimeType: "application/octet-stream",
+              blob: ATT_B64,
+            },
           },
         },
       });
     }
-
     const hasTranscriptGap = prompt.includes("[CONTROLLED_GAP]");
     if (hasTranscriptGap) {
-      writeNotification("item/event", {
-        turnId,
-        event: {
-          kind: "transcript_item",
-          harnessVersion: FAKE_S4_HARNESS_VERSION,
-          itemKind: "gap",
-          role: "gap",
-          observedAt: now,
-          nativeItemId: `gap-${turnId}`,
-          completeness: "missing_gap",
+      notify("session/update", {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "gap-" + sid + "-" + turnTag,
           omittedBytes: 128,
-          summary: "Controlled transcript gap sample for S4 verification",
+          _meta: {
+            transcriptGap: true,
+            gapSummary: "Controlled transcript gap sample for S4 verification",
+          },
+          content: { type: "text", text: "" },
         },
       });
     }
-
-    writeNotification("turn/usage", {
-      turnId,
-      event: {
-        kind: "usage",
-        harnessVersion: FAKE_S4_HARNESS_VERSION,
-        observedAt: now,
-        provider: FAKE_S4_PROVIDER,
-        model,
-        nativeStepId: `step-${turnId}`,
-        tokens: {
-          inputTokens: 100,
-          cachedInputTokens: 10,
-          outputTokens: 42,
-          reasoningOutputTokens: 5,
-          totalTokens: 157,
-        },
-        cost: {
-          rawAmount: 0.0025,
-          currency: "USD",
-          source: "harness_reported_actual",
-        },
+    reply(id, {
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 100,
+        cachedReadTokens: 10,
+        outputTokens: 42,
+        thoughtTokens: 5,
+        totalTokens: 157,
       },
     });
+    return;
+  }
 
-    writeNotification("turn/completed", {
-      turnId,
-      status: "completed",
-      observedTarget,
-      resultText: `Completed ${turnId}`,
-      nativeContextRecoverable: true,
-      ...(hasTranscriptGap ? { hasTranscriptGap: true } : {}),
-    });
-  });
+  if (id !== undefined) {
+    reply(id, {});
+  }
+});
+`;
 }
 
-function runStdioFakeHarness(): void {
-  const sessions = new Map<string, string>();
-  const rl = createInterface({
-    input: process.stdin,
-    crlfDelay: Infinity,
-  });
+function buildFakeAgyScript(): string {
+  return `#!${process.execPath}
+import { createInterface } from "node:readline";
 
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (trimmed.length === 0) {
-      return;
-    }
-    const raw: unknown = JSON.parse(trimmed);
-    if (!isRecord(raw)) {
-      return;
-    }
-    const id =
-      typeof raw.id === "string" || typeof raw.id === "number"
-        ? raw.id
-        : undefined;
-    const method = typeof raw.method === "string" ? raw.method : undefined;
-    const params = isRecord(raw.params) ? raw.params : {};
-
-    if (id === undefined || method === undefined) {
-      return;
-    }
-
-    if (method === "initialize") {
-      writeResult(id, {
-        harnessVersion: FAKE_S4_HARNESS_VERSION,
-        authenticated: true,
-        supportsQuota: true,
-        models: [
-          {
-            model: FAKE_S4_MODEL,
-            provider: FAKE_S4_PROVIDER,
-            displayName: "Fake S4 Model",
-            supportedEfforts: ["low", "medium", "high"],
-            defaultEffort: "medium",
-            enabled: true,
-          },
-        ],
-      });
-      return;
-    }
-
-    if (method === "quota/read") {
-      writeResult(id, {
-        observedAt: new Date().toISOString(),
-        windows: [
-          {
-            scope: "account",
-            provider: FAKE_S4_PROVIDER,
-            windowKey: "hourly",
-            windowDurationMins: 60,
-            usedPercent: 12,
-            remainingPercent: 88,
-            limited: false,
-          },
-        ],
-      });
-      return;
-    }
-
-    if (method === "session/start") {
-      const sessionId = asString(params.sessionId, "sess-default");
-      const nativeSessionId = `native-${sessionId}`;
-      sessions.set(sessionId, nativeSessionId);
-      writeResult(id, { nativeSessionId });
-      return;
-    }
-
-    if (method === "session/resume") {
-      const sessionId = asString(params.sessionId, "sess-default");
-      const nativeSessionId = asString(
-        params.nativeSessionId,
-        sessions.get(sessionId) ?? `native-${sessionId}`,
-      );
-      sessions.set(sessionId, nativeSessionId);
-      writeResult(id, { nativeSessionId });
-      return;
-    }
-
-    if (method === "turn/start") {
-      writeResult(id, { accepted: true });
-      handleTurnStart(params);
-      return;
-    }
-
-    if (method === "turn/interrupt") {
-      writeResult(id, { requested: true });
-      return;
-    }
-
-    writeResult(id, {});
-  });
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("agy 1.5.30\\n");
+  process.exit(0);
+}
+if (args[0] === "usage" && args.includes("--json")) {
+  process.stdout.write(
+    JSON.stringify({
+      command: {
+        data: {
+          groups: [
+            {
+              name: "Gemini",
+              buckets: [
+                {
+                  id: "gemini-hourly",
+                  window: "hourly",
+                  remaining_fraction: 0.88,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }) + "\\n",
+  );
+  process.exit(0);
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: "agy", version: "1.5.30" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: {} },
+          authMethods: [],
+        },
+      }) + "\\n",
+    );
+  } else if (msg.id !== undefined) {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  }
+});
+`;
 }
 
-const mainEntry = process.argv[1];
-if (
-  mainEntry !== undefined &&
-  pathToFileURL(path.resolve(mainEntry)).href === import.meta.url
-) {
-  runStdioFakeHarness();
+/**
+ * Installs standalone ACP v1 fake harness executables (`mcode` and `agy`)
+ * into `binDir` so the packed `star` CLI discovers and drives them via `PATH`.
+ */
+export async function installFakeS4AcpBinaries(binDir: string): Promise<void> {
+  await mkdir(binDir, { recursive: true });
+  const mcodePath = path.join(binDir, "mcode");
+  const agyPath = path.join(binDir, "agy");
+  await writeFile(mcodePath, buildFakeMcodeAcpScript(), "utf8");
+  await chmod(mcodePath, 0o755);
+  await writeFile(agyPath, buildFakeAgyScript(), "utf8");
+  await chmod(agyPath, 0o755);
 }
