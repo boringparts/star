@@ -370,7 +370,6 @@ export function extractAcpCatalogFromConfigOptions(
       supportedEfforts,
       ...(defaultEffort !== undefined ? { defaultEffort } : {}),
       enabled: true,
-      ...(modelId === modelOption.currentValue ? { isDefault: true } : {}),
       observedAt,
     });
   }

@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  catalogModelSchema,
+  rawCatalogSchema,
+  type CatalogModel,
+  type KnownHarness,
+} from "@star/protocol";
+
+import {
   assertAgyCompatibleVersion,
   assertMcodeCompatibleVersion,
   classifyAcpRpcAuthOrRecoverableError,
@@ -18,6 +25,22 @@ import {
   type AcpConfigOption,
   type AcpToolCallState,
 } from "../../src/adapters/acp-protocol.ts";
+
+function assertStrictAcpCatalogModels(
+  harness: KnownHarness,
+  models: readonly CatalogModel[],
+): void {
+  for (const model of models) {
+    catalogModelSchema.parse(model);
+  }
+  const observedAt = models[0]?.observedAt ?? new Date().toISOString();
+  rawCatalogSchema.parse({
+    nodeId: "star",
+    observedAt,
+    harnesses: [{ harness, status: "ready", observedAt }],
+    models,
+  });
+}
 
 void describe("acp-protocol version and initialize parsing", () => {
   void it("parses supported agy and mcode versions and rejects incompatible versions", () => {
@@ -160,6 +183,7 @@ void describe("acp-protocol dynamic configOptions catalog and planning", () => {
       mcodeConfigOptions,
     );
     assert.equal(models.length, 2);
+    assertStrictAcpCatalogModels("mcode", models);
 
     const m4 = models.find((m) => m.model === "minimax/MiniMax-M4");
     assert.ok(m4 !== undefined);
@@ -246,6 +270,7 @@ void describe("acp-protocol dynamic configOptions catalog and planning", () => {
       baseConfig,
       perModelConfigs,
     );
+    assertStrictAcpCatalogModels("agy", models);
     assert.deepEqual(
       models.map((m) => ({
         model: m.model,
