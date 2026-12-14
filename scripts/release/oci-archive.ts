@@ -17,6 +17,7 @@ import {
   parseDockerInfoPlatform,
   platformToExpectedArch,
   sha256Digest,
+  type HubNodeArch,
   type HubPlatform,
   type HubPlatformCandidate,
 } from "@star/tooling-config/hub-candidates";
@@ -206,6 +207,85 @@ export async function detectDockerHostPlatform(options?: {
   return parseDockerInfoPlatform(result.stdout);
 }
 
+export type BuildxBuilderInspection = {
+  readonly driver: string;
+  readonly running: boolean;
+  readonly statuses: readonly string[];
+  readonly platforms: readonly string[];
+  readonly allPlatforms: readonly string[];
+  readonly rawOutput: string;
+};
+
+/**
+ * Parses `docker buildx inspect` output into driver, node run statuses, and
+ * supported target platforms across running builder nodes.
+ */
+export function parseBuildxInspectOutput(
+  rawOutput: string,
+): BuildxBuilderInspection {
+  const driverMatch = /^\s*Driver:\s*(\S+)/imu.exec(rawOutput);
+  if (driverMatch?.[1] === undefined) {
+    throw new Error(
+      `Unable to determine Buildx driver from 'docker buildx inspect':\n${rawOutput}`,
+    );
+  }
+
+  const statuses: string[] = [];
+  const runningPlatforms = new Set<string>();
+  const allPlatforms = new Set<string>();
+  let currentStatus: string | undefined;
+
+  for (const line of rawOutput.split(/\r?\n/u)) {
+    const statusMatch = /^\s*Status:\s*(\S+)/iu.exec(line);
+    if (statusMatch?.[1] !== undefined) {
+      currentStatus = statusMatch[1].trim().toLowerCase();
+      statuses.push(currentStatus);
+      continue;
+    }
+
+    const platformsMatch = /^\s*Platforms:\s*(.*)$/iu.exec(line);
+    if (platformsMatch?.[1] !== undefined) {
+      const tokens = platformsMatch[1]
+        .split(",")
+        .map((entry) => entry.trim().toLowerCase())
+        .filter((entry) => entry.length > 0);
+      for (const token of tokens) {
+        allPlatforms.add(token);
+        if (currentStatus === "running") {
+          runningPlatforms.add(token);
+        }
+      }
+    }
+  }
+
+  return {
+    driver: driverMatch[1].toLowerCase(),
+    running: statuses.includes("running"),
+    statuses,
+    platforms: [...runningPlatforms],
+    allPlatforms: [...allPlatforms],
+    rawOutput,
+  };
+}
+
+/**
+ * Inspects the active Buildx builder without creating or modifying any builder
+ * configuration or host `binfmt_misc` entries.
+ */
+export async function inspectBuildxBuilder(options?: {
+  readonly runCommand?: CommandRunner | undefined;
+  readonly cwd?: string | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+}): Promise<BuildxBuilderInspection> {
+  const runCommand = options?.runCommand ?? defaultCommandRunner;
+  const result = await runChecked(runCommand, "docker", ["buildx", "inspect"], {
+    cwd: options?.cwd,
+    env: options?.env,
+    timeoutMs: 30_000,
+  });
+  return parseBuildxInspectOutput(result.stdout);
+}
+
 /**
  * Reads the currently selected Buildx builder driver (`docker`, `docker-container`, etc.)
  * without creating or altering any builder instance.
@@ -215,19 +295,91 @@ export async function detectBuildxDriver(options?: {
   readonly cwd?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
 }): Promise<string> {
-  const runCommand = options?.runCommand ?? defaultCommandRunner;
-  const result = await runChecked(runCommand, "docker", ["buildx", "inspect"], {
-    cwd: options?.cwd,
-    env: options?.env,
-    timeoutMs: 30_000,
-  });
-  const driverMatch = /^\s*Driver:\s*(\S+)/imu.exec(result.stdout);
-  if (driverMatch?.[1] === undefined) {
+  const inspection = await inspectBuildxBuilder(options);
+  return inspection.driver;
+}
+
+/**
+ * Verifies the active Buildx builder is running and supports both `linux/amd64`
+ * and `linux/arm64` without mutating host Docker/Buildx state.
+ */
+export async function assertDualPlatformBuildxBuilder(options?: {
+  readonly runCommand?: CommandRunner | undefined;
+  readonly cwd?: string | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+}): Promise<BuildxBuilderInspection> {
+  let inspection: BuildxBuilderInspection;
+  try {
+    inspection = await inspectBuildxBuilder(options);
+  } catch (error) {
     throw new Error(
-      `Unable to determine Buildx driver from 'docker buildx inspect':\n${result.stdout}`,
+      `[DUAL_PLATFORM_BUILDER_UNAVAILABLE] Failed to inspect active Docker Buildx builder for dual-platform verification: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
     );
   }
-  return driverMatch[1].toLowerCase();
+
+  const requiredPlatforms: readonly HubPlatform[] = [
+    "linux/amd64",
+    "linux/arm64",
+  ];
+  const missingPlatforms = requiredPlatforms.filter(
+    (platform) => !inspection.platforms.includes(platform),
+  );
+  if (!inspection.running || missingPlatforms.length > 0) {
+    throw new Error(
+      `[DUAL_PLATFORM_BUILDER_UNAVAILABLE] Active Docker Buildx builder (driver='${inspection.driver}', statuses=[${inspection.statuses.join(", ") || "none"}]) cannot build all required dual platforms (${requiredPlatforms.join(", ")}): missing [${missingPlatforms.join(", ") || "running builder node"}]; observed running platforms=[${inspection.platforms.join(", ") || "none"}].`,
+    );
+  }
+
+  return inspection;
+}
+
+/**
+ * Executes a minimal `--pull=never --platform <platform>` container probe to
+ * prove the host container runtime can actually execute Node on the target CPU
+ * architecture (`linux/amd64` -> `x64`, `linux/arm64` -> `arm64`).
+ */
+export async function probeHubCandidateRuntime(options: {
+  readonly platform: HubPlatform;
+  readonly localTag: string;
+  readonly expectedNodeArch: HubNodeArch;
+  readonly cwd?: string | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly runCommand?: CommandRunner | undefined;
+}): Promise<HubNodeArch> {
+  const runCommand = options.runCommand ?? defaultCommandRunner;
+  const result = await runCommand(
+    "docker",
+    [
+      "run",
+      "--rm",
+      "--pull=never",
+      "--platform",
+      options.platform,
+      options.localTag,
+      "node",
+      "-e",
+      "process.stdout.write(process.arch)",
+    ],
+    {
+      cwd: options.cwd,
+      env: options.env,
+      timeoutMs: 60_000,
+    },
+  );
+  if (result.exitCode !== 0) {
+    const detail = result.stderr.trim() || result.stdout.trim();
+    throw new Error(
+      `[PLATFORM_RUNTIME_UNAVAILABLE] Container runtime probe failed for platform '${options.platform}' (image '${options.localTag}', exit ${String(result.exitCode)}): ${detail}`,
+    );
+  }
+  const observedArch = result.stdout.trim();
+  if (observedArch !== options.expectedNodeArch) {
+    throw new Error(
+      `[PLATFORM_RUNTIME_UNAVAILABLE] Container runtime architecture mismatch for platform '${options.platform}' (image '${options.localTag}'): expected '${options.expectedNodeArch}', observed '${observedArch}'.`,
+    );
+  }
+  return options.expectedNodeArch;
 }
 
 function selectManifestDescriptor(
@@ -564,7 +716,10 @@ export async function normalizeOciArchive(options: {
       tmpArchivePath,
       "-C",
       stageDir,
-      ".",
+      "oci-layout",
+      "index.json",
+      "manifest.json",
+      "blobs",
     ]);
     await rename(tmpArchivePath, options.outputArchivePath);
 

@@ -43,6 +43,7 @@ export type HubCandidatesManifest = {
   readonly imageRepository: "ghcr.io/boringparts/star-hub";
   readonly compose: HubComposeCandidate;
   readonly multiArchIndexDigest?: string;
+  readonly multiArchIndexByteLength?: number;
   readonly platforms: readonly HubPlatformCandidate[];
 };
 
@@ -54,7 +55,25 @@ export type VerifiedHubCandidates = {
   readonly productVersion: string;
   readonly platformMode: HubVerifyPlatformMode;
   readonly compose: HubComposeCandidate;
+  readonly multiArchIndexDigest?: string;
+  readonly multiArchIndexByteLength?: number;
   readonly platforms: readonly VerifiedHubPlatformCandidate[];
+};
+
+export type OciImageIndexManifestDescriptor = {
+  readonly mediaType: "application/vnd.oci.image.manifest.v1+json";
+  readonly digest: string;
+  readonly size: number;
+  readonly platform: {
+    readonly os: "linux";
+    readonly architecture: HubArch;
+  };
+};
+
+export type OciImageIndexPayload = {
+  readonly schemaVersion: 2;
+  readonly mediaType: "application/vnd.oci.image.index.v1+json";
+  readonly manifests: readonly OciImageIndexManifestDescriptor[];
 };
 
 export type HubRuntimeInstanceEvidence = {
@@ -80,6 +99,8 @@ export type HubRuntimeEvidence = {
   readonly platformMode: HubVerifyPlatformMode;
   readonly productVersion: string;
   readonly composeSha256: string;
+  readonly multiArchIndexDigest?: string;
+  readonly multiArchIndexByteLength?: number;
   readonly hubRuntimeInstances: readonly HubRuntimeInstanceEvidence[];
 };
 
@@ -220,10 +241,7 @@ export function resolveWorktreeRoot(options?: {
     // Fall back below when executed outside a git worktree.
   }
 
-  if (options?.cwd !== undefined && options.cwd.trim().length > 0) {
-    return path.resolve(options.cwd.trim());
-  }
-  return path.resolve(import.meta.dirname, "../..");
+  return startDir;
 }
 
 /**
@@ -602,6 +620,15 @@ export function parseAndValidateHubCandidatesManifest(
       "hub-candidates.json multiArchIndexDigest must match sha256:<64-hex>.",
     );
   }
+  if (
+    raw.multiArchIndexByteLength !== undefined &&
+    !isPositiveInteger(raw.multiArchIndexByteLength)
+  ) {
+    throw new HubCandidatesError(
+      "HUB_CANDIDATES_INVALID",
+      "hub-candidates.json multiArchIndexByteLength must be a positive integer.",
+    );
+  }
 
   if (!Array.isArray(raw.platforms) || raw.platforms.length === 0) {
     throw new HubCandidatesError(
@@ -624,6 +651,46 @@ export function parseAndValidateHubCandidatesManifest(
     validatedPlatforms.push(validated);
   }
 
+  if (raw.platformMode === "dual") {
+    const amd64Candidate = validatedPlatforms.find(
+      (entry) => entry.platform === "linux/amd64",
+    );
+    const arm64Candidate = validatedPlatforms.find(
+      (entry) => entry.platform === "linux/arm64",
+    );
+    if (amd64Candidate === undefined || arm64Candidate === undefined) {
+      const missing = [
+        ...(amd64Candidate === undefined ? ["linux/amd64"] : []),
+        ...(arm64Candidate === undefined ? ["linux/arm64"] : []),
+      ];
+      throw new HubCandidatesError(
+        "HUB_CANDIDATES_INVALID",
+        `Dual-platform hub-candidates.json requires both linux/amd64 and linux/arm64 candidates (missing: ${missing.join(", ")}).`,
+      );
+    }
+    if (raw.multiArchIndexDigest === undefined) {
+      throw new HubCandidatesError(
+        "HUB_CANDIDATES_INVALID",
+        "Dual-platform hub-candidates.json requires multiArchIndexDigest.",
+      );
+    }
+    if (amd64Candidate.imageId === arm64Candidate.imageId) {
+      throw new HubCandidatesError(
+        "HUB_CANDIDATES_INVALID",
+        `Dual-platform hub-candidates.json must record distinct imageId values for linux/amd64 and linux/arm64 (both had '${amd64Candidate.imageId}').`,
+      );
+    }
+    if (
+      amd64Candidate.platformManifestDigest ===
+      arm64Candidate.platformManifestDigest
+    ) {
+      throw new HubCandidatesError(
+        "HUB_CANDIDATES_INVALID",
+        `Dual-platform hub-candidates.json must record distinct platformManifestDigest values for linux/amd64 and linux/arm64 (both had '${amd64Candidate.platformManifestDigest}').`,
+      );
+    }
+  }
+
   return {
     schemaVersion: 1,
     createdAt: raw.createdAt,
@@ -640,6 +707,9 @@ export function parseAndValidateHubCandidatesManifest(
     },
     ...(raw.multiArchIndexDigest !== undefined
       ? { multiArchIndexDigest: raw.multiArchIndexDigest }
+      : {}),
+    ...(raw.multiArchIndexByteLength !== undefined
+      ? { multiArchIndexByteLength: raw.multiArchIndexByteLength }
       : {}),
     platforms: validatedPlatforms,
   };
@@ -755,13 +825,91 @@ export async function readVerifiedHubCandidates(
     productVersion: manifest.productVersion,
     platformMode: manifest.platformMode,
     compose: manifest.compose,
+    ...(manifest.multiArchIndexDigest !== undefined
+      ? { multiArchIndexDigest: manifest.multiArchIndexDigest }
+      : {}),
+    ...(manifest.multiArchIndexByteLength !== undefined
+      ? { multiArchIndexByteLength: manifest.multiArchIndexByteLength }
+      : {}),
     platforms: verifiedPlatforms,
   };
 }
 
 /**
+ * Builds a deterministic multi-architecture OCI Image Index JSON payload in
+ * canonical order (`linux/amd64` first, `linux/arm64` second) and computes its
+ * `sha256:<hex>` digest and byte length.
+ */
+export function buildMultiArchOciIndex(
+  platforms: readonly HubPlatformCandidate[],
+): {
+  readonly index: OciImageIndexPayload;
+  readonly bytes: Buffer;
+  readonly digest: string;
+  readonly byteLength: number;
+} {
+  const amd64 = platforms.find((entry) => entry.platform === "linux/amd64");
+  const arm64 = platforms.find((entry) => entry.platform === "linux/arm64");
+  if (amd64 === undefined || arm64 === undefined) {
+    const missing = [
+      ...(amd64 === undefined ? ["linux/amd64"] : []),
+      ...(arm64 === undefined ? ["linux/arm64"] : []),
+    ];
+    throw new HubCandidatesError(
+      "HUB_CANDIDATES_INVALID",
+      `Cannot build multi-arch OCI index without both linux/amd64 and linux/arm64 candidates (missing: ${missing.join(", ")}).`,
+    );
+  }
+  if (amd64.imageId === arm64.imageId) {
+    throw new HubCandidatesError(
+      "HUB_CANDIDATES_INVALID",
+      `Cannot build multi-arch OCI index when linux/amd64 and linux/arm64 share identical imageId '${amd64.imageId}'.`,
+    );
+  }
+  if (amd64.platformManifestDigest === arm64.platformManifestDigest) {
+    throw new HubCandidatesError(
+      "HUB_CANDIDATES_INVALID",
+      `Cannot build multi-arch OCI index when linux/amd64 and linux/arm64 share identical platformManifestDigest '${amd64.platformManifestDigest}'.`,
+    );
+  }
+
+  const index: OciImageIndexPayload = {
+    schemaVersion: 2,
+    mediaType: "application/vnd.oci.image.index.v1+json",
+    manifests: [
+      {
+        mediaType: "application/vnd.oci.image.manifest.v1+json",
+        digest: amd64.platformManifestDigest,
+        size: amd64.platformManifestByteLength,
+        platform: {
+          os: "linux",
+          architecture: "amd64",
+        },
+      },
+      {
+        mediaType: "application/vnd.oci.image.manifest.v1+json",
+        digest: arm64.platformManifestDigest,
+        size: arm64.platformManifestByteLength,
+        platform: {
+          os: "linux",
+          architecture: "arm64",
+        },
+      },
+    ],
+  };
+  const bytes = Buffer.from(JSON.stringify(index), "utf8");
+  const digest = sha256Digest(bytes);
+  return {
+    index,
+    bytes,
+    digest,
+    byteLength: bytes.byteLength,
+  };
+}
+
+/**
  * Selects a verified Hub platform candidate from the manifest, defaulting to
- * the sole native platform entry when `preferredPlatform` is omitted.
+ * the host-matching platform when `preferredPlatform` is omitted.
  */
 export function selectHubCandidateForPlatform(
   verified: VerifiedHubCandidates,
@@ -778,6 +926,15 @@ export function selectHubCandidateForPlatform(
       );
     }
     return matched;
+  }
+
+  const hostPreferred: HubPlatform =
+    process.arch === "arm64" ? "linux/arm64" : "linux/amd64";
+  const hostMatched = verified.platforms.find(
+    (entry) => entry.platform === hostPreferred,
+  );
+  if (hostMatched !== undefined) {
+    return hostMatched;
   }
 
   const first = verified.platforms[0];

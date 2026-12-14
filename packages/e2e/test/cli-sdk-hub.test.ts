@@ -76,6 +76,7 @@ import {
   installFakeAcpBinaries,
 } from "./support/fake-acp-harness.ts";
 import {
+  allocateDualHubInstanceCandidates,
   assertStandaloneComposeDefaults,
   dockerImageExists,
   inspectComposeConfig,
@@ -83,6 +84,7 @@ import {
   makeStandaloneComposeEnv,
   prepareIsolatedComposeWorkspace,
   startIsolatedHubCompose,
+  verifyDualHubInstanceIdentities,
   type RunningHub,
 } from "./support/hub-compose.ts";
 import { moveAndVerifyOfflineExport } from "./support/verify-export.ts";
@@ -393,29 +395,33 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
 
   before(async () => {
     candidates = await readVerifiedHubCandidates();
+    for (const candidate of candidates.platforms) {
+      assert.equal(
+        await dockerImageExists(candidate.localTag),
+        true,
+        `Expected prepared Hub candidate image '${candidate.localTag}' (${candidate.platform}) to be loaded before e2e tests`,
+      );
+      assert.equal(
+        await inspectDockerImageId(candidate.localTag),
+        candidate.imageId,
+      );
+    }
     nativeCandidate = selectHubCandidateForPlatform(candidates);
-    assert.equal(
-      await dockerImageExists(nativeCandidate.localTag),
-      true,
-      `Expected prepared Hub candidate image '${nativeCandidate.localTag}' to be loaded before e2e tests`,
-    );
-    assert.equal(
-      await inspectDockerImageId(nativeCandidate.localTag),
-      nativeCandidate.imageId,
-    );
   });
 
   after(async () => {
-    if (nativeCandidate !== undefined) {
-      assert.equal(
-        await dockerImageExists(nativeCandidate.localTag),
-        true,
-        `Shared candidate image '${nativeCandidate.localTag}' must remain intact after instance cleanups`,
-      );
-      assert.equal(
-        await inspectDockerImageId(nativeCandidate.localTag),
-        nativeCandidate.imageId,
-      );
+    if (candidates !== undefined) {
+      for (const candidate of candidates.platforms) {
+        assert.equal(
+          await dockerImageExists(candidate.localTag),
+          true,
+          `Shared candidate image '${candidate.localTag}' (${candidate.platform}) must remain intact after instance cleanups`,
+        );
+        assert.equal(
+          await inspectDockerImageId(candidate.localTag),
+          candidate.imageId,
+        );
+      }
     }
   });
 
@@ -712,7 +718,9 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
 
   void it("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lifecycle + export", async (t) => {
     assert.ok(candidates !== undefined);
-    assert.ok(nativeCandidate !== undefined);
+    const assignedHubs = allocateDualHubInstanceCandidates(candidates);
+    const hubACandidate = assignedHubs.hubA;
+    const hubBCandidate = assignedHubs.hubB;
     let clis: InstalledClis | undefined;
     let hubA: RunningHub | undefined;
     let hubB: RunningHub | undefined;
@@ -779,28 +787,28 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       hubA = await startIsolatedHubCompose({
         mode: "e2e",
         instanceName: "hubA",
-        candidate: nativeCandidate,
+        candidate: hubACandidate,
         productVersion: candidates.productVersion,
         sourceComposePath: candidates.composePath,
       });
       hubB = await startIsolatedHubCompose({
         mode: "e2e",
         instanceName: "hubB",
-        candidate: nativeCandidate,
+        candidate: hubBCandidate,
         productVersion: candidates.productVersion,
         sourceComposePath: candidates.composePath,
       });
-      assert.equal(hubA.imageTag, nativeCandidate.localTag);
-      assert.equal(hubB.imageTag, nativeCandidate.localTag);
-      assert.equal(hubA.hubImageId, nativeCandidate.imageId);
-      assert.equal(hubB.hubImageId, nativeCandidate.imageId);
+      assert.equal(hubA.imageTag, hubACandidate.localTag);
+      assert.equal(hubB.imageTag, hubBCandidate.localTag);
+      assert.equal(hubA.hubImageId, hubACandidate.imageId);
+      assert.equal(hubB.hubImageId, hubBCandidate.imageId);
       assert.equal(
         hubA.platformManifestDigest,
-        nativeCandidate.platformManifestDigest,
+        hubACandidate.platformManifestDigest,
       );
       assert.equal(
         hubB.platformManifestDigest,
-        nativeCandidate.platformManifestDigest,
+        hubBCandidate.platformManifestDigest,
       );
       assert.notEqual(hubA.port, hubB.port);
       assert.notEqual(hubA.ingestToken, hubB.ingestToken);
@@ -809,28 +817,20 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       assert.deepStrictEqual(await readdir(hubB.composeDir), ["compose.yaml"]);
       assert.ok(
         hubA.hubImageId.startsWith("sha256:"),
-        `Expected Hub Docker image SHA-256 digest, got '${hubA.hubImageId}'`,
+        `Expected Hub A Docker image SHA-256 digest, got '${hubA.hubImageId}'`,
+      );
+      assert.ok(
+        hubB.hubImageId.startsWith("sha256:"),
+        `Expected Hub B Docker image SHA-256 digest, got '${hubB.hubImageId}'`,
       );
       const hubAStartupCheck = hubA.getRuntimeIdentityChecks().startup;
       const hubBStartupCheck = hubB.getRuntimeIdentityChecks().startup;
-      assert.equal(hubAStartupCheck.observedImageId, nativeCandidate.imageId);
-      assert.equal(hubBStartupCheck.observedImageId, nativeCandidate.imageId);
-      assert.equal(
-        hubAStartupCheck.observedNodeArch,
-        nativeCandidate.expectedNodeArch,
-      );
-      assert.equal(
-        hubBStartupCheck.observedNodeArch,
-        nativeCandidate.expectedNodeArch,
-      );
-      assert.equal(
-        hubAStartupCheck.observedServiceVersion,
-        candidates.productVersion,
-      );
-      assert.equal(
-        hubBStartupCheck.observedServiceVersion,
-        candidates.productVersion,
-      );
+      verifyDualHubInstanceIdentities({
+        platformMode: candidates.platformMode,
+        expectedProductVersion: candidates.productVersion,
+        hubA: { candidate: hubACandidate, identity: hubAStartupCheck },
+        hubB: { candidate: hubBCandidate, identity: hubBStartupCheck },
+      });
       fakeBinDir = await mkdtemp(path.join(tmpdir(), "star-e2e-bins-"));
       await installFakeAcpBinaries(fakeBinDir);
 
@@ -1005,16 +1005,29 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       const runtime = await hubA.inspectRuntimeEvidence();
       assert.ok(
         runtime.idOutput.includes("uid=1001(app) gid=1001(nodejs)"),
-        `Unexpected container UID/GID: ${runtime.idOutput}`,
+        `Unexpected hubA container UID/GID: ${runtime.idOutput}`,
       );
       assert.equal(runtime.inspectUser, "1001:1001");
       assert.equal(runtime.pid1CommandLine, "node dist/server.js");
       assert.equal(runtime.sqliteExists, true, runtime.dataDirListing);
       assert.equal(runtime.healthStatus, "healthy");
 
+      const hubBRuntime = await hubB.inspectRuntimeEvidence();
+      assert.ok(
+        hubBRuntime.idOutput.includes("uid=1001(app) gid=1001(nodejs)"),
+        `Unexpected hubB container UID/GID: ${hubBRuntime.idOutput}`,
+      );
+      assert.equal(hubBRuntime.inspectUser, "1001:1001");
+      assert.equal(hubBRuntime.pid1CommandLine, "node dist/server.js");
+      assert.equal(hubBRuntime.sqliteExists, true, hubBRuntime.dataDirListing);
+      assert.equal(hubBRuntime.healthStatus, "healthy");
+
       const healthzRes = await fetch(`${hubA.baseUrl}/healthz`);
       assert.equal(healthzRes.status, 200);
       assert.deepStrictEqual(await healthzRes.json(), { status: "ok" });
+      const hubBHealthzRes = await fetch(`${hubB.baseUrl}/healthz`);
+      assert.equal(hubBHealthzRes.status, 200);
+      assert.deepStrictEqual(await hubBHealthzRes.json(), { status: "ok" });
 
       const unauthReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`);
       assert.equal(unauthReadRes.status, 401);
@@ -1753,15 +1766,18 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       // Verify hubB runtime identity after restart, full detail queries, and offline export.
       const hubBRestartCheck = hubB.getRuntimeIdentityChecks().afterRestart;
       assert.ok(hubBRestartCheck !== undefined);
-      assert.equal(hubBRestartCheck.observedImageId, nativeCandidate.imageId);
+      assert.equal(hubBRestartCheck.observedImageId, hubBCandidate.imageId);
       assert.equal(
         hubBRestartCheck.observedNodeArch,
-        nativeCandidate.expectedNodeArch,
+        hubBCandidate.expectedNodeArch,
       );
       assert.equal(
         hubBRestartCheck.observedServiceVersion,
         candidates.productVersion,
       );
+      const hubBRestartedRuntime = await hubB.inspectRuntimeEvidence();
+      assert.equal(hubBRestartedRuntime.healthStatus, "healthy");
+      assert.equal(hubBRestartedRuntime.sqliteExists, true);
 
       const hubBPrimaryDetail = await runStarHub(
         hubB,
@@ -1996,10 +2012,10 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       await hubA.restart();
       const hubARestartCheck = hubA.getRuntimeIdentityChecks().afterRestart;
       assert.ok(hubARestartCheck !== undefined);
-      assert.equal(hubARestartCheck.observedImageId, nativeCandidate.imageId);
+      assert.equal(hubARestartCheck.observedImageId, hubACandidate.imageId);
       assert.equal(
         hubARestartCheck.observedNodeArch,
-        nativeCandidate.expectedNodeArch,
+        hubACandidate.expectedNodeArch,
       );
       assert.equal(
         hubARestartCheck.observedServiceVersion,
@@ -2414,6 +2430,12 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       const hubBRestartEvidence = hubB.getRuntimeIdentityChecks().afterRestart;
       assert.ok(hubARestartEvidence !== undefined);
       assert.ok(hubBRestartEvidence !== undefined);
+      verifyDualHubInstanceIdentities({
+        platformMode: candidates.platformMode,
+        expectedProductVersion: candidates.productVersion,
+        hubA: { candidate: hubACandidate, identity: hubARestartEvidence },
+        hubB: { candidate: hubBCandidate, identity: hubBRestartEvidence },
+      });
       assert.equal(hubAQueryExportPassed, true);
       assert.equal(hubBQueryExportPassed, true);
 
@@ -2423,41 +2445,47 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
         platformMode: candidates.platformMode,
         productVersion: candidates.productVersion,
         composeSha256: candidates.compose.sha256,
+        ...(candidates.multiArchIndexDigest !== undefined
+          ? { multiArchIndexDigest: candidates.multiArchIndexDigest }
+          : {}),
+        ...(candidates.multiArchIndexByteLength !== undefined
+          ? { multiArchIndexByteLength: candidates.multiArchIndexByteLength }
+          : {}),
         hubRuntimeInstances: [
           {
             instance: "hubA",
-            platform: nativeCandidate.platform,
-            expectedNodeArch: nativeCandidate.expectedNodeArch,
+            platform: hubACandidate.platform,
+            expectedNodeArch: hubACandidate.expectedNodeArch,
             observedPlatform: hubARestartEvidence.observedPlatform,
             observedNodeArch: hubARestartEvidence.observedNodeArch,
             observedServiceName: hubARestartEvidence.observedServiceName,
             observedServiceVersion: hubARestartEvidence.observedServiceVersion,
-            expectedImageId: nativeCandidate.imageId,
+            expectedImageId: hubACandidate.imageId,
             observedImageId: hubARestartEvidence.observedImageId,
-            platformManifestDigest: nativeCandidate.platformManifestDigest,
-            localTag: nativeCandidate.localTag,
+            platformManifestDigest: hubACandidate.platformManifestDigest,
+            localTag: hubACandidate.localTag,
             verifiedAtStartup:
-              hubAStartupEvidence.observedImageId === nativeCandidate.imageId,
+              hubAStartupEvidence.observedImageId === hubACandidate.imageId,
             verifiedAfterRestart:
-              hubARestartEvidence.observedImageId === nativeCandidate.imageId,
+              hubARestartEvidence.observedImageId === hubACandidate.imageId,
             ingestRestartQueryExportPassed: hubAQueryExportPassed,
           },
           {
             instance: "hubB",
-            platform: nativeCandidate.platform,
-            expectedNodeArch: nativeCandidate.expectedNodeArch,
+            platform: hubBCandidate.platform,
+            expectedNodeArch: hubBCandidate.expectedNodeArch,
             observedPlatform: hubBRestartEvidence.observedPlatform,
             observedNodeArch: hubBRestartEvidence.observedNodeArch,
             observedServiceName: hubBRestartEvidence.observedServiceName,
             observedServiceVersion: hubBRestartEvidence.observedServiceVersion,
-            expectedImageId: nativeCandidate.imageId,
+            expectedImageId: hubBCandidate.imageId,
             observedImageId: hubBRestartEvidence.observedImageId,
-            platformManifestDigest: nativeCandidate.platformManifestDigest,
-            localTag: nativeCandidate.localTag,
+            platformManifestDigest: hubBCandidate.platformManifestDigest,
+            localTag: hubBCandidate.localTag,
             verifiedAtStartup:
-              hubBStartupEvidence.observedImageId === nativeCandidate.imageId,
+              hubBStartupEvidence.observedImageId === hubBCandidate.imageId,
             verifiedAfterRestart:
-              hubBRestartEvidence.observedImageId === nativeCandidate.imageId,
+              hubBRestartEvidence.observedImageId === hubBCandidate.imageId,
             ingestRestartQueryExportPassed: hubBQueryExportPassed,
           },
         ],
@@ -2480,11 +2508,11 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
         [
           `=== HUB CANDIDATE RUNTIME VERIFICATION (${runtimeEvidence.platformMode}) ===`,
           `  productVersion=${runtimeEvidence.productVersion}`,
-          `  platform=${nativeCandidate.platform} expectedNodeArch=${nativeCandidate.expectedNodeArch}`,
-          `  imageId=${nativeCandidate.imageId}`,
-          `  platformManifestDigest=${nativeCandidate.platformManifestDigest}`,
-          `  hubA: observed=${hubARestartEvidence.observedPlatform}/${hubARestartEvidence.observedNodeArch} version=${hubARestartEvidence.observedServiceVersion} imageId=${hubARestartEvidence.observedImageId}`,
-          `  hubB: observed=${hubBRestartEvidence.observedPlatform}/${hubBRestartEvidence.observedNodeArch} version=${hubBRestartEvidence.observedServiceVersion} imageId=${hubBRestartEvidence.observedImageId}`,
+          ...(runtimeEvidence.multiArchIndexDigest !== undefined
+            ? [`  multiArchIndexDigest=${runtimeEvidence.multiArchIndexDigest}`]
+            : []),
+          `  hubA: platform=${hubACandidate.platform} expectedNodeArch=${hubACandidate.expectedNodeArch} observed=${hubARestartEvidence.observedPlatform}/${hubARestartEvidence.observedNodeArch} version=${hubARestartEvidence.observedServiceVersion} imageId=${hubARestartEvidence.observedImageId} manifest=${hubACandidate.platformManifestDigest}`,
+          `  hubB: platform=${hubBCandidate.platform} expectedNodeArch=${hubBCandidate.expectedNodeArch} observed=${hubBRestartEvidence.observedPlatform}/${hubBRestartEvidence.observedNodeArch} version=${hubBRestartEvidence.observedServiceVersion} imageId=${hubBRestartEvidence.observedImageId} manifest=${hubBCandidate.platformManifestDigest}`,
           `  evidencePaths=${batchEvidencePath}, ${testResultsEvidencePath}`,
         ].join("\n") + "\n",
       );

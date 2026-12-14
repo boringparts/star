@@ -13,6 +13,9 @@ import {
   type HubNodeArch,
   type HubPlatform,
   type HubPlatformCandidate,
+  type HubVerifyPlatformMode,
+  type VerifiedHubCandidates,
+  type VerifiedHubPlatformCandidate,
 } from "@star/tooling-config/hub-candidates";
 
 export type HubRunMode = "e2e" | "live";
@@ -75,6 +78,17 @@ export type HubRuntimeIdentityCheckResult = {
   readonly platformManifestDigest: string;
   readonly localTag: string;
   readonly verifiedAt: string;
+};
+
+export type DualHubInstanceAssignment = {
+  readonly platformMode: HubVerifyPlatformMode;
+  readonly hubA: VerifiedHubPlatformCandidate;
+  readonly hubB: VerifiedHubPlatformCandidate;
+};
+
+export type DualHubInstanceIdentityEntry = {
+  readonly candidate: HubPlatformCandidate;
+  readonly identity: HubRuntimeIdentityCheckResult;
 };
 
 export type ContainerRuntimeEvidence = {
@@ -283,7 +297,7 @@ export async function verifyHubContainerIdentity(options: {
       'const p = require("./package.json"); process.stdout.write(JSON.stringify({ platform: process.platform, arch: process.arch, name: p.name, version: p.version }));',
     ],
     process.env,
-    15_000,
+    30_000,
   );
   if (execRes.exitCode !== 0) {
     throw new Error(
@@ -358,8 +372,178 @@ export async function verifyHubContainerIdentity(options: {
 }
 
 /**
+ * Assigns Hub candidate images to `hubA` and `hubB`. In `native` mode both
+ * instances share the host platform candidate; in `dual` mode `hubA` is forced
+ * to `linux/amd64` and `hubB` is forced to `linux/arm64` with distinct digests
+ * and a multi-arch OCI index digest.
+ */
+export function allocateDualHubInstanceCandidates(
+  candidates: VerifiedHubCandidates,
+): DualHubInstanceAssignment {
+  if (candidates.platformMode === "native") {
+    const nativeCandidate = selectHubCandidateForPlatform(candidates);
+    return {
+      platformMode: "native",
+      hubA: nativeCandidate,
+      hubB: nativeCandidate,
+    };
+  }
+
+  const multiArchIndexDigest =
+    candidates.multiArchIndexDigest ?? candidates.manifest.multiArchIndexDigest;
+  if (multiArchIndexDigest === undefined) {
+    throw new Error(
+      "Dual-platform Hub allocation failed: hub-candidates.json is missing required multiArchIndexDigest.",
+    );
+  }
+
+  const hubA = candidates.platforms.find(
+    (entry) => entry.platform === "linux/amd64",
+  );
+  if (hubA === undefined) {
+    throw new Error(
+      `Dual-platform Hub allocation failed for instance 'hubA': missing required 'linux/amd64' candidate in hub-candidates.json (available: ${candidates.platforms.map((entry) => entry.platform).join(", ") || "none"}).`,
+    );
+  }
+
+  const hubB = candidates.platforms.find(
+    (entry) => entry.platform === "linux/arm64",
+  );
+  if (hubB === undefined) {
+    throw new Error(
+      `Dual-platform Hub allocation failed for instance 'hubB': missing required 'linux/arm64' candidate in hub-candidates.json (available: ${candidates.platforms.map((entry) => entry.platform).join(", ") || "none"}).`,
+    );
+  }
+
+  if (hubA.imageId === hubB.imageId) {
+    throw new Error(
+      `Dual-platform Hub allocation failed: instances 'hubA' (linux/amd64) and 'hubB' (linux/arm64) must not share identical imageId '${hubA.imageId}'.`,
+    );
+  }
+  if (hubA.platformManifestDigest === hubB.platformManifestDigest) {
+    throw new Error(
+      `Dual-platform Hub allocation failed: instances 'hubA' (linux/amd64) and 'hubB' (linux/arm64) must not share identical platformManifestDigest '${hubA.platformManifestDigest}'.`,
+    );
+  }
+
+  return {
+    platformMode: "dual",
+    hubA,
+    hubB,
+  };
+}
+
+/**
+ * Verifies startup or post-restart runtime identity checks across both `hubA` and
+ * `hubB`, enforcing distinct `linux/amd64` (`x64`) and `linux/arm64` (`arm64`)
+ * execution and distinct image/manifest digests in `dual` mode.
+ */
+export function verifyDualHubInstanceIdentities(options: {
+  readonly platformMode: HubVerifyPlatformMode;
+  readonly expectedProductVersion: string;
+  readonly hubA: DualHubInstanceIdentityEntry;
+  readonly hubB: DualHubInstanceIdentityEntry;
+}): {
+  readonly hubA: HubRuntimeIdentityCheckResult;
+  readonly hubB: HubRuntimeIdentityCheckResult;
+} {
+  for (const [label, entry] of [
+    ["hubA", options.hubA],
+    ["hubB", options.hubB],
+  ] as const) {
+    const { candidate, identity } = entry;
+    if (identity.instance !== label) {
+      throw new Error(
+        `Hub instance '${label}' identity record mismatch: expected instance '${label}', got '${identity.instance}'.`,
+      );
+    }
+    if (identity.expectedPlatform !== candidate.platform) {
+      throw new Error(
+        `Hub instance '${label}' platform assignment mismatch: expected '${candidate.platform}', recorded '${identity.expectedPlatform}'.`,
+      );
+    }
+    if (identity.observedPlatform !== "linux") {
+      throw new Error(
+        `Hub instance '${label}' (${candidate.platform}) OS platform mismatch: expected 'linux', observed '${identity.observedPlatform}'.`,
+      );
+    }
+    if (identity.observedNodeArch !== candidate.expectedNodeArch) {
+      throw new Error(
+        `Hub instance '${label}' (${candidate.platform}) runtime architecture mismatch: expected '${candidate.expectedNodeArch}', observed '${identity.observedNodeArch}'.`,
+      );
+    }
+    if (identity.observedImageId !== candidate.imageId) {
+      throw new Error(
+        `Hub instance '${label}' (${candidate.platform}) image ID mismatch: expected '${candidate.imageId}', observed '${identity.observedImageId}'.`,
+      );
+    }
+    if (identity.platformManifestDigest !== candidate.platformManifestDigest) {
+      throw new Error(
+        `Hub instance '${label}' (${candidate.platform}) platform manifest digest mismatch: expected '${candidate.platformManifestDigest}', recorded '${identity.platformManifestDigest}'.`,
+      );
+    }
+    if (identity.observedServiceVersion !== options.expectedProductVersion) {
+      throw new Error(
+        `Hub instance '${label}' (${candidate.platform}) service version mismatch: expected '${options.expectedProductVersion}', observed '${identity.observedServiceVersion}'.`,
+      );
+    }
+  }
+
+  if (options.platformMode === "dual") {
+    if (options.hubA.candidate.platform !== "linux/amd64") {
+      throw new Error(
+        `Dual-platform verification requires instance 'hubA' to run 'linux/amd64', got '${options.hubA.candidate.platform}'.`,
+      );
+    }
+    if (options.hubB.candidate.platform !== "linux/arm64") {
+      throw new Error(
+        `Dual-platform verification requires instance 'hubB' to run 'linux/arm64', got '${options.hubB.candidate.platform}'.`,
+      );
+    }
+    if (
+      options.hubA.identity.observedNodeArch ===
+      options.hubB.identity.observedNodeArch
+    ) {
+      throw new Error(
+        `Dual-platform Hub runtime verification failed: instances 'hubA' (${options.hubA.candidate.platform}) and 'hubB' (${options.hubB.candidate.platform}) must run distinct CPU architectures, but both observed '${options.hubA.identity.observedNodeArch}'.`,
+      );
+    }
+    if (
+      options.hubA.identity.observedNodeArch !== "x64" ||
+      options.hubB.identity.observedNodeArch !== "arm64"
+    ) {
+      throw new Error(
+        `Dual-platform Hub runtime verification failed: expected hubA='x64' (linux/amd64) and hubB='arm64' (linux/arm64), observed hubA='${options.hubA.identity.observedNodeArch}' and hubB='${options.hubB.identity.observedNodeArch}'.`,
+      );
+    }
+    if (
+      options.hubA.identity.observedImageId ===
+      options.hubB.identity.observedImageId
+    ) {
+      throw new Error(
+        `Dual-platform Hub runtime verification failed: instances 'hubA' (linux/amd64) and 'hubB' (linux/arm64) ran identical imageId '${options.hubA.identity.observedImageId}'.`,
+      );
+    }
+    if (
+      options.hubA.identity.platformManifestDigest ===
+      options.hubB.identity.platformManifestDigest
+    ) {
+      throw new Error(
+        `Dual-platform Hub runtime verification failed: instances 'hubA' (linux/amd64) and 'hubB' (linux/arm64) reported identical platformManifestDigest '${options.hubA.identity.platformManifestDigest}'.`,
+      );
+    }
+  }
+
+  return {
+    hubA: options.hubA.identity,
+    hubB: options.hubB.identity,
+  };
+}
+
+/**
  * Builds a `Record` of environment variables for standalone `compose.yaml` invocations
- * with all `STAR_HUB_*` overrides cleared unless explicitly specified in `overrides`.
+ * with all `STAR_HUB_*` and `DOCKER_DEFAULT_PLATFORM` overrides cleared unless
+ * explicitly specified in `overrides`.
  */
 export function makeStandaloneComposeEnv(
   overrides: Readonly<Record<string, string | undefined>> = {},
@@ -371,6 +555,7 @@ export function makeStandaloneComposeEnv(
   delete env.STAR_HUB_DB_PATH;
   delete env.STAR_HUB_INGEST_TOKEN;
   delete env.STAR_HUB_READ_TOKEN;
+  delete env.DOCKER_DEFAULT_PLATFORM;
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) {
       delete env[key];
@@ -697,7 +882,6 @@ export async function startIsolatedHubCompose(options: {
     options.readToken ?? `hub-read-${randomBytes(18).toString("hex")}`;
   const secrets = [ingestToken, readToken];
   const bindHost = await resolveComposeBindHost();
-  const readyTimeoutMs = options.readyTimeoutMs ?? 45_000;
 
   let candidate: HubPlatformCandidate;
   let productVersion: string;
@@ -717,6 +901,10 @@ export async function startIsolatedHubCompose(options: {
     sourceComposePath = options.sourceComposePath ?? verified.composePath;
   }
 
+  const readyTimeoutMs =
+    options.readyTimeoutMs ??
+    (candidate.expectedNodeArch !== process.arch ? 90_000 : 45_000);
+
   let composeWorkspace: IsolatedComposeWorkspace | undefined;
   let defaultConfig: ComposeConfigSummary | undefined;
   let activePort = await allocateCandidatePort(bindHost);
@@ -732,6 +920,7 @@ export async function startIsolatedHubCompose(options: {
       STAR_HUB_PORT: String(port),
       STAR_HUB_INGEST_TOKEN: ingestToken,
       STAR_HUB_READ_TOKEN: readToken,
+      DOCKER_DEFAULT_PLATFORM: candidate.platform,
     });
 
   const runCompose = async (
@@ -796,7 +985,7 @@ export async function startIsolatedHubCompose(options: {
     return redactSecrets(
       [
         `=== Hub Compose Diagnostics (${instanceName} / ${projectName}): ${reason} ===`,
-        `baseUrl=http://${bindHost}:${String(activePort)} containerId=${activeContainerId || "<none>"} expectedImage=${candidate.localTag} (${candidate.imageId})`,
+        `baseUrl=http://${bindHost}:${String(activePort)} containerId=${activeContainerId || "<none>"} platform=${candidate.platform} expectedNodeArch=${candidate.expectedNodeArch} expectedImage=${candidate.localTag} (${candidate.imageId})`,
         `--- compose ps ---\n${psOut.stdout}\n${psOut.stderr}`,
         `--- compose logs ---\n${logsOut.stdout}\n${logsOut.stderr}`,
         `--- docker inspect ---\n${inspectOut.stdout}\n${inspectOut.stderr}`,
@@ -869,10 +1058,32 @@ export async function startIsolatedHubCompose(options: {
   };
 
   try {
-    const loadedImageId = await inspectDockerImageId(candidate.localTag);
+    const inspectImageRes = await runDockerCommand(
+      [
+        "image",
+        "inspect",
+        "--format",
+        "{{.Id}}|{{.Os}}/{{.Architecture}}",
+        candidate.localTag,
+      ],
+      process.env,
+      15_000,
+    );
+    if (inspectImageRes.exitCode !== 0) {
+      throw new Error(
+        `docker image inspect failed for ${candidate.localTag}:\n${inspectImageRes.stderr}`,
+      );
+    }
+    const [loadedImageId = "", loadedImagePlatform = ""] =
+      inspectImageRes.stdout.trim().split("|");
     if (loadedImageId !== candidate.imageId) {
       throw new Error(
         `Hub instance '${instanceName}' local Docker tag '${candidate.localTag}' ID mismatch before startup: expected '${candidate.imageId}', observed '${loadedImageId}'.`,
+      );
+    }
+    if (loadedImagePlatform !== candidate.platform) {
+      throw new Error(
+        `Hub instance '${instanceName}' local Docker tag '${candidate.localTag}' platform mismatch before startup: expected '${candidate.platform}', observed '${loadedImagePlatform}'.`,
       );
     }
 

@@ -1,0 +1,40 @@
+name: Set up Star verification environment
+description: Install workspace dependencies, pinned coding harnesses, and dual-platform container runtime
+inputs:
+  platform-mode:
+    description: "Hub container verification mode: 'dual' or 'native'"
+    required: false
+    default: "dual"
+runs:
+  using: composite
+  steps:
+    - name: Set up pnpm and Node.js
+      uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+      with:
+        node-version-file: false
+        install: false
+        cache: true
+    - name: Install workspace dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile
+    - name: Register QEMU arm64 binfmt and Buildx container builder
+      if: inputs.platform-mode == 'dual'
+      shell: bash
+      run: |
+        docker run --privileged --rm tonistiigi/binfmt:qemu-v9.2.2 --install arm64
+        if ! docker buildx inspect star-ci-builder >/dev/null 2>&1; then
+          docker buildx create --name star-ci-builder --driver docker-container --use --bootstrap
+        else
+          docker buildx use star-ci-builder
+          docker buildx inspect --bootstrap >/dev/null
+        fi
+    - name: Install and verify pinned harnesses and container runtime
+      shell: bash
+      env:
+        STAR_VERIFY_PLATFORMS: ${{ inputs.platform-mode }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/npm-global"
+        echo "$RUNNER_TEMP/npm-global/bin" >> "$GITHUB_PATH"
+        export NPM_CONFIG_PREFIX="$RUNNER_TEMP/npm-global"
+        export PATH="$NPM_CONFIG_PREFIX/bin:$PATH"
+        node --conditions=source scripts/setup-verification-env.ts

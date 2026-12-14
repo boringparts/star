@@ -301,6 +301,34 @@ void describe("Hub candidates contract and native OCI archive preparation", () =
       );
       assert.equal(inspected.layers[0]?.isGzip, true);
 
+      const { stdout: archiveMembersRaw } = await execFileAsync("tar", [
+        "-tf",
+        outA,
+      ]);
+      const archiveMembers = archiveMembersRaw
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      assert.equal(
+        archiveMembers.some((member) => member.startsWith("./")),
+        false,
+        `Archive members must not carry leading './': ${archiveMembers.join(", ")}`,
+      );
+      for (const requiredTopLevel of [
+        "oci-layout",
+        "index.json",
+        "manifest.json",
+      ]) {
+        assert.ok(
+          archiveMembers.includes(requiredTopLevel),
+          `Expected '${requiredTopLevel}' in .oci.tar members`,
+        );
+      }
+      assert.ok(
+        archiveMembers.some((member) => member.startsWith("blobs/sha256/")),
+        "Expected blobs/sha256/* members without leading './'",
+      );
+
       // Verify precompressed nested OCI layout preserves layer digests verbatim.
       const rawCompressedTar = path.join(tempDir, "raw-compressed.tar");
       const synthGz = await buildSyntheticRawOciTar({
@@ -482,7 +510,7 @@ void describe("Hub candidates contract and native OCI archive preparation", () =
         precompressedGzipLayer: false,
       });
 
-      // Dual mode must fail explicitly instead of downgrading to native.
+      // Dual mode must fail preflight explicitly when Buildx lacks arm64 instead of downgrading to native.
       await assert.rejects(
         () =>
           prepareHubCandidates({
@@ -490,8 +518,25 @@ void describe("Hub candidates contract and native OCI archive preparation", () =
             batchDir,
             verifyPlatforms: "dual",
             env: {},
+            runCommand: async (command, args) => {
+              if (
+                command === "docker" &&
+                args[0] === "buildx" &&
+                args[1] === "inspect"
+              ) {
+                return {
+                  exitCode: 0,
+                  stdout:
+                    "Name: default\nDriver: docker\nStatus: running\nPlatforms: linux/amd64, linux/386\n",
+                  stderr: "",
+                };
+              }
+              throw new Error(
+                `Unexpected command: ${command} ${args.join(" ")}`,
+              );
+            },
           }),
-        /UNSUPPORTED_PLATFORM_MODE/u,
+        /DUAL_PLATFORM_BUILDER_UNAVAILABLE.*linux\/arm64/u,
       );
 
       const recordedCommands: string[] = [];
