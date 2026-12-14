@@ -115,6 +115,19 @@ function resolveListSessionsCwd(
   }
 }
 
+function extractDaemonErrorDetails(
+  daemonErr: z.output<typeof daemonErrorBodySchema>,
+): Readonly<Record<string, unknown>> | undefined {
+  const { existingSessionId, existingTurnId } = daemonErr;
+  if (existingSessionId === undefined && existingTurnId === undefined) {
+    return undefined;
+  }
+  return {
+    ...(existingSessionId !== undefined ? { existingSessionId } : {}),
+    ...(existingTurnId !== undefined ? { existingTurnId } : {}),
+  };
+}
+
 async function readHttpError(
   response: Response,
   signal?: AbortSignal,
@@ -150,14 +163,8 @@ async function readHttpError(
 
   const daemonErr = daemonErrorBodySchema.safeParse(rawJson);
   if (daemonErr.success) {
-    const { code, message, existingSessionId, existingTurnId } = daemonErr.data;
-    const details =
-      existingSessionId !== undefined || existingTurnId !== undefined
-        ? {
-            ...(existingSessionId !== undefined ? { existingSessionId } : {}),
-            ...(existingTurnId !== undefined ? { existingTurnId } : {}),
-          }
-        : undefined;
+    const { code, message } = daemonErr.data;
+    const details = extractDaemonErrorDetails(daemonErr.data);
 
     if (response.status === 403 && code === "MANAGED_RECURSION_FORBIDDEN") {
       return new StarClientError({
@@ -396,13 +403,37 @@ function parseMilestoneSseFrame(
   status: number,
 ): MilestoneStreamFrame | undefined {
   if (frame.event === "error") {
+    let parsedJson: unknown;
+    if (frame.data.length > 0) {
+      try {
+        parsedJson = JSON.parse(frame.data);
+      } catch {
+        parsedJson = undefined;
+      }
+    }
+    const daemonErr = daemonErrorBodySchema.safeParse(parsedJson);
+    if (daemonErr.success) {
+      const details = extractDaemonErrorDetails(daemonErr.data);
+      throw new StarClientError({
+        category: "invalid_response",
+        code: daemonErr.data.code,
+        status,
+        message: daemonErr.data.message,
+        retryable: false,
+        ...(details !== undefined ? { details } : {}),
+      });
+    }
+    const sanitizedFallback =
+      typeof parsedJson === "object" && parsedJson !== null
+        ? ""
+        : frame.data.replace(/\r?\n\s+at\s+[\s\S]*/u, "").trim();
     throw new StarClientError({
       category: "invalid_response",
       code: "STREAM_ERROR_FRAME",
       status,
       message:
-        frame.data.length > 0
-          ? frame.data
+        sanitizedFallback.length > 0
+          ? sanitizedFallback
           : "Daemon emitted an SSE error frame.",
       retryable: false,
     });
@@ -745,145 +776,155 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       }
     },
 
-    async *subscribeMilestones(
+    subscribeMilestones(
       input: SubscribeMilestonesInput,
       callOptions?: RequestCallOptions,
     ): AsyncIterable<MilestoneStreamFrame> {
-      const signal = callOptions?.signal;
       assertNotManagedCaller(resolveEffectiveEnv());
-      assertNotAborted(signal);
       validateMilestoneSubscriptionInput(input);
 
-      const follow = input.follow === true;
-      const baseQuery = {
-        ...(input.tail !== undefined ? { tail: String(input.tail) } : {}),
-        ...(input.afterSeq !== undefined
-          ? { afterSeq: String(input.afterSeq) }
-          : {}),
-        follow: follow ? ("true" as const) : ("false" as const),
-      };
-      const reqOptions =
-        signal !== undefined ? { init: { signal } } : undefined;
+      const iterate = async function* (): AsyncGenerator<
+        MilestoneStreamFrame,
+        void,
+        void
+      > {
+        const signal = callOptions?.signal;
+        assertNotManagedCaller(resolveEffectiveEnv());
+        assertNotAborted(signal);
 
-      let response: Response;
-      if (input.sessionId !== undefined) {
-        const sessionId = input.sessionId;
-        const turnId = input.turnId;
-        response = await fetchRaw(signal, (daemon) =>
-          daemon.v1.sessions[":sessionId"].milestones.$get(
-            {
-              param: { sessionId },
-              query: {
-                ...baseQuery,
-                ...(turnId !== undefined ? { turnId } : {}),
+        const follow = input.follow === true;
+        const baseQuery = {
+          ...(input.tail !== undefined ? { tail: String(input.tail) } : {}),
+          ...(input.afterSeq !== undefined
+            ? { afterSeq: String(input.afterSeq) }
+            : {}),
+          follow: follow ? ("true" as const) : ("false" as const),
+        };
+        const reqOptions =
+          signal !== undefined ? { init: { signal } } : undefined;
+
+        let response: Response;
+        if (input.sessionId !== undefined) {
+          const sessionId = input.sessionId;
+          const turnId = input.turnId;
+          response = await fetchRaw(signal, (daemon) =>
+            daemon.v1.sessions[":sessionId"].milestones.$get(
+              {
+                param: { sessionId },
+                query: {
+                  ...baseQuery,
+                  ...(turnId !== undefined ? { turnId } : {}),
+                },
               },
-            },
-            reqOptions,
-          ),
-        );
-      } else if (input.turnId !== undefined) {
-        const turnId = input.turnId;
-        response = await fetchRaw(signal, (daemon) =>
-          daemon.v1.turns[":turnId"].milestones.$get(
-            { param: { turnId }, query: baseQuery },
-            reqOptions,
-          ),
-        );
-      } else {
-        const targetId = input.id;
-        if (targetId.startsWith("trn_")) {
+              reqOptions,
+            ),
+          );
+        } else if (input.turnId !== undefined) {
+          const turnId = input.turnId;
           response = await fetchRaw(signal, (daemon) =>
             daemon.v1.turns[":turnId"].milestones.$get(
-              { param: { turnId: targetId }, query: baseQuery },
+              { param: { turnId }, query: baseQuery },
               reqOptions,
             ),
           );
         } else {
-          response = await fetchRaw(signal, (daemon) =>
-            daemon.v1.sessions[":sessionId"].milestones.$get(
-              { param: { sessionId: targetId }, query: baseQuery },
-              reqOptions,
-            ),
-          );
-          if (response.status === 404) {
-            await response.body?.cancel().catch(() => {});
+          const targetId = input.id;
+          if (targetId.startsWith("trn_")) {
             response = await fetchRaw(signal, (daemon) =>
               daemon.v1.turns[":turnId"].milestones.$get(
                 { param: { turnId: targetId }, query: baseQuery },
                 reqOptions,
               ),
             );
+          } else {
+            response = await fetchRaw(signal, (daemon) =>
+              daemon.v1.sessions[":sessionId"].milestones.$get(
+                { param: { sessionId: targetId }, query: baseQuery },
+                reqOptions,
+              ),
+            );
             if (response.status === 404) {
               await response.body?.cancel().catch(() => {});
-              throw new StarClientError({
-                category: "not_found",
-                code: "TARGET_NOT_FOUND",
-                status: 404,
-                message: `No session or turn found for '${targetId}'.`,
-                retryable: false,
-              });
+              response = await fetchRaw(signal, (daemon) =>
+                daemon.v1.turns[":turnId"].milestones.$get(
+                  { param: { turnId: targetId }, query: baseQuery },
+                  reqOptions,
+                ),
+              );
+              if (response.status === 404) {
+                await response.body?.cancel().catch(() => {});
+                throw new StarClientError({
+                  category: "not_found",
+                  code: "TARGET_NOT_FOUND",
+                  status: 404,
+                  message: `No session or turn found for '${targetId}'.`,
+                  retryable: false,
+                });
+              }
             }
           }
         }
-      }
 
-      if (response.status !== 200) {
-        throw await readHttpError(response, signal);
-      }
-
-      if (!follow) {
-        const data = await parseJsonContractResponse(
-          response,
-          milestonesListResponseSchema,
-          signal,
-        );
-        for (const event of data.items) {
-          assertNotAborted(signal);
-          yield { kind: "milestone", event };
+        if (response.status !== 200) {
+          throw await readHttpError(response, signal);
         }
-        return;
-      }
 
-      const contentType =
-        response.headers.get("content-type")?.toLowerCase() ?? "";
-      if (
-        response.body === null ||
-        !contentType.includes("text/event-stream")
-      ) {
-        await response.body?.cancel().catch(() => {});
-        throw new StarClientError({
-          category: "invalid_response",
-          code: "INVALID_STREAM_RESPONSE",
-          status: response.status,
-          message:
-            "Daemon returned a non-SSE response for live milestone subscription.",
-          retryable: false,
-        });
-      }
-
-      try {
-        for await (const rawFrame of parseSseStream(response.body, signal)) {
-          const parsed = parseMilestoneSseFrame(rawFrame, response.status);
-          if (parsed !== undefined) {
-            yield parsed;
+        if (!follow) {
+          const data = await parseJsonContractResponse(
+            response,
+            milestonesListResponseSchema,
+            signal,
+          );
+          for (const event of data.items) {
+            assertNotAborted(signal);
+            yield { kind: "milestone", event };
           }
+          return;
         }
-        assertNotAborted(signal);
-      } catch (error) {
-        if (isStarClientError(error)) {
-          throw error;
+
+        const contentType =
+          response.headers.get("content-type")?.toLowerCase() ?? "";
+        if (
+          response.body === null ||
+          !contentType.includes("text/event-stream")
+        ) {
+          await response.body?.cancel().catch(() => {});
+          throw new StarClientError({
+            category: "invalid_response",
+            code: "INVALID_STREAM_RESPONSE",
+            status: response.status,
+            message:
+              "Daemon returned a non-SSE response for live milestone subscription.",
+            retryable: false,
+          });
         }
-        if (isAbortError(error, signal)) {
-          throw createAbortedError(signal?.reason ?? error);
+
+        try {
+          for await (const rawFrame of parseSseStream(response.body, signal)) {
+            const parsed = parseMilestoneSseFrame(rawFrame, response.status);
+            if (parsed !== undefined) {
+              yield parsed;
+            }
+          }
+          assertNotAborted(signal);
+        } catch (error) {
+          if (isStarClientError(error)) {
+            throw error;
+          }
+          if (isAbortError(error, signal)) {
+            throw createAbortedError(signal?.reason ?? error);
+          }
+          throw new StarClientError({
+            category: "transport_failed",
+            code: "DAEMON_TRANSPORT_FAILED",
+            message: `Milestone stream connection failed: ${error instanceof Error ? error.message : String(error)}`,
+            cause: error,
+            retryable: true,
+          });
         }
-        throw new StarClientError({
-          category: "transport_failed",
-          code: "DAEMON_TRANSPORT_FAILED",
-          message: `Milestone stream connection failed: ${error instanceof Error ? error.message : String(error)}`,
-          cause: error,
-          retryable: true,
-        });
-      }
+      };
+
+      return iterate();
     },
   };
 }

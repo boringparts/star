@@ -12,17 +12,24 @@ import {
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import { milestonesListResponseSchema } from "@star/protocol";
+import {
+  daemonErrorBodySchema,
+  milestoneEventSchema,
+  milestonesListResponseSchema,
+} from "@star/protocol";
 import { hc } from "hono/client";
 
 import { createMcodeAdapter } from "../../src/adapters/acp-adapter.ts";
 import { StdioWorkerPool } from "../../src/adapters/jsonrpc-stdio.ts";
-import type { DaemonApi } from "../../src/daemon/app.ts";
+import { createDaemonApp, type DaemonApi } from "../../src/daemon/app.ts";
+import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { ensureDaemonClient } from "../../src/rpc/ensure-daemon.ts";
 import { createIpcFetch } from "../../src/rpc/ipc-fetch.ts";
 import { parseSseStream } from "../../src/rpc/sse.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
   runMinimalAdapterBehaviorSuite,
   runSharedAdapterContractSuite,
@@ -2059,6 +2066,147 @@ rl.on("line", (line) => {
           controlFrame?.data.lastSeq,
           milestoneFrames.at(-1)?.data.sequence,
         );
+      });
+    },
+  );
+
+  void it(
+    "omits redundant daemon_stopping frames on already-ended streams and emits a single sanitized JSON SSE error frame on stream failures",
+    { timeout: 30_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [{ matchPrompt: "ended-turn", resultText: "ENDED_TURN_OK" }],
+        });
+
+        const dbPath = path.join(envCtx.stateDir, "star.sqlite");
+        const storage = new StarStorage({
+          dbPath,
+          stateDir: envCtx.stateDir,
+          nodeId: "node-sse-check",
+        });
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv: envCtx.env,
+          dbInitMs: 1,
+        });
+        const app = createDaemonApp(coordinator);
+
+        try {
+          const invOutcome = await coordinator.invoke({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "ended-turn",
+          });
+          assert.equal(invOutcome.ok, true);
+          if (!invOutcome.ok) {
+            return;
+          }
+          const sessionId = invOutcome.body.session.sessionId;
+          const turnId = invOutcome.body.turn.turnId;
+
+          await coordinator.waitForTurns({
+            targets: [turnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          const closeOutcome = await coordinator.closeSession(sessionId, {});
+          assert.equal(closeOutcome.ok, true);
+
+          // Create an additional open session whose milestone row will be corrupted for raw wire error check.
+          const badSessionOutcome = await coordinator.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          });
+          assert.equal(badSessionOutcome.ok, true);
+          if (!badSessionOutcome.ok) {
+            return;
+          }
+          const badSessionId = badSessionOutcome.body.session.sessionId;
+
+          const db = new DatabaseSync(dbPath, { timeout: 5000 });
+          try {
+            db.prepare(
+              "UPDATE milestones SET kind = ? WHERE session_id = ?",
+            ).run("corrupted_wire_kind", badSessionId);
+          } finally {
+            db.close();
+          }
+
+          // Mark daemon shutting down AFTER turn/session already naturally reached terminal state.
+          coordinator.markShuttingDown();
+
+          const readFrames = async (urlPath: string) => {
+            const res = await app.request(urlPath);
+            assert.equal(res.status, 200);
+            assert.ok(res.body !== null);
+            const frames: {
+              readonly event: string | undefined;
+              readonly data: string;
+            }[] = [];
+            for await (const frame of parseSseStream(res.body)) {
+              frames.push({ event: frame.event, data: frame.data });
+            }
+            return frames;
+          };
+
+          const turnFrames = await readFrames(
+            `/v1/turns/${turnId}/milestones?follow=true`,
+          );
+          assert.equal(
+            turnFrames.some((f) => f.event === "control"),
+            false,
+            `Unexpected control frame on already-terminal turn stream: ${JSON.stringify(turnFrames)}`,
+          );
+          const lastTurnEvent = milestoneEventSchema.parse(
+            JSON.parse(turnFrames.at(-1)!.data),
+          );
+          assert.equal(lastTurnEvent.kind, "turn.status_changed");
+          assert.equal(lastTurnEvent.turnStatus, "completed");
+
+          const sessionFrames = await readFrames(
+            `/v1/sessions/${sessionId}/milestones?follow=true`,
+          );
+          assert.equal(
+            sessionFrames.some((f) => f.event === "control"),
+            false,
+            `Unexpected control frame on already-closed session stream: ${JSON.stringify(sessionFrames)}`,
+          );
+          const lastSessionEvent = milestoneEventSchema.parse(
+            JSON.parse(sessionFrames.at(-1)!.data),
+          );
+          assert.equal(lastSessionEvent.kind, "session.closed");
+
+          // Raw wire check for server error during SSE follow=true: exactly 1 sanitized JSON `event: error` frame.
+          const errFrames = await readFrames(
+            `/v1/sessions/${badSessionId}/milestones?follow=true`,
+          );
+          assert.equal(errFrames.length, 1);
+          assert.equal(errFrames[0]?.event, "error");
+          const errBody = daemonErrorBodySchema.parse(
+            JSON.parse(errFrames[0].data),
+          );
+          assert.equal(errBody.code, "MILESTONE_STREAM_ERROR");
+          assert.equal(errBody.message.includes("corrupted_wire_kind"), false);
+          assert.equal(errBody.message.includes("sqlite.ts"), false);
+        } finally {
+          await coordinator.shutdown();
+        }
       });
     },
   );

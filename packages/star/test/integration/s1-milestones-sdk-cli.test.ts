@@ -21,6 +21,7 @@ import {
   type MilestoneEvent,
   type MilestoneStreamFrame,
 } from "@star/star/client";
+import { z } from "zod";
 
 import {
   packageRoot,
@@ -66,6 +67,33 @@ function controlsOnly(
     .map((f) => f.control);
 }
 
+function assertSanitizedStreamError(err: unknown): boolean {
+  if (!isStarClientError(err) || err.category !== "invalid_response") {
+    return false;
+  }
+  assert.equal(err.message.includes("corrupted_invalid_kind"), false);
+  assert.equal(err.message.includes("corrupted_mid_stream"), false);
+  assert.equal(err.message.includes("sqlite.ts"), false);
+  assert.equal(/\n\s+at\s+/u.test(err.message), false);
+  return true;
+}
+
+const jsonlEventSchema = z.object({
+  kind: z.string(),
+  variant: z.string().optional(),
+  data: z
+    .object({
+      sequence: z.number().optional(),
+      type: z.string().optional(),
+      sessionId: z.string().optional(),
+      lastSeq: z.number().optional(),
+      reason: z.string().optional(),
+      code: z.string().optional(),
+      message: z.string().optional(),
+    })
+    .optional(),
+});
+
 void describe("S1 ordered milestones SDK and CLI journeys", () => {
   void it(
     "rejects STAR_MANAGED and invalid inputs synchronously before any daemon side effect, and propagates server errors and mid-stream drops",
@@ -110,17 +138,43 @@ void describe("S1 ordered milestones SDK and CLI journeys", () => {
           >[0],
           {} as unknown as Parameters<typeof sdk.subscribeMilestones>[0],
         ]) {
-          await assert.rejects(
-            () => collectFrames(sdk.subscribeMilestones(badInput)),
+          assert.throws(
+            () => sdk.subscribeMilestones(badInput),
             (err: unknown) =>
               isStarClientError(err) && err.category === "invalid_argument",
           );
         }
 
-        // Dynamic STAR_MANAGED mutation blocks subscribeMilestones before daemon start.
-        process.env.STAR_MANAGED = "true";
+        // Deferred iteration checks still guard against late AbortSignal and late STAR_MANAGED mutation.
+        const preAborted = new AbortController();
+        preAborted.abort("pre-aborted");
+        const abortedStream = sdk.subscribeMilestones(
+          { sessionId: "ses_1" },
+          { signal: preAborted.signal },
+        );
         await assert.rejects(
-          () => collectFrames(sdk.subscribeMilestones({ sessionId: "ses_1" })),
+          () => collectFrames(abortedStream),
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "aborted" &&
+            err.code === "OPERATION_ABORTED",
+        );
+
+        const deferredManagedStream = sdk.subscribeMilestones({
+          sessionId: "ses_1",
+        });
+
+        // Dynamic STAR_MANAGED mutation blocks subscribeMilestones synchronously AND on iteration start.
+        process.env.STAR_MANAGED = "true";
+        assert.throws(
+          () => sdk.subscribeMilestones({ sessionId: "ses_1" }),
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "managed_forbidden" &&
+            err.code === "MANAGED_RECURSION_FORBIDDEN",
+        );
+        await assert.rejects(
+          () => collectFrames(deferredManagedStream),
           (err: unknown) =>
             isStarClientError(err) &&
             err.category === "managed_forbidden" &&
@@ -138,8 +192,12 @@ void describe("S1 ordered milestones SDK and CLI journeys", () => {
       assert.equal(existsSync(untouchedWorktreesDir), false);
       assert.equal(existsSync(untouchedSocket), false);
 
-      // Verify HTTP error responses (500 / bad 200 / mid-stream drop) are never swallowed as empty streams.
-      let serverMode: "err_500" | "non_sse_200" | "drop_mid_stream" = "err_500";
+      // Verify HTTP error responses (500 / bad 200 / mid-stream drop / structured SSE error frame) are never swallowed as empty streams.
+      let serverMode:
+        | "err_500"
+        | "non_sse_200"
+        | "drop_mid_stream"
+        | "sse_error_json" = "err_500";
       const stubSocket = path.join(sockDir, "stub.sock");
       const server = http.createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://star.local");
@@ -167,6 +225,20 @@ void describe("S1 ordered milestones SDK and CLI journeys", () => {
         if (serverMode === "non_sse_200") {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ sessionId: "ses_1", items: [] }));
+          return;
+        }
+        if (serverMode === "sse_error_json") {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "transfer-encoding": "chunked",
+          });
+          res.end(
+            `event: error\ndata: ${JSON.stringify({
+              code: "MILESTONE_STREAM_ERROR",
+              message: "Sanitized stream error.",
+              stack: "Error: raw\n    at secret.ts:1:1",
+            })}\n\n`,
+          );
           return;
         }
         res.writeHead(200, {
@@ -247,6 +319,19 @@ void describe("S1 ordered milestones SDK and CLI journeys", () => {
           isStarClientError(err) && err.category === "transport_failed",
       );
       assert.equal(partialFrames.length, 1);
+
+      serverMode = "sse_error_json";
+      await assert.rejects(
+        () =>
+          collectFrames(
+            stubSdk.subscribeMilestones({ sessionId: "ses_1", follow: true }),
+          ),
+        (err: unknown) =>
+          isStarClientError(err) &&
+          err.category === "invalid_response" &&
+          err.code === "MILESTONE_STREAM_ERROR" &&
+          err.message === "Sanitized stream error.",
+      );
     },
   );
 
@@ -848,9 +933,266 @@ process.exit(res.status ?? 1);
           "Cancelled stream must not emit fabricated streamSuccess",
         );
 
-        // Real spawned `star logs <sessionId> --follow --output text` receives daemon_stopping + lastSeq and daemon exits promptly on SIGTERM.
-        const diag = await envCtx.readDiagnostics();
-        assert.ok(diag !== undefined);
+        // Real spawned `star logs <sessionId> --follow` in text and default JSONL modes receives daemon_stopping + lastSeq and daemon exits promptly on SIGTERM.
+        const followUntilDaemonSigterm = async (
+          extraArgs: readonly string[],
+        ): Promise<{
+          readonly exitCode: number;
+          readonly stdout: string;
+          readonly stderr: string;
+        }> => {
+          await envCtx.getDaemonClient();
+          const diag = await envCtx.readDiagnostics();
+          assert.ok(diag !== undefined);
+
+          const cliProc = spawn(
+            process.execPath,
+            [
+              "--disable-warning=ExperimentalWarning",
+              "--conditions=source",
+              path.join(packageRoot, "src", "cli.ts"),
+              "logs",
+              inv1Data.sessionId,
+              "--follow",
+              ...extraArgs,
+            ],
+            {
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+              stdio: ["ignore", "pipe", "pipe"],
+            },
+          );
+          let cliStdout = "";
+          let cliStderr = "";
+          cliProc.stdout.setEncoding("utf8");
+          cliProc.stderr.setEncoding("utf8");
+          cliProc.stdout.on("data", (chunk: string) => {
+            cliStdout += chunk;
+          });
+          cliProc.stderr.on("data", (chunk: string) => {
+            cliStderr += chunk;
+          });
+
+          const cliExitPromise = new Promise<number>((resolve, reject) => {
+            cliProc.once("error", reject);
+            cliProc.once("close", (code) => resolve(code ?? 1));
+          });
+
+          const subDeadline = Date.now() + 4000;
+          while (Date.now() < subDeadline) {
+            const d = await envCtx.readDiagnostics();
+            if ((d?.activeLogSubscribers ?? 0) >= 1) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 20));
+          }
+
+          process.kill(diag.pid, "SIGTERM");
+          const exitCode = await cliExitPromise;
+
+          // Wait for daemon PID exit so a subsequent call restarts cleanly.
+          const exitDeadline = Date.now() + 3000;
+          while (Date.now() < exitDeadline) {
+            try {
+              process.kill(diag.pid, 0);
+              await new Promise((r) => setTimeout(r, 20));
+            } catch {
+              break;
+            }
+          }
+
+          return { exitCode, stdout: cliStdout, stderr: cliStderr };
+        };
+
+        const textStopCli = await followUntilDaemonSigterm([
+          "--output",
+          "text",
+        ]);
+        assert.equal(textStopCli.exitCode, 0, textStopCli.stderr);
+        assert.ok(
+          textStopCli.stdout.includes("[control] daemon_stopping lastSeq="),
+          `Expected control notice in CLI text output, got:\n${textStopCli.stdout}`,
+        );
+
+        const jsonlStopCli = await followUntilDaemonSigterm([]);
+        assert.equal(jsonlStopCli.exitCode, 0, jsonlStopCli.stderr);
+        assert.equal(jsonlStopCli.stderr, "");
+        const jsonlLines = jsonlStopCli.stdout
+          .trim()
+          .split(/\r?\n/u)
+          .filter(Boolean)
+          .map((line) => jsonlEventSchema.parse(JSON.parse(line)));
+        const milestoneJsonl = jsonlLines.filter(
+          (l) => l.kind === "record" && l.variant === "milestone",
+        );
+        const controlJsonl = jsonlLines.filter(
+          (l) => l.kind === "record" && l.variant === "control",
+        );
+        assert.ok(milestoneJsonl.length >= 1);
+        assert.equal(controlJsonl.length, 1);
+        assert.equal(controlJsonl[0]?.data?.type, "daemon_stopping");
+        assert.equal(controlJsonl[0]?.data?.sessionId, inv1Data.sessionId);
+        assert.equal(
+          controlJsonl[0]?.data?.lastSeq,
+          milestoneJsonl.at(-1)?.data?.sequence,
+        );
+        assert.ok((controlJsonl[0]?.data?.reason?.length ?? 0) > 0);
+        assert.equal(jsonlLines.at(-1)?.kind, "streamSuccess");
+        assert.ok(send2Data.turnId.length > 0);
+      });
+    },
+  );
+
+  void it(
+    "turns server-side milestone read/validation errors into sanitized StarClientError and exit code 1 during follow=true SSE streams",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const sdk = createStarClient({
+          env: envCtx.env,
+          cwd: envCtx.repoDir,
+        });
+        const client = await envCtx.getDaemonClient();
+
+        // 1. Corrupt an initial milestone row for an existing open session.
+        const s1Res = await client.v1.sessions.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          },
+        });
+        assert.equal(s1Res.status, 201);
+        const s1Id = (await s1Res.json()).session.sessionId;
+
+        const dbPath = path.join(envCtx.stateDir, "star.sqlite");
+        const db = new DatabaseSync(dbPath, { timeout: 5000 });
+        try {
+          db.prepare("UPDATE milestones SET kind = ? WHERE session_id = ?").run(
+            "corrupted_invalid_kind",
+            s1Id,
+          );
+        } finally {
+          db.close();
+        }
+
+        // Baseline follow=false must fail with StarClientError and exit code 1.
+        await assert.rejects(
+          () => collectFrames(sdk.subscribeMilestones({ sessionId: s1Id })),
+          assertSanitizedStreamError,
+        );
+        const replayCli = await runSourceCliCommand({
+          args: ["logs", s1Id],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(replayCli.exitCode, 1);
+        assert.equal(replayCli.stdout.includes('"streamSuccess"'), false);
+        const replayErr = jsonlEventSchema.parse(JSON.parse(replayCli.stderr));
+        assert.equal(replayErr.kind, "failure");
+        assert.equal(replayErr.variant, "requestFailed");
+
+        // follow=true must NOT swallow the error into a 0-frame stream or exit 0.
+        await assert.rejects(
+          () =>
+            collectFrames(
+              sdk.subscribeMilestones({ sessionId: s1Id, follow: true }),
+            ),
+          assertSanitizedStreamError,
+        );
+        const followCli = await runSourceCliCommand({
+          args: ["logs", s1Id, "--follow"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(followCli.exitCode, 1);
+        assert.equal(followCli.stdout.includes('"streamSuccess"'), false);
+        const followErr = jsonlEventSchema.parse(JSON.parse(followCli.stderr));
+        assert.equal(followErr.kind, "failure");
+        assert.equal(followErr.variant, "requestFailed");
+        assert.equal(
+          followErr.data?.message?.includes("corrupted_invalid_kind"),
+          false,
+        );
+        assert.equal(followErr.data?.message?.includes("sqlite.ts"), false);
+
+        // 2. Corrupt a milestone row inserted MID-FOLLOW after initial seq=1 was already delivered.
+        const s2Res = await client.v1.sessions.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          },
+        });
+        assert.equal(s2Res.status, 201);
+        const s2Id = (await s2Res.json()).session.sessionId;
+
+        const sdkSeen: MilestoneStreamFrame[] = [];
+        const sdkFollowOutcome = (async (): Promise<unknown> => {
+          try {
+            for await (const frame of sdk.subscribeMilestones({
+              sessionId: s2Id,
+              follow: true,
+            })) {
+              sdkSeen.push(frame);
+            }
+            return undefined;
+          } catch (err) {
+            return err;
+          }
+        })();
+
+        const sub1Deadline = Date.now() + 3000;
+        while (Date.now() < sub1Deadline) {
+          const d = await envCtx.readDiagnostics();
+          if (sdkSeen.length >= 1 && (d?.activeLogSubscribers ?? 0) >= 1) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(sdkSeen.length, 1);
+
+        const db2 = new DatabaseSync(dbPath, { timeout: 5000 });
+        try {
+          db2
+            .prepare(
+              `INSERT INTO milestones (milestone_id, session_id, sequence, kind, observed_at, summary)
+               VALUES (?, ?, 99, ?, ?, ?)`,
+            )
+            .run(
+              "mil_corrupt_mid_sdk",
+              s2Id,
+              "corrupted_mid_stream",
+              "2026-12-14T00:00:00.000Z",
+              "corrupt row",
+            );
+        } finally {
+          db2.close();
+        }
+
+        const close2Res = await client.v1.sessions[":sessionId"].close.$post({
+          param: { sessionId: s2Id },
+          json: {},
+        });
+        assert.equal(close2Res.status, 200);
+
+        const sdkFollowError = await sdkFollowOutcome;
+        assert.equal(assertSanitizedStreamError(sdkFollowError), true);
+        assert.equal(sdkSeen.length, 1);
+
+        // 3. Same mid-follow corruption observed via spawned CLI `star logs --follow`.
+        const s3Res = await client.v1.sessions.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          },
+        });
+        assert.equal(s3Res.status, 201);
+        const s3Id = (await s3Res.json()).session.sessionId;
 
         const cliProc = spawn(
           process.execPath,
@@ -859,10 +1201,8 @@ process.exit(res.status ?? 1);
             "--conditions=source",
             path.join(packageRoot, "src", "cli.ts"),
             "logs",
-            inv1Data.sessionId,
+            s3Id,
             "--follow",
-            "--output",
-            "text",
           ],
           {
             cwd: envCtx.repoDir,
@@ -880,29 +1220,58 @@ process.exit(res.status ?? 1);
         cliProc.stderr.on("data", (chunk: string) => {
           cliStderr += chunk;
         });
-
         const cliExitPromise = new Promise<number>((resolve, reject) => {
           cliProc.once("error", reject);
           cliProc.once("close", (code) => resolve(code ?? 1));
         });
 
-        const subDeadline = Date.now() + 4000;
-        while (Date.now() < subDeadline) {
+        const sub3Deadline = Date.now() + 4000;
+        while (Date.now() < sub3Deadline) {
           const d = await envCtx.readDiagnostics();
-          if ((d?.activeLogSubscribers ?? 0) >= 1) {
+          if (
+            cliStdout.includes('"variant":"milestone"') &&
+            (d?.activeLogSubscribers ?? 0) >= 1
+          ) {
             break;
           }
           await new Promise((r) => setTimeout(r, 20));
         }
+        assert.ok(cliStdout.includes('"variant":"milestone"'));
 
-        process.kill(diag.pid, "SIGTERM");
+        const db3 = new DatabaseSync(dbPath, { timeout: 5000 });
+        try {
+          db3
+            .prepare(
+              `INSERT INTO milestones (milestone_id, session_id, sequence, kind, observed_at, summary)
+               VALUES (?, ?, 99, ?, ?, ?)`,
+            )
+            .run(
+              "mil_corrupt_mid_cli",
+              s3Id,
+              "corrupted_mid_stream",
+              "2026-12-14T00:00:00.000Z",
+              "corrupt row",
+            );
+        } finally {
+          db3.close();
+        }
+
+        const close3Res = await client.v1.sessions[":sessionId"].close.$post({
+          param: { sessionId: s3Id },
+          json: {},
+        });
+        assert.equal(close3Res.status, 200);
+
         const cliExit = await cliExitPromise;
-        assert.equal(cliExit, 0, cliStderr);
-        assert.ok(
-          cliStdout.includes("[control] daemon_stopping lastSeq="),
-          `Expected control notice in CLI text output, got:\n${cliStdout}`,
+        assert.equal(cliExit, 1);
+        assert.equal(cliStdout.includes('"streamSuccess"'), false);
+        const midCliErr = jsonlEventSchema.parse(JSON.parse(cliStderr));
+        assert.equal(midCliErr.kind, "failure");
+        assert.equal(midCliErr.variant, "requestFailed");
+        assert.equal(
+          midCliErr.data?.message?.includes("corrupted_mid_stream"),
+          false,
         );
-        assert.ok(send2Data.turnId.length > 0);
       });
     },
   );

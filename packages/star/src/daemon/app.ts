@@ -58,6 +58,9 @@ function streamMilestonesSse(
       resolveStreamDone = resolve;
     });
 
+    const isDisconnected = (): boolean =>
+      closed || stream.aborted || stream.closed || c.req.raw.signal.aborted;
+
     const wake = () => {
       pendingWakeup = true;
       if (wakeResolve !== undefined) {
@@ -67,17 +70,11 @@ function streamMilestonesSse(
       }
     };
 
-    const unregister = coordinator.registerMilestoneStream(
-      sessionId,
-      wake,
-      streamDone,
-    );
     const onAbort = () => {
       closed = true;
       wake();
     };
-    stream.onAbort(onAbort);
-    c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
+    let unregister: (() => void) | undefined;
 
     let cursorSeq = query.afterSeq ?? 0;
 
@@ -85,7 +82,7 @@ function streamMilestonesSse(
       items: readonly MilestoneEvent[],
     ): Promise<boolean> => {
       for (const item of items) {
-        if (closed) {
+        if (isDisconnected()) {
           return false;
         }
         if (item.sequence <= cursorSeq) {
@@ -98,7 +95,7 @@ function streamMilestonesSse(
         });
         cursorSeq = item.sequence;
       }
-      return !closed;
+      return !isDisconnected();
     };
 
     const drainRemaining = async (): Promise<boolean> => {
@@ -114,7 +111,7 @@ function streamMilestonesSse(
       type: MilestoneControlEvent["type"],
       reason: string,
     ): Promise<void> => {
-      if (closed) {
+      if (isDisconnected()) {
         return;
       }
       const payload: MilestoneControlEvent = {
@@ -131,20 +128,57 @@ function streamMilestonesSse(
     };
 
     try {
+      // Register the stream wakeup BEFORE reading initial milestones so writes
+      // committed concurrently with the initial query are never missed.
+      unregister = coordinator.registerMilestoneStream(
+        sessionId,
+        wake,
+        streamDone,
+      );
+      stream.onAbort(onAbort);
+      c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
+
       const initial = coordinator.getMilestones(sessionId, initialQuery) ?? [];
       if (!(await writeBatch(initial))) {
         return;
       }
 
-      const isClosed = () => closed;
-      while (!isClosed()) {
-        pendingWakeup = false;
+      const isTargetNaturallyEnded = (): boolean => {
+        const sessionHeader = coordinator.getSessionHeader(sessionId);
+        if (sessionHeader === undefined || sessionHeader.lifecycle !== "open") {
+          return true;
+        }
+        if (turnId === undefined) {
+          return false;
+        }
+        const turnHeader = coordinator.getTurnHeader(turnId);
+        return (
+          turnHeader === undefined || isTerminalTurnStatus(turnHeader.status)
+        );
+      };
+
+      const flushAndCheckEnded = async (): Promise<boolean> => {
         if (!(await drainRemaining())) {
+          return true;
+        }
+        if (isTargetNaturallyEnded()) {
+          await drainRemaining();
+          return true;
+        }
+        return false;
+      };
+
+      while (!isDisconnected()) {
+        pendingWakeup = false;
+        // Check natural terminal completion before `isShuttingDown` so an
+        // already-ended turn or closed session never emits a redundant
+        // `daemon_stopping` frame at the end of its milestone stream.
+        if (await flushAndCheckEnded()) {
           return;
         }
 
         if (coordinator.isShuttingDown) {
-          if (!(await drainRemaining())) {
+          if (await flushAndCheckEnded()) {
             return;
           }
           await emitControl(
@@ -154,39 +188,21 @@ function streamMilestonesSse(
           return;
         }
 
-        const sessionHeader = coordinator.getSessionHeader(sessionId);
-        if (sessionHeader === undefined) {
+        if (
+          turnId !== undefined &&
+          coordinator.getTurnHeader(turnId)?.status === "unknown"
+        ) {
+          if (await flushAndCheckEnded()) {
+            return;
+          }
+          await emitControl(
+            "turn_unknown",
+            `Turn '${turnId}' state is unknown; resume with afterSeq=${String(cursorSeq)} if resolved later.`,
+          );
           return;
         }
 
-        if (turnId !== undefined) {
-          const turnHeader = coordinator.getTurnHeader(turnId);
-          if (turnHeader === undefined) {
-            return;
-          }
-          if (
-            isTerminalTurnStatus(turnHeader.status) ||
-            sessionHeader.lifecycle !== "open"
-          ) {
-            await drainRemaining();
-            return;
-          }
-          if (turnHeader.status === "unknown") {
-            if (!(await drainRemaining())) {
-              return;
-            }
-            await emitControl(
-              "turn_unknown",
-              `Turn '${turnId}' state is unknown; resume with afterSeq=${String(cursorSeq)} if resolved later.`,
-            );
-            return;
-          }
-        } else if (sessionHeader.lifecycle !== "open") {
-          await drainRemaining();
-          return;
-        }
-
-        if (pendingWakeup || closed || coordinator.isShuttingDown) {
+        if (pendingWakeup || isDisconnected() || coordinator.isShuttingDown) {
           continue;
         }
 
@@ -206,15 +222,32 @@ function streamMilestonesSse(
           const timer = setTimeout(finish, 15_000);
           timer.unref();
           wakeResolve = finish;
-          if (pendingWakeup || closed || coordinator.isShuttingDown) {
+          if (pendingWakeup || isDisconnected() || coordinator.isShuttingDown) {
             finish();
           }
         });
       }
+    } catch {
+      // Handle stream errors inside the callback and return cleanly rather than
+      // delegating to Hono's `onError`, which writes an extra un-sanitized raw
+      // `e.message` error frame after `onError` runs.
+      if (!isDisconnected()) {
+        try {
+          await stream.writeSSE({
+            event: "error",
+            data: JSON.stringify({
+              code: "MILESTONE_STREAM_ERROR",
+              message: "Daemon failed while reading or streaming milestones.",
+            }),
+          });
+        } catch {
+          // Ignore write failures if the transport disconnected concurrently.
+        }
+      }
     } finally {
       closed = true;
       c.req.raw.signal.removeEventListener("abort", onAbort);
-      unregister();
+      unregister?.();
       resolveStreamDone();
     }
   });
