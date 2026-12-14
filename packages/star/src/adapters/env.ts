@@ -44,12 +44,16 @@ export function resolvePooledWorkerCwd(
 
 /**
  * Builds the child environment for any managed harness subprocess strictly from
- * `daemon`'s own environment, stripping parent-agent markers and injecting `STAR_MANAGED=1`.
+ * `daemon`'s own environment, stripping parent-agent markers and Hub tokens/URL
+ * while injecting `STAR_MANAGED=1`.
  */
 export function buildManagedHarnessEnv(
   daemonEnv: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
   const cleaned = stripParentAgentPollution(daemonEnv);
+  delete cleaned.STAR_HUB_INGEST_TOKEN;
+  delete cleaned.STAR_HUB_READ_TOKEN;
+  delete cleaned.STAR_HUB_URL;
   cleaned.STAR_MANAGED = "1";
   return cleaned;
 }

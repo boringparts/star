@@ -29,12 +29,14 @@ import type {
   SessionLedgerResponse,
   SessionListQuery,
   SessionListResponse,
+  SessionStatusResponse,
   SessionTranscriptResponse,
   TargetDivergence,
   TranscriptAttachmentRef,
   TranscriptRecord,
   Turn,
   TurnDetailResponse,
+  TurnStatusResponse,
   TurnUnknownReason,
   WaitRequest,
   WaitResponse,
@@ -120,6 +122,16 @@ export type SendOutcome =
 export type CloseOutcome =
   | { readonly ok: true; readonly body: CloseReceipt }
   | { readonly ok: false; readonly error: CoordinatorHttpError };
+
+export type ListSessionsOutcome =
+  | { readonly ok: true; readonly body: SessionListResponse }
+  | {
+      readonly ok: false;
+      readonly error: {
+        readonly status: 400 | 422;
+        readonly body: { readonly code: string; readonly message: string };
+      };
+    };
 
 async function terminateProcessGroupWithConfirmation(options: {
   readonly pid: number | undefined;
@@ -2726,26 +2738,80 @@ export class DaemonCoordinator {
     }
   }
 
-  async listSessions(query: SessionListQuery): Promise<SessionListResponse> {
+  async listSessions(query: SessionListQuery): Promise<ListSessionsOutcome> {
     const allRepos = query.allRepos === "true";
     const includeClosed = query.includeClosed === "true";
-    const resolvedCwd =
-      query.cwd !== undefined
-        ? (resolveExistingDirectory(query.cwd) ?? query.cwd)
-        : undefined;
+
+    if (allRepos && query.cwd !== undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: "CONFLICTING_OPTIONS",
+            message: "`cwd` cannot be combined with `allRepos=true`.",
+          },
+        },
+      };
+    }
+
+    let resolvedCwd: string | undefined;
+    if (!allRepos) {
+      if (query.cwd === undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 400,
+            body: {
+              code: "INVALID_ARGUMENT",
+              message: "`cwd` is required unless `allRepos=true`.",
+            },
+          },
+        };
+      }
+      resolvedCwd = resolveExistingDirectory(query.cwd);
+      if (resolvedCwd === undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 422,
+            body: {
+              code: "INVALID_CWD",
+              message: `Working directory does not exist or is not a directory: ${query.cwd}`,
+            },
+          },
+        };
+      }
+    }
+
     const repoRoot =
       !allRepos && resolvedCwd !== undefined
         ? await resolveMainRepoRoot(resolvedCwd)
         : undefined;
 
-    let items = this.#storage.listSessions({
+    const listQuery = {
       ...(repoRoot !== undefined ? { repoRoot } : {}),
       ...(resolvedCwd !== undefined ? { requestedCwd: resolvedCwd } : {}),
       allRepos,
       includeClosed,
-    });
+      ...(query.status !== undefined ? { status: query.status } : {}),
+      ...(query.harness !== undefined ? { harness: query.harness } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+    };
+    let page = this.#storage.listSessionsPage(listQuery);
+    if (!page.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: { code: page.code, message: page.message },
+        },
+      };
+    }
+
     const unknownTurnIds: string[] = [];
-    for (const session of items) {
+    for (const session of page.items) {
       if (session.latestTurnStatus !== "unknown") {
         continue;
       }
@@ -2759,15 +2825,97 @@ export class DaemonCoordinator {
     if (unknownTurnIds.length > 0) {
       const updated = await this.reverifyUnknownTurns(unknownTurnIds);
       if (updated.length > 0) {
-        items = this.#storage.listSessions({
-          ...(repoRoot !== undefined ? { repoRoot } : {}),
-          ...(resolvedCwd !== undefined ? { requestedCwd: resolvedCwd } : {}),
-          allRepos,
-          includeClosed,
-        });
+        const refreshed = this.#storage.listSessionsPage(listQuery);
+        if (refreshed.ok) {
+          page = refreshed;
+        }
       }
     }
-    return { items: [...items] };
+
+    return {
+      ok: true,
+      body: {
+        items: [...page.items],
+        ...(page.nextCursor !== undefined
+          ? { nextCursor: page.nextCursor }
+          : {}),
+      },
+    };
+  }
+
+  async getSessionStatusLive(
+    sessionId: string,
+  ): Promise<SessionStatusResponse | undefined> {
+    let existing = this.#storage.getSession(sessionId);
+    if (existing === undefined) {
+      return undefined;
+    }
+    const unknownTurn =
+      this.#storage.getUnknownTurnOwnershipForSession(sessionId);
+    if (unknownTurn !== undefined) {
+      await this.reverifyUnknownTurns([unknownTurn.turnId]);
+      existing = this.#storage.getSession(sessionId);
+      if (existing === undefined) {
+        return undefined;
+      }
+    }
+    if (this.#shouldRefreshWorkspaceLive(existing)) {
+      await this.#refreshWorkspaceLive(existing);
+    }
+    const status = this.#storage.getSessionStatus(sessionId);
+    if (status === undefined) {
+      return undefined;
+    }
+    return {
+      kind: "session",
+      session: status.session,
+      workspaceScope: "session",
+      ...(status.latestTurn !== undefined
+        ? { latestTurn: status.latestTurn }
+        : {}),
+      ...this.#buildUnknownMetadata(status.latestTurn),
+      toolCallsCount: status.toolCallsCount,
+      transcriptGapsCount: status.transcriptGapsCount,
+      archiveSync: this.#storage.getSessionArchiveSyncStatus(sessionId),
+    };
+  }
+
+  async getTurnStatusLive(
+    turnId: string,
+  ): Promise<TurnStatusResponse | undefined> {
+    let existingTurn = this.#storage.getTurn(turnId);
+    if (existingTurn === undefined) {
+      return undefined;
+    }
+    if (existingTurn.status === "unknown") {
+      await this.reverifyUnknownTurns([turnId]);
+      existingTurn = this.#storage.getTurn(turnId);
+      if (existingTurn === undefined) {
+        return undefined;
+      }
+    }
+    const existingSession = this.#storage.getSession(existingTurn.sessionId);
+    if (existingSession === undefined) {
+      return undefined;
+    }
+    if (this.#shouldRefreshWorkspaceLive(existingSession)) {
+      await this.#refreshWorkspaceLive(existingSession);
+    }
+    const status = this.#storage.getTurnStatus(turnId);
+    if (status === undefined) {
+      return undefined;
+    }
+    return {
+      kind: "turn",
+      session: status.session,
+      workspaceScope: "session",
+      turn: status.turn,
+      ...this.#buildUnknownMetadata(status.turn),
+      toolCallsCount: status.toolCallsCount,
+      archiveSync: this.#storage.getSessionArchiveSyncStatus(
+        status.session.sessionId,
+      ),
+    };
   }
 
   #buildUnknownMetadata(turn: Turn | undefined): {

@@ -20,6 +20,7 @@ import {
   agentSessionLifecycleSchema,
   agentSessionSchema,
   agentSessionSummaryStatusSchema,
+  archiveModeSchema,
   targetDivergenceSchema,
   turnErrorSchema,
   turnSchema,
@@ -116,15 +117,36 @@ export const modelsQuerySchema = z.object({
 });
 export type ModelsQuery = z.output<typeof modelsQuerySchema>;
 
-export const sessionListQuerySchema = z.object({
-  cwd: z.string().min(1).optional(),
-  allRepos: z.enum(["true", "false"]).optional(),
-  includeClosed: z.enum(["true", "false"]).optional(),
-});
+const sessionPageLimitQuerySchema = z
+  .string()
+  .regex(/^[1-9]\d*$/u, "limit must be a positive integer.")
+  .transform(Number)
+  .refine((value) => value <= 1000, "limit must not exceed 1000.")
+  .optional();
+
+export const sessionListQuerySchema = z
+  .object({
+    cwd: z.string().min(1).optional(),
+    allRepos: z.enum(["true", "false"]).optional(),
+    includeClosed: z.enum(["true", "false"]).optional(),
+    status: agentSessionSummaryStatusSchema.optional(),
+    harness: harnessSchema.optional(),
+    limit: sessionPageLimitQuerySchema,
+    cursor: z.string().min(1).optional(),
+  })
+  .refine((query) => !(query.allRepos === "true" && query.cwd !== undefined), {
+    message: "`cwd` cannot be combined with `allRepos=true`.",
+    path: ["cwd"],
+  })
+  .refine((query) => query.allRepos === "true" || query.cwd !== undefined, {
+    message: "`cwd` is required unless `allRepos=true`.",
+    path: ["cwd"],
+  });
 export type SessionListQuery = z.output<typeof sessionListQuerySchema>;
 
 export const sessionListResponseSchema = z.object({
   items: z.array(agentSessionSchema),
+  nextCursor: z.string().min(1).optional(),
 });
 export type SessionListResponse = z.output<typeof sessionListResponseSchema>;
 
@@ -210,6 +232,48 @@ export const gcResponseSchema = z.object({
   preservedGitRefs: z.array(z.string().min(1)),
 });
 export type GcResponse = z.output<typeof gcResponseSchema>;
+
+export const sessionArchiveSyncStatusSchema = z.object({
+  scope: z.literal("session").default("session"),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  state: z.enum(["local_only", "pending", "confirmed"]),
+  pendingCount: z.number().int().nonnegative(),
+  pendingBytes: z.number().int().nonnegative(),
+  lastSyncAt: isoTimestampSchema.optional(),
+  lastNodeContactAt: isoTimestampSchema.optional(),
+  lastSyncError: z.string().min(1).optional(),
+});
+export type SessionArchiveSyncStatus = z.output<
+  typeof sessionArchiveSyncStatusSchema
+>;
+
+export const sessionStatusResponseSchema = z.object({
+  kind: z.literal("session"),
+  session: agentSessionSchema,
+  workspaceScope: z.literal("session"),
+  latestTurn: turnSchema.optional(),
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
+  toolCallsCount: z.number().int().nonnegative(),
+  transcriptGapsCount: z.number().int().nonnegative(),
+  archiveSync: sessionArchiveSyncStatusSchema.optional(),
+});
+export type SessionStatusResponse = z.output<
+  typeof sessionStatusResponseSchema
+>;
+
+export const turnStatusResponseSchema = z.object({
+  kind: z.literal("turn"),
+  session: agentSessionSchema,
+  workspaceScope: z.literal("session"),
+  turn: turnSchema,
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
+  toolCallsCount: z.number().int().nonnegative(),
+  archiveSync: sessionArchiveSyncStatusSchema.optional(),
+});
+export type TurnStatusResponse = z.output<typeof turnStatusResponseSchema>;
 
 export const sessionDetailResponseSchema = z.object({
   session: agentSessionSchema,
@@ -421,6 +485,7 @@ export const hubNodeDetailResponseSchema = z.object({
   catalogObservedAt: isoTimestampSchema.optional(),
   diagnostics: daemonDiagnosticsSchema.optional(),
   catalog: rawCatalogSchema.optional(),
+  harnesses: z.array(harnessHealthSchema),
   quotaSnapshots: z.array(quotaSnapshotSchema),
   sessions: z.array(agentSessionSchema),
   sessionsCount: z.number().int().nonnegative(),

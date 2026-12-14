@@ -35,6 +35,7 @@ import {
   workspaceDirtyStateSchema,
   type AgentSession,
   type AgentSessionLifecycle,
+  type AgentSessionSummaryStatus,
   type ArchiveMode,
   type DaemonDiagnostics,
   type EffortSelection,
@@ -306,12 +307,14 @@ export type OutboxBatchPayload = {
 };
 
 export type SessionArchiveSyncStatus = {
+  readonly scope: "session";
   readonly archiveMode: ArchiveMode;
   readonly archiveHubUrl?: string;
   readonly state: "local_only" | "pending" | "confirmed";
   readonly pendingCount: number;
   readonly pendingBytes: number;
   readonly lastSyncAt?: string;
+  readonly lastNodeContactAt?: string;
   readonly lastSyncError?: string;
 };
 
@@ -4506,11 +4509,127 @@ export class StarStorage {
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const sql = `SELECT * FROM sessions ${where} ORDER BY created_at DESC`;
+    const sql = `SELECT * FROM sessions ${where} ORDER BY created_at DESC, session_id DESC`;
     return this.#db
       .prepare(sql)
       .all(...params)
       .map((row) => this.#projectSession(asPlainRow(row)));
+  }
+
+  listSessionsPage(options: {
+    readonly repoRoot?: string;
+    readonly requestedCwd?: string;
+    readonly allRepos: boolean;
+    readonly includeClosed: boolean;
+    readonly status?: AgentSessionSummaryStatus;
+    readonly harness?: string;
+    readonly limit?: number;
+    readonly cursor?: string;
+  }):
+    | {
+        readonly ok: true;
+        readonly items: readonly AgentSession[];
+        readonly nextCursor?: string;
+      }
+    | {
+        readonly ok: false;
+        readonly code: "INVALID_CURSOR";
+        readonly message: string;
+      } {
+    let cursorKey: { readonly c: string; readonly s: string } | undefined;
+    if (options.cursor !== undefined) {
+      try {
+        const decoded = Buffer.from(options.cursor, "base64url").toString(
+          "utf8",
+        );
+        if (
+          Buffer.from(decoded, "utf8").toString("base64url") !== options.cursor
+        ) {
+          return {
+            ok: false,
+            code: "INVALID_CURSOR",
+            message: "Invalid session list pagination cursor.",
+          };
+        }
+        const parsed: unknown = JSON.parse(decoded);
+        if (
+          typeof parsed !== "object" ||
+          parsed === null ||
+          !("c" in parsed) ||
+          !("s" in parsed) ||
+          typeof parsed.c !== "string" ||
+          typeof parsed.s !== "string" ||
+          parsed.c.length === 0 ||
+          parsed.s.length === 0
+        ) {
+          return {
+            ok: false,
+            code: "INVALID_CURSOR",
+            message: "Invalid session list pagination cursor.",
+          };
+        }
+        cursorKey = { c: parsed.c, s: parsed.s };
+      } catch {
+        return {
+          ok: false,
+          code: "INVALID_CURSOR",
+          message: "Invalid session list pagination cursor.",
+        };
+      }
+    }
+
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (!options.includeClosed) {
+      clauses.push("lifecycle = 'open'");
+    }
+    if (!options.allRepos) {
+      if (options.repoRoot !== undefined) {
+        clauses.push("repo_root = ?");
+        params.push(options.repoRoot);
+      } else if (options.requestedCwd !== undefined) {
+        clauses.push("requested_cwd = ?");
+        params.push(options.requestedCwd);
+      }
+    }
+    if (options.harness !== undefined) {
+      clauses.push("harness = ?");
+      params.push(options.harness);
+    }
+    if (cursorKey !== undefined) {
+      clauses.push("(created_at < ? OR (created_at = ? AND session_id < ?))");
+      params.push(cursorKey.c, cursorKey.c, cursorKey.s);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sql = `SELECT * FROM sessions ${where} ORDER BY created_at DESC, session_id DESC`;
+    const matches: AgentSession[] = [];
+    for (const row of this.#db.prepare(sql).all(...params)) {
+      const session = this.#projectSession(asPlainRow(row));
+      if (
+        options.status !== undefined &&
+        session.summaryStatus !== options.status
+      ) {
+        continue;
+      }
+      matches.push(session);
+      if (options.limit !== undefined && matches.length > options.limit) {
+        break;
+      }
+    }
+
+    if (options.limit !== undefined && matches.length > options.limit) {
+      const pageItems = matches.slice(0, options.limit);
+      const last = pageItems.at(-1)!;
+      const nextCursor = Buffer.from(
+        JSON.stringify({ c: last.createdAt, s: last.sessionId }),
+        "utf8",
+      ).toString("base64url");
+      return { ok: true, items: pageItems, nextCursor };
+    }
+
+    return { ok: true, items: matches };
   }
 
   getSession(sessionId: string): AgentSession | undefined {
@@ -4539,6 +4658,83 @@ export class StarStorage {
       }
     }
     return result;
+  }
+
+  getSessionStatus(sessionId: string):
+    | {
+        readonly session: AgentSession;
+        readonly latestTurn?: Turn;
+        readonly toolCallsCount: number;
+        readonly transcriptGapsCount: number;
+      }
+    | undefined {
+    this.flushDeferredGapsIfSpaceAvailable();
+    const session = this.getSession(sessionId);
+    if (session === undefined) {
+      return undefined;
+    }
+    const latestTurnRow = this.#db
+      .prepare(
+        "SELECT * FROM turns WHERE session_id = ? ORDER BY turn_seq DESC LIMIT 1",
+      )
+      .get(sessionId);
+    const latestTurn =
+      latestTurnRow !== undefined
+        ? this.#projectTurn(asPlainRow(latestTurnRow))
+        : undefined;
+    const toolCallsRow = asPlainRow(
+      this.#db
+        .prepare("SELECT COUNT(*) AS cnt FROM tool_calls WHERE session_id = ?")
+        .get(sessionId),
+    );
+    const gapsRow = asPlainRow(
+      this.#db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM transcript_entries WHERE session_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')",
+        )
+        .get(sessionId),
+    );
+    const deferredCount = this.#pendingDeferredGaps.filter(
+      (g) => g.sessionId === sessionId,
+    ).length;
+
+    return {
+      session,
+      ...(latestTurn !== undefined ? { latestTurn } : {}),
+      toolCallsCount: reqNum(toolCallsRow, "cnt"),
+      transcriptGapsCount: reqNum(gapsRow, "cnt") + deferredCount,
+    };
+  }
+
+  getTurnStatus(turnId: string):
+    | {
+        readonly session: AgentSession;
+        readonly turn: Turn;
+        readonly toolCallsCount: number;
+      }
+    | undefined {
+    this.flushDeferredGapsIfSpaceAvailable();
+    const turn = this.getTurn(turnId);
+    if (turn === undefined) {
+      return undefined;
+    }
+    const session = this.getSession(turn.sessionId);
+    if (session === undefined) {
+      return undefined;
+    }
+    const toolCallsRow = asPlainRow(
+      this.#db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM tool_calls WHERE session_id = ? AND turn_id = ?",
+        )
+        .get(session.sessionId, turnId),
+    );
+
+    return {
+      session,
+      turn,
+      toolCallsCount: reqNum(toolCallsRow, "cnt"),
+    };
   }
 
   getSessionDetail(sessionId: string):
@@ -5692,6 +5888,7 @@ export class StarStorage {
     const session = this.getSession(sessionId);
     if (session === undefined || session.archiveMode === "local_only") {
       return {
+        scope: "session",
         archiveMode: "local_only",
         state: "local_only",
         pendingCount: 0,
@@ -5742,6 +5939,7 @@ export class StarStorage {
 
     const lastSyncError = sessionConflict ?? hubError ?? activeHubError;
     return {
+      scope: "session",
       archiveMode: "hub",
       ...(session.archiveHubUrl !== undefined
         ? { archiveHubUrl: session.archiveHubUrl }
@@ -5749,7 +5947,9 @@ export class StarStorage {
       state: pendingCount > 0 ? "pending" : "confirmed",
       pendingCount,
       pendingBytes,
-      ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
+      ...(lastSyncAt !== undefined
+        ? { lastSyncAt, lastNodeContactAt: lastSyncAt }
+        : {}),
       ...(lastSyncError !== undefined ? { lastSyncError } : {}),
     };
   }

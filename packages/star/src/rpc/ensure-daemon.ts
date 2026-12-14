@@ -37,9 +37,33 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise<void>((resolve) => {
-    setTimeout(resolve, ms);
+function toAbortError(reason: unknown): Error {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  const error = new Error(
+    typeof reason === "string" && reason.length > 0
+      ? reason
+      : "The operation was aborted.",
+  );
+  error.name = "AbortError";
+  return error;
+}
+
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw toAbortError(signal.reason);
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(toAbortError(signal?.reason));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -80,9 +104,19 @@ function formatProbeDiagnostic(probe: ProbeOutcome): string {
 async function probeHealthz(
   ipcFetch: typeof fetch,
   timeoutMs = 1500,
+  signal?: AbortSignal,
 ): Promise<ProbeOutcome> {
+  if (signal?.aborted) {
+    return {
+      healthy: false,
+      detail: "The operation was aborted.",
+      timedOut: true,
+    };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onParentAbort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", onParentAbort, { once: true });
   try {
     const client = hc<DaemonApi>("http://star.local", { fetch: ipcFetch });
     const response = await client.healthz.$get(undefined, {
@@ -97,6 +131,9 @@ async function probeHealthz(
       detail: `HTTP ${String(response.status)}`,
     };
   } catch (error) {
+    if (signal?.aborted) {
+      throw toAbortError(signal.reason);
+    }
     const errorCode = getErrorCode(error);
     const timedOut = error instanceof Error && error.name === "AbortError";
     const detail = error instanceof Error ? error.message : String(error);
@@ -108,6 +145,7 @@ async function probeHealthz(
     };
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", onParentAbort);
   }
 }
 
@@ -153,18 +191,26 @@ export async function ensureDaemonClient(options: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly homeDir?: string;
   readonly probeTimeoutMs?: number;
+  readonly signal?: AbortSignal;
 }): Promise<{
   readonly client: DaemonClient;
   readonly ipcEndpoint: string;
   readonly stateDir: string;
 }> {
+  if (options.signal?.aborted) {
+    throw toAbortError(options.signal.reason);
+  }
   const paths = resolveStarPaths(options.env, options.homeDir ?? homedir());
   const ipcFetch = createIpcFetch(paths.ipcEndpoint);
   const client = hc<DaemonApi>("http://star.local", { fetch: ipcFetch });
   const probeTimeoutMs = options.probeTimeoutMs ?? 1500;
 
   // Step 1: Lock-free fast path.
-  const initialProbe = await probeHealthz(ipcFetch, probeTimeoutMs);
+  const initialProbe = await probeHealthz(
+    ipcFetch,
+    probeTimeoutMs,
+    options.signal,
+  );
   if (initialProbe.healthy) {
     return { client, ipcEndpoint: paths.ipcEndpoint, stateDir: paths.stateDir };
   }
@@ -182,6 +228,9 @@ export async function ensureDaemonClient(options: {
   let backoffMs = 20;
 
   while (Date.now() < deadline) {
+    if (options.signal?.aborted) {
+      throw toAbortError(options.signal.reason);
+    }
     let lockFd: number | undefined;
     try {
       lockFd = openSync(paths.lockPath, "wx", 0o600);
@@ -207,7 +256,7 @@ export async function ensureDaemonClient(options: {
         // Brief yield in case the lock creator hasn't finished writing its PID yet.
         let holderPid = readLockPid(paths.lockPath);
         if (holderPid === undefined) {
-          await sleep(15);
+          await sleep(15, options.signal);
           holderPid = readLockPid(paths.lockPath);
         }
         if (holderPid !== undefined && !isProcessAlive(holderPid)) {
@@ -217,6 +266,7 @@ export async function ensureDaemonClient(options: {
         const probeWhileWaiting = await probeHealthz(
           ipcFetch,
           Math.min(probeTimeoutMs, 500),
+          options.signal,
         );
         if (probeWhileWaiting.healthy) {
           return {
@@ -225,7 +275,7 @@ export async function ensureDaemonClient(options: {
             stateDir: paths.stateDir,
           };
         }
-        await sleep(backoffMs);
+        await sleep(backoffMs, options.signal);
         backoffMs = Math.min(backoffMs * 2, 200);
         continue;
       }
@@ -234,7 +284,11 @@ export async function ensureDaemonClient(options: {
 
     // Lock acquired: double-check health before touching socket or spawning.
     try {
-      let lockedProbe = await probeHealthz(ipcFetch, probeTimeoutMs);
+      let lockedProbe = await probeHealthz(
+        ipcFetch,
+        probeTimeoutMs,
+        options.signal,
+      );
       if (lockedProbe.healthy) {
         return {
           client,
@@ -246,8 +300,12 @@ export async function ensureDaemonClient(options: {
       if (!isConfirmedNoDaemon(lockedProbe)) {
         // Endpoint may belong to a busy active daemon; retry safely without deleting socket or spawning.
         for (const delayMs of [100, 200, 400]) {
-          await sleep(delayMs);
-          lockedProbe = await probeHealthz(ipcFetch, probeTimeoutMs);
+          await sleep(delayMs, options.signal);
+          lockedProbe = await probeHealthz(
+            ipcFetch,
+            probeTimeoutMs,
+            options.signal,
+          );
           if (lockedProbe.healthy) {
             return {
               client,
@@ -294,6 +352,7 @@ export async function ensureDaemonClient(options: {
         const ready = await probeHealthz(
           ipcFetch,
           Math.min(probeTimeoutMs, 500),
+          options.signal,
         );
         if (ready.healthy) {
           return {
@@ -307,6 +366,7 @@ export async function ensureDaemonClient(options: {
           const raceCheck = await probeHealthz(
             ipcFetch,
             Math.min(probeTimeoutMs, 500),
+            options.signal,
           );
           if (raceCheck.healthy) {
             return {
@@ -317,7 +377,7 @@ export async function ensureDaemonClient(options: {
           }
           break;
         }
-        await sleep(pollMs);
+        await sleep(pollMs, options.signal);
         pollMs = Math.min(pollMs * 1.5, 100);
       }
 

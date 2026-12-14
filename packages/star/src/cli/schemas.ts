@@ -17,13 +17,16 @@ import {
   observedTargetSchema,
   quotaResponseSchema,
   requestIdSchema,
+  sessionArchiveSyncStatusSchema,
   sessionIdSchema,
+  sessionListResponseSchema,
+  sessionStatusResponseSchema,
   targetDivergenceSchema,
   turnErrorSchema,
   turnIdSchema,
   turnSchema,
+  turnStatusResponseSchema,
   turnStatusSchema,
-  turnUnknownReasonSchema,
   urlSafeIdSchema,
   workspaceModeSchema,
   workspaceSchema,
@@ -144,36 +147,11 @@ export const statusInputSchema = z.object({
   id: urlSafeIdSchema,
 });
 
-export const archiveSyncStatusSchema = z.object({
-  archiveMode: archiveModeSchema,
-  archiveHubUrl: z.string().min(1).optional(),
-  state: z.enum(["local_only", "pending", "confirmed"]),
-  pendingCount: z.number().int().nonnegative(),
-  pendingBytes: z.number().int().nonnegative(),
-  lastSyncAt: isoTimestampSchema.optional(),
-  lastSyncError: z.string().min(1).optional(),
-});
+export const archiveSyncStatusSchema = sessionArchiveSyncStatusSchema;
 
-export const sessionStatusOutputSchema = z.object({
-  kind: z.literal("session"),
-  session: agentSessionSchema,
-  latestTurn: turnSchema.optional(),
-  unknownReason: turnUnknownReasonSchema.optional(),
-  unknownDetail: z.string().min(1).optional(),
-  toolCallsCount: z.number().int().nonnegative(),
-  transcriptGapsCount: z.number().int().nonnegative(),
-  archiveSync: archiveSyncStatusSchema.optional(),
-});
+export const sessionStatusOutputSchema = sessionStatusResponseSchema;
 
-export const turnStatusOutputSchema = z.object({
-  kind: z.literal("turn"),
-  session: agentSessionSchema,
-  turn: turnSchema,
-  unknownReason: turnUnknownReasonSchema.optional(),
-  unknownDetail: z.string().min(1).optional(),
-  toolCallsCount: z.number().int().nonnegative(),
-  archiveSync: archiveSyncStatusSchema.optional(),
-});
+export const turnStatusOutputSchema = turnStatusResponseSchema;
 
 export const listInputSchema = z.object({
   cwd: z.string().min(1).optional(),
@@ -182,9 +160,7 @@ export const listInputSchema = z.object({
   all: z.boolean().default(false),
 });
 
-export const listOutputSchema = z.object({
-  items: z.array(agentSessionSchema),
-});
+export const listOutputSchema = sessionListResponseSchema;
 
 export const logsInputSchema = z.object({
   id: urlSafeIdSchema,

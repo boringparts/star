@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -536,53 +538,222 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
   );
 
   void it(
-    "rejects nested invoke under STAR_MANAGED=1 while allowing read-only commands",
+    "rejects all star CLI commands and discovery flags under STAR_MANAGED without side effects while stripping Hub tokens from managed harness env",
     { timeout: 60_000 },
     async (t) => {
-      await withIsolatedTestEnv(t, {}, async (envCtx) => {
-        const managedEnv = { ...envCtx.env, STAR_MANAGED: "1" };
-        const nested = await runSourceCliCommand({
-          args: [
-            "invoke",
-            "--harness",
-            "mcode",
-            "--model",
-            "acme/shared-model",
-            "--workspace",
-            "inherit",
-            "-p",
-            "nested",
-          ],
-          cwd: envCtx.repoDir,
-          env: managedEnv,
-        });
-        assert.equal(nested.exitCode, 1);
-        const errBody = JSON.parse(nested.stderr) as {
-          readonly variant: string;
-          readonly data: { readonly code: string };
-        };
-        assert.equal(errBody.variant, "managedForbidden");
-        assert.equal(errBody.data.code, "MANAGED_RECURSION_FORBIDDEN");
+      const closedPortServer = http.createServer();
+      await new Promise<void>((resolve) =>
+        closedPortServer.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const addr = closedPortServer.address();
+      assert.ok(addr !== null && typeof addr !== "string");
+      const dummyHubUrl = `http://127.0.0.1:${String(addr.port)}`;
+      await new Promise<void>((resolve) =>
+        closedPortServer.close(() => resolve()),
+      );
 
-        const modelsStillAllowed = await runSourceCliCommand({
-          args: ["models"],
-          cwd: envCtx.repoDir,
-          env: managedEnv,
-        });
-        assert.equal(modelsStillAllowed.exitCode, 0);
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_HUB_URL: dummyHubUrl,
+            STAR_HUB_INGEST_TOKEN: "secret-ingest-token",
+            STAR_HUB_READ_TOKEN: "secret-read-token",
+          },
+        },
+        async (envCtx) => {
+          const envDumpPath = path.join(envCtx.rootDir, "managed-env.json");
+          envCtx.writeFakeConfig({
+            harnessVersion: "0.8.8",
+            authenticated: true,
+            recordEnvPath: envDumpPath,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["low"],
+                defaultEffort: "low",
+                enabled: true,
+              },
+            ],
+            turns: [
+              {
+                matchPrompt: "outer-baseline",
+                resultText: "outer ok",
+              },
+            ],
+          });
 
-        const listAfter = await runSourceCliCommand({
-          args: ["list", "--all"],
-          cwd: envCtx.repoDir,
-          env: envCtx.env,
-        });
-        assert.equal(
-          parseStructuredData<{ readonly items: readonly unknown[] }>(
-            listAfter.stdout,
-          ).data.items.length,
-          0,
-        );
-      });
+          // 1. Outer caller runs a normal session and probes harness; verify harness child env.
+          const outerInvoke = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "outer-baseline",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(outerInvoke.exitCode, 0, outerInvoke.stderr);
+          const sessionId = parseStructuredData<{
+            readonly sessionId: string;
+          }>(outerInvoke.stdout).data.sessionId;
+
+          const childEnv = JSON.parse(
+            readFileSync(envDumpPath, "utf8"),
+          ) as Record<string, string | undefined>;
+          assert.equal(childEnv.STAR_MANAGED, "1");
+          assert.equal(childEnv.STAR_HUB_INGEST_TOKEN, undefined);
+          assert.equal(childEnv.STAR_HUB_READ_TOKEN, undefined);
+          assert.equal(childEnv.STAR_HUB_URL, undefined);
+
+          // 2. Managed caller using a completely untouched stateDir/socketPath must fail with zero filesystem or process side effects.
+          const freshRoot = mkdtempSync(
+            path.join(tmpdir(), "star-managed-zero-"),
+          );
+          try {
+            const untouchedStateDir = path.join(freshRoot, "state");
+            const untouchedSockDir = mkdtempSync(path.join(tmpdir(), "smz-"));
+            const untouchedSocket = path.join(untouchedSockDir, "d.sock");
+            try {
+              const managedFreshEnv = {
+                ...envCtx.env,
+                STAR_MANAGED: "1",
+                STAR_STATE_DIR: untouchedStateDir,
+                STAR_SOCKET_PATH: untouchedSocket,
+              };
+
+              const blockedInvocations: readonly (readonly string[])[] = [
+                [],
+                ["--unknown-flag"],
+                ["--help"],
+                ["-h"],
+                ["--version"],
+                ["-V"],
+                ["--schema"],
+                ["models"],
+                ["list"],
+                ["list", "--all"],
+                ["status", sessionId],
+                ["doctor"],
+                ["quota"],
+                [
+                  "create",
+                  "--harness",
+                  "mcode",
+                  "--model",
+                  "acme/shared-model",
+                  "--workspace",
+                  "inherit",
+                ],
+                [
+                  "invoke",
+                  "--harness",
+                  "mcode",
+                  "--model",
+                  "acme/shared-model",
+                  "--workspace",
+                  "inherit",
+                  "-p",
+                  "nested",
+                ],
+                ["send", sessionId, "-p", "nested"],
+                ["close", sessionId],
+              ];
+
+              for (const args of blockedInvocations) {
+                const res = await runSourceCliCommand({
+                  args,
+                  cwd: envCtx.repoDir,
+                  env: managedFreshEnv,
+                });
+                assert.equal(
+                  res.exitCode,
+                  1,
+                  `Expected exitCode=1 for managed args=${JSON.stringify(args)}, got ${String(res.exitCode)} stdout=${res.stdout}`,
+                );
+                assert.equal(res.stdout, "");
+                const errBody = JSON.parse(res.stderr) as {
+                  readonly schemaVersion: string;
+                  readonly kind: string;
+                  readonly variant: string;
+                  readonly data: { readonly code: string };
+                };
+                assert.equal(errBody.schemaVersion, "3");
+                assert.equal(errBody.kind, "failure");
+                assert.equal(errBody.variant, "managedForbidden");
+                assert.equal(errBody.data.code, "MANAGED_RECURSION_FORBIDDEN");
+              }
+
+              // Text mode & lowercase "true" also reject cleanly with zero side effects.
+              const textRes = await runSourceCliCommand({
+                args: ["status", sessionId, "--output", "text"],
+                cwd: envCtx.repoDir,
+                env: {
+                  ...managedFreshEnv,
+                  STAR_MANAGED: "true",
+                },
+              });
+              assert.equal(textRes.exitCode, 1);
+              assert.equal(textRes.stdout, "");
+              assert.match(textRes.stderr, /STAR_MANAGED/u);
+
+              // Also reject reading the existing outer session on the active daemon's stateDir.
+              const managedActiveRes = await runSourceCliCommand({
+                args: ["status", sessionId],
+                cwd: envCtx.repoDir,
+                env: { ...envCtx.env, STAR_MANAGED: "1" },
+              });
+              assert.equal(managedActiveRes.exitCode, 1);
+              assert.equal(
+                (
+                  JSON.parse(managedActiveRes.stderr) as {
+                    readonly data: { readonly code: string };
+                  }
+                ).data.code,
+                "MANAGED_RECURSION_FORBIDDEN",
+              );
+
+              assert.equal(existsSync(untouchedStateDir), false);
+              assert.equal(existsSync(untouchedSocket), false);
+            } finally {
+              rmSync(untouchedSockDir, { recursive: true, force: true });
+            }
+          } finally {
+            rmSync(freshRoot, { recursive: true, force: true });
+          }
+
+          // 3. Outer caller still sees untouched session and closes it cleanly.
+          const listAfter = await runSourceCliCommand({
+            args: ["list", "--all"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(listAfter.exitCode, 0);
+          const listItems = parseStructuredData<{
+            readonly items: readonly {
+              readonly sessionId: string;
+              readonly turnCount: number;
+            }[];
+          }>(listAfter.stdout).data.items;
+          assert.equal(listItems.length, 1);
+          assert.equal(listItems[0]?.sessionId, sessionId);
+          assert.equal(listItems[0]?.turnCount, 1);
+
+          const closeOuter = await runSourceCliCommand({
+            args: ["close", sessionId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closeOuter.exitCode, 0);
+        },
+      );
     },
   );
 

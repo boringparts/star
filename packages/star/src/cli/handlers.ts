@@ -12,12 +12,19 @@ import {
   type MilestoneEvent,
   type QuotaResponse,
   type RawCatalog,
+  type SessionArchiveSyncStatus,
+  type SessionStatusResponse,
   type Turn,
-  type TurnUnknownReason,
+  type TurnStatusResponse,
   type WaitResponse,
 } from "@star/protocol";
 import { z } from "zod";
 
+import {
+  createStarClient,
+  isStarClientError,
+  type StarClientErrorCategory,
+} from "../client/index.ts";
 import { ensureDaemonClient, type DaemonClient } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
 import { isManagedCallerEnv } from "../shared/env.ts";
@@ -445,118 +452,60 @@ export async function executeInvokeCommand(
   });
 }
 
-export type ArchiveSyncSummary = {
-  readonly archiveMode: "local_only" | "hub";
-  readonly archiveHubUrl?: string;
-  readonly state: "local_only" | "pending" | "confirmed";
-  readonly pendingCount: number;
-  readonly pendingBytes: number;
-  readonly lastSyncAt?: string;
-  readonly lastSyncError?: string;
-};
+export type ArchiveSyncSummary = SessionArchiveSyncStatus;
 
 export type StatusCommandResult =
+  | SessionStatusResponse
+  | TurnStatusResponse
+  | { readonly kind: "not_found"; readonly message: string }
   | {
-      readonly kind: "session";
-      readonly session: AgentSession;
-      readonly latestTurn?: Turn;
-      readonly unknownReason?: TurnUnknownReason;
-      readonly unknownDetail?: string;
-      readonly toolCallsCount: number;
-      readonly transcriptGapsCount: number;
-      readonly archiveSync?: ArchiveSyncSummary;
-    }
-  | {
-      readonly kind: "turn";
-      readonly session: AgentSession;
-      readonly turn: Turn;
-      readonly unknownReason?: TurnUnknownReason;
-      readonly unknownDetail?: string;
-      readonly toolCallsCount: number;
-      readonly archiveSync?: ArchiveSyncSummary;
-    }
-  | { readonly kind: "not_found" };
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
 
 export async function executeStatusCommand(
   deps: StarCliDependencies,
   id: string,
 ): Promise<StatusCommandResult> {
-  const client = await connectDaemon(deps);
-
-  if (id.startsWith("trn_")) {
-    const turnRes = await client.v1.turns[":turnId"].$get({
-      param: { turnId: id },
-    });
-    if (turnRes.status === 200) {
-      const detail = await turnRes.json();
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    return await client.getStatus(
+      { id },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return {
+          kind: "not_found",
+          message: `No session or turn found for '${id}'.`,
+        };
+      }
       return {
-        kind: "turn",
-        session: detail.session,
-        turn: detail.turn,
-        ...(detail.unknownReason !== undefined
-          ? { unknownReason: detail.unknownReason }
-          : {}),
-        ...(detail.unknownDetail !== undefined
-          ? { unknownDetail: detail.unknownDetail }
-          : {}),
-        toolCallsCount: detail.toolCalls.length,
-        ...(detail.archiveSync !== undefined
-          ? { archiveSync: detail.archiveSync }
-          : {}),
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
       };
     }
-    return { kind: "not_found" };
+    throw error;
   }
-
-  const sessionRes = await client.v1.sessions[":sessionId"].$get({
-    param: { sessionId: id },
-  });
-  if (sessionRes.status === 200) {
-    const detail = await sessionRes.json();
-    return {
-      kind: "session",
-      session: detail.session,
-      ...(detail.latestTurn !== undefined
-        ? { latestTurn: detail.latestTurn }
-        : {}),
-      ...(detail.unknownReason !== undefined
-        ? { unknownReason: detail.unknownReason }
-        : {}),
-      ...(detail.unknownDetail !== undefined
-        ? { unknownDetail: detail.unknownDetail }
-        : {}),
-      toolCallsCount: detail.toolCalls.length,
-      transcriptGapsCount: detail.transcriptGapsCount,
-      ...(detail.archiveSync !== undefined
-        ? { archiveSync: detail.archiveSync }
-        : {}),
-    };
-  }
-
-  const fallbackTurnRes = await client.v1.turns[":turnId"].$get({
-    param: { turnId: id },
-  });
-  if (fallbackTurnRes.status === 200) {
-    const detail = await fallbackTurnRes.json();
-    return {
-      kind: "turn",
-      session: detail.session,
-      turn: detail.turn,
-      ...(detail.unknownReason !== undefined
-        ? { unknownReason: detail.unknownReason }
-        : {}),
-      ...(detail.unknownDetail !== undefined
-        ? { unknownDetail: detail.unknownDetail }
-        : {}),
-      toolCallsCount: detail.toolCalls.length,
-      ...(detail.archiveSync !== undefined
-        ? { archiveSync: detail.archiveSync }
-        : {}),
-    };
-  }
-
-  return { kind: "not_found" };
 }
+
+export type ListCommandResult =
+  | {
+      readonly kind: "sessions";
+      readonly items: readonly AgentSession[];
+      readonly nextCursor?: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
 
 export async function executeListCommand(
   deps: StarCliDependencies,
@@ -566,20 +515,33 @@ export async function executeListCommand(
     readonly includeClosed: boolean;
     readonly all: boolean;
   },
-): Promise<{ readonly items: readonly AgentSession[] }> {
-  const client = await connectDaemon(deps);
-  const resolvedCwd = path.resolve(deps.cwd, input.cwd ?? ".");
-  const res = await client.v1.sessions.$get({
-    query: {
-      cwd: resolvedCwd,
-      allRepos: input.allRepos || input.all ? "true" : "false",
-      includeClosed: input.includeClosed || input.all ? "true" : "false",
-    },
-  });
-  if (res.status === 200) {
-    return await res.json();
+): Promise<ListCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const res = await client.listSessions(
+      {
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        ...(input.allRepos || input.all ? { allRepos: true } : {}),
+        ...(input.includeClosed || input.all ? { includeClosed: true } : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return {
+      kind: "sessions",
+      items: res.items,
+      ...(res.nextCursor !== undefined ? { nextCursor: res.nextCursor } : {}),
+    };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
   }
-  return { items: [] };
 }
 
 export async function resolveLogSessionId(
