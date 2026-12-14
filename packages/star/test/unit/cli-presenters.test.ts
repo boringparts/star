@@ -3,7 +3,10 @@ import { describe, it } from "node:test";
 
 import type { TranscriptRecord } from "@star/protocol";
 
-import { presentLocalEntryText } from "../../src/cli/presenters.ts";
+import {
+  presentLocalEntryText,
+  presentLocalExportText,
+} from "../../src/cli/presenters.ts";
 
 function renderEntry(record: TranscriptRecord): string {
   return presentLocalEntryText(record).lines.join("\n");
@@ -111,5 +114,27 @@ void describe("CLI local transcript presenters", () => {
     assert.ok(missingGap.includes("omittedBytes=256"));
     assert.ok(missingGap.includes("Content: (none)"));
     assert.equal(missingGap.includes("full-text"), false);
+  });
+
+  void it("renders portable local export summary with attachment paths cleanly", () => {
+    const output = presentLocalExportText({
+      sessionId: "ses_1",
+      outDir: "/tmp/export-out",
+      transcriptPath: "/tmp/export-out/transcript.jsonl",
+      recordsCount: 3,
+      gapsCount: 0,
+      complete: true,
+      inlineAttachmentsDownloaded: 1,
+      externalReferencesCount: 1,
+      totalAttachmentBytes: 42,
+      attachmentPaths: ["attachments/att_1-deadbeef-note.txt"],
+    }).lines.join("\n");
+
+    assert.ok(output.includes("session=ses_1"));
+    assert.ok(output.includes("records=3 gaps=0 complete=true"));
+    assert.ok(
+      output.includes("downloaded=1 externalReferences=1 totalBytes=42"),
+    );
+    assert.ok(output.includes("attachments/att_1-deadbeef-note.txt"));
   });
 });

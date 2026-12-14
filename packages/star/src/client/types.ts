@@ -255,6 +255,27 @@ export type GetSessionLedgerInput = {
   readonly sessionId: SessionId;
 };
 
+/** Input for atomically exporting a local session as a portable offline bundle. */
+export type ExportSessionInput = {
+  readonly sessionId: SessionId;
+  readonly outputDir: string;
+  readonly strict?: boolean | undefined;
+};
+
+/** Summary returned by `StarClient.exportSession` after verified atomic delivery. */
+export type ExportSessionResult = {
+  readonly sessionId: SessionId;
+  readonly outDir: string;
+  readonly transcriptPath: string;
+  readonly recordsCount: number;
+  readonly gapsCount: number;
+  readonly complete: boolean;
+  readonly inlineAttachmentsDownloaded: number;
+  readonly externalReferencesCount: number;
+  readonly totalAttachmentBytes: number;
+  readonly attachmentPaths: readonly string[];
+};
+
 /** Input for creating an unstarted agent session with an explicit target and workspace. */
 export type CreateSessionInput = {
   readonly harness: HarnessId;
@@ -522,6 +543,11 @@ export interface StarClient {
     input: GetSessionLedgerInput,
     options?: RequestCallOptions,
   ): Promise<SessionLedgerResponse>;
+
+  exportSession(
+    input: ExportSessionInput,
+    options?: RequestCallOptions,
+  ): Promise<ExportSessionResult>;
 
   createSession(
     input: CreateSessionInput,

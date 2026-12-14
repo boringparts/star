@@ -267,6 +267,8 @@ void test(
   type DaemonStatusResult,
   type DispatchAndWaitCallOptions,
   type EffectiveArchiveSource,
+  type ExportSessionInput,
+  type ExportSessionResult,
   type GcResponse,
   type GetAttachmentBytesResult,
   type GetAttachmentFileResult,
@@ -444,6 +446,17 @@ async function exerciseTypes(): Promise<void> {
       sessionId: first.sessionId,
     });
     void ledger.quotaSnapshots;
+    const exportInput: ExportSessionInput = {
+      sessionId: first.sessionId,
+      outputDir: "/tmp/export-out",
+      strict: true,
+    };
+    const exported: ExportSessionResult = await client.exportSession(
+      exportInput,
+      { signal: controller.signal },
+    );
+    void exported.complete;
+    void exported.attachmentPaths;
     const subOpts: SubscribeMilestonesInput = {
       sessionId: first.sessionId,
       afterSeq: 0,
@@ -612,7 +625,7 @@ void client.invokeAndWait({ harness: "mcode", model: "m", workspace: "inherit", 
           path.join(consumerDir, "verify-runtime.mjs"),
           `import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { createStarClient as createRootClient, isStarClientError } from "@star/star";
@@ -649,6 +662,7 @@ for (const args of [
   ["transcript", "ses_x"],
   ["entry", "ent_x"],
   ["attachment", "att_x", "--out", path.join(repoDir, "never.bin")],
+  ["export", "--session", "ses_x", "--out", path.join(repoDir, "never-export")],
   ["ledger", "ses_x"],
 ]) {
   const res = spawnSync(packedBin, args, {
@@ -779,6 +793,50 @@ assert.deepStrictEqual(ledgerCli.data, ledgerSdk);
 assert.equal(ledgerSdk.items.length, 1);
 assert.equal(ledgerSdk.items[0].turnId, turnId);
 assert.equal(ledgerSdk.items[0].cost, undefined);
+
+const packedExportSdkDir = path.join(path.dirname(repoDir), "packed-export-sdk");
+const packedExportCliDir = path.join(path.dirname(repoDir), "packed-export-cli");
+const exportedSdk = await sdk.exportSession({
+  sessionId,
+  outputDir: packedExportSdkDir,
+});
+const exportedCli = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["export", "--session", sessionId, "--out", packedExportCliDir],
+    { cwd: repoDir, encoding: "utf8" },
+  ),
+);
+assert.equal(exportedSdk.sessionId, sessionId);
+assert.equal(exportedCli.data.sessionId, sessionId);
+assert.equal(exportedSdk.complete, false);
+assert.equal(exportedCli.data.complete, false);
+assert.equal(exportedSdk.gapsCount, 1);
+assert.equal(exportedSdk.inlineAttachmentsDownloaded, 1);
+assert.deepStrictEqual(exportedCli.data.attachmentPaths, exportedSdk.attachmentPaths);
+assert.equal(
+  readFileSync(exportedCli.data.transcriptPath, "utf8"),
+  readFileSync(exportedSdk.transcriptPath, "utf8"),
+);
+await assert.rejects(
+  () => sdk.exportSession({ sessionId, outputDir: packedExportSdkDir, strict: true }),
+  (err) => isStarClientError(err) && err.category === "state_conflict" && err.code === "EXPORT_INCOMPLETE",
+);
+assert.equal(existsSync(path.join(packedExportSdkDir, "transcript.jsonl")), true);
+const exportedMovedDir = path.join(path.dirname(repoDir), "packed-export-moved");
+renameSync(packedExportCliDir, exportedMovedDir);
+const movedAttPath = path.join(exportedMovedDir, exportedCli.data.attachmentPaths[0]);
+assert.equal(readFileSync(movedAttPath, "utf8"), "PACKED_BYTES");
+
+const symExportOut = path.join(path.dirname(repoDir), "packed-export-symlink");
+symlinkSync(packedExportSdkDir, symExportOut);
+const symExportRes = spawnSync(
+  packedBin,
+  ["export", "--session", sessionId, "--out", symExportOut],
+  { cwd: repoDir, encoding: "utf8" },
+);
+assert.equal(symExportRes.status, 1);
+assert.equal(existsSync(path.join(packedExportSdkDir, "transcript.jsonl")), true);
 
 const turnMilestones = [];
 for await (const frame of sdk.subscribeMilestones({ turnId, follow: true })) {

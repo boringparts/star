@@ -1072,4 +1072,363 @@ void describe("HubStorage SQLite archive engine", () => {
       }
     },
   );
+
+  void it("does not leak hub_blobs.encoding across text entries and attachments with identical SHA-256", () => {
+    const { dir, dbPath } = makeTempDbPath();
+    const storage = new HubStorage({ dbPath });
+    try {
+      const t0 = "2026-12-14T01:00:00.000Z";
+      const t1 = "2026-12-14T01:01:00.000Z";
+      const payloadA = "SHARED_PAYLOAD_TEXT";
+      const bufA = Buffer.from(payloadA, "utf8");
+      const hashA = sha256Hex(bufA);
+      const payloadB = "initial prompt";
+      const bufB = Buffer.from(payloadB, "utf8");
+      const hashB = sha256Hex(bufB);
+      const captionDistinct = "Explicit hub attachment caption";
+      const captionBuf = Buffer.from(captionDistinct, "utf8");
+      const captionHash = sha256Hex(captionBuf);
+      const target = { harness: "codex", model: "gpt-5-codex" };
+      const workspace = {
+        mode: "inherit" as const,
+        requestedCwd: "/tmp/ws-col",
+        effectiveCwd: "/tmp/ws-col",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+
+      // Batch 1: turn 1 with promptText = payloadB creates hashB with encoding='utf8' in hub_blobs,
+      // plus binary attachment with payloadA creates hashA with encoding='binary' in hub_blobs.
+      const batch1 = storage.ingestBatch({
+        nodeId: "node-col",
+        sentAt: t0,
+        blobs: [
+          {
+            blobHash: hashA,
+            byteLength: bufA.byteLength,
+            encoding: "base64",
+            contentBase64: bufA.toString("base64"),
+          },
+        ],
+        attachments: [
+          {
+            attachmentId: "att_hub_a",
+            sessionId: "ses_hub_col",
+            turnId: "trn_hub_col",
+            delivery: "inline_bytes",
+            originalName: "a.txt",
+            byteLength: bufA.byteLength,
+            sha256: hashA,
+            blobHash: hashA,
+          },
+        ],
+        sessions: [
+          {
+            factHash: sha256Hex("ses_hub_col"),
+            session: {
+              sessionId: "ses_hub_col",
+              nodeId: "node-col",
+              lifecycle: "open",
+              summaryStatus: "idle",
+              executionTarget: target,
+              effortSelection: "harness_default",
+              workspace,
+              archiveMode: "hub",
+              nativeContextRecoverable: true,
+              turnCount: 1,
+              latestTurnId: "trn_hub_col",
+              latestTurnStatus: "completed",
+              createdAt: t0,
+              updatedAt: t0,
+            },
+          },
+        ],
+        turns: [
+          {
+            factHash: sha256Hex("trn_hub_col"),
+            turn: {
+              turnId: "trn_hub_col",
+              sessionId: "ses_hub_col",
+              turnSeq: 1,
+              status: "completed",
+              requestedTarget: target,
+              effortSelection: "harness_default",
+              promptText: payloadB,
+              resultText: payloadA,
+              hasTranscriptGap: false,
+              startedAt: t0,
+              endedAt: t1,
+            },
+          },
+        ],
+        transcriptEntries: [
+          {
+            factHash: sha256Hex("ent_hub_att_a"),
+            entry: {
+              entryId: "ent_hub_att_a",
+              sessionId: "ses_hub_col",
+              sequence: 1,
+              turnId: "trn_hub_col",
+              observedAt: t0,
+              source: "harness",
+              harness: "codex",
+              kind: "attachment",
+              role: "standalone",
+              byteLength: bufA.byteLength,
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_hub_a",
+                delivery: "inline_bytes",
+                originalName: "a.txt",
+                byteLength: bufA.byteLength,
+                sha256: hashA,
+              },
+            },
+          },
+          {
+            factHash: sha256Hex("ent_hub_text_a"),
+            entry: {
+              entryId: "ent_hub_text_a",
+              sessionId: "ses_hub_col",
+              sequence: 2,
+              turnId: "trn_hub_col",
+              observedAt: t0,
+              source: "harness",
+              harness: "codex",
+              kind: "assistant_message",
+              role: "final",
+              contentBlobHash: hashA,
+              byteLength: bufA.byteLength,
+              completeness: "complete",
+            },
+          },
+        ],
+        toolCalls: [],
+        milestones: [],
+        usageLedger: [],
+        quotaSnapshots: [],
+      });
+      assert.equal(batch1.ok, true);
+      if (batch1.ok) {
+        assert.equal(batch1.ack.unconfirmed.length, 0);
+        assert.equal(batch1.ack.conflicts.length, 0);
+      }
+
+      // Batch 2: hashB already exists in hub_blobs with encoding='utf8' from turn.promptText!
+      // Both modern (no contentBlobHash) and legacy (contentBlobHash: hashB, no contentText)
+      // attachments must NOT fabricate contentText; attachments WITH explicit contentText must keep it.
+      const batch2 = storage.ingestBatch({
+        nodeId: "node-col",
+        sentAt: t1,
+        blobs: [
+          {
+            blobHash: hashB,
+            byteLength: bufB.byteLength,
+            encoding: "base64",
+            contentBase64: bufB.toString("base64"),
+          },
+          {
+            blobHash: captionHash,
+            byteLength: captionBuf.byteLength,
+            encoding: "base64",
+            contentBase64: captionBuf.toString("base64"),
+          },
+        ],
+        attachments: [
+          {
+            attachmentId: "att_hub_b_modern",
+            sessionId: "ses_hub_col",
+            turnId: "trn_hub_col",
+            delivery: "inline_bytes",
+            originalName: "b-modern.bin",
+            byteLength: bufB.byteLength,
+            sha256: hashB,
+            blobHash: hashB,
+          },
+          {
+            attachmentId: "att_hub_b_legacy",
+            sessionId: "ses_hub_col",
+            turnId: "trn_hub_col",
+            delivery: "inline_bytes",
+            originalName: "b-legacy.bin",
+            byteLength: bufB.byteLength,
+            sha256: hashB,
+            blobHash: hashB,
+          },
+          {
+            attachmentId: "att_hub_exp_dist",
+            sessionId: "ses_hub_col",
+            turnId: "trn_hub_col",
+            delivery: "inline_bytes",
+            originalName: "exp-dist.bin",
+            byteLength: bufB.byteLength,
+            sha256: hashB,
+            blobHash: hashB,
+          },
+          {
+            attachmentId: "att_hub_exp_same",
+            sessionId: "ses_hub_col",
+            turnId: "trn_hub_col",
+            delivery: "inline_bytes",
+            originalName: "exp-same.txt",
+            byteLength: bufA.byteLength,
+            sha256: hashA,
+            blobHash: hashA,
+          },
+        ],
+        sessions: [],
+        turns: [],
+        transcriptEntries: [
+          {
+            factHash: sha256Hex("ent_hub_att_b_modern"),
+            entry: {
+              entryId: "ent_hub_att_b_modern",
+              sessionId: "ses_hub_col",
+              sequence: 3,
+              turnId: "trn_hub_col",
+              observedAt: t1,
+              source: "harness",
+              harness: "codex",
+              kind: "attachment",
+              role: "standalone",
+              byteLength: bufB.byteLength,
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_hub_b_modern",
+                delivery: "inline_bytes",
+                originalName: "b-modern.bin",
+                byteLength: bufB.byteLength,
+                sha256: hashB,
+              },
+            },
+          },
+          {
+            factHash: sha256Hex("ent_hub_att_b_legacy"),
+            entry: {
+              entryId: "ent_hub_att_b_legacy",
+              sessionId: "ses_hub_col",
+              sequence: 4,
+              turnId: "trn_hub_col",
+              observedAt: t1,
+              source: "harness",
+              harness: "codex",
+              kind: "attachment",
+              role: "standalone",
+              contentBlobHash: hashB,
+              byteLength: bufB.byteLength,
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_hub_b_legacy",
+                delivery: "inline_bytes",
+                originalName: "b-legacy.bin",
+                byteLength: bufB.byteLength,
+                sha256: hashB,
+              },
+            },
+          },
+          {
+            factHash: sha256Hex("ent_hub_att_exp_dist"),
+            entry: {
+              entryId: "ent_hub_att_exp_dist",
+              sessionId: "ses_hub_col",
+              sequence: 5,
+              turnId: "trn_hub_col",
+              observedAt: t1,
+              source: "harness",
+              harness: "codex",
+              kind: "attachment",
+              role: "standalone",
+              contentBlobHash: captionHash,
+              contentText: captionDistinct,
+              byteLength: bufB.byteLength,
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_hub_exp_dist",
+                delivery: "inline_bytes",
+                originalName: "exp-dist.bin",
+                byteLength: bufB.byteLength,
+                sha256: hashB,
+              },
+            },
+          },
+          {
+            factHash: sha256Hex("ent_hub_att_exp_same"),
+            entry: {
+              entryId: "ent_hub_att_exp_same",
+              sessionId: "ses_hub_col",
+              sequence: 6,
+              turnId: "trn_hub_col",
+              observedAt: t1,
+              source: "harness",
+              harness: "codex",
+              kind: "attachment",
+              role: "standalone",
+              contentBlobHash: hashA,
+              contentText: payloadA,
+              byteLength: bufA.byteLength,
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_hub_exp_same",
+                delivery: "inline_bytes",
+                originalName: "exp-same.txt",
+                byteLength: bufA.byteLength,
+                sha256: hashA,
+              },
+            },
+          },
+        ],
+        toolCalls: [],
+        milestones: [],
+        usageLedger: [],
+        quotaSnapshots: [],
+      });
+      assert.equal(batch2.ok, true);
+      if (batch2.ok) {
+        assert.equal(batch2.ack.unconfirmed.length, 0);
+        assert.equal(batch2.ack.conflicts.length, 0);
+      }
+
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_att_a")?.contentText,
+        undefined,
+      );
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_text_a")?.contentText,
+        payloadA,
+      );
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_att_b_modern")?.contentText,
+        undefined,
+      );
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_att_b_legacy")?.contentText,
+        undefined,
+      );
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_att_exp_dist")?.contentText,
+        captionDistinct,
+      );
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_att_exp_same")?.contentText,
+        payloadA,
+      );
+
+      const exported = [
+        ...storage.iterateExportRecords({ sessionId: "ses_hub_col" }),
+      ];
+      const byId = new Map(exported.map((r) => [r.entryId, r]));
+      assert.equal(byId.get("ent_hub_att_a")?.contentText, undefined);
+      assert.equal(byId.get("ent_hub_text_a")?.contentText, payloadA);
+      assert.equal(byId.get("ent_hub_att_b_modern")?.contentText, undefined);
+      assert.equal(byId.get("ent_hub_att_b_legacy")?.contentText, undefined);
+      assert.equal(
+        byId.get("ent_hub_att_exp_dist")?.contentText,
+        captionDistinct,
+      );
+      assert.equal(byId.get("ent_hub_att_exp_same")?.contentText, payloadA);
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
