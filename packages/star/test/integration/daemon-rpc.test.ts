@@ -673,6 +673,9 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
             CLAUDECODE: "1",
             OPENCODE: "1",
             STAR_MANAGED: "1",
+            STAR_HUB_URL: "http://127.0.0.1:49999",
+            STAR_HUB_INGEST_TOKEN: "daemon-only-ingest-token",
+            STAR_HUB_READ_TOKEN: "daemon-only-read-token",
           },
         },
         async (envCtx) => {
@@ -701,6 +704,9 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
             readFileSync(envDumpPath, "utf8"),
           ) as Record<string, string | undefined>;
           assert.equal(childEnv.STAR_MANAGED, "1");
+          assert.equal(childEnv.STAR_HUB_INGEST_TOKEN, undefined);
+          assert.equal(childEnv.STAR_HUB_READ_TOKEN, undefined);
+          assert.equal(childEnv.STAR_HUB_URL, undefined);
           assert.equal(childEnv.AGY_SUBAGENT_DEPTH, undefined);
           assert.equal(childEnv.ANTIGRAVITY_CONVERSATION_ID, undefined);
           assert.equal(childEnv.CODEX_THREAD_ID, undefined);
@@ -1057,6 +1063,234 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         const closedBody = await closeRes.json();
         assert.equal(closedBody.session.lifecycle, "closed");
         assert.equal(closedBody.session.summaryStatus, "closed");
+      });
+    },
+  );
+
+  void it(
+    "validates /v1/sessions queries, paginates consistently, and serves lightweight status endpoints without prefetching transcripts",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "t1-success",
+              resultText: "FIRST_TURN_HISTORICAL_RESULT",
+            },
+            {
+              matchPrompt: "t2-fail",
+              failTurn: {
+                rpcCode: -32603,
+                message: "simulated second turn failure",
+              },
+            },
+          ],
+        });
+
+        const client = await envCtx.getDaemonClient();
+
+        // 1. Direct invalid HTTP queries on /v1/sessions must reject cleanly (400 / 422), never fall back or return 200 [].
+        const noScopeRes = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: "/v1/sessions",
+        });
+        assert.equal(noScopeRes.status, 400);
+
+        const conflictScopeRes = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: `/v1/sessions?allRepos=true&cwd=${encodeURIComponent(envCtx.repoDir)}`,
+        });
+        assert.equal(conflictScopeRes.status, 400);
+
+        const missingDir = path.join(envCtx.rootDir, "does-not-exist");
+        const invalidCwdRes = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: `/v1/sessions?cwd=${encodeURIComponent(missingDir)}`,
+        });
+        assert.equal(invalidCwdRes.status, 422);
+        assert.equal(
+          (JSON.parse(invalidCwdRes.body) as { readonly code: string }).code,
+          "INVALID_CWD",
+        );
+
+        const badLimitRes = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: "/v1/sessions?allRepos=true&limit=1001",
+        });
+        assert.equal(badLimitRes.status, 400);
+
+        const badCursorRes = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: "/v1/sessions?allRepos=true&cursor=not-a-valid-cursor",
+        });
+        assert.equal(badCursorRes.status, 400);
+
+        // 2. Create session S1 (0 turns -> created) and S2 (turn1 completed -> idle -> turn2 failed -> closed).
+        const s1Res = await client.v1.sessions.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          },
+        });
+        assert.equal(s1Res.status, 201);
+        const s1 = (await s1Res.json()).session;
+        assert.equal(s1.summaryStatus, "created");
+
+        const s2Res = await client.v1.sessions.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          },
+        });
+        assert.equal(s2Res.status, 201);
+        const s2 = (await s2Res.json()).session;
+
+        const t1Send = await client.v1.sessions[":sessionId"].turns.$post({
+          param: { sessionId: s2.sessionId },
+          json: { prompt: "t1-success" },
+        });
+        assert.equal(t1Send.status, 201);
+        const t1 = (await t1Send.json()).turn;
+        await client.v1.turns.wait.$post({
+          json: { targets: [t1.turnId], mode: "all", timeoutMs: 5000 },
+        });
+
+        const t2Send = await client.v1.sessions[":sessionId"].turns.$post({
+          param: { sessionId: s2.sessionId },
+          json: { prompt: "t2-fail" },
+        });
+        assert.equal(t2Send.status, 201);
+        const t2 = (await t2Send.json()).turn;
+        await client.v1.turns.wait.$post({
+          json: { targets: [t2.turnId], mode: "all", timeoutMs: 5000 },
+        });
+
+        const closeS2 = await client.v1.sessions[":sessionId"].close.$post({
+          param: { sessionId: s2.sessionId },
+          json: {},
+        });
+        assert.equal(closeS2.status, 200);
+
+        // 3. Filter and paginate /v1/sessions.
+        const createdFilter = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: `/v1/sessions?cwd=${encodeURIComponent(envCtx.repoDir)}&status=created`,
+        });
+        assert.equal(createdFilter.status, 200);
+        const createdItems = (
+          JSON.parse(createdFilter.body) as {
+            readonly items: readonly { readonly sessionId: string }[];
+          }
+        ).items;
+        assert.deepStrictEqual(
+          createdItems.map((x) => x.sessionId),
+          [s1.sessionId],
+        );
+
+        const page1Res = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: "/v1/sessions?allRepos=true&includeClosed=true&limit=1",
+        });
+        assert.equal(page1Res.status, 200);
+        const page1 = JSON.parse(page1Res.body) as {
+          readonly items: readonly { readonly sessionId: string }[];
+          readonly nextCursor?: string;
+        };
+        assert.equal(page1.items.length, 1);
+        assert.ok(page1.nextCursor !== undefined);
+
+        const page2Res = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: `/v1/sessions?allRepos=true&includeClosed=true&limit=1&cursor=${encodeURIComponent(page1.nextCursor)}`,
+        });
+        assert.equal(page2Res.status, 200);
+        const page2 = JSON.parse(page2Res.body) as {
+          readonly items: readonly { readonly sessionId: string }[];
+          readonly nextCursor?: string;
+        };
+        assert.equal(page2.items.length, 1);
+        assert.equal(page2.nextCursor, undefined);
+        assert.deepStrictEqual(
+          new Set([page1.items[0]?.sessionId, page2.items[0]?.sessionId]),
+          new Set([s1.sessionId, s2.sessionId]),
+        );
+
+        // 4. Lightweight status endpoints omit transcriptEntries/turns arrays and preserve historical turn results after close.
+        const s1StatusRes = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: `/v1/sessions/${s1.sessionId}/status`,
+        });
+        assert.equal(s1StatusRes.status, 200);
+        const s1Status = JSON.parse(s1StatusRes.body) as Record<
+          string,
+          unknown
+        >;
+        assert.equal(s1Status.kind, "session");
+        assert.equal(s1Status.workspaceScope, "session");
+        assert.equal("transcriptEntries" in s1Status, false);
+        assert.equal("turns" in s1Status, false);
+        assert.equal(
+          (s1Status.session as { readonly summaryStatus: string })
+            .summaryStatus,
+          "created",
+        );
+
+        const t1StatusRes = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: `/v1/turns/${t1.turnId}/status`,
+        });
+        assert.equal(t1StatusRes.status, 200);
+        const t1Status = JSON.parse(t1StatusRes.body) as {
+          readonly kind: string;
+          readonly workspaceScope: string;
+          readonly session: { readonly summaryStatus: string };
+          readonly turn: {
+            readonly status: string;
+            readonly resultText?: string;
+          };
+          readonly archiveSync?: { readonly scope: string };
+        };
+        assert.equal(t1Status.kind, "turn");
+        assert.equal(t1Status.workspaceScope, "session");
+        assert.equal(t1Status.session.summaryStatus, "closed");
+        assert.equal(t1Status.turn.status, "completed");
+        assert.equal(t1Status.turn.resultText, "FIRST_TURN_HISTORICAL_RESULT");
+        assert.equal(t1Status.archiveSync?.scope, "session");
+        assert.equal("transcriptEntries" in t1Status, false);
+        assert.equal("toolCalls" in t1Status, false);
+
+        const missingStatusRes = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: "/v1/sessions/ses_missing_999/status",
+        });
+        assert.equal(missingStatusRes.status, 404);
       });
     },
   );

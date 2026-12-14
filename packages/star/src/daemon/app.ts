@@ -181,8 +181,31 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       zValidator("query", sessionListQuerySchema),
       async (c) => {
         const query = c.req.valid("query");
-        const list = await coordinator.listSessions(query);
-        return c.json(list, 200);
+        const outcome = await coordinator.listSessions(query);
+        if (!outcome.ok) {
+          return outcome.error.status === 400
+            ? c.json(outcome.error.body, 400)
+            : c.json(outcome.error.body, 422);
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
+    .get(
+      "/v1/sessions/:sessionId/status",
+      zValidator("param", sessionIdParamSchema),
+      async (c) => {
+        const { sessionId } = c.req.valid("param");
+        const status = await coordinator.getSessionStatusLive(sessionId);
+        if (status === undefined) {
+          return c.json(
+            {
+              code: "SESSION_NOT_FOUND",
+              message: `Session '${sessionId}' not found.`,
+            },
+            404,
+          );
+        }
+        return c.json(status, 200);
       },
     )
     .get(
@@ -205,6 +228,24 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
     )
     .get("/v1/turns/waiters", (c) =>
       c.json({ turnIds: coordinator.getActiveWaiterTurnIds() }, 200),
+    )
+    .get(
+      "/v1/turns/:turnId/status",
+      zValidator("param", turnIdParamSchema),
+      async (c) => {
+        const { turnId } = c.req.valid("param");
+        const status = await coordinator.getTurnStatusLive(turnId);
+        if (status === undefined) {
+          return c.json(
+            {
+              code: "TURN_NOT_FOUND",
+              message: `Turn '${turnId}' not found.`,
+            },
+            404,
+          );
+        }
+        return c.json(status, 200);
+      },
     )
     .get(
       "/v1/turns/:turnId",

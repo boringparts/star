@@ -159,18 +159,68 @@ function formatUsageLedgerLines(
   });
 }
 
-function classifyThoughtPresentation(entry: TranscriptEntryIndex): string {
-  if (entry.kind === "thought") {
-    return entry.byteLength === 0 && entry.contentBlobHash === undefined
-      ? "thought (counts-only/no-text)"
-      : "thought (full-text)";
+function classifyThoughtPresentation(
+  entry: TranscriptEntryIndex,
+  hasText: boolean,
+): string {
+  if (entry.kind !== "thought" && entry.kind !== "thought_summary") {
+    return entry.kind;
   }
-  if (entry.kind === "thought_summary") {
-    return entry.byteLength === 0 && entry.contentBlobHash === undefined
-      ? "thought_summary (counts-only/no-text)"
-      : "thought_summary (summary-only)";
+
+  const isThoughtSummary = entry.kind === "thought_summary";
+  if (entry.role === "gap" || entry.completeness === "missing_gap") {
+    if (!hasText) {
+      return `${entry.kind} (missing-gap/no-text)`;
+    }
+    return isThoughtSummary
+      ? "thought_summary (missing-gap/partial-summary)"
+      : "thought (missing-gap/partial-text)";
   }
-  return entry.kind;
+
+  if (!hasText) {
+    if (entry.role === "delta") {
+      return `${entry.kind} (delta-fragment/no-text, ${entry.completeness})`;
+    }
+    if (entry.completeness === "empty") {
+      return `${entry.kind} (counts-only/no-text)`;
+    }
+    return `${entry.kind} (no-text, ${entry.completeness})`;
+  }
+
+  if (entry.role === "delta") {
+    if (isThoughtSummary) {
+      return entry.completeness === "complete"
+        ? "thought_summary (delta-fragment/summary-text, complete)"
+        : `thought_summary (delta-fragment/partial-summary, ${entry.completeness})`;
+    }
+    return entry.completeness === "complete"
+      ? "thought (delta-fragment/text-available, complete)"
+      : `thought (delta-fragment/partial-text, ${entry.completeness})`;
+  }
+
+  if (isThoughtSummary) {
+    if (entry.completeness === "complete") {
+      return "thought_summary (summary-only)";
+    }
+    if (entry.completeness === "partial_interrupted") {
+      return "thought_summary (partial-summary, partial_interrupted)";
+    }
+    if (entry.completeness === "truncated_by_harness") {
+      return "thought_summary (truncated-summary, truncated_by_harness)";
+    }
+    return `thought_summary (summary-text, ${entry.completeness})`;
+  }
+
+  if (entry.completeness === "complete") {
+    return "thought (full-text)";
+  }
+  if (entry.completeness === "partial_interrupted") {
+    return "thought (partial-text, partial_interrupted)";
+  }
+  if (entry.completeness === "truncated_by_harness") {
+    return "thought (truncated-text, truncated_by_harness)";
+  }
+  return `thought (text-available, ${entry.completeness})`;
 }
 
 function formatTranscriptIndexLines(
@@ -181,7 +231,7 @@ function formatTranscriptIndexLines(
   const header = `TranscriptEntries: showing=${String(entries.length)} total=${String(totalCount)}${nextCursor !== undefined ? ` nextCursor=${nextCursor}` : ""}`;
   const lines: string[] = [header];
   for (const entry of entries) {
-    const kindLabel = classifyThoughtPresentation(entry);
+    const kindLabel = classifyThoughtPresentation(entry, entry.byteLength > 0);
     const omitted =
       entry.omittedBytes !== undefined
         ? ` omittedBytes=${String(entry.omittedBytes)}`
@@ -244,38 +294,6 @@ export function presentNodesText(payload: HubNodesResponse) {
   return text.lines(lines);
 }
 
-function compareIsoTimestamps(left: string, right: string): number {
-  const leftMs = Date.parse(left);
-  const rightMs = Date.parse(right);
-  if (
-    Number.isFinite(leftMs) &&
-    Number.isFinite(rightMs) &&
-    leftMs !== rightMs
-  ) {
-    return leftMs - rightMs;
-  }
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-
-function mergeNodeDetailHarnesses(
-  catalogHarnesses: readonly HarnessHealth[],
-  diagHarnesses: readonly HarnessHealth[],
-): HarnessHealth[] {
-  const byHarness = new Map<string, HarnessHealth>();
-  for (const candidate of [...catalogHarnesses, ...diagHarnesses]) {
-    const existing = byHarness.get(candidate.harness);
-    if (
-      existing === undefined ||
-      compareIsoTimestamps(candidate.observedAt, existing.observedAt) >= 0
-    ) {
-      byHarness.set(candidate.harness, candidate);
-    }
-  }
-  return [...byHarness.values()].toSorted((left, right) =>
-    left.harness < right.harness ? -1 : left.harness > right.harness ? 1 : 0,
-  );
-}
-
 export function presentNodeDetailText(payload: HubNodeDetailResponse) {
   const lines: [string, ...string[]] = [
     `Node ${payload.nodeId}: lastHeartbeatAt=${payload.lastHeartbeatAt} catalogObservedAt=${payload.catalogObservedAt ?? "-"} diagnosticsObservedAt=${payload.diagnosticsObservedAt ?? "-"} sessions=${String(payload.sessionsCount)}`,
@@ -283,11 +301,7 @@ export function presentNodeDetailText(payload: HubNodeDetailResponse) {
   if (payload.catalog !== undefined) {
     lines.push(`Catalog models=${String(payload.catalog.models.length)}:`);
   }
-  const mergedHarnesses = mergeNodeDetailHarnesses(
-    payload.catalog?.harnesses ?? [],
-    payload.diagnostics?.harnesses ?? [],
-  );
-  for (const h of mergedHarnesses) {
+  for (const h of payload.harnesses) {
     lines.push(formatHarnessLine(h));
   }
   for (const q of payload.quotaSnapshots) {
@@ -382,7 +396,9 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
 }
 
 export function presentEntryDetailText(record: TranscriptRecord) {
-  const kindLabel = classifyThoughtPresentation(record);
+  const hasText =
+    record.contentText !== undefined && record.contentText.length > 0;
+  const kindLabel = classifyThoughtPresentation(record, hasText);
   const lines: [string, ...string[]] = [
     `Entry ${record.entryId}: session=${record.sessionId} seq=${String(record.sequence)} turn=${record.turnId ?? "-"} observedAt=${record.observedAt}`,
     `Origin: source=${record.source} harness=${record.harness ?? "-"} version=${record.harnessVersion ?? "-"} kind=${kindLabel} role=${record.role} nativeType=${toSingleSafeLine(record.nativeType, "-")} nativeItemId=${record.nativeItemId ?? "-"}`,
@@ -406,6 +422,9 @@ export function presentEntryDetailText(record: TranscriptRecord) {
     lines.push(
       `Attachment: id=${att.attachmentId} delivery=${att.delivery} mediaType=${att.mediaType ?? "-"} name=${toSingleSafeLine(att.originalName, "-")} byteLength=${att.byteLength !== undefined ? String(att.byteLength) : "-"} sha256=${att.sha256 ?? "-"} relativeExportPath=${att.relativeExportPath ?? "-"} externalUri=${toSingleSafeLine(att.externalUri, "-")}`,
     );
+  }
+  if (record.summary !== undefined) {
+    lines.push(`Summary: ${toSingleSafeLine(record.summary, "-")}`);
   }
   if (record.contentText !== undefined) {
     for (const line of toSafeTextLines(record.contentText, "(empty content)")) {

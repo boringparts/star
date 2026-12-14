@@ -10,15 +10,18 @@ import {
   type WriteCliOutput,
 } from "@boringparts/cli-contract";
 import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
-import type {
-  AgentSession,
-  ExecutionTarget,
-  ObservedTarget,
-  TargetDivergence,
-  Turn,
-  TurnError,
-  TurnStatus,
-  Workspace,
+import {
+  formatManagedSubagentCliFailure,
+  isManagedSubagentEnv,
+  type AgentSession,
+  type ExecutionTarget,
+  type ObservedTarget,
+  type SessionArchiveSyncStatus,
+  type TargetDivergence,
+  type Turn,
+  type TurnError,
+  type TurnStatus,
+  type Workspace,
 } from "@star/protocol";
 
 import type { CliCommandIdentity } from "./cli-command-identity.ts";
@@ -142,9 +145,12 @@ function formatTurnOutcomeFailureText(payload: {
   ]);
 }
 
-function buildWorkspaceStatusLines(ws: Workspace): string[] {
+function buildWorkspaceStatusLines(
+  ws: Workspace,
+  label = "Workspace",
+): string[] {
   const lines: string[] = [
-    `Workspace: mode=${ws.mode} cwd=${ws.effectiveCwd} worktreeRetained=${String(ws.worktreeRetained)} keepWorktree=${String(ws.keepWorktree)}`,
+    `${label}: mode=${ws.mode} cwd=${ws.effectiveCwd} worktreeRetained=${String(ws.worktreeRetained)} keepWorktree=${String(ws.keepWorktree)}`,
   ];
   if (ws.worktreePath !== undefined) {
     lines.push(`WorktreePath: ${ws.worktreePath}`);
@@ -165,6 +171,43 @@ function buildWorkspaceStatusLines(ws: Workspace): string[] {
     lines.push(`PreservedGitRef: ${ws.preservedGitRef}`);
   }
   return lines;
+}
+
+function formatSessionArchiveSyncSummary(
+  archiveMode: AgentSession["archiveMode"],
+  sync: SessionArchiveSyncStatus | undefined,
+): string {
+  if (sync === undefined) {
+    return archiveMode;
+  }
+  if (sync.state === "local_only") {
+    return "local_only (session-wide)";
+  }
+  const nodeContact = sync.lastNodeContactAt ?? sync.lastSyncAt;
+  if (sync.state === "pending") {
+    const parts = [
+      "session-wide",
+      `count=${String(sync.pendingCount)}`,
+      `bytes=${String(sync.pendingBytes)}`,
+      ...(nodeContact !== undefined
+        ? [`nodeLastContactAt=${nodeContact}`]
+        : []),
+      ...(sync.lastSyncError !== undefined
+        ? [`error=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}`]
+        : []),
+    ];
+    return `pending (${parts.join(", ")})`;
+  }
+  return `confirmed (session-wide${nodeContact !== undefined ? `, nodeLastContactAt=${nodeContact}` : ""})`;
+}
+
+function formatFailureTextLine(payload: {
+  readonly code: string;
+  readonly message: string;
+}) {
+  return text.line(
+    toSingleSafeLine(`[${payload.code}] ${payload.message}`, "Request failed."),
+  );
 }
 
 function formatArchiveLabel(
@@ -452,6 +495,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
         choicesAndDefault: "{usage} (choices: {choices}, default: {value})",
         countAtMost: "Specify at most {max} of {fields}.",
         list: "{left}, {right}",
+        facts: "{left} and {right}",
+        present: "{field}",
+        forbiddenCombination: "Cannot combine {facts}.",
       },
     }),
     version: versionCapability({
@@ -1247,38 +1293,43 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 exitCode: 1,
                 schema: notFoundFailurePayloadSchema,
               },
+              managedForbidden: {
+                description:
+                  "Nested status inspection from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Status lookup failed due to invalid input, unexpected response, or local node transport error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
             },
             handler: async ({ input, dependencies, outcome }) => {
               const result = await executeStatusCommand(dependencies, input.id);
               if (result.kind === "not_found") {
                 return outcome.failure.notFound({
                   id: input.id,
-                  message: `No session or turn found for '${input.id}'.`,
+                  message: result.message,
+                });
+              }
+              if (result.kind === "failure") {
+                if (result.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: result.code,
+                    message: result.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: result.code,
+                  message: result.message,
                 });
               }
               if (result.kind === "turn") {
-                return outcome.data.turn({
-                  kind: "turn",
-                  session: result.session,
-                  turn: result.turn,
-                  toolCallsCount: result.toolCallsCount,
-                  ...(result.archiveSync !== undefined
-                    ? { archiveSync: result.archiveSync }
-                    : {}),
-                });
+                return outcome.data.turn(result);
               }
-              return outcome.data.session({
-                kind: "session",
-                session: result.session,
-                ...(result.latestTurn !== undefined
-                  ? { latestTurn: result.latestTurn }
-                  : {}),
-                toolCallsCount: result.toolCallsCount,
-                transcriptGapsCount: result.transcriptGapsCount,
-                ...(result.archiveSync !== undefined
-                  ? { archiveSync: result.archiveSync }
-                  : {}),
-              });
+              return outcome.data.session(result);
             },
           });
 
@@ -1295,17 +1346,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   session: (payload) => {
-                    const sync = payload.archiveSync;
-                    const syncSummary =
-                      sync === undefined
-                        ? payload.session.archiveMode
-                        : sync.state === "pending"
-                          ? `pending (count=${String(sync.pendingCount)}, bytes=${String(sync.pendingBytes)}${sync.lastSyncError !== undefined ? `, error=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}` : ""})`
-                          : sync.state === "confirmed"
-                            ? `confirmed${sync.lastSyncAt !== undefined ? ` (at=${sync.lastSyncAt})` : ""}`
-                            : "local_only";
+                    const syncSummary = formatSessionArchiveSyncSummary(
+                      payload.session.archiveMode,
+                      payload.archiveSync,
+                    );
                     const lines: [string, ...string[]] = [
-                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sync=${syncSummary}`,
+                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
                       `Target: ${payload.session.executionTarget.harness}/${payload.session.executionTarget.model} (${payload.session.effortSelection})`,
                       ...formatTargetObservationLines({
                         observedTarget:
@@ -1313,12 +1359,20 @@ function createStarCliContract(identity: CliCommandIdentity) {
                           payload.session.observedTarget,
                         targetDivergence: payload.latestTurn?.targetDivergence,
                       }),
-                      ...buildWorkspaceStatusLines(payload.session.workspace),
+                      ...buildWorkspaceStatusLines(
+                        payload.session.workspace,
+                        "SessionWorkspace (session)",
+                      ),
                     ];
                     if (payload.latestTurn !== undefined) {
                       lines.push(
                         `Latest Turn ${payload.latestTurn.turnId}: ${payload.latestTurn.status}`,
                       );
+                      if (payload.latestTurn.error !== undefined) {
+                        lines.push(
+                          `TurnError: code=${payload.latestTurn.error.code} message=${toSingleSafeLine(payload.latestTurn.error.message, "Turn failed.")}`,
+                        );
+                      }
                       if (payload.latestTurn.resultText !== undefined) {
                         lines.push(
                           ...toSafeTextLines(
@@ -1331,24 +1385,35 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     return text.lines(lines);
                   },
                   turn: (payload) => {
-                    const sync = payload.archiveSync;
-                    const syncSummary =
-                      sync === undefined
-                        ? payload.session.archiveMode
-                        : sync.state === "pending"
-                          ? `pending (count=${String(sync.pendingCount)}, bytes=${String(sync.pendingBytes)}${sync.lastSyncError !== undefined ? `, error=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}` : ""})`
-                          : sync.state === "confirmed"
-                            ? `confirmed${sync.lastSyncAt !== undefined ? ` (at=${sync.lastSyncAt})` : ""}`
-                            : "local_only";
+                    const syncSummary = formatSessionArchiveSyncSummary(
+                      payload.session.archiveMode,
+                      payload.archiveSync,
+                    );
                     const lines: [string, ...string[]] = [
-                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sync=${syncSummary}`,
+                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
                       `Target: ${payload.turn.requestedTarget.harness}/${payload.turn.requestedTarget.model} (${payload.turn.effortSelection})`,
                       ...formatTargetObservationLines({
                         observedTarget: payload.turn.observedTarget,
                         targetDivergence: payload.turn.targetDivergence,
                       }),
-                      ...buildWorkspaceStatusLines(payload.session.workspace),
+                      ...buildWorkspaceStatusLines(
+                        payload.session.workspace,
+                        "SessionWorkspace (session)",
+                      ),
                     ];
+                    if (
+                      payload.archiveSync?.lastNodeContactAt !== undefined ||
+                      payload.archiveSync?.lastSyncAt !== undefined
+                    ) {
+                      lines.push(
+                        "ArchiveScopeNote: sessionSync reflects session-wide outbox state; nodeLastContactAt is node-level Hub contact, not per-turn archive proof.",
+                      );
+                    }
+                    if (payload.turn.error !== undefined) {
+                      lines.push(
+                        `TurnError: code=${payload.turn.error.code} message=${toSingleSafeLine(payload.turn.error.message, "Turn failed.")}`,
+                      );
+                    }
                     if (payload.turn.resultText !== undefined) {
                       lines.push(
                         ...toSafeTextLines(
@@ -1363,6 +1428,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 failures: {
                   notFound: (payload) =>
                     text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
                 },
               }),
             },
@@ -1400,6 +1467,22 @@ function createStarCliContract(identity: CliCommandIdentity) {
               "Include sessions across all repositories and closed/aborted sessions.",
           },
         },
+        usageConstraints: [
+          {
+            kind: "forbiddenCombination",
+            all: [
+              { kind: "present", field: "cwd" },
+              { kind: "present", field: "allRepos" },
+            ],
+          },
+          {
+            kind: "forbiddenCombination",
+            all: [
+              { kind: "present", field: "cwd" },
+              { kind: "present", field: "all" },
+            ],
+          },
+        ],
         input: listInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({
@@ -1413,10 +1496,56 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
               },
             },
-            failures: {},
+            failures: {
+              managedForbidden: {
+                description:
+                  "Nested session listing from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              rejected: {
+                description: "Invalid directory or query filter rejected",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Session listing failed due to unexpected response or local node transport error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
             handler: async ({ input, dependencies, outcome }) => {
               const list = await executeListCommand(dependencies, input);
-              return outcome.data.sessions({ items: [...list.items] });
+              if (list.kind === "failure") {
+                if (list.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: list.code,
+                    message: list.message,
+                  });
+                }
+                if (
+                  list.category === "invalid_argument" ||
+                  list.category === "config_conflict" ||
+                  list.category === "node_conflict" ||
+                  list.category === "state_conflict"
+                ) {
+                  return outcome.failure.rejected({
+                    code: list.code,
+                    message: list.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: list.code,
+                  message: list.message,
+                });
+              }
+              return outcome.data.sessions({
+                items: [...list.items],
+                ...(list.nextCursor !== undefined
+                  ? { nextCursor: list.nextCursor }
+                  : {}),
+              });
             },
           });
           return {
@@ -1443,7 +1572,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     return text.lines([first, ...lines.slice(1)]);
                   },
                 },
-                failures: {},
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
+                },
               }),
             },
           };
@@ -2107,6 +2240,15 @@ function createStarCliContract(identity: CliCommandIdentity) {
  */
 export async function runCli(runtime: CliRuntime): Promise<number> {
   try {
+    if (isManagedSubagentEnv(runtime.env)) {
+      await runtime.write(
+        formatManagedSubagentCliFailure({
+          command: "star",
+          argv: runtime.argv,
+        }),
+      );
+      return 1;
+    }
     const contract = createStarCliContract(runtime.identity);
     const normalizedArgs = normalizeCliArgv(runtime.argv.slice(2));
     const invocation = parseCliInvocation(contract, normalizedArgs);

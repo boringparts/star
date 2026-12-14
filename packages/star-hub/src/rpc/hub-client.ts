@@ -132,64 +132,119 @@ export function resolveHubConnection(options: {
   };
 }
 
+/** Returns true when an error value represents an abort exception (e.g. DOMException AbortError). */
+export function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof Error && error.name === "AbortError") ||
+    (typeof error === "object" &&
+      error !== null &&
+      "name" in error &&
+      error.name === "AbortError")
+  );
+}
+
+/** Formats an unknown thrown value into a safe human-readable error detail string. */
+export function formatHubErrorDetail(error: unknown): string {
+  if (error instanceof Error) {
+    return error.cause instanceof Error
+      ? `${error.message} (${error.cause.message})`
+      : error.message;
+  }
+  try {
+    return String(error);
+  } catch {
+    return "Unknown error";
+  }
+}
+
+/** Builds a structured `ABORTED` failure for cancelled Hub requests or response reads. */
+export function createAbortedFailure(baseUrl: string): HubConnectionFailure {
+  return {
+    kind: "failure",
+    code: "ABORTED",
+    message: `Request to Hub '${baseUrl}' was aborted.`,
+  };
+}
+
 /** Formats network / abort errors caught around `hc<HubApi>` calls into structured failures. */
 export function mapHubRequestException(
   error: unknown,
   baseUrl: string,
   signal?: AbortSignal,
 ): HubConnectionFailure {
-  if (
-    signal?.aborted ||
-    (error instanceof Error && error.name === "AbortError")
-  ) {
-    return {
-      kind: "failure",
-      code: "ABORTED",
-      message: `Request to Hub '${baseUrl}' was aborted.`,
-    };
+  if (signal?.aborted || isAbortError(error)) {
+    return createAbortedFailure(baseUrl);
   }
-  const causeMessage =
-    error instanceof Error
-      ? error.cause instanceof Error
-        ? `${error.message} (${error.cause.message})`
-        : error.message
-      : String(error);
   return {
     kind: "failure",
     code: "HUB_UNREACHABLE",
-    message: `Unable to reach Hub at '${baseUrl}': ${causeMessage}`,
+    message: `Unable to reach Hub at '${baseUrl}': ${formatHubErrorDetail(error)}`,
   };
+}
+
+/** Formats Zod/server field validation issues into a readable semicolon-separated summary. */
+export function formatHubValidationIssues(
+  issues: readonly {
+    readonly path: readonly PropertyKey[];
+    readonly message: string;
+  }[],
+  emptyPathLabel = "input",
+): string {
+  return issues
+    .map(
+      (issue) =>
+        `${issue.path.map(String).join(".") || emptyPathLabel}: ${issue.message}`,
+    )
+    .join("; ");
 }
 
 /** Parses non-200 HTTP responses from Hub read endpoints into consistent CLI failures. */
 export async function readHubHttpFailure(
-  response: { readonly status: number; json(): Promise<unknown> },
+  response: {
+    readonly status: number;
+    readonly body?: { cancel(): Promise<unknown> } | null;
+    json(): Promise<unknown>;
+  },
   baseUrl: string,
+  signal?: AbortSignal,
 ): Promise<HubConnectionFailure> {
+  if (signal?.aborted) {
+    await response.body?.cancel().catch(() => {});
+    return createAbortedFailure(baseUrl);
+  }
+
   let serverMessage: string | undefined;
   let serverCode: string | undefined;
 
   try {
     const raw: unknown = await response.json();
-    const hubErr = hubErrorBodySchema.safeParse(raw);
-    if (hubErr.success) {
-      serverCode = hubErr.data.code;
-      serverMessage = hubErr.data.message;
+    if (signal?.aborted) {
+      return createAbortedFailure(baseUrl);
+    }
+    // Match validation errors before the broader Hub error shape so field-level `issues` are preserved.
+    const valErr = validationErrorBodySchema.safeParse(raw);
+    if (valErr.success) {
+      serverCode = valErr.data.code;
+      const issueMsg =
+        valErr.data.issues !== undefined
+          ? formatHubValidationIssues(valErr.data.issues)
+          : undefined;
+      serverMessage =
+        issueMsg !== undefined && issueMsg.length > 0
+          ? `${valErr.data.message} (${issueMsg})`
+          : valErr.data.message;
     } else {
-      const valErr = validationErrorBodySchema.safeParse(raw);
-      if (valErr.success) {
-        serverCode = valErr.data.code;
-        const issueMsg = valErr.data.issues
-          ?.map((i) => `${i.path.join(".") || "input"}: ${i.message}`)
-          .join("; ");
-        serverMessage =
-          issueMsg !== undefined && issueMsg.length > 0
-            ? `${valErr.data.message} (${issueMsg})`
-            : valErr.data.message;
+      const hubErr = hubErrorBodySchema.safeParse(raw);
+      if (hubErr.success) {
+        serverCode = hubErr.data.code;
+        serverMessage = hubErr.data.message;
       }
     }
-  } catch {
-    // Response may not contain JSON body.
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error)) {
+      return createAbortedFailure(baseUrl);
+    }
+    // Response may not contain a JSON body.
   }
 
   if (response.status === 401) {
