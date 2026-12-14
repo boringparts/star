@@ -29,6 +29,11 @@
       "outputs": [],
       "tags": ["work:repair"]
     },
+    "release:joint-acceptance": {
+      "cache": false,
+      "outputs": [],
+      "tags": ["work:release"]
+    },
     "test:e2e": {
       "cache": false,
       "dependsOn": [

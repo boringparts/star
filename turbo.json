@@ -118,6 +118,10 @@
       "tags": ["work:release"],
       "cache": false
     },
+    "//#release:verify-public": {
+      "tags": ["work:release"],
+      "cache": false
+    },
     "//#dev": {
       "cache": false,
       "persistent": true,
