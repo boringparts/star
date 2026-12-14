@@ -792,6 +792,28 @@ export class StdioWorkerPool {
     };
   }
 
+  managedProcessTargetsForHarness(
+    harness: string,
+  ): readonly { readonly pid: number; readonly pgid?: number }[] {
+    const targets: { readonly pid: number; readonly pgid?: number }[] = [];
+    for (const worker of this.#workers) {
+      if (
+        worker.harness !== harness ||
+        !worker.client.isAlive ||
+        worker.client.pid === undefined
+      ) {
+        continue;
+      }
+      targets.push({
+        pid: worker.client.pid,
+        ...(worker.client.pgid !== undefined
+          ? { pgid: worker.client.pgid }
+          : {}),
+      });
+    }
+    return targets;
+  }
+
   async acquireWorker(options: {
     readonly harness: string;
     readonly sessionId: string;

@@ -64,6 +64,40 @@ function formatErrorMessage(error: unknown): string {
   return String(error);
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/**
+ * Strips the active ingest token and all of its non-empty line substrings before
+ * persisting or returning Hub sync errors, so low-level HTTP/header errors never
+ * leak credentials into SQLite or diagnostics.
+ */
+function redactIngestToken(text: string, ingestToken: string): string {
+  if (text.length === 0 || ingestToken.length === 0) {
+    return text;
+  }
+  const candidates = new Set<string>();
+  const addCandidate = (value: string): void => {
+    if (value.length > 0) {
+      candidates.add(value);
+    }
+  };
+  addCandidate(ingestToken);
+  addCandidate(ingestToken.trim());
+  addCandidate(ingestToken.replace(/\r\n/gu, "\n"));
+  for (const line of ingestToken.split(/\r\n|\r|\n/u)) {
+    addCandidate(line);
+    addCandidate(line.trim());
+  }
+  const ordered = [...candidates].toSorted((a, b) => b.length - a.length);
+  if (ordered.length === 0) {
+    return text;
+  }
+  const pattern = new RegExp(ordered.map(escapeRegExp).join("|"), "gu");
+  return text.replace(pattern, "[REDACTED]");
+}
+
 function canonicalizeHubKey(hubUrl: string): string {
   const normalized = normalizeHubUrl(hubUrl);
   return normalized.ok ? normalized.hubUrl : hubUrl.trim();
@@ -109,6 +143,7 @@ export class OutboxSyncer {
   readonly #stopController = new AbortController();
 
   #stopped = false;
+  #started = false;
   #telemetryDirty = false;
   #lastTelemetrySentAtMs = 0;
   #telemetryWarmed = false;
@@ -159,12 +194,18 @@ export class OutboxSyncer {
       : undefined;
   }
 
+  #isConfigCorrupt(): boolean {
+    const archive = this.#getArchiveConfig();
+    return !archive.ok && archive.code === "NODE_CONFIG_CORRUPT";
+  }
+
   start(): void {
-    if (this.#stopped) {
+    if (this.#stopped || this.#started) {
       return;
     }
+    this.#started = true;
     this.#heartbeatTimer = setInterval(() => {
-      if (this.#stopped) {
+      if (this.#stopped || this.#isConfigCorrupt()) {
         return;
       }
       const hasHub = this.#getEffectiveDefaultHubUrl() !== undefined;
@@ -178,6 +219,9 @@ export class OutboxSyncer {
     }, this.#heartbeatIntervalMs);
     this.#heartbeatTimer.unref();
 
+    if (this.#isConfigCorrupt()) {
+      return;
+    }
     const hasHub = this.#getEffectiveDefaultHubUrl() !== undefined;
     const hasPending = this.#storage.listPendingHubUrls().length > 0;
     if (hasHub || hasPending) {
@@ -189,7 +233,7 @@ export class OutboxSyncer {
   }
 
   kick(options?: { readonly telemetryDirty?: boolean }): void {
-    if (this.#stopped) {
+    if (this.#stopped || this.#isConfigCorrupt()) {
       return;
     }
     if (options?.telemetryDirty === true) {
@@ -207,7 +251,7 @@ export class OutboxSyncer {
    * Hub change in memory or config, then schedules an immediate flush.
    */
   notifyAuthUpdated(hubUrl?: string): void {
-    if (this.#stopped) {
+    if (this.#stopped || this.#isConfigCorrupt()) {
       return;
     }
     if (hubUrl !== undefined) {
@@ -305,7 +349,7 @@ export class OutboxSyncer {
       // Errors are captured per-hub in storage and retry state.
     }
 
-    if (this.#stopped) {
+    if (this.#stopped || this.#isConfigCorrupt()) {
       return;
     }
     if (this.#rekickRequested) {
@@ -351,6 +395,12 @@ export class OutboxSyncer {
     readonly includeTelemetry: boolean;
     readonly respectBackoff: boolean;
   }): Promise<void> {
+    if (this.#isConfigCorrupt()) {
+      // Suspend all outbox uploads, telemetry, and missing_token writes while
+      // node configuration is corrupt so unverified env tokens never leak and
+      // existing hub_sync_state rows remain intact until repair.
+      return;
+    }
     const defaultHubUrl = this.#getEffectiveDefaultHubUrl();
     const targetHubs = new Set<string>(this.#storage.listPendingHubUrls());
     if (defaultHubUrl !== undefined) {
@@ -431,7 +481,7 @@ export class OutboxSyncer {
     let pendingTelemetry = telemetry;
     let consecutiveStalls = 0;
 
-    while (!this.#stopped) {
+    while (!this.#stopped && !this.#isConfigCorrupt()) {
       const auth = this.#resolveNormalizedAuth(targetHubUrl);
       if (auth.token === null) {
         this.#recordMissingToken(targetHubUrl, true);
@@ -559,14 +609,6 @@ export class OutboxSyncer {
         readonly message: string;
       }
   > {
-    // Bind authorization strictly to the resolved per-hub token for this request.
-    const client = hc<HubApi>(targetHubUrl, {
-      fetch: this.#fetch,
-      headers: {
-        authorization: `Bearer ${ingestToken}`,
-      },
-    });
-
     const timeoutController = new AbortController();
     const timer = setTimeout(() => {
       timeoutController.abort(
@@ -590,6 +632,13 @@ export class OutboxSyncer {
     }
 
     try {
+      // Bind authorization strictly to the resolved per-hub token for this request.
+      const client = hc<HubApi>(targetHubUrl, {
+        fetch: this.#fetch,
+        headers: {
+          authorization: `Bearer ${ingestToken}`,
+        },
+      });
       const response = await client.api.v1.ingest.batch.$post(
         { json: batch.request },
         { init: { signal: timeoutController.signal } },
@@ -604,23 +653,31 @@ export class OutboxSyncer {
           parsedBody = undefined;
         }
       }
+      const sanitizedRawText = redactIngestToken(rawText, ingestToken);
+      const sanitizedStatusText = redactIngestToken(
+        response.statusText,
+        ingestToken,
+      );
 
       if (response.status === 409) {
         const ackParsed = hubIngestBatchAckSchema.safeParse(parsedBody);
         if (!ackParsed.success || ackParsed.data.conflicts.length === 0) {
-          const detail = rawText.slice(0, 200) || response.statusText;
+          const detail = sanitizedRawText.slice(0, 200) || sanitizedStatusText;
           return {
             kind: "transient_error",
             authRejected: false,
             message: `Hub ingest HTTP 409 without structured conflicts: ${detail || "conflict details unavailable"}`,
           };
         }
-        const detail = ackParsed.data.conflicts
-          .map(
-            (c) =>
-              `${c.factKind}:${c.factId} (existing=${c.existingFactHash}, incoming=${c.incomingFactHash})`,
-          )
-          .join("; ");
+        const detail = redactIngestToken(
+          ackParsed.data.conflicts
+            .map(
+              (c) =>
+                `${c.factKind}:${c.factId} (existing=${c.existingFactHash}, incoming=${c.incomingFactHash})`,
+            )
+            .join("; "),
+          ingestToken,
+        );
         return {
           kind: "conflict",
           message: `Hub rejected batch with 409 conflict: ${detail}`,
@@ -632,7 +689,7 @@ export class OutboxSyncer {
         return {
           kind: "transient_error",
           authRejected: response.status === 401 || response.status === 403,
-          message: `Hub ingest HTTP ${String(response.status)}: ${rawText.slice(0, 200) || response.statusText}`,
+          message: `Hub ingest HTTP ${String(response.status)}: ${sanitizedRawText.slice(0, 200) || sanitizedStatusText}`,
         };
       }
 
@@ -649,10 +706,14 @@ export class OutboxSyncer {
       if (this.#stopped || this.#stopController.signal.aborted) {
         return { kind: "stopped" };
       }
+      const sanitizedError = redactIngestToken(
+        formatErrorMessage(error),
+        ingestToken,
+      );
       return {
         kind: "transient_error",
         authRejected: false,
-        message: `Hub sync failed: ${formatErrorMessage(error)}`,
+        message: `Hub sync failed: ${sanitizedError}`,
       };
     } finally {
       clearTimeout(timer);

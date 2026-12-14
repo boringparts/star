@@ -217,6 +217,7 @@ export class AcpAdapter implements HarnessAdapter {
   readonly #inflightTurnsBySession = new Map<string, Promise<unknown>>();
   readonly #activeQuotaAbortControllers = new Set<AbortController>();
   readonly #activeQuotaPromises = new Set<Promise<unknown>>();
+  readonly #activeQuotaChildPids = new Set<number>();
   #lastQuotaRefreshMs = 0;
   #quotaRefreshPromise: Promise<void> | undefined;
   #shuttingDown = false;
@@ -460,7 +461,15 @@ export class AcpAdapter implements HarnessAdapter {
           },
         );
 
+        const childPid = child.pid;
+        if (childPid !== undefined) {
+          this.#activeQuotaChildPids.add(childPid);
+        }
+
         child.once("close", () => {
+          if (childPid !== undefined) {
+            this.#activeQuotaChildPids.delete(childPid);
+          }
           childExited = true;
           finishIfReady();
         });
@@ -1870,6 +1879,19 @@ export class AcpAdapter implements HarnessAdapter {
 
   getWorkerPoolStats(): HarnessWorkerPoolStats {
     return this.#pool.statsForHarness(this.harness);
+  }
+
+  getManagedProcessTargets(): readonly {
+    readonly pid: number;
+    readonly pgid?: number;
+  }[] {
+    const targets = [
+      ...this.#pool.managedProcessTargetsForHarness(this.harness),
+    ];
+    for (const pid of this.#activeQuotaChildPids) {
+      targets.push({ pid });
+    }
+    return targets;
   }
 
   async shutdown(): Promise<void> {

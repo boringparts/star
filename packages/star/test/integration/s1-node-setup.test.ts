@@ -1951,8 +1951,22 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       assert.equal(statusAfterApply.config.effectiveSource, "none");
       assert.equal(statusAfterApply.config.archiveHubUrl, undefined);
 
-      // New sessions must remain local_only, while Hub A backlog still syncs using retained #ephemeralHubTokens.
-      const sLocal = await ephemClient.invoke({
+      // Stale Hub env vars in caller must be refused rather than silently downgraded;
+      // clean callers or explicit `--local-only` create local_only sessions, while
+      // Hub A backlog still syncs using retained #ephemeralHubTokens.
+      await assert.rejects(
+        () =>
+          ephemClient.invoke({
+            harness: "opencode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            prompt: "ephem-conflict-after-apply-null",
+          }),
+        (err: unknown) =>
+          isStarClientError(err) && err.code === "ARCHIVE_DESTINATION_CONFLICT",
+      );
+      const cleanClient = createStarClient({ cwd: repo, env: sb.env });
+      const sLocal = await cleanClient.invoke({
         harness: "opencode",
         model: "acme/shared-model",
         workspace: "inherit",
@@ -1961,7 +1975,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       assert.equal(sLocal.session.archiveMode, "local_only");
       await waitFor(
         async () => {
-          const st = await ephemClient.getTurnStatus({
+          const st = await cleanClient.getTurnStatus({
             turnId: sLocal.turn.turnId,
           });
           return st.turn.status === "completed" ? st : undefined;
@@ -1969,7 +1983,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         10_000,
         "local turn completion after --apply",
       );
-      await ephemClient.closeSession({ sessionId: sLocal.session.sessionId });
+      await cleanClient.closeSession({ sessionId: sLocal.session.sessionId });
 
       hubA = await startBuiltHubServer({
         dbPath: hubADb,

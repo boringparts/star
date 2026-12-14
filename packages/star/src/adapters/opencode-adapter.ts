@@ -939,6 +939,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
   readonly #modelHasCostByDirAndModel = new Map<string, boolean>();
   readonly #sessionIdsOpen = new Set<string>();
   readonly #inflightQuotaPromises = new Set<Promise<unknown>>();
+  readonly #terminatingLeases = new Set<OpenCodeServerLease>();
   readonly #pendingInterruptsByStarSession = new Map<
     string,
     Set<Promise<void>>
@@ -985,7 +986,12 @@ export class OpenCodeAdapter implements HarnessAdapter {
   }
 
   async #terminateAndRecord(lease: OpenCodeServerLease): Promise<void> {
-    await lease.terminate();
+    this.#terminatingLeases.add(lease);
+    try {
+      await lease.terminate();
+    } finally {
+      this.#terminatingLeases.delete(lease);
+    }
     if (lease.exitInfo !== undefined) {
       this.#lastLeaseTermination = lease.exitInfo;
     }
@@ -1010,6 +1016,28 @@ export class OpenCodeAdapter implements HarnessAdapter {
       evictions: this.#evictions,
       managedProcesses,
     };
+  }
+
+  getManagedProcessTargets(): readonly {
+    readonly pid: number;
+    readonly pgid?: number;
+  }[] {
+    const targets: { readonly pid: number; readonly pgid?: number }[] = [];
+    const seen = new Set<number>();
+    const leases = [
+      ...(this.#residentLease !== undefined ? [this.#residentLease] : []),
+      ...this.#terminatingLeases,
+    ];
+    for (const lease of leases) {
+      if (lease.isAlive && lease.pid !== undefined && !seen.has(lease.pid)) {
+        seen.add(lease.pid);
+        targets.push({
+          pid: lease.pid,
+          ...(lease.pgid !== undefined ? { pgid: lease.pgid } : {}),
+        });
+      }
+    }
+    return targets;
   }
 
   async #preflightBinary(signal?: AbortSignal): Promise<

@@ -13,15 +13,22 @@ import {
   canonicalSha256,
   canonicalizeValue,
   canDispatchTurn,
+  callerArchiveIntentSchema,
   closeRequestSchema,
   configApplyRequestSchema,
   configApplyResponseSchema,
   createSessionRequestSchema,
   createSessionResponseSchema,
   daemonDiagnosticsSchema,
+  daemonErrorBodySchema,
   daemonHealthResponseSchema,
   daemonOwnerRecordSchema,
   daemonStatusResultSchema,
+  daemonStopBlockerReasonSchema,
+  daemonStopBlockerSchema,
+  daemonStopHttpResponseSchema,
+  daemonStopResultSchema,
+  ignoredLegacyUnknownTurnSchema,
   deriveAgentSessionSummary,
   executionTargetSchema,
   gcRequestSchema,
@@ -491,8 +498,83 @@ void describe("@star/protocol domain contracts", () => {
       workspace: "worktree",
       cwd: "/tmp/repo",
       requestId: "req-create-1",
+      localOnly: true,
+      callerArchiveIntent: {
+        hubUrlPresent: false,
+        ingestTokenPresent: false,
+        readTokenPresent: false,
+      },
     });
     assert.equal(createReq.workspace, "worktree");
+    assert.equal(createReq.localOnly, true);
+
+    assert.equal(
+      createSessionRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "worktree",
+        cwd: "/tmp/repo",
+        archiveMode: "local_only",
+      }).success,
+      false,
+    );
+
+    const invokeReq = invokeRequestSchema.parse({
+      harness: "codex",
+      model: "gpt-5-codex",
+      workspace: "inherit",
+      cwd: "/tmp/repo",
+      prompt: "run once",
+      localOnly: false,
+      callerArchiveIntent: {
+        hubUrlPresent: true,
+        hubUrl: "http://127.0.0.1:4310",
+        ingestTokenPresent: true,
+        ingestTokenFingerprint: "0123456789abcdef",
+        readTokenPresent: false,
+      },
+    });
+    assert.equal(invokeReq.localOnly, false);
+    assert.equal(
+      callerArchiveIntentSchema.safeParse({
+        hubUrlPresent: true,
+        hubUrl: "http://127.0.0.1:4310",
+        ingestTokenPresent: true,
+        ingestTokenError: "Invalid STAR_HUB_INGEST_TOKEN.",
+        readTokenPresent: false,
+      }).success,
+      true,
+    );
+    assert.equal(
+      invokeRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "inherit",
+        cwd: "/tmp/repo",
+        prompt: "bad override",
+        archiveHubUrl: "http://127.0.0.1:4310",
+      }).success,
+      false,
+    );
+    assert.equal(
+      callerArchiveIntentSchema.safeParse({
+        hubUrlPresent: true,
+        hubUrl: "http://127.0.0.1:4310",
+        ingestTokenPresent: true,
+        ingestToken: "plaintext-secret",
+        readTokenPresent: false,
+      }).success,
+      false,
+    );
+    assert.equal(
+      callerArchiveIntentSchema.safeParse({
+        hubUrlPresent: false,
+        ingestTokenPresent: true,
+        ingestTokenFingerprint: "not-hex",
+        readTokenPresent: false,
+      }).success,
+      false,
+    );
 
     assert.equal(
       createSessionRequestSchema.safeParse({
@@ -550,6 +632,27 @@ void describe("@star/protocol domain contracts", () => {
       sendTurnRequestSchema.safeParse({
         prompt: "switch harness",
         harness: "opencode",
+      }).success,
+      false,
+    );
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "flip local only",
+        localOnly: true,
+      }).success,
+      false,
+    );
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "override hub",
+        archiveMode: "local_only",
+      }).success,
+      false,
+    );
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "override hub url",
+        archiveHubUrl: "http://127.0.0.1:4310",
       }).success,
       false,
     );
@@ -1530,6 +1633,62 @@ void describe("@star/protocol domain contracts", () => {
       configuredHubUrls: [],
     });
     assert.equal(setupRes.saved, true);
+
+    const stopBlocker = daemonStopBlockerSchema.parse({
+      sessionId: "sess_abc123",
+      turnId: "turn_001",
+      status: "unknown",
+      ownerDaemonInstanceId: "dmn_0123456789abcdef",
+      reason: daemonStopBlockerReasonSchema.parse("legacy_unknown_may_affect"),
+      detail:
+        "Legacy unknown turn process overlaps current daemon managed process group.",
+      workerPid: 4242,
+      workerPgid: 4242,
+    });
+    assert.equal(stopBlocker.reason, "legacy_unknown_may_affect");
+
+    const ignoredLegacy = ignoredLegacyUnknownTurnSchema.parse({
+      sessionId: "sess_def456",
+      turnId: "turn_002",
+      status: "unknown",
+      ownerDaemonInstanceId: "dmn_previous00000001",
+      workerPid: 9001,
+      workerPgid: 9001,
+    });
+    assert.equal(ignoredLegacy.status, "unknown");
+
+    const stopHttpRes = daemonStopHttpResponseSchema.parse({
+      stopping: true,
+      pid: 4242,
+      daemonInstanceId: "dmn_0123456789abcdef",
+      nodeId: "devbox-9f3a1c",
+      ignoredLegacyUnknownTurnIds: ["turn_002"],
+      ignoredLegacyUnknownTurns: [ignoredLegacy],
+    });
+    assert.equal(stopHttpRes.stopping, true);
+
+    const stopResult = daemonStopResultSchema.parse({
+      stopped: true,
+      alreadyStopped: false,
+      pid: 4242,
+      daemonInstanceId: "dmn_0123456789abcdef",
+      nodeId: "devbox-9f3a1c",
+      stateDir: "/tmp/state",
+      stateDirRealpath: "/tmp/state",
+      stateDirRealpathHash: "0123456789abcdef0123456789abcdef",
+      ipcEndpoint: "/tmp/star-1000/d-123.sock",
+      ownerSocketPath: "/tmp/star-1000/own-123.sock",
+      ignoredLegacyUnknownTurnIds: ["turn_002"],
+      ignoredLegacyUnknownTurns: [ignoredLegacy],
+    });
+    assert.equal(stopResult.stopped, true);
+
+    const stopBlockedError = daemonErrorBodySchema.parse({
+      code: "DAEMON_STOP_BLOCKED_UNKNOWN_TURNS",
+      message: "Cannot stop daemon while unknown turns cannot be proven safe.",
+      blockingTurns: [stopBlocker],
+    });
+    assert.equal(stopBlockedError.blockingTurns?.length, 1);
   });
 
   void it("assembles portable export records, normalizes attachments, merges observed targets, detects gaps, and streams NDJSON", async () => {

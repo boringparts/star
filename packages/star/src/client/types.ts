@@ -11,6 +11,8 @@ import type {
   DaemonRuntimeSummary,
   DaemonStatusResult,
   DaemonStopBlocker,
+  DaemonStopBlockerReason,
+  DaemonStopResult,
   DoctorArchiveSummary,
   DoctorCallerEnvSummary,
   DoctorConfigReport,
@@ -34,6 +36,7 @@ import type {
   HubOutboxAuthSource,
   HubOutboxAuthState,
   HubOutboxSyncStatus,
+  IgnoredLegacyUnknownTurn,
   InterruptResponse,
   KnownHarness,
   MilestoneControlEvent,
@@ -94,6 +97,8 @@ export type {
   DaemonRuntimeSummary,
   DaemonStatusResult,
   DaemonStopBlocker,
+  DaemonStopBlockerReason,
+  DaemonStopResult,
   DoctorArchiveSummary,
   DoctorCallerEnvSummary,
   DoctorConfigReport,
@@ -117,6 +122,7 @@ export type {
   HubOutboxAuthSource,
   HubOutboxAuthState,
   HubOutboxSyncStatus,
+  IgnoredLegacyUnknownTurn,
   InterruptResponse,
   KnownHarness,
   MilestoneControlEvent,
@@ -332,6 +338,8 @@ export type CreateSessionInput = {
   readonly workspace: WorkspaceMode;
   readonly cwd?: string;
   readonly requestId?: string;
+  /** Keep this session strictly local on the node instead of archiving to a Hub. */
+  readonly localOnly?: boolean;
 };
 
 /** Receipt returned immediately after durable session creation or idempotent replay. */
@@ -383,6 +391,8 @@ export type InvokeInput = {
   readonly cwd?: string;
   readonly prompt: string;
   readonly requestId?: string;
+  /** Keep this session strictly local on the node instead of archiving to a Hub. */
+  readonly localOnly?: boolean;
 };
 
 /** Receipt returned immediately after atomic session and first-turn acceptance or idempotent replay. */
@@ -578,6 +588,12 @@ export interface StarClient {
 
   /** Starts the local node daemon (or returns the active compatible daemon identity). */
   startDaemon(options?: RequestCallOptions): Promise<DaemonStatusResult>;
+
+  /** Safely stops the local node daemon (or passively confirms it is already stopped) without force-killing active turns. */
+  stopDaemon(options?: RequestCallOptions): Promise<DaemonStopResult>;
+
+  /** Safely stops and restarts the local node daemon, pre-validating on-disk configuration before stopping a running daemon. */
+  restartDaemon(options?: RequestCallOptions): Promise<DaemonStatusResult>;
 
   /** Non-interactively validates, persists, and live-applies node configuration without starting the daemon. */
   configureNode(

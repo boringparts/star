@@ -1,0 +1,2606 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, request as httpRequest, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { createStarClient, isStarClientError } from "../../src/client/index.ts";
+import { createDaemonApp } from "../../src/daemon/app.ts";
+import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
+import { buildCallerArchiveIntent } from "../../src/shared/env.ts";
+import {
+  readNodeConfig,
+  writeNodeConfigAtomic,
+} from "../../src/shared/node-config.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
+import {
+  buildIsolatedPathWithoutHarnesses,
+  sanitizeIsolatedBaseEnv,
+} from "../support/codex-test-env.ts";
+import {
+  installFakeAcpBinaries,
+  type FakeAcpConfig,
+} from "../support/fake-acp-harness.ts";
+import {
+  runSourceCliCommand,
+  withIsolatedTestEnv,
+} from "../support/test-harness.ts";
+
+function initTempGitRepo(repoDir: string): void {
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(path.join(repoDir, "README.md"), "# temp repo\n", "utf8");
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Star Test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Star Test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  for (const args of [
+    ["init", "-b", "main"],
+    ["add", "README.md"],
+    ["commit", "-m", "initial commit"],
+  ] as const) {
+    const res = spawnSync("git", args, {
+      cwd: repoDir,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  }
+}
+
+function setupFakeMcodeEnv(options: {
+  readonly rootDir: string;
+  readonly stateDir: string;
+  readonly acpConfig: FakeAcpConfig;
+}): Readonly<Record<string, string>> {
+  const binDir = path.join(options.rootDir, "bin");
+  const cfgPath = path.join(options.rootDir, "fake-acp.json");
+  const homeDir = path.join(options.rootDir, "home");
+  mkdirSync(homeDir, { recursive: true });
+  installFakeAcpBinaries({ binDir, configPath: cfgPath });
+  writeFileSync(cfgPath, JSON.stringify(options.acpConfig, null, 2), "utf8");
+
+  const sanitizedPath = buildIsolatedPathWithoutHarnesses(
+    process.env.PATH,
+    new Set(["codex", "opencode", "agy", "mcode"]),
+    options.rootDir,
+  );
+  const isolatedPath = [binDir, ...(sanitizedPath ? [sanitizedPath] : [])].join(
+    path.delimiter,
+  );
+
+  return sanitizeIsolatedBaseEnv(process.env, {
+    PATH: isolatedPath,
+    HOME: homeDir,
+    MINIMAX_DATA_DIR: path.join(options.rootDir, "minimax-data"),
+    STAR_STATE_DIR: options.stateDir,
+    STAR_WORKTREES_DIR: path.join(options.rootDir, "worktrees"),
+    STAR_FAKE_ACP_CONFIG: cfgPath,
+    STAR_DISABLE_AGY_QUOTA: "1",
+    STAR_HUB_SYNC_INTERVAL_MS: "60000",
+  });
+}
+
+async function waitForTurnTerminal(
+  app: ReturnType<typeof createDaemonApp>,
+  sessionId: string,
+  turnId: string,
+  timeoutMs = 10_000,
+): Promise<Readonly<Record<string, unknown>>> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await app.request(
+      `/v1/sessions/${encodeURIComponent(sessionId)}`,
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as Readonly<Record<string, unknown>>;
+    const latestTurn = body.latestTurn as
+      | Readonly<Record<string, unknown>>
+      | undefined;
+    const status = latestTurn?.status;
+    if (
+      latestTurn?.turnId === turnId &&
+      typeof status === "string" &&
+      status !== "running" &&
+      status !== "stopping"
+    ) {
+      return body;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error(`Timed out waiting for turn ${turnId} to finish`);
+}
+
+void describe("S1 archive intent adjudication and local-only isolation", () => {
+  void it("adjudicates kernel archive-intent conflicts at HTTP IPC before session creation, preserves requestId idempotency first, and never leaks tokens", async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-intent-kern-"));
+    let coord: DaemonCoordinator | undefined;
+    try {
+      const stateDirRaw = path.join(rootDir, "state");
+      mkdirSync(stateDirRaw, { recursive: true });
+      const stateDir = realpathSync(stateDirRaw);
+      const repoDir = path.join(rootDir, "repo");
+      initTempGitRepo(repoDir);
+
+      const hubA = "http://127.0.0.1:4391";
+      const hubB = "http://127.0.0.1:4392";
+      const tokenA = "ingest_secret_alpha_12345";
+      const tokenB = "ingest_secret_bravo_67890";
+      const readToken = "read_only_secret_99999";
+
+      const daemonEnv = setupFakeMcodeEnv({
+        rootDir,
+        stateDir,
+        acpConfig: {
+          harnessVersion: "0.9.0",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["medium"],
+              defaultEffort: "medium",
+              enabled: true,
+            },
+          ],
+          turns: [
+            { resultText: "ok", usage: { inputTokens: 1, outputTokens: 1 } },
+          ],
+        },
+      });
+
+      const bootCoordinator = (
+        extraDaemonEnv: Readonly<Record<string, string | undefined>>,
+      ): {
+        readonly storage: StarStorage;
+        readonly coordinator: DaemonCoordinator;
+        readonly app: ReturnType<typeof createDaemonApp>;
+      } => {
+        const storage = new StarStorage({
+          dbPath: path.join(stateDir, "star.db"),
+          stateDir,
+          nodeId: "node-s1-kernel",
+        });
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv: { ...daemonEnv, ...extraDaemonEnv },
+          dbInitMs: 1,
+        });
+        return { storage, coordinator, app: createDaemonApp(coordinator) };
+      };
+
+      const postCreate = async (
+        app: ReturnType<typeof createDaemonApp>,
+        overrides: Readonly<Record<string, unknown>>,
+      ) =>
+        app.request("/v1/sessions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: repoDir,
+            ...overrides,
+          }),
+        });
+
+      // Phase 1: Unconfigured daemon (`effectiveSource = "none"`).
+      let runtime = bootCoordinator({});
+      coord = runtime.coordinator;
+
+      // Clean caller -> accepted as local_only.
+      const cleanCreateRes = await postCreate(runtime.app, {
+        requestId: "req-clean-local",
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(cleanCreateRes.status, 201);
+      const cleanBody = (await cleanCreateRes.json()) as {
+        readonly session: {
+          readonly sessionId: string;
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+        };
+      };
+      assert.equal(cleanBody.session.archiveMode, "local_only");
+      assert.equal(cleanBody.session.archiveHubUrl, undefined);
+
+      // Direct IPC omitting callerArchiveIntent behaves identically to clean caller (`local_only` on `none`).
+      const omittedNoneRes = await postCreate(runtime.app, {});
+      assert.equal(omittedNoneRes.status, 201);
+      const omittedNoneBody = (await omittedNoneRes.json()) as {
+        readonly session: {
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+        };
+      };
+      assert.equal(omittedNoneBody.session.archiveMode, "local_only");
+      assert.equal(omittedNoneBody.session.archiveHubUrl, undefined);
+
+      // Step 0 conflict: reusing exact requestId with altered `localOnly: true` -> 409 IDEMPOTENCY_CONFLICT.
+      const idempMismatch = await postCreate(runtime.app, {
+        requestId: "req-clean-local",
+        localOnly: true,
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(idempMismatch.status, 409);
+      const idempMismatchBody = (await idempMismatch.json()) as {
+        readonly code: string;
+      };
+      assert.equal(idempMismatchBody.code, "IDEMPOTENCY_CONFLICT");
+
+      const baselineSessionCount = runtime.storage.listSessions({
+        allRepos: true,
+        includeClosed: true,
+      }).length;
+
+      // Reject incomplete env pairs, invalid URL, read-only token, and Direction B (`none` vs paired Hub).
+      const conflictCases = [
+        {
+          label: "STAR_HUB_URL without STAR_HUB_INGEST_TOKEN",
+          intent: buildCallerArchiveIntent({ STAR_HUB_URL: hubA }),
+          expectedCode: "INCOMPLETE_HUB_ENV_PAIR",
+        },
+        {
+          label: "STAR_HUB_INGEST_TOKEN without STAR_HUB_URL",
+          intent: buildCallerArchiveIntent({ STAR_HUB_INGEST_TOKEN: tokenA }),
+          expectedCode: "INCOMPLETE_HUB_ENV_PAIR",
+        },
+        {
+          label: "Invalid STAR_HUB_URL with credentials",
+          intent: buildCallerArchiveIntent({
+            STAR_HUB_URL: `https://user:${tokenA}@bad.invalid:9000`,
+          }),
+          expectedCode: "INVALID_HUB_URL",
+        },
+        {
+          label: "Direct IPC invalid hubUrl without precomputed error",
+          intent: {
+            hubUrlPresent: true,
+            hubUrl: "ftp://bad.invalid:9000",
+            ingestTokenPresent: true,
+            ingestTokenFingerprint: "0123456789abcdef",
+            readTokenPresent: false,
+          },
+          expectedCode: "INVALID_HUB_URL",
+        },
+        {
+          label: "STAR_HUB_READ_TOKEN alone when unconfigured",
+          intent: buildCallerArchiveIntent({ STAR_HUB_READ_TOKEN: readToken }),
+          expectedCode: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
+        },
+        {
+          label: "STAR_HUB_URL + STAR_HUB_READ_TOKEN missing ingest token",
+          intent: buildCallerArchiveIntent({
+            STAR_HUB_URL: hubA,
+            STAR_HUB_READ_TOKEN: readToken,
+          }),
+          expectedCode: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
+        },
+        {
+          label: "Direction B: local_only daemon vs paired caller Hub env",
+          intent: buildCallerArchiveIntent({
+            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_TOKEN: tokenA,
+          }),
+          expectedCode: "ARCHIVE_DESTINATION_CONFLICT",
+        },
+        {
+          label: "Invalid STAR_HUB_INGEST_TOKEN with newline",
+          intent: buildCallerArchiveIntent({
+            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_TOKEN: `${tokenA}_nl\ninjected`,
+          }),
+          expectedCode: "INVALID_HUB_INGEST_TOKEN",
+        },
+        {
+          label: "Invalid STAR_HUB_INGEST_TOKEN with control char",
+          intent: buildCallerArchiveIntent({
+            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_TOKEN: `${tokenA}_ctrl\u0007`,
+          }),
+          expectedCode: "INVALID_HUB_INGEST_TOKEN",
+        },
+        {
+          label: "Invalid STAR_HUB_INGEST_TOKEN with non-ByteString char",
+          intent: buildCallerArchiveIntent({
+            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_TOKEN: `${tokenA}_中文`,
+          }),
+          expectedCode: "INVALID_HUB_INGEST_TOKEN",
+        },
+      ] as const;
+
+      for (const tc of conflictCases) {
+        const res = await postCreate(runtime.app, {
+          callerArchiveIntent: tc.intent,
+        });
+        assert.equal(res.status, 409, `${tc.label} should return HTTP 409`);
+        const body = (await res.json()) as {
+          readonly code: string;
+          readonly message: string;
+        };
+        assert.equal(body.code, tc.expectedCode, tc.label);
+        assert.equal(body.message.includes(tokenA), false, tc.label);
+        assert.equal(body.message.includes(tokenB), false, tc.label);
+        assert.equal(body.message.includes(readToken), false, tc.label);
+        if (tc.expectedCode === "HUB_READ_TOKEN_CANNOT_ARCHIVE") {
+          assert.match(body.message, /--hub-url/u);
+          assert.match(body.message, /star-hub/u);
+        }
+        assert.equal(
+          runtime.storage.listSessions({
+            allRepos: true,
+            includeClosed: true,
+          }).length,
+          baselineSessionCount,
+          `${tc.label} must reject before creating session`,
+        );
+      }
+
+      // Unapplied disk edit to config.json -> 409 UNAPPLIED_NODE_CONFIG, while Step 0 requestId replay still succeeds!
+      writeNodeConfigAtomic(stateDir, {
+        schemaVersion: 1,
+        nodeId: "node-s1-kernel",
+        defaultHubUrl: hubA,
+        hubs: {
+          [hubA]: {
+            ingestToken: tokenA,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+      const unappliedRes = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(unappliedRes.status, 409);
+      const unappliedBody = (await unappliedRes.json()) as {
+        readonly code: string;
+      };
+      assert.equal(unappliedBody.code, "UNAPPLIED_NODE_CONFIG");
+
+      // Step 0 replay survives unapplied config change AND caller env conflict!
+      const replayRes = await postCreate(runtime.app, {
+        requestId: "req-clean-local",
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_TOKEN: tokenB,
+        }),
+      });
+      assert.equal(replayRes.status, 200);
+      const replayBody = (await replayRes.json()) as {
+        readonly reused: boolean;
+        readonly session: { readonly sessionId: string };
+      };
+      assert.equal(replayBody.reused, true);
+      assert.equal(replayBody.session.sessionId, cleanBody.session.sessionId);
+
+      // `--local-only` bypasses unapplied config change cleanly.
+      const bypassUnappliedRes = await postCreate(runtime.app, {
+        localOnly: true,
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(bypassUnappliedRes.status, 201);
+
+      await runtime.coordinator.shutdown();
+      coord = undefined;
+
+      // Phase 2: Restart with persisted config targeting hubA/tokenA (`effectiveSource = "persisted"`).
+      runtime = bootCoordinator({});
+      coord = runtime.coordinator;
+
+      // Clean caller -> uses persisted hubA; read-only token alone -> also allowed (`persisted` active);
+      // matching paired caller -> allowed; URL without ingest token -> rejected (no cross-source splice!);
+      // different token fingerprint or different hub -> rejected!
+      const persistedClean = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(persistedClean.status, 201);
+      assert.equal(
+        (
+          (await persistedClean.json()) as {
+            session: { archiveHubUrl?: string };
+          }
+        ).session.archiveHubUrl,
+        hubA,
+      );
+
+      // Direct IPC omitting callerArchiveIntent reuses persisted default hub.
+      const persistedOmitted = await postCreate(runtime.app, {});
+      assert.equal(persistedOmitted.status, 201);
+      assert.equal(
+        (
+          (await persistedOmitted.json()) as {
+            session: { archiveHubUrl?: string };
+          }
+        ).session.archiveHubUrl,
+        hubA,
+      );
+
+      const persistedWithReadOnly = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_READ_TOKEN: readToken,
+        }),
+      });
+      assert.equal(persistedWithReadOnly.status, 201);
+
+      const persistedMatchedEnv = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_URL: `${hubA}/`,
+          STAR_HUB_INGEST_TOKEN: tokenA,
+        }),
+      });
+      assert.equal(persistedMatchedEnv.status, 201);
+
+      const persistedNoTokenSplice = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({ STAR_HUB_URL: hubA }),
+      });
+      assert.equal(persistedNoTokenSplice.status, 409);
+      assert.equal(
+        ((await persistedNoTokenSplice.json()) as { code: string }).code,
+        "INCOMPLETE_HUB_ENV_PAIR",
+      );
+
+      const persistedUrlPlusRead = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_URL: hubA,
+          STAR_HUB_READ_TOKEN: readToken,
+        }),
+      });
+      assert.equal(persistedUrlPlusRead.status, 409);
+      assert.equal(
+        ((await persistedUrlPlusRead.json()) as { code: string }).code,
+        "HUB_READ_TOKEN_CANNOT_ARCHIVE",
+      );
+
+      const persistedTokenMismatch = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_TOKEN: tokenB,
+        }),
+      });
+      assert.equal(persistedTokenMismatch.status, 409);
+      assert.equal(
+        ((await persistedTokenMismatch.json()) as { code: string }).code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+
+      const persistedHubMismatch = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_TOKEN: tokenB,
+        }),
+      });
+      assert.equal(persistedHubMismatch.status, 409);
+      assert.equal(
+        ((await persistedHubMismatch.json()) as { code: string }).code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+
+      // Runtime config.json nodeId conflict -> 409 NODE_CONFIG_CORRUPT (never masked as UNAPPLIED_NODE_CONFIG or INCOMPLETE_HUB_ENV_PAIR).
+      writeNodeConfigAtomic(stateDir, {
+        schemaVersion: 1,
+        nodeId: "node-tampered-runtime",
+        defaultHubUrl: hubA,
+        hubs: {
+          [hubA]: {
+            ingestToken: tokenA,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+      const runtimeNodeConflictClean = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(runtimeNodeConflictClean.status, 409);
+      assert.equal(
+        ((await runtimeNodeConflictClean.json()) as { code: string }).code,
+        "NODE_CONFIG_CORRUPT",
+      );
+      const runtimeNodeConflictHalfEnv = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({ STAR_HUB_URL: hubB }),
+      });
+      assert.equal(runtimeNodeConflictHalfEnv.status, 409);
+      assert.equal(
+        ((await runtimeNodeConflictHalfEnv.json()) as { code: string }).code,
+        "NODE_CONFIG_CORRUPT",
+      );
+
+      // Corrupt config.json -> 409 NODE_CONFIG_CORRUPT on default create/invoke, bypassed by `localOnly: true`.
+      writeFileSync(path.join(stateDir, "config.json"), "{broken json", "utf8");
+      const corruptInvoke = await runtime.app.request("/v1/sessions/invoke", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "hello",
+          callerArchiveIntent: buildCallerArchiveIntent({}),
+        }),
+      });
+      assert.equal(corruptInvoke.status, 409);
+      assert.equal(
+        ((await corruptInvoke.json()) as { code: string }).code,
+        "NODE_CONFIG_CORRUPT",
+      );
+
+      const corruptLocalOnlyInvoke = await runtime.app.request(
+        "/v1/sessions/invoke",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "hello",
+            localOnly: true,
+            callerArchiveIntent: buildCallerArchiveIntent({}),
+          }),
+        },
+      );
+      assert.equal(corruptLocalOnlyInvoke.status, 201);
+      const localInvokeBody = (await corruptLocalOnlyInvoke.json()) as {
+        readonly session: {
+          readonly sessionId: string;
+          readonly archiveMode: string;
+        };
+        readonly turn: { readonly turnId: string };
+      };
+      assert.equal(localInvokeBody.session.archiveMode, "local_only");
+      await waitForTurnTerminal(
+        runtime.app,
+        localInvokeBody.session.sessionId,
+        localInvokeBody.turn.turnId,
+      );
+
+      // Cold-start with valid JSON/schema config.json specifying a conflicting nodeId -> 409 NODE_CONFIG_CORRUPT
+      // (never masked by UNAPPLIED_NODE_CONFIG or single-env INCOMPLETE_HUB_ENV_PAIR).
+      await runtime.coordinator.shutdown();
+      coord = undefined;
+      writeNodeConfigAtomic(stateDir, {
+        schemaVersion: 1,
+        nodeId: "node-tampered-cold-boot",
+        defaultHubUrl: hubA,
+        hubs: {
+          [hubA]: {
+            ingestToken: tokenA,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+      runtime = bootCoordinator({});
+      coord = runtime.coordinator;
+      assert.equal(runtime.coordinator.configState, "corrupt");
+
+      const coldNodeConflictClean = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(coldNodeConflictClean.status, 409);
+      assert.equal(
+        ((await coldNodeConflictClean.json()) as { code: string }).code,
+        "NODE_CONFIG_CORRUPT",
+      );
+      const coldNodeConflictHalfEnv = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({ STAR_HUB_URL: hubA }),
+      });
+      assert.equal(coldNodeConflictHalfEnv.status, 409);
+      assert.equal(
+        ((await coldNodeConflictHalfEnv.json()) as { code: string }).code,
+        "NODE_CONFIG_CORRUPT",
+      );
+      const coldNodeConflictLocalOnly = await postCreate(runtime.app, {
+        localOnly: true,
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(coldNodeConflictLocalOnly.status, 201);
+      assert.equal(
+        (
+          (await coldNodeConflictLocalOnly.json()) as {
+            session: { archiveMode: string };
+          }
+        ).session.archiveMode,
+        "local_only",
+      );
+
+      await runtime.coordinator.shutdown();
+      coord = undefined;
+
+      // Phase 3: Remove config.json and start with `ephemeral_env` (`Direction A`).
+      rmSync(path.join(stateDir, "config.json"));
+      runtime = bootCoordinator({
+        STAR_HUB_URL: hubA,
+        STAR_HUB_INGEST_TOKEN: tokenA,
+      });
+      coord = runtime.coordinator;
+
+      // Direction A: clean caller fails with ARCHIVE_DESTINATION_CONFLICT.
+      const dirAClean = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(dirAClean.status, 409);
+      assert.equal(
+        ((await dirAClean.json()) as { code: string }).code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+
+      // Direction A via direct IPC omitting callerArchiveIntent MUST also reject on both create and invoke,
+      // while explicit `localOnly: true` without callerArchiveIntent still succeeds!
+      const dirAOmittedCreate = await postCreate(runtime.app, {});
+      assert.equal(dirAOmittedCreate.status, 409);
+      assert.equal(
+        ((await dirAOmittedCreate.json()) as { code: string }).code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+      const dirAOmittedInvoke = await runtime.app.request(
+        "/v1/sessions/invoke",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "should-reject-omitted-intent",
+          }),
+        },
+      );
+      assert.equal(dirAOmittedInvoke.status, 409);
+      assert.equal(
+        ((await dirAOmittedInvoke.json()) as { code: string }).code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+      const dirAOmittedLocalOnly = await runtime.app.request(
+        "/v1/sessions/invoke",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "omitted-intent-local-only-ok",
+            localOnly: true,
+          }),
+        },
+      );
+      assert.equal(dirAOmittedLocalOnly.status, 201);
+      const dirAOmittedLocalBody = (await dirAOmittedLocalOnly.json()) as {
+        readonly session: {
+          readonly sessionId: string;
+          readonly archiveMode: string;
+        };
+        readonly turn: { readonly turnId: string };
+      };
+      assert.equal(dirAOmittedLocalBody.session.archiveMode, "local_only");
+      await waitForTurnTerminal(
+        runtime.app,
+        dirAOmittedLocalBody.session.sessionId,
+        dirAOmittedLocalBody.turn.turnId,
+      );
+
+      // Ephemeral same URL + mismatched token -> ARCHIVE_DESTINATION_CONFLICT.
+      const dirATokenMismatch = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_TOKEN: tokenB,
+        }),
+      });
+      assert.equal(dirATokenMismatch.status, 409);
+      assert.equal(
+        ((await dirATokenMismatch.json()) as { code: string }).code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+
+      // Ephemeral matching URL + token -> allowed (201) without creating config.json.
+      const dirAMatch = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_TOKEN: tokenA,
+        }),
+      });
+      assert.equal(dirAMatch.status, 201);
+      assert.equal(
+        ((await dirAMatch.json()) as { session: { archiveHubUrl?: string } })
+          .session.archiveHubUrl,
+        hubA,
+      );
+      // Phase 4: Daemon started with invalid STAR_HUB_INGEST_TOKEN (`\n` / control / non-ByteString):
+      // never stores token in `#ephemeralHubTokens`, reports sanitized archiveConfigError, rejects default create/invoke,
+      // and allows `localOnly: true` bypass.
+      await runtime.coordinator.shutdown();
+      coord = undefined;
+      const badDaemonToken = `${tokenA}_daemon_bad\nline2`;
+      runtime = bootCoordinator({
+        STAR_HUB_URL: hubA,
+        STAR_HUB_INGEST_TOKEN: badDaemonToken,
+      });
+      coord = runtime.coordinator;
+      assert.deepStrictEqual(runtime.coordinator.resolveHubAuth(hubA), {
+        token: null,
+        source: "none",
+      });
+      const badDaemonStatus = runtime.coordinator.getDaemonStatus();
+      assert.equal(badDaemonStatus.config.effectiveSource, "none");
+      assert.ok(badDaemonStatus.config.archiveConfigError !== undefined);
+      assert.equal(
+        badDaemonStatus.config.archiveConfigError.includes(tokenA),
+        false,
+      );
+      const badDaemonReject = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(badDaemonReject.status, 409);
+      const badDaemonRejectBody = (await badDaemonReject.json()) as {
+        readonly code: string;
+        readonly message: string;
+      };
+      assert.equal(badDaemonRejectBody.code, "INVALID_HUB_INGEST_TOKEN");
+      assert.equal(badDaemonRejectBody.message.includes(tokenA), false);
+
+      const badDaemonLocalOnly = await postCreate(runtime.app, {
+        localOnly: true,
+        callerArchiveIntent: buildCallerArchiveIntent({}),
+      });
+      assert.equal(badDaemonLocalOnly.status, 201);
+      assert.equal(
+        (
+          (await badDaemonLocalOnly.json()) as {
+            session: { archiveMode: string };
+          }
+        ).session.archiveMode,
+        "local_only",
+      );
+    } finally {
+      if (coord !== undefined) {
+        await coord.shutdown();
+      }
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  void it("marks 429 rate-limit quota snapshots from local-only turns as local_only_turn and excludes them from outbox and node sync telemetry", async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-quota-kern-"));
+    let coord: DaemonCoordinator | undefined;
+    try {
+      const stateDirRaw = path.join(rootDir, "state");
+      mkdirSync(stateDirRaw, { recursive: true });
+      const stateDir = realpathSync(stateDirRaw);
+      const repoDir = path.join(rootDir, "repo");
+      initTempGitRepo(repoDir);
+
+      const hubA = "http://127.0.0.1:4393";
+      const tokenA = "ingest_secret_quota_a";
+      const canary429 = "CANARY_429_LOCAL_ONLY_LEAK_TOKEN_9876";
+
+      writeNodeConfigAtomic(stateDir, {
+        schemaVersion: 1,
+        nodeId: "node-s1-quota-kern",
+        defaultHubUrl: hubA,
+        hubs: {
+          [hubA]: {
+            ingestToken: tokenA,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+
+      const daemonEnv = setupFakeMcodeEnv({
+        rootDir,
+        stateDir,
+        acpConfig: {
+          harnessVersion: "0.9.0",
+          authenticated: true,
+          quotaWindows: [
+            {
+              scope: "pool",
+              pool: "3p",
+              windowKey: "daily",
+              remainingPercent: 75,
+            },
+          ],
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["medium"],
+              defaultEffort: "medium",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPromptIncludes: "trigger-local-429",
+              failTurn: {
+                rpcCode: 429,
+                message: `429 Too Many Requests: ${canary429}`,
+              },
+            },
+            {
+              matchPromptIncludes: "hub-ok",
+              resultText: "archived fine",
+              usage: { inputTokens: 2, outputTokens: 3 },
+            },
+          ],
+        },
+      });
+
+      const storage = new StarStorage({
+        dbPath: path.join(stateDir, "star.db"),
+        stateDir,
+        nodeId: "node-s1-quota-kern",
+      });
+      coord = new DaemonCoordinator({
+        storage,
+        daemonEnv,
+        dbInitMs: 1,
+      });
+      const app = createDaemonApp(coord);
+
+      // Run node probe first (`node_probe`).
+      const probeRes = await app.request("/v1/quota?refresh=true");
+      assert.equal(probeRes.status, 200);
+
+      // Run local-only invoke hitting 429 rate limit containing canary string.
+      const localRes = await app.request("/v1/sessions/invoke", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "trigger-local-429",
+          localOnly: true,
+          callerArchiveIntent: buildCallerArchiveIntent({}),
+        }),
+      });
+      assert.equal(localRes.status, 201);
+      const localData = (await localRes.json()) as {
+        readonly session: { readonly sessionId: string };
+        readonly turn: { readonly turnId: string };
+      };
+      const localTerm = await waitForTurnTerminal(
+        app,
+        localData.session.sessionId,
+        localData.turn.turnId,
+      );
+      assert.equal(
+        (localTerm.latestTurn as { status: string }).status,
+        "failed",
+      );
+
+      // Run archiveable hub session -> usage ledger must NOT reference the `local_only_turn` snapshot!
+      const hubRes = await app.request("/v1/sessions/invoke", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "hub-ok",
+          callerArchiveIntent: buildCallerArchiveIntent({}),
+        }),
+      });
+      assert.equal(hubRes.status, 201);
+      const hubData = (await hubRes.json()) as {
+        readonly session: { readonly sessionId: string };
+        readonly turn: { readonly turnId: string };
+      };
+      const hubTerm = await waitForTurnTerminal(
+        app,
+        hubData.session.sessionId,
+        hubData.turn.turnId,
+      );
+      assert.equal(
+        (hubTerm.latestTurn as { status: string }).status,
+        "completed",
+      );
+
+      // Local `GET /v1/quota` sees the 429 error locally.
+      const localQuota = await app.request("/v1/quota");
+      assert.equal(localQuota.status, 200);
+      assert.ok(JSON.stringify(await localQuota.json()).includes(canary429));
+
+      // Outbox + `node_probe` snapshots must NEVER contain canary429.
+      const batch = storage.readPendingOutboxBatch({
+        targetHubUrl: hubA,
+        extraQuotaSnapshots: storage.getLatestQuotaSnapshots({
+          originScopes: ["node_probe"],
+        }),
+      });
+      assert.ok(batch !== undefined);
+      assert.equal(JSON.stringify(batch).includes(canary429), false);
+
+      // Also verify via SQLite that `local_only_turn` row exists and outbox has zero mentions of it.
+      const inspectDb = new DatabaseSync(path.join(stateDir, "star.db"), {
+        readOnly: true,
+      });
+      const qRows = inspectDb
+        .prepare(
+          "SELECT origin_scope, rate_limit_error FROM quota_snapshots ORDER BY observed_at ASC",
+        )
+        .all() as { origin_scope: string; rate_limit_error: string | null }[];
+      const outboxText = JSON.stringify(
+        inspectDb.prepare("SELECT payload_json FROM outbox").all(),
+      );
+      inspectDb.close();
+
+      assert.ok(
+        qRows.some(
+          (r) =>
+            r.origin_scope === "local_only_turn" &&
+            (r.rate_limit_error ?? "").includes(canary429),
+        ),
+      );
+      assert.equal(outboxText.includes(canary429), false);
+    } finally {
+      if (coord !== undefined) {
+        await coord.shutdown();
+      }
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  void it("enforces archive-intent conflicts and --local-only parity across CLI, SDK, and IPC without blocking existing sessions or failing on offline/401 Hubs", async (t) => {
+    await withIsolatedTestEnv(
+      t,
+      {
+        fakeConfig: {
+          harnessVersion: "0.9.1",
+          authenticated: true,
+          quotaWindows: [
+            {
+              scope: "pool",
+              pool: "3p",
+              windowKey: "daily",
+              remainingPercent: 90,
+            },
+          ],
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["medium"],
+              defaultEffort: "medium",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPromptIncludes: "follow-up-local",
+              resultText: "continued-local-reply",
+              usage: { inputTokens: 2, outputTokens: 2 },
+            },
+            {
+              resultText: "default-ok",
+              usage: { inputTokens: 1, outputTokens: 2 },
+            },
+          ],
+        },
+      },
+      async (ctx) => {
+        const hubA = "http://127.0.0.1:4395";
+        const hubB = "http://127.0.0.1:4396";
+        const tokenA = "tok_s1_alpha_secret";
+        const tokenB = "tok_s1_bravo_secret";
+        const readTok = "tok_s1_read_secret";
+
+        // Reserve guaranteed closed loopback port & mock 401 server for offline/auth tests.
+        const closedServer = createServer();
+        await new Promise<void>((resolve) =>
+          closedServer.listen(0, "127.0.0.1", resolve),
+        );
+        const closedAddr = closedServer.address();
+        assert.ok(closedAddr !== null && typeof closedAddr !== "string");
+        const offlineHubUrl = `http://127.0.0.1:${String(closedAddr.port)}`;
+        await new Promise<void>((resolve) =>
+          closedServer.close(() => resolve()),
+        );
+
+        const rejecting401Server = createServer((_req, res) => {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              code: "UNAUTHORIZED",
+              message: "bad ingest token",
+            }),
+          );
+        });
+        await new Promise<void>((resolve) =>
+          rejecting401Server.listen(0, "127.0.0.1", resolve),
+        );
+
+        try {
+          const auth401Addr = rejecting401Server.address();
+          assert.ok(auth401Addr !== null && typeof auth401Addr !== "string");
+          const rejecting401Url = `http://127.0.0.1:${String(auth401Addr.port)}`;
+
+          const sdkClean = createStarClient({ cwd: ctx.repoDir, env: ctx.env });
+
+          // 1. Create an existing open session while daemon is clean local-only.
+          const existingCreated = await sdkClean.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            requestId: "req-s1-existing",
+          });
+          const existingTurn = await sdkClean.sendTurnAndWait({
+            sessionId: existingCreated.session.sessionId,
+            prompt: "initial-existing-turn",
+            requestId: "req-s1-existing-turn",
+          });
+          assert.equal(existingTurn.turn.status, "completed");
+
+          // Verify Step 0 idempotency precedence on SDK & CLI when `localOnly` is toggled.
+          await assert.rejects(
+            () =>
+              sdkClean.createSession({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+                requestId: "req-s1-existing",
+                localOnly: true,
+              }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.code === "IDEMPOTENCY_CONFLICT" &&
+              err.status === 409,
+          );
+          const cliToggleRes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--request-id",
+              "req-s1-existing",
+              "--local-only",
+            ],
+          });
+          assert.notEqual(cliToggleRes.exitCode, 0);
+          assert.match(
+            cliToggleRes.stdout + cliToggleRes.stderr,
+            /IDEMPOTENCY_CONFLICT/u,
+          );
+
+          // 2. Reject destination overrides on `sendTurn`, `createSession`, and `invoke`.
+          await assert.rejects(
+            () =>
+              sdkClean.sendTurn({
+                sessionId: existingCreated.session.sessionId,
+                prompt: "nope",
+                localOnly: true,
+              } as unknown as Parameters<typeof sdkClean.sendTurn>[0]),
+            (err: unknown) =>
+              isStarClientError(err) && err.category === "invalid_argument",
+          );
+          await assert.rejects(
+            () =>
+              sdkClean.createSession({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+                archiveHubUrl: hubA,
+              } as unknown as Parameters<typeof sdkClean.createSession>[0]),
+            (err: unknown) =>
+              isStarClientError(err) && err.category === "invalid_argument",
+          );
+
+          const worktreeRoot = path.join(ctx.rootDir, "worktrees");
+          const countWorktreeDirs = () =>
+            existsSync(worktreeRoot)
+              ? readdirSync(worktreeRoot, { recursive: true }).length
+              : 0;
+          const worktreeBeforeConflicts = countWorktreeDirs();
+          const sessionsBeforeConflicts = (
+            await sdkClean.listSessions({ allRepos: true })
+          ).items.length;
+
+          // 3. Conflict matrix across SDK + CLI + existing operations remaining unblocked,
+          // while verifying `localOnly: true` / `--local-only` succeeds for every invalid env case.
+          const invalidLineToken1 = `${tokenA}_bad_nl_1`;
+          const invalidLineToken2 = `${tokenA}_bad_nl_2`;
+          const conflictEnvCases = [
+            {
+              name: "URL only",
+              env: { ...ctx.env, STAR_HUB_URL: hubA },
+              code: "INCOMPLETE_HUB_ENV_PAIR",
+            },
+            {
+              name: "INGEST_TOKEN only",
+              env: { ...ctx.env, STAR_HUB_INGEST_TOKEN: tokenA },
+              code: "INCOMPLETE_HUB_ENV_PAIR",
+            },
+            {
+              name: "READ_TOKEN only",
+              env: { ...ctx.env, STAR_HUB_READ_TOKEN: readTok },
+              code: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
+            },
+            {
+              name: "URL + READ_TOKEN",
+              env: {
+                ...ctx.env,
+                STAR_HUB_URL: hubA,
+                STAR_HUB_READ_TOKEN: readTok,
+              },
+              code: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
+            },
+            {
+              name: "Invalid URL",
+              env: {
+                ...ctx.env,
+                STAR_HUB_URL: `https://admin:${tokenA}@bad.invalid:9090`,
+              },
+              code: "INVALID_HUB_URL",
+            },
+            {
+              name: "Invalid newline INGEST_TOKEN",
+              env: {
+                ...ctx.env,
+                STAR_HUB_URL: hubA,
+                STAR_HUB_INGEST_TOKEN: `${invalidLineToken1}\n${invalidLineToken2}`,
+              },
+              code: "INVALID_HUB_INGEST_TOKEN",
+            },
+            {
+              name: "Invalid control-char INGEST_TOKEN",
+              env: {
+                ...ctx.env,
+                STAR_HUB_URL: hubA,
+                STAR_HUB_INGEST_TOKEN: `${tokenA}\u0007bell`,
+              },
+              code: "INVALID_HUB_INGEST_TOKEN",
+            },
+            {
+              name: "Invalid non-ByteString INGEST_TOKEN",
+              env: {
+                ...ctx.env,
+                STAR_HUB_URL: hubA,
+                STAR_HUB_INGEST_TOKEN: `${tokenA}_中文`,
+              },
+              code: "INVALID_HUB_INGEST_TOKEN",
+            },
+            {
+              name: "Direction B paired caller vs local-only daemon",
+              env: {
+                ...ctx.env,
+                STAR_HUB_URL: hubA,
+                STAR_HUB_INGEST_TOKEN: tokenA,
+              },
+              code: "ARCHIVE_DESTINATION_CONFLICT",
+            },
+          ] as const;
+
+          let expectedSessionsCount = sessionsBeforeConflicts;
+          for (const tc of conflictEnvCases) {
+            const badSdk = createStarClient({ cwd: ctx.repoDir, env: tc.env });
+            await assert.rejects(
+              () =>
+                badSdk.createSession({
+                  harness: "mcode",
+                  model: "acme/shared-model",
+                  workspace: "worktree",
+                }),
+              (err: unknown) =>
+                isStarClientError(err) &&
+                err.category === "config_conflict" &&
+                err.code === tc.code &&
+                !err.message.includes(tokenA) &&
+                !err.message.includes(invalidLineToken1) &&
+                !err.message.includes(invalidLineToken2) &&
+                !err.message.includes(readTok),
+              `SDK create failed cleanly for ${tc.name}`,
+            );
+            await assert.rejects(
+              () =>
+                badSdk.invoke({
+                  harness: "mcode",
+                  model: "acme/shared-model",
+                  workspace: "worktree",
+                  prompt: "should-not-run",
+                }),
+              (err: unknown) =>
+                isStarClientError(err) &&
+                err.category === "config_conflict" &&
+                err.code === tc.code,
+              `SDK invoke failed cleanly for ${tc.name}`,
+            );
+            const cliRes = await runSourceCliCommand({
+              cwd: ctx.repoDir,
+              env: tc.env,
+              args: [
+                "invoke",
+                "--harness",
+                "mcode",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "worktree",
+                "--prompt",
+                "should-not-run",
+              ],
+            });
+            assert.notEqual(cliRes.exitCode, 0, `CLI rejected ${tc.name}`);
+            const combined = cliRes.stdout + cliRes.stderr;
+            assert.ok(combined.includes(tc.code), `${tc.name}: ${combined}`);
+            assert.equal(combined.includes(tokenA), false);
+            assert.equal(combined.includes(invalidLineToken1), false);
+            assert.equal(combined.includes(invalidLineToken2), false);
+            assert.equal(combined.includes(readTok), false);
+
+            assert.equal(countWorktreeDirs(), worktreeBeforeConflicts);
+            assert.equal(
+              (await sdkClean.listSessions({ allRepos: true })).items.length,
+              expectedSessionsCount,
+            );
+
+            // Replay of existing requestId MUST succeed even under conflicting caller env!
+            const replayFromBadEnv = await badSdk.createSession({
+              harness: "mcode",
+              model: "acme/shared-model",
+              workspace: "inherit",
+              requestId: "req-s1-existing",
+            });
+            assert.equal(replayFromBadEnv.reused, true);
+            assert.equal(
+              replayFromBadEnv.session.sessionId,
+              existingCreated.session.sessionId,
+            );
+
+            // Verify `localOnly: true` / `--local-only` succeeds for every invalid env combination.
+            const localBypassSdk = await badSdk.createSession({
+              harness: "mcode",
+              model: "acme/shared-model",
+              workspace: "inherit",
+              localOnly: true,
+            });
+            assert.equal(localBypassSdk.session.archiveMode, "local_only");
+            assert.equal(localBypassSdk.session.archiveHubUrl, undefined);
+
+            const localBypassCli = await runSourceCliCommand({
+              cwd: ctx.repoDir,
+              env: tc.env,
+              args: [
+                "create",
+                "--harness",
+                "mcode",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "--local-only",
+              ],
+            });
+            assert.equal(
+              localBypassCli.exitCode,
+              0,
+              `CLI --local-only failed for ${tc.name}: ${localBypassCli.stderr}`,
+            );
+            const localBypassData = (
+              JSON.parse(localBypassCli.stdout) as {
+                readonly data: {
+                  readonly archiveMode: string;
+                  readonly archiveHubUrl?: string;
+                };
+              }
+            ).data;
+            assert.equal(localBypassData.archiveMode, "local_only");
+            assert.equal(localBypassData.archiveHubUrl, undefined);
+
+            expectedSessionsCount += 2;
+          }
+
+          assert.equal(countWorktreeDirs(), worktreeBeforeConflicts);
+          assert.equal(
+            (await sdkClean.listSessions({ allRepos: true })).items.length,
+            expectedSessionsCount,
+          );
+
+          // 4. Write unapplied config.json on disk -> UNAPPLIED_NODE_CONFIG blocks new default session,
+          // while list/status/send/doctor/daemon-status/gc and `--local-only` continue working!
+          const actualNodeId = (await sdkClean.getDaemonStatus()).nodeId;
+          writeNodeConfigAtomic(realpathSync(ctx.stateDir), {
+            schemaVersion: 1,
+            nodeId: actualNodeId,
+            defaultHubUrl: hubA,
+            hubs: {
+              [hubA]: {
+                ingestToken: tokenA,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+            updatedAt: new Date().toISOString(),
+          });
+
+          const cliUnapplied = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+          });
+          assert.notEqual(cliUnapplied.exitCode, 0);
+          assert.match(
+            cliUnapplied.stdout + cliUnapplied.stderr,
+            /UNAPPLIED_NODE_CONFIG/u,
+          );
+
+          for (const unblockedArgs of [
+            ["list"],
+            ["status", existingCreated.session.sessionId],
+            ["doctor"],
+            ["daemon", "status"],
+            ["gc"],
+            [
+              "send",
+              existingCreated.session.sessionId,
+              "--prompt",
+              "still-works-during-conflict",
+            ],
+          ] as const) {
+            const okRes = await runSourceCliCommand({
+              cwd: ctx.repoDir,
+              env: ctx.env,
+              args: [...unblockedArgs],
+            });
+            assert.equal(
+              okRes.exitCode,
+              0,
+              `Expected ${unblockedArgs.join(" ")} to remain unblocked: ${okRes.stderr}`,
+            );
+          }
+
+          // Corrupt config.json -> NODE_CONFIG_CORRUPT, still bypassed by `--local-only` & repaired by `setup`.
+          writeFileSync(
+            path.join(ctx.stateDir, "config.json"),
+            "{not valid json",
+            "utf8",
+          );
+          const corruptCreateCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+          });
+          assert.notEqual(corruptCreateCli.exitCode, 0);
+          assert.match(
+            corruptCreateCli.stdout + corruptCreateCli.stderr,
+            /NODE_CONFIG_CORRUPT/u,
+          );
+
+          // `--local-only` bypasses corrupt config AND Direction B env conflicts!
+          const localCreateCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: {
+              ...ctx.env,
+              STAR_HUB_URL: hubB,
+              STAR_HUB_INGEST_TOKEN: tokenB,
+            },
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "worktree",
+              "--local-only",
+              "--request-id",
+              "req-cli-local-bypass",
+            ],
+          });
+          assert.equal(
+            localCreateCli.exitCode,
+            0,
+            localCreateCli.stderr || localCreateCli.stdout,
+          );
+          const localCreatedPayload = (
+            JSON.parse(localCreateCli.stdout) as {
+              readonly data: {
+                readonly sessionId: string;
+                readonly archiveMode: string;
+                readonly archiveHubUrl?: string;
+              };
+            }
+          ).data;
+          assert.equal(localCreatedPayload.archiveMode, "local_only");
+          assert.equal(localCreatedPayload.archiveHubUrl, undefined);
+
+          // Subsequent `send` (WITHOUT `--local-only`) succeeds permanently in local_only mode.
+          const localSendCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: [
+              "send",
+              localCreatedPayload.sessionId,
+              "--prompt",
+              "follow-up-local",
+            ],
+          });
+          assert.equal(
+            localSendCli.exitCode,
+            0,
+            localSendCli.stderr || localSendCli.stdout,
+          );
+          assert.match(localSendCli.stdout, /continued-local-reply/u);
+
+          // `--local-only` STILL enforces `INVALID_CWD`.
+          await assert.rejects(
+            () =>
+              sdkClean.createSession({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+                cwd: path.join(ctx.rootDir, "does-not-exist"),
+                localOnly: true,
+              }),
+            (err: unknown) =>
+              isStarClientError(err) && err.code === "INVALID_CWD",
+          );
+
+          // Repair corrupt config via `star setup --hub-url <offline> --apply`:
+          // Effective Hub offline & 401 MUST still accept local execution and enqueue outbox!
+          for (const unreachableUrl of [offlineHubUrl, rejecting401Url]) {
+            const setupRes = await runSourceCliCommand({
+              cwd: ctx.repoDir,
+              env: ctx.env,
+              stdin: `${tokenA}\n`,
+              args: ["setup", "--hub-url", unreachableUrl, "--token-stdin"],
+            });
+            assert.equal(setupRes.exitCode, 0, setupRes.stderr);
+
+            const hubInvoke = await sdkClean.invokeAndWait({
+              harness: "mcode",
+              model: "acme/shared-model",
+              workspace: "inherit",
+              prompt: "resilient-under-unreachable-hub",
+            });
+            assert.equal(hubInvoke.session.archiveMode, "hub");
+            assert.equal(hubInvoke.session.archiveHubUrl, unreachableUrl);
+            assert.equal(hubInvoke.turn.status, "completed");
+
+            // Mismatched token fingerprint for the SAME URL rejects with ARCHIVE_DESTINATION_CONFLICT!
+            const mismatchSdk = createStarClient({
+              cwd: ctx.repoDir,
+              env: {
+                ...ctx.env,
+                STAR_HUB_URL: unreachableUrl,
+                STAR_HUB_INGEST_TOKEN: tokenB,
+              },
+            });
+            await assert.rejects(
+              () =>
+                mismatchSdk.createSession({
+                  harness: "mcode",
+                  model: "acme/shared-model",
+                  workspace: "inherit",
+                }),
+              (err: unknown) =>
+                isStarClientError(err) &&
+                err.code === "ARCHIVE_DESTINATION_CONFLICT",
+            );
+          }
+
+          // Close existing session cleanly, then test Direction A (`ephemeral_env` daemon + clean caller).
+          await sdkClean.closeSession({
+            sessionId: existingCreated.session.sessionId,
+          });
+          await ctx.stopDaemonGracefully();
+          rmSync(path.join(ctx.stateDir, "config.json"), { force: true });
+
+          const ephemEnv = {
+            ...ctx.env,
+            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_TOKEN: tokenA,
+          };
+          const ephemSdk = createStarClient({
+            cwd: ctx.repoDir,
+            env: ephemEnv,
+          });
+          const ephemCreated = await ephemSdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            prompt: "ephem-match-ok",
+          });
+          assert.equal(ephemCreated.session.archiveMode, "hub");
+          assert.equal(ephemCreated.session.archiveHubUrl, hubA);
+          // Ephemeral Hub URL and token must NEVER be persisted into config.json.
+          const diskAfterEphem = readNodeConfig(realpathSync(ctx.stateDir));
+          assert.equal(diskAfterEphem.kind, "ok");
+          if (diskAfterEphem.kind === "ok") {
+            assert.equal(diskAfterEphem.config.defaultHubUrl, null);
+            assert.deepStrictEqual(diskAfterEphem.config.hubs, {});
+          }
+
+          // Direction A: Clean caller (`ctx.env`) against `ephemeral_env` daemon MUST fail with ARCHIVE_DESTINATION_CONFLICT!
+          await assert.rejects(
+            () =>
+              sdkClean.createSession({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+              }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.code === "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          // `--local-only` bypasses Direction A!
+          const dirALocalSdk = await sdkClean.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            localOnly: true,
+          });
+          assert.equal(dirALocalSdk.session.archiveMode, "local_only");
+
+          // Cold-start CLI/SDK node_id_conflict on config.json -> 409 NODE_CONFIG_CORRUPT (even with single-env var), bypassed by --local-only, repaired by setup.
+          const daemonInfo = await sdkClean.getDaemonStatus();
+          assert.notEqual(daemonInfo.nodeId, "node-conflicting-cold-cli");
+          await ctx.stopDaemonGracefully();
+          writeNodeConfigAtomic(realpathSync(ctx.stateDir), {
+            schemaVersion: 1,
+            nodeId: "node-conflicting-cold-cli",
+            defaultHubUrl: hubA,
+            hubs: {
+              [hubA]: {
+                ingestToken: tokenA,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+            updatedAt: new Date().toISOString(),
+          });
+          await assert.rejects(
+            () =>
+              sdkClean.createSession({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+              }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "config_conflict" &&
+              err.code === "NODE_CONFIG_CORRUPT",
+          );
+          const halfEnvConflictSdk = createStarClient({
+            cwd: ctx.repoDir,
+            env: { ...ctx.env, STAR_HUB_URL: hubA },
+          });
+          await assert.rejects(
+            () =>
+              halfEnvConflictSdk.invoke({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+                prompt: "should-report-corrupt-first",
+              }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "config_conflict" &&
+              err.code === "NODE_CONFIG_CORRUPT",
+          );
+          const coldConflictLocalRes = await sdkClean.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            localOnly: true,
+          });
+          assert.equal(coldConflictLocalRes.session.archiveMode, "local_only");
+
+          const repairConflictSetup = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["setup", "--no-hub"],
+          });
+          assert.equal(
+            repairConflictSetup.exitCode,
+            0,
+            repairConflictSetup.stderr,
+          );
+
+          // Close remaining open sessions cleanly so resident ACP workers exit before harness teardown.
+          const openList = await sdkClean.listSessions({ allRepos: true });
+          for (const item of openList.items) {
+            if (item.lifecycle !== "closed") {
+              await sdkClean.closeSession({ sessionId: item.sessionId });
+            }
+          }
+          // Daemon started with invalid STAR_HUB_INGEST_TOKEN -> `doctor` stays leak-free,
+          // default `create` rejects with INVALID_HUB_INGEST_TOKEN, and `invoke --local-only` succeeds.
+          await ctx.stopDaemonGracefully();
+          const badTok1 = `${tokenA}_cli_bad_1`;
+          const badTok2 = `${tokenA}_cli_bad_2`;
+          const badDaemonCliEnv = {
+            ...ctx.env,
+            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_TOKEN: `${badTok1}\n${badTok2}`,
+          };
+          const doctorBadTokenCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: badDaemonCliEnv,
+            args: ["doctor"],
+          });
+          assert.equal(doctorBadTokenCli.exitCode, 0, doctorBadTokenCli.stderr);
+          assert.equal(doctorBadTokenCli.stdout.includes(badTok1), false);
+          assert.equal(doctorBadTokenCli.stdout.includes(badTok2), false);
+
+          const badDaemonCreateCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: badDaemonCliEnv,
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+          });
+          assert.notEqual(badDaemonCreateCli.exitCode, 0);
+          const badDaemonCreateCombined =
+            badDaemonCreateCli.stdout + badDaemonCreateCli.stderr;
+          assert.match(badDaemonCreateCombined, /INVALID_HUB_INGEST_TOKEN/u);
+          assert.equal(badDaemonCreateCombined.includes(badTok1), false);
+          assert.equal(badDaemonCreateCombined.includes(badTok2), false);
+
+          const badDaemonLocalInvokeCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: badDaemonCliEnv,
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--local-only",
+              "--prompt",
+              "bad-daemon-token-local-only-ok",
+            ],
+          });
+          assert.equal(
+            badDaemonLocalInvokeCli.exitCode,
+            0,
+            badDaemonLocalInvokeCli.stderr || badDaemonLocalInvokeCli.stdout,
+          );
+          const badDaemonLocalData = (
+            JSON.parse(badDaemonLocalInvokeCli.stdout) as {
+              readonly data: {
+                readonly sessionId: string;
+                readonly archiveMode: string;
+              };
+            }
+          ).data;
+          assert.equal(badDaemonLocalData.archiveMode, "local_only");
+          await sdkClean.closeSession({
+            sessionId: badDaemonLocalData.sessionId,
+          });
+        } finally {
+          await new Promise<void>((resolve) =>
+            rejecting401Server.close(() => resolve()),
+          );
+        }
+      },
+    );
+  });
+
+  void it("isolates all local-only canary artifacts (prompt, reply, tool, attachment, harness error, and 429 quota_snapshot) from two real temporary Hubs", async (t) => {
+    const canaries = {
+      prompt1: "CANARY_PROMPT_ONE_7f9a",
+      prompt2: "CANARY_PROMPT_TWO_8b1c",
+      reply1: "CANARY_REPLY_SECRET_2d4e",
+      tool: "CANARY_TOOL_PAYLOAD_5f6a",
+      attachment: "CANARY_ATTACHMENT_BYTES_9c0d",
+      harnessErr: "CANARY_HARNESS_ERR_3e7b",
+      quota429: "CANARY_429_QUOTA_ERR_4a2f",
+    } as const;
+
+    const startProxiedBuiltHub = async (label: string) => {
+      const hubRoot = mkdtempSync(path.join(tmpdir(), `star-s1-${label}-`));
+      const dbPath = path.join(hubRoot, "hub.sqlite");
+      const ingestToken = `ingest_${label}_token`;
+      const readToken = `read_${label}_token`;
+      const entry = fileURLToPath(import.meta.resolve("@star/api/server"));
+
+      const child: ChildProcess = spawn(
+        process.execPath,
+        ["--disable-warning=ExperimentalWarning", entry],
+        {
+          env: {
+            ...process.env,
+            PORT: "0",
+            HOST: "127.0.0.1",
+            STAR_HUB_DB_PATH: dbPath,
+            STAR_HUB_INGEST_TOKEN: ingestToken,
+            STAR_HUB_READ_TOKEN: readToken,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let stderr = "";
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      const realHubUrl = await new Promise<string>((resolve, reject) => {
+        const rl = createInterface({ input: child.stdout! });
+        const timer = setTimeout(
+          () => reject(new Error(`Hub ${label} startup timeout: ${stderr}`)),
+          15_000,
+        );
+        child.once("close", (code) => {
+          clearTimeout(timer);
+          rl.close();
+          reject(new Error(`Hub ${label} exited (${String(code)}): ${stderr}`));
+        });
+        rl.on("line", (line) => {
+          const match = /http:\/\/[^\s]+:\d+/u.exec(line);
+          if (match !== null) {
+            clearTimeout(timer);
+            rl.close();
+            resolve(match[0]);
+          }
+        });
+      });
+
+      const recordedIngestBodies: string[] = [];
+      const proxy: Server = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const bodyBuf = Buffer.concat(chunks);
+          if ((req.url ?? "").includes("/ingest")) {
+            recordedIngestBodies.push(bodyBuf.toString("utf8"));
+          }
+          const target = new URL(req.url ?? "/", realHubUrl);
+          const upstream = httpRequest(
+            target,
+            { method: req.method, headers: req.headers },
+            (upRes) => {
+              res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+              upRes.pipe(res);
+            },
+          );
+          upstream.on("error", (err) => {
+            res.writeHead(502);
+            res.end(err.message);
+          });
+          upstream.end(bodyBuf);
+        });
+      });
+      await new Promise<void>((resolve) =>
+        proxy.listen(0, "127.0.0.1", resolve),
+      );
+      const pAddr = proxy.address();
+      assert.ok(pAddr !== null && typeof pAddr !== "string");
+      const proxyUrl = `http://127.0.0.1:${String(pAddr.port)}`;
+
+      const cleanup = async () => {
+        proxy.closeAllConnections?.();
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGTERM");
+          await new Promise<void>((resolve) => {
+            const tExit = setTimeout(() => {
+              child.kill("SIGKILL");
+              resolve();
+            }, 3000);
+            child.once("close", () => {
+              clearTimeout(tExit);
+              resolve();
+            });
+          });
+        }
+        rmSync(hubRoot, { recursive: true, force: true });
+      };
+
+      return {
+        proxyUrl,
+        realHubUrl,
+        dbPath,
+        ingestToken,
+        readToken,
+        recordedIngestBodies,
+        cleanup,
+      };
+    };
+
+    const hubA = await startProxiedBuiltHub("huba");
+    const hubB = await startProxiedBuiltHub("hubb");
+    try {
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_HUB_SYNC_INTERVAL_MS: "100",
+          },
+          fakeConfig: {
+            harnessVersion: "0.9.2",
+            authenticated: true,
+            quotaWindows: [
+              {
+                scope: "pool",
+                pool: "3p",
+                windowKey: "daily",
+                remainingPercent: 84,
+              },
+            ],
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["medium"],
+                defaultEffort: "medium",
+                enabled: true,
+              },
+            ],
+            turns: [
+              {
+                matchPromptIncludes: "archive-to-a",
+                resultText: "LEGITIMATE_HUB_A_REPLY",
+                usage: { inputTokens: 10, outputTokens: 12 },
+              },
+              {
+                matchPromptIncludes: "archive-to-b",
+                resultText: "LEGITIMATE_HUB_B_REPLY",
+                usage: { inputTokens: 15, outputTokens: 18 },
+              },
+              {
+                matchPromptIncludes: canaries.prompt1,
+                updates: [
+                  {
+                    sessionUpdate: "tool_call",
+                    toolCallId: "tc_local_canary",
+                    title: `tool-${canaries.tool}`,
+                    kind: "read",
+                    status: "completed",
+                    rawInput: { arg: canaries.tool },
+                    rawOutput: { output: canaries.tool },
+                  },
+                  {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "att_local_canary",
+                    content: {
+                      type: "resource",
+                      resource: {
+                        uri: "file:///local-canary.txt",
+                        mimeType: "text/plain",
+                        blob: Buffer.from(canaries.attachment, "utf8").toString(
+                          "base64",
+                        ),
+                      },
+                    },
+                  },
+                ],
+                resultText: canaries.reply1,
+                usage: { inputTokens: 20, outputTokens: 25 },
+              },
+              {
+                matchPromptIncludes: canaries.prompt2,
+                failTurn: {
+                  rpcCode: -32000,
+                  message: `Tool error: ${canaries.harnessErr}`,
+                },
+              },
+              {
+                matchPromptIncludes: "trigger-local-429-canary",
+                failTurn: {
+                  rpcCode: 429,
+                  message: `429 Too Many Requests: ${canaries.quota429}`,
+                },
+              },
+            ],
+          },
+        },
+        async (ctx) => {
+          // 1. Setup Hub A & run legitimate archiveable session A.
+          const setupA = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            stdin: `${hubA.ingestToken}\n`,
+            args: ["setup", "--hub-url", hubA.proxyUrl, "--token-stdin"],
+          });
+          assert.equal(setupA.exitCode, 0, setupA.stderr);
+
+          const archiveARes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt",
+              "archive-to-a",
+            ],
+          });
+          assert.equal(archiveARes.exitCode, 0, archiveARes.stderr);
+          const archiveAData = (
+            JSON.parse(archiveARes.stdout) as {
+              readonly data: { readonly sessionId: string };
+            }
+          ).data;
+
+          // 2. Run --local-only session with canary prompt/reply/tool/attachment + follow-up failure canary!
+          const localInvokeRes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "worktree",
+              "--local-only",
+              "--prompt",
+              canaries.prompt1,
+            ],
+          });
+          assert.equal(localInvokeRes.exitCode, 0, localInvokeRes.stderr);
+          const localData = (
+            JSON.parse(localInvokeRes.stdout) as {
+              readonly data: { readonly sessionId: string };
+            }
+          ).data;
+
+          const localSendFailRes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["send", localData.sessionId, "--prompt", canaries.prompt2],
+          });
+          assert.notEqual(localSendFailRes.exitCode, 0);
+
+          // 3. Run second --local-only session triggering 429 quota error canary!
+          const local429Res = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--local-only",
+              "--prompt",
+              "trigger-local-429-canary",
+            ],
+          });
+          assert.notEqual(local429Res.exitCode, 0);
+
+          // Verify local `quota`, `ledger`, `transcript`, and `doctor` all see local data before refresh.
+          const localQuotaBeforeRefresh = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["quota"],
+          });
+          assert.equal(localQuotaBeforeRefresh.exitCode, 0);
+          assert.ok(localQuotaBeforeRefresh.stdout.includes(canaries.quota429));
+
+          const localLedgerCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["ledger", localData.sessionId],
+          });
+          assert.equal(localLedgerCli.exitCode, 0, localLedgerCli.stderr);
+          assert.ok(localLedgerCli.stdout.includes(localData.sessionId));
+
+          // 4. Refresh node probe & inspect local transcript + doctor.
+          const quotaCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["quota", "--refresh"],
+          });
+          assert.equal(quotaCli.exitCode, 0, quotaCli.stderr);
+          const doctorCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["doctor"],
+          });
+          assert.equal(doctorCli.exitCode, 0, doctorCli.stderr);
+          const localTranscriptCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["transcript", localData.sessionId],
+          });
+          assert.equal(localTranscriptCli.exitCode, 0);
+          const transcriptEnvelope = JSON.parse(localTranscriptCli.stdout) as {
+            readonly data: {
+              readonly items: readonly {
+                readonly entryId: string;
+                readonly attachment?: { readonly attachmentId: string };
+              }[];
+            };
+          };
+          const localEntriesText: string[] = [];
+          const attachmentIds: string[] = [];
+          for (const item of transcriptEnvelope.data.items) {
+            const entryRes = await runSourceCliCommand({
+              cwd: ctx.repoDir,
+              env: ctx.env,
+              args: ["entry", item.entryId],
+            });
+            assert.equal(entryRes.exitCode, 0);
+            localEntriesText.push(entryRes.stdout);
+            if (item.attachment !== undefined) {
+              attachmentIds.push(item.attachment.attachmentId);
+            }
+          }
+          const combinedLocalEntries = localEntriesText.join("\n");
+          assert.ok(combinedLocalEntries.includes(canaries.prompt1));
+          assert.ok(combinedLocalEntries.includes(canaries.reply1));
+          assert.ok(combinedLocalEntries.includes(canaries.tool));
+          assert.ok(combinedLocalEntries.includes(canaries.prompt2));
+          assert.ok(
+            (localSendFailRes.stdout + localSendFailRes.stderr).includes(
+              canaries.harnessErr,
+            ),
+          );
+          assert.ok(attachmentIds.length > 0);
+          const attOut = path.join(ctx.rootDir, "local-canary-att.txt");
+          const attRes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["attachment", attachmentIds[0]!, "--out", attOut],
+          });
+          assert.equal(attRes.exitCode, 0, attRes.stderr);
+          assert.equal(readFileSync(attOut, "utf8"), canaries.attachment);
+          const localStatusCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["status", localData.sessionId],
+          });
+          assert.equal(localStatusCli.exitCode, 0);
+          assert.ok(localStatusCli.stdout.includes(canaries.harnessErr));
+
+          // 5. Switch node setup to Hub B & run archiveable session B, then restart daemon!
+          const setupB = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            stdin: `${hubB.ingestToken}\n`,
+            args: ["setup", "--hub-url", hubB.proxyUrl, "--token-stdin"],
+          });
+          assert.equal(setupB.exitCode, 0, setupB.stderr);
+
+          const archiveBRes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt",
+              "archive-to-b",
+            ],
+          });
+          assert.equal(archiveBRes.exitCode, 0, archiveBRes.stderr);
+          const archiveBData = (
+            JSON.parse(archiveBRes.stdout) as {
+              readonly data: { readonly sessionId: string };
+            }
+          ).data;
+
+          await ctx.stopDaemonGracefully();
+          const restartedSdk = createStarClient({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          const restartQuotaCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["quota", "--refresh"],
+          });
+          assert.equal(restartQuotaCli.exitCode, 0, restartQuotaCli.stderr);
+
+          // Wait until both Hub A & Hub B have received their sessions and local outbox is empty.
+          const drainDeadline = Date.now() + 12_000;
+          let synced = false;
+          while (Date.now() < drainDeadline) {
+            const diag = await ctx.readDiagnostics();
+            const resA = await fetch(`${hubA.realHubUrl}/api/v1/sessions`, {
+              headers: { authorization: `Bearer ${hubA.readToken}` },
+            });
+            const resB = await fetch(`${hubB.realHubUrl}/api/v1/sessions`, {
+              headers: { authorization: `Bearer ${hubB.readToken}` },
+            });
+            const bodyA = (await resA.json()) as {
+              readonly items: readonly { readonly sessionId: string }[];
+            };
+            const bodyB = (await resB.json()) as {
+              readonly items: readonly { readonly sessionId: string }[];
+            };
+            if (
+              diag?.outbox.pendingCount === 0 &&
+              bodyA.items.some((s) => s.sessionId === archiveAData.sessionId) &&
+              bodyB.items.some((s) => s.sessionId === archiveBData.sessionId)
+            ) {
+              synced = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          assert.equal(
+            synced,
+            true,
+            "Expected both Hubs to receive archiveable sessions and drain outbox",
+          );
+
+          // 6. Inspect ALL HTTP APIs + HTTP request bodies + SQLite tables on BOTH Hubs -> ZERO canary leakage!
+          const allCanaryStrings: readonly string[] = [
+            ...Object.values(canaries),
+            Buffer.from(canaries.attachment, "utf8").toString("base64"),
+            localData.sessionId,
+          ];
+          for (const hub of [hubA, hubB]) {
+            const apiTexts: string[] = [...hub.recordedIngestBodies];
+            const authHeaders = {
+              authorization: `Bearer ${hub.readToken}`,
+            };
+            for (const route of [
+              "/api/v1/diagnostics",
+              "/api/v1/nodes",
+              "/api/v1/models",
+              "/api/v1/sessions",
+              "/api/v1/export/jsonl",
+            ]) {
+              const r = await fetch(`${hub.realHubUrl}${route}`, {
+                headers: authHeaders,
+              });
+              assert.equal(r.status, 200, route);
+              apiTexts.push(await r.text());
+            }
+
+            const sessionsPayload = JSON.parse(
+              apiTexts[apiTexts.length - 2]!,
+            ) as {
+              readonly items: readonly { readonly sessionId: string }[];
+            };
+            for (const s of sessionsPayload.items) {
+              const detailRes = await fetch(
+                `${hub.realHubUrl}/api/v1/sessions/${encodeURIComponent(s.sessionId)}`,
+                { headers: authHeaders },
+              );
+              assert.equal(detailRes.status, 200);
+              const detailText = await detailRes.text();
+              apiTexts.push(detailText);
+              const detailJson = JSON.parse(detailText) as {
+                readonly turns: readonly { readonly turnId: string }[];
+              };
+              for (const trn of detailJson.turns) {
+                const trnRes = await fetch(
+                  `${hub.realHubUrl}/api/v1/turns/${encodeURIComponent(trn.turnId)}`,
+                  { headers: authHeaders },
+                );
+                assert.equal(trnRes.status, 200);
+                apiTexts.push(await trnRes.text());
+              }
+            }
+
+            // Dump all Hub SQLite tables completely.
+            const hdb = new DatabaseSync(hub.dbPath, { readOnly: true });
+            const tables = hdb
+              .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+              )
+              .all() as { readonly name: string }[];
+            for (const tbl of tables) {
+              apiTexts.push(
+                JSON.stringify(
+                  hdb.prepare(`SELECT * FROM "${tbl.name}"`).all(),
+                ),
+              );
+            }
+            hdb.close();
+
+            const corpus = apiTexts.join("\n");
+            for (const canary of allCanaryStrings) {
+              assert.equal(
+                corpus.includes(canary),
+                false,
+                `Canary '${canary}' leaked to Hub!`,
+              );
+            }
+          }
+
+          // Positive check: Hub A has LEGITIMATE_HUB_A_REPLY + quota windows, Hub B has LEGITIMATE_HUB_B_REPLY + quota windows.
+          const hubAExport = await (
+            await fetch(`${hubA.realHubUrl}/api/v1/export/jsonl`, {
+              headers: { authorization: `Bearer ${hubA.readToken}` },
+            })
+          ).text();
+          const hubBExport = await (
+            await fetch(`${hubB.realHubUrl}/api/v1/export/jsonl`, {
+              headers: { authorization: `Bearer ${hubB.readToken}` },
+            })
+          ).text();
+          assert.ok(hubAExport.includes("LEGITIMATE_HUB_A_REPLY"));
+          assert.equal(hubAExport.includes("LEGITIMATE_HUB_B_REPLY"), false);
+          assert.ok(hubBExport.includes("LEGITIMATE_HUB_B_REPLY"));
+          assert.equal(hubBExport.includes("LEGITIMATE_HUB_A_REPLY"), false);
+
+          const hubBNodes = (await (
+            await fetch(`${hubB.realHubUrl}/api/v1/nodes`, {
+              headers: { authorization: `Bearer ${hubB.readToken}` },
+            })
+          ).json()) as {
+            readonly items: readonly { readonly nodeId: string }[];
+          };
+          const nodeIdB = hubBNodes.items[0]?.nodeId;
+          assert.ok(nodeIdB !== undefined);
+          const hubBNodeDetail = (await (
+            await fetch(
+              `${hubB.realHubUrl}/api/v1/nodes/${encodeURIComponent(nodeIdB)}`,
+              { headers: { authorization: `Bearer ${hubB.readToken}` } },
+            )
+          ).json()) as {
+            readonly quotaSnapshots: readonly { readonly harness: string }[];
+          };
+          assert.ok(hubBNodeDetail.quotaSnapshots.length > 0);
+          assert.equal(
+            JSON.stringify(hubBNodeDetail).includes(canaries.quota429),
+            false,
+          );
+
+          const remainingSessions = await restartedSdk.listSessions({
+            allRepos: true,
+          });
+          for (const item of remainingSessions.items) {
+            if (item.lifecycle !== "closed") {
+              await restartedSdk.closeSession({ sessionId: item.sessionId });
+            }
+          }
+        },
+      );
+    } finally {
+      await hubA.cleanup();
+      await hubB.cleanup();
+    }
+  });
+
+  void it("suspends background outbox sync and preserves hub_sync_state during corrupt-config startup across ephemeral and clean terminals until setup repairs config", async (t) => {
+    const hubToken = "tok_s1_corrupt_resume";
+    let rejectWith503 = false;
+    let ingestBatchCount = 0;
+    const ackedSessionIds = new Set<string>();
+
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
+          ingestBatchCount += 1;
+          if (rejectWith503) {
+            res.writeHead(503, { "content-type": "text/plain" });
+            res.end("temporary maintenance");
+            return;
+          }
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            readonly blobs: readonly { readonly blobHash: string }[];
+            readonly attachments: readonly {
+              readonly attachmentId: string;
+              readonly sha256?: string;
+            }[];
+            readonly sessions: readonly {
+              readonly factHash: string;
+              readonly session: { readonly sessionId: string };
+            }[];
+            readonly turns: readonly {
+              readonly factHash: string;
+              readonly turn: { readonly turnId: string };
+            }[];
+            readonly transcriptEntries: readonly {
+              readonly factHash: string;
+              readonly entry: { readonly entryId: string };
+            }[];
+            readonly toolCalls: readonly {
+              readonly factHash: string;
+              readonly toolCall: { readonly toolCallId: string };
+            }[];
+            readonly milestones: readonly {
+              readonly factHash: string;
+              readonly milestone: { readonly milestoneId: string };
+            }[];
+            readonly usageLedger: readonly {
+              readonly factHash: string;
+              readonly entry: { readonly ledgerId: string };
+            }[];
+            readonly quotaSnapshots: readonly {
+              readonly snapshotId: string;
+            }[];
+          };
+          for (const s of body.sessions) {
+            ackedSessionIds.add(s.session.sessionId);
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              acked: [
+                ...body.blobs.map((b) => ({
+                  factKind: "blob",
+                  factId: b.blobHash,
+                  factHash: b.blobHash,
+                })),
+                ...body.attachments.map((a) => ({
+                  factKind: "attachment",
+                  factId: a.attachmentId,
+                  factHash: a.sha256 ?? a.attachmentId,
+                })),
+                ...body.sessions.map((s) => ({
+                  factKind: "session",
+                  factId: s.session.sessionId,
+                  factHash: s.factHash,
+                })),
+                ...body.turns.map((trn) => ({
+                  factKind: "turn",
+                  factId: trn.turn.turnId,
+                  factHash: trn.factHash,
+                })),
+                ...body.transcriptEntries.map((e) => ({
+                  factKind: "transcript_entry",
+                  factId: e.entry.entryId,
+                  factHash: e.factHash,
+                })),
+                ...body.toolCalls.map((tc) => ({
+                  factKind: "tool_call",
+                  factId: tc.toolCall.toolCallId,
+                  factHash: tc.factHash,
+                })),
+                ...body.milestones.map((m) => ({
+                  factKind: "milestone",
+                  factId: m.milestone.milestoneId,
+                  factHash: m.factHash,
+                })),
+                ...body.usageLedger.map((u) => ({
+                  factKind: "usage_ledger",
+                  factId: u.entry.ledgerId,
+                  factHash: u.factHash,
+                })),
+                ...body.quotaSnapshots.map((q) => ({
+                  factKind: "quota_snapshot",
+                  factId: q.snapshotId,
+                  factHash: q.snapshotId,
+                })),
+              ],
+              unconfirmed: [],
+              conflicts: [],
+            }),
+          );
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    try {
+      const addr = server.address();
+      assert.ok(addr !== null && typeof addr !== "string");
+      const hubUrl = `http://127.0.0.1:${String(addr.port)}`;
+
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_HUB_SYNC_INTERVAL_MS: "50",
+          },
+          fakeConfig: {
+            harnessVersion: "0.9.3",
+            authenticated: true,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["medium"],
+                defaultEffort: "medium",
+                enabled: true,
+              },
+            ],
+            turns: [
+              {
+                resultText: "corrupt-resume-ok",
+                usage: { inputTokens: 2, outputTokens: 2 },
+              },
+            ],
+          },
+        },
+        async (ctx) => {
+          const setupRes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            stdin: `${hubToken}\n`,
+            args: ["setup", "--hub-url", hubUrl, "--token-stdin"],
+          });
+          assert.equal(setupRes.exitCode, 0, setupRes.stderr);
+
+          const sdkClean = createStarClient({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          const first = await sdkClean.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            prompt: "initial-sync-ok",
+          });
+          assert.equal(first.turn.status, "completed");
+
+          const firstSyncDeadline = Date.now() + 5000;
+          while (
+            !ackedSessionIds.has(first.session.sessionId) &&
+            Date.now() < firstSyncDeadline
+          ) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          assert.equal(ackedSessionIds.has(first.session.sessionId), true);
+
+          // Simulate temporary Hub outage so a second session stays pending in outbox,
+          // while hub_sync_state already has a valid prior sync history (auth_state = "ok").
+          rejectWith503 = true;
+          const second = await sdkClean.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            prompt: "queued-before-corrupt-reboot",
+          });
+          assert.equal(second.turn.status, "completed");
+
+          await sdkClean.closeSession({ sessionId: first.session.sessionId });
+          await sdkClean.closeSession({ sessionId: second.session.sessionId });
+          await ctx.stopDaemonGracefully();
+
+          // Hub comes back online, but disk config.json is now corrupt!
+          rejectWith503 = false;
+          ingestBatchCount = 0;
+          const configPath = path.join(
+            realpathSync(ctx.stateDir),
+            "config.json",
+          );
+          writeFileSync(configPath, "{ corrupt on restart", "utf8");
+
+          // Counterexample 3a: Corrupt startup WITH ephemeral STAR_HUB_* env must send ZERO batches.
+          const ephemDaemonSdk = createStarClient({
+            cwd: ctx.repoDir,
+            env: {
+              ...ctx.env,
+              STAR_HUB_URL: hubUrl,
+              STAR_HUB_INGEST_TOKEN: hubToken,
+            },
+          });
+          const started3a = await ephemDaemonSdk.startDaemon();
+          assert.equal(started3a.running, true);
+          assert.equal(started3a.config.configState, "corrupt");
+          await new Promise((r) => setTimeout(r, 250));
+          assert.equal(
+            ingestBatchCount,
+            0,
+            "Corrupt startup with ephemeral env must never upload to Hub",
+          );
+
+          await ctx.stopDaemonGracefully();
+
+          // Counterexample 3b: Corrupt startup WITH clean env must NOT overwrite hub_sync_state to missing_token.
+          const started3b = await sdkClean.startDaemon();
+          assert.equal(started3b.running, true);
+          assert.equal(started3b.config.configState, "corrupt");
+          await new Promise((r) => setTimeout(r, 250));
+          assert.equal(ingestBatchCount, 0);
+
+          const inspectDb = new DatabaseSync(
+            path.join(realpathSync(ctx.stateDir), "star.sqlite"),
+            { readOnly: true },
+          );
+          const syncRow = inspectDb
+            .prepare(
+              "SELECT auth_state, last_sync_at FROM hub_sync_state WHERE target_hub_url = ?",
+            )
+            .get(hubUrl) as
+            | {
+                readonly auth_state: string;
+                readonly last_sync_at: string | null;
+              }
+            | undefined;
+          const pendingRows = inspectDb
+            .prepare("SELECT COUNT(*) AS cnt FROM outbox")
+            .get() as { readonly cnt: number };
+          inspectDb.close();
+
+          assert.ok(syncRow !== undefined);
+          assert.notEqual(syncRow.auth_state, "missing_token");
+          assert.ok(syncRow.last_sync_at !== null);
+          assert.ok(pendingRows.cnt > 0);
+
+          // Repair via `star setup --hub-url ... --token-stdin` -> hot-applies to running daemon, wakes OutboxSyncer, and drains backlog!
+          const repairRes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            stdin: `${hubToken}\n`,
+            args: ["setup", "--hub-url", hubUrl, "--token-stdin"],
+          });
+          assert.equal(repairRes.exitCode, 0, repairRes.stderr);
+          assert.equal(
+            (
+              JSON.parse(repairRes.stdout) as {
+                readonly data: { readonly appliedToDaemon: boolean };
+              }
+            ).data.appliedToDaemon,
+            true,
+          );
+
+          const resumeDeadline = Date.now() + 5000;
+          while (
+            !ackedSessionIds.has(second.session.sessionId) &&
+            Date.now() < resumeDeadline
+          ) {
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          assert.equal(
+            ackedSessionIds.has(second.session.sessionId),
+            true,
+            "Expected repaired config + applyPersistedConfig to wake OutboxSyncer and flush pending session",
+          );
+        },
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

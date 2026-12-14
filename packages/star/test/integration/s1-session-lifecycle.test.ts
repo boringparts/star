@@ -1879,7 +1879,11 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         // Restart daemon with valid STAR_HUB_URL -> models shows hub; old local_only session & follow-up send stay local_only; new create & invoke fix hub + archiveHubUrl!
         await ctx.stopDaemonGracefully();
         const hubOneUrl = "http://127.0.0.1:4100";
-        const hubOneEnv = { ...ctx.env, STAR_HUB_URL: `${hubOneUrl}/` };
+        const hubOneEnv = {
+          ...ctx.env,
+          STAR_HUB_URL: `${hubOneUrl}/`,
+          STAR_HUB_INGEST_TOKEN: "tok-hub-one",
+        };
 
         const modelsHubJson = await runSourceCliCommand({
           args: ["models", "--json"],

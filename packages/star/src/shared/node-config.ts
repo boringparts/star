@@ -31,13 +31,24 @@ import {
 import { z } from "zod";
 
 import {
+  isValidIngestToken,
+  MAX_INGEST_TOKEN_LENGTH,
   normalizeHubUrl,
   resolveArchiveConfig,
+  validateIngestToken,
+  type IngestTokenValidationResult,
   type NormalizeHubUrlResult,
 } from "./env.ts";
 import { canonicalizePath } from "./paths.ts";
 
-export { normalizeHubUrl, type NormalizeHubUrlResult };
+export {
+  isValidIngestToken,
+  MAX_INGEST_TOKEN_LENGTH,
+  normalizeHubUrl,
+  validateIngestToken,
+  type IngestTokenValidationResult,
+  type NormalizeHubUrlResult,
+};
 
 export const nodeIdentityAnchorSchema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -45,44 +56,6 @@ export const nodeIdentityAnchorSchema = z.strictObject({
   initializedAt: z.string().min(1),
 });
 export type NodeIdentityAnchor = z.output<typeof nodeIdentityAnchorSchema>;
-
-const TOKEN_INVALID_CHAR_RE = /[\s\p{Cc}]/u;
-
-export function isValidIngestToken(token: string): boolean {
-  return token.length > 0 && !TOKEN_INVALID_CHAR_RE.test(token);
-}
-
-export type IngestTokenValidationResult =
-  | { readonly ok: true; readonly token: string }
-  | {
-      readonly ok: false;
-      readonly code: "INVALID_INGEST_TOKEN";
-      readonly message: string;
-    };
-
-/**
- * Validates an ingest token without echoing raw token content or fragments.
- */
-export function validateIngestToken(
-  token: string,
-): IngestTokenValidationResult {
-  if (token.length === 0) {
-    return {
-      ok: false,
-      code: "INVALID_INGEST_TOKEN",
-      message: "Ingest token must not be empty.",
-    };
-  }
-  if (TOKEN_INVALID_CHAR_RE.test(token)) {
-    return {
-      ok: false,
-      code: "INVALID_INGEST_TOKEN",
-      message:
-        "Ingest token must be a single non-empty token without whitespace, newlines, or control characters.",
-    };
-  }
-  return { ok: true, token };
-}
 
 /**
  * Extracts and validates an ingest token from stdin input, stripping at most one

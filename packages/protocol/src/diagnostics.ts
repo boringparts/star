@@ -65,13 +65,68 @@ export const daemonConfigSummarySchema = z.object({
 });
 export type DaemonConfigSummary = z.output<typeof daemonConfigSummarySchema>;
 
+export const daemonStopBlockerReasonSchema = z.enum([
+  "running_turn",
+  "stopping_turn",
+  "current_daemon_unknown_turn",
+  "legacy_unknown_may_affect",
+  "legacy_unknown_impact_unclear",
+]);
+export type DaemonStopBlockerReason = z.output<
+  typeof daemonStopBlockerReasonSchema
+>;
+
 export const daemonStopBlockerSchema = z.object({
   sessionId: sessionIdSchema,
   turnId: turnIdSchema,
   status: turnStatusSchema,
   ownerDaemonInstanceId: z.string().min(1).optional(),
+  reason: daemonStopBlockerReasonSchema.optional(),
+  detail: z.string().min(1).optional(),
+  workerPid: z.number().int().positive().optional(),
+  workerPgid: z.number().int().positive().optional(),
 });
 export type DaemonStopBlocker = z.output<typeof daemonStopBlockerSchema>;
+
+export const ignoredLegacyUnknownTurnSchema = z.object({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema,
+  status: z.literal("unknown"),
+  ownerDaemonInstanceId: z.string().min(1),
+  workerPid: z.number().int().positive(),
+  workerPgid: z.number().int().positive().optional(),
+});
+export type IgnoredLegacyUnknownTurn = z.output<
+  typeof ignoredLegacyUnknownTurnSchema
+>;
+
+export const daemonStopHttpResponseSchema = z.strictObject({
+  stopping: z.literal(true),
+  pid: z.number().int().positive(),
+  daemonInstanceId: z.string().min(1),
+  nodeId: nodeIdSchema,
+  ignoredLegacyUnknownTurnIds: z.array(turnIdSchema),
+  ignoredLegacyUnknownTurns: z.array(ignoredLegacyUnknownTurnSchema),
+});
+export type DaemonStopHttpResponse = z.output<
+  typeof daemonStopHttpResponseSchema
+>;
+
+export const daemonStopResultSchema = z.object({
+  stopped: z.literal(true),
+  alreadyStopped: z.boolean(),
+  pid: z.number().int().positive().optional(),
+  daemonInstanceId: z.string().min(1).optional(),
+  nodeId: nodeIdSchema.optional(),
+  stateDir: z.string().min(1),
+  stateDirRealpath: z.string().min(1),
+  stateDirRealpathHash: z.string().min(16),
+  ipcEndpoint: z.string().min(1),
+  ownerSocketPath: z.string().min(1),
+  ignoredLegacyUnknownTurnIds: z.array(turnIdSchema),
+  ignoredLegacyUnknownTurns: z.array(ignoredLegacyUnknownTurnSchema),
+});
+export type DaemonStopResult = z.output<typeof daemonStopResultSchema>;
 
 export const daemonRuntimeSummarySchema = z.object({
   startedAt: isoTimestampSchema,

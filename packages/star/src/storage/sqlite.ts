@@ -3438,10 +3438,7 @@ export class StarStorage {
     snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">,
     options?: {
       readonly targetHubUrl?: string;
-      readonly originScope?:
-        | "node_probe"
-        | "archiveable_turn"
-        | "local_only_turn";
+      readonly originScope?: QuotaSnapshotOriginScope;
     },
   ): QuotaSnapshot {
     const originScope = options?.originScope ?? "node_probe";
@@ -3468,8 +3465,11 @@ export class StarStorage {
         nodeId: this.#nodeId,
         ...snapshot,
       };
+      // `local_only_turn` snapshots stay strictly local (e.g. turn-triggered 429s never leak to a Hub).
       const canonicalTargetHubUrl =
-        options?.targetHubUrl !== undefined && options.targetHubUrl.length > 0
+        originScope !== "local_only_turn" &&
+        options?.targetHubUrl !== undefined &&
+        options.targetHubUrl.length > 0
           ? canonicalizeOptionalHubUrl(options.targetHubUrl)
           : undefined;
       if (
@@ -5842,21 +5842,33 @@ export class StarStorage {
 
   #collectQuotaProjectionByHarness(options?: {
     readonly harness?: string;
-    readonly excludeLocalOnlyTurns?: boolean;
+    readonly originScopes?: readonly QuotaSnapshotOriginScope[];
   }): {
     readonly newestByHarness: Map<string, QuotaSnapshot>;
     readonly validByHarness: Map<string, QuotaSnapshot>;
     readonly rateLimitByHarness: Map<string, QuotaSnapshot>;
     readonly authErrByHarness: Map<string, QuotaSnapshot>;
   } {
+    const originScopes = options?.originScopes;
+    if (originScopes !== undefined && originScopes.length === 0) {
+      return {
+        newestByHarness: new Map(),
+        validByHarness: new Map(),
+        rateLimitByHarness: new Map(),
+        authErrByHarness: new Map(),
+      };
+    }
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
     if (options?.harness !== undefined) {
       clauses.push("harness = ?");
       params.push(options.harness);
     }
-    if (options?.excludeLocalOnlyTurns === true) {
-      clauses.push("origin_scope != 'local_only_turn'");
+    if (originScopes !== undefined) {
+      clauses.push(
+        `origin_scope IN (${originScopes.map(() => "?").join(", ")})`,
+      );
+      params.push(...originScopes);
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const snapshotRows = this.#db
@@ -5913,13 +5925,21 @@ export class StarStorage {
     };
   }
 
-  getLatestQuotaSnapshotForHarness(harness: string): QuotaSnapshot | undefined {
-    return this.getLatestQuotaSnapshots({ harness })[0];
+  getLatestQuotaSnapshotForHarness(
+    harness: string,
+    options?: { readonly originScopes?: readonly QuotaSnapshotOriginScope[] },
+  ): QuotaSnapshot | undefined {
+    return this.getLatestQuotaSnapshots({
+      harness,
+      ...(options?.originScopes !== undefined
+        ? { originScopes: options.originScopes }
+        : {}),
+    })[0];
   }
 
   getLatestQuotaSnapshots(options?: {
     readonly harness?: string;
-    readonly excludeLocalOnlyTurns?: boolean;
+    readonly originScopes?: readonly QuotaSnapshotOriginScope[];
   }): readonly QuotaSnapshot[] {
     const {
       newestByHarness,

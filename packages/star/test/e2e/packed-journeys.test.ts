@@ -265,6 +265,8 @@ void test(
   type CloseSessionResponse,
   type CreateSessionResult,
   type DaemonStatusResult,
+  type DaemonStopBlockerReason,
+  type DaemonStopResult,
   type DispatchAndWaitCallOptions,
   type DoctorInput,
   type DoctorResponse,
@@ -276,6 +278,7 @@ void test(
   type GetAttachmentFileResult,
   type GetQuotaInput,
   type HarnessQuotaState,
+  type IgnoredLegacyUnknownTurn,
   type InterruptResponse,
   type InvokeAndWaitInput,
   type InvokeAndWaitResult,
@@ -319,6 +322,18 @@ async function exerciseTypes(): Promise<void> {
     signal: controller.signal,
   });
   void startedDaemon.nodeId;
+  const restartedDaemon: DaemonStatusResult = await client.restartDaemon({
+    signal: controller.signal,
+  });
+  void restartedDaemon.pid;
+  const stopOutcome: DaemonStopResult = await rootClient.stopDaemon({
+    signal: controller.signal,
+  });
+  const blockerReason: DaemonStopBlockerReason = "running_turn";
+  const ignoredLegacy: readonly IgnoredLegacyUnknownTurn[] =
+    stopOutcome.ignoredLegacyUnknownTurns;
+  void blockerReason;
+  void ignoredLegacy;
   const setupInput: NodeSetupInput = {
     hubUrl: "http://127.0.0.1:4310",
     ingestToken: "tok_typecheck",
@@ -526,14 +541,26 @@ void client.listSessions({ allRepos: true, limit: "10" });
 void client.gc({ idleMs: "0" });
 // @ts-expect-error sendTurn forbids overriding target model or harness
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
+// @ts-expect-error sendTurn forbids overriding localOnly on an existing session
+void client.sendTurn({ sessionId: "ses_1", prompt: "hi", localOnly: true });
+// @ts-expect-error sendTurn forbids overriding archiveMode on an existing session
+void client.sendTurn({ sessionId: "ses_1", prompt: "hi", archiveMode: "local_only" });
 // @ts-expect-error createSession requires valid workspace mode
 void client.createSession({ harness: "mcode", model: "m", workspace: "invalid" });
+// @ts-expect-error createSession forbids arbitrary Hub destination override
+void client.createSession({ harness: "mcode", model: "m", workspace: "inherit", archiveHubUrl: "http://127.0.0.1:4310" });
+// @ts-expect-error invoke forbids arbitrary Hub destination override
+void client.invoke({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", archiveHubUrl: "http://127.0.0.1:4310" });
 // @ts-expect-error subscribeMilestones requires sessionId, turnId, or id
 void client.subscribeMilestones({});
 // @ts-expect-error waitForTurns rejects unknown mode
 void client.waitForTurns({ ids: ["ses_1"], mode: "some" });
 // @ts-expect-error sendTurnAndWait forbids overriding target model or harness
 void client.sendTurnAndWait({ sessionId: "ses_1", prompt: "hi", model: "other" });
+// Positive compile-time checks for localOnly option without leaking internal types:
+void client.createSession({ harness: "mcode", model: "m", workspace: "inherit", localOnly: true });
+void client.invoke({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", localOnly: true });
+void client.invokeAndWait({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", localOnly: true });
 `,
         "utf8",
       );
@@ -1068,7 +1095,52 @@ const hotCliNoHub = JSON.parse(
 assert.equal(hotCliNoHub.data.appliedToDaemon, true);
 assert.equal(hotCliNoHub.data.archiveMode, "local_only");
 
-process.stdout.write(JSON.stringify({ daemonPid: diagRes.data.diagnostics.pid }) + "\\n");
+// E. Packed stopDaemon / restartDaemon SDK & star daemon stop / restart CLI parity.
+const stoppedUntouched = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["daemon", "stop", "--json"],
+    {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        STAR_STATE_DIR: process.env.UNTOUCHED_STATE_DIR,
+        STAR_SOCKET_PATH: process.env.UNTOUCHED_SOCKET_PATH,
+      },
+    },
+  ),
+);
+assert.equal(stoppedUntouched.kind, "data");
+assert.equal(stoppedUntouched.variant, "alreadyStopped");
+assert.equal(stoppedUntouched.data.alreadyStopped, true);
+assert.equal(existsSync(process.env.UNTOUCHED_STATE_DIR), false);
+
+const restartedViaSdk = await sdk.restartDaemon();
+assert.equal(restartedViaSdk.running, true);
+assert.notEqual(restartedViaSdk.pid, diagRes.data.diagnostics.pid);
+
+const stoppedViaCli = JSON.parse(
+  execFileSync(packedBin, ["daemon", "stop", "--json"], {
+    cwd: repoDir,
+    encoding: "utf8",
+  }),
+);
+assert.equal(stoppedViaCli.kind, "data");
+assert.equal(stoppedViaCli.variant, "stopped");
+assert.equal(stoppedViaCli.data.stopped, true);
+assert.equal(stoppedViaCli.data.alreadyStopped, false);
+
+const restartedViaCli = JSON.parse(
+  execFileSync(packedBin, ["daemon", "restart", "--json"], {
+    cwd: repoDir,
+    encoding: "utf8",
+  }),
+);
+assert.equal(restartedViaCli.kind, "data");
+assert.equal(restartedViaCli.variant, "running");
+
+process.stdout.write(JSON.stringify({ daemonPid: restartedViaCli.data.pid }) + "\\n");
 `,
           "utf8",
         );

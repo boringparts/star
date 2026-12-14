@@ -19,6 +19,7 @@ import { describe, it } from "node:test";
 import { createStarClient, isStarClientError } from "@star/star";
 import { createStarClient as createStarClientFromSubpath } from "@star/star/client";
 
+import { buildCallerArchiveIntent } from "../../src/shared/env.ts";
 import {
   runSourceCliCommand,
   withIsolatedTestEnv,
@@ -462,6 +463,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
         const changedHubEnv = {
           ...envCtx.env,
           STAR_HUB_URL: "http://127.0.0.1:49999",
+          STAR_HUB_INGEST_TOKEN: "tok-hub-change",
         };
         const sdkAfterHubChange = createStarClientFromSubpath({
           env: changedHubEnv,
@@ -677,6 +679,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
               cwd: envCtx.repoDir,
               prompt: "disconnect-once",
               requestId: "req-pre-response-drop",
+              callerArchiveIntent: buildCallerArchiveIntent(changedHubEnv),
             }),
           );
           req.end(() => {
@@ -1204,7 +1207,12 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
       // 2. Concurrent Promise.all sendTurn, failResume -> CONTEXT_UNRECOVERABLE, and hub->invalid-hub replay.
       await withIsolatedTestEnv(
         t,
-        { extraEnv: { STAR_HUB_URL: "http://127.0.0.1:4310" } },
+        {
+          extraEnv: {
+            STAR_HUB_URL: "http://127.0.0.1:4310",
+            STAR_HUB_INGEST_TOKEN: "tok-s3-hub",
+          },
+        },
         async (envCtx) => {
           const sessionsFile = path.join(envCtx.rootDir, "sessions-s3.json");
           const turnExecLogPath = path.join(envCtx.rootDir, "exec-s3.jsonl");

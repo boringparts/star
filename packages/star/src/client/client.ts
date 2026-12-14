@@ -51,9 +51,13 @@ import {
   DaemonRpcError,
   ensureDaemonClient,
   fetchConnectedDaemonStatus,
+  isDaemonShuttingDownAfterTransportError,
   probeDaemonStatus,
+  restartDaemonRpc,
+  stopRunningDaemon,
 } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
+import { buildCallerArchiveIntent } from "../shared/env.ts";
 import {
   buildDoctorConfigReport,
   fingerprintToken,
@@ -78,6 +82,7 @@ import type {
   CreateSessionInput,
   CreateSessionResult,
   DaemonStatusResult,
+  DaemonStopResult,
   DispatchAndWaitCallOptions,
   DoctorHarnessesSummary,
   DoctorInput,
@@ -269,6 +274,39 @@ function validateNonEmptyPrompt(prompt: string): string {
   return prompt;
 }
 
+function validateArchiveDispatchOptions(
+  input: Readonly<Record<string, unknown>>,
+  allowLocalOnly: boolean,
+): void {
+  if (
+    input.archiveMode !== undefined ||
+    input.archiveHubUrl !== undefined ||
+    input.hubUrl !== undefined ||
+    (!allowLocalOnly && input.localOnly !== undefined)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "ARCHIVE_OVERRIDE_FORBIDDEN",
+      message: allowLocalOnly
+        ? "Per-session Hub URL overrides (archiveMode, archiveHubUrl, hubUrl) are not supported. Use node setup, matching STAR_HUB_* variables, or `localOnly: true`."
+        : "Cannot change archiveMode, archiveHubUrl, or localOnly on an existing session.",
+      retryable: false,
+    });
+  }
+  if (
+    allowLocalOnly &&
+    input.localOnly !== undefined &&
+    typeof input.localOnly !== "boolean"
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "'localOnly' must be a boolean when provided.",
+      retryable: false,
+    });
+  }
+}
+
 function validateDispatchTargetInput(input: {
   readonly harness: string;
   readonly model: string;
@@ -402,6 +440,9 @@ function extractDaemonErrorDetails(
     turnId,
     reason,
     attachment,
+    blockingTurns,
+    ignoredLegacyUnknownTurnIds,
+    ignoredLegacyUnknownTurns,
   } = daemonErr;
   const rawDetails: Record<string, unknown> = {
     ...(existingSessionId !== undefined ? { existingSessionId } : {}),
@@ -410,6 +451,13 @@ function extractDaemonErrorDetails(
     ...(turnId !== undefined ? { turnId } : {}),
     ...(reason !== undefined ? { reason } : {}),
     ...(attachment !== undefined ? { attachment } : {}),
+    ...(blockingTurns !== undefined ? { blockingTurns } : {}),
+    ...(ignoredLegacyUnknownTurnIds !== undefined
+      ? { ignoredLegacyUnknownTurnIds }
+      : {}),
+    ...(ignoredLegacyUnknownTurns !== undefined
+      ? { ignoredLegacyUnknownTurns }
+      : {}),
   };
   return Object.keys(rawDetails).length > 0 ? rawDetails : undefined;
 }
@@ -500,6 +548,7 @@ async function readHttpError(
     if (
       (response.status === 422 || response.status === 409) &&
       (code === "INVALID_HUB_URL" ||
+        code === "INVALID_HUB_INGEST_TOKEN" ||
         code === "NODE_CONFIG_CORRUPT" ||
         code === "NODE_CONFIG_MISSING" ||
         code === "UNAPPLIED_NODE_CONFIG" ||
@@ -528,6 +577,16 @@ async function readHttpError(
         status: response.status,
         message,
         retryable: false,
+        ...(details !== undefined ? { details } : {}),
+      });
+    }
+    if (response.status === 503) {
+      return new StarClientError({
+        category: "state_conflict",
+        code,
+        status: response.status,
+        message,
+        retryable: code === "DAEMON_SHUTTING_DOWN",
         ...(details !== undefined ? { details } : {}),
       });
     }
@@ -952,30 +1011,69 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     assertNotManagedCaller(effectiveEnv);
     assertNotAborted(signal);
     try {
-      const connection = await ensureDaemonClient({
+      return await ensureDaemonClient({
         env: effectiveEnv,
         ...(signal !== undefined ? { signal } : {}),
       });
-      return connection.client;
     } catch (error) {
       throw mapDaemonConnectError(error, signal);
     }
   };
 
-  const fetchRaw = async (
+  const reclassifyIfShuttingDown = async (options: {
+    readonly error: unknown;
+    readonly expectedDaemonInstanceId: string;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<never> => {
+    if (
+      await isDaemonShuttingDownAfterTransportError({
+        env: resolveEffectiveEnv(),
+        expectedDaemonInstanceId: options.expectedDaemonInstanceId,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      })
+    ) {
+      throw new StarClientError({
+        category: "state_conflict",
+        code: "DAEMON_SHUTTING_DOWN",
+        status: 503,
+        message: "Daemon is shutting down and not accepting new work.",
+        cause: options.error,
+        retryable: true,
+      });
+    }
+    if (isStarClientError(options.error)) {
+      throw options.error;
+    }
+    throw new StarClientError({
+      category: "transport_failed",
+      code: "DAEMON_TRANSPORT_FAILED",
+      message: `Local daemon IPC request failed: ${options.error instanceof Error ? options.error.message : String(options.error)}`,
+      cause: options.error,
+      retryable: true,
+    });
+  };
+
+  const fetchRawWithContext = async (
     signals: AbortSignal | RpcTransportSignals | undefined,
     fn: (
-      daemon: Awaited<ReturnType<typeof connect>>,
+      daemon: Awaited<ReturnType<typeof connect>>["client"],
       requestSignal: AbortSignal | undefined,
     ) => Promise<Response>,
-  ): Promise<Response> => {
+  ): Promise<{
+    readonly response: Response;
+    readonly daemonInstanceId: string;
+  }> => {
     const { connectSignal, requestSignal } = resolveRpcSignals(signals);
-    const daemon = await connect(connectSignal);
+    const connection = await connect(connectSignal);
     // Re-check signals after connection setup so a pre-POST abort never sends mutating requests.
     assertNotAborted(connectSignal);
     assertNotAborted(requestSignal);
     try {
-      return await fn(daemon, requestSignal);
+      const response = await fn(connection.client, requestSignal);
+      return {
+        response,
+        daemonInstanceId: connection.health.daemonInstanceId,
+      };
     } catch (error) {
       if (isStarClientError(error)) {
         throw error;
@@ -983,33 +1081,59 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       if (isAbortError(error, requestSignal)) {
         throw createAbortedError(requestSignal?.reason ?? error);
       }
-      throw new StarClientError({
-        category: "transport_failed",
-        code: "DAEMON_TRANSPORT_FAILED",
-        message: `Local daemon IPC request failed: ${error instanceof Error ? error.message : String(error)}`,
-        cause: error,
-        retryable: true,
+      return await reclassifyIfShuttingDown({
+        error,
+        expectedDaemonInstanceId: connection.health.daemonInstanceId,
+        signal: requestSignal,
       });
     }
+  };
+
+  const fetchRaw = async (
+    signals: AbortSignal | RpcTransportSignals | undefined,
+    fn: (
+      daemon: Awaited<ReturnType<typeof connect>>["client"],
+      requestSignal: AbortSignal | undefined,
+    ) => Promise<Response>,
+  ): Promise<Response> => {
+    const { response } = await fetchRawWithContext(signals, fn);
+    return response;
   };
 
   const withRpcTransport = async <T>(
     signals: AbortSignal | RpcTransportSignals | undefined,
     fn: (
-      daemon: Awaited<ReturnType<typeof connect>>,
+      daemon: Awaited<ReturnType<typeof connect>>["client"],
       requestSignal: AbortSignal | undefined,
     ) => Promise<Response>,
     schema: z.ZodType<T>,
     allowedStatuses: readonly number[] = [200],
   ): Promise<T> => {
     const { requestSignal } = resolveRpcSignals(signals);
-    const response = await fetchRaw(signals, fn);
-    return await parseJsonContractResponse(
-      response,
-      schema,
-      requestSignal,
-      allowedStatuses,
+    const { response, daemonInstanceId } = await fetchRawWithContext(
+      signals,
+      fn,
     );
+    try {
+      return await parseJsonContractResponse(
+        response,
+        schema,
+        requestSignal,
+        allowedStatuses,
+      );
+    } catch (error) {
+      if (
+        isStarClientError(error) &&
+        error.code === "DAEMON_TRANSPORT_FAILED"
+      ) {
+        return await reclassifyIfShuttingDown({
+          error,
+          expectedDaemonInstanceId: daemonInstanceId,
+          signal: requestSignal,
+        });
+      }
+      throw error;
+    }
   };
 
   const getSessionStatus = async (
@@ -1168,6 +1292,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         retryable: false,
       });
     }
+    validateArchiveDispatchOptions(rawExtra, false);
     validateUrlSafeIdentifier(input.sessionId, "Session ID");
     const prompt = validateNonEmptyPrompt(input.prompt);
     const requestId = validateOptionalRequestId(input.requestId);
@@ -1201,7 +1326,8 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     input: InvokeInput,
     callOptions?: InternalRpcCallOptions,
   ): Promise<InvokeResult> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
+    const effectiveEnv = resolveEffectiveEnv();
+    assertNotManagedCaller(effectiveEnv);
     const signals: RpcTransportSignals = {
       connectSignal: callOptions?.connectSignal ?? callOptions?.signal,
       requestSignal: callOptions?.requestSignal ?? callOptions?.signal,
@@ -1209,6 +1335,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     assertNotAborted(signals.connectSignal);
     assertNotAborted(signals.requestSignal);
     validateDispatchTargetInput(input);
+    validateArchiveDispatchOptions(input, true);
     const prompt = validateNonEmptyPrompt(input.prompt);
     const requestId = validateOptionalRequestId(input.requestId);
     const resolvedCwd = resolveCallerCwd(
@@ -1216,6 +1343,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input.cwd,
       "Current working directory no longer exists; provide an explicit 'cwd'.",
     );
+    const callerArchiveIntent = buildCallerArchiveIntent(effectiveEnv);
 
     const data = await withRpcTransport(
       signals,
@@ -1230,6 +1358,10 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               cwd: resolvedCwd,
               prompt,
               ...(requestId !== undefined ? { requestId } : {}),
+              ...(input.localOnly !== undefined
+                ? { localOnly: input.localOnly }
+                : {}),
+              callerArchiveIntent,
             },
           },
           requestSignal !== undefined
@@ -2392,6 +2524,42 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       }
     },
 
+    async stopDaemon(
+      callOptions?: RequestCallOptions,
+    ): Promise<DaemonStopResult> {
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
+      assertNotAborted(callOptions?.signal);
+      try {
+        return await stopRunningDaemon({
+          env: effectiveEnv,
+          ...(callOptions?.signal !== undefined
+            ? { signal: callOptions.signal }
+            : {}),
+        });
+      } catch (error) {
+        throw mapDaemonConnectError(error, callOptions?.signal);
+      }
+    },
+
+    async restartDaemon(
+      callOptions?: RequestCallOptions,
+    ): Promise<DaemonStatusResult> {
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
+      assertNotAborted(callOptions?.signal);
+      try {
+        return await restartDaemonRpc({
+          env: effectiveEnv,
+          ...(callOptions?.signal !== undefined
+            ? { signal: callOptions.signal }
+            : {}),
+        });
+      } catch (error) {
+        throw mapDaemonConnectError(error, callOptions?.signal);
+      }
+    },
+
     async configureNode(
       input: NodeSetupInput,
       callOptions?: RequestCallOptions,
@@ -2721,15 +2889,18 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: CreateSessionInput,
       callOptions?: RequestCallOptions,
     ): Promise<CreateSessionResult> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
       assertNotAborted(callOptions?.signal);
       validateDispatchTargetInput(input);
+      validateArchiveDispatchOptions(input, true);
       const requestId = validateOptionalRequestId(input.requestId);
       const resolvedCwd = resolveCallerCwd(
         options?.cwd,
         input.cwd,
         "Current working directory no longer exists; provide an explicit 'cwd'.",
       );
+      const callerArchiveIntent = buildCallerArchiveIntent(effectiveEnv);
 
       const data = await withRpcTransport(
         callOptions?.signal,
@@ -2743,6 +2914,10 @@ export function createStarClient(options?: StarClientOptions): StarClient {
                 workspace: input.workspace,
                 cwd: resolvedCwd,
                 ...(requestId !== undefined ? { requestId } : {}),
+                ...(input.localOnly !== undefined
+                  ? { localOnly: input.localOnly }
+                  : {}),
+                callerArchiveIntent,
               },
             },
             callOptions?.signal !== undefined

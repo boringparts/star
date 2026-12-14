@@ -5,6 +5,8 @@ import {
   archiveModeSchema,
   attachmentIdSchema,
   daemonStatusResultSchema,
+  daemonStopBlockerSchema,
+  daemonStopResultSchema,
   doctorResponseSchema,
   effortSchema,
   effortSelectionSchema,
@@ -59,6 +61,7 @@ export const createInputSchema = z.object({
   workspace: workspaceModeSchema,
   cwd: z.string().min(1).optional(),
   requestId: requestIdSchema.optional(),
+  localOnly: z.boolean().optional(),
 });
 
 export const createOutputSchema = z.object({
@@ -91,6 +94,7 @@ export const invokeInputSchema = z.object({
   prompt: z.string().min(1),
   detach: z.boolean().default(false),
   requestId: requestIdSchema.optional(),
+  localOnly: z.boolean().optional(),
 });
 
 export const invokeAcceptedOutputSchema = z.object({
@@ -282,7 +286,13 @@ export const daemonStatusInputSchema = z.object({});
 
 export const daemonStartInputSchema = z.object({});
 
+export const daemonStopInputSchema = z.object({});
+
+export const daemonRestartInputSchema = z.object({});
+
 export const daemonStatusOutputSchema = daemonStatusResultSchema;
+
+export const daemonStopOutputSchema = daemonStopResultSchema;
 
 export const daemonFailurePayloadSchema = cliFailurePayloadSchema.extend({
   pid: z.number().int().positive().optional(),
@@ -292,7 +302,9 @@ export const daemonFailurePayloadSchema = cliFailurePayloadSchema.extend({
   expectedProtocolVersion: z.number().int().optional(),
   ipcEndpoint: z.string().min(1).optional(),
   ownerIpcEndpoint: z.string().min(1).optional(),
+  configPath: z.string().min(1).optional(),
   recommendedAction: z.string().min(1).optional(),
+  blockingTurns: z.array(daemonStopBlockerSchema).optional(),
 });
 
 export const setupInputSchema = z.object({
