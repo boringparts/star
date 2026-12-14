@@ -9,10 +9,13 @@ import type {
   DaemonRuntimeSummary,
   DaemonStatusResult,
   DaemonStopBlocker,
+  DaemonStopBlockerReason,
+  DaemonStopResult,
   EffectiveArchiveSource,
   EffortSelection,
   ExecutionTarget,
   GcResponse,
+  IgnoredLegacyUnknownTurn,
   InterruptResponse,
   KnownHarness,
   MilestoneControlEvent,
@@ -68,10 +71,13 @@ export type {
   DaemonRuntimeSummary,
   DaemonStatusResult,
   DaemonStopBlocker,
+  DaemonStopBlockerReason,
+  DaemonStopResult,
   EffectiveArchiveSource,
   EffortSelection,
   ExecutionTarget,
   GcResponse,
+  IgnoredLegacyUnknownTurn,
   InterruptResponse,
   KnownHarness,
   MilestoneControlEvent,
@@ -467,6 +473,12 @@ export interface StarClient {
 
   /** Starts the local node daemon (or returns the active compatible daemon identity). */
   startDaemon(options?: RequestCallOptions): Promise<DaemonStatusResult>;
+
+  /** Safely stops the local node daemon (or passively confirms it is already stopped) without force-killing active turns. */
+  stopDaemon(options?: RequestCallOptions): Promise<DaemonStopResult>;
+
+  /** Safely stops and restarts the local node daemon, pre-validating on-disk configuration before stopping a running daemon. */
+  restartDaemon(options?: RequestCallOptions): Promise<DaemonStatusResult>;
 
   /** Non-interactively validates, persists, and live-applies node configuration without starting the daemon. */
   configureNode(

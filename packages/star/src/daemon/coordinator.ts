@@ -18,12 +18,15 @@ import {
   type DaemonDiagnostics,
   type DaemonErrorBody,
   type DaemonStatusResult,
+  type DaemonStopBlocker,
+  type DaemonStopHttpResponse,
   type DoctorResponse,
   type ExecutionTarget,
   type GcRequest,
   type GcResponse,
   type HarnessHealth,
   type HubOutboxSyncStatus,
+  type IgnoredLegacyUnknownTurn,
   type InterruptRequest,
   type InterruptResponse,
   type InvokeRequest,
@@ -123,16 +126,35 @@ import {
   computeInvokeRequestFingerprint,
   computeSendRequestFingerprint,
 } from "./dispatch-receipts.ts";
+import {
+  evaluateDaemonStopSafety,
+  type DaemonStopSafetyDecision,
+  type ManagedProcessTarget,
+} from "./stop-safety.ts";
 
 export type CoordinatorHttpError = {
-  readonly status: 404 | 409 | 422 | 507;
+  readonly status: 404 | 409 | 422 | 503 | 507;
   readonly body: {
     readonly code: string;
     readonly message: string;
     readonly existingSessionId?: string;
     readonly existingTurnId?: string;
+    readonly blockingTurns?: readonly DaemonStopBlocker[];
+    readonly ignoredLegacyUnknownTurnIds?: readonly string[];
+    readonly ignoredLegacyUnknownTurns?: readonly IgnoredLegacyUnknownTurn[];
   };
 };
+
+export type DaemonStopOutcome =
+  | {
+      readonly ok: true;
+      readonly status: 200;
+      readonly body: DaemonStopHttpResponse;
+    }
+  | {
+      readonly ok: false;
+      readonly error: CoordinatorHttpError;
+    };
 
 export type InvokeOutcome =
   | {
@@ -443,6 +465,8 @@ export class DaemonCoordinator {
   readonly #quotaRefreshIntervalMs: number;
   #quotaRefreshInFlight: Promise<void> | undefined;
   #quotaRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  #stopEvaluationChain: Promise<void> = Promise.resolve();
+  #acceptedStopResponse: DaemonStopHttpResponse | undefined;
 
   readonly #cachedCatalogByCwd = new Map<
     string,
@@ -1564,12 +1588,128 @@ export class DaemonCoordinator {
     };
   }
 
+  #collectManagedProcessTargets(): readonly ManagedProcessTarget[] {
+    const targets: ManagedProcessTarget[] = [];
+    for (const adapter of this.#adapters.values()) {
+      const adapterTargets = adapter.getManagedProcessTargets?.();
+      if (adapterTargets !== undefined) {
+        targets.push(...adapterTargets);
+        continue;
+      }
+      const stats = adapter.getWorkerPoolStats?.();
+      if (stats !== undefined) {
+        for (const proc of stats.managedProcesses) {
+          targets.push({ pid: proc.pid });
+        }
+      }
+    }
+    return targets;
+  }
+
+  #evaluateStopSafety(): DaemonStopSafetyDecision {
+    return evaluateDaemonStopSafety({
+      turns: this.#storage.listTurnsPendingStartupReconciliation(),
+      currentDaemonInstanceId: this.#daemonInstanceId,
+      activeInMemoryTurnIds: new Set(this.#inflightTurnPromiseByTurnId.keys()),
+      processEnv: {
+        managedProcesses: this.#collectManagedProcessTargets(),
+      },
+    });
+  }
+
+  /**
+   * Atomically verifies stop safety (after re-verifying unknown turns) and marks
+   * the daemon shutting down in the same synchronous turn when allowed so no
+   * concurrently arriving dispatch can be accepted after stop approval.
+   */
+  async requestControlledStop(): Promise<DaemonStopOutcome> {
+    const run = async (): Promise<DaemonStopOutcome> => {
+      if (this.#shuttingDown) {
+        if (this.#acceptedStopResponse !== undefined) {
+          return {
+            ok: true,
+            status: 200,
+            body: this.#acceptedStopResponse,
+          };
+        }
+        return { ok: false, error: this.#shuttingDownError() };
+      }
+
+      await this.reverifyUnknownTurns();
+
+      if (this.#shuttingDown) {
+        if (this.#acceptedStopResponse !== undefined) {
+          return {
+            ok: true,
+            status: 200,
+            body: this.#acceptedStopResponse,
+          };
+        }
+        return { ok: false, error: this.#shuttingDownError() };
+      }
+
+      const decision = this.#evaluateStopSafety();
+      if (!decision.allowed) {
+        const countLabel = String(decision.blockingTurns.length);
+        const message =
+          decision.errorCode === "DAEMON_STOP_BLOCKED_ACTIVE_TURNS"
+            ? `Cannot stop daemon while ${countLabel} active or pending turn(s) remain under the current daemon.`
+            : `Cannot stop daemon while ${countLabel} legacy unknown turn(s) have unclear or potentially overlapping process groups.`;
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: decision.errorCode,
+              message,
+              blockingTurns: [...decision.blockingTurns],
+              ...(decision.ignoredLegacyUnknownTurnIds.length > 0
+                ? {
+                    ignoredLegacyUnknownTurnIds: [
+                      ...decision.ignoredLegacyUnknownTurnIds,
+                    ],
+                    ignoredLegacyUnknownTurns: [
+                      ...decision.ignoredLegacyUnknownTurns,
+                    ],
+                  }
+                : {}),
+            },
+          },
+        };
+      }
+
+      this.markShuttingDown();
+      const body: DaemonStopHttpResponse = {
+        stopping: true,
+        pid: process.pid,
+        daemonInstanceId: this.#daemonInstanceId,
+        nodeId: this.#storage.nodeId,
+        ignoredLegacyUnknownTurnIds: [...decision.ignoredLegacyUnknownTurnIds],
+        ignoredLegacyUnknownTurns: [...decision.ignoredLegacyUnknownTurns],
+      };
+      this.#acceptedStopResponse = body;
+      return {
+        ok: true,
+        status: 200,
+        body,
+      };
+    };
+
+    const next = this.#stopEvaluationChain.then(run, run);
+    this.#stopEvaluationChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await next;
+  }
+
   /**
    * Passively returns daemon identity, effective configuration summary, and
    * active/unknown runtime counts without probing harnesses or mutating state.
    */
   getDaemonStatus(): DaemonStatusResult {
     const counts = this.#storage.getDaemonRuntimeCounts();
+    const safety = this.#evaluateStopSafety();
     let managedWorkersCount = 0;
     for (const adapter of this.#adapters.values()) {
       const stats = adapter.getWorkerPoolStats?.();
@@ -1640,7 +1780,7 @@ export class DaemonCoordinator {
         unknownTurnsCount: counts.unknownTurnsCount,
         activeLogSubscribers: this.activeLogSubscribersCount,
         managedWorkersCount,
-        stopBlockers: [...counts.stopBlockers],
+        stopBlockers: [...safety.blockingTurns],
       },
     };
   }
@@ -2572,7 +2712,7 @@ export class DaemonCoordinator {
 
   #shuttingDownError(): CoordinatorHttpError {
     return {
-      status: 409,
+      status: 503,
       body: {
         code: "DAEMON_SHUTTING_DOWN",
         message: "Daemon is shutting down and not accepting new work.",
@@ -2716,8 +2856,11 @@ export class DaemonCoordinator {
             input.effort !== undefined
               ? ("explicit" as const)
               : ("harness_default" as const);
-          const acceptInDb = () =>
-            this.#storage.acceptCreate({
+          const acceptInDb = () => {
+            if (this.#shuttingDown) {
+              return { kind: "shutting_down" as const };
+            }
+            return this.#storage.acceptCreate({
               sessionId,
               ...(requestId !== undefined ? { requestId } : {}),
               requestHash,
@@ -2736,6 +2879,7 @@ export class DaemonCoordinator {
                 ? { archiveHubUrl: archiveConfig.archiveHubUrl }
                 : {}),
             });
+          };
 
           const accepted =
             inheritedWorktreePath !== undefined
@@ -2746,6 +2890,16 @@ export class DaemonCoordinator {
               : acceptInDb();
 
           if (accepted.kind !== "accepted") {
+            if (accepted.kind === "shutting_down") {
+              return {
+                ok: false,
+                error: await this.#reclaimWorktreeWithErrorNote(
+                  sessionId,
+                  prepared.workspace,
+                  this.#shuttingDownError(),
+                ),
+              };
+            }
             const cleanup = await this.#reclaimWorktreeOnCreateFailure(
               sessionId,
               prepared.workspace,
@@ -3273,8 +3427,11 @@ export class DaemonCoordinator {
             };
           }
 
-          const acceptInDb = () =>
-            this.#storage.acceptInvoke({
+          const acceptInDb = () => {
+            if (this.#shuttingDown) {
+              return { kind: "shutting_down" as const };
+            }
+            return this.#storage.acceptInvoke({
               sessionId,
               ...(requestId !== undefined ? { requestId } : {}),
               requestHash,
@@ -3294,6 +3451,7 @@ export class DaemonCoordinator {
                 ? { archiveHubUrl: archiveConfig.archiveHubUrl }
                 : {}),
             });
+          };
 
           const accepted =
             inheritedWorktreePath !== undefined
@@ -3307,6 +3465,17 @@ export class DaemonCoordinator {
             (performance.now() - start).toFixed(2),
           );
           this.#recordTrace("invoke_accept", accepted.kind);
+
+          if (accepted.kind === "shutting_down") {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                this.#shuttingDownError(),
+              ),
+            };
+          }
 
           const cleanup =
             accepted.kind !== "accepted"

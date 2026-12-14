@@ -16,14 +16,17 @@ import { fileURLToPath } from "node:url";
 
 import {
   configApplyResponseSchema,
+  daemonErrorBodySchema,
   daemonHealthResponseSchema,
   daemonStatusResultSchema,
+  daemonStopHttpResponseSchema,
   LOCAL_IPC_PROTOCOL_VERSION,
   type ConfigApplyRequest,
   type ConfigApplyResponse,
   type DaemonHealthResponse,
   type DaemonOwnerRecord,
   type DaemonStatusResult,
+  type DaemonStopResult,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
@@ -1105,14 +1108,20 @@ function readStartupErrorFile(
   return undefined;
 }
 
-async function waitForShutdownHandoff(options: {
+async function pollDaemonShutdownTransition(options: {
   readonly ipcFetch: typeof fetch;
   readonly paths: StarPaths;
   readonly requestedNodeName: string | undefined;
   readonly probeTimeoutMs: number;
+  readonly waitTimeoutMs?: number;
+  readonly targetDaemonInstanceId?: string | undefined;
+  readonly stopOnHealthySameInstance: boolean;
   readonly signal?: AbortSignal | undefined;
-}): Promise<HealthProbeOutcome> {
-  const shutdownDeadline = Date.now() + 5_000;
+}): Promise<
+  | { readonly kind: "health"; readonly healthOutcome: HealthProbeOutcome }
+  | { readonly kind: "replaced"; readonly daemonInstanceId: string }
+> {
+  const shutdownDeadline = Date.now() + (options.waitTimeoutMs ?? 15_000);
   while (Date.now() < shutdownDeadline) {
     const [healthOutcome, ownerProbe] = await Promise.all([
       probeEndpointHealth({
@@ -1125,24 +1134,40 @@ async function waitForShutdownHandoff(options: {
       probeOwnerSocket(options.paths.ownerSocketPath, 500, options.signal),
     ]);
     if (healthOutcome.kind === "healthy") {
-      return healthOutcome;
+      const differentInstance =
+        options.targetDaemonInstanceId !== undefined &&
+        healthOutcome.health.daemonInstanceId !==
+          options.targetDaemonInstanceId;
+      if (options.stopOnHealthySameInstance || differentInstance) {
+        return { kind: "health", healthOutcome };
+      }
     }
     if (
       healthOutcome.kind !== "not_listening" &&
       healthOutcome.kind !== "shutting_down" &&
-      healthOutcome.kind !== "connection_reset"
+      healthOutcome.kind !== "connection_reset" &&
+      healthOutcome.kind !== "healthy"
     ) {
       throwForIncompatibleHealthOutcome(healthOutcome, options.paths);
     }
     if (healthOutcome.kind === "not_listening" && !ownerProbe.alive) {
-      return healthOutcome;
+      return { kind: "health", healthOutcome };
     }
-    if (
-      ownerProbe.alive &&
-      ownerProbe.record !== undefined &&
-      ownerProbe.record.ipcEndpoint !== options.paths.ipcEndpoint
-    ) {
-      throwForOwnerManagedElsewhere(ownerProbe, options.paths);
+    if (ownerProbe.alive && ownerProbe.record !== undefined) {
+      if (ownerProbe.record.ipcEndpoint !== options.paths.ipcEndpoint) {
+        throwForOwnerManagedElsewhere(ownerProbe, options.paths);
+      }
+      if (
+        !options.stopOnHealthySameInstance &&
+        options.targetDaemonInstanceId !== undefined &&
+        ownerProbe.record.daemonInstanceId !== options.targetDaemonInstanceId &&
+        !ownerProbe.record.shuttingDown
+      ) {
+        return {
+          kind: "replaced",
+          daemonInstanceId: ownerProbe.record.daemonInstanceId,
+        };
+      }
     }
     await sleep(30, options.signal);
   }
@@ -1157,6 +1182,22 @@ async function waitForShutdownHandoff(options: {
     },
     retryable: true,
   });
+}
+
+async function waitForShutdownHandoff(options: {
+  readonly ipcFetch: typeof fetch;
+  readonly paths: StarPaths;
+  readonly requestedNodeName: string | undefined;
+  readonly probeTimeoutMs: number;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<HealthProbeOutcome> {
+  const res = await pollDaemonShutdownTransition({
+    ...options,
+    stopOnHealthySameInstance: true,
+  });
+  return res.kind === "health"
+    ? res.healthOutcome
+    : { kind: "not_listening", errorCode: "ENOENT" };
 }
 
 /**
@@ -1739,4 +1780,447 @@ export async function applyRunningDaemonConfig(options: {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", onParentAbort);
   }
+}
+
+/**
+ * Checks whether a post-connect IPC transport error happened because the target
+ * daemon entered or finished controlled shutdown (distinct from an ungraceful crash).
+ */
+export async function isDaemonShuttingDownAfterTransportError(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+  readonly probeTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<boolean> {
+  if (options.signal?.aborted) {
+    return false;
+  }
+  try {
+    const { paths, requestedNodeName } = validateAndResolvePaths(options);
+    const ipcFetch = createIpcFetch(paths.ipcEndpoint);
+    const timeoutMs = Math.min(options.probeTimeoutMs ?? 500, 500);
+    const [healthOutcome, ownerProbe] = await Promise.all([
+      probeEndpointHealth({
+        ipcFetch,
+        expectedStateDirRealpathHash: paths.stateDirRealpathHash,
+        requestedNodeName,
+        timeoutMs,
+        signal: options.signal,
+      }).catch(() => undefined),
+      probeOwnerSocket(paths.ownerSocketPath, 500, options.signal).catch(
+        () => undefined,
+      ),
+    ]);
+
+    if (
+      healthOutcome?.kind === "shutting_down" ||
+      (ownerProbe?.alive === true &&
+        ownerProbe.record?.shuttingDown === true &&
+        ownerProbe.record.ipcEndpoint === paths.ipcEndpoint)
+    ) {
+      return true;
+    }
+
+    // Controlled shutdown unlinks daemon.owner.json before releasing the owner lock;
+    // ungraceful SIGKILL leaves daemon.owner.json behind while the socket stops listening.
+    if (
+      healthOutcome?.kind === "not_listening" &&
+      ownerProbe?.alive === false &&
+      !existsSync(paths.ownerRecordPath)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function buildAlreadyStoppedResult(options: {
+  readonly paths: StarPaths;
+  readonly persistedNodeId?: string | undefined;
+}): DaemonStopResult {
+  return {
+    stopped: true,
+    alreadyStopped: true,
+    ...(options.persistedNodeId !== undefined
+      ? { nodeId: options.persistedNodeId }
+      : {}),
+    stateDir: options.paths.stateDir,
+    stateDirRealpath: options.paths.stateDirRealpath,
+    stateDirRealpathHash: options.paths.stateDirRealpathHash,
+    ipcEndpoint: options.paths.ipcEndpoint,
+    ownerSocketPath: options.paths.ownerSocketPath,
+    ignoredLegacyUnknownTurnIds: [],
+    ignoredLegacyUnknownTurns: [],
+  };
+}
+
+/**
+ * Safely stops the local node daemon (waiting for full owner-lock handoff release)
+ * or passively confirms it is already stopped without spawning any process or creating storage.
+ */
+export async function stopRunningDaemon(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+  readonly probeTimeoutMs?: number;
+  readonly shutdownWaitTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<DaemonStopResult> {
+  if (options.signal?.aborted) {
+    throw toAbortError(options.signal.reason);
+  }
+
+  const { paths, requestedNodeName } = validateAndResolvePaths(options);
+  const ipcFetch = createIpcFetch(paths.ipcEndpoint);
+  const timeoutMs = options.probeTimeoutMs ?? 1500;
+  const waitTimeoutMs = options.shutdownWaitTimeoutMs ?? 15_000;
+
+  const healthOutcome = await probeEndpointHealth({
+    ipcFetch,
+    expectedStateDirRealpathHash: paths.stateDirRealpathHash,
+    requestedNodeName,
+    timeoutMs,
+    signal: options.signal,
+  });
+
+  if (healthOutcome.kind === "shutting_down") {
+    await pollDaemonShutdownTransition({
+      ipcFetch,
+      paths,
+      requestedNodeName,
+      probeTimeoutMs: timeoutMs,
+      waitTimeoutMs,
+      targetDaemonInstanceId: healthOutcome.health.daemonInstanceId,
+      stopOnHealthySameInstance: false,
+      signal: options.signal,
+    });
+    return {
+      stopped: true,
+      alreadyStopped: false,
+      pid: healthOutcome.health.pid,
+      daemonInstanceId: healthOutcome.health.daemonInstanceId,
+      nodeId: healthOutcome.health.nodeId,
+      stateDir: paths.stateDir,
+      stateDirRealpath: paths.stateDirRealpath,
+      stateDirRealpathHash: paths.stateDirRealpathHash,
+      ipcEndpoint: paths.ipcEndpoint,
+      ownerSocketPath: paths.ownerSocketPath,
+      ignoredLegacyUnknownTurnIds: [],
+      ignoredLegacyUnknownTurns: [],
+    };
+  }
+
+  if (healthOutcome.kind !== "healthy") {
+    const ownerProbe = await probeOwnerSocket(
+      paths.ownerSocketPath,
+      500,
+      options.signal,
+    );
+    if (
+      (healthOutcome.kind === "connection_reset" ||
+        healthOutcome.kind === "not_listening") &&
+      ownerProbe.alive &&
+      ownerProbe.record?.shuttingDown === true &&
+      ownerProbe.record.ipcEndpoint === paths.ipcEndpoint
+    ) {
+      await pollDaemonShutdownTransition({
+        ipcFetch,
+        paths,
+        requestedNodeName,
+        probeTimeoutMs: timeoutMs,
+        waitTimeoutMs,
+        targetDaemonInstanceId: ownerProbe.record.daemonInstanceId,
+        stopOnHealthySameInstance: false,
+        signal: options.signal,
+      });
+      return {
+        stopped: true,
+        alreadyStopped: false,
+        pid: ownerProbe.record.pid,
+        daemonInstanceId: ownerProbe.record.daemonInstanceId,
+        nodeId: ownerProbe.record.nodeId,
+        stateDir: paths.stateDir,
+        stateDirRealpath: paths.stateDirRealpath,
+        stateDirRealpathHash: paths.stateDirRealpathHash,
+        ipcEndpoint: paths.ipcEndpoint,
+        ownerSocketPath: paths.ownerSocketPath,
+        ignoredLegacyUnknownTurnIds: [],
+        ignoredLegacyUnknownTurns: [],
+      };
+    }
+
+    if (healthOutcome.kind !== "not_listening") {
+      throwForIncompatibleHealthOutcome(healthOutcome, paths);
+    }
+
+    if (ownerProbe.alive) {
+      throwForOwnerManagedElsewhere(ownerProbe, paths);
+    }
+
+    const { persistedNodeId } = resolveStoppedNodeIdentityOrThrow({
+      paths,
+      requestedNodeName,
+    });
+    return buildAlreadyStoppedResult({ paths, persistedNodeId });
+  }
+
+  const controller = new AbortController();
+  const stopRequestTimeoutMs = 10_000;
+  const timer = setTimeout(() => controller.abort(), stopRequestTimeoutMs);
+  const onParentAbort = () => controller.abort(options.signal?.reason);
+  options.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  try {
+    let res: Response;
+    try {
+      res = await ipcFetch("http://star.local/v1/daemon/stop", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: "{}",
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw toAbortError(options.signal.reason);
+      }
+      if (controller.signal.aborted) {
+        throw new DaemonRpcError({
+          category: "transport_failed",
+          code: "DAEMON_UNRESPONSIVE",
+          message: `Daemon stop request to '${paths.ipcEndpoint}' timed out after ${String(stopRequestTimeoutMs)}ms.`,
+          details: {
+            ipcEndpoint: paths.ipcEndpoint,
+            pid: healthOutcome.health.pid,
+            daemonInstanceId: healthOutcome.health.daemonInstanceId,
+          },
+          cause: error,
+          retryable: true,
+        });
+      }
+      const postProbe = await pollDaemonShutdownTransition({
+        ipcFetch,
+        paths,
+        requestedNodeName,
+        probeTimeoutMs: timeoutMs,
+        waitTimeoutMs,
+        targetDaemonInstanceId: healthOutcome.health.daemonInstanceId,
+        stopOnHealthySameInstance: false,
+        signal: options.signal,
+      }).catch(() => undefined);
+      if (postProbe !== undefined) {
+        return {
+          stopped: true,
+          alreadyStopped: false,
+          pid: healthOutcome.health.pid,
+          daemonInstanceId: healthOutcome.health.daemonInstanceId,
+          nodeId: healthOutcome.health.nodeId,
+          stateDir: paths.stateDir,
+          stateDirRealpath: paths.stateDirRealpath,
+          stateDirRealpathHash: paths.stateDirRealpathHash,
+          ipcEndpoint: paths.ipcEndpoint,
+          ownerSocketPath: paths.ownerSocketPath,
+          ignoredLegacyUnknownTurnIds: [],
+          ignoredLegacyUnknownTurns: [],
+        };
+      }
+      throw new DaemonRpcError({
+        category: "transport_failed",
+        code: "DAEMON_TRANSPORT_FAILED",
+        message: `Failed sending stop request to daemon at '${paths.ipcEndpoint}': ${error instanceof Error ? error.message : String(error)}`,
+        details: { ipcEndpoint: paths.ipcEndpoint },
+        cause: error,
+        retryable: true,
+      });
+    }
+
+    const rawText = await res.text();
+    let parsedJson: unknown;
+    if (rawText.length > 0) {
+      try {
+        parsedJson = JSON.parse(rawText);
+      } catch {
+        parsedJson = undefined;
+      }
+    }
+
+    if (!res.ok) {
+      const parsedError = daemonErrorBodySchema.safeParse(parsedJson);
+      const code = parsedError.success ? parsedError.data.code : undefined;
+      const message = parsedError.success
+        ? parsedError.data.message
+        : `Daemon rejected POST /v1/daemon/stop with HTTP ${String(res.status)}.`;
+
+      if (res.status === 503 && code === "DAEMON_SHUTTING_DOWN") {
+        await pollDaemonShutdownTransition({
+          ipcFetch,
+          paths,
+          requestedNodeName,
+          probeTimeoutMs: timeoutMs,
+          waitTimeoutMs,
+          targetDaemonInstanceId: healthOutcome.health.daemonInstanceId,
+          stopOnHealthySameInstance: false,
+          signal: options.signal,
+        });
+        return {
+          stopped: true,
+          alreadyStopped: false,
+          pid: healthOutcome.health.pid,
+          daemonInstanceId: healthOutcome.health.daemonInstanceId,
+          nodeId: healthOutcome.health.nodeId,
+          stateDir: paths.stateDir,
+          stateDirRealpath: paths.stateDirRealpath,
+          stateDirRealpathHash: paths.stateDirRealpathHash,
+          ipcEndpoint: paths.ipcEndpoint,
+          ownerSocketPath: paths.ownerSocketPath,
+          ignoredLegacyUnknownTurnIds: [],
+          ignoredLegacyUnknownTurns: [],
+        };
+      }
+
+      throw new DaemonRpcError({
+        category: parsedError.success ? "state_conflict" : "invalid_response",
+        code: code ?? "DAEMON_STOP_REJECTED",
+        message,
+        details: {
+          status: res.status,
+          pid: healthOutcome.health.pid,
+          daemonInstanceId: healthOutcome.health.daemonInstanceId,
+          nodeId: healthOutcome.health.nodeId,
+          ipcEndpoint: paths.ipcEndpoint,
+          ...(parsedError.success &&
+          parsedError.data.blockingTurns !== undefined
+            ? { blockingTurns: parsedError.data.blockingTurns }
+            : {}),
+          ...(parsedError.success &&
+          parsedError.data.ignoredLegacyUnknownTurnIds !== undefined
+            ? {
+                ignoredLegacyUnknownTurnIds:
+                  parsedError.data.ignoredLegacyUnknownTurnIds,
+              }
+            : {}),
+          ...(parsedError.success &&
+          parsedError.data.ignoredLegacyUnknownTurns !== undefined
+            ? {
+                ignoredLegacyUnknownTurns:
+                  parsedError.data.ignoredLegacyUnknownTurns,
+              }
+            : {}),
+        },
+        retryable: false,
+      });
+    }
+
+    const parsed = daemonStopHttpResponseSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      throw new DaemonRpcError({
+        category: "invalid_response",
+        code: "INVALID_DAEMON_RESPONSE",
+        message: "Daemon returned a malformed POST /v1/daemon/stop payload.",
+        details: { status: res.status, ipcEndpoint: paths.ipcEndpoint },
+        retryable: false,
+      });
+    }
+
+    await pollDaemonShutdownTransition({
+      ipcFetch,
+      paths,
+      requestedNodeName,
+      probeTimeoutMs: timeoutMs,
+      waitTimeoutMs,
+      targetDaemonInstanceId: parsed.data.daemonInstanceId,
+      stopOnHealthySameInstance: false,
+      signal: options.signal,
+    });
+
+    return {
+      stopped: true,
+      alreadyStopped: false,
+      pid: parsed.data.pid,
+      daemonInstanceId: parsed.data.daemonInstanceId,
+      nodeId: parsed.data.nodeId,
+      stateDir: paths.stateDir,
+      stateDirRealpath: paths.stateDirRealpath,
+      stateDirRealpathHash: paths.stateDirRealpathHash,
+      ipcEndpoint: paths.ipcEndpoint,
+      ownerSocketPath: paths.ownerSocketPath,
+      ignoredLegacyUnknownTurnIds: parsed.data.ignoredLegacyUnknownTurnIds,
+      ignoredLegacyUnknownTurns: parsed.data.ignoredLegacyUnknownTurns,
+    };
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+/**
+ * Safely restarts the local node daemon: when stopped, starts it cleanly; when running,
+ * pre-validates on-disk config.json before stopping so invalid configuration keeps the
+ * original healthy daemon untouched.
+ */
+export async function restartDaemonRpc(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+  readonly probeTimeoutMs?: number;
+  readonly shutdownWaitTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<DaemonStatusResult> {
+  if (options.signal?.aborted) {
+    throw toAbortError(options.signal.reason);
+  }
+
+  const initialStatus = await probeDaemonStatus({
+    env: options.env,
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(options.probeTimeoutMs !== undefined
+      ? { probeTimeoutMs: options.probeTimeoutMs }
+      : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  });
+
+  if (initialStatus.running) {
+    const diskConfig = readNodeConfig(
+      initialStatus.stateDirRealpath,
+      initialStatus.nodeId !== undefined
+        ? { expectedNodeId: initialStatus.nodeId }
+        : undefined,
+    );
+    if (diskConfig.kind === "corrupt") {
+      throw new DaemonRpcError({
+        category: "config_conflict",
+        code: "NODE_CONFIG_CORRUPT",
+        message: `Refusing to restart running daemon because '${diskConfig.configPath}' is invalid or corrupt: ${diskConfig.error} Fix '${diskConfig.configPath}' or run 'star setup' before restarting.`,
+        details: {
+          configPath: diskConfig.configPath,
+          pid: initialStatus.pid,
+          daemonInstanceId: initialStatus.daemonInstanceId,
+          nodeId: initialStatus.nodeId,
+          ipcEndpoint: initialStatus.ipcEndpoint,
+          recommendedAction: `Fix '${diskConfig.configPath}' or run 'star setup' before restarting; running daemon was left untouched.`,
+        },
+        retryable: false,
+      });
+    }
+
+    await stopRunningDaemon(options);
+  }
+
+  const connection = await ensureDaemonClient({
+    env: options.env,
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(options.probeTimeoutMs !== undefined
+      ? { probeTimeoutMs: options.probeTimeoutMs }
+      : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  });
+  return await fetchConnectedDaemonStatus({
+    connection,
+    env: options.env,
+    ...(options.probeTimeoutMs !== undefined
+      ? { probeTimeoutMs: options.probeTimeoutMs }
+      : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  });
 }

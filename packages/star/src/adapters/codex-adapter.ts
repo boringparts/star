@@ -1900,6 +1900,24 @@ export class CodexAdapter implements HarnessAdapter {
     return this.#pool.statsForHarness(this.harness);
   }
 
+  getManagedProcessTargets(): readonly {
+    readonly pid: number;
+    readonly pgid?: number;
+  }[] {
+    const targets = [
+      ...this.#pool.managedProcessTargetsForHarness(this.harness),
+    ];
+    for (const client of this.#inflightQuotaClients) {
+      if (client.isAlive && client.pid !== undefined) {
+        targets.push({
+          pid: client.pid,
+          ...(client.pgid !== undefined ? { pgid: client.pgid } : {}),
+        });
+      }
+    }
+    return targets;
+  }
+
   async shutdown(): Promise<void> {
     this.#shuttingDown = true;
     this.#latestWorkerIdBySession.clear();

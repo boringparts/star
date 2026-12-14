@@ -423,6 +423,7 @@ async function runDaemon(): Promise<void> {
   let boundBusinessSocket = false;
   let boundSocketIno: number | undefined;
   let shuttingDown = false;
+  let cleanupStarted = false;
 
   let readyResolve!: () => void;
   let readyReject!: (error: unknown) => void;
@@ -471,9 +472,10 @@ async function runDaemon(): Promise<void> {
   };
 
   const cleanupAndDrain = async () => {
-    if (shuttingDown) {
+    if (cleanupStarted) {
       return;
     }
+    cleanupStarted = true;
     shuttingDown = true;
     coordinator?.markShuttingDown();
     process.off("SIGINT", onSignal);
@@ -815,7 +817,16 @@ async function runDaemon(): Promise<void> {
       persistedHubTokens,
       enableBackgroundTelemetry: true,
     });
-    app = createDaemonApp(coordinator);
+    app = createDaemonApp(coordinator, {
+      onStopAccepted: () => {
+        shuttingDown = true;
+      },
+      onShutdownRequested: () => {
+        setImmediate(() => {
+          void cleanupAndDrain();
+        });
+      },
+    });
 
     ownerRecord = {
       ...ownerRecord,

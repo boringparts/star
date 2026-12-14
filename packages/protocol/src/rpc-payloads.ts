@@ -7,8 +7,10 @@ import {
 } from "./catalog.ts";
 import {
   daemonDiagnosticsSchema,
+  daemonStopBlockerSchema,
   effectiveArchiveSourceSchema,
   hubOutboxAuthStateSchema,
+  ignoredLegacyUnknownTurnSchema,
 } from "./diagnostics.ts";
 import {
   attachmentIdSchema,
@@ -82,6 +84,9 @@ export const daemonErrorBodySchema = z.object({
   turnId: turnIdSchema.optional(),
   reason: z.string().min(1).optional(),
   attachment: transcriptAttachmentRefSchema.optional(),
+  blockingTurns: z.array(daemonStopBlockerSchema).optional(),
+  ignoredLegacyUnknownTurnIds: z.array(turnIdSchema).optional(),
+  ignoredLegacyUnknownTurns: z.array(ignoredLegacyUnknownTurnSchema).optional(),
 });
 export type DaemonErrorBody = z.output<typeof daemonErrorBodySchema>;
 

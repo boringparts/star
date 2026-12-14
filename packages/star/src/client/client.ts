@@ -38,7 +38,10 @@ import {
   DaemonRpcError,
   ensureDaemonClient,
   fetchConnectedDaemonStatus,
+  isDaemonShuttingDownAfterTransportError,
   probeDaemonStatus,
+  restartDaemonRpc,
+  stopRunningDaemon,
 } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
 import {
@@ -56,6 +59,7 @@ import type {
   CreateSessionInput,
   CreateSessionResult,
   DaemonStatusResult,
+  DaemonStopResult,
   DispatchAndWaitCallOptions,
   GcInput,
   GcResponse,
@@ -298,6 +302,9 @@ function extractDaemonErrorDetails(
     turnId,
     reason,
     attachment,
+    blockingTurns,
+    ignoredLegacyUnknownTurnIds,
+    ignoredLegacyUnknownTurns,
   } = daemonErr;
   const rawDetails: Record<string, unknown> = {
     ...(existingSessionId !== undefined ? { existingSessionId } : {}),
@@ -306,6 +313,13 @@ function extractDaemonErrorDetails(
     ...(turnId !== undefined ? { turnId } : {}),
     ...(reason !== undefined ? { reason } : {}),
     ...(attachment !== undefined ? { attachment } : {}),
+    ...(blockingTurns !== undefined ? { blockingTurns } : {}),
+    ...(ignoredLegacyUnknownTurnIds !== undefined
+      ? { ignoredLegacyUnknownTurnIds }
+      : {}),
+    ...(ignoredLegacyUnknownTurns !== undefined
+      ? { ignoredLegacyUnknownTurns }
+      : {}),
   };
   return Object.keys(rawDetails).length > 0 ? rawDetails : undefined;
 }
@@ -424,6 +438,16 @@ async function readHttpError(
         status: response.status,
         message,
         retryable: false,
+        ...(details !== undefined ? { details } : {}),
+      });
+    }
+    if (response.status === 503) {
+      return new StarClientError({
+        category: "state_conflict",
+        code,
+        status: response.status,
+        message,
+        retryable: code === "DAEMON_SHUTTING_DOWN",
         ...(details !== undefined ? { details } : {}),
       });
     }
@@ -878,6 +902,21 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       }
       if (isAbortError(error, requestSignal)) {
         throw createAbortedError(requestSignal?.reason ?? error);
+      }
+      if (
+        await isDaemonShuttingDownAfterTransportError({
+          env: resolveEffectiveEnv(),
+          ...(requestSignal !== undefined ? { signal: requestSignal } : {}),
+        })
+      ) {
+        throw new StarClientError({
+          category: "state_conflict",
+          code: "DAEMON_SHUTTING_DOWN",
+          status: 503,
+          message: "Daemon is shutting down and not accepting new work.",
+          cause: error,
+          retryable: true,
+        });
       }
       throw new StarClientError({
         category: "transport_failed",
@@ -1904,6 +1943,42 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         });
         return await fetchConnectedDaemonStatus({
           connection,
+          env: effectiveEnv,
+          ...(callOptions?.signal !== undefined
+            ? { signal: callOptions.signal }
+            : {}),
+        });
+      } catch (error) {
+        throw mapDaemonConnectError(error, callOptions?.signal);
+      }
+    },
+
+    async stopDaemon(
+      callOptions?: RequestCallOptions,
+    ): Promise<DaemonStopResult> {
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
+      assertNotAborted(callOptions?.signal);
+      try {
+        return await stopRunningDaemon({
+          env: effectiveEnv,
+          ...(callOptions?.signal !== undefined
+            ? { signal: callOptions.signal }
+            : {}),
+        });
+      } catch (error) {
+        throw mapDaemonConnectError(error, callOptions?.signal);
+      }
+    },
+
+    async restartDaemon(
+      callOptions?: RequestCallOptions,
+    ): Promise<DaemonStatusResult> {
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
+      assertNotAborted(callOptions?.signal);
+      try {
+        return await restartDaemonRpc({
           env: effectiveEnv,
           ...(callOptions?.signal !== undefined
             ? { signal: callOptions.signal }
