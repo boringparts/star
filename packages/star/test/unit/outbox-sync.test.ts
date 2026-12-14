@@ -14,6 +14,8 @@ import {
 } from "@star/protocol";
 import { hc } from "hono/client";
 
+import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
+import { normalizeHubUrl, resolveArchiveConfig } from "../../src/shared/env.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import { OutboxSyncer } from "../../src/sync/outbox-syncer.ts";
 
@@ -104,6 +106,59 @@ function createWorkspace(repoRoot: string): {
 }
 
 void describe("Outbox storage and OutboxSyncer", () => {
+  void it("canonicalizes hub URLs and rejects embedded credentials, queries, and fragments", () => {
+    assert.deepStrictEqual(normalizeHubUrl("http://127.0.0.1:4310/"), {
+      ok: true,
+      hubUrl: "http://127.0.0.1:4310",
+    });
+    assert.deepStrictEqual(
+      normalizeHubUrl("  https://HUB.Example.com:8443/api///  "),
+      {
+        ok: true,
+        hubUrl: "https://hub.example.com:8443/api",
+      },
+    );
+    assert.deepStrictEqual(normalizeHubUrl("HTTP://LOCALHOST:80/"), {
+      ok: true,
+      hubUrl: "http://localhost",
+    });
+
+    for (const badUrl of [
+      "",
+      "   ",
+      "ftp://hub.example.com",
+      "http://user:pass@127.0.0.1:4310",
+      "http://user@127.0.0.1:4310",
+      "http://127.0.0.1:4310?token=leak",
+      "http://127.0.0.1:4310?",
+      "http://127.0.0.1:4310#frag",
+      "http://127.0.0.1:4310/#",
+    ]) {
+      const normalized = normalizeHubUrl(badUrl);
+      assert.equal(normalized.ok, false, `Expected failure for '${badUrl}'`);
+      assert.equal(normalized.code, "INVALID_HUB_URL");
+    }
+
+    assert.deepStrictEqual(resolveArchiveConfig({}), {
+      ok: true,
+      archiveMode: "local_only",
+    });
+    assert.deepStrictEqual(
+      resolveArchiveConfig({ STAR_HUB_URL: "http://127.0.0.1:4310/" }),
+      {
+        ok: true,
+        archiveMode: "hub",
+        archiveHubUrl: "http://127.0.0.1:4310",
+      },
+    );
+    assert.equal(
+      resolveArchiveConfig({
+        STAR_HUB_URL: "http://127.0.0.1:4310?a=1",
+      }).ok,
+      false,
+    );
+  });
+
   void it("never enqueues outbox rows for local_only sessions", () => {
     const { dir, storage } = createTempStorage();
     try {
@@ -240,7 +295,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
           archiveMode: "hub",
           archiveHubUrl: hubUrl,
         }),
-        getIngestToken: () => "secret-ingest-token",
+        resolveHubAuth: (url) =>
+          url === hubUrl
+            ? { token: "secret-ingest-token", source: "ephemeral" }
+            : { token: null, source: "none" },
         fetchImpl: async (input, init) => {
           const url =
             typeof input === "string"
@@ -250,9 +308,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
                 : input.url;
           assert.equal(url, `${hubUrl}/api/v1/ingest/batch`);
           const headers = new Headers(init?.headers);
-          const payload = JSON.parse(
-            typeof init?.body === "string" ? init.body : "",
-          ) as HubIngestBatchRequest;
+          const payload = hubIngestBatchRequestSchema.parse(
+            JSON.parse(typeof init?.body === "string" ? init.body : ""),
+          );
           batches.push({
             authHeader: headers.get("authorization"),
             payload,
@@ -456,6 +514,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
           archiveMode: "hub",
           archiveHubUrl: hubNew,
         }),
+        resolveHubAuth: (url) =>
+          url === hubOld
+            ? { token: "old-token", source: "ephemeral" }
+            : url === hubNew
+              ? { token: "new-token", source: "ephemeral" }
+              : { token: null, source: "none" },
         getTelemetry: async () => {
           const catalog: RawCatalog = {
             nodeId: "node-errors",
@@ -472,9 +536,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
               : input instanceof URL
                 ? input.toString()
                 : input.url;
-          const payload = JSON.parse(
-            typeof init?.body === "string" ? init.body : "",
-          ) as HubIngestBatchRequest;
+          const payload = hubIngestBatchRequestSchema.parse(
+            JSON.parse(typeof init?.body === "string" ? init.body : ""),
+          );
 
           if (url.startsWith(hubNew)) {
             hubNewRequests += 1;
@@ -752,11 +816,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
           archiveMode: "hub",
           archiveHubUrl: hubUrl,
         }),
+        resolveHubAuth: () => ({ token: "test-token", source: "ephemeral" }),
         fetchImpl: async (_input, init) => {
           batchCount += 1;
-          const payload = JSON.parse(
-            typeof init?.body === "string" ? init.body : "",
-          ) as HubIngestBatchRequest;
+          const payload = hubIngestBatchRequestSchema.parse(
+            JSON.parse(typeof init?.body === "string" ? init.body : ""),
+          );
 
           for (const blob of payload.blobs) {
             hubBlobs.set(blob.blobHash, blob);
@@ -916,10 +981,11 @@ void describe("Outbox storage and OutboxSyncer", () => {
           archiveMode: "hub",
           archiveHubUrl: hubUrl,
         }),
+        resolveHubAuth: () => ({ token: "requeue-token", source: "ephemeral" }),
         fetchImpl: async (_input, init) => {
-          const payload = JSON.parse(
-            typeof init?.body === "string" ? init.body : "",
-          ) as HubIngestBatchRequest;
+          const payload = hubIngestBatchRequestSchema.parse(
+            JSON.parse(typeof init?.body === "string" ? init.body : ""),
+          );
           for (const blob of payload.blobs) {
             hubBlobs.set(blob.blobHash, blob);
           }
@@ -1064,6 +1130,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           archiveMode: "hub",
           archiveHubUrl: hubUrl,
         }),
+        resolveHubAuth: () => ({ token: "test-token", source: "ephemeral" }),
         fetchImpl: async (_input, init) => {
           if (mode === "html_409") {
             return new Response("<html><body>409 Conflict</body></html>", {
@@ -1085,9 +1152,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
             );
           }
 
-          const payload = JSON.parse(
-            typeof init?.body === "string" ? init.body : "",
-          ) as HubIngestBatchRequest;
+          const payload = hubIngestBatchRequestSchema.parse(
+            JSON.parse(typeof init?.body === "string" ? init.body : ""),
+          );
           return new Response(
             JSON.stringify({
               acked: [
@@ -1181,6 +1248,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           archiveMode: "hub",
           archiveHubUrl: hubUrl,
         }),
+        resolveHubAuth: () => ({ token: "test-token", source: "ephemeral" }),
         fetchImpl: async (_input, init) => {
           const payload = hubIngestBatchRequestSchema.parse(
             JSON.parse(typeof init?.body === "string" ? init.body : ""),
@@ -1363,6 +1431,566 @@ void describe("Outbox storage and OutboxSyncer", () => {
       await syncer.stop();
     } finally {
       storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("migrates legacy hub_sync_state, separates heartbeat from fact ack, isolates per-hub sync states, and scopes turn archive status", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-outbox-migrate-"));
+    const dbPath = path.join(dir, "legacy.sqlite");
+    const hubA = "http://hub-a.test";
+    const hubB = "http://hub-b.test";
+    try {
+      // Seed a legacy v1 hub_sync_state table without last_fact_ack_at, last_heartbeat_at, or auth_state.
+      const legacyDb = new DatabaseSync(dbPath);
+      try {
+        legacyDb.exec(`
+          CREATE TABLE hub_sync_state (
+            target_hub_url TEXT PRIMARY KEY,
+            acked_count INTEGER NOT NULL DEFAULT 0,
+            last_sync_at TEXT,
+            last_sync_error TEXT
+          ) STRICT;
+          INSERT INTO hub_sync_state (target_hub_url, acked_count, last_sync_at, last_sync_error)
+          VALUES ('${hubA}', 5, '2026-12-01T00:00:00.000Z', NULL);
+        `);
+      } finally {
+        legacyDb.close();
+      }
+
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-migrate",
+      });
+      try {
+        const migratedStates = storage.listHubSyncStates();
+        assert.equal(migratedStates.length, 1);
+        assert.equal(migratedStates[0]?.hubUrl, hubA);
+        assert.equal(migratedStates[0]?.ackedCount, 5);
+        assert.equal(migratedStates[0]?.authState, "ok");
+        assert.equal(migratedStates[0]?.lastFactAckAt, undefined);
+        assert.equal(migratedStates[0]?.lastHeartbeatAt, undefined);
+
+        // Create session on Hub B: heartbeat on Hub B must NOT mark session confirmed or populate lastFactAckAt!
+        const invokedB = storage.acceptInvoke({
+          sessionId: "ses_hb_only",
+          requestHash: "req_hb_only",
+          requestedTarget: { harness: "codex", model: "gpt-5.4" },
+          effortSelection: "harness_default",
+          workspace: createWorkspace(dir),
+          prompt: "turn 1 prompt",
+          archiveMode: "hub",
+          archiveHubUrl: `${hubB}/`,
+        });
+        assert.equal(invokedB.kind, "accepted");
+        if (invokedB.kind !== "accepted") return;
+
+        const hbAt = "2026-12-14T01:00:00.000Z";
+        storage.recordHubTelemetrySynced(hubB, hbAt);
+
+        // Node-level quota_snapshot acks advance heartbeat contact time, never archive lastFactAckAt.
+        const savedQuota = storage.saveQuotaSnapshot(
+          {
+            harness: "codex",
+            observedAt: "2026-12-14T01:00:30.000Z",
+            windows: [],
+          },
+          { targetHubUrl: hubB },
+        );
+        const quotaBatch = storage.readPendingOutboxBatch({
+          targetHubUrl: hubB,
+        });
+        assert.ok(quotaBatch !== undefined);
+        const quotaRows = quotaBatch.sentRows.filter(
+          (r) => r.factKind === "quota_snapshot",
+        );
+        assert.equal(quotaRows.length, 1);
+        storage.applyHubBatchAck({
+          targetHubUrl: hubB,
+          sentRows: quotaRows,
+          ack: {
+            acked: [
+              {
+                factKind: "quota_snapshot",
+                factId: savedQuota.snapshotId,
+                factHash: quotaRows[0]!.factHash,
+              },
+            ],
+            unconfirmed: [],
+            conflicts: [],
+          },
+          syncedAt: "2026-12-14T01:00:45.000Z",
+          hadTelemetry: false,
+        });
+
+        const sesBStatusBeforeAck =
+          storage.getSessionArchiveSyncStatus("ses_hb_only");
+        assert.equal(sesBStatusBeforeAck.archiveHubUrl, hubB);
+        assert.equal(sesBStatusBeforeAck.state, "pending");
+        assert.equal(sesBStatusBeforeAck.lastFactAckAt, undefined);
+        assert.equal(sesBStatusBeforeAck.lastSyncAt, undefined);
+        assert.equal(
+          sesBStatusBeforeAck.lastHeartbeatAt,
+          "2026-12-14T01:00:45.000Z",
+        );
+
+        // Even with unconfirmed ack (deletedCount=0) and hadTelemetry=true, lastFactAckAt stays undefined!
+        const batchBeforeAck = storage.readPendingOutboxBatch({
+          targetHubUrl: hubB,
+        });
+        assert.ok(batchBeforeAck !== undefined);
+        storage.applyHubBatchAck({
+          targetHubUrl: hubB,
+          sentRows: batchBeforeAck.sentRows,
+          ack: {
+            acked: [],
+            unconfirmed: [
+              {
+                factKind: "turn",
+                factId: invokedB.turn.turnId,
+                reason: "UNCONFIRMED",
+              },
+            ],
+            conflicts: [],
+          },
+          syncedAt: "2026-12-14T01:01:00.000Z",
+          hadTelemetry: true,
+        });
+        const afterUnconfirmed =
+          storage.getSessionArchiveSyncStatus("ses_hb_only");
+        assert.equal(afterUnconfirmed.state, "pending");
+        assert.equal(afterUnconfirmed.lastFactAckAt, undefined);
+        assert.equal(
+          afterUnconfirmed.lastHeartbeatAt,
+          "2026-12-14T01:01:00.000Z",
+        );
+
+        // Settle Turn 1 and ack all pending facts for Turn 1 on Hub B -> confirmed, lastFactAckAt advances!
+        storage.settleTurn({
+          turnId: invokedB.turn.turnId,
+          status: "completed",
+          resultText: "turn 1 done",
+          observedTarget: { nativeSessionId: "nat_hb_1" },
+          nativeContextRecoverable: true,
+        });
+        const batchAck = storage.readPendingOutboxBatch({ targetHubUrl: hubB });
+        assert.ok(batchAck !== undefined);
+        const factAckAt = "2026-12-14T01:02:00.000Z";
+        storage.applyHubBatchAck({
+          targetHubUrl: hubB,
+          sentRows: batchAck.sentRows,
+          ack: {
+            acked: batchAck.sentRows.map((r) => ({
+              factKind: r.factKind,
+              factId: r.factId,
+              factHash: r.factHash,
+            })),
+            unconfirmed: [],
+            conflicts: [],
+          },
+          syncedAt: factAckAt,
+          hadTelemetry: false,
+        });
+        const turn1Id = invokedB.turn.turnId;
+        assert.equal(
+          storage.getSessionArchiveSyncStatus("ses_hb_only").state,
+          "confirmed",
+        );
+        assert.equal(
+          storage.getSessionArchiveSyncStatus("ses_hb_only").lastFactAckAt,
+          factAckAt,
+        );
+
+        // Later heartbeat advances lastHeartbeatAt without changing lastFactAckAt.
+        const laterHb = "2026-12-14T01:03:00.000Z";
+        storage.recordHubTelemetrySynced(hubB, laterHb);
+        const afterLaterHb = storage.getSessionArchiveSyncStatus("ses_hb_only");
+        assert.equal(afterLaterHb.lastFactAckAt, factAckAt);
+        assert.equal(afterLaterHb.lastSyncAt, factAckAt);
+        assert.equal(afterLaterHb.lastHeartbeatAt, laterHb);
+
+        // Add Turn 2 while offline: Turn 1 remains confirmed, Turn 2 and session are pending!
+        const send2 = storage.acceptSend({
+          sessionId: "ses_hb_only",
+          requestHash: "req_hb_turn2",
+          prompt: "turn 2 prompt",
+        });
+        assert.equal(send2.kind, "accepted");
+        if (send2.kind !== "accepted") return;
+
+        assert.equal(
+          storage.getSessionArchiveSyncStatus("ses_hb_only").state,
+          "pending",
+        );
+        assert.equal(
+          storage.getSessionArchiveSyncStatus("ses_hb_only", {
+            turnId: turn1Id,
+          }).state,
+          "confirmed",
+        );
+        assert.equal(
+          storage.getSessionArchiveSyncStatus("ses_hb_only", {
+            turnId: send2.turn.turnId,
+          }).state,
+          "pending",
+        );
+
+        // Record missing_token error on Hub A and check per-hub isolation in listHubSyncStates().
+        storage.recordHubSyncError(
+          hubA,
+          "Missing ingest token for http://hub-a.test",
+          { authState: "missing_token" },
+        );
+        const perHub = storage.listHubSyncStates();
+        const stateA = perHub.find((h) => h.hubUrl === hubA);
+        const stateB = perHub.find((h) => h.hubUrl === hubB);
+        assert.equal(stateA?.authState, "missing_token");
+        assert.equal(
+          stateA?.lastSyncError,
+          "Missing ingest token for http://hub-a.test",
+        );
+        assert.equal(stateB?.authState, "ok");
+        assert.equal(stateB?.lastFactAckAt, factAckAt);
+        assert.equal(stateB?.lastHeartbeatAt, laterHb);
+        assert.ok((stateB?.pendingCount ?? 0) > 0);
+      } finally {
+        storage.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("resolves per-hub tokens dynamically, pauses missing_token hubs without leaking B token to A, isolates 401/403 rejections, and resumes on token restore", async () => {
+    const { dir, storage } = createTempStorage("node-per-hub-auth");
+    try {
+      const hubA = "http://hub-a.test";
+      const hubB = "http://hub-b.test";
+      const tokenA = "secret-ingest-a";
+      const tokenB = "secret-ingest-b";
+
+      const sesA = storage.acceptInvoke({
+        sessionId: "ses_hub_a",
+        requestHash: "req_hub_a",
+        requestedTarget: { harness: "codex", model: "gpt-5.4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "prompt for hub A",
+        archiveMode: "hub",
+        archiveHubUrl: hubA,
+      });
+      assert.equal(sesA.kind, "accepted");
+
+      const sesB = storage.acceptInvoke({
+        sessionId: "ses_hub_b",
+        requestHash: "req_hub_b",
+        requestedTarget: { harness: "codex", model: "gpt-5.4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "prompt for hub B",
+        archiveMode: "hub",
+        archiveHubUrl: hubB,
+      });
+      assert.equal(sesB.kind, "accepted");
+
+      const tokensByHub = new Map<string, string>([[hubB, tokenB]]);
+      let rejectHubA = false;
+      const seenAuthByHub = new Map<string, (string | null)[]>();
+      const telemetryUrls: string[] = [];
+
+      const syncer = new OutboxSyncer({
+        storage,
+        getArchiveConfig: () => ({
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: hubB,
+        }),
+        getDefaultHubUrl: () => hubB,
+        resolveHubAuth: (url) => {
+          const token = tokensByHub.get(url) ?? null;
+          return token !== null
+            ? { token, source: "ephemeral" }
+            : { token: null, source: "none" };
+        },
+        getTelemetrySnapshot: () => ({
+          catalog: {
+            nodeId: "node-per-hub-auth",
+            observedAt: new Date().toISOString(),
+            harnesses: [],
+            models: [],
+          },
+        }),
+        fetchImpl: async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          const base = url.replace(/\/api\/v1\/ingest\/batch$/u, "");
+          const authHeader = new Headers(init?.headers).get("authorization");
+          const list = seenAuthByHub.get(base) ?? [];
+          list.push(authHeader);
+          seenAuthByHub.set(base, list);
+
+          const payload = hubIngestBatchRequestSchema.parse(
+            JSON.parse(typeof init?.body === "string" ? init.body : ""),
+          );
+          if (
+            payload.catalog !== undefined ||
+            payload.diagnostics !== undefined
+          ) {
+            telemetryUrls.push(base);
+          }
+
+          if (
+            base === hubA &&
+            (rejectHubA || authHeader !== `Bearer ${tokenA}`)
+          ) {
+            return new Response(
+              JSON.stringify({ code: "UNAUTHORIZED", message: "bad token A" }),
+              { status: 401, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (base === hubB && authHeader !== `Bearer ${tokenB}`) {
+            return new Response(
+              JSON.stringify({ code: "UNAUTHORIZED", message: "bad token B" }),
+              { status: 401, headers: { "content-type": "application/json" } },
+            );
+          }
+
+          return new Response(
+            JSON.stringify({
+              acked: [
+                ...payload.blobs.map((b) => ({
+                  factKind: "blob" as const,
+                  factId: b.blobHash,
+                  factHash: b.blobHash,
+                })),
+                ...payload.sessions.map((s) => ({
+                  factKind: "session" as const,
+                  factId: s.session.sessionId,
+                  factHash: s.factHash,
+                })),
+                ...payload.turns.map((t) => ({
+                  factKind: "turn" as const,
+                  factId: t.turn.turnId,
+                  factHash: t.factHash,
+                })),
+                ...payload.transcriptEntries.map((e) => ({
+                  factKind: "transcript_entry" as const,
+                  factId: e.entry.entryId,
+                  factHash: e.factHash,
+                })),
+                ...payload.milestones.map((m) => ({
+                  factKind: "milestone" as const,
+                  factId: m.milestone.milestoneId,
+                  factHash: m.factHash,
+                })),
+              ],
+              unconfirmed: [],
+              conflicts: [],
+            } satisfies HubIngestBatchAck),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+
+      // Phase 1: Only Hub B has a token; Hub A has missing_token -> zero HTTP requests to Hub A!
+      await syncer.flushOnce({ includeTelemetry: true });
+      assert.equal(seenAuthByHub.get(hubA), undefined);
+      assert.deepStrictEqual(seenAuthByHub.get(hubB), [`Bearer ${tokenB}`]);
+      assert.deepStrictEqual(telemetryUrls, [hubB]);
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hub_b").state,
+        "confirmed",
+      );
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hub_a").state,
+        "pending",
+      );
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hub_a").authState,
+        "missing_token",
+      );
+      const states1 = storage.listHubSyncStates();
+      const stateA1 = states1.find((s) => s.hubUrl === hubA);
+      assert.equal(stateA1?.authState, "missing_token");
+      assert.ok((stateA1?.pendingCount ?? 0) > 0);
+      assert.equal(stateA1?.lastSyncError?.includes(tokenB), false);
+
+      // Phase 2: Provide wrong token for Hub A -> Hub A gets 401 -> authState = 'rejected',
+      // while Hub B continues receiving telemetry & new sessions unblocked!
+      tokensByHub.set(hubA, "wrong-token-for-a");
+      rejectHubA = true;
+      const sesB2 = storage.acceptInvoke({
+        sessionId: "ses_hub_b_2",
+        requestHash: "req_hub_b_2",
+        requestedTarget: { harness: "codex", model: "gpt-5.4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "second for B",
+        archiveMode: "hub",
+        archiveHubUrl: hubB,
+      });
+      assert.equal(sesB2.kind, "accepted");
+
+      await syncer.flushOnce({ includeTelemetry: true, respectBackoff: false });
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hub_b_2").state,
+        "confirmed",
+      );
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hub_a").state,
+        "pending",
+      );
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hub_a").authState,
+        "rejected",
+      );
+
+      // Phase 3: Restore valid tokenA for Hub A -> backlog drains to Hub A with tokenA only!
+      rejectHubA = false;
+      tokensByHub.set(hubA, tokenA);
+      await syncer.flushOnce({ respectBackoff: false });
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hub_a").state,
+        "confirmed",
+      );
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hub_a").authState,
+        "ok",
+      );
+      assert.equal(
+        seenAuthByHub.get(hubA)?.includes(`Bearer ${tokenB}`),
+        false,
+      );
+      assert.equal(
+        seenAuthByHub.get(hubB)?.includes(`Bearer ${tokenA}`),
+        false,
+      );
+      assert.equal(
+        telemetryUrls.every((u) => u === hubB),
+        true,
+      );
+
+      await syncer.stop();
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("tracks ephemeral per-hub env tokens in DaemonCoordinator without persisting them and exposes per-hub diagnostics", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-coord-per-hub-"));
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://127.0.0.1:19991";
+    const hubB = "http://127.0.0.1:19992";
+    const tokenA = "ephemeral-secret-token-a";
+    const tokenB = "ephemeral-secret-token-b";
+    try {
+      // 1. Start coordinator with Hub A trailing slash + tokenA, create a pending session, then shut down.
+      const storage1 = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-coord-per-hub",
+      });
+      const coord1 = new DaemonCoordinator({
+        storage: storage1,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: `${hubA}/`,
+          STAR_HUB_INGEST_TOKEN: tokenA,
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        assert.deepStrictEqual(coord1.resolveHubAuth(`${hubA}/`), {
+          token: tokenA,
+          source: "ephemeral",
+        });
+        assert.deepStrictEqual(coord1.resolveHubAuth(hubB), {
+          token: null,
+          source: "none",
+        });
+        const accepted = storage1.acceptInvoke({
+          sessionId: "ses_coord_a",
+          requestHash: "req_coord_a",
+          requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+          effortSelection: "harness_default",
+          workspace: createWorkspace(dir),
+          prompt: "queued for A",
+          archiveMode: "hub",
+          archiveHubUrl: hubA,
+        });
+        assert.equal(accepted.kind, "accepted");
+      } finally {
+        await coord1.shutdown();
+      }
+
+      // 2. Restart coordinator with Hub B + tokenB -> tokenA must NOT be persisted anywhere!
+      const storage2 = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-coord-per-hub",
+      });
+      const coord2 = new DaemonCoordinator({
+        storage: storage2,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_TOKEN: tokenB,
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        assert.deepStrictEqual(coord2.resolveHubAuth(hubA), {
+          token: null,
+          source: "none",
+        });
+        assert.deepStrictEqual(coord2.resolveHubAuth(hubB), {
+          token: tokenB,
+          source: "ephemeral",
+        });
+
+        const diag = await coord2.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        assert.equal(diag.outbox.configuredHubUrl, hubB);
+        const hubADiag = diag.outbox.hubs?.find((h) => h.hubUrl === hubA);
+        const hubBDiag = diag.outbox.hubs?.find((h) => h.hubUrl === hubB);
+        assert.ok(hubADiag !== undefined);
+        assert.ok(hubBDiag !== undefined);
+        assert.equal(hubADiag.isDefault, false);
+        assert.equal(hubADiag.authState, "missing_token");
+        assert.equal(hubADiag.authAvailable, false);
+        assert.ok(hubADiag.pendingCount > 0);
+        assert.equal(hubBDiag.isDefault, true);
+        assert.equal(hubBDiag.authAvailable, true);
+        assert.equal(hubBDiag.authSource, "ephemeral");
+
+        const sesADetail = coord2.getSessionDetail("ses_coord_a");
+        assert.equal(sesADetail?.archiveSync.authState, "missing_token");
+        assert.equal(sesADetail?.archiveSync.state, "pending");
+
+        // Neither token may appear in diagnostics or session detail JSON.
+        const serialized = JSON.stringify({ diag, sesADetail });
+        assert.equal(serialized.includes(tokenA), false);
+        assert.equal(serialized.includes(tokenB), false);
+      } finally {
+        await coord2.shutdown();
+      }
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

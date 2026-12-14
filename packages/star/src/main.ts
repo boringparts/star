@@ -94,6 +94,39 @@ function formatObservedTargetLabel(observed: ObservedTarget): string {
   return parts.join(" ");
 }
 
+function formatArchiveSyncSummary(
+  archiveMode: string,
+  sync:
+    | {
+        readonly state: "local_only" | "pending" | "confirmed";
+        readonly authState?: "ok" | "missing_token" | "rejected" | undefined;
+        readonly pendingCount: number;
+        readonly pendingBytes: number;
+        readonly lastSyncAt?: string | undefined;
+        readonly lastSyncError?: string | undefined;
+      }
+    | undefined,
+): string {
+  if (sync === undefined) {
+    return archiveMode;
+  }
+  if (sync.state === "pending") {
+    const authPart =
+      sync.authState !== undefined && sync.authState !== "ok"
+        ? `, auth=${sync.authState}`
+        : "";
+    const errPart =
+      sync.lastSyncError !== undefined
+        ? `, error=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}`
+        : "";
+    return `pending (count=${String(sync.pendingCount)}, bytes=${String(sync.pendingBytes)}${authPart}${errPart})`;
+  }
+  if (sync.state === "confirmed") {
+    return `confirmed${sync.lastSyncAt !== undefined ? ` (at=${sync.lastSyncAt})` : ""}`;
+  }
+  return "local_only";
+}
+
 function formatTargetObservationLines(options: {
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
@@ -1267,15 +1300,10 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   session: (payload) => {
-                    const sync = payload.archiveSync;
-                    const syncSummary =
-                      sync === undefined
-                        ? payload.session.archiveMode
-                        : sync.state === "pending"
-                          ? `pending (count=${String(sync.pendingCount)}, bytes=${String(sync.pendingBytes)}${sync.lastSyncError !== undefined ? `, error=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}` : ""})`
-                          : sync.state === "confirmed"
-                            ? `confirmed${sync.lastSyncAt !== undefined ? ` (at=${sync.lastSyncAt})` : ""}`
-                            : "local_only";
+                    const syncSummary = formatArchiveSyncSummary(
+                      payload.session.archiveMode,
+                      payload.archiveSync,
+                    );
                     const lines: [string, ...string[]] = [
                       `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sync=${syncSummary}`,
                       `Target: ${payload.session.executionTarget.harness}/${payload.session.executionTarget.model} (${payload.session.effortSelection})`,
@@ -1303,15 +1331,10 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     return text.lines(lines);
                   },
                   turn: (payload) => {
-                    const sync = payload.archiveSync;
-                    const syncSummary =
-                      sync === undefined
-                        ? payload.session.archiveMode
-                        : sync.state === "pending"
-                          ? `pending (count=${String(sync.pendingCount)}, bytes=${String(sync.pendingBytes)}${sync.lastSyncError !== undefined ? `, error=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}` : ""})`
-                          : sync.state === "confirmed"
-                            ? `confirmed${sync.lastSyncAt !== undefined ? ` (at=${sync.lastSyncAt})` : ""}`
-                            : "local_only";
+                    const syncSummary = formatArchiveSyncSummary(
+                      payload.session.archiveMode,
+                      payload.archiveSync,
+                    );
                     const lines: [string, ...string[]] = [
                       `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sync=${syncSummary}`,
                       `Target: ${payload.turn.requestedTarget.harness}/${payload.turn.requestedTarget.model} (${payload.turn.effortSelection})`,
@@ -1996,6 +2019,27 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       `Storage: dbBytes=${String(diagnostics.storage.dbBytes)} blobBytes=${String(diagnostics.storage.blobBytes)}${diskAvail} capacityBlocked=${String(diagnostics.storage.capacityBlocked)} gaps=${String(diagnostics.transcriptGapsCount)}`,
                       `Outbox:${outboxHub} pendingCount=${String(diagnostics.outbox.pendingCount)} pendingBytes=${String(diagnostics.outbox.pendingBytes)} ackedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
                     ];
+                    for (const hub of diagnostics.outbox.hubs ?? []) {
+                      const rolePart =
+                        hub.isDefault === true
+                          ? " default=true"
+                          : " default=false";
+                      const factAckPart =
+                        hub.lastFactAckAt !== undefined
+                          ? ` lastFactAckAt=${hub.lastFactAckAt}`
+                          : "";
+                      const heartbeatPart =
+                        hub.lastHeartbeatAt !== undefined
+                          ? ` lastHeartbeatAt=${hub.lastHeartbeatAt}`
+                          : "";
+                      const hubErrPart =
+                        hub.lastSyncError !== undefined
+                          ? ` lastSyncError=${toSingleSafeLine(hub.lastSyncError, hub.lastSyncError)}`
+                          : "";
+                      lines.push(
+                        `OutboxHub: url=${hub.hubUrl}${rolePart} auth=${hub.authState} pendingCount=${String(hub.pendingCount)} pendingBytes=${String(hub.pendingBytes)} ackedCount=${String(hub.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
+                      );
+                    }
                     for (const proc of diagnostics.workerPool
                       .managedProcesses) {
                       lines.push(

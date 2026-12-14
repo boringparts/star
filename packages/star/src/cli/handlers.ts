@@ -8,6 +8,7 @@ import {
   type ArchiveMode,
   type DaemonDiagnostics,
   type GcResponse,
+  type HubOutboxAuthState,
   type InterruptResponse,
   type MilestoneEvent,
   type QuotaResponse,
@@ -448,8 +449,11 @@ export type ArchiveSyncSummary = {
   readonly archiveMode: "local_only" | "hub";
   readonly archiveHubUrl?: string;
   readonly state: "local_only" | "pending" | "confirmed";
+  readonly authState?: HubOutboxAuthState;
   readonly pendingCount: number;
   readonly pendingBytes: number;
+  readonly lastFactAckAt?: string;
+  readonly lastHeartbeatAt?: string;
   readonly lastSyncAt?: string;
   readonly lastSyncError?: string;
 };

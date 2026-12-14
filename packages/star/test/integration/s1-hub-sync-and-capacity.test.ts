@@ -6,6 +6,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -44,6 +46,7 @@ import {
 } from "../support/test-harness.ts";
 
 const INGEST_TOKEN_A = "t07-ingest-token-a";
+const INGEST_TOKEN_B = "t07-ingest-token-b";
 const READ_TOKEN_A = "t07-read-token-a";
 const READ_TOKEN_B = "t07-read-token-b";
 
@@ -201,12 +204,14 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
   readonly proxyUrl: string;
   setMode: (next: ProxyMode) => void;
   getSeenModes: () => readonly ProxyMode[];
+  getSeenAuthorizationHeaders: () => readonly (string | undefined)[];
   getBatchRequestCount: () => number;
   getOutOfOrderAppliedCount: () => number;
   stop: () => Promise<void>;
 }> {
   let mode: ProxyMode = "normal";
   const seenModes: ProxyMode[] = [];
+  const seenAuthHeaders: (string | undefined)[] = [];
   let batchRequestCount = 0;
   let outOfOrderAppliedCount = 0;
 
@@ -216,6 +221,11 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
     seenModes.push(currentMode);
     if (req.url === "/api/v1/ingest/batch") {
       batchRequestCount += 1;
+      seenAuthHeaders.push(
+        typeof req.headers.authorization === "string"
+          ? req.headers.authorization
+          : undefined,
+      );
     }
 
     const chunks: Buffer[] = [];
@@ -325,6 +335,7 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
       mode = next;
     },
     getSeenModes: () => [...seenModes],
+    getSeenAuthorizationHeaders: () => [...seenAuthHeaders],
     getBatchRequestCount: () => batchRequestCount,
     getOutOfOrderAppliedCount: () => outOfOrderAppliedCount,
     stop: async () => {
@@ -871,10 +882,11 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
       });
       const hubB = await startBuiltHubServer({
         dbPath: path.join(hubTempDir, "hub-b.sqlite"),
-        ingestToken: INGEST_TOKEN_A,
+        ingestToken: INGEST_TOKEN_B,
         readToken: READ_TOKEN_B,
       });
       const proxyA = await startFaultProxy(hubA.baseUrl);
+      const proxyB = await startFaultProxy(hubB.baseUrl);
       const binDir = path.join(hubTempDir, "mock-bins");
       const pngBytes = Uint8Array.from([
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef,
@@ -1495,9 +1507,34 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               "preserved-unknown-field",
             );
 
-            // Phase 3: Queue offline turn 2 on sidCodex while Hub A rejects with 401,
-            // then switch STAR_HUB_URL to Hub B and exercise out-of-order delivery
-            // (withholding blobs/attachments & reversing transcriptEntries once -> unconfirmed -> converge)!
+            // Phase 3: Queue offline turn 2 on sidCodex AND create an unstarted session on Hub A (with trailing slash)
+            // while Hub A rejects with 401, then switch STAR_HUB_URL to Hub B (distinct INGEST_TOKEN_B, missing INGEST_TOKEN_A).
+            // Hub A MUST receive zero unauthorized/cross-token requests and record missing_token;
+            // unstarted Hub A session STILL executes first turn bound to Hub A;
+            // then restore Hub A token and verify out-of-order recovery & full convergence!
+            const createdUnderA = await runSourceCliCommand({
+              args: [
+                "create",
+                "--harness",
+                "codex",
+                "--model",
+                "gpt-5.4",
+                "--workspace",
+                "inherit",
+              ],
+              cwd: envCtx.repoDir,
+              env: {
+                ...hubAEnv,
+                STAR_HUB_URL: `${proxyA.proxyUrl}/`,
+              },
+            });
+            assert.equal(createdUnderA.exitCode, 0, createdUnderA.stderr);
+            const sidAUnstarted = parseStructuredData<{
+              readonly sessionId: string;
+              readonly archiveHubUrl?: string;
+            }>(createdUnderA.stdout).data;
+            assert.equal(sidAUnstarted.archiveHubUrl, proxyA.proxyUrl);
+
             proxyA.setMode("401");
             const cdxTurn2 = await runSourceCliCommand({
               args: ["send", sidCodex, "-p", "after-switch-stays-on-hub-a"],
@@ -1512,12 +1549,29 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
             });
 
             await envCtx.stopDaemonGracefully();
+            const proxyACountBeforeHubB = proxyA.getBatchRequestCount();
             proxyA.setMode("out_of_order_once");
             const hubBEnv = {
               ...envCtx.env,
-              STAR_HUB_URL: hubB.baseUrl,
-              STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+              STAR_HUB_URL: `${proxyB.proxyUrl}/`,
+              STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_B,
             };
+
+            // Ephemeral env tokens MUST NOT be persisted anywhere inside stateDir.
+            for (const entry of readdirSync(envCtx.stateDir, {
+              withFileTypes: true,
+            })) {
+              if (!entry.isFile()) continue;
+              const rawBytes = readFileSync(
+                path.join(envCtx.stateDir, entry.name),
+              );
+              assert.equal(
+                rawBytes.includes(INGEST_TOKEN_A),
+                false,
+                `State file ${entry.name} must not persist Hub A token`,
+              );
+            }
+
             const sidHubBOnly = await runSourceCliCommand({
               args: [
                 "invoke",
@@ -1543,18 +1597,174 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               env: hubBEnv,
             });
 
-            // Wait for BOTH: sidCodex Turn 2 caught up to Hub A ONLY (after out-of-order unconfirmed recovery), and hubBSid synced to Hub B ONLY.
+            // Unstarted session created under Hub A STILL executes first turn locally while daemon points to Hub B,
+            // and freezes its archive destination to Hub A.
+            const unstartedSend = await runSourceCliCommand({
+              args: ["send", sidAUnstarted.sessionId, "-p", "run codex sample"],
+              cwd: envCtx.repoDir,
+              env: hubBEnv,
+            });
+            assert.equal(unstartedSend.exitCode, 0, unstartedSend.stderr);
+            const unstartedSendData = parseStructuredData<{
+              readonly archiveMode: string;
+              readonly archiveHubUrl?: string;
+            }>(unstartedSend.stdout).data;
+            assert.equal(unstartedSendData.archiveMode, "hub");
+            assert.equal(unstartedSendData.archiveHubUrl, proxyA.proxyUrl);
+            await runSourceCliCommand({
+              args: ["close", sidAUnstarted.sessionId],
+              cwd: envCtx.repoDir,
+              env: hubBEnv,
+            });
+
+            await waitFor(
+              async () => {
+                const rB = await hubBRead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: hubBSid },
+                });
+                return rB.status === 200 ? true : undefined;
+              },
+              15_000,
+              "new session synced to Hub B",
+            );
+
+            // Doctor and status must report missing_token for Hub A while Hub B is ok,
+            // and Hub A must receive ZERO requests during the Hub B phase.
+            const diagDuringB = parseStructuredData<{
+              readonly diagnostics: {
+                readonly outbox: {
+                  readonly configuredHubUrl?: string;
+                  readonly hubs?: readonly {
+                    readonly hubUrl: string;
+                    readonly isDefault?: boolean;
+                    readonly authState: string;
+                    readonly authAvailable?: boolean;
+                    readonly pendingCount: number;
+                    readonly lastSyncError?: string;
+                  }[];
+                };
+              };
+            }>(
+              (
+                await runSourceCliCommand({
+                  args: ["doctor", "--no-refresh", "--json"],
+                  cwd: envCtx.repoDir,
+                  env: hubBEnv,
+                })
+              ).stdout,
+            ).data.diagnostics;
+            assert.equal(diagDuringB.outbox.configuredHubUrl, proxyB.proxyUrl);
+            const hubBDiag = diagDuringB.outbox.hubs?.find(
+              (h) => h.hubUrl === proxyB.proxyUrl,
+            );
+            const hubADiag = diagDuringB.outbox.hubs?.find(
+              (h) => h.hubUrl === proxyA.proxyUrl,
+            );
+            assert.equal(hubBDiag?.isDefault, true);
+            assert.equal(hubBDiag?.authState, "ok");
+            assert.equal(hubBDiag?.authAvailable, true);
+            assert.equal(hubADiag?.isDefault, false);
+            assert.equal(hubADiag?.authState, "missing_token");
+            assert.equal(hubADiag?.authAvailable, false);
+            assert.ok((hubADiag?.pendingCount ?? 0) > 0);
+            assert.equal(
+              proxyA.getBatchRequestCount(),
+              proxyACountBeforeHubB,
+              "Hub A must receive zero requests while Hub A token is absent",
+            );
+
+            const codexStatusMissing = parseStructuredData<{
+              readonly archiveSync?: {
+                readonly state: string;
+                readonly authState?: string;
+                readonly lastSyncError?: string;
+              };
+            }>(
+              (
+                await runSourceCliCommand({
+                  args: ["status", sidCodex, "--json"],
+                  cwd: envCtx.repoDir,
+                  env: hubBEnv,
+                })
+              ).stdout,
+            ).data;
+            assert.equal(codexStatusMissing.archiveSync?.state, "pending");
+            assert.equal(
+              codexStatusMissing.archiveSync?.authState,
+              "missing_token",
+            );
+
+            const diagTextDuringB = await runSourceCliCommand({
+              args: ["doctor", "--no-refresh", "--output", "text"],
+              cwd: envCtx.repoDir,
+              env: hubBEnv,
+            });
+            assert.equal(diagTextDuringB.exitCode, 0, diagTextDuringB.stderr);
+            assert.equal(
+              diagTextDuringB.stdout.includes(
+                `OutboxHub: url=${proxyA.proxyUrl}`,
+              ),
+              true,
+            );
+            assert.equal(
+              diagTextDuringB.stdout.includes("auth=missing_token"),
+              true,
+            );
+            assert.equal(
+              diagTextDuringB.stdout.includes(INGEST_TOKEN_A),
+              false,
+            );
+            assert.equal(
+              diagTextDuringB.stdout.includes(INGEST_TOKEN_B),
+              false,
+            );
+
+            const statusTextMissing = await runSourceCliCommand({
+              args: ["status", sidCodex, "--output", "text"],
+              cwd: envCtx.repoDir,
+              env: hubBEnv,
+            });
+            assert.equal(
+              statusTextMissing.exitCode,
+              0,
+              statusTextMissing.stderr,
+            );
+            assert.equal(
+              statusTextMissing.stdout.includes("auth=missing_token"),
+              true,
+            );
+
+            // Restore Hub A credentials via restart with hubAEnv -> backlog resumes and drains via out-of-order recovery!
+            await envCtx.stopDaemonGracefully();
+            const resumedDoc = await runSourceCliCommand({
+              args: ["doctor", "--no-refresh", "--json"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            assert.equal(resumedDoc.exitCode, 0, resumedDoc.stderr);
+
+            // Wait for sidCodex Turn 2 AND sidAUnstarted caught up to Hub A ONLY (after out-of-order unconfirmed recovery).
             await waitFor(
               async () => {
                 const sA = await getHubSession(sidCodex);
+                const rUnstarted = await hubARead.api.v1.sessions[
+                  ":sessionId"
+                ].$get({
+                  param: { sessionId: sidAUnstarted.sessionId },
+                });
+                if (rUnstarted.status !== 200) return undefined;
+                const sUnstarted =
+                  (await rUnstarted.json()) as HubSessionDetailResponse;
                 return sA.turns.length === 2 &&
                   sA.session.lifecycle === "closed" &&
+                  sUnstarted.turns.length === 1 &&
+                  sUnstarted.session.lifecycle === "closed" &&
                   proxyA.getOutOfOrderAppliedCount() >= 1
                   ? sA
                   : undefined;
               },
               15_000,
-              "old session turn 2 synced to original Hub A after out-of-order batch",
+              "old sessions synced to original Hub A after token restore and out-of-order batch",
             );
             const hubCodexFinal = await getHubSession(sidCodex);
             assertStrictlyIncreasingSequence(
@@ -1566,20 +1776,18 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               hubCodexFinal.usageLedger[1]?.quotaSnapshotId,
               codexSnap.snapshotId,
             );
-            await waitFor(
-              async () => {
-                const rB = await hubBRead.api.v1.sessions[":sessionId"].$get({
-                  param: { sessionId: hubBSid },
-                });
-                return rB.status === 200 ? true : undefined;
-              },
-              15_000,
-              "new session synced to Hub B",
-            );
             assert.equal(
               (
                 await hubBRead.api.v1.sessions[":sessionId"].$get({
                   param: { sessionId: sidCodex },
+                })
+              ).status,
+              404,
+            );
+            assert.equal(
+              (
+                await hubBRead.api.v1.sessions[":sessionId"].$get({
+                  param: { sessionId: sidAUnstarted.sessionId },
                 })
               ).status,
               404,
@@ -1591,6 +1799,20 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                 })
               ).status,
               404,
+            );
+            assert.equal(
+              proxyA
+                .getSeenAuthorizationHeaders()
+                .includes(`Bearer ${INGEST_TOKEN_B}`),
+              false,
+              "Hub A must never receive Hub B's ingest token",
+            );
+            assert.equal(
+              proxyB
+                .getSeenAuthorizationHeaders()
+                .includes(`Bearer ${INGEST_TOKEN_A}`),
+              false,
+              "Hub B must never receive Hub A's ingest token",
             );
 
             // Phase 4: Wipe local SQLite DB completely and restart with same nodeId;
@@ -1628,10 +1850,341 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
           },
         );
       } finally {
+        await proxyB.stop();
         await proxyA.stop();
         await hubA.stop();
         await hubB.stop();
         rmSync(hubTempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  void it(
+    "separates node heartbeats from archive fact confirmation, isolates 401/403 rejections between two real Hubs, and verifies public Hub exports",
+    { timeout: 60_000 },
+    async (t) => {
+      const tempDir = mkdtempSync(path.join(tmpdir(), "star-real-hub-iso-"));
+      const hubA = await startBuiltHubServer({
+        dbPath: path.join(tempDir, "hub-a.sqlite"),
+        ingestToken: INGEST_TOKEN_A,
+        readToken: READ_TOKEN_A,
+      });
+      const hubB = await startBuiltHubServer({
+        dbPath: path.join(tempDir, "hub-b.sqlite"),
+        ingestToken: INGEST_TOKEN_B,
+        readToken: READ_TOKEN_B,
+      });
+      const proxyA = await startFaultProxy(hubA.baseUrl);
+      const proxyB = await startFaultProxy(hubB.baseUrl);
+      const binDir = path.join(tempDir, "bin");
+      const cfgPath = path.join(tempDir, "acp.json");
+      installFakeAcpBinaries({ binDir, configPath: cfgPath });
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["medium"],
+              defaultEffort: "medium",
+              enabled: true,
+            },
+          ],
+          turns: [
+            { matchPrompt: "turn-one", resultText: "res-one" },
+            { matchPrompt: "turn-two", resultText: "res-two" },
+            { matchPrompt: "hub-b-job", resultText: "res-b" },
+          ],
+        }),
+        "utf8",
+      );
+
+      try {
+        await withIsolatedTestEnv(
+          t,
+          {
+            extraEnv: {
+              PATH: `${binDir}:${process.env.PATH ?? ""}`,
+              STAR_FAKE_ACP_CONFIG: cfgPath,
+              STAR_NODE_NAME: "node-iso-check",
+              STAR_HUB_SYNC_INTERVAL_MS: "120",
+              STAR_DISABLE_AGY_QUOTA: "1",
+            },
+          },
+          async (envCtx) => {
+            const hubARead = makeHubReadClient(hubA.baseUrl, READ_TOKEN_A);
+            const hubBRead = makeHubReadClient(hubB.baseUrl, READ_TOKEN_B);
+
+            const paths = resolveStarPaths(
+              envCtx.env,
+              envCtx.env.HOME ?? tmpdir(),
+            );
+            const storage = new StarStorage({
+              dbPath: paths.dbPath,
+              stateDir: paths.stateDir,
+              nodeId: "node-iso-check",
+            });
+            const coordinator = new DaemonCoordinator({
+              storage,
+              daemonEnv: {
+                ...envCtx.env,
+                STAR_HUB_URL: proxyA.proxyUrl,
+                STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+              },
+              dbInitMs: 1,
+            });
+            const app = createDaemonApp(coordinator);
+            const server = createAdaptorServer({ fetch: app.fetch });
+            await new Promise<void>((resolve, reject) => {
+              server.once("error", reject);
+              server.listen(paths.ipcEndpoint, () => {
+                server.off("error", reject);
+                resolve();
+              });
+            });
+            writeFileSync(
+              paths.endpointRecordPath,
+              `${paths.ipcEndpoint}\n`,
+              "utf8",
+            );
+
+            try {
+              // 1. Let Hub A receive at least one telemetry-only heartbeat while zero sessions exist.
+              const hubAAfterHeartbeat = await waitFor(
+                async () => {
+                  const diag = await coordinator.getDiagnostics({
+                    cwd: envCtx.repoDir,
+                    refreshHarnesses: false,
+                  });
+                  const stateA = diag.outbox.hubs?.find(
+                    (h) => h.hubUrl === proxyA.proxyUrl,
+                  );
+                  return stateA?.lastHeartbeatAt !== undefined
+                    ? stateA
+                    : undefined;
+                },
+                8000,
+                "Hub A heartbeat timestamp recorded",
+              );
+              assert.equal(hubAAfterHeartbeat.lastFactAckAt, undefined);
+
+              // 2. Take Hub A offline, create & run Turn 1 on Hub A -> heartbeat must NOT mark Turn 1 or Session confirmed!
+              proxyA.setMode("down");
+              const invA = await runSourceCliCommand({
+                args: [
+                  "invoke",
+                  "--harness",
+                  "mcode",
+                  "--model",
+                  "acme/shared-model",
+                  "--workspace",
+                  "inherit",
+                  "-p",
+                  "turn-one",
+                ],
+                cwd: envCtx.repoDir,
+                env: envCtx.env,
+              });
+              assert.equal(invA.exitCode, 0, invA.stderr);
+              const invAData = parseStructuredData<{
+                readonly sessionId: string;
+                readonly turnId: string;
+              }>(invA.stdout).data;
+
+              const pendingSesStatus = parseStructuredData<{
+                readonly archiveSync?: {
+                  readonly state: string;
+                  readonly lastFactAckAt?: string;
+                  readonly lastHeartbeatAt?: string;
+                  readonly lastSyncAt?: string;
+                };
+              }>(
+                (
+                  await runSourceCliCommand({
+                    args: ["status", invAData.sessionId, "--json"],
+                    cwd: envCtx.repoDir,
+                    env: envCtx.env,
+                  })
+                ).stdout,
+              ).data;
+              assert.equal(pendingSesStatus.archiveSync?.state, "pending");
+              assert.equal(
+                pendingSesStatus.archiveSync?.lastFactAckAt,
+                undefined,
+              );
+              assert.equal(pendingSesStatus.archiveSync?.lastSyncAt, undefined);
+              assert.ok(
+                pendingSesStatus.archiveSync?.lastHeartbeatAt !== undefined,
+              );
+
+              // 3. Bring Hub A back up -> Turn 1 confirms cleanly; then reject Hub A (401/403) during Turn 2,
+              //    register Hub B with INGEST_TOKEN_B simultaneously, and verify Turn 1 stays confirmed,
+              //    Turn 2 stays pending (rejected), and Hub B session syncs unblocked!
+              proxyA.setMode("normal");
+              await waitFor(
+                async () => {
+                  const r = await hubARead.api.v1.sessions[":sessionId"].$get({
+                    param: { sessionId: invAData.sessionId },
+                  });
+                  return r.status === 200 ? true : undefined;
+                },
+                8000,
+                "Session A turn 1 confirmed on Hub A",
+              );
+
+              proxyA.setMode("403");
+              const sendA2 = await runSourceCliCommand({
+                args: ["send", invAData.sessionId, "-p", "turn-two"],
+                cwd: envCtx.repoDir,
+                env: envCtx.env,
+              });
+              assert.equal(sendA2.exitCode, 0, sendA2.stderr);
+              const turn2Id = parseStructuredData<{ readonly turnId: string }>(
+                sendA2.stdout,
+              ).data.turnId;
+
+              await waitFor(
+                async () => {
+                  const diag = await coordinator.getDiagnostics({
+                    cwd: envCtx.repoDir,
+                    refreshHarnesses: false,
+                  });
+                  const stateA = diag.outbox.hubs?.find(
+                    (h) => h.hubUrl === proxyA.proxyUrl,
+                  );
+                  return stateA?.authState === "rejected" ? stateA : undefined;
+                },
+                8000,
+                "Hub A marked rejected on 403",
+              );
+
+              // Turn 1 remains confirmed while Turn 2 and Session report pending/rejected.
+              const turn1Status = parseStructuredData<{
+                readonly archiveSync?: { readonly state: string };
+              }>(
+                (
+                  await runSourceCliCommand({
+                    args: ["status", invAData.turnId, "--json"],
+                    cwd: envCtx.repoDir,
+                    env: envCtx.env,
+                  })
+                ).stdout,
+              ).data;
+              assert.equal(turn1Status.archiveSync?.state, "confirmed");
+
+              const turn2Status = parseStructuredData<{
+                readonly archiveSync?: {
+                  readonly state: string;
+                  readonly authState?: string;
+                };
+              }>(
+                (
+                  await runSourceCliCommand({
+                    args: ["status", turn2Id, "--json"],
+                    cwd: envCtx.repoDir,
+                    env: envCtx.env,
+                  })
+                ).stdout,
+              ).data;
+              assert.equal(turn2Status.archiveSync?.state, "pending");
+              assert.equal(turn2Status.archiveSync?.authState, "rejected");
+
+              // Create a Hub B session directly in storage with Hub B's ephemeral token registered in coordinator
+              // while Hub A continues returning 401/403 -> Hub B syncs cleanly!
+              coordinator.setEphemeralHubToken(proxyB.proxyUrl, INGEST_TOKEN_B);
+              const acceptedB = storage.acceptInvoke({
+                sessionId: "ses_concurrent_hub_b",
+                requestHash: "req_concurrent_hub_b",
+                requestedTarget: {
+                  harness: "mcode",
+                  model: "acme/shared-model",
+                },
+                effortSelection: "harness_default",
+                workspace: {
+                  mode: "inherit",
+                  requestedCwd: envCtx.repoDir,
+                  effectiveCwd: envCtx.repoDir,
+                  repoRoot: envCtx.repoDir,
+                  keepWorktree: false,
+                  worktreeRetained: false,
+                },
+                prompt: "hub-b-job",
+                archiveMode: "hub",
+                archiveHubUrl: proxyB.proxyUrl,
+              });
+              assert.equal(acceptedB.kind, "accepted");
+
+              await waitFor(
+                async () => {
+                  const r = await hubBRead.api.v1.sessions[":sessionId"].$get({
+                    param: { sessionId: "ses_concurrent_hub_b" },
+                  });
+                  return r.status === 200 ? true : undefined;
+                },
+                8000,
+                "Hub B synced while Hub A returned 403",
+              );
+
+              // Recover Hub A -> Turn 2 drains and Hub A export includes both turns while Hub B export only has Hub B session.
+              proxyA.setMode("normal");
+              await waitFor(
+                async () => {
+                  const r = await hubARead.api.v1.sessions[":sessionId"].$get({
+                    param: { sessionId: invAData.sessionId },
+                  });
+                  if (r.status !== 200) return undefined;
+                  const s = (await r.json()) as HubSessionDetailResponse;
+                  return s.turns.length === 2 ? s : undefined;
+                },
+                8000,
+                "Hub A Turn 2 synced after 403 recovery",
+              );
+
+              const exportARes = await hubARead.api.v1.export.jsonl.$get({
+                query: {},
+              });
+              assert.equal(exportARes.status, 200);
+              const exportAText = await exportARes.text();
+              assert.equal(exportAText.includes(invAData.sessionId), true);
+              assert.equal(exportAText.includes("ses_concurrent_hub_b"), false);
+
+              const exportBRes = await hubBRead.api.v1.export.jsonl.$get({
+                query: {},
+              });
+              assert.equal(exportBRes.status, 200);
+              const exportBText = await exportBRes.text();
+              assert.equal(exportBText.includes("ses_concurrent_hub_b"), true);
+              assert.equal(exportBText.includes(invAData.sessionId), false);
+              assert.equal(
+                proxyA
+                  .getSeenAuthorizationHeaders()
+                  .includes(`Bearer ${INGEST_TOKEN_B}`),
+                false,
+              );
+              assert.equal(
+                proxyB
+                  .getSeenAuthorizationHeaders()
+                  .includes(`Bearer ${INGEST_TOKEN_A}`),
+                false,
+              );
+            } finally {
+              await new Promise<void>((resolve) => {
+                server.close(() => resolve());
+              });
+              rmSync(paths.ipcEndpoint, { force: true });
+              await coordinator.shutdown();
+            }
+          },
+        );
+      } finally {
+        await proxyB.stop();
+        await proxyA.stop();
+        await hubA.stop();
+        await hubB.stop();
+        rmSync(tempDir, { recursive: true, force: true });
       }
     },
   );
