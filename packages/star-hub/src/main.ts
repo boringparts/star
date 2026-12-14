@@ -83,13 +83,15 @@ const connectionFields = {
     kind: "valueOption",
     longOption: "--hub-url",
     placeholder: "url",
-    description: "Hub base URL (overrides STAR_HUB_URL).",
+    description:
+      "Hub http(s) base URL (overrides STAR_HUB_URL; invalid values fail without fallback).",
   },
   token: {
     kind: "valueOption",
     longOption: "--token",
     placeholder: "token",
-    description: "Hub read-only bearer token (overrides STAR_HUB_READ_TOKEN).",
+    description:
+      "Hub read-only bearer token (overrides STAR_HUB_READ_TOKEN; ingest tokens return HTTP 403).",
   },
 } as const;
 
@@ -136,13 +138,13 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
 
   const requestFailedDef = {
     description:
-      "Hub URL, authentication, reachability, or HTTP request failed",
+      "Hub URL, auth (401/403), validation (400/422), reachability, filesystem, or strict export check failed",
     exitCode: 1,
     schema: hubFailurePayloadSchema,
   } as const;
 
   const notFoundDef = {
-    description: "Requested resource not found on the Hub",
+    description: "Requested resource not found on the Hub (code: NOT_FOUND)",
     exitCode: 1,
     schema: notFoundFailurePayloadSchema,
   } as const;
@@ -159,6 +161,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         constraints: "Constraints",
         schema: "Contract Discovery",
         examples: "Examples",
+        supplement: "Notes",
       },
       wording: {
         commandPlaceholder: "command",
@@ -184,7 +187,13 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         kind: "rootGroup",
         name: identity.commandName,
         description:
-          "Query archived node catalogs, quotas, sessions, transcripts, diagnostics, and export offline bundles from a star Hub.",
+          "Standalone read-only CLI to query archived node catalogs, quotas, sessions, transcripts, diagnostics, and export offline bundles from a star Hub.",
+        helpSupplement: text.lines([
+          "Standalone read-only query client: requires no local star daemon, local node configuration, or coding harnesses.",
+          "Connection and token scope: --hub-url <url> overrides STAR_HUB_URL (http:// or https:// base URL without credentials, query string, or fragment) and --token <token> overrides STAR_HUB_READ_TOKEN; explicit overrides never fall back to environment variables on invalid or unreachable values. Use a read-only token, not a node ingest token (STAR_HUB_INGEST_TOKEN returns HTTP 403 FORBIDDEN); active bearer tokens are redacted ([REDACTED]) in failure diagnostics.",
+          "Managed sub-agent guard: when STAR_MANAGED=1 or true, every invocation (including --help, --version, and --schema) fails immediately with exit code 1 (MANAGED_RECURSION_FORBIDDEN) before any network or disk operation.",
+          "Snapshot freshness & shorthand: queries return each node's last acknowledged archive/heartbeat snapshot rather than live daemon state (local_only sessions and pending archive uploads not yet acknowledged by this Hub are absent). Pass --json before -- as shorthand for --output=json (default --output=structured).",
+        ]),
       },
 
       ...define.command("nodes")({
@@ -192,25 +201,31 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "nodes",
         description:
-          "List archived nodes with latest heartbeats, harness health, and native quota snapshots.",
+          "List archived nodes with last acknowledged heartbeats, merged harness health, and latest native quota snapshots.",
+        helpSupplement: text.lines([
+          "Reflects each node's last acknowledged heartbeat, catalog/diagnostics timestamps, merged harness health, and advisory quota snapshots (quotas do not imply dispatch permission).",
+          "Pagination uses opaque nextCursor strings sorted ascending by nodeId (server default limit=50, max 1000). Empty results succeed with exit code 0.",
+        ]),
         fields: {
           node: {
             kind: "valueOption",
             longOption: "--node",
             placeholder: "id",
-            description: "Filter by node identifier.",
+            description: "Filter by exact node identifier.",
           },
           cursor: {
             kind: "valueOption",
             longOption: "--cursor",
-            placeholder: "cursor",
-            description: "Pagination cursor returned by a previous call.",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous nodes call.",
           },
           limit: {
             kind: "valueOption",
             longOption: "--limit",
             placeholder: "n",
-            description: "Maximum number of nodes per page.",
+            description:
+              "Maximum number of nodes per page (1-1000; server default: 50).",
           },
           ...connectionFields,
         },
@@ -259,7 +274,11 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "node",
         description:
-          "Inspect one archived node, its catalog, quota snapshots, and sessions.",
+          "Inspect one archived node's latest heartbeat, reported catalog, diagnostics snapshot, quota snapshots, and archived sessions.",
+        helpSupplement: text.lines([
+          "Combines the node's last acknowledged catalog and diagnostics snapshots, Hub-merged harness health, latest per-harness quota snapshots, and sessions archived to this Hub for <nodeId> (sorted by createdAt descending).",
+          "Exits 1 (notFound / NOT_FOUND) if neither node reports nor archived sessions exist for <nodeId>.",
+        ]),
         fields: {
           nodeId: {
             kind: "positional",
@@ -319,43 +338,50 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "models",
         description:
-          "List latest reported native models across nodes and harnesses without merging providers.",
+          "List latest reported native models across archived node catalogs without merging providers.",
+        helpSupplement: text.lines([
+          "Reflects each node's latest acknowledged catalog snapshot (catalogObservedAt); entries from different providers or nodes remain separate.",
+          "Pagination uses opaque nextCursor strings sorted by nodeId, harness, provider, model (server default limit=50, max 1000). Empty results succeed with exit code 0.",
+        ]),
         fields: {
           node: {
             kind: "valueOption",
             longOption: "--node",
             placeholder: "id",
-            description: "Filter by node identifier.",
+            description: "Filter by exact node identifier.",
           },
           harness: {
             kind: "valueOption",
             longOption: "--harness",
             placeholder: "harness",
-            description: "Filter by harness name.",
+            description: "Filter by exact harness name.",
           },
           provider: {
             kind: "valueOption",
             longOption: "--provider",
             placeholder: "provider",
-            description: "Filter by provider identifier.",
+            description: "Filter by exact provider identifier.",
           },
           model: {
             kind: "valueOption",
             longOption: "--model",
             placeholder: "model",
-            description: "Filter by exact native model identifier.",
+            description:
+              "Filter by exact native model identifier (preserves multi-slash IDs).",
           },
           cursor: {
             kind: "valueOption",
             longOption: "--cursor",
-            placeholder: "cursor",
-            description: "Pagination cursor returned by a previous call.",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous models call.",
           },
           limit: {
             kind: "valueOption",
             longOption: "--limit",
             placeholder: "n",
-            description: "Maximum number of model entries per page.",
+            description:
+              "Maximum number of model entries per page (1-1000; server default: 50).",
           },
           ...connectionFields,
         },
@@ -404,49 +430,67 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "sessions",
         description:
-          "List archived session summaries with server-side filtering and cursor pagination.",
+          "List archived session summaries with server-side filtering and opaque cursor pagination.",
+        helpSupplement: text.lines([
+          "Lists only sessions archived to this Hub (local_only sessions and pending archive uploads not yet acknowledged by this Hub do not appear). Summaries omit turns, tool calls, and transcript bodies.",
+          "Filter semantics: --harness matches executionTarget.harness; --model matches executionTarget.model or session observedTarget.model; --provider matches session observedTarget.provider when reported, falling back to archived turns' observedTarget.provider only when the session has no observedTarget.provider (sessions with no reported observed provider do not match --provider).",
+          "Pagination uses opaque nextCursor strings sorted by createdAt descending then sessionId ascending (server default limit=50, max 1000), distinct from integer sequence cursors used by session and turn.",
+        ]),
+        examples: [
+          {
+            input: {
+              node: "node-a",
+              status: "lost",
+              limit: "20",
+            },
+          },
+        ],
         fields: {
           node: {
             kind: "valueOption",
             longOption: "--node",
             placeholder: "id",
-            description: "Filter by node identifier.",
+            description: "Filter by exact node identifier.",
           },
           status: {
             kind: "valueOption",
             longOption: "--status",
             placeholder: "status",
-            description: "Filter by derived session summary status.",
+            description: "Filter by derived archived session summary status.",
           },
           harness: {
             kind: "valueOption",
             longOption: "--harness",
             placeholder: "harness",
-            description: "Filter by execution target harness.",
+            description: "Filter by requested executionTarget.harness.",
           },
           provider: {
             kind: "valueOption",
             longOption: "--provider",
             placeholder: "provider",
-            description: "Filter by observed model provider.",
+            description:
+              "Filter by session observedTarget.provider when reported; falls back to archived turns' observedTarget.provider only when the session reports none.",
           },
           model: {
             kind: "valueOption",
             longOption: "--model",
             placeholder: "model",
-            description: "Filter by native model identifier.",
+            description:
+              "Filter by native model ID (matches executionTarget.model or observedTarget.model).",
           },
           cursor: {
             kind: "valueOption",
             longOption: "--cursor",
-            placeholder: "cursor",
-            description: "Pagination cursor returned by a previous call.",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous sessions call.",
           },
           limit: {
             kind: "valueOption",
             longOption: "--limit",
             placeholder: "n",
-            description: "Maximum number of session summaries per page.",
+            description:
+              "Maximum number of session summaries per page (1-1000; server default: 50).",
           },
           ...connectionFields,
         },
@@ -495,7 +539,21 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "session",
         description:
-          "Inspect session details, requested vs observed targets, turns, tool calls, usage ledger, and transcript index.",
+          "Inspect session details, requested vs observed targets, turns, tool calls, usage ledger, and sliced transcript index.",
+        helpSupplement: text.lines([
+          "Always returns full archived arrays for turns, toolCalls, milestones, and usageLedger; --cursor and --limit slice transcriptEntries only.",
+          "Unlike list commands, omitting --limit returns all archived transcript index entries (no default 50 cap), and --cursor takes a non-negative integer sequence (pass nextTranscriptCursor to resume with sequence > cursor).",
+          "Transcript index entries omit contentText and nativePayload; fetch full bodies with star-hub entry <entryId> and inline bytes with star-hub attachment <attachmentId> --out <file>. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              sessionId: "ses_1",
+              cursor: "50",
+              limit: "100",
+            },
+          },
+        ],
         fields: {
           sessionId: {
             kind: "positional",
@@ -507,14 +565,14 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             longOption: "--cursor",
             placeholder: "seq",
             description:
-              "Return transcript index entries with sequence greater than cursor.",
+              "Non-negative integer sequence cursor; returns transcriptEntries with sequence > cursor (pass nextTranscriptCursor to continue).",
           },
           limit: {
             kind: "valueOption",
             longOption: "--limit",
             placeholder: "n",
             description:
-              "Maximum number of transcript index entries to return.",
+              "Maximum number of transcript index entries to return (omit to return all archived entries).",
           },
           ...connectionFields,
         },
@@ -569,7 +627,21 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "turn",
         description:
-          "Inspect a single archived turn, its tool calls, sparse usage ledger, and transcript index.",
+          "Inspect a single archived turn, its tool calls, sparse usage ledger, and sliced transcript index.",
+        helpSupplement: text.lines([
+          "Always returns full archived arrays for toolCalls, milestones, and usageLedger in this turn; --cursor and --limit slice transcriptEntries only.",
+          "Unlike list commands, omitting --limit returns all archived transcript index entries for the turn (no default 50 cap), and --cursor takes a non-negative integer sequence (pass nextTranscriptCursor to resume with sequence > cursor).",
+          "Transcript index entries omit contentText and nativePayload; fetch full bodies with star-hub entry <entryId> and inline bytes with star-hub attachment <attachmentId> --out <file>. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              turnId: "trn_1",
+              cursor: "0",
+              limit: "50",
+            },
+          },
+        ],
         fields: {
           turnId: {
             kind: "positional",
@@ -581,14 +653,14 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             longOption: "--cursor",
             placeholder: "seq",
             description:
-              "Return transcript index entries with sequence greater than cursor.",
+              "Non-negative integer sequence cursor; returns transcriptEntries with sequence > cursor (pass nextTranscriptCursor to continue).",
           },
           limit: {
             kind: "valueOption",
             longOption: "--limit",
             placeholder: "n",
             description:
-              "Maximum number of transcript index entries to return.",
+              "Maximum number of transcript index entries to return for this turn (omit to return all archived entries).",
           },
           ...connectionFields,
         },
@@ -644,6 +716,10 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         name: "entry",
         description:
           "Fetch a full transcript entry record on demand, including full content, unknown extensions, and original harness metadata.",
+        helpSupplement: text.lines([
+          "Returns the complete TranscriptRecord including contentText, nativePayload, completeness, omittedBytes, replacesEquivalentEntryIds, attachment metadata, and preserved unknown extension fields.",
+          "Exits 1 (notFound / NOT_FOUND) if <entryId> is not archived on this Hub.",
+        ]),
         fields: {
           entryId: {
             kind: "positional",
@@ -703,7 +779,20 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "attachment",
         description:
-          "Download an inline attachment stream on demand with byte-length and SHA-256 verification.",
+          "Download an inline_bytes attachment stream to a regular file with byte-length and SHA-256 verification.",
+        helpSupplement: text.lines([
+          "Creates missing parent directories, verifies byte length and SHA-256 in a temporary file, and atomically replaces an existing regular file at --out.",
+          "Rejects directories, filesystem roots, and any symbolic link at --out or along traversed parent directories; leaves any pre-existing file untouched on failure or abort.",
+          "Only inline_bytes attachments archived on the Hub can be downloaded; external_reference attachments never trigger external fetches and fail with HTTP 422 (UNPROCESSABLE_ENTITY, exit 1). Missing attachments fail with notFound (NOT_FOUND, exit 1).",
+        ]),
+        examples: [
+          {
+            input: {
+              attachmentId: "att_1",
+              out: "./artifact.bin",
+            },
+          },
+        ],
         fields: {
           attachmentId: {
             kind: "positional",
@@ -714,7 +803,8 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             kind: "valueOption",
             longOption: "--out",
             placeholder: "file",
-            description: "Destination file path for the attachment bytes.",
+            description:
+              "Destination regular file path (atomically replaces an existing regular file; rejects directories and symlinks).",
           },
           ...connectionFields,
         },
@@ -777,7 +867,10 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "diagnostics",
         description:
-          "Inspect Hub archive storage metrics alongside each node's latest reported diagnostics snapshot.",
+          "Inspect Hub archive storage metrics alongside each node's last acknowledged diagnostics snapshot.",
+        helpSupplement: text.lines([
+          "Two freshness scopes: top-level observedAt and Hub archive storage metrics (see --schema=success:structured) reflect this Hub's current state at query time; nodes[] (lastHeartbeatAt, diagnosticsObservedAt, catalogObservedAt, and each node's last reported diagnostics and harness health snapshot) reflect each node's last acknowledged report, not live daemon state.",
+        ]),
         fields: {
           ...connectionFields,
         },
@@ -827,43 +920,68 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         name: "export",
         description:
           "Stream filtered JSONL transcripts and inline attachments to a portable offline directory.",
+        helpSupplement: text.lines([
+          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each transcript entry's observedAt (inclusive closed range) rather than session createdAt or turn startedAt.",
+          "Stages transcript.jsonl and verified inline attachments before committing. On success, replaces transcript.jsonl and attachments/ under --out while keeping unrelated sibling files; rejects symlinks anywhere in --out or its ancestors, and leaves existing files untouched on failure or abort.",
+          "Matching zero records is valid and succeeds with exit 0 (recordsCount: 0, empty transcript.jsonl, clearing any prior exported attachments/). external_reference attachments stay reference-only in transcript.jsonl and are never fetched.",
+          "--strict inspects only records actually exported from this Hub under active filters (and their associated turns, tool calls, and sessions) for gaps, truncation, interruption, or lost/unknown state; passing --strict (including 0 records) does not prove nodes have no local_only sessions, pending archive uploads not yet acknowledged by this Hub, or excluded entries.",
+        ]),
+        examples: [
+          {
+            input: {
+              node: "node-a",
+              from: "2026-12-01T00:00:00Z",
+              to: "2026-12-01T23:59:59+00:00",
+              strict: true,
+              out: "./hub-export",
+            },
+          },
+          {
+            input: {
+              session: "ses_1",
+              out: "./session-export",
+            },
+          },
+        ],
         fields: {
           out: {
             kind: "valueOption",
             longOption: "--out",
             placeholder: "dir",
             description:
-              "Output directory for transcript.jsonl and attachments.",
+              "Output directory; commit replaces transcript.jsonl and attachments/ while keeping unrelated sibling files (rejects symlinks).",
           },
           node: {
             kind: "valueOption",
             longOption: "--node",
             placeholder: "id",
-            description: "Filter exported records by node identifier.",
+            description: "Filter exported records by exact node identifier.",
           },
           session: {
             kind: "valueOption",
             longOption: "--session",
             placeholder: "sessionId",
-            description: "Filter exported records by session identifier.",
+            description: "Filter exported records by exact session identifier.",
           },
           from: {
             kind: "valueOption",
             longOption: "--from",
             placeholder: "iso",
-            description: "Inclusive start ISO-8601 timestamp with offset.",
+            description:
+              "Inclusive start ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on entry observedAt.",
           },
           to: {
             kind: "valueOption",
             longOption: "--to",
             placeholder: "iso",
-            description: "Inclusive end ISO-8601 timestamp with offset.",
+            description:
+              "Inclusive end ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on entry observedAt (requires from <= to).",
           },
           strict: {
             kind: "flag",
             longOption: "--strict",
             description:
-              "Fail if any exported record or turn indicates a transcript gap or incomplete outcome.",
+              "Fail (EXPORT_INCOMPLETE) if any exported record (or associated turn, tool call, or session) indicates a transcript gap, truncation, interruption, or lost/unknown state.",
           },
           ...connectionFields,
         },
@@ -874,7 +992,8 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               kind: "data",
               variants: {
                 exported: {
-                  description: "Verified offline export bundle summary",
+                  description:
+                    "Verified offline export bundle summary (recordsCount may be 0 when no entries match)",
                   exitCode: 0,
                   schema: exportOutputSchema,
                 },
