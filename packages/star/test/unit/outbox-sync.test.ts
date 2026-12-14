@@ -2172,7 +2172,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           resultText: "done",
           nativeContextRecoverable: true,
         });
-        storage1.closeSession("ses_retired_a", "done");
+        storage1.closeSession("ses_retired_a");
 
         const batch = storage1.readPendingOutboxBatch({ targetHubUrl: hubA });
         assert.ok(batch !== undefined);
@@ -2239,6 +2239,17 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(turnDetail?.archiveSync.authState, "ok");
         assert.equal(turnDetail?.archiveSync.pendingCount, 0);
         assert.equal(turnDetail?.archiveSync.lastSyncError, undefined);
+
+        const sesStatusLive =
+          await coordB.getSessionStatusLive("ses_retired_a");
+        assert.equal(sesStatusLive?.archiveSync?.state, "confirmed");
+        assert.equal(sesStatusLive?.archiveSync?.authState, "ok");
+        assert.equal(sesStatusLive?.archiveSync?.lastSyncError, undefined);
+
+        const turnStatusLive = await coordB.getTurnStatusLive(retiredTurnId);
+        assert.equal(turnStatusLive?.archiveSync?.state, "confirmed");
+        assert.equal(turnStatusLive?.archiveSync?.authState, "ok");
+        assert.equal(turnStatusLive?.archiveSync?.lastSyncError, undefined);
 
         // 2b. Even if Hub A previously had a stale missing_token row (e.g. from being default without a token),
         //     switching to local_only or Hub B must not report missing_token or leak the pause error.
@@ -2499,6 +2510,14 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(turnAfter?.archiveSync.authState, "ok");
         assert.equal(turnAfter?.archiveSync.lastSyncError, undefined);
 
+        const sesStatusAfter = await coord.getSessionStatusLive("ses_clear_a");
+        assert.equal(sesStatusAfter?.archiveSync?.authState, "ok");
+        assert.equal(sesStatusAfter?.archiveSync?.lastSyncError, undefined);
+
+        const turnStatusAfter = await coord.getTurnStatusLive(turnAId);
+        assert.equal(turnStatusAfter?.archiveSync?.authState, "ok");
+        assert.equal(turnStatusAfter?.archiveSync?.lastSyncError, undefined);
+
         const rawStateAfter = storage2
           .listHubSyncStates()
           .find((h) => h.hubUrl === hubA);
@@ -2758,7 +2777,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         resultText: "done",
         nativeContextRecoverable: true,
       });
-      storage.closeSession("ses_def_a", "done");
+      storage.closeSession("ses_def_a");
 
       const batch = storage.readPendingOutboxBatch({ targetHubUrl: hubA });
       assert.ok(batch !== undefined);

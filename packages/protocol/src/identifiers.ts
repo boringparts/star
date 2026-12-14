@@ -3,8 +3,8 @@ import { z } from "zod";
 export const urlSafeIdSchema = z
   .string()
   .regex(
-    /^[A-Za-z0-9._-]+$/u,
-    "Identifier must contain only URL-safe [A-Za-z0-9._-] characters.",
+    /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\.[A-Za-z0-9_-][A-Za-z0-9._-]*|\.\.[A-Za-z0-9._-]+)$/u,
+    "Identifier must contain only URL-safe [A-Za-z0-9._-] characters and must not be '.' or '..'.",
   );
 
 export const sessionIdSchema = urlSafeIdSchema;

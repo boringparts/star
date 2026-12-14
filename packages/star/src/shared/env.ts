@@ -1,4 +1,6 @@
-import type { HubOutboxAuthState } from "@star/protocol";
+import { isManagedSubagentEnv, type HubOutboxAuthState } from "@star/protocol";
+
+export { isManagedSubagentEnv };
 
 const exactPollutionKeys = new Set([
   "STAR_MANAGED",
@@ -52,8 +54,7 @@ export function stripParentAgentPollution(
 export function isManagedCallerEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  const raw = env.STAR_MANAGED;
-  return raw === "1" || raw === "true";
+  return isManagedSubagentEnv(env);
 }
 
 export type NormalizeHubUrlResult =

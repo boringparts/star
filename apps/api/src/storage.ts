@@ -17,6 +17,7 @@ import {
   executionTargetsEqual,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
+  mergeNodeHarnesses,
   milestoneKindSchema,
   quotaWindowSchema,
   rawCatalogSchema,
@@ -37,7 +38,6 @@ import {
   type AgentSessionLifecycle,
   type DaemonDiagnostics,
   type ExecutionTarget,
-  type HarnessHealth,
   type HubCatalogModelItem,
   type HubDiagnostics,
   type HubExportJsonlQuery,
@@ -195,25 +195,6 @@ function paginateSorted<T, CursorKey extends Record<string, unknown>>(options: {
     totalCount,
     ...(nextCursor !== undefined ? { nextCursor } : {}),
   };
-}
-
-function mergeNodeHarnesses(
-  catalogHarnesses: readonly HarnessHealth[],
-  diagHarnesses: readonly HarnessHealth[],
-): HarnessHealth[] {
-  const byHarness = new Map<string, HarnessHealth>();
-  for (const candidate of [...catalogHarnesses, ...diagHarnesses]) {
-    const existing = byHarness.get(candidate.harness);
-    if (
-      existing === undefined ||
-      compareIsoTimestamps(candidate.observedAt, existing.observedAt) >= 0
-    ) {
-      byHarness.set(candidate.harness, candidate);
-    }
-  }
-  return [...byHarness.values()].toSorted((left, right) =>
-    compareStrings(left.harness, right.harness),
-  );
 }
 
 class BatchValidationAbortError extends Error {}
@@ -3023,6 +3004,10 @@ export class HubStorage {
         ? parseJsonWithSchema(optStr(nodeRow, "catalog_json"), rawCatalogSchema)
         : undefined;
 
+    const harnesses = mergeNodeHarnesses(
+      catalog?.harnesses ?? [],
+      diagnostics?.harnesses ?? [],
+    );
     const sessions = sessionRows
       .map((row) => this.#projectSession(row))
       .toSorted(compareSessionsDesc);
@@ -3039,6 +3024,7 @@ export class HubStorage {
       ...(catalogObservedAt !== undefined ? { catalogObservedAt } : {}),
       ...(diagnostics !== undefined ? { diagnostics } : {}),
       ...(catalog !== undefined ? { catalog } : {}),
+      harnesses,
       quotaSnapshots,
       sessions,
       sessionsCount: sessions.length,

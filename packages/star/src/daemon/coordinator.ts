@@ -30,12 +30,14 @@ import type {
   SessionLedgerResponse,
   SessionListQuery,
   SessionListResponse,
+  SessionStatusResponse,
   SessionTranscriptResponse,
   TargetDivergence,
   TranscriptAttachmentRef,
   TranscriptRecord,
   Turn,
   TurnDetailResponse,
+  TurnStatusResponse,
   WaitRequest,
   WaitResponse,
 } from "@star/protocol";
@@ -122,6 +124,16 @@ export type SendOutcome =
 export type CloseOutcome =
   | { readonly ok: true; readonly body: CloseReceipt }
   | { readonly ok: false; readonly error: CoordinatorHttpError };
+
+export type ListSessionsOutcome =
+  | { readonly ok: true; readonly body: SessionListResponse }
+  | {
+      readonly ok: false;
+      readonly error: {
+        readonly status: 400 | 422;
+        readonly body: { readonly code: string; readonly message: string };
+      };
+    };
 
 async function terminateProcessGroupWithConfirmation(
   pid: number | undefined,
@@ -2653,25 +2665,144 @@ export class DaemonCoordinator {
     }
   }
 
-  async listSessions(query: SessionListQuery): Promise<SessionListResponse> {
+  async listSessions(query: SessionListQuery): Promise<ListSessionsOutcome> {
     const allRepos = query.allRepos === "true";
     const includeClosed = query.includeClosed === "true";
-    const resolvedCwd =
-      query.cwd !== undefined
-        ? (resolveExistingDirectory(query.cwd) ?? query.cwd)
-        : undefined;
+
+    if (allRepos && query.cwd !== undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: "CONFLICTING_OPTIONS",
+            message: "`cwd` cannot be combined with `allRepos=true`.",
+          },
+        },
+      };
+    }
+
+    let resolvedCwd: string | undefined;
+    if (!allRepos) {
+      if (query.cwd === undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 400,
+            body: {
+              code: "INVALID_ARGUMENT",
+              message: "`cwd` is required unless `allRepos=true`.",
+            },
+          },
+        };
+      }
+      resolvedCwd = resolveExistingDirectory(query.cwd);
+      if (resolvedCwd === undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 422,
+            body: {
+              code: "INVALID_CWD",
+              message: `Working directory does not exist or is not a directory: ${query.cwd}`,
+            },
+          },
+        };
+      }
+    }
+
     const repoRoot =
       !allRepos && resolvedCwd !== undefined
         ? await resolveMainRepoRoot(resolvedCwd)
         : undefined;
 
-    const items = this.#storage.listSessions({
+    const page = this.#storage.listSessionsPage({
       ...(repoRoot !== undefined ? { repoRoot } : {}),
       ...(resolvedCwd !== undefined ? { requestedCwd: resolvedCwd } : {}),
       allRepos,
       includeClosed,
+      ...(query.status !== undefined ? { status: query.status } : {}),
+      ...(query.harness !== undefined ? { harness: query.harness } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
     });
-    return { items: [...items] };
+    if (!page.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: { code: page.code, message: page.message },
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      body: {
+        items: [...page.items],
+        ...(page.nextCursor !== undefined
+          ? { nextCursor: page.nextCursor }
+          : {}),
+      },
+    };
+  }
+
+  async getSessionStatusLive(
+    sessionId: string,
+  ): Promise<SessionStatusResponse | undefined> {
+    const existing = this.#storage.getSession(sessionId);
+    if (existing === undefined) {
+      return undefined;
+    }
+    if (this.#shouldRefreshWorkspaceLive(existing)) {
+      await this.#refreshWorkspaceLive(existing);
+    }
+    const status = this.#storage.getSessionStatus(sessionId);
+    if (status === undefined) {
+      return undefined;
+    }
+    return {
+      kind: "session",
+      session: status.session,
+      workspaceScope: "session",
+      ...(status.latestTurn !== undefined
+        ? { latestTurn: status.latestTurn }
+        : {}),
+      toolCallsCount: status.toolCallsCount,
+      transcriptGapsCount: status.transcriptGapsCount,
+      archiveSync: this.#resolveSessionArchiveSyncStatus(status.session),
+    };
+  }
+
+  async getTurnStatusLive(
+    turnId: string,
+  ): Promise<TurnStatusResponse | undefined> {
+    const existingTurn = this.#storage.getTurn(turnId);
+    if (existingTurn === undefined) {
+      return undefined;
+    }
+    const existingSession = this.#storage.getSession(existingTurn.sessionId);
+    if (existingSession === undefined) {
+      return undefined;
+    }
+    if (this.#shouldRefreshWorkspaceLive(existingSession)) {
+      await this.#refreshWorkspaceLive(existingSession);
+    }
+    const status = this.#storage.getTurnStatus(turnId);
+    if (status === undefined) {
+      return undefined;
+    }
+    return {
+      kind: "turn",
+      session: status.session,
+      workspaceScope: "session",
+      turn: status.turn,
+      toolCallsCount: status.toolCallsCount,
+      archiveSync: this.#resolveSessionArchiveSyncStatus(
+        status.session,
+        status.turn.turnId,
+      ),
+    };
   }
 
   #resolveSessionArchiveSyncStatus(

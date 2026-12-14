@@ -46,3 +46,44 @@ export const rawCatalogSchema = z.strictObject({
   models: z.array(catalogModelSchema),
 });
 export type RawCatalog = z.output<typeof rawCatalogSchema>;
+
+function compareStrings(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function compareObservationInstants(left: string, right: string): number {
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  if (Number.isFinite(leftMs) && Number.isFinite(rightMs)) {
+    return leftMs - rightMs;
+  }
+  if (Number.isFinite(leftMs) !== Number.isFinite(rightMs)) {
+    return Number.isFinite(leftMs) ? 1 : -1;
+  }
+  return compareStrings(left, right);
+}
+
+/**
+ * Merges harness health observations from a node's catalog and diagnostics
+ * snapshots into a deduplicated list sorted deterministically by `harness`.
+ * Newer observation instants win; equal instants (across timezone formats)
+ * resolve in favor of `diagHarnesses`.
+ */
+export function mergeNodeHarnesses(
+  catalogHarnesses: readonly HarnessHealth[],
+  diagHarnesses: readonly HarnessHealth[],
+): HarnessHealth[] {
+  const byHarness = new Map<string, HarnessHealth>();
+  for (const candidate of [...catalogHarnesses, ...diagHarnesses]) {
+    const existing = byHarness.get(candidate.harness);
+    if (
+      existing === undefined ||
+      compareObservationInstants(candidate.observedAt, existing.observedAt) >= 0
+    ) {
+      byHarness.set(candidate.harness, candidate);
+    }
+  }
+  return [...byHarness.values()].toSorted((left, right) =>
+    compareStrings(left.harness, right.harness),
+  );
+}
