@@ -77,6 +77,36 @@ function validateUrlSafeIdentifier(id: string, label: string): void {
   }
 }
 
+function resolveListSessionsCwd(
+  baseCwdOption: string | undefined,
+  inputCwd: string | undefined,
+): string {
+  if (inputCwd !== undefined && path.isAbsolute(inputCwd)) {
+    return path.resolve(inputCwd);
+  }
+  try {
+    const baseCwd = baseCwdOption ?? process.cwd();
+    return path.resolve(baseCwd, inputCwd ?? ".");
+  } catch (error) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "ENOENT"
+    ) {
+      throw new StarClientError({
+        category: "invalid_argument",
+        code: "INVALID_CWD",
+        message:
+          "Current working directory no longer exists; provide an explicit 'cwd' or set 'allRepos: true'.",
+        cause: error,
+        retryable: false,
+      });
+    }
+    throw error;
+  }
+}
+
 async function readHttpError(response: Response): Promise<StarClientError> {
   const rawText = await response.text();
   let rawJson: unknown;
@@ -469,9 +499,8 @@ export function createStarClient(options?: StarClientOptions): StarClient {
 
       const allRepos = input?.allRepos === true;
       const includeClosed = input?.includeClosed === true;
-      const baseCwd = options?.cwd ?? process.cwd();
       const resolvedCwd = !allRepos
-        ? path.resolve(baseCwd, input?.cwd ?? ".")
+        ? resolveListSessionsCwd(options?.cwd, input?.cwd)
         : undefined;
 
       return await withRpcTransport(

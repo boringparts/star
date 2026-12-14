@@ -630,6 +630,8 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
               };
 
               const blockedInvocations: readonly (readonly string[])[] = [
+                [],
+                ["--unknown-flag"],
                 ["--help"],
                 ["-h"],
                 ["--version"],

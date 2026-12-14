@@ -18,6 +18,7 @@ import {
   StarClientError,
 } from "@star/star";
 import { createStarClient as createStarClientFromSubpath } from "@star/star/client";
+import { z } from "zod";
 
 import {
   runSourceCliCommand,
@@ -640,6 +641,290 @@ void describe("S1 @star/star/client SDK session queries and CLI parity", () => {
         );
       } finally {
         clearTimeout(timer);
+      }
+    },
+  );
+
+  void it(
+    "rejects dot-segment identifiers '.' and '..' before daemon connection/auto-start while preserving --schema JSON Schema export",
+    { timeout: 30_000 },
+    async (t) => {
+      const rootDir = mkdtempSync(path.join(tmpdir(), "star-sdk-dot-seg-"));
+      const sockDir = mkdtempSync(path.join(tmpdir(), "sds-"));
+      const untouchedStateDir = path.join(rootDir, "untouched-state");
+      const untouchedWorktreesDir = path.join(rootDir, "untouched-worktrees");
+      const untouchedSocket = path.join(sockDir, "u.sock");
+      const trapSocket = path.join(sockDir, "t.sock");
+      const seenRequests: string[] = [];
+
+      const trapServer = http.createServer((req, res) => {
+        seenRequests.push(`${req.method ?? "GET"} ${req.url ?? "/"}`);
+        const reqPath = new URL(req.url ?? "/", "http://star.local").pathname;
+        if (reqPath === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              pid: process.pid,
+              nodeId: "trap-node",
+            }),
+          );
+          return;
+        }
+        if (reqPath === "/v1/sessions/status") {
+          // Simulate hitting `/v1/sessions/:sessionId` with sessionId="status" after `./` folding.
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              unexpectedRouteHit: "/v1/sessions/:sessionId",
+            }),
+          );
+          return;
+        }
+        // Simulate `/v1/sessions/../status` folding to `/v1/status` (non-JSON 404).
+        res.writeHead(404, { "content-type": "text/plain" });
+        res.end("404 Not Found");
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        trapServer.once("error", reject);
+        trapServer.listen(trapSocket, () => resolve());
+      });
+
+      t.after(async () => {
+        try {
+          await new Promise<void>((resolve) => {
+            trapServer.close(() => resolve());
+            trapServer.closeAllConnections();
+          });
+        } finally {
+          rmSync(rootDir, { recursive: true, force: true });
+          rmSync(sockDir, { recursive: true, force: true });
+        }
+      });
+
+      const baseEnv: Record<string, string | undefined> = {
+        ...process.env,
+      };
+      delete baseEnv.STAR_MANAGED;
+
+      const untouchedEnv: Record<string, string | undefined> = {
+        ...baseEnv,
+        STAR_STATE_DIR: untouchedStateDir,
+        STAR_WORKTREES_DIR: untouchedWorktreesDir,
+        STAR_SOCKET_PATH: untouchedSocket,
+      };
+      const trapEnv: Record<string, string | undefined> = {
+        ...baseEnv,
+        STAR_STATE_DIR: path.join(rootDir, "trap-state"),
+        STAR_WORKTREES_DIR: path.join(rootDir, "trap-worktrees"),
+        STAR_SOCKET_PATH: trapSocket,
+      };
+
+      const untouchedSdk = createStarClientFromSubpath({
+        env: untouchedEnv,
+        cwd: rootDir,
+      });
+      const trapSdk = createStarClientFromSubpath({
+        env: trapEnv,
+        cwd: rootDir,
+      });
+
+      for (const badId of [".", ".."]) {
+        for (const sdk of [untouchedSdk, trapSdk]) {
+          await assert.rejects(
+            () => sdk.getStatus({ id: badId }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "invalid_argument" &&
+              err.code === "INVALID_ARGUMENT",
+          );
+          await assert.rejects(
+            () => sdk.getSessionStatus({ sessionId: badId }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "invalid_argument" &&
+              err.code === "INVALID_ARGUMENT",
+          );
+          await assert.rejects(
+            () => sdk.getTurnStatus({ turnId: badId }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "invalid_argument" &&
+              err.code === "INVALID_ARGUMENT",
+          );
+        }
+
+        for (const env of [untouchedEnv, trapEnv]) {
+          const statusCli = await runSourceCliCommand({
+            args: ["status", badId],
+            cwd: rootDir,
+            env,
+          });
+          assert.equal(statusCli.exitCode, 2);
+          assert.equal(statusCli.stdout, "");
+          assert.partialDeepStrictEqual(JSON.parse(statusCli.stderr), {
+            schemaVersion: "3",
+            kind: "usageFailure",
+          });
+
+          const statusTextCli = await runSourceCliCommand({
+            args: ["status", badId, "--output", "text"],
+            cwd: rootDir,
+            env,
+          });
+          assert.equal(statusTextCli.exitCode, 2);
+          assert.equal(statusTextCli.stdout, "");
+          assert.notEqual(statusTextCli.stderr.trim(), "");
+        }
+      }
+
+      // Zero daemon auto-start, filesystem side effects, or IPC traffic occurred.
+      assert.equal(existsSync(untouchedStateDir), false);
+      assert.equal(existsSync(untouchedWorktreesDir), false);
+      assert.equal(existsSync(untouchedSocket), false);
+      assert.deepStrictEqual(seenRequests, []);
+
+      // Contract discovery `--schema` & JSON Schema compilation still succeed cleanly.
+      const rootSchema = await runSourceCliCommand({
+        args: ["--schema"],
+        cwd: rootDir,
+        env: untouchedEnv,
+      });
+      assert.equal(rootSchema.exitCode, 0);
+      assert.partialDeepStrictEqual(JSON.parse(rootSchema.stdout), {
+        kind: "directory",
+      });
+
+      const statusInputSchemaRes = await runSourceCliCommand({
+        args: ["status", "--schema=input"],
+        cwd: rootDir,
+        env: untouchedEnv,
+      });
+      assert.equal(statusInputSchemaRes.exitCode, 0);
+      const statusInputDoc = z
+        .object({
+          kind: z.literal("input"),
+          input: z.object({
+            inputSchema: z.object({
+              properties: z.object({
+                id: z.object({
+                  type: z.literal("string"),
+                  pattern: z.string(),
+                }),
+              }),
+            }),
+          }),
+        })
+        .parse(JSON.parse(statusInputSchemaRes.stdout));
+      const compiledPattern = new RegExp(
+        statusInputDoc.input.inputSchema.properties.id.pattern,
+        "u",
+      );
+      assert.equal(compiledPattern.test("."), false);
+      assert.equal(compiledPattern.test(".."), false);
+      assert.equal(compiledPattern.test("ses_1"), true);
+      assert.equal(compiledPattern.test(".hidden"), true);
+      assert.equal(compiledPattern.test("..two"), true);
+    },
+  );
+
+  void it(
+    "skips process.cwd() for listSessions({ allRepos: true }) and wraps missing process.cwd() ENOENT as invalid_argument",
+    { timeout: 30_000 },
+    async (t) => {
+      const rootDir = mkdtempSync(path.join(tmpdir(), "star-sdk-cwd-gone-"));
+      const sockDir = mkdtempSync(path.join(tmpdir(), "scg-"));
+      const socketPath = path.join(sockDir, "d.sock");
+      const existingRepoDir = path.join(rootDir, "existing-repo");
+      const doomedCwd = path.join(rootDir, "doomed-cwd");
+      mkdirSync(existingRepoDir, { recursive: true });
+      mkdirSync(doomedCwd, { recursive: true });
+
+      const seenListUrls: string[] = [];
+      const server = http.createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://star.local");
+        if (url.pathname === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              pid: process.pid,
+              nodeId: "cwd-test-node",
+            }),
+          );
+          return;
+        }
+        if (url.pathname === "/v1/sessions") {
+          seenListUrls.push(req.url ?? "/v1/sessions");
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ items: [] }));
+          return;
+        }
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "NOT_FOUND", message: "Not found" }));
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, () => resolve());
+      });
+
+      t.after(async () => {
+        try {
+          await new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          });
+        } finally {
+          rmSync(rootDir, { recursive: true, force: true });
+          rmSync(sockDir, { recursive: true, force: true });
+        }
+      });
+
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        STAR_STATE_DIR: path.join(rootDir, "state"),
+        STAR_SOCKET_PATH: socketPath,
+      };
+      delete env.STAR_MANAGED;
+
+      const sdk = createStarClientFromSubpath({ env });
+      const originalCwd = process.cwd();
+      process.chdir(doomedCwd);
+      rmSync(doomedCwd, { recursive: true, force: true });
+      try {
+        // 1. Cross-repo query succeeds without touching process.cwd().
+        const allReposRes = await sdk.listSessions({ allRepos: true });
+        assert.deepStrictEqual(allReposRes.items, []);
+        assert.equal(seenListUrls.length, 1);
+        const allReposQuery = new URL(seenListUrls[0]!, "http://star.local")
+          .searchParams;
+        assert.equal(allReposQuery.get("allRepos"), "true");
+        assert.equal(allReposQuery.get("cwd"), null);
+
+        // 2. Explicit absolute cwd also succeeds without touching process.cwd().
+        const explicitRes = await sdk.listSessions({ cwd: existingRepoDir });
+        assert.deepStrictEqual(explicitRes.items, []);
+        assert.equal(seenListUrls.length, 2);
+        assert.equal(
+          new URL(seenListUrls[1]!, "http://star.local").searchParams.get(
+            "cwd",
+          ),
+          existingRepoDir,
+        );
+
+        // 3. Default repo-scoped query in deleted cwd wraps ENOENT as StarClientError(invalid_argument).
+        await assert.rejects(
+          () => sdk.listSessions(),
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "invalid_argument" &&
+            err.code === "INVALID_CWD",
+        );
+        assert.equal(seenListUrls.length, 2);
+      } finally {
+        process.chdir(originalCwd);
       }
     },
   );

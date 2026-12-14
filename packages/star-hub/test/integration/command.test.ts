@@ -1932,6 +1932,8 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
       };
 
       for (const args of [
+        [],
+        ["--unknown-flag"],
         ["--help"],
         ["-h"],
         ["--version"],
