@@ -43,6 +43,27 @@ export const quotaSnapshotSchema = z.object({
 });
 export type QuotaSnapshot = z.output<typeof quotaSnapshotSchema>;
 
+export const quotaRefreshOutcomeSchema = z.enum([
+  "updated",
+  "no_data",
+  "probe_failed",
+]);
+export type QuotaRefreshOutcome = z.output<typeof quotaRefreshOutcomeSchema>;
+
+export const harnessQuotaStateSchema = z.object({
+  harness: harnessSchema,
+  lastRefreshAt: isoTimestampSchema.optional(),
+  lastRefreshOutcome: quotaRefreshOutcomeSchema.optional(),
+  lastRefreshError: z.string().min(1).optional(),
+  lastValidObservedAt: isoTimestampSchema.optional(),
+  lastValidWindows: z.array(quotaWindowSchema).optional(),
+  rateLimitObservedAt: isoTimestampSchema.optional(),
+  rateLimitError: z.string().min(1).optional(),
+  authErrorObservedAt: isoTimestampSchema.optional(),
+  authError: z.string().min(1).optional(),
+});
+export type HarnessQuotaState = z.output<typeof harnessQuotaStateSchema>;
+
 export const tokenUsageSchema = z.object({
   inputTokens: z.number().int().nonnegative().optional(),
   cachedInputTokens: z.number().int().nonnegative().optional(),

@@ -17,7 +17,16 @@ import {
 import { hostname as getOsHostname } from "node:os";
 import path from "node:path";
 
-import { nodeIdSchema, type DaemonConfigSummary } from "@star/protocol";
+import {
+  daemonDiagnosticsSchema,
+  nodeIdSchema,
+  type DaemonConfigSummary,
+  type DaemonDiagnostics,
+  type DoctorCallerEnvInput,
+  type DoctorConfigReport,
+  type DoctorEffectiveConfigSummary,
+  type DoctorPersistedConfigSummary,
+} from "@star/protocol";
 import { z } from "zod";
 
 import {
@@ -295,6 +304,7 @@ export type ReadNodeIdentityAnchorResult =
       readonly anchorPath: string;
       readonly identity: NodeIdentityAnchor;
       readonly permissionsTooBroad: boolean;
+      readonly permissionsMode?: string;
     }
   | {
       readonly kind: "corrupt";
@@ -311,6 +321,7 @@ export type ReadNodeConfigResult =
       readonly config: PersistedNodeConfig;
       readonly digest: string;
       readonly permissionsTooBroad: boolean;
+      readonly permissionsMode?: string;
     }
   | {
       readonly kind: "corrupt";
@@ -361,6 +372,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
       readonly filePath: string;
       readonly value: z.output<TSchema>;
       readonly permissionsTooBroad: boolean;
+      readonly permissionsMode?: string;
     }
   | {
       readonly kind: "corrupt";
@@ -406,6 +418,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
 
   let rawText: string;
   let permissionsTooBroad = false;
+  let permissionsMode: string | undefined;
   let fd: number | undefined;
   try {
     fd = openSync(
@@ -422,7 +435,9 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
       };
     }
     if (process.platform !== "win32") {
-      permissionsTooBroad = (fdStat.mode & 0o077) !== 0;
+      const modeBits = fdStat.mode & 0o777;
+      permissionsTooBroad = (modeBits & 0o077) !== 0;
+      permissionsMode = modeBits.toString(8).padStart(4, "0");
     }
     rawText = readFileSync(fd, "utf8");
   } catch (error) {
@@ -486,6 +501,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
     filePath: options.filePath,
     value: parsed.data,
     permissionsTooBroad,
+    ...(permissionsMode !== undefined ? { permissionsMode } : {}),
   };
 }
 
@@ -580,6 +596,9 @@ export function readNodeIdentityAnchor(
     anchorPath,
     identity: result.value,
     permissionsTooBroad: result.permissionsTooBroad,
+    ...(result.permissionsMode !== undefined
+      ? { permissionsMode: result.permissionsMode }
+      : {}),
   };
 }
 
@@ -671,6 +690,9 @@ export function readNodeConfig(
     config: result.value,
     digest: computePersistedConfigDigest(result.value),
     permissionsTooBroad: result.permissionsTooBroad,
+    ...(result.permissionsMode !== undefined
+      ? { permissionsMode: result.permissionsMode }
+      : {}),
   };
 }
 
@@ -779,5 +801,232 @@ export function summarizeDaemonConfig(options: {
     ...(archiveConfigError !== undefined ? { archiveConfigError } : {}),
     effectiveSource,
     hasPendingConfigChanges,
+  };
+}
+
+const persistedDiagnosticsFileName = "last-diagnostics.json";
+
+/**
+ * Passively reads the cached sanitized diagnostics snapshot persisted by the
+ * daemon, without creating directories, files, or SQLite state.
+ */
+export function readPersistedDiagnosticsSnapshot(
+  stateDirRealpath: string,
+):
+  | { readonly kind: "missing" }
+  | { readonly kind: "ok"; readonly diagnostics: DaemonDiagnostics }
+  | { readonly kind: "corrupt"; readonly error: string } {
+  const result = readStrictJsonFile({
+    filePath: path.join(stateDirRealpath, persistedDiagnosticsFileName),
+    label: "persisted diagnostics snapshot",
+    schema: daemonDiagnosticsSchema,
+  });
+  if (result.kind === "missing") {
+    return { kind: "missing" };
+  }
+  if (result.kind === "corrupt") {
+    return { kind: "corrupt", error: result.error };
+  }
+  return { kind: "ok", diagnostics: result.value };
+}
+
+/**
+ * Atomically persists a sanitized diagnostics snapshot (`0o600`) for
+ * read-only offline `doctor --no-refresh` inspection.
+ */
+export function writePersistedDiagnosticsSnapshotAtomic(
+  stateDirRealpath: string,
+  diagnostics: DaemonDiagnostics,
+): void {
+  const validated = daemonDiagnosticsSchema.parse(diagnostics);
+  writeJsonFile0600Atomic(
+    path.join(stateDirRealpath, persistedDiagnosticsFileName),
+    validated,
+    "persisted diagnostics snapshot",
+  );
+}
+
+/**
+ * Extracts a secret-free summary of the caller's environment variables so
+ * `doctor` can compare persisted, callerEnv, and daemon effective config.
+ */
+export function inspectCallerArchiveEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): DoctorCallerEnvInput {
+  const archive = resolveArchiveConfig(env);
+  const rawIngest = env.STAR_HUB_INGEST_TOKEN;
+  const hasIngestToken =
+    typeof rawIngest === "string" && rawIngest.trim().length > 0;
+  const ingestTokenFingerprint = hasIngestToken
+    ? fingerprintToken(rawIngest)
+    : undefined;
+  const rawRead = env.STAR_HUB_READ_TOKEN;
+  const hasReadToken = typeof rawRead === "string" && rawRead.trim().length > 0;
+  const nodeNameCheck = validateNodeNameEnv(env);
+  const errors: string[] = [];
+  if (!archive.ok) {
+    errors.push(archive.message);
+  }
+  if (!nodeNameCheck.ok) {
+    errors.push(nodeNameCheck.message);
+  }
+  return {
+    archiveMode:
+      archive.ok && archive.archiveMode === "hub" ? "hub" : "local_only",
+    ...(archive.ok && archive.archiveMode === "hub"
+      ? { hubUrl: archive.archiveHubUrl }
+      : {}),
+    hasIngestToken,
+    hasReadToken,
+    ...(ingestTokenFingerprint !== undefined ? { ingestTokenFingerprint } : {}),
+    ...(nodeNameCheck.ok && nodeNameCheck.nodeName !== undefined
+      ? { nodeName: nodeNameCheck.nodeName }
+      : {}),
+    ...(errors.length > 0 ? { configError: errors.join("; ") } : {}),
+  };
+}
+
+function summarizePersistedConfigForDoctor(
+  disk: ReadNodeConfigResult,
+): DoctorPersistedConfigSummary {
+  if (disk.kind !== "ok") {
+    return {
+      configPath: disk.configPath,
+      state: disk.kind,
+      ...(disk.kind === "corrupt" ? { error: disk.error } : {}),
+      archiveMode: "local_only",
+      configuredHubUrls: [],
+      configuredHubs: [],
+    };
+  }
+  const hubUrls = Object.keys(disk.config.hubs).toSorted();
+  return {
+    configPath: disk.configPath,
+    state: "ok",
+    archiveMode: disk.config.defaultHubUrl !== null ? "hub" : "local_only",
+    ...(disk.config.defaultHubUrl !== null
+      ? { defaultHubUrl: disk.config.defaultHubUrl }
+      : {}),
+    configuredHubUrls: hubUrls,
+    configuredHubs: hubUrls.map((hubUrl) => {
+      const entry = disk.config.hubs[hubUrl];
+      return {
+        hubUrl,
+        isDefault: disk.config.defaultHubUrl === hubUrl,
+        hasIngestToken:
+          entry !== undefined && entry.ingestToken.trim().length > 0,
+      };
+    }),
+    ...(disk.config.nodeId !== undefined ? { nodeId: disk.config.nodeId } : {}),
+    digest: disk.digest,
+  };
+}
+
+export function buildDoctorConfigReport(options: {
+  readonly diskConfig: ReadNodeConfigResult;
+  readonly identityAnchor: ReadNodeIdentityAnchorResult;
+  readonly callerEnv: DoctorCallerEnvInput;
+  readonly effective: DoctorEffectiveConfigSummary;
+  readonly effectiveNodeId?: string;
+  readonly effectiveIngestTokenFingerprint?: string;
+  readonly hasPendingConfigChanges: boolean;
+}): {
+  readonly configReport: DoctorConfigReport;
+  readonly warnings: string[];
+  readonly configPermissionsTooBroad: boolean;
+  readonly configPermissionsMode?: string;
+  readonly identityPermissionsTooBroad: boolean;
+  readonly identityPermissionsMode?: string;
+} {
+  const persisted = summarizePersistedConfigForDoctor(options.diskConfig);
+  const diffReasons: string[] = [];
+
+  if (options.callerEnv.configError !== undefined) {
+    diffReasons.push(`caller env error: ${options.callerEnv.configError}`);
+  }
+  if (
+    options.callerEnv.nodeName !== undefined &&
+    options.effectiveNodeId !== undefined &&
+    options.callerEnv.nodeName !== options.effectiveNodeId
+  ) {
+    diffReasons.push(
+      `caller STAR_NODE_NAME '${options.callerEnv.nodeName}' differs from node '${options.effectiveNodeId}'`,
+    );
+  }
+  if (options.callerEnv.archiveMode === "hub") {
+    if (options.effective.archiveMode !== "hub") {
+      diffReasons.push(
+        `caller env sets STAR_HUB_URL='${options.callerEnv.hubUrl ?? ""}' while effective archiveMode is local_only`,
+      );
+    } else if (options.callerEnv.hubUrl !== options.effective.archiveHubUrl) {
+      diffReasons.push(
+        `caller STAR_HUB_URL '${options.callerEnv.hubUrl ?? ""}' differs from effective archiveHubUrl '${options.effective.archiveHubUrl ?? ""}'`,
+      );
+    } else if (
+      options.callerEnv.hasIngestToken &&
+      options.effectiveIngestTokenFingerprint !== undefined &&
+      options.callerEnv.ingestTokenFingerprint !==
+        options.effectiveIngestTokenFingerprint
+    ) {
+      diffReasons.push(
+        "caller STAR_HUB_INGEST_TOKEN differs from effective node credential",
+      );
+    }
+  } else if (
+    options.callerEnv.configError === undefined &&
+    options.effective.source === "ephemeral_env"
+  ) {
+    diffReasons.push(
+      "effective config uses ephemeral environment hub archive not set in caller env",
+    );
+  }
+
+  const warnings: string[] = [];
+  const configPermissionsTooBroad =
+    options.diskConfig.kind === "ok" && options.diskConfig.permissionsTooBroad;
+  const configPermissionsMode =
+    options.diskConfig.kind === "ok"
+      ? options.diskConfig.permissionsMode
+      : undefined;
+  if (configPermissionsTooBroad) {
+    warnings.push(
+      `Permissions on '${options.diskConfig.configPath}' are ${configPermissionsMode ?? "too broad"} (too broad); expected 0600.`,
+    );
+  }
+  const identityPermissionsTooBroad =
+    options.identityAnchor.kind === "ok" &&
+    options.identityAnchor.permissionsTooBroad;
+  const identityPermissionsMode =
+    options.identityAnchor.kind === "ok"
+      ? options.identityAnchor.permissionsMode
+      : undefined;
+  if (identityPermissionsTooBroad) {
+    warnings.push(
+      `Permissions on '${options.identityAnchor.anchorPath}' are ${identityPermissionsMode ?? "too broad"} (too broad); expected 0600.`,
+    );
+  }
+
+  return {
+    configReport: {
+      identityState: options.identityAnchor.kind,
+      ...(options.identityAnchor.kind === "corrupt"
+        ? { identityError: options.identityAnchor.error }
+        : {}),
+      persisted,
+      callerEnv: {
+        ...options.callerEnv,
+        differsFromEffective: diffReasons.length > 0,
+        diffReasons,
+      },
+      effective: options.effective,
+      hasPendingConfigChanges: options.hasPendingConfigChanges,
+    },
+    warnings,
+    configPermissionsTooBroad,
+    ...(configPermissionsMode !== undefined ? { configPermissionsMode } : {}),
+    identityPermissionsTooBroad,
+    ...(identityPermissionsMode !== undefined
+      ? { identityPermissionsMode }
+      : {}),
   };
 }

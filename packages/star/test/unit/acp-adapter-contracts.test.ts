@@ -875,11 +875,15 @@ void describe("acp-adapter contracts", () => {
       });
       try {
         const probeRes = await coordinator.doctor({ cwd: dir, refresh: true });
-        assert.equal(probeRes.ok, true);
-        const agyHealth = probeRes.diagnostics.harnesses.find(
+        assert.equal(probeRes.ok, false);
+        assert.equal(probeRes.overallStatus, "unhealthy");
+        assert.equal(probeRes.harnessesSummary?.canDispatch, false);
+        assert.equal(probeRes.harnessesSummary?.readyCount, 0);
+        assert.equal(probeRes.storageCheck?.capacityBlocked, false);
+        const agyHealth = probeRes.diagnostics?.harnesses.find(
           (h) => h.harness === "agy",
         );
-        const mcodeHealth = probeRes.diagnostics.harnesses.find(
+        const mcodeHealth = probeRes.diagnostics?.harnesses.find(
           (h) => h.harness === "mcode",
         );
         assert.equal(agyHealth?.status, "not_found");

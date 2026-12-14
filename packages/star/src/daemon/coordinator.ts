@@ -18,7 +18,12 @@ import {
   type DaemonDiagnostics,
   type DaemonErrorBody,
   type DaemonStatusResult,
+  type DoctorCallerEnvInput,
+  type DoctorHarnessesSummary,
+  type DoctorOverallStatus,
   type DoctorResponse,
+  type DoctorSnapshotStatus,
+  type DoctorStorageSummary,
   type ExecutionTarget,
   type GcRequest,
   type GcResponse,
@@ -29,7 +34,9 @@ import {
   type InvokeRequest,
   type InvokeResponse,
   type MilestoneEvent,
+  type ModelsResponse,
   type ObservedTarget,
+  type QuotaRefreshOutcome,
   type QuotaResponse,
   type QuotaSnapshot,
   type RawCatalog,
@@ -63,12 +70,18 @@ import {
 import { CodexAdapter } from "../adapters/codex-adapter.ts";
 import { StdioWorkerPool } from "../adapters/jsonrpc-stdio.ts";
 import { OpenCodeAdapter } from "../adapters/opencode-adapter.ts";
-import { probeSingleHarness } from "../adapters/probe.ts";
+import { probeCatalog, probeSingleHarness } from "../adapters/probe.ts";
 import type {
   HarnessAdapter,
   HarnessProbeOutcome,
+  HarnessQuotaProbeOutcome,
   HarnessStreamEvent,
 } from "../adapters/types.ts";
+import {
+  createAbortError,
+  isAbortError,
+  throwIfAborted,
+} from "../shared/abort.ts";
 import {
   formatMissingHubTokenError,
   normalizeHubUrl,
@@ -77,9 +90,14 @@ import {
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
 import {
+  buildDoctorConfigReport,
+  fingerprintToken,
+  inspectCallerArchiveEnv,
   readNodeConfig,
+  readNodeIdentityAnchor,
   summarizeDaemonConfig,
   writeNodeConfigAtomic,
+  writePersistedDiagnosticsSnapshotAtomic,
   type EffectiveArchiveSnapshot,
 } from "../shared/node-config.ts";
 import {
@@ -89,10 +107,12 @@ import {
   resolveStarPaths,
   sha256Hex,
 } from "../shared/paths.ts";
+import { inspectWorktreesDirOwnership } from "../shared/worktree-owner.ts";
 import {
   inspectWorkerProcessExecution,
   isDiskFullError,
   isLiveManagedWorkerAssessment,
+  type QuotaSnapshotOriginScope,
   type SettleTurnInput,
   StarStorage,
   type SessionArchiveSyncStatus,
@@ -446,15 +466,21 @@ export class DaemonCoordinator {
 
   readonly #cachedCatalogByCwd = new Map<
     string,
-    Map<
-      string,
-      {
-        readonly outcome: HarnessProbeOutcome;
-        readonly revision: number;
-        readonly monitored: boolean;
-      }
-    >
+    {
+      readonly entries: Map<
+        string,
+        {
+          readonly outcome: HarnessProbeOutcome;
+          readonly revision: number;
+          readonly monitored: boolean;
+        }
+      >;
+      observedAt: string;
+    }
   >();
+  readonly #telemetryCatalogByCwd = new Map<string, RawCatalog>();
+  #nodeReportedCwd: string | undefined;
+  #nodeReportedAt: string | undefined;
   #shuttingDown = false;
 
   constructor(options: {
@@ -583,8 +609,22 @@ export class DaemonCoordinator {
           ? { promptTimeoutMs: options.acpPromptTimeoutMs }
           : {}),
         onBackgroundQuotaSnapshot: (snapshot) => {
-          if (!this.#shuttingDown) {
-            this.#saveQuotaSnapshotSafely(snapshot);
+          if (
+            !this.#shuttingDown &&
+            (snapshot.windows.length > 0 ||
+              snapshot.rateLimitError !== undefined ||
+              snapshot.authError !== undefined)
+          ) {
+            const saved = this.#saveQuotaSnapshotSafely(snapshot, {
+              originScope: "node_probe",
+            });
+            if (saved !== undefined) {
+              this.#recordHarnessQuotaStateSafely({
+                harness: snapshot.harness,
+                lastRefreshAt: snapshot.observedAt,
+                lastRefreshOutcome: "updated",
+              });
+            }
           }
         },
       }),
@@ -640,11 +680,27 @@ export class DaemonCoordinator {
       getTelemetrySnapshot: () => this.#collectCachedSyncTelemetry(),
       warmTelemetry: async () => {
         this.#ensurePeriodicQuotaRefreshTimer();
+        const warmDir = resolveExistingDirectory(process.cwd());
+        const warmCwd =
+          warmDir !== undefined ? canonicalizePath(warmDir) : undefined;
         await Promise.allSettled([
-          this.getModels({
-            cwd: process.cwd(),
-            refresh: false,
-          }),
+          warmCwd !== undefined
+            ? probeCatalog({
+                nodeId: this.#storage.nodeId,
+                cwd: warmCwd,
+                refresh: false,
+                daemonEnv: this.#daemonEnv,
+                adapters: this.#adapters,
+              }).then((catalog) => {
+                const withCwd: RawCatalog = {
+                  ...catalog,
+                  observedCwd: warmCwd,
+                };
+                this.#telemetryCatalogByCwd.set(warmCwd, withCwd);
+                this.#nodeReportedCwd = warmCwd;
+                this.#nodeReportedAt = withCwd.observedAt;
+              })
+            : Promise.resolve(),
           this.#refreshQuotaSnapshotsInBackground(),
         ]);
       },
@@ -728,36 +784,127 @@ export class DaemonCoordinator {
 
   async #probeAndStoreAllQuotas(options?: {
     readonly refresh?: boolean;
+    readonly harness?: string;
+    readonly signal?: AbortSignal;
   }): Promise<void> {
+    throwIfAborted(options?.signal);
     if (this.#shuttingDown) {
       return;
     }
-    const snapshots = await Promise.all(
-      [...this.#adapters.values()].map(async (adapter) => {
-        if (this.#shuttingDown || adapter.probeQuota === undefined) {
-          return undefined;
-        }
-        try {
-          return await adapter.probeQuota(
-            options?.refresh !== undefined
-              ? { refresh: options.refresh }
-              : undefined,
-          );
-        } catch {
-          return undefined;
-        }
-      }),
+    const targetAdapters = [...this.#adapters.entries()].filter(
+      ([harness]) =>
+        options?.harness === undefined || harness === options.harness,
     );
+    const probeResults = await Promise.all(
+      targetAdapters.map(
+        async ([harness, adapter]): Promise<{
+          readonly harness: string;
+          readonly outcome?: HarnessQuotaProbeOutcome;
+        }> => {
+          throwIfAborted(options?.signal);
+          if (this.#shuttingDown) {
+            return { harness };
+          }
+          try {
+            if (adapter.probeQuotaDetailed !== undefined) {
+              const outcome = await adapter.probeQuotaDetailed({
+                ...(options?.refresh !== undefined
+                  ? { refresh: options.refresh }
+                  : {}),
+                ...(options?.signal !== undefined
+                  ? { signal: options.signal }
+                  : {}),
+              });
+              return { harness, outcome };
+            }
+            if (adapter.probeQuota === undefined) {
+              return { harness };
+            }
+            const observedAt = new Date().toISOString();
+            const snapshot = await adapter.probeQuota({
+              ...(options?.refresh !== undefined
+                ? { refresh: options.refresh }
+                : {}),
+              ...(options?.signal !== undefined
+                ? { signal: options.signal }
+                : {}),
+            });
+            if (snapshot === undefined) {
+              return {
+                harness,
+                outcome: { status: "no_data", observedAt },
+              };
+            }
+            if (
+              snapshot.windows.length === 0 &&
+              snapshot.rateLimitError === undefined &&
+              snapshot.authError === undefined
+            ) {
+              return {
+                harness,
+                outcome: { status: "no_data", observedAt },
+              };
+            }
+            return {
+              harness,
+              outcome: {
+                status: "updated",
+                observedAt: snapshot.observedAt,
+                snapshot,
+              },
+            };
+          } catch (error) {
+            if (options?.signal?.aborted || isAbortError(error)) {
+              throw createAbortError();
+            }
+            return {
+              harness,
+              outcome: {
+                status: "probe_failed",
+                observedAt: new Date().toISOString(),
+                error: error instanceof Error ? error.message : String(error),
+              },
+            };
+          }
+        },
+      ),
+    );
+    throwIfAborted(options?.signal);
     if (this.#shuttingDown) {
       return;
     }
     let savedAny = false;
-    for (const snapshot of snapshots) {
-      if (snapshot === undefined || this.#shuttingDown) {
+    for (const entry of probeResults) {
+      if (entry.outcome === undefined || this.#shuttingDown) {
         continue;
       }
-      if (this.#saveQuotaSnapshotSafely(snapshot) !== undefined) {
-        savedAny = true;
+      if (entry.outcome.status === "updated") {
+        const saved = this.#saveQuotaSnapshotSafely(entry.outcome.snapshot, {
+          originScope: "node_probe",
+        });
+        if (saved !== undefined) {
+          savedAny = true;
+          this.#recordHarnessQuotaStateSafely({
+            harness: entry.harness,
+            lastRefreshAt: entry.outcome.observedAt,
+            lastRefreshOutcome: "updated",
+          });
+        }
+      } else if (entry.outcome.status === "no_data") {
+        // Presence-only harnesses return no quota windows: record refresh state
+        // without overwriting preserved rate-limit errors or watermarks.
+        this.#recordHarnessQuotaStateSafely({
+          harness: entry.harness,
+          lastRefreshAt: entry.outcome.observedAt,
+          lastRefreshOutcome: "no_data",
+        });
+      } else {
+        this.#recordHarnessQuotaStateSafely({
+          harness: entry.harness,
+          lastRefreshAt: entry.outcome.observedAt,
+          lastRefreshOutcome: "probe_failed",
+          lastRefreshError: entry.outcome.error,
+        });
       }
     }
     const archive = this.getArchiveConfig();
@@ -772,22 +919,47 @@ export class DaemonCoordinator {
 
   #saveQuotaSnapshotSafely(
     snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">,
+    options?: {
+      readonly targetHubUrl?: string;
+      readonly originScope?: QuotaSnapshotOriginScope;
+    },
   ): QuotaSnapshot | undefined {
-    const archive = this.getArchiveConfig();
-    const targetHubUrl =
-      archive.ok && archive.archiveMode === "hub"
-        ? archive.archiveHubUrl
-        : undefined;
+    const originScope = options?.originScope ?? "node_probe";
+    let targetHubUrl = options?.targetHubUrl;
+    if (originScope === "node_probe" && targetHubUrl === undefined) {
+      const archive = this.getArchiveConfig();
+      if (archive.ok && archive.archiveMode === "hub") {
+        targetHubUrl = archive.archiveHubUrl;
+      }
+    }
+    if (originScope === "local_only_turn") {
+      targetHubUrl = undefined;
+    }
     try {
-      return this.#storage.saveQuotaSnapshot(
-        snapshot,
-        targetHubUrl !== undefined ? { targetHubUrl } : undefined,
-      );
+      return this.#storage.saveQuotaSnapshot(snapshot, {
+        originScope,
+        ...(targetHubUrl !== undefined ? { targetHubUrl } : {}),
+      });
     } catch (error) {
       if (!isDiskFullError(error)) {
         throw error;
       }
       return undefined;
+    }
+  }
+
+  #recordHarnessQuotaStateSafely(options: {
+    readonly harness: string;
+    readonly lastRefreshAt: string;
+    readonly lastRefreshOutcome: QuotaRefreshOutcome;
+    readonly lastRefreshError?: string;
+  }): void {
+    try {
+      this.#storage.recordHarnessQuotaState(options);
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
     }
   }
 
@@ -883,35 +1055,49 @@ export class DaemonCoordinator {
   }
 
   #collectCachedSyncTelemetry(): OutboxTelemetryPayload {
+    const existingDir = resolveExistingDirectory(process.cwd());
     const resolvedCwd =
-      resolveExistingDirectory(process.cwd()) ?? process.cwd();
+      existingDir !== undefined
+        ? canonicalizePath(existingDir)
+        : canonicalizePath(process.cwd());
     const dirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
-    const harnesses: HarnessHealth[] = [];
-    const models: CatalogModel[] = [];
+    const telemetryCatalog = this.#telemetryCatalogByCwd.get(resolvedCwd);
+
+    let catalog: RawCatalog | undefined;
     if (dirCache !== undefined) {
-      for (const cached of dirCache.values()) {
+      const harnesses: HarnessHealth[] = [];
+      const models: CatalogModel[] = [];
+      for (const cached of dirCache.entries.values()) {
         harnesses.push(cached.outcome.health);
         models.push(...cached.outcome.models);
       }
+      catalog = {
+        nodeId: this.#storage.nodeId,
+        observedAt: dirCache.observedAt,
+        observedCwd: resolvedCwd,
+        harnesses,
+        models,
+      };
+    } else if (telemetryCatalog !== undefined) {
+      catalog = telemetryCatalog;
     }
-    const catalog: RawCatalog | undefined =
-      dirCache !== undefined
-        ? {
-            nodeId: this.#storage.nodeId,
-            observedAt: new Date().toISOString(),
-            harnesses,
-            models,
-          }
-        : undefined;
+    if (catalog !== undefined) {
+      this.#nodeReportedCwd = catalog.observedCwd ?? resolvedCwd;
+      this.#nodeReportedAt = catalog.observedAt;
+    }
+
     const diagnostics = this.#buildDiagnostics(
       catalog ?? {
         nodeId: this.#storage.nodeId,
         observedAt: new Date().toISOString(),
+        observedCwd: resolvedCwd,
         harnesses: [],
         models: [],
       },
     );
-    const quotaSnapshots = this.#storage.getLatestQuotaSnapshots();
+    const quotaSnapshots = this.#storage.getLatestQuotaSnapshots({
+      excludeLocalOnlyTurns: true,
+    });
     return {
       ...(catalog !== undefined ? { catalog } : {}),
       diagnostics,
@@ -1779,12 +1965,33 @@ export class DaemonCoordinator {
     }
   }
 
-  async getModels(options: {
-    readonly cwd: string;
+  #readCachedDirectoryCatalog(resolvedCwd: string): RawCatalog | undefined {
+    const dirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
+    if (dirCache === undefined) {
+      return undefined;
+    }
+    const harnesses: HarnessHealth[] = [];
+    const models: CatalogModel[] = [];
+    for (const cached of dirCache.entries.values()) {
+      harnesses.push(cached.outcome.health);
+      models.push(...cached.outcome.models);
+    }
+    return {
+      nodeId: this.#storage.nodeId,
+      observedAt: dirCache.observedAt,
+      observedCwd: resolvedCwd,
+      harnesses,
+      models,
+    };
+  }
+
+  async #probeModelsForResolvedCwd(options: {
+    readonly resolvedCwd: string;
     readonly refresh: boolean;
+    readonly signal?: AbortSignal;
   }): Promise<RawCatalog> {
+    throwIfAborted(options.signal);
     const start = performance.now();
-    const resolvedCwd = resolveExistingDirectory(options.cwd) ?? process.cwd();
     const harnessNames: string[] = [...knownHarnessValues];
     for (const extra of this.#adapters.keys()) {
       if (!harnessNames.includes(extra)) {
@@ -1792,9 +1999,9 @@ export class DaemonCoordinator {
       }
     }
 
-    const existingDirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
-    const targetCache =
-      existingDirCache ??
+    const existingDirCache = this.#cachedCatalogByCwd.get(options.resolvedCwd);
+    const targetEntries =
+      existingDirCache?.entries ??
       new Map<
         string,
         {
@@ -1804,12 +2011,14 @@ export class DaemonCoordinator {
         }
       >();
 
+    let anyReprobed = false;
     const outcomes = await Promise.all(
       harnessNames.map(async (harness) => {
+        throwIfAborted(options.signal);
         const adapter = this.#adapters.get(harness);
         const monitored = adapter?.isCatalogMonitored?.() ?? true;
         const rev = adapter?.getCatalogRevision?.() ?? 0;
-        const cached = targetCache.get(harness);
+        const cached = targetEntries.get(harness);
         if (
           !options.refresh &&
           monitored &&
@@ -1819,22 +2028,25 @@ export class DaemonCoordinator {
         ) {
           return cached.outcome;
         }
+        anyReprobed = true;
         const outcome = await probeSingleHarness({
           harness,
-          cwd: resolvedCwd,
+          cwd: options.resolvedCwd,
           refresh: options.refresh,
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
           daemonEnv: this.#daemonEnv,
           adapters: this.#adapters,
         });
+        throwIfAborted(options.signal);
         if (outcome === undefined) {
-          targetCache.delete(harness);
+          targetEntries.delete(harness);
           return undefined;
         }
         const postMonitored = adapter?.isCatalogMonitored?.() ?? true;
         // Retain the latest probed outcome for background Hub telemetry even
         // when the adapter released its ephemeral lease, while marking
         // `monitored` so subsequent getModels() calls still re-probe live.
-        targetCache.set(harness, {
+        targetEntries.set(harness, {
           outcome,
           revision: adapter?.getCatalogRevision?.() ?? 0,
           monitored: postMonitored,
@@ -1843,20 +2055,30 @@ export class DaemonCoordinator {
         return outcome;
       }),
     );
+    throwIfAborted(options.signal);
 
-    // Publish the initial per-directory catalog cache only after every harness
-    // completes probing so telemetry snapshots never upload a half-probed list.
+    const observedAt =
+      anyReprobed || existingDirCache === undefined
+        ? new Date().toISOString()
+        : existingDirCache.observedAt;
+
     if (existingDirCache === undefined) {
-      const concurrentCache = this.#cachedCatalogByCwd.get(resolvedCwd);
+      const concurrentCache = this.#cachedCatalogByCwd.get(options.resolvedCwd);
       if (concurrentCache === undefined) {
-        this.#cachedCatalogByCwd.set(resolvedCwd, targetCache);
+        this.#cachedCatalogByCwd.set(options.resolvedCwd, {
+          entries: targetEntries,
+          observedAt,
+        });
       } else {
-        for (const [harness, entry] of targetCache.entries()) {
-          if (!concurrentCache.has(harness)) {
-            concurrentCache.set(harness, entry);
+        concurrentCache.observedAt = observedAt;
+        for (const [harness, entry] of targetEntries.entries()) {
+          if (!concurrentCache.entries.has(harness)) {
+            concurrentCache.entries.set(harness, entry);
           }
         }
       }
+    } else if (anyReprobed) {
+      existingDirCache.observedAt = observedAt;
     }
 
     const harnesses: HarnessHealth[] = [];
@@ -1871,7 +2093,8 @@ export class DaemonCoordinator {
 
     const catalog: RawCatalog = {
       nodeId: this.#storage.nodeId,
-      observedAt: new Date().toISOString(),
+      observedAt,
+      observedCwd: options.resolvedCwd,
       harnesses,
       models,
     };
@@ -1885,42 +2108,382 @@ export class DaemonCoordinator {
     return catalog;
   }
 
+  async getModelsChecked(options: {
+    readonly cwd: string;
+    readonly refresh: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<
+    | { readonly ok: true; readonly data: ModelsResponse }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    const existingDir = resolveExistingDirectory(options.cwd);
+    if (existingDir === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "INVALID_CWD",
+            message: `Working directory does not exist or is not a directory: ${options.cwd}`,
+          },
+        },
+      };
+    }
+    const resolvedCwd = canonicalizePath(existingDir);
+    const catalog = await this.#probeModelsForResolvedCwd({
+      resolvedCwd,
+      refresh: options.refresh,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    const archive = this.getArchiveConfig();
+    return {
+      ok: true,
+      data: {
+        ...catalog,
+        observedCwd: resolvedCwd,
+        ...(this.#nodeReportedCwd !== undefined
+          ? { nodeReportedCwd: this.#nodeReportedCwd }
+          : {}),
+        ...(this.#nodeReportedAt !== undefined
+          ? { nodeReportedAt: this.#nodeReportedAt }
+          : {}),
+        archiveMode:
+          archive.ok && archive.archiveMode === "hub" ? "hub" : "local_only",
+        ...(archive.ok && archive.archiveMode === "hub"
+          ? { archiveHubUrl: archive.archiveHubUrl }
+          : {}),
+        ...(!archive.ok ? { archiveConfigError: archive.message } : {}),
+      },
+    };
+  }
+
+  async getModels(options: {
+    readonly cwd: string;
+    readonly refresh: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<RawCatalog> {
+    const existingDir = resolveExistingDirectory(options.cwd);
+    if (existingDir === undefined) {
+      throw new Error(
+        `Working directory does not exist or is not a directory: ${options.cwd}`,
+      );
+    }
+    const resolvedCwd = canonicalizePath(existingDir);
+    return await this.#probeModelsForResolvedCwd({
+      resolvedCwd,
+      refresh: options.refresh,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+  }
+
   async getDiagnostics(options?: {
     readonly cwd?: string;
     readonly refreshHarnesses?: boolean;
+    readonly signal?: AbortSignal;
   }): Promise<DaemonDiagnostics> {
-    const catalog = await this.getModels({
-      cwd: options?.cwd ?? process.cwd(),
-      refresh: options?.refreshHarnesses ?? false,
-    });
+    const rawCwd = options?.cwd ?? process.cwd();
+    const existingDir = resolveExistingDirectory(rawCwd);
+    const resolvedCwd =
+      existingDir !== undefined ? canonicalizePath(existingDir) : rawCwd;
+    const catalog =
+      options?.refreshHarnesses === true && existingDir !== undefined
+        ? await this.#probeModelsForResolvedCwd({
+            resolvedCwd,
+            refresh: true,
+            ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          })
+        : (this.#readCachedDirectoryCatalog(resolvedCwd) ?? {
+            nodeId: this.#storage.nodeId,
+            observedAt: new Date().toISOString(),
+            observedCwd: resolvedCwd,
+            harnesses: [],
+            models: [],
+          });
     return this.#buildDiagnostics(catalog);
+  }
+
+  async doctorChecked(options: {
+    readonly cwd?: string;
+    readonly refresh?: boolean;
+    readonly callerEnv?: DoctorCallerEnvInput;
+    readonly signal?: AbortSignal;
+  }): Promise<
+    | { readonly ok: true; readonly data: DoctorResponse }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    throwIfAborted(options.signal);
+    const rawCwd = options.cwd ?? process.cwd();
+    const existingDir = resolveExistingDirectory(rawCwd);
+    if (existingDir === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "INVALID_CWD",
+            message: `Working directory does not exist or is not a directory: ${rawCwd}`,
+          },
+        },
+      };
+    }
+    const observedCwd = canonicalizePath(existingDir);
+    const refresh = options.refresh ?? true;
+
+    let catalog: RawCatalog;
+    let snapshotAvailable: boolean;
+    let snapshotStatus: DoctorSnapshotStatus;
+    let snapshotMessage: string | undefined;
+    if (refresh) {
+      void this.#refreshQuotaSnapshotsInBackground();
+      catalog = await this.#probeModelsForResolvedCwd({
+        resolvedCwd: observedCwd,
+        refresh: true,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
+      snapshotAvailable = true;
+      snapshotStatus = "live";
+    } else {
+      const cached = this.#readCachedDirectoryCatalog(observedCwd);
+      if (cached !== undefined) {
+        catalog = cached;
+        snapshotAvailable = true;
+        snapshotStatus = "cached";
+      } else {
+        catalog = {
+          nodeId: this.#storage.nodeId,
+          observedAt: new Date().toISOString(),
+          observedCwd,
+          harnesses: [],
+          models: [],
+        };
+        snapshotAvailable = false;
+        snapshotStatus = "missing_cold_cache";
+        snapshotMessage =
+          "No cached harness snapshot available for this directory; run 'star doctor' to probe harnesses.";
+      }
+    }
+
+    const diagnostics = this.#buildDiagnostics(catalog);
+    if (refresh && existsSync(this.#stateDirRealpath)) {
+      try {
+        writePersistedDiagnosticsSnapshotAtomic(
+          this.#stateDirRealpath,
+          diagnostics,
+        );
+      } catch (error) {
+        if (!isDiskFullError(error)) {
+          // Best-effort offline cache persist should not break live doctor response.
+        }
+      }
+    }
+
+    const worktreeOwnership = inspectWorktreesDirOwnership({
+      worktreesDir: this.#worktreesDir,
+      ownership: this.#worktreesOwnership(),
+    });
+    const diskConfig = readNodeConfig(this.#stateDirRealpath, {
+      expectedNodeId: this.#storage.nodeId,
+    });
+    const identityAnchor = readNodeIdentityAnchor(this.#stateDirRealpath);
+    const effective = this.getEffectiveArchiveSnapshot();
+    const hasPendingConfigChanges =
+      diskConfig.kind === "ok"
+        ? diskConfig.digest !== this.#loadedConfigDigest
+        : diskConfig.kind === "corrupt"
+          ? true
+          : this.#loadedConfigDigest !== null;
+    const defaultHubUrl = diagnostics.outbox.configuredHubUrl;
+    const defaultAuth =
+      defaultHubUrl !== undefined
+        ? this.resolveHubAuth(defaultHubUrl)
+        : undefined;
+    const effectiveIngestTokenFingerprint =
+      defaultAuth?.token !== null && defaultAuth?.token !== undefined
+        ? fingerprintToken(defaultAuth.token)
+        : undefined;
+    const configResult = buildDoctorConfigReport({
+      diskConfig,
+      identityAnchor,
+      callerEnv: options.callerEnv ?? inspectCallerArchiveEnv(this.#daemonEnv),
+      effective: {
+        source: effective.effectiveSource,
+        archiveMode: effective.archiveMode,
+        ...(effective.archiveHubUrl !== undefined
+          ? { archiveHubUrl: effective.archiveHubUrl }
+          : {}),
+        configuredHubUrls: [...effective.configuredHubUrls],
+        digest: this.#loadedConfigDigest,
+      },
+      effectiveNodeId: this.#storage.nodeId,
+      ...(effectiveIngestTokenFingerprint !== undefined
+        ? { effectiveIngestTokenFingerprint }
+        : {}),
+      hasPendingConfigChanges,
+    });
+
+    const totalCount = catalog.harnesses.length;
+    const readyCount = catalog.harnesses.filter(
+      (item) => item.status === "ready",
+    ).length;
+    const unavailableCount = totalCount - readyCount;
+    const allReady =
+      snapshotAvailable && totalCount > 0 && readyCount === totalCount;
+    const anyReady = snapshotAvailable && readyCount > 0;
+    const archiveConfig = this.getArchiveConfig();
+    const hasBlockingError =
+      !snapshotAvailable ||
+      diagnostics.storage.capacityBlocked ||
+      worktreeOwnership.status === "conflict" ||
+      this.#configState === "corrupt" ||
+      diskConfig.kind === "corrupt" ||
+      identityAnchor.kind === "corrupt" ||
+      !archiveConfig.ok ||
+      readyCount === 0;
+    const canDispatch =
+      anyReady &&
+      !diagnostics.storage.capacityBlocked &&
+      worktreeOwnership.status !== "conflict" &&
+      this.#configState !== "corrupt" &&
+      diskConfig.kind !== "corrupt" &&
+      identityAnchor.kind !== "corrupt" &&
+      archiveConfig.ok;
+    const harnessesSummary: DoctorHarnessesSummary = {
+      probeTriggered: refresh,
+      snapshotAvailable,
+      totalCount,
+      readyCount,
+      unavailableCount,
+      allReady,
+      anyReady,
+      canDispatch,
+      harnesses: [...catalog.harnesses],
+    };
+
+    const dbPath = path.join(this.#stateDirRealpath, "star.sqlite");
+    const storageCheck: DoctorStorageSummary = {
+      dbPath,
+      dbExists: existsSync(dbPath),
+      dbBytes: diagnostics.storage.dbBytes,
+      blobBytes: diagnostics.storage.blobBytes,
+      ...(diagnostics.storage.availableDiskBytes !== undefined
+        ? { availableDiskBytes: diagnostics.storage.availableDiskBytes }
+        : {}),
+      capacityBlocked: diagnostics.storage.capacityBlocked,
+      worktreesDir: this.#worktreesDir,
+      worktreeOwnershipStatus: worktreeOwnership.status,
+      ...(worktreeOwnership.status === "conflict"
+        ? { worktreeOwnershipError: worktreeOwnership.message }
+        : {}),
+      configPermissionsTooBroad: configResult.configPermissionsTooBroad,
+      ...(configResult.configPermissionsMode !== undefined
+        ? { configPermissionsMode: configResult.configPermissionsMode }
+        : {}),
+      identityPermissionsTooBroad: configResult.identityPermissionsTooBroad,
+      ...(configResult.identityPermissionsMode !== undefined
+        ? { identityPermissionsMode: configResult.identityPermissionsMode }
+        : {}),
+      warnings: configResult.warnings,
+    };
+
+    const overallStatus: DoctorOverallStatus = hasBlockingError
+      ? "unhealthy"
+      : unavailableCount > 0 ||
+          configResult.warnings.length > 0 ||
+          hasPendingConfigChanges ||
+          configResult.configReport.callerEnv.differsFromEffective
+        ? "degraded"
+        : "ready";
+    const ok = overallStatus !== "unhealthy";
+
+    return {
+      ok: true,
+      data: {
+        ok,
+        overallStatus,
+        daemonRunning: true,
+        snapshotAvailable,
+        snapshotStatus,
+        ...(snapshotMessage !== undefined ? { snapshotMessage } : {}),
+        observedCwd,
+        observedAt: catalog.observedAt,
+        ...(this.#nodeReportedCwd !== undefined
+          ? { nodeReportedCwd: this.#nodeReportedCwd }
+          : {}),
+        ...(this.#nodeReportedAt !== undefined
+          ? { nodeReportedAt: this.#nodeReportedAt }
+          : {}),
+        node: {
+          nodeId: this.#storage.nodeId,
+          daemonRunning: true,
+          pid: process.pid,
+          daemonInstanceId: this.#daemonInstanceId,
+          startedAt: this.#startedAt,
+          shuttingDown: this.#shuttingDown,
+          stateDirRealpath: this.#stateDirRealpath,
+          worktreesDir: this.#worktreesDir,
+        },
+        harnessesSummary,
+        storageCheck,
+        configReport: configResult.configReport,
+        archiveSummary: {
+          ...(defaultHubUrl !== undefined ? { defaultHubUrl } : {}),
+          hubs: [...(diagnostics.outbox.hubs ?? [])],
+          scopeNote:
+            "hubs reflect per-hub session archive outbox sync and node heartbeat contact; turn outcomes are scoped per turn.",
+        },
+        diagnostics,
+      },
+    };
   }
 
   async doctor(options: {
     readonly cwd?: string;
     readonly refresh?: boolean;
+    readonly callerEnv?: DoctorCallerEnvInput;
+    readonly signal?: AbortSignal;
   }): Promise<DoctorResponse> {
-    if (options.refresh ?? true) {
-      void this.#refreshQuotaSnapshotsInBackground();
+    const outcome = await this.doctorChecked(options);
+    if (!outcome.ok) {
+      throw new Error(outcome.error.body.message);
     }
-    const diagnostics = await this.getDiagnostics({
-      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      refreshHarnesses: options.refresh ?? true,
-    });
-    const ok = !diagnostics.storage.capacityBlocked;
-    return { ok, diagnostics };
+    return outcome.data;
   }
 
   async getQuota(options: {
     readonly refresh: boolean;
+    readonly harness?: string;
+    readonly signal?: AbortSignal;
   }): Promise<QuotaResponse> {
+    throwIfAborted(options.signal);
     if (options.refresh) {
-      await this.#probeAndStoreAllQuotas({ refresh: true });
+      await this.#probeAndStoreAllQuotas({
+        refresh: true,
+        ...(options.harness !== undefined ? { harness: options.harness } : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
     }
+    const knownHarnesses = [
+      ...new Set([...knownHarnessValues, ...this.#adapters.keys()]),
+    ];
     return {
       nodeId: this.#storage.nodeId,
       observedAt: new Date().toISOString(),
-      snapshots: [...this.#storage.getLatestQuotaSnapshots()],
+      refreshed: options.refresh,
+      snapshots: [
+        ...this.#storage.getLatestQuotaSnapshots(
+          options.harness !== undefined
+            ? { harness: options.harness }
+            : undefined,
+        ),
+      ],
+      harnessStates: [
+        ...this.#storage.listHarnessQuotaStates({
+          ...(options.harness !== undefined
+            ? { harness: options.harness }
+            : {}),
+          knownHarnesses,
+        }),
+      ],
     };
   }
 
@@ -3786,7 +4349,15 @@ export class DaemonCoordinator {
     }
 
     if (event.kind === "quota_snapshot") {
-      const saved = this.#saveQuotaSnapshotSafely(event.snapshot);
+      const saved = this.#saveQuotaSnapshotSafely(event.snapshot, {
+        originScope:
+          session.archiveMode === "local_only"
+            ? "local_only_turn"
+            : "archiveable_turn",
+        ...(session.archiveMode === "hub" && session.archiveHubUrl !== undefined
+          ? { targetHubUrl: session.archiveHubUrl }
+          : {}),
+      });
       if (saved !== undefined) {
         turnRuntime.latestQuotaSnapshotId = saved.snapshotId;
       }

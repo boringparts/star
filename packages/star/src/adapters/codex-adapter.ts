@@ -9,6 +9,7 @@ import type {
   TurnUnknownReason,
 } from "@star/protocol";
 
+import { createAbortError, throwIfAborted } from "../shared/abort.ts";
 import { resolveExistingDirectory } from "../shared/paths.ts";
 import { isProcessGroupAlive } from "../shared/process.ts";
 import {
@@ -43,6 +44,7 @@ import {
 import type {
   HarnessAdapter,
   HarnessProbeOutcome,
+  HarnessQuotaProbeOutcome,
   HarnessStreamEvent,
   HarnessTurnDispatchInfo,
   HarnessTurnOutcome,
@@ -368,7 +370,14 @@ export class CodexAdapter implements HarnessAdapter {
     }
   }
 
-  async probe(cwd: string): Promise<HarnessProbeOutcome> {
+  async probe(
+    cwd: string,
+    options?: {
+      readonly refresh?: boolean | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ): Promise<HarnessProbeOutcome> {
+    throwIfAborted(options?.signal);
     const observedAt = new Date().toISOString();
     const command = resolveExecutableOnPath(
       this.#commandName,
@@ -393,17 +402,23 @@ export class CodexAdapter implements HarnessAdapter {
       cwd,
       env: buildManagedHarnessEnv(this.#daemonEnv),
     });
+    const onAbort = () => {
+      void client.terminate();
+    };
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
 
     let harnessVersion: string | undefined;
     let handshaken = false;
     try {
       const init = await this.#initializeClient(client);
+      throwIfAborted(options?.signal);
       harnessVersion = init.harnessVersion;
       handshaken = true;
 
       const rawAccount = await client.request("account/read", {
         refreshToken: false,
       });
+      throwIfAborted(options?.signal);
       const account = codexAccountReadResultSchema.parse(rawAccount);
       if (
         (account.account === null || account.account === undefined) &&
@@ -443,6 +458,7 @@ export class CodexAdapter implements HarnessAdapter {
       const allModels: CatalogModel[] = [];
       let cursor: string | undefined;
       do {
+        throwIfAborted(options?.signal);
         const rawModels = await client.request("model/list", {
           includeHidden: false,
           limit: 100,
@@ -471,6 +487,9 @@ export class CodexAdapter implements HarnessAdapter {
         models: allModels,
       };
     } catch (error) {
+      if (options?.signal?.aborted) {
+        throw createAbortError();
+      }
       const rawMessage = error instanceof Error ? error.message : String(error);
       return {
         health: {
@@ -484,23 +503,34 @@ export class CodexAdapter implements HarnessAdapter {
         models: [],
       };
     } finally {
+      options?.signal?.removeEventListener("abort", onAbort);
       await client.terminate();
     }
   }
 
-  async probeQuota(): Promise<
-    Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
-  > {
-    if (this.#shuttingDown) {
-      return undefined;
-    }
+  async probeQuotaDetailed(options?: {
+    readonly refresh?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<HarnessQuotaProbeOutcome> {
+    throwIfAborted(options?.signal);
     const observedAt = new Date().toISOString();
+    if (this.#shuttingDown) {
+      return {
+        status: "probe_failed",
+        observedAt,
+        error: "Codex adapter is shutting down.",
+      };
+    }
     const command = resolveExecutableOnPath(
       this.#commandName,
       this.#daemonEnv.PATH,
     );
     if (command === undefined) {
-      return undefined;
+      return {
+        status: "probe_failed",
+        observedAt,
+        error: `Executable '${this.#commandName}' was not found on daemon PATH.`,
+      };
     }
 
     const client = new JsonRpcStdioClient({
@@ -510,43 +540,93 @@ export class CodexAdapter implements HarnessAdapter {
       env: buildManagedHarnessEnv(this.#daemonEnv),
     });
     this.#inflightQuotaClients.add(client);
+    const onAbort = () => {
+      void client.terminate();
+    };
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const run = (async (): Promise<
-      Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
-    > => {
+    const run = (async (): Promise<HarnessQuotaProbeOutcome> => {
       try {
         await this.#initializeClient(client);
+        throwIfAborted(options?.signal);
         const rawRateLimits = await client.request(
           "account/rateLimits/read",
           undefined,
         );
+        throwIfAborted(options?.signal);
         if (this.#shuttingDown) {
-          return undefined;
-        }
-        return (
-          parseCodexRateLimitsToSnapshot(rawRateLimits, observedAt) ?? {
-            harness: this.harness,
+          return {
+            status: "probe_failed",
             observedAt,
-            rateLimitError:
-              "Codex account/rateLimits/read returned no windows.",
-            windows: [],
-          }
+            error: "Codex adapter is shutting down.",
+          };
+        }
+        const parsed = parseCodexRateLimitsToSnapshot(
+          rawRateLimits,
+          observedAt,
         );
+        if (parsed === undefined || parsed.windows.length === 0) {
+          return {
+            status: "no_data",
+            observedAt,
+          };
+        }
+        return {
+          status: "updated",
+          observedAt,
+          snapshot: parsed,
+        };
       } catch (error) {
+        if (options?.signal?.aborted) {
+          throw createAbortError();
+        }
         if (this.#shuttingDown) {
-          return undefined;
+          return {
+            status: "probe_failed",
+            observedAt,
+            error: "Codex adapter is shutting down.",
+          };
         }
         const message = error instanceof Error ? error.message : String(error);
         const isAuth =
           (error instanceof JsonRpcProtocolError && error.rpcCode === 401) ||
           /auth|unauthorized|sign in|login/iu.test(message);
+        if (isAuth) {
+          return {
+            status: "updated",
+            observedAt,
+            snapshot: {
+              harness: this.harness,
+              observedAt,
+              authError: message,
+              windows: [],
+            },
+          };
+        }
+        const isRateLimit =
+          (error instanceof JsonRpcProtocolError && error.rpcCode === 429) ||
+          /\b429\b|rate[-_ ]?limit|too many requests|quota exceeded/iu.test(
+            message,
+          );
+        if (isRateLimit) {
+          return {
+            status: "updated",
+            observedAt,
+            snapshot: {
+              harness: this.harness,
+              observedAt,
+              rateLimitError: message,
+              windows: [],
+            },
+          };
+        }
         return {
-          harness: this.harness,
+          status: "probe_failed",
           observedAt,
-          ...(isAuth ? { authError: message } : { rateLimitError: message }),
-          windows: [],
+          error: appendStderrContext(message, client.stderrTail),
         };
       } finally {
+        options?.signal?.removeEventListener("abort", onAbort);
         this.#inflightQuotaClients.delete(client);
         await client.terminate();
       }
@@ -558,6 +638,14 @@ export class CodexAdapter implements HarnessAdapter {
     } finally {
       this.#inflightQuotaPromises.delete(run);
     }
+  }
+
+  async probeQuota(options?: {
+    readonly refresh?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined> {
+    const detailed = await this.probeQuotaDetailed(options);
+    return detailed.status === "updated" ? detailed.snapshot : undefined;
   }
 
   async recoverTurnOutcome(

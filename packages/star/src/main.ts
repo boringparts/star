@@ -56,11 +56,14 @@ import {
 } from "./cli/handlers.ts";
 import { normalizeCliArgv } from "./cli/normalize-argv.ts";
 import {
+  presentDoctorText,
   presentLocalAttachmentFailureText,
   presentLocalAttachmentText,
   presentLocalEntryText,
   presentLocalLedgerText,
   presentLocalTranscriptText,
+  presentModelsText,
+  presentQuotaText,
 } from "./cli/presenters.ts";
 import {
   attachmentFailurePayloadSchema,
@@ -420,6 +423,114 @@ function mapDaemonCommandFailure<
     return outcome.failure.unresponsive(payload);
   }
   return outcome.failure.rejected(payload);
+}
+
+function createDaemonQueryFailureDefinitions(rejectedDescription: string) {
+  return {
+    managedForbidden: {
+      description:
+        "Nested command execution from a managed sub-agent is forbidden",
+      exitCode: 1,
+      schema: cliFailurePayloadSchema,
+    },
+    aborted: {
+      description: "Operation was cancelled by caller signal",
+      exitCode: 1,
+      schema: daemonFailurePayloadSchema,
+    },
+    unresponsive: {
+      description: "Daemon connection timed out or failed to respond",
+      exitCode: 1,
+      schema: daemonFailurePayloadSchema,
+    },
+    addressInUse: {
+      description:
+        "Configured endpoint is occupied by another node or unrelated process",
+      exitCode: 1,
+      schema: daemonFailurePayloadSchema,
+    },
+    nodeConflict: {
+      description:
+        "State directory is managed on another endpoint or node identity conflicts",
+      exitCode: 1,
+      schema: daemonFailurePayloadSchema,
+    },
+    protocolIncompatible: {
+      description:
+        "Running daemon uses an incompatible local communication protocol",
+      exitCode: 1,
+      schema: daemonFailurePayloadSchema,
+    },
+    rejected: {
+      description: rejectedDescription,
+      exitCode: 1,
+      schema: daemonFailurePayloadSchema,
+    },
+  } as const;
+}
+
+const daemonQueryFailureTextFormatters = {
+  managedForbidden: formatFailureTextLine,
+  aborted: formatFailureTextLine,
+  unresponsive: formatFailureTextLine,
+  addressInUse: formatFailureTextLine,
+  nodeConflict: formatFailureTextLine,
+  protocolIncompatible: formatFailureTextLine,
+  rejected: formatFailureTextLine,
+} as const;
+
+function mapDaemonQueryFailure<
+  TManaged,
+  TAborted,
+  TUnresponsive,
+  TAddressInUse,
+  TNodeConflict,
+  TProtocolIncompatible,
+  TRejected,
+>(
+  failure: {
+    readonly category: string;
+    readonly code: string;
+    readonly message: string;
+    readonly details?: Readonly<Record<string, unknown>> | undefined;
+  },
+  outcome: {
+    readonly failure: {
+      readonly managedForbidden: (p: {
+        readonly code: string;
+        readonly message: string;
+      }) => TManaged;
+      readonly aborted: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TAborted;
+      readonly unresponsive: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TUnresponsive;
+      readonly addressInUse: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TAddressInUse;
+      readonly nodeConflict: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TNodeConflict;
+      readonly protocolIncompatible: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TProtocolIncompatible;
+      readonly rejected: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TRejected;
+    };
+  },
+) {
+  if (failure.category === "aborted") {
+    return outcome.failure.aborted(buildDaemonFailurePayload(failure));
+  }
+  return mapDaemonCommandFailure(
+    { kind: "failure", ...failure } as Extract<
+      DaemonCommandResult,
+      { readonly kind: "failure" }
+    >,
+    outcome,
+  );
 }
 
 function buildSetupFailurePayload(failure: {
@@ -951,6 +1062,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           refresh: {
             kind: "flag",
             longOption: "--refresh",
+            negatedLongOption: "--no-refresh",
             description: "Bypass cached catalog and re-probe local harnesses.",
           },
         },
@@ -967,10 +1079,15 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
               },
             },
-            failures: {},
+            failures: createDaemonQueryFailureDefinitions(
+              "Model catalog query failed due to invalid options or directory",
+            ),
             handler: async ({ input, dependencies, outcome }) => {
-              const catalog = await fetchModelsCatalog(dependencies, input);
-              return outcome.data.catalog(catalog);
+              const res = await fetchModelsCatalog(dependencies, input);
+              if (res.kind === "failure") {
+                return mapDaemonQueryFailure(res, outcome);
+              }
+              return outcome.data.catalog(res.data);
             },
           });
           return {
@@ -985,48 +1102,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
-                  catalog: (payload) => {
-                    const archiveText =
-                      payload.archiveMode === "hub"
-                        ? `hub (${payload.archiveHubUrl ?? "configured"})`
-                        : payload.archiveConfigError !== undefined
-                          ? `local-only (${toSingleSafeLine(payload.archiveConfigError, "invalid STAR_HUB_URL")})`
-                          : "local-only (no Hub configured)";
-                    const lines: [string, ...string[]] = [
-                      `Node: ${payload.nodeId} | Archive: ${archiveText}`,
-                    ];
-                    for (const h of payload.harnesses) {
-                      const ver =
-                        h.version !== undefined ? ` (${h.version})` : "";
-                      const msg =
-                        h.message !== undefined
-                          ? ` - ${toSingleSafeLine(h.message, "")}`
-                          : "";
-                      lines.push(
-                        `Harness ${h.harness}${ver}: ${h.status}${msg}`,
-                      );
-                    }
-                    if (payload.models.length === 0) {
-                      lines.push("No enabled models discovered.");
-                    } else {
-                      for (const m of payload.models) {
-                        const efforts =
-                          m.supportedEfforts.length > 0
-                            ? m.supportedEfforts.join(",")
-                            : "harness-default";
-                        const prov =
-                          m.provider !== undefined
-                            ? ` provider=${m.provider}`
-                            : "";
-                        lines.push(
-                          `  ${m.harness}  ${m.model}${prov}  efforts=[${efforts}] enabled=${String(m.enabled)}`,
-                        );
-                      }
-                    }
-                    return text.lines(lines);
-                  },
+                  catalog: presentModelsText,
                 },
-                failures: {},
+                failures: daemonQueryFailureTextFormatters,
               }),
             },
           };
@@ -3276,6 +3354,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
             description:
               "Refresh native quota probes before reading snapshots.",
           },
+          harness: {
+            kind: "valueOption",
+            longOption: "--harness",
+            placeholder: "harness",
+            description:
+              "Filter quota snapshots and refresh state to a single harness.",
+          },
         },
         input: quotaInputSchema,
         outputs: (mode) => {
@@ -3290,10 +3375,15 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
               },
             },
-            failures: {},
+            failures: createDaemonQueryFailureDefinitions(
+              "Quota query failed due to invalid options",
+            ),
             handler: async ({ input, dependencies, outcome }) => {
-              const result = await executeQuotaCommand(dependencies, input);
-              return outcome.data.quota(result);
+              const res = await executeQuotaCommand(dependencies, input);
+              if (res.kind === "failure") {
+                return mapDaemonQueryFailure(res, outcome);
+              }
+              return outcome.data.quota(res.data);
             },
           });
           return {
@@ -3308,64 +3398,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
-                  quota: (payload) => {
-                    const lines: [string, ...string[]] = [
-                      `Quota: node=${payload.nodeId} observed=${payload.observedAt} snapshots=${String(payload.snapshots.length)}`,
-                    ];
-                    for (const snap of payload.snapshots) {
-                      const errParts: string[] = [];
-                      if (snap.authError !== undefined) {
-                        errParts.push(
-                          `authError=${toSingleSafeLine(snap.authError, snap.authError)}`,
-                        );
-                      }
-                      if (snap.rateLimitError !== undefined) {
-                        errParts.push(
-                          `rateLimitError=${toSingleSafeLine(snap.rateLimitError, snap.rateLimitError)}`,
-                        );
-                      }
-                      const errSuffix =
-                        errParts.length > 0 ? ` ${errParts.join(" ")}` : "";
-                      lines.push(
-                        `Harness ${snap.harness}: observed=${snap.observedAt}${errSuffix}`,
-                      );
-                      for (const win of snap.windows) {
-                        const parts: string[] = [
-                          `  window=${win.windowKey}`,
-                          `scope=${win.scope}`,
-                        ];
-                        if (win.provider !== undefined) {
-                          parts.push(`provider=${win.provider}`);
-                        }
-                        if (win.pool !== undefined) {
-                          parts.push(`pool=${win.pool}`);
-                        }
-                        if (win.windowDurationMins !== undefined) {
-                          parts.push(
-                            `durationMins=${String(win.windowDurationMins)}`,
-                          );
-                        }
-                        if (win.usedPercent !== undefined) {
-                          parts.push(`used=${String(win.usedPercent)}%`);
-                        }
-                        if (win.remainingPercent !== undefined) {
-                          parts.push(
-                            `remaining=${String(win.remainingPercent)}%`,
-                          );
-                        }
-                        if (win.limited !== undefined) {
-                          parts.push(`limited=${String(win.limited)}`);
-                        }
-                        if (win.resetsAt !== undefined) {
-                          parts.push(`resetsAt=${win.resetsAt}`);
-                        }
-                        lines.push(parts.join(" "));
-                      }
-                    }
-                    return text.lines(lines);
-                  },
+                  quota: presentQuotaText,
                 },
-                failures: {},
+                failures: daemonQueryFailureTextFormatters,
               }),
             },
           };
@@ -3405,10 +3440,15 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
               },
             },
-            failures: {},
+            failures: createDaemonQueryFailureDefinitions(
+              "Diagnostics check failed due to invalid options or directory",
+            ),
             handler: async ({ input, dependencies, outcome }) => {
-              const result = await executeDoctorCommand(dependencies, input);
-              return outcome.data.report(result);
+              const res = await executeDoctorCommand(dependencies, input);
+              if (res.kind === "failure") {
+                return mapDaemonQueryFailure(res, outcome);
+              }
+              return outcome.data.report(res.data);
             },
           });
           return {
@@ -3423,75 +3463,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
-                  report: ({ ok, diagnostics }) => {
-                    const timings = Object.entries(diagnostics.phaseTimingsMs)
-                      .map(([k, v]) => `${k}=${String(v)}ms`)
-                      .join(" ");
-                    const diskAvail =
-                      diagnostics.storage.availableDiskBytes !== undefined
-                        ? ` availableDiskBytes=${String(diagnostics.storage.availableDiskBytes)}`
-                        : "";
-                    const outboxHub =
-                      diagnostics.outbox.configuredHubUrl !== undefined
-                        ? ` hub=${diagnostics.outbox.configuredHubUrl}`
-                        : " hub=local_only";
-                    const outboxSynced =
-                      diagnostics.outbox.lastSyncAt !== undefined
-                        ? ` lastSyncAt=${diagnostics.outbox.lastSyncAt}`
-                        : "";
-                    const outboxErr =
-                      diagnostics.outbox.lastSyncError !== undefined
-                        ? ` lastSyncError=${toSingleSafeLine(diagnostics.outbox.lastSyncError, diagnostics.outbox.lastSyncError)}`
-                        : "";
-                    const lines: [string, ...string[]] = [
-                      `Doctor: ok=${String(ok)} node=${diagnostics.nodeId} pid=${String(diagnostics.pid)} tracing=${String(diagnostics.tracingEnabled)}`,
-                      `WorkerPool: hits=${String(diagnostics.workerPool.hits)} misses=${String(diagnostics.workerPool.misses)} evictions=${String(diagnostics.workerPool.evictions)} managed=${String(diagnostics.workerPool.managedProcesses.length)}`,
-                      `PhaseTimings: ${timings || "none"}`,
-                      `Storage: dbBytes=${String(diagnostics.storage.dbBytes)} blobBytes=${String(diagnostics.storage.blobBytes)}${diskAvail} capacityBlocked=${String(diagnostics.storage.capacityBlocked)} gaps=${String(diagnostics.transcriptGapsCount)}`,
-                      `Outbox:${outboxHub} pendingCount=${String(diagnostics.outbox.pendingCount)} pendingBytes=${String(diagnostics.outbox.pendingBytes)} ackedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
-                    ];
-                    for (const hub of diagnostics.outbox.hubs ?? []) {
-                      const rolePart =
-                        hub.isDefault === true
-                          ? " default=true"
-                          : " default=false";
-                      const factAckPart =
-                        hub.lastFactAckAt !== undefined
-                          ? ` lastFactAckAt=${hub.lastFactAckAt}`
-                          : "";
-                      const heartbeatPart =
-                        hub.lastHeartbeatAt !== undefined
-                          ? ` lastHeartbeatAt=${hub.lastHeartbeatAt}`
-                          : "";
-                      const hubErrPart =
-                        hub.lastSyncError !== undefined
-                          ? ` lastSyncError=${toSingleSafeLine(hub.lastSyncError, hub.lastSyncError)}`
-                          : "";
-                      lines.push(
-                        `OutboxHub: url=${hub.hubUrl}${rolePart} auth=${hub.authState} pendingCount=${String(hub.pendingCount)} pendingBytes=${String(hub.pendingBytes)} ackedCount=${String(hub.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
-                      );
-                    }
-                    for (const proc of diagnostics.workerPool
-                      .managedProcesses) {
-                      lines.push(
-                        `WorkerProcess: harness=${proc.harness} pid=${String(proc.pid)} activeSessions=${String(proc.activeSessions)}${proc.idleSince !== undefined ? ` idleSince=${proc.idleSince}` : ""}`,
-                      );
-                    }
-                    for (const h of diagnostics.harnesses) {
-                      const ver =
-                        h.version !== undefined ? ` (${h.version})` : "";
-                      const msg =
-                        h.message !== undefined
-                          ? ` — ${toSingleSafeLine(h.message, h.message)}`
-                          : "";
-                      lines.push(
-                        `Harness ${h.harness}${ver}: ${h.status}${msg}`,
-                      );
-                    }
-                    return text.lines(lines);
-                  },
+                  report: presentDoctorText,
                 },
-                failures: {},
+                failures: daemonQueryFailureTextFormatters,
               }),
             },
           };

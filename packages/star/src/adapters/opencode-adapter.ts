@@ -16,6 +16,12 @@ import type {
 } from "@star/protocol";
 import { z } from "zod";
 
+import {
+  createAbortError,
+  isAbortError,
+  raceWithAbort,
+  throwIfAborted,
+} from "../shared/abort.ts";
 import { isProcessGroupAlive } from "../shared/process.ts";
 import {
   buildManagedHarnessEnv,
@@ -57,6 +63,7 @@ import type {
   ForceStopTurnWorkerResult,
   HarnessAdapter,
   HarnessProbeOutcome,
+  HarnessQuotaProbeOutcome,
   HarnessStreamEvent,
   HarnessTurnOutcome,
   HarnessTurnRequest,
@@ -205,10 +212,6 @@ class OpenCodeHttpError extends Error {
     super(message);
     this.status = status;
   }
-}
-
-function isAbortError(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
 }
 
 function parseSseDataBlocks(buffer: string): {
@@ -781,10 +784,12 @@ class OpenCodeServerLease {
     apiPath: string,
     schema: TSchema,
     query?: URLSearchParams,
+    signal?: AbortSignal,
   ): Promise<z.output<TSchema>> {
     const res = await this.requestRaw(apiPath, {
       method: "GET",
       ...(query !== undefined ? { query } : {}),
+      ...(signal !== undefined ? { signal } : {}),
     });
     const json: unknown = await res.json();
     return schema.parse(json);
@@ -1007,7 +1012,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
     };
   }
 
-  async #preflightBinary(): Promise<
+  async #preflightBinary(signal?: AbortSignal): Promise<
     | {
         readonly kind: "ok";
         readonly command: string;
@@ -1020,6 +1025,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         readonly message: string;
       }
   > {
+    throwIfAborted(signal);
     const command = resolveExecutableOnPath(
       this.#commandName,
       this.#daemonEnv.PATH,
@@ -1038,6 +1044,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         env: buildManagedHarnessEnv(this.#daemonEnv),
         encoding: "utf8",
         timeout: 5000,
+        ...(signal !== undefined ? { signal } : {}),
       });
       const parsed = assertOpenCodeV2CompatibleVersion(stdout);
       return {
@@ -1046,6 +1053,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
         version: parsed.version,
       };
     } catch (error) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
       const message = error instanceof Error ? error.message : String(error);
       const isVersionError =
         message.includes("Unsupported OpenCode version") ||
@@ -1062,12 +1072,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
   async #acquireBorrowedLease(
     cwd: string,
     mode: "session" | "ephemeral",
+    signal?: AbortSignal,
   ): Promise<{
     readonly lease: OpenCodeServerLease;
     readonly spawnedForCall: boolean;
     readonly cacheHit: boolean;
   }> {
     while (true) {
+      throwIfAborted(signal);
       if (this.#shuttingDown) {
         throw new Error("OpenCode adapter is shutting down.");
       }
@@ -1082,7 +1094,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       }
 
       if (this.#spawnInFlight !== undefined) {
-        await this.#spawnInFlight;
+        await raceWithAbort(this.#spawnInFlight, signal);
         continue;
       }
 
@@ -1238,13 +1250,16 @@ export class OpenCodeAdapter implements HarnessAdapter {
   async #fetchWorkspaceCatalogReady(
     lease: OpenCodeServerLease,
     cwd: string,
+    signal?: AbortSignal,
   ): Promise<CachedWorkspaceCatalog> {
+    throwIfAborted(signal);
     const resolvedDir = normalizeWorkspaceDir(cwd);
     const query = new URLSearchParams();
     query.set("location[directory]", resolvedDir);
     const deadline = Date.now() + this.#catalogSettleTimeoutMs;
 
     while (true) {
+      throwIfAborted(signal);
       if (!lease.isAlive) {
         throw new Error(
           `OpenCode server exited while waiting for workspace catalog '${resolvedDir}'.`,
@@ -1252,13 +1267,24 @@ export class OpenCodeAdapter implements HarnessAdapter {
       }
       const eventRevBefore = lease.catalogEventVersion;
       const [pluginsRes, providersRes, modelsRes] = await Promise.all([
-        lease.getJson("/api/plugin", openCodePluginListResponseSchema, query),
+        lease.getJson(
+          "/api/plugin",
+          openCodePluginListResponseSchema,
+          query,
+          signal,
+        ),
         lease.getJson(
           "/api/provider",
           openCodeProviderListResponseSchema,
           query,
+          signal,
         ),
-        lease.getJson("/api/model", openCodeModelListResponseSchema, query),
+        lease.getJson(
+          "/api/model",
+          openCodeModelListResponseSchema,
+          query,
+          signal,
+        ),
       ]);
 
       const plugins = pluginsRes.data;
@@ -1301,18 +1327,25 @@ export class OpenCodeAdapter implements HarnessAdapter {
           `OpenCode workspace catalog for '${resolvedDir}' is not ready within timeout (plugins=${String(plugins.length)}).`,
         );
       }
-      await lease.waitForCatalogSignal(Math.min(remaining, 1000));
+      await raceWithAbort(
+        lease.waitForCatalogSignal(Math.min(remaining, 1000)),
+        signal,
+      );
     }
   }
 
   async probe(
     cwd: string,
-    options?: { readonly refresh?: boolean | undefined },
+    options?: {
+      readonly refresh?: boolean | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
   ): Promise<HarnessProbeOutcome> {
+    throwIfAborted(options?.signal);
     const observedAt = new Date().toISOString();
     const resolvedDir = normalizeWorkspaceDir(cwd);
 
-    const preflight = await this.#preflightBinary();
+    const preflight = await this.#preflightBinary(options?.signal);
     if (preflight.kind !== "ok") {
       return {
         health: {
@@ -1353,11 +1386,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
       const acquired = await this.#acquireBorrowedLease(
         resolvedDir,
         "ephemeral",
+        options?.signal,
       );
       lease = acquired.lease;
       const catalog = await this.#fetchWorkspaceCatalogReady(
         lease,
         resolvedDir,
+        options?.signal,
       );
       return {
         health: {
@@ -1370,6 +1405,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
         models: catalog.models,
       };
     } catch (error) {
+      if (options?.signal?.aborted || isAbortError(error)) {
+        throw createAbortError();
+      }
       return {
         health: {
           harness: this.harness,
@@ -1393,19 +1431,34 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
   }
 
-  async probeQuota(): Promise<
-    Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
-  > {
-    if (this.#shuttingDown) {
-      return undefined;
-    }
+  async probeQuotaDetailed(options?: {
+    readonly refresh?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<HarnessQuotaProbeOutcome> {
+    throwIfAborted(options?.signal);
     const observedAt = new Date().toISOString();
-    const run = (async (): Promise<
-      Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
-    > => {
-      const preflight = await this.#preflightBinary();
-      if (preflight.kind !== "ok" || this.#shuttingDown) {
-        return undefined;
+    if (this.#shuttingDown) {
+      return {
+        status: "probe_failed",
+        observedAt,
+        error: "OpenCode adapter is shutting down.",
+      };
+    }
+    const run = (async (): Promise<HarnessQuotaProbeOutcome> => {
+      const preflight = await this.#preflightBinary(options?.signal);
+      if (preflight.kind !== "ok") {
+        return {
+          status: "probe_failed",
+          observedAt,
+          error: preflight.message,
+        };
+      }
+      if (this.#shuttingDown) {
+        return {
+          status: "probe_failed",
+          observedAt,
+          error: "OpenCode adapter is shutting down.",
+        };
       }
 
       let lease: OpenCodeServerLease | undefined;
@@ -1413,19 +1466,45 @@ export class OpenCodeAdapter implements HarnessAdapter {
         const acquired = await this.#acquireBorrowedLease(
           this.#daemonEnv.HOME ?? "/",
           "ephemeral",
+          options?.signal,
         );
         lease = acquired.lease;
         const raw = await lease.getJson(
           "/api/experimental/usage/limits",
           openCodeUsageLimitsResponseSchema,
+          undefined,
+          options?.signal,
         );
+        throwIfAborted(options?.signal);
         if (this.#shuttingDown) {
-          return undefined;
+          return {
+            status: "probe_failed",
+            observedAt,
+            error: "OpenCode adapter is shutting down.",
+          };
         }
-        return parseOpenCodeUsageLimits(raw.data, observedAt);
+        const parsed = parseOpenCodeUsageLimits(raw.data, observedAt);
+        if (parsed.windows.length === 0) {
+          return {
+            status: "no_data",
+            observedAt,
+          };
+        }
+        return {
+          status: "updated",
+          observedAt,
+          snapshot: parsed,
+        };
       } catch (error) {
+        if (options?.signal?.aborted || isAbortError(error)) {
+          throw createAbortError();
+        }
         if (this.#shuttingDown) {
-          return undefined;
+          return {
+            status: "probe_failed",
+            observedAt,
+            error: "OpenCode adapter is shutting down.",
+          };
         }
         const message = error instanceof Error ? error.message : String(error);
         if (
@@ -1433,13 +1512,21 @@ export class OpenCodeAdapter implements HarnessAdapter {
           (error.status === 401 || error.status === 403)
         ) {
           return {
-            harness: this.harness,
+            status: "updated",
             observedAt,
-            authError: message,
-            windows: [],
+            snapshot: {
+              harness: this.harness,
+              observedAt,
+              authError: message,
+              windows: [],
+            },
           };
         }
-        return undefined;
+        return {
+          status: "probe_failed",
+          observedAt,
+          error: message,
+        };
       } finally {
         if (lease !== undefined) {
           lease.releaseBorrow();
@@ -1454,6 +1541,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
     } finally {
       this.#inflightQuotaPromises.delete(run);
     }
+  }
+
+  async probeQuota(options?: {
+    readonly refresh?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined> {
+    const detailed = await this.probeQuotaDetailed(options);
+    return detailed.status === "updated" ? detailed.snapshot : undefined;
   }
 
   async #awaitPendingInterrupts(

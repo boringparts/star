@@ -29,6 +29,7 @@ import {
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 
+import { isAbortError } from "../shared/abort.ts";
 import type { DaemonCoordinator } from "./coordinator.ts";
 import { zValidator } from "./z-validator.ts";
 
@@ -318,38 +319,53 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
     })
     .post("/v1/doctor", zValidator("json", doctorRequestSchema), async (c) => {
       const body = c.req.valid("json");
-      const result = await coordinator.doctor({
+      const outcome = await coordinator.doctorChecked({
         ...(body.cwd !== undefined ? { cwd: body.cwd } : {}),
         ...(body.refresh !== undefined ? { refresh: body.refresh } : {}),
+        ...(body.callerEnv !== undefined ? { callerEnv: body.callerEnv } : {}),
+        signal: c.req.raw.signal,
       });
-      return c.json(result, 200);
+      if (!outcome.ok) {
+        switch (outcome.error.status) {
+          case 422:
+            return c.json(outcome.error.body, 422);
+          case 404:
+            return c.json(outcome.error.body, 404);
+          case 409:
+            return c.json(outcome.error.body, 409);
+          case 507:
+            return c.json(outcome.error.body, 507);
+        }
+      }
+      return c.json(outcome.data, 200);
     })
     .get("/v1/models", zValidator("query", modelsQuerySchema), async (c) => {
       const query = c.req.valid("query");
-      const catalog = await coordinator.getModels({
+      const outcome = await coordinator.getModelsChecked({
         cwd: query.cwd,
         refresh: query.refresh === "true",
+        signal: c.req.raw.signal,
       });
-      const archive = coordinator.getArchiveConfig();
-      return c.json(
-        {
-          ...catalog,
-          archiveMode:
-            archive.ok && archive.archiveMode === "hub"
-              ? ("hub" as const)
-              : ("local_only" as const),
-          ...(archive.ok && archive.archiveMode === "hub"
-            ? { archiveHubUrl: archive.archiveHubUrl }
-            : {}),
-          ...(!archive.ok ? { archiveConfigError: archive.message } : {}),
-        },
-        200,
-      );
+      if (!outcome.ok) {
+        switch (outcome.error.status) {
+          case 422:
+            return c.json(outcome.error.body, 422);
+          case 404:
+            return c.json(outcome.error.body, 404);
+          case 409:
+            return c.json(outcome.error.body, 409);
+          case 507:
+            return c.json(outcome.error.body, 507);
+        }
+      }
+      return c.json(outcome.data, 200);
     })
     .get("/v1/quota", zValidator("query", quotaQuerySchema), async (c) => {
       const query = c.req.valid("query");
       const quota = await coordinator.getQuota({
         refresh: query.refresh === "true",
+        ...(query.harness !== undefined ? { harness: query.harness } : {}),
+        signal: c.req.raw.signal,
       });
       return c.json(quota, 200);
     })
@@ -899,7 +915,20 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         }
         return c.json(ledger, 200);
       },
-    );
+    )
+    .onError((error, c) => {
+      if (isAbortError(error) || c.req.raw.signal.aborted) {
+        return new Response(null, { status: 499 });
+      }
+      return c.json(
+        {
+          code: "INTERNAL_ERROR",
+          message:
+            error instanceof Error ? error.message : "Internal daemon error.",
+        },
+        500,
+      );
+    });
 }
 
 export type DaemonApi = ReturnType<typeof createDaemonApp>;

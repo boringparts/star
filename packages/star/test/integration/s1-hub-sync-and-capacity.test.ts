@@ -999,19 +999,32 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                     readonly snapshotId: string;
                     readonly observedAt: string;
                   }[];
+                  readonly harnessStates?: readonly {
+                    readonly harness: string;
+                    readonly lastRefreshOutcome?: string;
+                    readonly lastRefreshAt?: string;
+                  }[];
                 }>(qRes.stdout).data;
-                return ["codex", "opencode", "agy", "mcode"].every((h) =>
-                  parsed.snapshots.some(
-                    (s) => s.harness === h && s.observedAt >= phase2StartIso,
-                  ),
-                )
+                const hasMeasuredQuotas = ["codex", "opencode", "agy"].every(
+                  (h) =>
+                    parsed.snapshots.some(
+                      (s) => s.harness === h && s.observedAt >= phase2StartIso,
+                    ),
+                );
+                const mcodeState = parsed.harnessStates?.find(
+                  (s) => s.harness === "mcode",
+                );
+                const hasMcodeRefresh =
+                  mcodeState?.lastRefreshOutcome === "no_data" &&
+                  (mcodeState.lastRefreshAt ?? "") >= phase2StartIso;
+                return hasMeasuredQuotas && hasMcodeRefresh
                   ? parsed.snapshots
                   : undefined;
               },
               15_000,
               "default star quota populated by background telemetry warmup",
             );
-            assert.ok(warmedQuota.length >= 4);
+            assert.ok(warmedQuota.length >= 3);
             const warmedQuotaByHarness = new Map(
               warmedQuota.map((s) => [s.harness, s]),
             );
@@ -1174,6 +1187,16 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
             // Now allow normal responses AND restart daemon -> outbox must drain via idempotent replay without duplicates!
             proxyA.setMode("normal");
             await envCtx.stopDaemonGracefully();
+            const restartedAfterNormal = await runSourceCliCommand({
+              args: ["daemon", "start", "--json"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            assert.equal(
+              restartedAfterNormal.exitCode,
+              0,
+              restartedAfterNormal.stderr,
+            );
             const confirmedDiag = await waitFor(
               async () => {
                 const doc = await runSourceCliCommand({
@@ -1237,12 +1260,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                 if (nodeARes.status !== 200) return undefined;
                 const payload =
                   (await nodeARes.json()) as HubNodeDetailResponse;
-                const hasAllQuotas = [
-                  "codex",
-                  "opencode",
-                  "agy",
-                  "mcode",
-                ].every((h) =>
+                const hasAllQuotas = ["codex", "opencode", "agy"].every((h) =>
                   payload.quotaSnapshots.some((q) => q.harness === h),
                 );
                 const hasAllCatalogHarnesses = [
@@ -1348,8 +1366,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
             const mcodeSnap = nodeA.quotaSnapshots.find(
               (q) => q.harness === "mcode",
             );
-            assert.ok(mcodeSnap !== undefined);
-            assert.deepStrictEqual(mcodeSnap.windows, []);
+            assert.equal(mcodeSnap, undefined);
 
             const getHubSession = async (
               sid: string,
@@ -1736,6 +1753,16 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
 
             // Restore Hub A credentials via restart with hubAEnv -> backlog resumes and drains via out-of-order recovery!
             await envCtx.stopDaemonGracefully();
+            const startedResumedDaemon = await runSourceCliCommand({
+              args: ["daemon", "start", "--json"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            assert.equal(
+              startedResumedDaemon.exitCode,
+              0,
+              startedResumedDaemon.stderr,
+            );
             const resumedDoc = await runSourceCliCommand({
               args: ["doctor", "--no-refresh", "--json"],
               cwd: envCtx.repoDir,
@@ -1845,6 +1872,12 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
             );
 
             await envCtx.stopDaemonGracefully();
+            const startedRetiredB = await runSourceCliCommand({
+              args: ["daemon", "start", "--json"],
+              cwd: envCtx.repoDir,
+              env: hubBEnv,
+            });
+            assert.equal(startedRetiredB.exitCode, 0, startedRetiredB.stderr);
             const retiredDoctor = parseStructuredData<{
               readonly diagnostics: {
                 readonly outbox: {
@@ -1931,6 +1964,16 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               rmSync(`${paths.dbPath}${suffix}`, { force: true });
             }
 
+            const startedRebuiltDaemon = await runSourceCliCommand({
+              args: ["daemon", "start", "--json"],
+              cwd: envCtx.repoDir,
+              env: hubAEnv,
+            });
+            assert.equal(
+              startedRebuiltDaemon.exitCode,
+              0,
+              startedRebuiltDaemon.stderr,
+            );
             const rebuiltDoc = await runSourceCliCommand({
               args: ["doctor", "--no-refresh", "--json"],
               cwd: envCtx.repoDir,

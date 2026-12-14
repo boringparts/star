@@ -1697,4 +1697,116 @@ void describe("IPC endpoint and SQLite storage", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("preserves valid watermarks and 429 errors across harness_quota_state transitions and filters local_only_turn snapshots", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-qstate-"));
+    try {
+      const storage = new StarStorage({
+        dbPath: path.join(dir, "star.sqlite"),
+        stateDir: dir,
+        nodeId: "node-qstate",
+        daemonInstanceId: "dmn_qstate",
+        minFreeDiskBytes: 0,
+      });
+
+      const validSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "mcode",
+          observedAt: "2026-01-01T00:00:00.000Z",
+          windows: [
+            {
+              scope: "account",
+              windowKey: "daily",
+              usedPercent: 30,
+              remainingPercent: 70,
+            },
+          ],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "node_probe",
+        },
+      );
+      const localTurnSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "mcode",
+          observedAt: "2026-01-01T00:05:00.000Z",
+          rateLimitError: "429 Too Many Requests",
+          windows: [],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "local_only_turn",
+        },
+      );
+      assert.equal(localTurnSnap.rateLimitError, "429 Too Many Requests");
+
+      // Only the node_probe snapshot is queued for hub sync; local_only_turn is never enqueued or reported to hub telemetry.
+      assert.equal(
+        storage.getLatestQuotaSnapshots({ excludeLocalOnlyTurns: true })[0]
+          ?.snapshotId,
+        validSnap.snapshotId,
+      );
+      assert.equal(
+        storage.getLatestQuotaSnapshots()[0]?.snapshotId,
+        localTurnSnap.snapshotId,
+      );
+
+      // Recording no_data / probe_failed refresh outcomes in harness_quota_state preserves both lastValidWindows and 429 rateLimitError.
+      storage.recordHarnessQuotaState({
+        harness: "mcode",
+        lastRefreshAt: "2026-01-01T00:10:00.000Z",
+        lastRefreshOutcome: "no_data",
+      });
+      storage.recordHarnessQuotaState({
+        harness: "codex",
+        lastRefreshAt: "2026-01-01T00:10:00.000Z",
+        lastRefreshOutcome: "probe_failed",
+        lastRefreshError: "spawn ENOENT",
+      });
+
+      const states = storage.listHarnessQuotaStates({
+        knownHarnesses: ["codex", "opencode", "agy", "mcode"],
+      });
+      const mcodeState = states.find((entry) => entry.harness === "mcode");
+      assert.equal(mcodeState?.lastRefreshOutcome, "no_data");
+      assert.equal(mcodeState?.lastRefreshAt, "2026-01-01T00:10:00.000Z");
+      assert.equal(mcodeState?.lastValidObservedAt, "2026-01-01T00:00:00.000Z");
+      assert.equal(mcodeState?.lastValidWindows?.[0]?.usedPercent, 30);
+      assert.equal(mcodeState?.rateLimitError, "429 Too Many Requests");
+      assert.equal(mcodeState?.rateLimitObservedAt, "2026-01-01T00:05:00.000Z");
+
+      const codexState = states.find((entry) => entry.harness === "codex");
+      assert.equal(codexState?.lastRefreshOutcome, "probe_failed");
+      assert.equal(codexState?.lastRefreshError, "spawn ENOENT");
+
+      // A newer healthy snapshot clears stale rateLimitError while keeping latest valid windows.
+      storage.saveQuotaSnapshot({
+        harness: "mcode",
+        observedAt: "2026-01-01T00:15:00.000Z",
+        windows: [
+          {
+            scope: "account",
+            windowKey: "daily",
+            usedPercent: 10,
+            remainingPercent: 90,
+          },
+        ],
+      });
+      storage.recordHarnessQuotaState({
+        harness: "mcode",
+        lastRefreshAt: "2026-01-01T00:15:00.000Z",
+        lastRefreshOutcome: "updated",
+      });
+      const recovered = storage
+        .listHarnessQuotaStates({ harness: "mcode" })
+        .find((entry) => entry.harness === "mcode");
+      assert.equal(recovered?.lastRefreshOutcome, "updated");
+      assert.equal(recovered?.rateLimitError, undefined);
+      assert.equal(recovered?.lastValidWindows?.[0]?.remainingPercent, 90);
+      storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

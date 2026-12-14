@@ -266,20 +266,28 @@ void test(
   type CreateSessionResult,
   type DaemonStatusResult,
   type DispatchAndWaitCallOptions,
+  type DoctorInput,
+  type DoctorResponse,
   type EffectiveArchiveSource,
   type GcResponse,
   type GetAttachmentBytesResult,
   type GetAttachmentFileResult,
+  type GetQuotaInput,
+  type HarnessQuotaState,
   type InterruptResponse,
   type InvokeAndWaitInput,
   type InvokeAndWaitResult,
   type InvokeResult,
+  type ListModelsInput,
   type ListSessionsResponse,
   type MilestoneControlEvent,
   type MilestoneStreamFrame,
+  type ModelsResponse,
   type NodeSetupAction,
   type NodeSetupInput,
   type NodeSetupResult,
+  type QuotaRefreshOutcome,
+  type QuotaResponse,
   type SendTurnAndWaitInput,
   type SendTurnAndWaitResult,
   type SendTurnResult,
@@ -383,6 +391,26 @@ async function exerciseTypes(): Promise<void> {
     invWaitInput,
     { signal: controller.signal },
   );
+  void invokedAndWaited.wait.satisfied;
+  const modelsInput: ListModelsInput = { cwd: "/tmp", refresh: false };
+  const modelsResult: ModelsResponse = await client.listModels(modelsInput, {
+    signal: controller.signal,
+  });
+  void modelsResult.observedCwd;
+  const doctorInput: DoctorInput = { cwd: "/tmp", refresh: false };
+  const doctorResult: DoctorResponse = await rootClient.doctor(doctorInput, {
+    signal: controller.signal,
+  });
+  void doctorResult.harnessesSummary?.canDispatch;
+  const quotaInput: GetQuotaInput = { refresh: true, harness: "codex" };
+  const quotaResult: QuotaResponse = await client.getQuota(quotaInput, {
+    signal: controller.signal,
+  });
+  const firstQuotaState: HarnessQuotaState | undefined =
+    quotaResult.harnessStates[0];
+  const outcomeVal: QuotaRefreshOutcome | undefined =
+    firstQuotaState?.lastRefreshOutcome;
+  void outcomeVal;
   void invokedAndWaited.turn.status;
   const list: ListSessionsResponse = await client.listSessions(
     { allRepos: true, includeClosed: true, limit: 20 },
@@ -632,6 +660,9 @@ for (const args of [
   ["--help"],
   ["--version"],
   ["--schema"],
+  ["models"],
+  ["doctor"],
+  ["quota"],
   ["list"],
   ["status", "ses_x"],
   ["transcript", "ses_x"],
@@ -656,8 +687,18 @@ for (const args of [
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 
-// B. Coexistence: CLI daemon status/start + SDK startDaemon/getDaemonStatus + create/dispatch/replay over IPC.
+// B. Coexistence: CLI daemon status/start + passive doctor + SDK startDaemon/getDaemonStatus + create/dispatch/replay over IPC.
 const sdk = createStarClient({ cwd: repoDir });
+const stoppedDoctorSdk = await sdk.doctor({ refresh: false });
+assert.equal(stoppedDoctorSdk.daemonRunning, false);
+assert.equal(stoppedDoctorSdk.snapshotAvailable, false);
+assert.equal(stoppedDoctorSdk.snapshotStatus, "missing_daemon_stopped");
+assert.equal(existsSync(path.join(process.env.STAR_STATE_DIR, "star.sqlite")), false);
+const stoppedCliDoctor = JSON.parse(
+  execFileSync(packedBin, ["doctor", "--no-refresh"], { cwd: repoDir, encoding: "utf8" }),
+);
+assert.equal(stoppedCliDoctor.data.daemonRunning, false);
+assert.equal(stoppedCliDoctor.data.snapshotAvailable, false);
 const stoppedCliStatus = JSON.parse(
   execFileSync(packedBin, ["daemon", "status"], { cwd: repoDir, encoding: "utf8" }),
 );
@@ -889,6 +930,28 @@ await assert.rejects(
   () => sdk.listSessions({ cwd: path.join(repoDir, "nonexistent-sub") }),
   (err) => isStarClientError(err) && err.category === "invalid_argument" && err.code === "INVALID_CWD",
 );
+await assert.rejects(
+  () => sdk.listModels({ cwd: path.join(repoDir, "nonexistent-sub") }),
+  (err) => isStarClientError(err) && err.category === "invalid_argument" && err.code === "INVALID_CWD",
+);
+await assert.rejects(
+  () => sdk.doctor({ cwd: path.join(repoDir, "nonexistent-sub"), refresh: false }),
+  (err) => isStarClientError(err) && err.category === "invalid_argument" && err.code === "INVALID_CWD",
+);
+const sdkModels = await sdk.listModels({ cwd: repoDir, refresh: false });
+assert.equal(sdkModels.harnesses.some((h) => h.harness === "mcode" && h.status === "ready"), true);
+const cliModels = JSON.parse(
+  execFileSync(packedBin, ["models", "--no-refresh", "--json"], { cwd: repoDir, encoding: "utf8" }),
+);
+assert.equal(cliModels.data.observedCwd, sdkModels.observedCwd);
+const sdkQuota = await sdk.getQuota({ refresh: true });
+assert.equal(sdkQuota.refreshed, true);
+assert.equal(sdkQuota.harnessStates.some((s) => s.harness === "mcode" && s.lastRefreshOutcome === "no_data"), true);
+const cliQuota = JSON.parse(
+  execFileSync(packedBin, ["quota", "--json"], { cwd: repoDir, encoding: "utf8" }),
+);
+assert.equal(cliQuota.data.refreshed, false);
+assert.equal(cliQuota.data.harnessStates.some((s) => s.harness === "mcode" && s.lastRefreshOutcome === "no_data"), true);
 await assert.rejects(
   () => sdk.getStatus({ id: "ses_nonexistent" }),
   (err) => isStarClientError(err) && err.category === "not_found",
