@@ -259,8 +259,6 @@ function shouldReturnWaitImmediately(
   );
 }
 
-type MilestoneListener = (event: MilestoneEvent) => void;
-
 type RecordedToolInputState = {
   readonly entryId: string;
   readonly serialized: string;
@@ -367,7 +365,11 @@ export class DaemonCoordinator {
     readonly detail?: string;
   }[] = [];
   readonly #phaseTimingsMs: Record<string, number> = {};
-  readonly #milestoneListeners = new Map<string, Set<MilestoneListener>>();
+  readonly #milestoneWakeups = new Map<string, Set<() => void>>();
+  readonly #activeMilestoneStreams = new Set<{
+    readonly wake: () => void;
+    readonly done: Promise<void>;
+  }>();
   readonly #turnWaiters = new Map<string, Set<() => void>>();
   readonly #pendingInterruptTurnIds = new Set<string>();
   readonly #inflightTurnPromises = new Set<Promise<void>>();
@@ -661,8 +663,8 @@ export class DaemonCoordinator {
     options: Parameters<StarStorage["appendMilestone"]>[0],
   ): void {
     try {
-      const milestone = this.#storage.appendMilestone(options);
-      this.#emitMilestone(milestone);
+      this.#storage.appendMilestone(options);
+      this.#notifySessionMilestones(options.sessionId);
     } catch (error) {
       if (!isDiskFullError(error)) {
         throw error;
@@ -1051,10 +1053,19 @@ export class DaemonCoordinator {
 
   get activeLogSubscribersCount(): number {
     let count = 0;
-    for (const listeners of this.#milestoneListeners.values()) {
-      count += listeners.size;
+    for (const wakeups of this.#milestoneWakeups.values()) {
+      count += wakeups.size;
     }
     return count;
+  }
+
+  get isShuttingDown(): boolean {
+    return this.#shuttingDown;
+  }
+
+  /** Immediately rejects new mutations and marks `/healthz` as shutting down. */
+  markShuttingDown(): void {
+    this.#shuttingDown = true;
   }
 
   #recordTrace(phase: string, detail?: string): void {
@@ -1071,11 +1082,11 @@ export class DaemonCoordinator {
     }
   }
 
-  #emitMilestone(event: MilestoneEvent): void {
-    const listeners = this.#milestoneListeners.get(event.sessionId);
-    if (listeners !== undefined) {
-      for (const listener of listeners) {
-        listener(event);
+  #notifySessionMilestones(sessionId: string): void {
+    const wakeups = this.#milestoneWakeups.get(sessionId);
+    if (wakeups !== undefined) {
+      for (const wake of wakeups) {
+        wake();
       }
     }
   }
@@ -1686,7 +1697,7 @@ export class DaemonCoordinator {
           return undefined;
         }
         if (result.milestone !== undefined) {
-          this.#emitMilestone(result.milestone);
+          this.#notifySessionMilestones(result.milestone.sessionId);
         }
         this.#notifyTurnWaiters(latest.turnId);
         return result.turn;
@@ -2053,13 +2064,7 @@ export class DaemonCoordinator {
         }
         committedSession = true;
 
-        const initialMilestones = this.#storage.getMilestones(
-          accepted.session.sessionId,
-          {},
-        );
-        for (const milestone of initialMilestones) {
-          this.#emitMilestone(milestone);
-        }
+        this.#notifySessionMilestones(accepted.session.sessionId);
 
         return {
           ok: true,
@@ -2348,12 +2353,7 @@ export class DaemonCoordinator {
         };
       }
 
-      const recentMilestones = this.#storage.getMilestones(sessionId, {});
-      for (const milestone of recentMilestones) {
-        if (milestone.turnId === accepted.turn.turnId) {
-          this.#emitMilestone(milestone);
-        }
-      }
+      this.#notifySessionMilestones(sessionId);
 
       this.#dispatchTurnAsync(accepted.session, accepted.turn, input.prompt);
 
@@ -2627,13 +2627,7 @@ export class DaemonCoordinator {
         }
         committedSession = true;
 
-        const initialMilestones = this.#storage.getMilestones(
-          accepted.session.sessionId,
-          {},
-        );
-        for (const milestone of initialMilestones) {
-          this.#emitMilestone(milestone);
-        }
+        this.#notifySessionMilestones(accepted.session.sessionId);
 
         // Dispatch asynchronously so HTTP 201 returns immediately with durable IDs.
         this.#dispatchTurnAsync(accepted.session, accepted.turn, input.prompt);
@@ -2680,7 +2674,7 @@ export class DaemonCoordinator {
         nativeContextRecoverable: false,
       });
       if (settled.milestone !== undefined) {
-        this.#emitMilestone(settled.milestone);
+        this.#notifySessionMilestones(session.sessionId);
       }
       this.#notifyTurnWaiters(turn.turnId);
       return;
@@ -2823,6 +2817,11 @@ export class DaemonCoordinator {
             ? { hasTranscriptGap: true }
             : {}),
         });
+        // Wake milestone followers as soon as the terminal milestone commits in SQLite,
+        // before potentially slow live Git workspace inspection runs.
+        if (settled.milestone !== undefined) {
+          this.#notifySessionMilestones(session.sessionId);
+        }
         if (
           session.workspace.mode === "worktree" ||
           (session.workspace.mode === "inherit" &&
@@ -2833,9 +2832,6 @@ export class DaemonCoordinator {
         this.#phaseTimingsMs.lastTurnExecutionMs = Number(
           (performance.now() - turnStart).toFixed(2),
         );
-        if (settled.milestone !== undefined) {
-          this.#emitMilestone(settled.milestone);
-        }
         this.#notifyTurnWaiters(turn.turnId);
       })
       .catch((error: unknown) => {
@@ -2869,7 +2865,7 @@ export class DaemonCoordinator {
           ...(turnRuntime.hasTranscriptGap ? { hasTranscriptGap: true } : {}),
         });
         if (settled.milestone !== undefined) {
-          this.#emitMilestone(settled.milestone);
+          this.#notifySessionMilestones(session.sessionId);
         }
         this.#notifyTurnWaiters(turn.turnId);
       })
@@ -4003,11 +3999,7 @@ export class DaemonCoordinator {
     this.#pendingInterruptTurnIds.add(turnId);
     const updated = this.#storage.markTurnStopping(turnId) ?? before;
     if (before.status === "running" && updated.status === "stopping") {
-      const milestones = this.#storage.getMilestones(updated.sessionId, {});
-      const last = milestones.at(-1);
-      if (last !== undefined) {
-        this.#emitMilestone(last);
-      }
+      this.#notifySessionMilestones(updated.sessionId);
     }
 
     const adapter = this.#adapters.get(before.requestedTarget.harness);
@@ -4028,9 +4020,13 @@ export class DaemonCoordinator {
 
   getMilestones(
     sessionId: string,
-    options: { readonly tail?: number; readonly afterSeq?: number },
+    options: {
+      readonly turnId?: string;
+      readonly tail?: number;
+      readonly afterSeq?: number;
+    },
   ): readonly MilestoneEvent[] | undefined {
-    if (this.#storage.getSession(sessionId) === undefined) {
+    if (this.#storage.getSessionHeader(sessionId) === undefined) {
       return undefined;
     }
     return this.#storage.getMilestones(sessionId, options);
@@ -4040,22 +4036,83 @@ export class DaemonCoordinator {
     return this.#storage.getSession(sessionId);
   }
 
-  subscribeMilestones(
+  getSessionHeader(sessionId: string) {
+    return this.#storage.getSessionHeader(sessionId);
+  }
+
+  getTurnHeader(turnId: string) {
+    return this.#storage.getTurnHeader(turnId);
+  }
+
+  /**
+   * Registers an unbuffered wakeup callback triggered whenever milestones for
+   * `sessionId` are persisted in SQLite.
+   */
+  subscribeMilestoneWakeup(
     sessionId: string,
-    listener: MilestoneListener,
+    onWakeup: () => void,
   ): () => void {
-    let listeners = this.#milestoneListeners.get(sessionId);
-    if (listeners === undefined) {
-      listeners = new Set();
-      this.#milestoneListeners.set(sessionId, listeners);
+    let wakeups = this.#milestoneWakeups.get(sessionId);
+    if (wakeups === undefined) {
+      wakeups = new Set();
+      this.#milestoneWakeups.set(sessionId, wakeups);
     }
-    listeners.add(listener);
+    wakeups.add(onWakeup);
     return () => {
-      listeners.delete(listener);
-      if (listeners.size === 0) {
-        this.#milestoneListeners.delete(sessionId);
+      wakeups.delete(onWakeup);
+      if (wakeups.size === 0) {
+        this.#milestoneWakeups.delete(sessionId);
       }
     };
+  }
+
+  /**
+   * Registers an active live milestone SSE stream so controlled shutdown can
+   * wake it immediately and wait for its `daemon_stopping` control frame flush.
+   */
+  registerMilestoneStream(
+    sessionId: string,
+    onWakeup: () => void,
+    streamDone: Promise<void>,
+  ): () => void {
+    const unsubscribeWakeup = this.subscribeMilestoneWakeup(
+      sessionId,
+      onWakeup,
+    );
+    const entry = { wake: onWakeup, done: streamDone };
+    this.#activeMilestoneStreams.add(entry);
+    return () => {
+      this.#activeMilestoneStreams.delete(entry);
+      unsubscribeWakeup();
+    };
+  }
+
+  /**
+   * Transitions the coordinator into controlled shutdown, wakes all open
+   * milestone subscribers so they emit `daemon_stopping` with `lastSeq`, and
+   * waits up to `drainTimeoutMs` for streams to flush and close.
+   */
+  async beginControlledShutdown(drainTimeoutMs = 1000): Promise<void> {
+    this.#shuttingDown = true;
+    const pendingStreams = [...this.#activeMilestoneStreams];
+    for (const entry of pendingStreams) {
+      entry.wake();
+    }
+    for (const wakeups of this.#milestoneWakeups.values()) {
+      for (const wake of wakeups) {
+        wake();
+      }
+    }
+    if (pendingStreams.length === 0) {
+      return;
+    }
+    await Promise.race([
+      Promise.allSettled(pendingStreams.map((entry) => entry.done)),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, drainTimeoutMs);
+        timer.unref();
+      }),
+    ]);
   }
 
   async #releaseSessionResources(session: AgentSession): Promise<void> {
@@ -4265,7 +4322,7 @@ export class DaemonCoordinator {
                       nativeContextRecoverable: false,
                     });
                     if (forcedSettled.milestone !== undefined) {
-                      this.#emitMilestone(forcedSettled.milestone);
+                      this.#notifySessionMilestones(sessionId);
                     }
                     this.#notifyTurnWaiters(activeTurn.turnId);
                     afterGentle = this.#storage.getTurn(activeTurn.turnId);
@@ -4330,14 +4387,14 @@ export class DaemonCoordinator {
               );
           }
 
-          for (const tm of finalized.turnMilestones ?? []) {
-            this.#emitMilestone(tm);
+          if (
+            (finalized.turnMilestones?.length ?? 0) > 0 ||
+            finalized.milestone !== undefined
+          ) {
+            this.#notifySessionMilestones(sessionId);
           }
           for (const tid of finalized.settledUnknownTurnIds ?? []) {
             this.#notifyTurnWaiters(tid);
-          }
-          if (finalized.milestone !== undefined) {
-            this.#emitMilestone(finalized.milestone);
           }
           return {
             ok: true,
@@ -4585,12 +4642,13 @@ export class DaemonCoordinator {
   }
 
   async shutdown(): Promise<void> {
-    this.#shuttingDown = true;
+    await this.beginControlledShutdown();
     if (this.#quotaRefreshTimer !== undefined) {
       clearInterval(this.#quotaRefreshTimer);
       this.#quotaRefreshTimer = undefined;
     }
-    this.#milestoneListeners.clear();
+    this.#milestoneWakeups.clear();
+    this.#activeMilestoneStreams.clear();
     for (const waiters of this.#turnWaiters.values()) {
       for (const wake of waiters) {
         wake();

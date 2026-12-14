@@ -1,14 +1,11 @@
 import path from "node:path";
 
 import {
-  milestoneEventSchema,
-  milestonesListResponseSchema,
   type AgentSession,
   type ArchiveMode,
   type DaemonDiagnostics,
   type GcResponse,
   type InterruptResponse,
-  type MilestoneEvent,
   type QuotaResponse,
   type RawCatalog,
   type SessionArchiveSyncStatus,
@@ -23,10 +20,10 @@ import {
   createStarClient,
   isStarClientError,
   StarClientError,
+  type MilestoneStreamFrame,
   type StarClientErrorCategory,
 } from "../client/index.ts";
 import { ensureDaemonClient, type DaemonClient } from "../rpc/ensure-daemon.ts";
-import { parseSseStream } from "../rpc/sse.ts";
 
 export type StarCliDependencies = {
   readonly cwd: string;
@@ -41,26 +38,6 @@ function isAbortError(error: unknown): boolean {
     return true;
   }
   return false;
-}
-
-function linkAbortSignals(
-  parent: AbortSignal | undefined,
-  child: AbortController,
-): () => void {
-  if (parent === undefined) {
-    return () => {};
-  }
-  if (parent.aborted) {
-    child.abort(parent.reason);
-    return () => {};
-  }
-  const onAbort = () => {
-    child.abort(parent.reason);
-  };
-  parent.addEventListener("abort", onAbort, { once: true });
-  return () => {
-    parent.removeEventListener("abort", onAbort);
-  };
 }
 
 async function fetchLatestSession(
@@ -568,106 +545,58 @@ export async function executeListCommand(
   }
 }
 
-export async function resolveLogSessionId(
-  client: DaemonClient,
-  id: string,
-): Promise<string | undefined> {
-  if (id.startsWith("trn_")) {
-    const turnRes = await client.v1.turns[":turnId"].$get({
-      param: { turnId: id },
-    });
-    if (turnRes.status === 200) {
-      return (await turnRes.json()).session.sessionId;
-    }
-    return undefined;
-  }
-  const sessionRes = await client.v1.sessions[":sessionId"].$get({
-    param: { sessionId: id },
-  });
-  if (sessionRes.status === 200) {
-    return id;
-  }
-  const turnRes = await client.v1.turns[":turnId"].$get({
-    param: { turnId: id },
-  });
-  if (turnRes.status === 200) {
-    return (await turnRes.json()).session.sessionId;
-  }
-  return undefined;
-}
+export type MilestoneStreamItem =
+  | MilestoneStreamFrame
+  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
 
 export async function* streamSessionMilestones(
   deps: StarCliDependencies,
   options: {
     readonly id: string;
-    readonly tail: number;
+    readonly tail?: number | undefined;
+    readonly afterSeq?: number | undefined;
     readonly follow: boolean;
   },
-): AsyncGenerator<
-  | { readonly kind: "milestone"; readonly event: MilestoneEvent }
-  | { readonly kind: "not_found" },
-  void,
-  void
-> {
-  const client = await connectDaemon(deps);
-  const sessionId = await resolveLogSessionId(client, options.id);
-  if (sessionId === undefined) {
-    yield { kind: "not_found" };
-    return;
-  }
-
-  if (!options.follow) {
-    const res = await client.v1.sessions[":sessionId"].milestones.$get({
-      param: { sessionId },
-      query: { tail: String(options.tail), follow: "false" },
-    });
-    if (res.status === 404) {
-      yield { kind: "not_found" };
-      return;
-    }
-    if (res.status === 200) {
-      const data = milestonesListResponseSchema.parse(await res.json());
-      for (const event of data.items) {
-        yield { kind: "milestone", event };
-      }
-    }
-    return;
-  }
-
-  const streamController = new AbortController();
-  const unlink = linkAbortSignals(deps.signal, streamController);
-
+): AsyncGenerator<MilestoneStreamItem, void, void> {
   try {
-    const res = await client.v1.sessions[":sessionId"].milestones.$get(
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    for await (const frame of client.subscribeMilestones(
       {
-        param: { sessionId },
-        query: { tail: String(options.tail), follow: "true" },
+        id: options.id,
+        ...(options.tail !== undefined ? { tail: options.tail } : {}),
+        ...(options.afterSeq !== undefined
+          ? { afterSeq: options.afterSeq }
+          : {}),
+        follow: options.follow,
       },
-      { init: { signal: streamController.signal } },
-    );
-    if (res.status === 404) {
-      yield { kind: "not_found" };
-      return;
-    }
-    if (res.status !== 200 || res.body === null) {
-      return;
-    }
-    for await (const frame of parseSseStream(
-      res.body,
-      streamController.signal,
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
     )) {
-      if (frame.data.length === 0) continue;
-      const parsedJson: unknown = JSON.parse(frame.data);
-      const parsed = milestoneEventSchema.parse(parsedJson);
-      yield { kind: "milestone", event: parsed };
+      yield frame;
     }
   } catch (error) {
-    if (!isAbortError(error) && !streamController.signal.aborted) {
-      throw error;
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        yield {
+          kind: "not_found",
+          message: error.message,
+        };
+        return;
+      }
+      yield {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+      return;
     }
-  } finally {
-    unlink();
-    streamController.abort();
+    throw error;
   }
 }
 

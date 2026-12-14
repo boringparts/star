@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -22,6 +22,40 @@ function parseMinFreeDiskBytes(
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+async function closeHttpServerWithDrain(
+  server: ReturnType<typeof createAdaptorServer>,
+  forceCloseAfterMs = 1000,
+): Promise<void> {
+  await new Promise<void>((resolve) => {
+    let finished = false;
+    const done = () => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      clearTimeout(forceTimer);
+      resolve();
+    };
+    const forceTimer = setTimeout(() => {
+      if (
+        "closeAllConnections" in server &&
+        typeof server.closeAllConnections === "function"
+      ) {
+        server.closeAllConnections();
+      }
+      done();
+    }, forceCloseAfterMs);
+    forceTimer.unref();
+    server.close(() => done());
+    if (
+      "closeIdleConnections" in server &&
+      typeof server.closeIdleConnections === "function"
+    ) {
+      server.closeIdleConnections();
+    }
+  });
+}
+
 async function runDaemon(): Promise<void> {
   const daemonEnv = stripParentAgentPollution(process.env);
   const paths = resolveStarPaths(daemonEnv, homedir());
@@ -37,6 +71,7 @@ async function runDaemon(): Promise<void> {
   let coordinator: DaemonCoordinator | undefined;
   let app: ReturnType<typeof createDaemonApp> | undefined;
   let boundBySelf = false;
+  let boundSocketIno: number | undefined;
   let shuttingDown = false;
 
   let readyResolve!: () => void;
@@ -56,6 +91,24 @@ async function runDaemon(): Promise<void> {
     },
   });
 
+  const unlinkOwnSocket = () => {
+    if (!boundBySelf || process.platform === "win32") {
+      return;
+    }
+    try {
+      if (boundSocketIno !== undefined) {
+        const currentStat = statSync(paths.ipcEndpoint);
+        if (currentStat.ino !== boundSocketIno) {
+          // Another daemon already replaced the endpoint; never unlink its socket.
+          return;
+        }
+      }
+      rmSync(paths.ipcEndpoint, { force: true });
+    } catch {
+      // Already removed.
+    }
+  };
+
   const cleanupAndDrain = async () => {
     if (shuttingDown) {
       return;
@@ -64,12 +117,12 @@ async function runDaemon(): Promise<void> {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
 
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
-    if (boundBySelf && process.platform !== "win32") {
-      rmSync(paths.ipcEndpoint, { force: true });
+    if (coordinator !== undefined) {
+      coordinator.markShuttingDown();
+      await coordinator.beginControlledShutdown();
     }
+    await closeHttpServerWithDrain(server);
+    unlinkOwnSocket();
     if (coordinator !== undefined) {
       await coordinator.shutdown();
     } else if (storage !== undefined) {
@@ -95,6 +148,13 @@ async function runDaemon(): Promise<void> {
 
   server.once("listening", async () => {
     boundBySelf = true;
+    if (process.platform !== "win32") {
+      try {
+        boundSocketIno = statSync(paths.ipcEndpoint).ino;
+      } catch {
+        boundSocketIno = undefined;
+      }
+    }
     try {
       // Open shared SQLite and reconcile only AFTER exclusively owning the IPC endpoint.
       const dbStart = performance.now();

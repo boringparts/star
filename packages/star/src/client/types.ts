@@ -6,11 +6,16 @@ import type {
   EffortSelection,
   ExecutionTarget,
   KnownHarness,
+  MilestoneControlEvent,
+  MilestoneControlType,
+  MilestoneEvent,
+  MilestoneKind,
   ObservedTarget,
   SessionArchiveSyncStatus,
   SessionListResponse,
   SessionStatusResponse,
   TargetDivergence,
+  TranscriptCompleteness,
   Turn,
   TurnError,
   TurnErrorCode,
@@ -29,11 +34,16 @@ export type {
   EffortSelection,
   ExecutionTarget,
   KnownHarness,
+  MilestoneControlEvent,
+  MilestoneControlType,
+  MilestoneEvent,
+  MilestoneKind,
   ObservedTarget,
   SessionArchiveSyncStatus,
   SessionListResponse,
   SessionStatusResponse,
   TargetDivergence,
+  TranscriptCompleteness,
   Turn,
   TurnError,
   TurnErrorCode,
@@ -152,6 +162,42 @@ export type InvokeResult = {
   readonly reused: boolean;
 };
 
+/** Target scope for `StarClient.subscribeMilestones`. */
+export type SubscribeMilestonesTarget =
+  | {
+      readonly sessionId: SessionId;
+      readonly turnId?: TurnId;
+      readonly id?: undefined;
+    }
+  | {
+      readonly sessionId?: undefined;
+      readonly turnId: TurnId;
+      readonly id?: undefined;
+    }
+  | {
+      readonly id: string;
+      readonly sessionId?: undefined;
+      readonly turnId?: undefined;
+    };
+
+/** Input for reading or following ordered milestones for a session or turn. */
+export type SubscribeMilestonesInput = SubscribeMilestonesTarget & {
+  readonly tail?: number;
+  readonly afterSeq?: number;
+  readonly follow?: boolean;
+};
+
+/** Frame yielded by `StarClient.subscribeMilestones`. */
+export type MilestoneStreamFrame =
+  | {
+      readonly kind: "milestone";
+      readonly event: MilestoneEvent;
+    }
+  | {
+      readonly kind: "control";
+      readonly control: MilestoneControlEvent;
+    };
+
 /**
  * Typed Node.js client for interacting with the local `star` node daemon
  * over IPC without spawning a shell or bypassing daemon rules.
@@ -191,4 +237,9 @@ export interface StarClient {
     input: InvokeInput,
     options?: RequestCallOptions,
   ): Promise<InvokeResult>;
+
+  subscribeMilestones(
+    input: SubscribeMilestonesInput,
+    options?: RequestCallOptions,
+  ): AsyncIterable<MilestoneStreamFrame>;
 }
