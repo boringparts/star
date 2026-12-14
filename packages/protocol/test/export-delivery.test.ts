@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -6,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -392,6 +394,328 @@ void describe("@star/protocol/export-delivery", () => {
     assert.deepStrictEqual(
       readdirSync(workDir).filter((name) => name.includes(".star-export")),
       [],
+    );
+  });
+
+  void it("rejects external_reference carrying relativeExportPath (traversal, dangling, or colliding), cancels stream, and keeps destination intact", async (t) => {
+    const workDir = mkdtempSync(
+      path.join(tmpdir(), "star-proto-ext-rel-neg-"),
+    );
+    t.after(() => {
+      rmSync(workDir, { recursive: true, force: true });
+    });
+
+    const attBytes = Buffer.from("inline-bytes-for-collision", "utf8");
+    const attSha = sha256Hex(attBytes);
+    const attRelPath = buildSafeAttachmentExportPath("att_in_1", "data.bin");
+
+    const existingOut = path.join(workDir, "existing-out");
+    mkdirSync(path.join(existingOut, "attachments"), { recursive: true });
+    const oldTranscript = '{"preserved":true}\n';
+    const oldAtt = Buffer.from("preserved-att", "utf8");
+    writeFileSync(
+      path.join(existingOut, "transcript.jsonl"),
+      oldTranscript,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(existingOut, "attachments", "existing.bin"),
+      oldAtt,
+    );
+    writeFileSync(path.join(existingOut, "keep.txt"), "KEEP_ME", "utf8");
+
+    const inlineRec = makeRecord({
+      entryId: "ent_inline_ok",
+      sequence: 1,
+      kind: "attachment",
+      role: "standalone",
+      attachment: {
+        attachmentId: "att_in_1",
+        delivery: "inline_bytes",
+        originalName: "data.bin",
+        byteLength: attBytes.byteLength,
+        sha256: attSha,
+        relativeExportPath: attRelPath,
+      },
+    });
+
+    const baseExtRec = makeRecord({
+      entryId: "ent_ext_base",
+      sequence: 1,
+      kind: "attachment",
+      role: "standalone",
+    });
+
+    const cases = [
+      {
+        name: "traversal",
+        lines: [
+          `${JSON.stringify({
+            ...baseExtRec,
+            entryId: "ent_ext_trav",
+            sequence: 1,
+            attachment: {
+              attachmentId: "att_ext_trav",
+              delivery: "external_reference",
+              externalUri: "https://example.invalid/trav.bin",
+              relativeExportPath: "../../etc/passwd",
+            },
+          })}\n`,
+          `${JSON.stringify(inlineRec)}\n`,
+        ],
+      },
+      {
+        name: "dangling-inline-path",
+        lines: [
+          `${JSON.stringify({
+            ...baseExtRec,
+            entryId: "ent_ext_dang",
+            sequence: 1,
+            attachment: {
+              attachmentId: "att_ext_dang",
+              delivery: "external_reference",
+              externalUri: "https://example.invalid/dangling.bin",
+              relativeExportPath: "attachments/dangling.bin",
+            },
+          })}\n`,
+          `${JSON.stringify(inlineRec)}\n`,
+        ],
+      },
+      {
+        name: "colliding-inline-path",
+        lines: [
+          `${JSON.stringify(inlineRec)}\n`,
+          `${JSON.stringify({
+            ...baseExtRec,
+            entryId: "ent_ext_col",
+            sequence: 2,
+            attachment: {
+              attachmentId: "att_ext_col",
+              delivery: "external_reference",
+              externalUri: "https://example.invalid/collide.bin",
+              relativeExportPath: attRelPath,
+            },
+          })}\n`,
+          `${JSON.stringify(makeRecord({ entryId: "ent_ext_tail", sequence: 3 }))}\n`,
+        ],
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      let streamCancelled = false;
+      let fetchCalled = false;
+      await assert.rejects(
+        () =>
+          deliverExportBundleToDirectory({
+            stream: ndjsonStreamFromLines(testCase.lines, {
+              onCancel: () => {
+                streamCancelled = true;
+              },
+            }),
+            outputDir: existingOut,
+            cwd: workDir,
+            fetchAttachment: async () => {
+              fetchCalled = true;
+              return { bytes: attBytes };
+            },
+          }),
+        (err: unknown) =>
+          err instanceof ExportDeliveryError &&
+          err.category === "invalid_response",
+        `Expected invalid_response for external_reference case '${testCase.name}'`,
+      );
+      assert.equal(
+        streamCancelled,
+        true,
+        `Stream must be cancelled on '${testCase.name}'`,
+      );
+      assert.equal(fetchCalled, false);
+      assert.equal(
+        readFileSync(path.join(existingOut, "transcript.jsonl"), "utf8"),
+        oldTranscript,
+      );
+      assert.deepStrictEqual(
+        readFileSync(path.join(existingOut, "attachments", "existing.bin")),
+        oldAtt,
+      );
+      assert.equal(
+        readFileSync(path.join(existingOut, "keep.txt"), "utf8"),
+        "KEEP_ME",
+      );
+      assert.deepStrictEqual(
+        readdirSync(workDir).filter((name) => name.includes(".star-export")),
+        [],
+      );
+    }
+  });
+
+  void it("rejects non-regular transcript.jsonl files such as FIFOs during destination validation", async (t) => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "star-proto-fifo-"));
+    t.after(() => {
+      rmSync(workDir, { recursive: true, force: true });
+    });
+
+    const fifoOut = path.join(workDir, "fifo-out");
+    mkdirSync(fifoOut, { recursive: true });
+    const fifoTranscript = path.join(fifoOut, "transcript.jsonl");
+    execFileSync("mkfifo", [fifoTranscript]);
+
+    const msgRec = makeRecord({ entryId: "ent_fifo_1", sequence: 1 });
+    await assert.rejects(
+      () =>
+        deliverExportBundleToDirectory({
+          stream: createNdjsonExportStream([msgRec]),
+          outputDir: fifoOut,
+          cwd: workDir,
+          fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError &&
+        err.category === "invalid_argument" &&
+        err.code === "INVALID_OUTPUT_PATH",
+    );
+  });
+
+  void it("preserves backupDir when both commit and rollback fail, and deletes backupDir when rollback succeeds", async (t) => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "star-proto-backup-"));
+    t.after(() => {
+      rmSync(workDir, { recursive: true, force: true });
+    });
+
+    const msgRec = makeRecord({ entryId: "ent_bak_1", sequence: 1 });
+
+    // 1. Export-only directory swap: commit fails, rollback succeeds -> backupDir removed & original preserved.
+    const swapRollbackOkDir = path.join(workDir, "swap-rollback-ok");
+    mkdirSync(swapRollbackOkDir, { recursive: true });
+    writeFileSync(
+      path.join(swapRollbackOkDir, "transcript.jsonl"),
+      '{"old":"ok"}\n',
+      "utf8",
+    );
+    await assert.rejects(
+      () =>
+        deliverExportBundleToDirectory({
+          stream: createNdjsonExportStream([msgRec]),
+          outputDir: swapRollbackOkDir,
+          cwd: workDir,
+          fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
+          renameSync: (oldPath, newPath) => {
+            if (
+              path.basename(oldPath).startsWith(".star-export-") &&
+              !path.basename(oldPath).startsWith(".star-export-backup-") &&
+              newPath === swapRollbackOkDir
+            ) {
+              throw new Error("simulated commit rename failure");
+            }
+            renameSync(oldPath, newPath);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError && err.code === "WRITE_FAILED",
+    );
+    assert.equal(
+      readFileSync(path.join(swapRollbackOkDir, "transcript.jsonl"), "utf8"),
+      '{"old":"ok"}\n',
+    );
+    assert.deepStrictEqual(
+      readdirSync(workDir).filter((name) =>
+        name.startsWith(".star-export-backup-"),
+      ),
+      [],
+    );
+
+    // 2. Export-only directory swap: commit fails AND rollback fails -> backupDir MUST be preserved.
+    const swapDualFailDir = path.join(workDir, "swap-dual-fail");
+    mkdirSync(swapDualFailDir, { recursive: true });
+    writeFileSync(
+      path.join(swapDualFailDir, "transcript.jsonl"),
+      '{"old":"dual-swap"}\n',
+      "utf8",
+    );
+    await assert.rejects(
+      () =>
+        deliverExportBundleToDirectory({
+          stream: createNdjsonExportStream([msgRec]),
+          outputDir: swapDualFailDir,
+          cwd: workDir,
+          fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
+          renameSync: (oldPath, newPath) => {
+            if (
+              path.basename(oldPath).startsWith(".star-export-") &&
+              newPath === swapDualFailDir
+            ) {
+              throw new Error("simulated commit failure");
+            }
+            renameSync(oldPath, newPath);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError && err.code === "WRITE_FAILED",
+    );
+    const preservedSwapBackups = readdirSync(workDir).filter((name) =>
+      name.startsWith(".star-export-backup-"),
+    );
+    assert.equal(preservedSwapBackups.length, 1);
+    assert.equal(
+      readFileSync(
+        path.join(workDir, preservedSwapBackups[0]!, "transcript.jsonl"),
+        "utf8",
+      ),
+      '{"old":"dual-swap"}\n',
+    );
+    rmSync(path.join(workDir, preservedSwapBackups[0]!), {
+      recursive: true,
+      force: true,
+    });
+
+    // 3. Existing directory with unrelated files: replaceExportItemsInsideExistingDir fails both commit & rollback -> backupDir preserved.
+    const mixedDualFailDir = path.join(workDir, "mixed-dual-fail");
+    mkdirSync(mixedDualFailDir, { recursive: true });
+    writeFileSync(
+      path.join(mixedDualFailDir, "transcript.jsonl"),
+      '{"old":"mixed"}\n',
+      "utf8",
+    );
+    writeFileSync(path.join(mixedDualFailDir, "keep.txt"), "KEEP", "utf8");
+    await assert.rejects(
+      () =>
+        deliverExportBundleToDirectory({
+          stream: createNdjsonExportStream([msgRec]),
+          outputDir: mixedDualFailDir,
+          cwd: workDir,
+          fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
+          renameSync: (oldPath, newPath) => {
+            if (
+              path.basename(oldPath) === "transcript.jsonl" &&
+              path.basename(newPath) === "transcript.jsonl" &&
+              (path.basename(path.dirname(oldPath)).startsWith(".star-export-") ||
+                path
+                  .basename(path.dirname(oldPath))
+                  .startsWith(".star-export-backup-")) &&
+              path.dirname(newPath) === mixedDualFailDir
+            ) {
+              throw new Error("simulated item commit/rollback failure");
+            }
+            renameSync(oldPath, newPath);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError && err.code === "WRITE_FAILED",
+    );
+    assert.equal(
+      readFileSync(path.join(mixedDualFailDir, "keep.txt"), "utf8"),
+      "KEEP",
+    );
+    const preservedMixedBackups = readdirSync(workDir).filter((name) =>
+      name.startsWith(".star-export-backup-"),
+    );
+    assert.equal(preservedMixedBackups.length, 1);
+    assert.equal(
+      readFileSync(
+        path.join(workDir, preservedMixedBackups[0]!, "transcript.jsonl"),
+        "utf8",
+      ),
+      '{"old":"mixed"}\n',
     );
   });
 });

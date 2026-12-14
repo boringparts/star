@@ -789,6 +789,7 @@ export class StarStorage {
         attachment_id TEXT REFERENCES transcript_attachments(attachment_id),
         native_payload_json TEXT,
         extra_json TEXT,
+        has_content_text INTEGER NOT NULL DEFAULT 0,
         outbox_locked INTEGER NOT NULL DEFAULT 0,
         hub_confirmed INTEGER NOT NULL DEFAULT 0,
         UNIQUE(session_id, sequence)
@@ -931,6 +932,11 @@ export class StarStorage {
     this.#ensureColumn("turns", "worker_start_ticks", "INTEGER");
     this.#ensureColumn("turns", "worker_started_at", "TEXT");
     this.#ensureColumn("turns", "native_turn_id", "TEXT");
+    this.#ensureColumn(
+      "transcript_entries",
+      "has_content_text",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
   }
 
   #ensureColumn(table: string, column: string, definition: string): void {
@@ -1489,9 +1495,7 @@ export class StarStorage {
       return undefined;
     }
     const raw = this.#db
-      .prepare(
-        "SELECT encoding, content FROM transcript_blobs WHERE blob_hash = ?",
-      )
+      .prepare("SELECT content FROM transcript_blobs WHERE blob_hash = ?")
       .get(blobHash);
     if (raw === undefined) {
       return undefined;
@@ -1501,10 +1505,9 @@ export class StarStorage {
     if (!(content instanceof Uint8Array)) {
       return undefined;
     }
-    if (optStr(row, "encoding") === "utf8") {
-      return Buffer.from(content).toString("utf8");
-    }
-    return undefined;
+    // Decode UTF-8 directly: transcript_blobs is deduplicated by SHA-256 and may
+    // have been seeded with encoding='binary' by an earlier attachment entry.
+    return Buffer.from(content).toString("utf8");
   }
 
   #readBlobBytes(blobHash: string | undefined): Uint8Array | undefined {
@@ -1801,6 +1804,8 @@ export class StarStorage {
     readonly parentToolCallId?: string;
     readonly role: TranscriptEntryRole;
     readonly blobHash?: string;
+    readonly contentText?: string;
+    readonly hasContentText?: boolean;
     readonly replacesEquivalentEntryIds?: readonly string[];
     readonly byteLength: number;
     readonly completeness: TranscriptCompleteness;
@@ -1841,8 +1846,8 @@ export class StarStorage {
           harness_version, kind, native_type, native_item_id, tool_call_id,
           parent_tool_call_id, role, blob_hash, replaces_entry_ids_json,
           byte_length, completeness, omitted_bytes, summary, attachment_id,
-          native_payload_json, extra_json, outbox_locked, hub_confirmed
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+          native_payload_json, extra_json, has_content_text, outbox_locked, hub_confirmed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       )
       .run(
         entryId,
@@ -1874,6 +1879,7 @@ export class StarStorage {
         options.extraFields !== undefined
           ? JSON.stringify(options.extraFields)
           : null,
+        options.hasContentText === true ? 1 : 0,
         targetHubUrl !== undefined ? 1 : 0,
       );
 
@@ -1940,6 +1946,9 @@ export class StarStorage {
           : {}),
         ...(options.summary !== undefined ? { summary: options.summary } : {}),
         ...(attachment !== undefined ? { attachment } : {}),
+        ...(options.contentText !== undefined
+          ? { contentText: options.contentText }
+          : {}),
         ...(options.nativePayload !== undefined
           ? { nativePayload: options.nativePayload }
           : {}),
@@ -2253,6 +2262,7 @@ export class StarStorage {
       kind: "user_prompt",
       role: "standalone",
       blobHash: promptBlobHash,
+      hasContentText: true,
       byteLength: promptBytes.byteLength,
       completeness: "complete",
       summary: `User prompt (${String(promptBytes.byteLength)} bytes)`,
@@ -2887,35 +2897,44 @@ export class StarStorage {
 
     try {
       return this.#inImmediateTransaction(() => {
-        let blobHash: string | undefined;
-        let byteLength = 0;
+        let attachmentBlobHash: string | undefined;
+        let attachmentByteLength = 0;
+        if (
+          input.attachment !== undefined &&
+          input.attachment.delivery === "inline_bytes" &&
+          input.attachment.bytes !== undefined
+        ) {
+          attachmentBlobHash = this.#insertBlobIfMissing(
+            input.attachment.bytes,
+            "binary",
+          );
+          attachmentByteLength = input.attachment.bytes.byteLength;
+        }
 
-        if (input.attachment !== undefined) {
-          if (
-            input.attachment.delivery === "inline_bytes" &&
-            input.attachment.bytes !== undefined
-          ) {
-            blobHash = this.#insertBlobIfMissing(
-              input.attachment.bytes,
-              "binary",
-            );
-            byteLength = input.attachment.bytes.byteLength;
-          }
-        } else if (input.contentBytes !== undefined) {
+        let blobHash: string | undefined;
+        let byteLength = attachmentByteLength;
+        let hasContentText = false;
+        if (
+          input.attachment === undefined &&
+          input.contentBytes !== undefined
+        ) {
           blobHash = this.#insertBlobIfMissing(input.contentBytes, "binary");
           byteLength = input.contentBytes.byteLength;
         } else if (input.contentText !== undefined) {
           const buf = Buffer.from(input.contentText, "utf8");
           blobHash = this.#insertBlobIfMissing(buf, "utf8");
-          byteLength = buf.byteLength;
+          hasContentText = true;
+          if (input.attachment === undefined || attachmentByteLength === 0) {
+            byteLength = buf.byteLength;
+          }
         }
 
         let attachmentId: string | undefined;
         const targetHubUrl = this.#getSessionHubUrlInTx(input.sessionId);
-        if (targetHubUrl !== undefined && blobHash !== undefined) {
+        if (targetHubUrl !== undefined && attachmentBlobHash !== undefined) {
           this.#enqueueBlobInTx(
             targetHubUrl,
-            blobHash,
+            attachmentBlobHash,
             observedAt,
             input.sessionId,
           );
@@ -2950,10 +2969,12 @@ export class StarStorage {
               input.attachment.delivery,
               input.attachment.mediaType ?? null,
               input.attachment.originalName ?? null,
-              input.attachment.delivery === "inline_bytes" ? byteLength : null,
+              input.attachment.delivery === "inline_bytes"
+                ? attachmentByteLength
+                : null,
               attSha256 ?? null,
               relativeExportPath ?? null,
-              blobHash ?? null,
+              attachmentBlobHash ?? null,
               input.attachment.externalUri ?? null,
               observedAt,
             );
@@ -3097,6 +3118,10 @@ export class StarStorage {
             : {}),
           role: input.role,
           ...(blobHash !== undefined ? { blobHash } : {}),
+          ...(hasContentText ? { hasContentText: true } : {}),
+          ...(input.attachment !== undefined && input.contentText !== undefined
+            ? { contentText: input.contentText }
+            : {}),
           ...(replacesEquivalentEntryIds !== undefined
             ? { replacesEquivalentEntryIds }
             : {}),
@@ -3147,19 +3172,19 @@ export class StarStorage {
   }
 
   #estimateEntryPayloadBytes(input: AppendTranscriptEntryInput): number {
-    if (input.attachment !== undefined) {
-      return input.attachment.delivery === "inline_bytes" &&
-        input.attachment.bytes !== undefined
-        ? input.attachment.bytes.byteLength
-        : 0;
+    let bytes = 0;
+    if (
+      input.attachment?.delivery === "inline_bytes" &&
+      input.attachment.bytes !== undefined
+    ) {
+      bytes += input.attachment.bytes.byteLength;
     }
-    if (input.contentBytes !== undefined) {
-      return input.contentBytes.byteLength;
+    if (input.attachment === undefined && input.contentBytes !== undefined) {
+      bytes += input.contentBytes.byteLength;
+    } else if (input.contentText !== undefined) {
+      bytes += Buffer.byteLength(input.contentText, "utf8");
     }
-    if (input.contentText !== undefined) {
-      return Buffer.byteLength(input.contentText, "utf8");
-    }
-    return 0;
+    return bytes;
   }
 
   #recordCapacityGapOrDefer(options: {
@@ -4265,6 +4290,7 @@ export class StarStorage {
           kind: "assistant_message",
           role: "final",
           blobHash,
+          hasContentText: true,
           byteLength: buf.byteLength,
           completeness: "complete",
           summary: `Recovered assistant message (${String(buf.byteLength)} bytes, complete)`,
@@ -5446,15 +5472,23 @@ export class StarStorage {
             ? `SELECT COUNT(DISTINCT tb.blob_hash) AS cnt, COALESCE(SUM(tb.byte_length), 0) AS bytes
                FROM transcript_blobs tb
                WHERE tb.blob_hash IN (
-                 SELECT DISTINCT blob_hash FROM transcript_entries WHERE session_id = ? AND turn_id = ? AND blob_hash IS NOT NULL
+                 SELECT blob_hash FROM transcript_entries WHERE session_id = ? AND turn_id = ? AND blob_hash IS NOT NULL
+                 UNION
+                 SELECT blob_hash FROM transcript_attachments WHERE session_id = ? AND turn_id = ? AND blob_hash IS NOT NULL
                )`
             : `SELECT COUNT(DISTINCT tb.blob_hash) AS cnt, COALESCE(SUM(tb.byte_length), 0) AS bytes
                FROM transcript_blobs tb
                WHERE tb.blob_hash IN (
-                 SELECT DISTINCT blob_hash FROM transcript_entries WHERE session_id = ? AND blob_hash IS NOT NULL
+                 SELECT blob_hash FROM transcript_entries WHERE session_id = ? AND blob_hash IS NOT NULL
+                 UNION
+                 SELECT blob_hash FROM transcript_attachments WHERE session_id = ? AND blob_hash IS NOT NULL
                )`,
         )
-        .get(...(turnId !== undefined ? [sessionId, turnId] : [sessionId])),
+        .get(
+          ...(turnId !== undefined
+            ? [sessionId, turnId, sessionId, turnId]
+            : [sessionId, sessionId]),
+        ),
     );
     const toolCallsRaw =
       turnId !== undefined
@@ -5617,7 +5651,11 @@ export class StarStorage {
 
   #hydrateTranscriptRecord(row: SqlRow): TranscriptRecord {
     const index = this.#projectTranscriptEntryIndex(row);
-    const contentText = this.#readBlobText(index.contentBlobHash);
+    const shouldReadText =
+      index.kind !== "attachment" || optBool(row, "has_content_text") === true;
+    const contentText = shouldReadText
+      ? this.#readBlobText(index.contentBlobHash)
+      : undefined;
     const nativePayload = parseJsonUnknown(optStr(row, "native_payload_json"));
     const rawExtra = parseJsonWithSchema(
       optStr(row, "extra_json"),

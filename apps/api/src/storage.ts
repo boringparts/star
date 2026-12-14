@@ -744,6 +744,7 @@ export class HubStorage {
         attachment_json TEXT,
         native_payload_json TEXT,
         extra_json TEXT,
+        has_content_text INTEGER NOT NULL DEFAULT 0,
         UNIQUE (session_id, sequence)
       ) STRICT;
 
@@ -800,6 +801,11 @@ export class HubStorage {
     `);
 
     this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn(
+      "hub_transcript_entries",
+      "has_content_text",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
   }
 
   #ensureColumn(table: string, column: string, columnDef: string): void {
@@ -2537,6 +2543,7 @@ export class HubStorage {
     }
 
     let effectiveBlobHash: string | undefined;
+    let hasContentText = false;
     if (entry.contentBlobHash !== undefined) {
       if (
         options.conflictedBlobHashes.has(entry.contentBlobHash) ||
@@ -2549,12 +2556,28 @@ export class HubStorage {
         });
         return;
       }
-      effectiveBlobHash = entry.contentBlobHash;
+      if (entry.contentText !== undefined) {
+        const textBytes = Buffer.from(entry.contentText, "utf8");
+        effectiveBlobHash =
+          sha256Bytes(textBytes) === entry.contentBlobHash.toLowerCase()
+            ? entry.contentBlobHash
+            : this.#ensureInternalTextBlobInTx(
+                entry.contentText,
+                options.receivedAt,
+              );
+        hasContentText = true;
+      } else {
+        effectiveBlobHash = entry.contentBlobHash;
+        if (entry.kind !== "attachment") {
+          hasContentText = true;
+        }
+      }
     } else if (entry.contentText !== undefined) {
       effectiveBlobHash = this.#ensureInternalTextBlobInTx(
         entry.contentText,
         options.receivedAt,
       );
+      hasContentText = true;
     } else if (
       entry.byteLength > 0 &&
       entry.kind !== "gap" &&
@@ -2601,8 +2624,15 @@ export class HubStorage {
           });
           return;
         }
-        if (effectiveBlobHash === undefined) {
-          effectiveBlobHash = attBlobHash;
+        if (
+          entry.kind === "attachment" &&
+          entry.contentText === undefined &&
+          entry.contentBlobHash !== undefined &&
+          entry.contentBlobHash !== attBlobHash &&
+          entry.contentBlobHash.toLowerCase() !==
+            entry.attachment.sha256?.toLowerCase()
+        ) {
+          hasContentText = true;
         }
       } else {
         const attRaw = this.#db
@@ -2621,6 +2651,15 @@ export class HubStorage {
           });
           return;
         }
+        if (
+          entry.kind === "attachment" &&
+          entry.contentText === undefined &&
+          entry.contentBlobHash !== undefined &&
+          entry.contentBlobHash.toLowerCase() !==
+            entry.attachment.sha256?.toLowerCase()
+        ) {
+          hasContentText = true;
+        }
       }
     }
 
@@ -2634,8 +2673,8 @@ export class HubStorage {
           tool_call_id, parent_tool_call_id, role, content_blob_hash,
           effective_blob_hash, replaces_entry_ids_json, byte_length,
           completeness, omitted_bytes, summary, attachment_id, attachment_json,
-          native_payload_json, extra_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          native_payload_json, extra_json, has_content_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         entry.entryId,
@@ -2670,6 +2709,7 @@ export class HubStorage {
           ? JSON.stringify(entry.nativePayload)
           : null,
         extraFields !== undefined ? JSON.stringify(extraFields) : null,
+        hasContentText ? 1 : 0,
       );
 
     options.acked.push({
@@ -3592,17 +3632,12 @@ export class HubStorage {
   #hydrateTranscriptRecord(row: SqlRow): TranscriptRecord {
     const index = this.#projectTranscriptEntryIndex(row);
     const effectiveBlobHash = optStr(row, "effective_blob_hash");
-    let contentText: string | undefined;
-    if (effectiveBlobHash !== undefined) {
-      if (index.kind !== "attachment") {
-        contentText = this.#readBlobText(effectiveBlobHash);
-      } else {
-        const blob = this.#readBlobBytes(effectiveBlobHash);
-        if (blob !== undefined && blob.encoding === "utf8") {
-          contentText = Buffer.from(blob.bytes).toString("utf8");
-        }
-      }
-    }
+    const shouldReadText =
+      index.kind !== "attachment" || optBool(row, "has_content_text") === true;
+    const contentText =
+      effectiveBlobHash !== undefined && shouldReadText
+        ? this.#readBlobText(effectiveBlobHash)
+        : undefined;
     const nativePayload = parseJsonUnknown(optStr(row, "native_payload_json"));
     const extras = parseJsonWithSchema(
       optStr(row, "extra_json"),

@@ -1765,4 +1765,191 @@ void describe("IPC endpoint and SQLite storage", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("isolates attachment bytes from transcript text decoding when SHA-256 hashes collide and preserves explicit attachment contentText", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-blob-collision-"));
+    try {
+      const dbPath = path.join(dir, "star.sqlite");
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-collision",
+        minFreeDiskBytes: 0,
+      });
+
+      const payloadA = "SHARED_PAYLOAD_TEXT";
+      const payloadB = "initial prompt";
+      const captionDistinct = "Explicit attachment caption";
+
+      // Turn 1 starts with promptText = payloadB ("utf8" blob first -> Counterexample B).
+      const turn1Res = storage.acceptInvoke({
+        sessionId: "ses_blob_col",
+        requestHash: "req_blob_col_t1",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: payloadB,
+        archiveMode: "local_only",
+      });
+      assert.equal(turn1Res.kind, "accepted");
+      if (turn1Res.kind !== "accepted") return;
+
+      // Counterexample A step 1: inline attachment writes payloadA ("binary" blob first).
+      const attARes = storage.appendTranscriptEntry({
+        sessionId: "ses_blob_col",
+        turnId: turn1Res.turn.turnId,
+        source: "harness",
+        harness: "mcode",
+        kind: "attachment",
+        role: "standalone",
+        completeness: "complete",
+        attachment: {
+          attachmentId: "att_col_a",
+          delivery: "inline_bytes",
+          originalName: "shared-a.txt",
+          bytes: Buffer.from(payloadA, "utf8"),
+        },
+      });
+
+      // Counterexample A step 2: text entry + turn.resultText reuse payloadA's SHA-256.
+      const textARes = storage.appendTranscriptEntry({
+        sessionId: "ses_blob_col",
+        turnId: turn1Res.turn.turnId,
+        source: "harness",
+        harness: "mcode",
+        kind: "assistant_message",
+        role: "final",
+        contentText: payloadA,
+        completeness: "complete",
+      });
+
+      storage.settleTurn({
+        turnId: turn1Res.turn.turnId,
+        status: "completed",
+        observedTarget: { nativeSessionId: "nat_blob_col_1" },
+        resultText: payloadA,
+        nativeContextRecoverable: true,
+      });
+
+      // Counterexample B step 2: inline attachment writes payloadB without contentText.
+      const turn2Res = storage.acceptSend({
+        sessionId: "ses_blob_col",
+        requestHash: "req_blob_col_t2",
+        prompt: payloadA,
+      });
+      assert.equal(turn2Res.kind, "accepted");
+      if (turn2Res.kind !== "accepted") return;
+
+      const attBRes = storage.appendTranscriptEntry({
+        sessionId: "ses_blob_col",
+        turnId: turn2Res.turn.turnId,
+        source: "harness",
+        harness: "mcode",
+        kind: "attachment",
+        role: "standalone",
+        completeness: "complete",
+        attachment: {
+          attachmentId: "att_col_b",
+          delivery: "inline_bytes",
+          originalName: "prompt-copy.bin",
+          bytes: Buffer.from(payloadB, "utf8"),
+        },
+      });
+
+      // Explicit contentText on attachments (both distinct and same-bytes as attachment.bytes).
+      const attExplicitDistinct = storage.appendTranscriptEntry({
+        sessionId: "ses_blob_col",
+        turnId: turn2Res.turn.turnId,
+        source: "harness",
+        harness: "mcode",
+        kind: "attachment",
+        role: "standalone",
+        contentText: captionDistinct,
+        completeness: "complete",
+        attachment: {
+          attachmentId: "att_col_exp_dist",
+          delivery: "inline_bytes",
+          originalName: "caption.bin",
+          bytes: Buffer.from("binary-caption-body", "utf8"),
+        },
+      });
+      const attExplicitSame = storage.appendTranscriptEntry({
+        sessionId: "ses_blob_col",
+        turnId: turn2Res.turn.turnId,
+        source: "harness",
+        harness: "mcode",
+        kind: "attachment",
+        role: "standalone",
+        contentText: payloadA,
+        completeness: "complete",
+        attachment: {
+          attachmentId: "att_col_exp_same",
+          delivery: "inline_bytes",
+          originalName: "same.txt",
+          bytes: Buffer.from(payloadA, "utf8"),
+        },
+      });
+
+      storage.settleTurn({
+        turnId: turn2Res.turn.turnId,
+        status: "completed",
+        resultText: payloadB,
+        nativeContextRecoverable: true,
+      });
+
+      // Verify getTurn / getSessionDetail promptText & resultText survive binary-first collision.
+      const detail = storage.getSessionDetail("ses_blob_col");
+      assert.equal(detail?.turns[0]?.promptText, payloadB);
+      assert.equal(detail?.turns[0]?.resultText, payloadA);
+      assert.equal(detail?.turns[1]?.promptText, payloadA);
+      assert.equal(detail?.turns[1]?.resultText, payloadB);
+
+      // Verify getTranscriptRecord.
+      assert.equal(storage.getTranscriptRecord(attARes.entryId)?.contentText, undefined);
+      assert.equal(storage.getTranscriptRecord(attARes.entryId)?.contentBlobHash, undefined);
+      assert.equal(storage.getTranscriptRecord(textARes.entryId)?.contentText, payloadA);
+      assert.equal(storage.getTranscriptRecord(attBRes.entryId)?.contentText, undefined);
+      assert.equal(storage.getTranscriptRecord(attBRes.entryId)?.contentBlobHash, undefined);
+      assert.equal(
+        storage.getTranscriptRecord(attExplicitDistinct.entryId)?.contentText,
+        captionDistinct,
+      );
+      assert.equal(
+        storage.getTranscriptRecord(attExplicitSame.entryId)?.contentText,
+        payloadA,
+      );
+
+      // Verify iterateSessionExportRecords matches.
+      const exported = [...storage.iterateSessionExportRecords("ses_blob_col")];
+      const byId = new Map(exported.map((r) => [r.entryId, r]));
+      assert.equal(byId.get(attARes.entryId)?.contentText, undefined);
+      assert.equal(byId.get(attARes.entryId)?.contentBlobHash, undefined);
+      assert.equal(byId.get(textARes.entryId)?.contentText, payloadA);
+      assert.equal(byId.get(attBRes.entryId)?.contentText, undefined);
+      assert.equal(byId.get(attBRes.entryId)?.contentBlobHash, undefined);
+      assert.equal(
+        byId.get(attExplicitDistinct.entryId)?.contentText,
+        captionDistinct,
+      );
+      assert.equal(byId.get(attExplicitSame.entryId)?.contentText, payloadA);
+      assert.equal(
+        Buffer.from(storage.getAttachmentContent("att_col_a")!.bytes!).toString("utf8"),
+        payloadA,
+      );
+      assert.equal(
+        Buffer.from(storage.getAttachmentContent("att_col_b")!.bytes!).toString("utf8"),
+        payloadB,
+      );
+
+      storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

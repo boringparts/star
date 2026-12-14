@@ -94,6 +94,8 @@ export type DeliverExportBundleOptions = {
     attachment: ExportDeliveryAttachmentRef,
     signal?: AbortSignal,
   ) => Promise<ExportAttachmentPayload>;
+  /** Optional filesystem rename implementation for boundary fault-recovery tests. */
+  readonly renameSync?: ((oldPath: string, newPath: string) => void) | undefined;
 };
 
 export type DeliverExportBundleResult = {
@@ -859,6 +861,13 @@ export function validateExportDirectoryDestination(
           `Existing export path '${existingTranscript}' is a directory instead of a file.`,
         );
       }
+      if (!transcriptStat.isFile()) {
+        throw new ExportDeliveryError(
+          "invalid_argument",
+          "INVALID_OUTPUT_PATH",
+          `Existing export path '${existingTranscript}' exists and is not a regular file.`,
+        );
+      }
     }
 
     const existingAttachments = path.join(outDir, "attachments");
@@ -907,8 +916,10 @@ function replaceExportItemsInsideExistingDir(options: {
   readonly stagingDir: string;
   readonly outDir: string;
   readonly backupDir: string;
+  readonly renameImpl: (oldPath: string, newPath: string) => void;
+  readonly onRollback: (backupRestored: boolean) => void;
 }): void {
-  const { stagingDir, outDir, backupDir } = options;
+  const { stagingDir, outDir, backupDir, renameImpl, onRollback } = options;
   const targetTranscript = path.join(outDir, "transcript.jsonl");
   const targetAttachments = path.join(outDir, "attachments");
   const stagedTranscript = path.join(stagingDir, "transcript.jsonl");
@@ -923,40 +934,42 @@ function replaceExportItemsInsideExistingDir(options: {
 
   try {
     if (lstatSafe(targetTranscript) !== undefined) {
-      renameSync(targetTranscript, backupTranscript);
+      renameImpl(targetTranscript, backupTranscript);
       movedOldTranscript = true;
     }
     if (lstatSafe(targetAttachments) !== undefined) {
-      renameSync(targetAttachments, backupAttachments);
+      renameImpl(targetAttachments, backupAttachments);
       movedOldAttachments = true;
     }
     if (lstatSafe(stagedAttachments) !== undefined) {
-      renameSync(stagedAttachments, targetAttachments);
+      renameImpl(stagedAttachments, targetAttachments);
       movedNewAttachments = true;
     }
-    renameSync(stagedTranscript, targetTranscript);
+    renameImpl(stagedTranscript, targetTranscript);
   } catch (error) {
+    let backupRestored = true;
     if (movedNewAttachments && lstatSafe(targetAttachments) !== undefined) {
       try {
-        renameSync(targetAttachments, stagedAttachments);
+        renameImpl(targetAttachments, stagedAttachments);
       } catch {
-        // Best-effort rollback.
+        // Best-effort rollback of staged attachments; keep restoring backup items below.
       }
     }
     if (movedOldAttachments && lstatSafe(backupAttachments) !== undefined) {
       try {
-        renameSync(backupAttachments, targetAttachments);
+        renameImpl(backupAttachments, targetAttachments);
       } catch {
-        // Best-effort rollback.
+        backupRestored = false;
       }
     }
     if (movedOldTranscript && lstatSafe(backupTranscript) !== undefined) {
       try {
-        renameSync(backupTranscript, targetTranscript);
+        renameImpl(backupTranscript, targetTranscript);
       } catch {
-        // Best-effort rollback.
+        backupRestored = false;
       }
     }
+    onRollback(backupRestored);
     throw error;
   }
 }
@@ -1035,9 +1048,12 @@ export async function deliverExportBundleToDirectory(
   let stagingDir: string | undefined;
   let stagingConsumed = false;
   let backupDir: string | undefined;
+  let commitSucceeded = false;
+  let backupRestored = false;
   let createdParents: readonly string[] = [];
   let jsonlHandle: Awaited<ReturnType<typeof open>> | undefined;
   let outDir = "";
+  const renameImpl = options.renameSync ?? renameSync;
 
   try {
     if (options.signal?.aborted) {
@@ -1177,6 +1193,13 @@ export async function deliverExportBundleToDirectory(
         }
 
         if (att.delivery === "external_reference") {
+          if (att.relativeExportPath !== undefined) {
+            throw new ExportDeliveryError(
+              "invalid_response",
+              "UNEXPECTED_ATTACHMENT_EXPORT_PATH",
+              `External reference attachment '${att.attachmentId}' must not carry relativeExportPath ('${att.relativeExportPath}').`,
+            );
+          }
           if (prevMeta === undefined) {
             externalReferencesCount += 1;
           }
@@ -1435,9 +1458,32 @@ export async function deliverExportBundleToDirectory(
     try {
       createdParents = ensureMissingParentDirs(outParentDir);
       const existingDestStat = lstatSafe(outDir);
+      const commitItemsInsideExistingDir = (): void => {
+        backupDir = mkdtempSync(
+          path.join(outParentDir, ".star-export-backup-"),
+        );
+        replaceExportItemsInsideExistingDir({
+          stagingDir: stagingDir!,
+          outDir,
+          backupDir,
+          renameImpl,
+          onRollback: (restored) => {
+            backupRestored = restored;
+          },
+        });
+        commitSucceeded = true;
+      };
+      const isDirSwapFallbackErrno = (err: unknown): boolean => {
+        const errCode = getErrnoCode(err);
+        return (
+          errCode === "EBUSY" || errCode === "EPERM" || errCode === "ENOTEMPTY"
+        );
+      };
+
       if (existingDestStat === undefined) {
-        renameSync(stagingDir, outDir);
+        renameImpl(stagingDir, outDir);
         stagingConsumed = true;
+        commitSucceeded = true;
       } else {
         const existingEntries = readdirSync(outDir);
         const isCwd = resolvedCwd !== undefined && outDir === resolvedCwd;
@@ -1447,73 +1493,52 @@ export async function deliverExportBundleToDirectory(
 
         if (existingEntries.length === 0 && !isCwd) {
           try {
-            renameSync(stagingDir, outDir);
+            renameImpl(stagingDir, outDir);
             stagingConsumed = true;
+            commitSucceeded = true;
           } catch (renameErr) {
-            const errCode = getErrnoCode(renameErr);
-            if (
-              errCode !== "EBUSY" &&
-              errCode !== "EPERM" &&
-              errCode !== "ENOTEMPTY"
-            ) {
+            if (!isDirSwapFallbackErrno(renameErr)) {
               throw renameErr;
             }
-            backupDir = mkdtempSync(
-              path.join(outParentDir, ".star-export-backup-"),
-            );
-            replaceExportItemsInsideExistingDir({
-              stagingDir,
-              outDir,
-              backupDir,
-            });
+            commitItemsInsideExistingDir();
           }
         } else if (onlyExportEntries && !isCwd) {
-          backupDir = path.join(
+          const candidateBackupDir = path.join(
             outParentDir,
             `.star-export-backup-${String(process.pid)}-${randomUUID()}`,
           );
+          let swappedOutToBackup = false;
           try {
-            renameSync(outDir, backupDir);
+            renameImpl(outDir, candidateBackupDir);
+            backupDir = candidateBackupDir;
+            swappedOutToBackup = true;
           } catch (renameErr) {
-            const errCode = getErrnoCode(renameErr);
-            if (
-              errCode !== "EBUSY" &&
-              errCode !== "EPERM" &&
-              errCode !== "ENOTEMPTY"
-            ) {
+            if (!isDirSwapFallbackErrno(renameErr)) {
               throw renameErr;
             }
-            backupDir = mkdtempSync(
-              path.join(outParentDir, ".star-export-backup-"),
-            );
-            replaceExportItemsInsideExistingDir({
-              stagingDir,
-              outDir,
-              backupDir,
-            });
+            commitItemsInsideExistingDir();
           }
-          if (!stagingConsumed && lstatSafe(outDir) === undefined) {
+          if (
+            swappedOutToBackup &&
+            !stagingConsumed &&
+            lstatSafe(outDir) === undefined
+          ) {
             try {
-              renameSync(stagingDir, outDir);
+              renameImpl(stagingDir, outDir);
               stagingConsumed = true;
+              commitSucceeded = true;
             } catch (swapError) {
               try {
-                renameSync(backupDir, outDir);
+                renameImpl(backupDir!, outDir);
+                backupRestored = true;
               } catch {
-                // Preserve original swapError.
+                // Preserve original swapError and keep backupDir so original files are not destroyed.
               }
               throw swapError;
             }
           }
         } else {
-          backupDir = mkdtempSync(
-            path.join(outParentDir, ".star-export-backup-"),
-          );
-          replaceExportItemsInsideExistingDir({
-            stagingDir,
-            outDir,
-            backupDir,
-          });
+          commitItemsInsideExistingDir();
         }
       }
     } catch (error) {
@@ -1568,7 +1593,7 @@ export async function deliverExportBundleToDirectory(
         // Best-effort staging cleanup.
       }
     }
-    if (backupDir !== undefined) {
+    if (backupDir !== undefined && (commitSucceeded || backupRestored)) {
       try {
         rmSync(backupDir, { recursive: true, force: true });
       } catch {

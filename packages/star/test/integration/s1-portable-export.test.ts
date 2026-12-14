@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 
 import type { HubApi } from "@star/api/rpc";
 import {
+  LOCAL_IPC_PROTOCOL_VERSION,
   portableExportRecordSchema,
   type PortableExportRecord,
 } from "@star/protocol";
@@ -991,7 +992,19 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
         rmSync(workDir, { recursive: true, force: true });
       });
 
+      const mockStateDir = path.join(workDir, "state");
+      const mockHomeDir = path.join(workDir, "home");
+      mkdirSync(mockStateDir, { recursive: true });
+      mkdirSync(mockHomeDir, { recursive: true });
       const socketPath = path.join(workDir, "mock-daemon.sock");
+      const mockStateHash = resolveStarPaths(
+        {
+          HOME: mockHomeDir,
+          STAR_STATE_DIR: mockStateDir,
+          STAR_SOCKET_PATH: socketPath,
+        },
+        workDir,
+      ).stateDirRealpathHash;
       const sampleBytes = Buffer.from("sample-attachment-payload", "utf8");
       const sampleSha = sha256Hex(sampleBytes);
 
@@ -1022,21 +1035,41 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
         | "missing-rel-path"
         | "dotdot-rel-path"
         | "abs-rel-path"
+        | "ext-traversal-rel-path"
+        | "ext-dangling-rel-path"
+        | "ext-collision-rel-path"
         | "metadata-conflict"
         | "path-collision"
         | "bad-byte-size"
         | "bad-sha256"
         | "truncated-ndjson"
         | "interrupted-att-stream";
-      const scenarioState: { current: NegScenario } = {
+      const scenarioState: { current: NegScenario; exportHits: number } = {
         current: "missing-rel-path",
+        exportHits: 0,
       };
 
       const stopSocket = await createMockSocketDaemon({
         socketPath,
         handleRequest: (req, res) => {
           const url = req.url ?? "/";
+          if (url === "/healthz") {
+            res.statusCode = 200;
+            res.setHeader("content-type", "application/json");
+            res.end(
+              JSON.stringify({
+                status: "ok",
+                protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
+                pid: process.pid,
+                nodeId: "node_neg_1",
+                daemonInstanceId: "dmn_neg_mock",
+                stateDirRealpathHash: mockStateHash,
+              }),
+            );
+            return;
+          }
           if (url === "/v1/sessions/ses_neg_1/export/jsonl") {
+            scenarioState.exportHits += 1;
             res.statusCode = 200;
             res.setHeader(
               "content-type",
@@ -1093,6 +1126,69 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
                   },
                 })}\n`,
               );
+              return;
+            }
+            if (scenarioState.current === "ext-traversal-rel-path") {
+              res.end(
+                `${JSON.stringify({
+                  ...makeBaseRecord(1),
+                  kind: "attachment",
+                  role: "standalone",
+                  completeness: "complete",
+                  attachment: {
+                    attachmentId: "att_ext_trav",
+                    delivery: "external_reference",
+                    externalUri: "https://example.invalid/ext-trav.bin",
+                    relativeExportPath: "../../etc/passwd",
+                  },
+                })}\n`,
+              );
+              return;
+            }
+            if (scenarioState.current === "ext-dangling-rel-path") {
+              res.end(
+                `${JSON.stringify({
+                  ...makeBaseRecord(1),
+                  kind: "attachment",
+                  role: "standalone",
+                  completeness: "complete",
+                  attachment: {
+                    attachmentId: "att_ext_dang",
+                    delivery: "external_reference",
+                    externalUri: "https://example.invalid/ext-dang.bin",
+                    relativeExportPath: "attachments/dangling.bin",
+                  },
+                })}\n`,
+              );
+              return;
+            }
+            if (scenarioState.current === "ext-collision-rel-path") {
+              const r1 = JSON.stringify({
+                ...makeBaseRecord(1),
+                kind: "attachment",
+                role: "standalone",
+                completeness: "complete",
+                attachment: {
+                  attachmentId: "att_in_shared",
+                  delivery: "inline_bytes",
+                  relativeExportPath: "attachments/shared.bin",
+                  byteLength: sampleBytes.byteLength,
+                  sha256: sampleSha,
+                },
+              });
+              const r2 = JSON.stringify({
+                ...makeBaseRecord(2),
+                kind: "attachment",
+                role: "standalone",
+                completeness: "complete",
+                attachment: {
+                  attachmentId: "att_ext_col",
+                  delivery: "external_reference",
+                  externalUri: "https://example.invalid/ext-col.bin",
+                  relativeExportPath: "attachments/shared.bin",
+                },
+              });
+              res.end(`${r1}\n${r2}\n`);
               return;
             }
             if (scenarioState.current === "metadata-conflict") {
@@ -1238,23 +1334,82 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
 
       const client = createStarClient({
         cwd: workDir,
-        env: { STAR_SOCKET_PATH: socketPath },
+        env: {
+          HOME: mockHomeDir,
+          STAR_STATE_DIR: mockStateDir,
+          STAR_SOCKET_PATH: socketPath,
+        },
       });
 
-      const scenarios: NegScenario[] = [
-        "missing-rel-path",
-        "dotdot-rel-path",
-        "abs-rel-path",
-        "metadata-conflict",
-        "path-collision",
-        "bad-byte-size",
-        "bad-sha256",
-        "truncated-ndjson",
-        "interrupted-att-stream",
+      const scenarios: readonly {
+        readonly name: NegScenario;
+        readonly expectedCategory: string;
+        readonly expectedCode?: string;
+      }[] = [
+        {
+          name: "missing-rel-path",
+          expectedCategory: "invalid_response",
+          expectedCode: "MISSING_ATTACHMENT_EXPORT_PATH",
+        },
+        {
+          name: "dotdot-rel-path",
+          expectedCategory: "invalid_response",
+          expectedCode: "UNSAFE_ATTACHMENT_EXPORT_PATH",
+        },
+        {
+          name: "abs-rel-path",
+          expectedCategory: "invalid_response",
+          expectedCode: "UNSAFE_ATTACHMENT_EXPORT_PATH",
+        },
+        {
+          name: "ext-traversal-rel-path",
+          expectedCategory: "invalid_response",
+          expectedCode: "UNEXPECTED_ATTACHMENT_EXPORT_PATH",
+        },
+        {
+          name: "ext-dangling-rel-path",
+          expectedCategory: "invalid_response",
+          expectedCode: "UNEXPECTED_ATTACHMENT_EXPORT_PATH",
+        },
+        {
+          name: "ext-collision-rel-path",
+          expectedCategory: "invalid_response",
+          expectedCode: "UNEXPECTED_ATTACHMENT_EXPORT_PATH",
+        },
+        {
+          name: "metadata-conflict",
+          expectedCategory: "invalid_response",
+          expectedCode: "CONFLICTING_ATTACHMENT_METADATA",
+        },
+        {
+          name: "path-collision",
+          expectedCategory: "invalid_response",
+          expectedCode: "CONFLICTING_ATTACHMENT_EXPORT_PATH",
+        },
+        {
+          name: "bad-byte-size",
+          expectedCategory: "invalid_response",
+          expectedCode: "ATTACHMENT_SIZE_MISMATCH",
+        },
+        {
+          name: "bad-sha256",
+          expectedCategory: "invalid_response",
+          expectedCode: "ATTACHMENT_CHECKSUM_MISMATCH",
+        },
+        {
+          name: "truncated-ndjson",
+          expectedCategory: "invalid_response",
+          expectedCode: "EXPORT_STREAM_TRUNCATED",
+        },
+        {
+          name: "interrupted-att-stream",
+          expectedCategory: "transport_failed",
+        },
       ];
 
       for (const scenario of scenarios) {
-        scenarioState.current = scenario;
+        scenarioState.current = scenario.name;
+        const hitsBefore = scenarioState.exportHits;
         await assert.rejects(
           () =>
             client.exportSession({
@@ -1263,32 +1418,296 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
             }),
           (err) => {
             assert.ok(isStarClientError(err));
+            assert.equal(err.category, scenario.expectedCategory);
+            if (scenario.expectedCode !== undefined) {
+              assert.equal(err.code, scenario.expectedCode);
+            }
             return true;
           },
-          `Expected scenario '${scenario}' to fail`,
+          `Expected scenario '${scenario.name}' to fail`,
+        );
+        assert.equal(
+          scenarioState.exportHits,
+          hitsBefore + 1,
+          `Expected export endpoint to be called for '${scenario.name}'`,
         );
         assert.equal(
           readFileSync(path.join(targetDir, "transcript.jsonl"), "utf8"),
           initialJsonl,
-          `transcript.jsonl was altered on '${scenario}'`,
+          `transcript.jsonl was altered on '${scenario.name}'`,
         );
         assert.deepStrictEqual(
           readFileSync(path.join(targetDir, "attachments", "existing.bin")),
           initialAtt,
-          `existing attachment was altered on '${scenario}'`,
+          `existing attachment was altered on '${scenario.name}'`,
         );
         assert.equal(
           readFileSync(path.join(targetDir, "keep.txt"), "utf8"),
           initialUnrelated,
-          `unrelated keep.txt was altered on '${scenario}'`,
+          `unrelated keep.txt was altered on '${scenario.name}'`,
         );
         const siblingTemps = readdirSyncInWorkdir(workDir);
         assert.equal(
           siblingTemps.length,
           0,
-          `Unexpected staging/backup dir left behind on '${scenario}': ${siblingTemps.join(",")}`,
+          `Unexpected staging/backup dir left behind on '${scenario.name}': ${siblingTemps.join(",")}`,
         );
       }
+    },
+  );
+
+  void it(
+    "matches local and Hub exports line-by-line when attachments and text entries share identical SHA-256 payloads in both orders",
+    { timeout: 60_000 },
+    async (t) => {
+      const hub = await startTempHubServer(t);
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_HUB_URL: hub.baseUrl,
+            STAR_HUB_INGEST_TOKEN: TEST_HUB_INGEST_TOKEN,
+            STAR_HUB_SYNC_INTERVAL_MS: "50",
+          },
+        },
+        async (envCtx) => {
+          const paths = resolveStarPaths(envCtx.env, envCtx.repoDir);
+          const nodeId = envCtx.env.STAR_NODE_NAME ?? "node-hash-parity";
+          const storage = new StarStorage({
+            dbPath: paths.dbPath,
+            stateDir: paths.stateDir,
+            nodeId,
+            minFreeDiskBytes: 0,
+          });
+
+          const sharedA = "SHARED_PAYLOAD_TEXT";
+          const sharedB = "initial prompt";
+          const captionC = "Explicit attachment C caption";
+          const bytesA = Buffer.from(sharedA, "utf8");
+          const bytesB = Buffer.from(sharedB, "utf8");
+          const bytesC = Buffer.from(
+            "attachment-c-raw-bytes\u0000\xff",
+            "binary",
+          );
+
+          let sessionId = "";
+          let attAEntryId = "";
+          let textAEntryId = "";
+          let attBEntryId = "";
+          let attCEntryId = "";
+          let attDEntryId = "";
+          let expectedEntries = 0;
+          let localIteratedRecords: PortableExportRecord[] = [];
+
+          try {
+            // Turn 1 starts with promptText = sharedB ('utf8' first -> Counterexample B).
+            const inv1 = storage.acceptInvoke({
+              requestHash: "req_parity_t1",
+              requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: envCtx.repoDir,
+                effectiveCwd: envCtx.repoDir,
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              prompt: sharedB,
+              archiveMode: "hub",
+              archiveHubUrl: hub.baseUrl,
+            });
+            assert.equal(inv1.kind, "accepted");
+            if (inv1.kind !== "accepted") return;
+            sessionId = inv1.session.sessionId;
+
+            // Counterexample A step 1: inline attachment writes sharedA ('binary' first).
+            attAEntryId = storage.appendTranscriptEntry({
+              sessionId,
+              turnId: inv1.turn.turnId,
+              observedAt: "2026-05-02T00:00:01.000Z",
+              source: "harness",
+              harness: "mcode",
+              kind: "attachment",
+              role: "standalone",
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_parity_a",
+                delivery: "inline_bytes",
+                originalName: "shared-a.txt",
+                bytes: bytesA,
+              },
+            }).entryId;
+
+            // Counterexample A step 2: assistant_message + turn.resultText reuse sharedA SHA-256.
+            textAEntryId = storage.appendTranscriptEntry({
+              sessionId,
+              turnId: inv1.turn.turnId,
+              observedAt: "2026-05-02T00:00:02.000Z",
+              source: "harness",
+              harness: "mcode",
+              kind: "assistant_message",
+              role: "final",
+              contentText: sharedA,
+              completeness: "complete",
+            }).entryId;
+            storage.settleTurn({
+              turnId: inv1.turn.turnId,
+              status: "completed",
+              observedTarget: { nativeSessionId: "nat_parity_hash_1" },
+              resultText: sharedA,
+              nativeContextRecoverable: true,
+            });
+
+            // Turn 2: prompt = sharedA, then Counterexample B attachment reusing sharedB without contentText,
+            // plus explicit contentText attachments (distinct and same-bytes).
+            const send2 = storage.acceptSend({
+              sessionId,
+              requestHash: "req_parity_t2",
+              prompt: sharedA,
+            });
+            assert.equal(send2.kind, "accepted");
+            if (send2.kind !== "accepted") return;
+
+            attBEntryId = storage.appendTranscriptEntry({
+              sessionId,
+              turnId: send2.turn.turnId,
+              observedAt: "2026-05-02T00:00:03.000Z",
+              source: "harness",
+              harness: "mcode",
+              kind: "attachment",
+              role: "standalone",
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_parity_b",
+                delivery: "inline_bytes",
+                originalName: "prompt-copy.bin",
+                bytes: bytesB,
+              },
+            }).entryId;
+
+            attCEntryId = storage.appendTranscriptEntry({
+              sessionId,
+              turnId: send2.turn.turnId,
+              observedAt: "2026-05-02T00:00:04.000Z",
+              source: "harness",
+              harness: "mcode",
+              kind: "attachment",
+              role: "standalone",
+              contentText: captionC,
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_parity_c",
+                delivery: "inline_bytes",
+                originalName: "captioned.bin",
+                bytes: bytesC,
+              },
+            }).entryId;
+
+            attDEntryId = storage.appendTranscriptEntry({
+              sessionId,
+              turnId: send2.turn.turnId,
+              observedAt: "2026-05-02T00:00:05.000Z",
+              source: "harness",
+              harness: "mcode",
+              kind: "attachment",
+              role: "standalone",
+              contentText: sharedA,
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_parity_d",
+                delivery: "inline_bytes",
+                originalName: "same-caption.txt",
+                bytes: bytesA,
+              },
+            }).entryId;
+
+            storage.settleTurn({
+              turnId: send2.turn.turnId,
+              status: "completed",
+              resultText: sharedB,
+              nativeContextRecoverable: true,
+            });
+            storage.closeSession(sessionId);
+
+            expectedEntries =
+              storage.getSessionDetail(sessionId)!.transcriptEntries.length;
+            localIteratedRecords = [
+              ...storage.iterateSessionExportRecords(sessionId),
+            ];
+          } finally {
+            storage.close();
+          }
+
+          const bootRes = await runSourceCliCommand({
+            args: ["list", "--json"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(bootRes.exitCode, 0, bootRes.stderr);
+
+          await waitForHubSessionSynced({
+            hubUrl: hub.baseUrl,
+            sessionId,
+            expectedEntriesCount: expectedEntries,
+            expectedLifecycle: "closed",
+          });
+
+          const bundleRoot = mkdtempSync(
+            path.join(tmpdir(), "star-s1-hash-parity-"),
+          );
+          t.after(() => {
+            rmSync(bundleRoot, { recursive: true, force: true });
+          });
+
+          const localDir = path.join(bundleRoot, "local-cli");
+          const hubDir = path.join(bundleRoot, "hub-out");
+          const cliRes = await runSourceCliCommand({
+            args: [
+              "export",
+              "--session",
+              sessionId,
+              "--out",
+              localDir,
+              "--json",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cliRes.exitCode, 0, cliRes.stderr);
+
+          const hubRes = await exportFromHubViaSharedDelivery({
+            hubUrl: hub.baseUrl,
+            sessionId,
+            outputDir: hubDir,
+            cwd: envCtx.repoDir,
+          });
+
+          const localRecords = readJsonlRecords(
+            path.join(localDir, "transcript.jsonl"),
+          );
+          const hubRecords = readJsonlRecords(hubRes.transcriptPath);
+
+          assert.equal(localRecords.length, expectedEntries);
+          assert.deepStrictEqual(localRecords, localIteratedRecords);
+          assert.deepStrictEqual(localRecords, hubRecords);
+
+          const byId = new Map(localRecords.map((r) => [r.entryId, r]));
+          assert.equal(byId.get(attAEntryId)?.contentText, undefined);
+          assert.equal(byId.get(attAEntryId)?.contentBlobHash, undefined);
+          assert.equal(byId.get(textAEntryId)?.contentText, sharedA);
+          assert.equal(byId.get(attBEntryId)?.contentText, undefined);
+          assert.equal(byId.get(attBEntryId)?.contentBlobHash, undefined);
+          assert.equal(byId.get(attCEntryId)?.contentText, captionC);
+          assert.equal(byId.get(attDEntryId)?.contentText, sharedA);
+
+          for (const relPath of hubRes.attachmentPaths) {
+            assert.deepStrictEqual(
+              readFileSync(path.join(localDir, relPath)),
+              readFileSync(path.join(hubDir, relPath)),
+            );
+          }
+        },
+      );
     },
   );
 });
