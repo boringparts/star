@@ -626,14 +626,14 @@ export type WaitCommandResult =
 export async function executeWaitCommand(
   deps: StarCliDependencies,
   input: {
-    readonly all: boolean;
-    readonly any: boolean;
+    readonly all?: boolean | undefined;
+    readonly any?: boolean | undefined;
     readonly targets: readonly string[];
   },
 ): Promise<WaitCommandResult> {
   try {
     const client = createStarClient({ cwd: deps.cwd, env: deps.env });
-    const mode = input.any ? ("any" as const) : ("all" as const);
+    const mode = input.any === true ? ("any" as const) : ("all" as const);
     const result = await client.waitForTurns(
       {
         ids: input.targets,

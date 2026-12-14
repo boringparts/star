@@ -745,6 +745,42 @@ for (const args of [
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 
+// A2. Packed CLI --help / --schema contract parity (without starting daemon).
+const rootHelpOut = execFileSync(packedBin, ["--help"], { cwd: repoDir, encoding: "utf8" });
+assert.equal(rootHelpOut.includes("STAR_MANAGED"), true);
+assert.equal(rootHelpOut.includes("daemon status"), true);
+assert.equal(rootHelpOut.includes("doctor --no-refresh"), true);
+
+const waitHelpOut = execFileSync(packedBin, ["wait", "--help"], { cwd: repoDir, encoding: "utf8" });
+assert.equal(waitHelpOut.includes("<id...>"), true);
+assert.equal(waitHelpOut.includes("<id......>"), false);
+assert.equal(waitHelpOut.includes("[--all] (default: false)"), false);
+assert.equal(waitHelpOut.includes("Examples"), true);
+
+const doctorHelpOut = execFileSync(packedBin, ["doctor", "--help"], { cwd: repoDir, encoding: "utf8" });
+assert.equal(doctorHelpOut.includes("default: true"), true);
+const doctorSchema = JSON.parse(execFileSync(packedBin, ["doctor", "--schema=input"], { cwd: repoDir, encoding: "utf8" }));
+assert.equal(doctorSchema.input.inputSchema.properties.refresh.default, true);
+
+for (const cmd of ["create", "invoke"] ) {
+  const h = execFileSync(packedBin, [cmd, "--help"], { cwd: repoDir, encoding: "utf8" });
+  assert.equal(h.includes("Examples"), true);
+  assert.equal(h.includes("HEAD"), true);
+  const s = JSON.parse(execFileSync(packedBin, [cmd, "--schema=input"], { cwd: repoDir, encoding: "utf8" }));
+  assert.equal(s.input.inputSchema.properties.localOnly.default, false);
+}
+
+const sendFailures = JSON.parse(execFileSync(packedBin, ["send", "--schema=failures:structured"], { cwd: repoDir, encoding: "utf8" }));
+assert.equal("managedForbidden" in sendFailures.failures, true);
+
+const exportHelpOut = execFileSync(packedBin, ["export", "--help"], { cwd: repoDir, encoding: "utf8" });
+assert.equal(exportHelpOut.includes("Examples"), true);
+const exportSchema = JSON.parse(execFileSync(packedBin, ["export", "--schema=input"], { cwd: repoDir, encoding: "utf8" }));
+assert.equal(exportSchema.input.inputSchema.properties.strict.default, false);
+
+const setupHelpOut = execFileSync(packedBin, ["setup", "--help"], { cwd: repoDir, encoding: "utf8" });
+assert.equal(setupHelpOut.includes("Examples"), true);
+
 // B. Coexistence: CLI daemon status/start + passive doctor + SDK startDaemon/getDaemonStatus + create/dispatch/replay over IPC.
 const sdk = createStarClient({ cwd: repoDir });
 const stoppedDoctorSdk = await sdk.doctor({ refresh: false });
@@ -967,6 +1003,20 @@ const sdkCreatedReplay = await sdk.createSession({
 });
 assert.equal(sdkCreatedReplay.reused, true);
 assert.equal(sdkCreatedReplay.session.sessionId, sdkCreated.session.sessionId);
+
+const emptyExportDir = path.join(path.dirname(repoDir), "packed-empty-export");
+mkdirSync(emptyExportDir, { recursive: true });
+writeFileSync(path.join(emptyExportDir, "keep-unrelated.txt"), "keep-me", "utf8");
+const emptyExportRes = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["export", "--session", sdkCreated.session.sessionId, "--out", emptyExportDir, "--strict"],
+    { cwd: repoDir, encoding: "utf8" },
+  ),
+);
+assert.equal(emptyExportRes.data.recordsCount, 0);
+assert.equal(emptyExportRes.data.complete, true);
+assert.equal(readFileSync(path.join(emptyExportDir, "keep-unrelated.txt"), "utf8"), "keep-me");
 
 const sdkSent = await sdk.sendTurn({
   sessionId: sdkCreated.session.sessionId,

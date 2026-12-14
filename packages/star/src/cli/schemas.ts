@@ -61,7 +61,7 @@ export const createInputSchema = z.object({
   workspace: workspaceModeSchema,
   cwd: z.string().min(1).optional(),
   requestId: requestIdSchema.optional(),
-  localOnly: z.boolean().optional(),
+  localOnly: z.boolean().default(false),
 });
 
 export const createOutputSchema = z.object({
@@ -94,7 +94,7 @@ export const invokeInputSchema = z.object({
   prompt: z.string().min(1),
   detach: z.boolean().default(false),
   requestId: requestIdSchema.optional(),
-  localOnly: z.boolean().optional(),
+  localOnly: z.boolean().default(false),
 });
 
 export const invokeAcceptedOutputSchema = z.object({
@@ -140,8 +140,8 @@ export const interruptOutputSchema = z.object({
 });
 
 export const waitInputSchema = z.object({
-  all: z.boolean().default(false),
-  any: z.boolean().default(false),
+  all: z.boolean().optional(),
+  any: z.boolean().optional(),
   targets: z.array(urlSafeIdSchema).min(1),
 });
 
@@ -254,7 +254,7 @@ export const gcOutputSchema = z.object({
 
 export const doctorInputSchema = z.object({
   cwd: z.string().min(1).optional(),
-  refresh: z.boolean().optional(),
+  refresh: z.boolean().default(true),
 });
 
 export const doctorOutputSchema = doctorResponseSchema;
@@ -370,7 +370,7 @@ export const ledgerOutputSchema = sessionLedgerResponseSchema;
 export const exportInputSchema = z.object({
   session: sessionIdSchema,
   out: z.string().trim().min(1),
-  strict: z.boolean().optional(),
+  strict: z.boolean().default(false),
 });
 
 export const exportOutputSchema = z.object({

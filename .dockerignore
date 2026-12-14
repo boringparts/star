@@ -3,6 +3,7 @@
 .scratch
 docs
 .agents
+skills
 .codex
 .vscode
 .devcontainer
