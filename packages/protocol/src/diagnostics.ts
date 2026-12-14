@@ -44,6 +44,15 @@ export type DaemonOwnerRecord = z.output<typeof daemonOwnerRecordSchema>;
 export const daemonConfigStateSchema = z.enum(["ok", "corrupt", "missing"]);
 export type DaemonConfigState = z.output<typeof daemonConfigStateSchema>;
 
+export const effectiveArchiveSourceSchema = z.enum([
+  "persisted",
+  "ephemeral_env",
+  "none",
+]);
+export type EffectiveArchiveSource = z.output<
+  typeof effectiveArchiveSourceSchema
+>;
+
 export const daemonConfigSummarySchema = z.object({
   configPath: z.string().min(1),
   configState: daemonConfigStateSchema,
@@ -51,7 +60,7 @@ export const daemonConfigSummarySchema = z.object({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   archiveConfigError: z.string().optional(),
-  effectiveSource: z.enum(["persisted", "ephemeral_env", "none"]),
+  effectiveSource: effectiveArchiveSourceSchema,
   hasPendingConfigChanges: z.boolean().default(false),
 });
 export type DaemonConfigSummary = z.output<typeof daemonConfigSummarySchema>;

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   attachmentIdParamSchema,
   closeRequestSchema,
+  configApplyRequestSchema,
   createSessionRequestSchema,
   doctorRequestSchema,
   entryIdParamSchema,
@@ -299,6 +300,18 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       ),
     )
     .get("/v1/daemon/status", (c) => c.json(coordinator.getDaemonStatus(), 200))
+    .post(
+      "/v1/config/apply",
+      zValidator("json", configApplyRequestSchema),
+      (c) => {
+        const body = c.req.valid("json");
+        const outcome = coordinator.applyPersistedConfig(body);
+        if (!outcome.ok) {
+          return c.json(outcome.error.body, outcome.error.status);
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
     .get("/diagnostics", async (c) => {
       const diagnostics = await coordinator.getDiagnostics();
       return c.json(diagnostics, 200);

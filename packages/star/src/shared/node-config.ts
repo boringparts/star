@@ -1,7 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -29,8 +35,80 @@ export const nodeIdentityAnchorSchema = z.strictObject({
 });
 export type NodeIdentityAnchor = z.output<typeof nodeIdentityAnchorSchema>;
 
+const TOKEN_INVALID_CHAR_RE = /[\s\p{Cc}]/u;
+
+export function isValidIngestToken(token: string): boolean {
+  return token.length > 0 && !TOKEN_INVALID_CHAR_RE.test(token);
+}
+
+export type IngestTokenValidationResult =
+  | { readonly ok: true; readonly token: string }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_INGEST_TOKEN";
+      readonly message: string;
+    };
+
+/**
+ * Validates an ingest token without echoing raw token content or fragments.
+ */
+export function validateIngestToken(
+  token: string,
+): IngestTokenValidationResult {
+  if (token.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_INGEST_TOKEN",
+      message: "Ingest token must not be empty.",
+    };
+  }
+  if (TOKEN_INVALID_CHAR_RE.test(token)) {
+    return {
+      ok: false,
+      code: "INVALID_INGEST_TOKEN",
+      message:
+        "Ingest token must be a single non-empty token without whitespace, newlines, or control characters.",
+    };
+  }
+  return { ok: true, token };
+}
+
+/**
+ * Extracts and validates an ingest token from stdin input, stripping at most one
+ * trailing newline (`\n` or `\r\n`) while rejecting empty, multiline, or whitespace-bearing inputs.
+ */
+export function parseIngestTokenFromStdin(
+  raw: string,
+): IngestTokenValidationResult {
+  const normalized = raw.replace(/\r?\n$/u, "");
+  if (normalized.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_INGEST_TOKEN",
+      message: "Ingest token read from stdin must not be empty.",
+    };
+  }
+  return validateIngestToken(normalized);
+}
+
+export interface EffectiveArchiveSnapshot {
+  readonly nodeId: string;
+  readonly daemonInstanceId: string;
+  readonly configState: "ok" | "corrupt";
+  readonly configError?: string;
+  readonly configPath: string;
+  readonly configDigest?: string;
+  readonly archiveMode: "local_only" | "hub";
+  readonly archiveHubUrl?: string;
+  readonly effectiveSource: "persisted" | "ephemeral_env" | "none";
+  readonly configuredHubUrls: readonly string[];
+}
+
 export const persistedHubCredentialSchema = z.strictObject({
-  ingestToken: z.string().min(1),
+  ingestToken: z.string().min(1).refine(isValidIngestToken, {
+    message:
+      "Ingest token must not contain whitespace, newlines, or control characters.",
+  }),
   updatedAt: z.string().min(1),
 });
 export type PersistedHubCredential = z.output<
@@ -99,6 +177,29 @@ export type NodeNameEnvValidation =
       readonly message: string;
     };
 
+export type NodeIdValidationResult =
+  | { readonly ok: true; readonly nodeId: string }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_NODE_NAME";
+      readonly message: string;
+    };
+
+/**
+ * Validates an explicit node identifier string against `nodeIdSchema`.
+ */
+export function validateNodeIdFormat(raw: string): NodeIdValidationResult {
+  const parsed = nodeIdSchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      code: "INVALID_NODE_NAME",
+      message: `Invalid node name '${raw}': ${parsed.error.issues[0]?.message ?? "invalid node identifier."}`,
+    };
+  }
+  return { ok: true, nodeId: parsed.data };
+}
+
 /**
  * Validates optional `STAR_NODE_NAME` from caller/daemon environment.
  * Unset or empty `""` means unspecified; any non-empty value must satisfy `nodeIdSchema`.
@@ -110,15 +211,15 @@ export function validateNodeNameEnv(
   if (raw === undefined || raw === "") {
     return { ok: true, nodeName: undefined };
   }
-  const parsed = nodeIdSchema.safeParse(raw);
-  if (!parsed.success) {
+  const validated = validateNodeIdFormat(raw);
+  if (!validated.ok) {
     return {
       ok: false,
       code: "INVALID_NODE_NAME",
-      message: `Invalid STAR_NODE_NAME '${raw}': ${parsed.error.issues[0]?.message ?? "invalid node identifier."}`,
+      message: validated.message.replace("node name", "STAR_NODE_NAME"),
     };
   }
-  return { ok: true, nodeName: parsed.data };
+  return { ok: true, nodeName: validated.nodeId };
 }
 
 /**
@@ -179,6 +280,14 @@ export function computePersistedConfigDigest(
     .digest("hex");
 }
 
+export type NodeFileCorruptReason =
+  | "symlink"
+  | "non_regular_file"
+  | "io_error"
+  | "invalid_json"
+  | "invalid_schema"
+  | "node_id_conflict";
+
 export type ReadNodeIdentityAnchorResult =
   | { readonly kind: "missing"; readonly anchorPath: string }
   | {
@@ -191,6 +300,7 @@ export type ReadNodeIdentityAnchorResult =
       readonly kind: "corrupt";
       readonly anchorPath: string;
       readonly error: string;
+      readonly corruptReason?: NodeFileCorruptReason;
     };
 
 export type ReadNodeConfigResult =
@@ -206,7 +316,39 @@ export type ReadNodeConfigResult =
       readonly kind: "corrupt";
       readonly configPath: string;
       readonly error: string;
+      readonly corruptReason?: NodeFileCorruptReason;
     };
+
+function getFsErrnoCode(error: unknown): string | undefined {
+  return typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+function assertRegularOrMissingTarget(filePath: string, label: string): void {
+  let stat;
+  try {
+    stat = lstatSync(filePath);
+  } catch (error) {
+    if (getFsErrnoCode(error) === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(
+      `Refusing to write ${label} '${filePath}': symbolic links are not allowed.`,
+    );
+  }
+  if (!stat.isFile()) {
+    throw new Error(
+      `Refusing to write ${label} '${filePath}': target exists and is not a regular file.`,
+    );
+  }
+}
 
 function readStrictJsonFile<TSchema extends z.ZodType>(options: {
   readonly filePath: string;
@@ -224,32 +366,91 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
       readonly kind: "corrupt";
       readonly filePath: string;
       readonly error: string;
+      readonly corruptReason: Exclude<
+        NodeFileCorruptReason,
+        "node_id_conflict"
+      >;
     } {
-  let rawText: string;
+  let lstat;
   try {
-    rawText = readFileSync(options.filePath, "utf8");
+    lstat = lstatSync(options.filePath);
   } catch (error) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error
-        ? error.code
-        : undefined;
+    const code = getFsErrnoCode(error);
     if (code === "ENOENT" || code === "ENOTDIR") {
       return { kind: "missing", filePath: options.filePath };
     }
     return {
       kind: "corrupt",
       filePath: options.filePath,
-      error: `Failed reading ${options.label} '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
+      corruptReason: "io_error",
+      error: `Failed inspecting ${options.label} '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 
+  if (lstat.isSymbolicLink()) {
+    return {
+      kind: "corrupt",
+      filePath: options.filePath,
+      corruptReason: "symlink",
+      error: `Refusing to read ${options.label} '${options.filePath}': symbolic links are not allowed.`,
+    };
+  }
+  if (!lstat.isFile()) {
+    return {
+      kind: "corrupt",
+      filePath: options.filePath,
+      corruptReason: "non_regular_file",
+      error: `Refusing to read ${options.label} '${options.filePath}': target is not a regular file.`,
+    };
+  }
+
+  let rawText: string;
   let permissionsTooBroad = false;
-  if (process.platform !== "win32") {
-    try {
-      const mode = statSync(options.filePath).mode;
-      permissionsTooBroad = (mode & 0o077) !== 0;
-    } catch {
-      // Ignore stat race.
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      options.filePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
+    );
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) {
+      return {
+        kind: "corrupt",
+        filePath: options.filePath,
+        corruptReason: "non_regular_file",
+        error: `Refusing to read ${options.label} '${options.filePath}': target is not a regular file.`,
+      };
+    }
+    if (process.platform !== "win32") {
+      permissionsTooBroad = (fdStat.mode & 0o077) !== 0;
+    }
+    rawText = readFileSync(fd, "utf8");
+  } catch (error) {
+    const code = getFsErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { kind: "missing", filePath: options.filePath };
+    }
+    if (code === "ELOOP") {
+      return {
+        kind: "corrupt",
+        filePath: options.filePath,
+        corruptReason: "symlink",
+        error: `Refusing to read ${options.label} '${options.filePath}': symbolic links are not allowed.`,
+      };
+    }
+    return {
+      kind: "corrupt",
+      filePath: options.filePath,
+      corruptReason: "io_error",
+      error: `Failed reading ${options.label} '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
+    };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
     }
   }
 
@@ -260,6 +461,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
     return {
       kind: "corrupt",
       filePath: options.filePath,
+      corruptReason: "invalid_json",
       error: `Invalid JSON in '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
     };
   }
@@ -274,6 +476,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
     return {
       kind: "corrupt",
       filePath: options.filePath,
+      corruptReason: "invalid_schema",
       error: `Invalid ${options.label} in '${options.filePath}': ${where}${issue?.message ?? "schema validation failed."}`,
     };
   }
@@ -286,25 +489,66 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
   };
 }
 
-function writeJsonFile0600Atomic(filePath: string, value: unknown): void {
+/**
+ * Atomically writes a text file with `0o600` permissions via an exclusive `"wx"`
+ * temporary file, refusing symlink or non-regular-file targets.
+ */
+export function writeTextFile0600Atomic(
+  filePath: string,
+  body: string,
+  label = "state file",
+): void {
+  assertRegularOrMissingTarget(filePath, label);
   const dir = path.dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    const dirMode = statSync(dir).mode & 0o777;
+    if ((dirMode & 0o077) !== 0) {
+      chmodSync(dir, dirMode & 0o700);
+    }
+  }
   const base = path.basename(filePath);
   const tempPath = path.join(
     dir,
     `.${base}.tmp-${String(process.pid)}-${randomBytes(4).toString("hex")}`,
   );
-  const body = `${JSON.stringify(value, null, 2)}\n`;
+  let fd: number | undefined;
   try {
-    writeFileSync(tempPath, body, { encoding: "utf8", mode: 0o600 });
+    fd = openSync(tempPath, "wx", 0o600);
+    writeFileSync(fd, body, "utf8");
     if (process.platform !== "win32") {
-      chmodSync(tempPath, 0o600);
+      fchmodSync(fd, 0o600);
     }
+    closeSync(fd);
+    fd = undefined;
+    assertRegularOrMissingTarget(filePath, label);
     renameSync(tempPath, filePath);
   } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
     rmSync(tempPath, { force: true });
     throw error;
   }
+}
+
+/**
+ * Atomically writes a JSON file with `0o600` permissions via `writeTextFile0600Atomic`.
+ */
+export function writeJsonFile0600Atomic(
+  filePath: string,
+  value: unknown,
+  label = "JSON file",
+): void {
+  writeTextFile0600Atomic(
+    filePath,
+    `${JSON.stringify(value, null, 2)}\n`,
+    label,
+  );
 }
 
 /**
@@ -324,7 +568,12 @@ export function readNodeIdentityAnchor(
     return { kind: "missing", anchorPath };
   }
   if (result.kind === "corrupt") {
-    return { kind: "corrupt", anchorPath, error: result.error };
+    return {
+      kind: "corrupt",
+      anchorPath,
+      error: result.error,
+      corruptReason: result.corruptReason,
+    };
   }
   return {
     kind: "ok",
@@ -361,7 +610,7 @@ export function ensureNodeIdentityAnchor(
     nodeId,
     initializedAt: new Date().toISOString(),
   });
-  writeJsonFile0600Atomic(existing.anchorPath, initial);
+  writeJsonFile0600Atomic(existing.anchorPath, initial, "node identity anchor");
   return readNodeIdentityAnchor(stateDirRealpath);
 }
 
@@ -392,7 +641,12 @@ export function readNodeConfig(
     return { kind: "missing", configPath };
   }
   if (result.kind === "corrupt") {
-    return { kind: "corrupt", configPath, error: result.error };
+    return {
+      kind: "corrupt",
+      configPath,
+      error: result.error,
+      corruptReason: result.corruptReason,
+    };
   }
   if (
     options?.expectedNodeId !== undefined &&
@@ -402,6 +656,7 @@ export function readNodeConfig(
     return {
       kind: "corrupt",
       configPath,
+      corruptReason: "node_id_conflict",
       error: formatNodeConfigIdentityConflictError({
         configPath,
         configuredNodeId: result.value.nodeId,
@@ -428,7 +683,7 @@ export function writeNodeConfigAtomic(
 ): { readonly configPath: string; readonly digest: string } {
   const configPath = path.join(stateDirRealpath, "config.json");
   const validated = persistedNodeConfigSchema.parse(config);
-  writeJsonFile0600Atomic(configPath, validated);
+  writeJsonFile0600Atomic(configPath, validated, "node config");
   return {
     configPath,
     digest: computePersistedConfigDigest(validated),
@@ -479,7 +734,7 @@ export function ensurePersistedNodeId(
 export function summarizeDaemonConfig(options: {
   readonly stateDirRealpath: string;
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly loadedDigest?: string;
+  readonly loadedDigest?: string | null;
   readonly expectedNodeId?: string;
 }): DaemonConfigSummary {
   const disk = readNodeConfig(
@@ -511,7 +766,9 @@ export function summarizeDaemonConfig(options: {
     options.loadedDigest !== undefined &&
     (disk.kind === "ok"
       ? disk.digest !== options.loadedDigest
-      : disk.kind === "corrupt");
+      : disk.kind === "corrupt"
+        ? true
+        : options.loadedDigest !== null);
 
   return {
     configPath: disk.configPath,

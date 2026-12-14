@@ -27,13 +27,16 @@ import {
   isStarClientError,
   StarClientError,
   type MilestoneStreamFrame,
+  type NodeSetupResult,
   type StarClientErrorCategory,
 } from "../client/index.ts";
 import { ensureDaemonClient, type DaemonClient } from "../rpc/ensure-daemon.ts";
+import { parseIngestTokenFromStdin } from "../shared/node-config.ts";
 
 export type StarCliDependencies = {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly stdin?: string | AsyncIterable<string | Uint8Array>;
   readonly signal?: AbortSignal;
   readonly settleSignal?: AbortSignal;
   readonly waitTimeoutMs?: number;
@@ -870,6 +873,224 @@ export async function executeDaemonStartCommand(
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     ),
   );
+}
+
+const MAX_STDIN_TOKEN_BYTES = 16 * 1024;
+
+function invokeOptionalControl(target: object, method: string): void {
+  const fn: unknown = Reflect.get(target, method);
+  if (typeof fn === "function") {
+    Reflect.apply(fn, target, []);
+  }
+}
+
+function stopStdinStream(
+  stdin: AsyncIterable<string | Uint8Array>,
+  iterator: AsyncIterator<string | Uint8Array>,
+): void {
+  invokeOptionalControl(stdin, "pause");
+  invokeOptionalControl(stdin, "destroy");
+  invokeOptionalControl(stdin, "unref");
+  void iterator.return?.().catch(() => {});
+}
+
+export async function readTokenFromStdin(
+  stdin: string | AsyncIterable<string | Uint8Array> | undefined,
+  signal?: AbortSignal,
+): Promise<
+  | { readonly ok: true; readonly token: string }
+  | {
+      readonly ok: false;
+      readonly category?: "invalid_argument" | "aborted";
+      readonly code: "INVALID_INGEST_TOKEN" | "OPERATION_ABORTED";
+      readonly message: string;
+    }
+> {
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      category: "aborted",
+      code: "OPERATION_ABORTED",
+      message: "Reading ingest token from stdin was aborted.",
+    };
+  }
+  if (stdin === undefined) {
+    return {
+      ok: false,
+      category: "invalid_argument",
+      code: "INVALID_INGEST_TOKEN",
+      message: "No stdin stream available to read ingest token.",
+    };
+  }
+  if (typeof stdin === "string") {
+    if (Buffer.byteLength(stdin, "utf8") > MAX_STDIN_TOKEN_BYTES) {
+      return {
+        ok: false,
+        category: "invalid_argument",
+        code: "INVALID_INGEST_TOKEN",
+        message: "Ingest token read from stdin exceeds maximum length.",
+      };
+    }
+    return parseIngestTokenFromStdin(stdin);
+  }
+  if (
+    "isTTY" in stdin &&
+    (stdin as { readonly isTTY?: unknown }).isTTY === true
+  ) {
+    return {
+      ok: false,
+      category: "invalid_argument",
+      code: "INVALID_INGEST_TOKEN",
+      message:
+        "Ingest token must be piped via stdin when --token-stdin is specified; interactive prompting is not supported.",
+    };
+  }
+
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let raw = "";
+  const iterator = stdin[Symbol.asyncIterator]();
+  const nextOrAbort = async (): Promise<
+    | { readonly aborted: true }
+    | {
+        readonly aborted: false;
+        readonly result: IteratorResult<string | Uint8Array>;
+      }
+  > => {
+    if (signal === undefined) {
+      return { aborted: false, result: await iterator.next() };
+    }
+    if (signal.aborted) {
+      return { aborted: true };
+    }
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<{ readonly aborted: true }>((resolve) => {
+      onAbort = () => resolve({ aborted: true });
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const nextPromise = iterator.next().then(
+      (result) => ({ aborted: false as const, result }),
+      (error: unknown) => {
+        if (signal.aborted) {
+          return { aborted: true as const };
+        }
+        throw error;
+      },
+    );
+    try {
+      return await Promise.race([nextPromise, abortPromise]);
+    } finally {
+      if (onAbort !== undefined) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+  };
+
+  while (true) {
+    const step = await nextOrAbort();
+    if (step.aborted) {
+      stopStdinStream(stdin, iterator);
+      return {
+        ok: false,
+        category: "aborted",
+        code: "OPERATION_ABORTED",
+        message: "Reading ingest token from stdin was aborted.",
+      };
+    }
+    if (step.result.done) {
+      break;
+    }
+    const chunk = step.result.value;
+    if (typeof chunk === "string") {
+      totalBytes += Buffer.byteLength(chunk, "utf8");
+      if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+        stopStdinStream(stdin, iterator);
+        return {
+          ok: false,
+          category: "invalid_argument",
+          code: "INVALID_INGEST_TOKEN",
+          message: "Ingest token read from stdin exceeds maximum length.",
+        };
+      }
+      raw += chunk;
+    } else {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+        stopStdinStream(stdin, iterator);
+        return {
+          ok: false,
+          category: "invalid_argument",
+          code: "INVALID_INGEST_TOKEN",
+          message: "Ingest token read from stdin exceeds maximum length.",
+        };
+      }
+      raw += decoder.decode(chunk, { stream: true });
+    }
+  }
+  raw += decoder.decode();
+  return parseIngestTokenFromStdin(raw);
+}
+
+export type SetupCommandResult =
+  | { readonly kind: "ok"; readonly result: NodeSetupResult }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+      readonly details?: Readonly<Record<string, unknown>>;
+    };
+
+export async function executeSetupCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly nodeName?: string | undefined;
+    readonly hubUrl?: string | undefined;
+    readonly tokenStdin: boolean;
+    readonly noHub: boolean;
+    readonly authOnly: boolean;
+    readonly apply: boolean;
+  },
+): Promise<SetupCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    let ingestToken: string | undefined;
+    if (input.tokenStdin) {
+      const tokenRes = await readTokenFromStdin(deps.stdin, deps.signal);
+      if (!tokenRes.ok) {
+        return {
+          kind: "failure",
+          category: tokenRes.category ?? "invalid_argument",
+          code: tokenRes.code,
+          message: tokenRes.message,
+        };
+      }
+      ingestToken = tokenRes.token;
+    }
+    const result = await client.configureNode(
+      {
+        ...(input.nodeName !== undefined ? { nodeName: input.nodeName } : {}),
+        ...(input.hubUrl !== undefined ? { hubUrl: input.hubUrl } : {}),
+        ...(ingestToken !== undefined ? { ingestToken } : {}),
+        noHub: input.noHub,
+        authOnly: input.authOnly,
+        applyOnly: input.apply,
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "ok", result };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    throw error;
+  }
 }
 
 export type TranscriptCommandResult =

@@ -131,6 +131,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           "quota",
           "doctor",
           "daemon",
+          "setup",
         ] as const;
         for (const cmd of subcommands) {
           assert.ok(rootHelp.stdout.includes(cmd), `Missing ${cmd} in --help`);
@@ -695,6 +696,8 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
                 ],
                 ["send", sessionId, "-p", "nested"],
                 ["close", sessionId],
+                ["setup", "--help"],
+                ["setup", "--no-hub"],
               ];
 
               for (const args of blockedInvocations) {

@@ -583,6 +583,11 @@ export class OutboxSyncer {
     this.#stopController.signal.addEventListener("abort", onStop, {
       once: true,
     });
+    if (this.#stopController.signal.aborted) {
+      clearTimeout(timer);
+      this.#stopController.signal.removeEventListener("abort", onStop);
+      return { kind: "stopped" };
+    }
 
     try {
       const response = await client.api.v1.ingest.batch.$post(

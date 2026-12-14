@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,9 +22,11 @@ import {
   ensureNodeIdentityAnchor,
   ensurePersistedNodeId,
   generateDefaultNodeId,
+  parseIngestTokenFromStdin,
   readNodeConfig,
   readNodeIdentityAnchor,
   validateNodeNameEnv,
+  writeNodeConfigAtomic,
 } from "../../src/shared/node-config.ts";
 import {
   canonicalizePath,
@@ -1554,6 +1560,139 @@ void describe("IPC endpoint and SQLite storage", () => {
       );
 
       storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("validates stdin ingest tokens without echoing secrets and tightens state dir/config permissions on save", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-token-cfg-"));
+    try {
+      assert.deepStrictEqual(parseIngestTokenFromStdin("tok_secret_1\n"), {
+        ok: true,
+        token: "tok_secret_1",
+      });
+      assert.deepStrictEqual(parseIngestTokenFromStdin("tok_secret_2\r\n"), {
+        ok: true,
+        token: "tok_secret_2",
+      });
+      assert.deepStrictEqual(parseIngestTokenFromStdin("tok_secret_3"), {
+        ok: true,
+        token: "tok_secret_3",
+      });
+
+      const invalidCases = [
+        { input: "", secret: "" },
+        { input: "\n", secret: "" },
+        { input: "\r\n", secret: "" },
+        { input: "   \n", secret: "" },
+        { input: "secret_multi\n\n", secret: "secret_multi" },
+        { input: "secret_a\nsecret_b\n", secret: "secret_a" },
+        { input: "secret_with space", secret: "secret_with" },
+        { input: "secret_with\ttab", secret: "secret_with" },
+        { input: "secret_with\x00nul", secret: "secret_with" },
+        { input: "secret_with\rcr", secret: "secret_with" },
+      ];
+      for (const tc of invalidCases) {
+        const res = parseIngestTokenFromStdin(tc.input);
+        assert.equal(
+          res.ok,
+          false,
+          `Expected failure for stdin token case: ${JSON.stringify(tc.input)}`,
+        );
+        if (!res.ok) {
+          assert.equal(res.code, "INVALID_INGEST_TOKEN");
+          if (tc.secret.length > 0) {
+            assert.equal(
+              res.message.includes(tc.secret),
+              false,
+              `Token error message leaked secret fragment: ${res.message}`,
+            );
+          }
+        }
+      }
+
+      // Broad existing stateDir permissions (0o755) must be tightened to 0o700,
+      // and config.json written atomically with 0o600 permissions.
+      const stateDir = path.join(dir, "state");
+      mkdirSync(stateDir, { mode: 0o755 });
+      chmodSync(stateDir, 0o755);
+      const saved = writeNodeConfigAtomic(stateDir, {
+        schemaVersion: 1,
+        defaultHubUrl: "http://127.0.0.1:4310",
+        hubs: {
+          "http://127.0.0.1:4310": {
+            ingestToken: "tok_secret_1",
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+      assert.equal(statSync(stateDir).mode & 0o077, 0);
+      assert.equal(statSync(saved.configPath).mode & 0o777, 0o600);
+
+      // Symlinked or non-regular config.json and node-identity.json must fail reads as corrupt
+      // (even when dangling) and refuse writes without modifying symlink targets.
+      const symDir = mkdtempSync(path.join(dir, "sym-"));
+      const extConfig = path.join(dir, "ext-config.json");
+      const extBody = JSON.stringify({
+        schemaVersion: 1,
+        defaultHubUrl: null,
+        hubs: {},
+        updatedAt: new Date().toISOString(),
+      });
+      writeFileSync(extConfig, extBody, "utf8");
+      const cfgLink = path.join(symDir, "config.json");
+      symlinkSync(extConfig, cfgLink);
+      assert.equal(readNodeConfig(symDir).kind, "corrupt");
+      assert.throws(() =>
+        writeNodeConfigAtomic(symDir, {
+          schemaVersion: 1,
+          defaultHubUrl: null,
+          hubs: {},
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+      assert.equal(lstatSync(cfgLink).isSymbolicLink(), true);
+      assert.equal(readFileSync(extConfig, "utf8"), extBody);
+
+      unlinkSync(cfgLink);
+      const danglingCfgTarget = path.join(dir, "dangling-cfg.json");
+      symlinkSync(danglingCfgTarget, cfgLink);
+      assert.equal(readNodeConfig(symDir).kind, "corrupt");
+      assert.throws(() =>
+        writeNodeConfigAtomic(symDir, {
+          schemaVersion: 1,
+          defaultHubUrl: null,
+          hubs: {},
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+      assert.equal(existsSync(danglingCfgTarget), false);
+
+      const anchorLink = path.join(symDir, "node-identity.json");
+      symlinkSync(path.join(dir, "dangling-anchor.json"), anchorLink);
+      assert.equal(readNodeIdentityAnchor(symDir).kind, "corrupt");
+      assert.equal(
+        ensureNodeIdentityAnchor(symDir, "node-sym").kind,
+        "corrupt",
+      );
+      assert.equal(existsSync(path.join(dir, "dangling-anchor.json")), false);
+
+      // Read-only owner directory (0o500) must not have write permissions restored by writeNodeConfigAtomic.
+      if (process.getuid?.() !== 0) {
+        const roDir = mkdtempSync(path.join(dir, "ro-"));
+        chmodSync(roDir, 0o500);
+        assert.throws(() =>
+          writeNodeConfigAtomic(roDir, {
+            schemaVersion: 1,
+            defaultHubUrl: null,
+            hubs: {},
+            updatedAt: new Date().toISOString(),
+          }),
+        );
+        assert.equal(statSync(roDir).mode & 0o777, 0o500);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

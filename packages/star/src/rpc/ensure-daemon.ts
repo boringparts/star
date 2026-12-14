@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
+  existsSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -14,9 +15,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  configApplyResponseSchema,
   daemonHealthResponseSchema,
   daemonStatusResultSchema,
   LOCAL_IPC_PROTOCOL_VERSION,
+  type ConfigApplyRequest,
+  type ConfigApplyResponse,
   type DaemonHealthResponse,
   type DaemonOwnerRecord,
   type DaemonStatusResult,
@@ -46,6 +50,7 @@ export type DaemonClient = ReturnType<typeof hc<DaemonApi>>;
 
 export type DaemonRpcErrorCategory =
   | "invalid_argument"
+  | "config_conflict"
   | "node_conflict"
   | "transport_failed"
   | "state_conflict"
@@ -870,6 +875,59 @@ function resolveStoppedNodeIdentityOrThrow(options: {
 }
 
 /**
+ * Passively inspects whether the target state directory has already initialized a
+ * durable node identity (`node-identity.json` or existing SQLite database), without
+ * creating directories or opening SQLite.
+ */
+export function inspectNodeInitialization(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+}): {
+  readonly paths: StarPaths;
+  readonly initialized: boolean;
+  readonly initializedNodeId: string | undefined;
+} {
+  const { paths } = validateAndResolvePaths(options);
+  const anchor = readNodeIdentityAnchor(paths.stateDirRealpath);
+  if (anchor.kind === "corrupt") {
+    const recommendedAction = `Inspect or repair '${anchor.anchorPath}' before continuing.`;
+    throw new DaemonRpcError({
+      category: "node_conflict",
+      code: "NODE_IDENTITY_CONFLICT",
+      message: `${anchor.error} ${recommendedAction}`,
+      details: {
+        status: "node_conflict",
+        stateDirRealpath: paths.stateDirRealpath,
+        ipcEndpoint: paths.ipcEndpoint,
+        recommendedAction,
+      },
+      retryable: false,
+    });
+  }
+  if (anchor.kind === "ok") {
+    return {
+      paths,
+      initialized: true,
+      initializedNodeId: anchor.identity.nodeId,
+    };
+  }
+  if (existsSync(paths.dbPath)) {
+    const diskConfig = readNodeConfig(paths.stateDirRealpath);
+    return {
+      paths,
+      initialized: true,
+      initializedNodeId:
+        diskConfig.kind === "ok" ? diskConfig.config.nodeId : undefined,
+    };
+  }
+  return {
+    paths,
+    initialized: false,
+    initializedNodeId: undefined,
+  };
+}
+
+/**
  * Passively inspects local daemon status, identity, and effective configuration
  * with zero filesystem writes, no daemon spawning, no SQLite initialization, and
  * no harness probing.
@@ -1548,4 +1606,137 @@ export async function fetchConnectedDaemonStatus(options: {
     signal: options.signal,
     alreadyRunning: options.connection.alreadyRunning,
   });
+}
+
+/**
+ * Hot-applies the on-disk `${stateDirRealpath}/config.json` to an already
+ * running daemon over `POST /v1/config/apply` without spawning a daemon.
+ */
+export async function applyRunningDaemonConfig(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+  readonly status?: DaemonStatusResult;
+  readonly request?: ConfigApplyRequest;
+  readonly probeTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<
+  | { readonly applied: true; readonly response: ConfigApplyResponse }
+  | {
+      readonly applied: false;
+      readonly reason: "not_running";
+      readonly status: DaemonStatusResult;
+    }
+> {
+  if (options.signal?.aborted) {
+    throw toAbortError(options.signal.reason);
+  }
+  const status = options.status ?? (await probeDaemonStatus(options));
+  if (!status.running) {
+    return { applied: false, reason: "not_running", status };
+  }
+
+  const timeoutMs = options.probeTimeoutMs ?? 5000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onParentAbort = () => controller.abort(options.signal?.reason);
+  options.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  try {
+    const ipcFetch = createIpcFetch(status.ipcEndpoint);
+    const client = hc<DaemonApi>("http://star.local", { fetch: ipcFetch });
+    const res = await client.v1.config.apply
+      .$post(
+        { json: options.request ?? {} },
+        { init: { signal: controller.signal } },
+      )
+      .catch((error: unknown) => {
+        if (options.signal?.aborted) {
+          throw toAbortError(options.signal.reason);
+        }
+        const timedOut =
+          controller.signal.aborted ||
+          (error instanceof Error && error.name === "AbortError");
+        if (timedOut) {
+          throw new DaemonRpcError({
+            category: "transport_failed",
+            code: "DAEMON_UNRESPONSIVE",
+            message: `Timed out waiting for daemon config apply at '${status.ipcEndpoint}'.`,
+            details: { ipcEndpoint: status.ipcEndpoint, timedOut: true },
+            cause: error,
+            retryable: true,
+          });
+        }
+        throw new DaemonRpcError({
+          category: "transport_failed",
+          code: "DAEMON_TRANSPORT_FAILED",
+          message: `Failed sending config apply to daemon at '${status.ipcEndpoint}': ${error instanceof Error ? error.message : String(error)}`,
+          details: { ipcEndpoint: status.ipcEndpoint },
+          cause: error,
+          retryable: true,
+        });
+      });
+
+    const rawText = await res.text();
+    let parsedJson: unknown;
+    if (rawText.length > 0) {
+      try {
+        parsedJson = JSON.parse(rawText);
+      } catch {
+        parsedJson = undefined;
+      }
+    }
+
+    if (!res.ok) {
+      const errorObj =
+        typeof parsedJson === "object" && parsedJson !== null
+          ? (parsedJson as {
+              readonly code?: unknown;
+              readonly message?: unknown;
+            })
+          : undefined;
+      const code =
+        typeof errorObj?.code === "string" ? errorObj.code : undefined;
+      const message =
+        typeof errorObj?.message === "string"
+          ? errorObj.message
+          : `Daemon rejected POST /v1/config/apply with HTTP ${String(res.status)}.`;
+
+      if (
+        res.status === 409 &&
+        (code === "NODE_CONFIG_CORRUPT" || code === "NODE_CONFIG_MISSING")
+      ) {
+        throw new DaemonRpcError({
+          category: "config_conflict",
+          code,
+          message,
+          details: { status: res.status },
+          retryable: false,
+        });
+      }
+      const statusCode: number = res.status;
+      throw new DaemonRpcError({
+        category: statusCode === 400 ? "invalid_argument" : "state_conflict",
+        code: code ?? "CONFIG_APPLY_FAILED",
+        message,
+        details: { status: res.status },
+        retryable: false,
+      });
+    }
+
+    const parsed = configApplyResponseSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      throw new DaemonRpcError({
+        category: "invalid_response",
+        code: "INVALID_DAEMON_RESPONSE",
+        message: "Daemon returned a malformed /v1/config/apply payload.",
+        details: { status: res.status },
+        retryable: false,
+      });
+    }
+
+    return { applied: true, response: parsed.data };
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onParentAbort);
+  }
 }
