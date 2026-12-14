@@ -13,6 +13,7 @@ import {
   type CreateSessionRequest,
   type CreateSessionResponse,
   type DaemonDiagnostics,
+  type DaemonErrorBody,
   type DaemonStatusResult,
   type DoctorResponse,
   type ExecutionTarget,
@@ -3894,29 +3895,209 @@ export class DaemonCoordinator {
     };
   }
 
+  getSessionTranscriptChecked(
+    sessionId: string,
+    turnId?: string,
+  ):
+    | { readonly ok: true; readonly body: SessionTranscriptResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 404 | 409;
+          readonly body: DaemonErrorBody;
+        };
+      } {
+    if (this.#storage.getSession(sessionId) === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
+    }
+    if (turnId !== undefined) {
+      const turn = this.#storage.getTurn(turnId);
+      if (turn === undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 404,
+            body: {
+              code: "TURN_NOT_FOUND",
+              message: `Turn '${turnId}' not found.`,
+            },
+          },
+        };
+      }
+      if (turn.sessionId !== sessionId) {
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "TURN_SESSION_MISMATCH",
+              message: `Turn '${turnId}' belongs to session '${turn.sessionId}', not '${sessionId}'.`,
+              existingSessionId: turn.sessionId,
+              existingTurnId: turnId,
+            },
+          },
+        };
+      }
+    }
+    const result = this.#storage.getSessionTranscript(sessionId, turnId);
+    return {
+      ok: true,
+      body: {
+        sessionId,
+        ...(turnId !== undefined ? { turnId } : {}),
+        items: [...result.items],
+        uniqueBlobCount: result.uniqueBlobCount,
+        totalBlobBytes: result.totalBlobBytes,
+        toolCalls: [...result.toolCalls],
+      },
+    };
+  }
+
   getSessionTranscript(
     sessionId: string,
     turnId?: string,
   ): SessionTranscriptResponse | undefined {
-    if (this.#storage.getSession(sessionId) === undefined) {
-      return undefined;
+    const outcome = this.getSessionTranscriptChecked(sessionId, turnId);
+    return outcome.ok ? outcome.body : undefined;
+  }
+
+  getTranscriptRecordChecked(
+    entryId: string,
+    sessionId?: string,
+  ):
+    | { readonly ok: true; readonly body: TranscriptRecord }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 404 | 409;
+          readonly body: DaemonErrorBody;
+        };
+      } {
+    if (
+      sessionId !== undefined &&
+      this.#storage.getSession(sessionId) === undefined
+    ) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
     }
-    const result = this.#storage.getSessionTranscript(sessionId, turnId);
-    return {
-      sessionId,
-      items: [...result.items],
-      uniqueBlobCount: result.uniqueBlobCount,
-      totalBlobBytes: result.totalBlobBytes,
-      toolCalls: [...result.toolCalls],
-    };
+    const record = this.#storage.getTranscriptRecord(entryId);
+    if (record === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TRANSCRIPT_ENTRY_NOT_FOUND",
+            message: `Transcript entry '${entryId}' not found.`,
+          },
+        },
+      };
+    }
+    if (sessionId !== undefined && record.sessionId !== sessionId) {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          body: {
+            code: "ENTRY_SESSION_MISMATCH",
+            message: `Transcript entry '${entryId}' belongs to session '${record.sessionId}', not '${sessionId}'.`,
+            existingSessionId: record.sessionId,
+          },
+        },
+      };
+    }
+    return { ok: true, body: record };
   }
 
   getTranscriptRecord(entryId: string): TranscriptRecord | undefined {
     return this.#storage.getTranscriptRecord(entryId);
   }
 
+  getAttachmentContentChecked(
+    attachmentId: string,
+    sessionId?: string,
+  ):
+    | {
+        readonly ok: true;
+        readonly found: {
+          readonly sessionId: string;
+          readonly turnId?: string;
+          readonly attachment: TranscriptAttachmentRef;
+          readonly bytes?: Uint8Array;
+        };
+      }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 404 | 409;
+          readonly body: DaemonErrorBody;
+        };
+      } {
+    if (
+      sessionId !== undefined &&
+      this.#storage.getSession(sessionId) === undefined
+    ) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
+    }
+    const found = this.#storage.getAttachmentContent(attachmentId);
+    if (found === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "ATTACHMENT_NOT_FOUND",
+            message: `Attachment '${attachmentId}' not found.`,
+          },
+        },
+      };
+    }
+    if (sessionId !== undefined && found.sessionId !== sessionId) {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          body: {
+            code: "ATTACHMENT_SESSION_MISMATCH",
+            message: `Attachment '${attachmentId}' belongs to session '${found.sessionId}', not '${sessionId}'.`,
+            existingSessionId: found.sessionId,
+          },
+        },
+      };
+    }
+    return { ok: true, found };
+  }
+
   getAttachmentContent(attachmentId: string):
     | {
+        readonly sessionId: string;
+        readonly turnId?: string;
         readonly attachment: TranscriptAttachmentRef;
         readonly bytes?: Uint8Array;
       }
@@ -3928,9 +4109,17 @@ export class DaemonCoordinator {
     if (this.#storage.getSession(sessionId) === undefined) {
       return undefined;
     }
+    const items = [...this.#storage.getSessionUsageLedger(sessionId)];
+    const snapshotIds = items
+      .map((entry) => entry.quotaSnapshotId)
+      .filter((id): id is string => id !== undefined);
+    const quotaSnapshots = [
+      ...this.#storage.getQuotaSnapshotsByIds(snapshotIds),
+    ];
     return {
       sessionId,
-      items: [...this.#storage.getSessionUsageLedger(sessionId)],
+      items,
+      quotaSnapshots,
     };
   }
 

@@ -202,6 +202,12 @@ export const toolCallSchema = z.object({
 });
 export type ToolCall = z.output<typeof toolCallSchema>;
 
+export const transcriptToolCallSchema = z.object({
+  ...toolCallSchema.shape,
+  childToolCallIds: z.array(toolCallIdSchema).default([]),
+});
+export type TranscriptToolCall = z.output<typeof transcriptToolCallSchema>;
+
 export type TranscriptDeltaCandidate = {
   readonly entryId: string;
   readonly sequence: number;

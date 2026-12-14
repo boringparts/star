@@ -461,7 +461,13 @@ export class OutboxSyncer {
 
       const hadTelemetryInBatch = pendingTelemetry !== undefined;
       const outcome = await this.#postBatch(targetHubUrl, batch, auth.token);
+      if (outcome.kind === "stopped") {
+        return;
+      }
       if (outcome.kind === "transient_error") {
+        if (this.#stopped || this.#stopController.signal.aborted) {
+          return;
+        }
         this.#recordFailure(
           targetHubUrl,
           outcome.message,
@@ -541,6 +547,7 @@ export class OutboxSyncer {
     ingestToken: string,
   ): Promise<
     | { readonly kind: "ok"; readonly ack: HubIngestBatchAck }
+    | { readonly kind: "stopped" }
     | {
         readonly kind: "conflict";
         readonly message: string;
@@ -634,6 +641,9 @@ export class OutboxSyncer {
       }
       return { kind: "ok", ack: ackParsed.data };
     } catch (error) {
+      if (this.#stopped || this.#stopController.signal.aborted) {
+        return { kind: "stopped" };
+      }
       return {
         kind: "transient_error",
         authRejected: false,

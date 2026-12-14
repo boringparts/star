@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import {
   attachmentIdParamSchema,
   closeRequestSchema,
@@ -14,6 +16,7 @@ import {
   quotaQuerySchema,
   sendTurnRequestSchema,
   sessionIdParamSchema,
+  sessionIdSchema,
   sessionListQuerySchema,
   sessionTranscriptQuerySchema,
   turnIdParamSchema,
@@ -27,6 +30,24 @@ import { streamSSE } from "hono/streaming";
 
 import type { DaemonCoordinator } from "./coordinator.ts";
 import { zValidator } from "./z-validator.ts";
+
+function createAttachmentByteStream(
+  bytes: Uint8Array,
+): ReadableStream<Uint8Array<ArrayBuffer>> {
+  const chunkSize = 64 * 1024;
+  let offset = 0;
+  return new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      if (offset >= bytes.byteLength) {
+        controller.close();
+        return;
+      }
+      const end = Math.min(offset + chunkSize, bytes.byteLength);
+      controller.enqueue(Uint8Array.from(bytes.subarray(offset, end)));
+      offset = end;
+    },
+  });
+}
 
 function buildMilestonesQueryOptions(
   turnId: string | undefined,
@@ -713,17 +734,16 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       (c) => {
         const { sessionId } = c.req.valid("param");
         const { turnId } = c.req.valid("query");
-        const result = coordinator.getSessionTranscript(sessionId, turnId);
-        if (result === undefined) {
-          return c.json(
-            {
-              code: "SESSION_NOT_FOUND",
-              message: `Session '${sessionId}' not found.`,
-            },
-            404,
-          );
+        const outcome = coordinator.getSessionTranscriptChecked(
+          sessionId,
+          turnId,
+        );
+        if (!outcome.ok) {
+          return outcome.error.status === 404
+            ? c.json(outcome.error.body, 404)
+            : c.json(outcome.error.body, 409);
         }
-        return c.json(result, 200);
+        return c.json(outcome.body, 200);
       },
     )
     .get(
@@ -731,17 +751,36 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       zValidator("param", entryIdParamSchema),
       (c) => {
         const { entryId } = c.req.valid("param");
-        const record = coordinator.getTranscriptRecord(entryId);
-        if (record === undefined) {
-          return c.json(
-            {
-              code: "TRANSCRIPT_ENTRY_NOT_FOUND",
-              message: `Transcript entry '${entryId}' not found.`,
-            },
-            404,
-          );
+        const rawSessionId =
+          c.req.query("sessionId") ?? c.req.header("x-star-session-id");
+        let requestedSessionId: string | undefined;
+        if (rawSessionId !== undefined) {
+          const parsedSession = sessionIdSchema.safeParse(rawSessionId);
+          if (!parsedSession.success) {
+            return c.json(
+              {
+                code: "VALIDATION_ERROR" as const,
+                message: "Invalid sessionId parameter.",
+                issues: parsedSession.error.issues.map((issue) => ({
+                  path: ["sessionId"],
+                  message: issue.message,
+                })),
+              },
+              400,
+            );
+          }
+          requestedSessionId = parsedSession.data;
         }
-        return c.json(record, 200);
+        const outcome = coordinator.getTranscriptRecordChecked(
+          entryId,
+          requestedSessionId,
+        );
+        if (!outcome.ok) {
+          return outcome.error.status === 404
+            ? c.json(outcome.error.body, 404)
+            : c.json(outcome.error.body, 409);
+        }
+        return c.json(outcome.body, 200);
       },
     )
     .get(
@@ -749,41 +788,85 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       zValidator("param", attachmentIdParamSchema),
       (c) => {
         const { attachmentId } = c.req.valid("param");
-        const found = coordinator.getAttachmentContent(attachmentId);
-        if (found === undefined) {
-          return c.json(
-            {
-              code: "ATTACHMENT_NOT_FOUND",
-              message: `Attachment '${attachmentId}' not found.`,
-            },
-            404,
-          );
+        const rawSessionId =
+          c.req.query("sessionId") ?? c.req.header("x-star-session-id");
+        let requestedSessionId: string | undefined;
+        if (rawSessionId !== undefined) {
+          const parsedSession = sessionIdSchema.safeParse(rawSessionId);
+          if (!parsedSession.success) {
+            return c.json(
+              {
+                code: "VALIDATION_ERROR" as const,
+                message: "Invalid sessionId parameter.",
+                issues: parsedSession.error.issues.map((issue) => ({
+                  path: ["sessionId"],
+                  message: issue.message,
+                })),
+              },
+              400,
+            );
+          }
+          requestedSessionId = parsedSession.data;
         }
-        if (
-          found.attachment.delivery === "external_reference" ||
-          found.bytes === undefined
-        ) {
+        const outcome = coordinator.getAttachmentContentChecked(
+          attachmentId,
+          requestedSessionId,
+        );
+        if (!outcome.ok) {
+          return outcome.error.status === 404
+            ? c.json(outcome.error.body, 404)
+            : c.json(outcome.error.body, 409);
+        }
+        const { found } = outcome;
+        if (found.attachment.delivery === "external_reference") {
+          const targetDesc =
+            found.attachment.externalUri !== undefined
+              ? ` (${found.attachment.externalUri})`
+              : "";
           return c.json(
             {
               code: "EXTERNAL_REFERENCE_ONLY",
-              message:
-                "Attachment is recorded as an external reference without inline bytes.",
+              reason: "external_reference_no_local_bytes",
+              message: `Attachment '${attachmentId}' is recorded as an external reference${targetDesc} without locally retained bytes and was not fetched.`,
+              attachment: found.attachment,
+              sessionId: found.sessionId,
+              ...(found.turnId !== undefined ? { turnId: found.turnId } : {}),
             },
             422,
           );
         }
-        const headers = new Headers();
-        headers.set(
-          "content-type",
-          found.attachment.mediaType ?? "application/octet-stream",
-        );
-        if (found.attachment.sha256 !== undefined) {
-          headers.set("x-content-sha256", found.attachment.sha256);
+        if (found.bytes === undefined) {
+          return c.json(
+            {
+              code: "ATTACHMENT_BYTES_MISSING",
+              reason: "inline_bytes_missing",
+              message: `Attachment '${attachmentId}' has inline metadata, but locally retained bytes are missing.`,
+              attachment: found.attachment,
+              sessionId: found.sessionId,
+              ...(found.turnId !== undefined ? { turnId: found.turnId } : {}),
+            },
+            422,
+          );
         }
-        return new Response(new Uint8Array(found.bytes), {
-          status: 200,
-          headers,
-        });
+        const sha256 =
+          found.attachment.sha256 ??
+          createHash("sha256").update(found.bytes).digest("hex");
+        const headers: Record<string, string> = {
+          "content-type":
+            found.attachment.mediaType ?? "application/octet-stream",
+          "content-length": String(found.bytes.byteLength),
+          "x-content-sha256": sha256,
+          "x-star-session-id": found.sessionId,
+        };
+        if (found.attachment.mediaType !== undefined) {
+          headers["x-attachment-media-type"] = found.attachment.mediaType;
+        }
+        if (found.attachment.originalName !== undefined) {
+          headers["x-attachment-original-name"] = encodeURIComponent(
+            found.attachment.originalName,
+          );
+        }
+        return c.body(createAttachmentByteStream(found.bytes), 200, headers);
       },
     )
     .get(
