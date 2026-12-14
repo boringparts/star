@@ -1700,6 +1700,168 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
     },
   );
 
+  void it("rejects missing relativeExportPath and --strict gaps without clobbering existing exports or unrelated files", async (t) => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-export-strict-"));
+    let mode: "missing-path" | "with-gap" = "missing-path";
+    let attachmentFetched = false;
+
+    const server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (reqUrl.pathname === "/api/v1/export/jsonl") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/x-ndjson; charset=utf-8");
+        const baseRecord = {
+          entryId: "ent_test_1",
+          nodeId: "node_test_1",
+          sessionId: "sess_test_1",
+          turnId: "turn_test_1",
+          sequence: 1,
+          observedAt: "2026-04-01T00:00:01.000Z",
+          source: "harness",
+          harness: "codex",
+          byteLength: 10,
+          sessionLifecycle: "closed",
+          sessionSummaryStatus: "closed",
+          executionTarget: { harness: "codex", model: "gpt-5" },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "inherit",
+            requestedCwd: "/tmp",
+            effectiveCwd: "/tmp",
+            keepWorktree: false,
+            worktreeRetained: false,
+          },
+          turnSeq: 1,
+          turnStatus: "completed",
+          turnHasTranscriptGap: mode === "with-gap",
+        };
+        if (mode === "missing-path") {
+          res.end(
+            `${JSON.stringify({
+              ...baseRecord,
+              kind: "attachment",
+              role: "standalone",
+              completeness: "complete",
+              attachment: {
+                attachmentId: "att_no_path",
+                delivery: "inline_bytes",
+                byteLength: 3,
+                sha256: createHash("sha256").update("abc").digest("hex"),
+              },
+            })}\n`,
+          );
+          return;
+        }
+        res.end(
+          `${JSON.stringify({
+            ...baseRecord,
+            kind: "gap",
+            role: "gap",
+            completeness: "missing_gap",
+            contentText: "gap reason",
+          })}\n`,
+        );
+        return;
+      }
+      if (reqUrl.pathname === "/api/v1/attachments/att_no_path") {
+        attachmentFetched = true;
+        res.statusCode = 200;
+        res.setHeader("content-length", "3");
+        res.end("abc");
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    t.after(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(workDir, { recursive: true, force: true });
+    });
+    const addr = server.address() as { readonly port: number };
+    const baseUrl = `http://127.0.0.1:${String(addr.port)}`;
+
+    const outDir = path.join(workDir, "out");
+    mkdirSync(outDir, { recursive: true });
+    const existingTranscript = path.join(outDir, "transcript.jsonl");
+    const unrelatedFile = path.join(outDir, "keep-me.txt");
+    writeFileSync(existingTranscript, '{"preserved":true}\n', "utf8");
+    writeFileSync(unrelatedFile, "do-not-delete", "utf8");
+
+    mode = "missing-path";
+    const missingPathRun = testRuntime({
+      args: [
+        "export",
+        "--out",
+        outDir,
+        "--hub-url",
+        baseUrl,
+        "--token",
+        TEST_READ_TOKEN,
+      ],
+    });
+    assert.equal(await runCli(missingPathRun.runtime), 1);
+    const missingFailure = parseStructuredFailure(missingPathRun.stderr()).data;
+    assert.equal(missingFailure.code, "EXPORT_FAILED");
+    assert.match(missingFailure.message, /relativeExportPath/u);
+    assert.equal(attachmentFetched, false);
+    assert.equal(
+      readFileSync(existingTranscript, "utf8"),
+      '{"preserved":true}\n',
+    );
+    assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
+
+    mode = "with-gap";
+    const strictRun = testRuntime({
+      args: [
+        "export",
+        "--out",
+        outDir,
+        "--strict",
+        "--hub-url",
+        baseUrl,
+        "--token",
+        TEST_READ_TOKEN,
+      ],
+    });
+    assert.equal(await runCli(strictRun.runtime), 1);
+    assert.equal(
+      parseStructuredFailure(strictRun.stderr()).data.code,
+      "EXPORT_INCOMPLETE",
+    );
+    assert.equal(
+      readFileSync(existingTranscript, "utf8"),
+      '{"preserved":true}\n',
+    );
+    assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
+
+    const nonStrictRun = testRuntime({
+      args: [
+        "export",
+        "--out",
+        outDir,
+        "--hub-url",
+        baseUrl,
+        "--token",
+        TEST_READ_TOKEN,
+      ],
+    });
+    assert.equal(await runCli(nonStrictRun.runtime), 0);
+    const data = parseStructuredData<{
+      readonly recordsCount: number;
+      readonly gapsCount: number;
+    }>(nonStrictRun.stdout());
+    assert.equal(data.recordsCount, 1);
+    assert.equal(data.gapsCount, 1);
+    assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
+    assert.ok(
+      readFileSync(existingTranscript, "utf8").includes('"kind":"gap"'),
+    );
+  });
+
   void it(
     "displays diagnostics-only node harness health via CLI and verifies CLI pagination & out-of-order lost sessions across timezones",
     { timeout: 30_000 },

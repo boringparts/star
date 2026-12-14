@@ -15,6 +15,7 @@ import {
   type UsageLedgerEntry,
 } from "@star/protocol";
 
+import type { ExportSessionResult } from "../client/index.ts";
 import { toSafeTextLines, toSingleSafeLine } from "./text-helpers.ts";
 
 const KNOWN_TRANSCRIPT_KEYS = new Set<string>(
@@ -567,6 +568,18 @@ export function presentDoctorText(payload: DoctorResponse) {
         ? ` - ${toSingleSafeLine(h.message, h.message)}`
         : "";
     lines.push(`Harness ${h.harness}${ver}: ${h.status}${msg}`);
+  }
+  return text.lines(lines);
+}
+
+export function presentLocalExportText(payload: ExportSessionResult) {
+  const lines: [string, ...string[]] = [
+    `Export completed: session=${payload.sessionId} outDir=${toSingleSafeLine(payload.outDir, ".")}`,
+    `Transcript: ${toSingleSafeLine(payload.transcriptPath, "transcript.jsonl")} records=${String(payload.recordsCount)} gaps=${String(payload.gapsCount)} complete=${String(payload.complete)}`,
+    `Attachments: downloaded=${String(payload.inlineAttachmentsDownloaded)} externalReferences=${String(payload.externalReferencesCount)} totalBytes=${String(payload.totalAttachmentBytes)}`,
+  ];
+  for (const relPath of payload.attachmentPaths) {
+    lines.push(`  File: ${toSingleSafeLine(relPath, "-")}`);
   }
   return text.lines(lines);
 }

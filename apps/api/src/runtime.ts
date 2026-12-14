@@ -10,8 +10,8 @@ import {
   nodeIdParamSchema,
   sessionIdParamSchema,
   turnIdParamSchema,
-  type HubExportRecord,
 } from "@star/protocol";
+import { createNdjsonExportStream } from "@star/protocol/export-delivery";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -40,33 +40,6 @@ function createAttachmentByteStream(
       const end = Math.min(offset + chunkSize, bytes.byteLength);
       controller.enqueue(Uint8Array.from(bytes.subarray(offset, end)));
       offset = end;
-    },
-  });
-}
-
-function createNdjsonExportStream(
-  iterator: Generator<HubExportRecord, void, void>,
-): ReadableStream<Uint8Array<ArrayBuffer>> {
-  const encoder = new TextEncoder();
-  const linesPerChunk = 32;
-  return new ReadableStream<Uint8Array<ArrayBuffer>>({
-    pull(controller) {
-      const lines: string[] = [];
-      for (let i = 0; i < linesPerChunk; i += 1) {
-        const next = iterator.next();
-        if (next.done) {
-          if (lines.length > 0) {
-            controller.enqueue(Uint8Array.from(encoder.encode(lines.join(""))));
-          }
-          controller.close();
-          return;
-        }
-        lines.push(`${JSON.stringify(next.value)}\n`);
-      }
-      controller.enqueue(Uint8Array.from(encoder.encode(lines.join(""))));
-    },
-    cancel() {
-      iterator.return(undefined);
     },
   });
 }

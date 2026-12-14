@@ -7,10 +7,12 @@ export const protocolBuildManifest = {
   modules: [
     "catalog",
     "diagnostics",
+    "export",
     "identifiers",
     "index",
     "manifest",
     "milestone",
+    "node/export-delivery",
     "rpc-payloads",
     "session",
     "sha256",
@@ -19,6 +21,9 @@ export const protocolBuildManifest = {
     "usage",
     "workspace",
   ],
+  subpaths: {
+    "export-delivery": "node/export-delivery.js",
+  },
 } as const;
 
 export type ProtocolBuildManifest = typeof protocolBuildManifest;

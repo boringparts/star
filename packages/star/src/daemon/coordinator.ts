@@ -36,6 +36,7 @@ import {
   type MilestoneEvent,
   type ModelsResponse,
   type ObservedTarget,
+  type PortableExportRecord,
   type QuotaRefreshOutcome,
   type QuotaResponse,
   type QuotaSnapshot,
@@ -5337,6 +5338,60 @@ export class DaemonCoordinator {
       sessionId,
       items,
       quotaSnapshots,
+    };
+  }
+
+  /**
+   * Re-verifies any unknown turn ownership for `sessionId` and returns an
+   * iterator of locally stored portable export records.
+   */
+  async prepareSessionExport(sessionId: string): Promise<
+    | {
+        readonly ok: true;
+        readonly records: Generator<PortableExportRecord, void, void>;
+      }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 404;
+          readonly body: DaemonErrorBody;
+        };
+      }
+  > {
+    if (this.#storage.getSession(sessionId) === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
+    }
+
+    const unknownTurn =
+      this.#storage.getUnknownTurnOwnershipForSession(sessionId);
+    if (unknownTurn !== undefined) {
+      await this.reverifyUnknownTurns([unknownTurn.turnId]);
+      if (this.#storage.getSession(sessionId) === undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 404,
+            body: {
+              code: "SESSION_NOT_FOUND",
+              message: `Session '${sessionId}' not found.`,
+            },
+          },
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      records: this.#storage.iterateSessionExportRecords(sessionId),
     };
   }
 

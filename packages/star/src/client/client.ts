@@ -37,6 +37,13 @@ import {
   waitResponseSchema,
   workspaceModeSchema,
 } from "@star/protocol";
+import {
+  deliverExportBundleToDirectory,
+  deliverSingleAttachmentToFile,
+  ExportDeliveryError,
+  validateAttachmentOutputPath,
+  validateExportDirectoryDestination,
+} from "@star/protocol/export-delivery";
 import type { z } from "zod";
 
 import {
@@ -47,11 +54,6 @@ import {
   probeDaemonStatus,
 } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
-import {
-  AttachmentDeliveryError,
-  deliverSingleAttachmentToFile,
-  validateAttachmentOutputPath,
-} from "../shared/atomic-file.ts";
 import {
   buildDoctorConfigReport,
   fingerprintToken,
@@ -82,6 +84,8 @@ import type {
   DoctorResponse,
   DoctorSnapshotStatus,
   DoctorStorageSummary,
+  ExportSessionInput,
+  ExportSessionResult,
   GcInput,
   GcResponse,
   GetAttachmentInput,
@@ -172,6 +176,34 @@ function createAbortedError(cause?: unknown): StarClientError {
     message: "The client operation was aborted by the caller.",
     retryable: false,
     ...(cause !== undefined ? { cause } : {}),
+  });
+}
+
+function mapDeliveryError(
+  error: unknown,
+  signal?: AbortSignal,
+): StarClientError {
+  if (isStarClientError(error)) {
+    return error;
+  }
+  if (error instanceof ExportDeliveryError) {
+    return new StarClientError({
+      category: error.category,
+      code: error.code,
+      message: error.message,
+      cause: error.cause ?? error,
+      retryable: error.category === "transport_failed",
+    });
+  }
+  if (isAbortError(error, signal)) {
+    return createAbortedError(signal?.reason ?? error);
+  }
+  return new StarClientError({
+    category: "invalid_argument",
+    code: "WRITE_FAILED",
+    message: error instanceof Error ? error.message : String(error),
+    cause: error,
+    retryable: false,
   });
 }
 
@@ -1082,35 +1114,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       interruptResponseSchema,
     );
   };
-
-  const mapDeliveryError = (
-    error: unknown,
-    signal?: AbortSignal,
-  ): StarClientError => {
-    if (isStarClientError(error)) {
-      return error;
-    }
-    if (error instanceof AttachmentDeliveryError) {
-      return new StarClientError({
-        category: error.category,
-        code: error.code,
-        message: error.message,
-        cause: error.cause ?? error,
-        retryable: error.category === "transport_failed",
-      });
-    }
-    if (isAbortError(error, signal)) {
-      return createAbortedError(signal?.reason ?? error);
-    }
-    return new StarClientError({
-      category: "invalid_argument",
-      code: "WRITE_FAILED",
-      message: error instanceof Error ? error.message : String(error),
-      cause: error,
-      retryable: false,
-    });
-  };
-
   const getSessionTranscript = async (
     input: GetSessionTranscriptInput,
     callOptions?: RequestCallOptions,
@@ -1568,62 +1571,37 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     };
   };
 
-  const getAttachment = (async (
-    input: GetAttachmentInput,
-    callOptions?: RequestCallOptions,
-  ): Promise<AttachmentDeliveryResult> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
-    assertNotAborted(callOptions?.signal);
-    validateUrlSafeIdentifier(input.attachmentId, "Attachment ID");
-    if (input.sessionId !== undefined) {
-      validateUrlSafeIdentifier(input.sessionId, "Session ID");
-    }
-
-    if (input.outputPath !== undefined) {
-      try {
-        validateAttachmentOutputPath(input.outputPath, options?.cwd);
-      } catch (error) {
-        throw mapDeliveryError(error, callOptions?.signal);
-      }
-    }
-
-    const daemon = await connect(callOptions?.signal);
-    let response: Response;
-    try {
-      response = await daemon.v1.attachments[":attachmentId"].$get(
+  const openAttachmentStream = async (
+    input: { readonly attachmentId: string; readonly sessionId?: string },
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly status: number;
+    readonly body: ReadableStream<Uint8Array> | null;
+    readonly declaredByteSize?: number;
+    readonly headerSha256?: string;
+    readonly mediaType?: string;
+    readonly originalName?: string;
+  }> => {
+    const response = await fetchRaw(signal, (daemon) =>
+      daemon.v1.attachments[":attachmentId"].$get(
         { param: { attachmentId: input.attachmentId } },
         {
           ...(input.sessionId !== undefined
             ? { headers: { "x-star-session-id": input.sessionId } }
             : {}),
-          ...(callOptions?.signal !== undefined
-            ? { init: { signal: callOptions.signal } }
-            : {}),
+          ...(signal !== undefined ? { init: { signal } } : {}),
         },
-      );
-    } catch (error) {
-      if (isStarClientError(error)) {
-        throw error;
-      }
-      if (isAbortError(error, callOptions?.signal)) {
-        throw createAbortedError(callOptions?.signal?.reason ?? error);
-      }
-      throw new StarClientError({
-        category: "transport_failed",
-        code: "DAEMON_TRANSPORT_FAILED",
-        message: `Local daemon IPC request failed: ${error instanceof Error ? error.message : String(error)}`,
-        cause: error,
-        retryable: true,
-      });
-    }
+      ),
+    );
 
     if (response.status !== 200) {
-      throw await readHttpError(response, callOptions?.signal);
+      throw await readHttpError(response, signal);
     }
+
     try {
-      if (callOptions?.signal?.aborted) {
+      if (signal?.aborted) {
         await cancelUnlockedBody(response.body);
-        throw createAbortedError(callOptions.signal.reason);
+        throw createAbortedError(signal.reason);
       }
 
       const contentLengthRaw = response.headers.get("content-length")?.trim();
@@ -1642,10 +1620,14 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         declaredByteSize = Number(contentLengthRaw);
       }
 
-      const headerSha256 = response.headers
+      const headerSha256Raw = response.headers
         .get("x-content-sha256")
         ?.trim()
         .toLowerCase();
+      const headerSha256 =
+        headerSha256Raw !== undefined && headerSha256Raw.length > 0
+          ? headerSha256Raw
+          : undefined;
       const mediaType =
         response.headers.get("x-attachment-media-type")?.trim() || undefined;
       const rawOriginalName = response.headers
@@ -1670,6 +1652,59 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         });
       }
 
+      return {
+        status: response.status,
+        body: response.body,
+        ...(declaredByteSize !== undefined ? { declaredByteSize } : {}),
+        ...(headerSha256 !== undefined ? { headerSha256 } : {}),
+        ...(mediaType !== undefined ? { mediaType } : {}),
+        ...(originalName !== undefined ? { originalName } : {}),
+      };
+    } catch (error) {
+      await cancelUnlockedBody(response.body);
+      throw error;
+    }
+  };
+
+  const getAttachment = (async (
+    input: GetAttachmentInput,
+    callOptions?: RequestCallOptions,
+  ): Promise<AttachmentDeliveryResult> => {
+    assertNotManagedCaller(resolveEffectiveEnv());
+    assertNotAborted(callOptions?.signal);
+    validateUrlSafeIdentifier(input.attachmentId, "Attachment ID");
+    if (input.sessionId !== undefined) {
+      validateUrlSafeIdentifier(input.sessionId, "Session ID");
+    }
+
+    if (input.outputPath !== undefined) {
+      try {
+        validateAttachmentOutputPath(input.outputPath, options?.cwd);
+      } catch (error) {
+        throw mapDeliveryError(error, callOptions?.signal);
+      }
+    }
+
+    const opened = await openAttachmentStream(
+      {
+        attachmentId: input.attachmentId,
+        ...(input.sessionId !== undefined
+          ? { sessionId: input.sessionId }
+          : {}),
+      },
+      callOptions?.signal,
+    );
+    const {
+      status,
+      body,
+      declaredByteSize,
+      headerSha256,
+      mediaType,
+      originalName,
+    } = opened;
+    const response = { body, status };
+
+    try {
       if (input.outputPath !== undefined) {
         try {
           const delivered = await deliverSingleAttachmentToFile({
@@ -2562,6 +2597,108 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           ),
         sessionLedgerResponseSchema,
       );
+    },
+
+    async exportSession(
+      input: ExportSessionInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<ExportSessionResult> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      validateUrlSafeIdentifier(input.sessionId, "Session ID");
+
+      try {
+        validateExportDirectoryDestination(input.outputDir, options?.cwd);
+      } catch (error) {
+        throw mapDeliveryError(error, callOptions?.signal);
+      }
+
+      const response = await fetchRaw(callOptions?.signal, (daemon) =>
+        daemon.v1.sessions[":sessionId"].export.jsonl.$get(
+          { param: { sessionId: input.sessionId } },
+          callOptions?.signal !== undefined
+            ? { init: { signal: callOptions.signal } }
+            : undefined,
+        ),
+      );
+
+      if (response.status !== 200) {
+        throw await readHttpError(response, callOptions?.signal);
+      }
+
+      if (callOptions?.signal?.aborted) {
+        await cancelUnlockedBody(response.body);
+        throw createAbortedError(callOptions.signal.reason);
+      }
+
+      const mediaType = response.headers
+        .get("content-type")
+        ?.split(";")[0]
+        ?.trim()
+        .toLowerCase();
+      if (
+        mediaType !== "application/x-ndjson" &&
+        mediaType !== "application/ndjson" &&
+        mediaType !== "application/jsonl"
+      ) {
+        await cancelUnlockedBody(response.body);
+        const contentTypeDetail =
+          mediaType !== undefined && mediaType.length > 0
+            ? `unexpected Content-Type '${mediaType}'`
+            : "missing Content-Type";
+        throw new StarClientError({
+          category: "invalid_response",
+          code: "INVALID_RESPONSE",
+          status: response.status,
+          message: `Local daemon returned ${contentTypeDetail} for NDJSON session export.`,
+          retryable: false,
+        });
+      }
+
+      if (response.body === null) {
+        throw new StarClientError({
+          category: "invalid_response",
+          code: "INVALID_RESPONSE",
+          status: response.status,
+          message:
+            "Local daemon export endpoint returned an empty response body.",
+          retryable: false,
+        });
+      }
+
+      try {
+        const delivered = await deliverExportBundleToDirectory({
+          stream: response.body,
+          outputDir: input.outputDir,
+          ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+          ...(input.strict !== undefined ? { strict: input.strict } : {}),
+          ...(callOptions?.signal !== undefined
+            ? { signal: callOptions.signal }
+            : {}),
+          fetchAttachment: async (att, signal) => {
+            const opened = await openAttachmentStream(
+              { attachmentId: att.attachmentId, sessionId: att.sessionId },
+              signal,
+            );
+            return {
+              bytes: opened.body ?? new Uint8Array(0),
+              ...(opened.declaredByteSize !== undefined
+                ? { byteLength: opened.declaredByteSize }
+                : {}),
+              ...(opened.headerSha256 !== undefined
+                ? { sha256: opened.headerSha256 }
+                : {}),
+            };
+          },
+        });
+
+        return {
+          sessionId: input.sessionId,
+          ...delivered,
+        };
+      } catch (error) {
+        throw mapDeliveryError(error, callOptions?.signal);
+      }
     },
 
     async createSession(

@@ -18,6 +18,10 @@ import {
   hubOutboxAuthStateSchema,
 } from "./diagnostics.ts";
 import {
+  portableExportRecordSchema,
+  type PortableExportRecord,
+} from "./export.ts";
+import {
   attachmentIdSchema,
   entryIdSchema,
   isoTimestampSchema,
@@ -33,19 +37,13 @@ import {
   milestoneEventSchema,
 } from "./milestone.ts";
 import {
-  agentSessionLifecycleSchema,
   agentSessionSchema,
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
-  targetDivergenceSchema,
-  turnErrorSchema,
   turnSchema,
-  turnStatusSchema,
 } from "./session.ts";
 import {
   effortSchema,
-  effortSelectionSchema,
-  executionTargetSchema,
   harnessSchema,
   modelSchema,
   observedTargetSchema,
@@ -66,7 +64,6 @@ import {
 import {
   retainedWorktreeEntrySchema,
   workspaceModeSchema,
-  workspaceSchema,
   worktreeRetentionReasonSchema,
 } from "./workspace.ts";
 
@@ -751,24 +748,8 @@ export const hubExportJsonlQuerySchema = z
   );
 export type HubExportJsonlQuery = z.output<typeof hubExportJsonlQuerySchema>;
 
-export const hubExportRecordSchema = z.looseObject({
-  ...transcriptRecordSchema.shape,
-  nodeId: nodeIdSchema,
-  sessionLifecycle: agentSessionLifecycleSchema,
-  sessionSummaryStatus: agentSessionSummaryStatusSchema,
-  executionTarget: executionTargetSchema,
-  effortSelection: effortSelectionSchema,
-  observedTarget: observedTargetSchema.optional(),
-  targetDivergence: targetDivergenceSchema.optional(),
-  workspace: workspaceSchema,
-  turnSeq: z.number().int().positive().optional(),
-  turnStatus: turnStatusSchema.optional(),
-  turnError: turnErrorSchema.optional(),
-  turnHasTranscriptGap: z.boolean().optional(),
-  toolCall: toolCallSchema.optional(),
-  usageLedger: z.array(usageLedgerEntrySchema).optional(),
-});
-export type HubExportRecord = z.output<typeof hubExportRecordSchema>;
+export const hubExportRecordSchema = portableExportRecordSchema;
+export type HubExportRecord = PortableExportRecord;
 
 export const configApplyRequestSchema = z.strictObject({
   preserveHubUrls: z.array(z.string().min(1)).optional(),

@@ -859,6 +859,12 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             placeholder: "iso",
             description: "Inclusive end ISO-8601 timestamp with offset.",
           },
+          strict: {
+            kind: "flag",
+            longOption: "--strict",
+            description:
+              "Fail if any exported record or turn indicates a transcript gap or incomplete outcome.",
+          },
           ...connectionFields,
         },
         input: exportInputSchema,

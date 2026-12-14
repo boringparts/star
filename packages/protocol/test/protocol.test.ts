@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   agentSessionSchema,
+  assembleExportRecord,
   buildSafeAttachmentExportPath,
   canonicalJsonEqual,
   canonicalSha256,
@@ -42,14 +43,19 @@ import {
   hubSessionsResponseSchema,
   hubTranscriptSliceQuerySchema,
   hubTurnDetailResponseSchema,
+  isExportRecordGap,
+  isExportRecordIncomplete,
   isSafeRelativeExportPath,
   invokeRequestSchema,
   LOCAL_IPC_PROTOCOL_VERSION,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
   mergeNodeHarnesses,
+  mergeObservedTargetsForExport,
   milestoneControlEventSchema,
   milestoneEventSchema,
+  normalizeExportAttachmentRef,
+  portableExportRecordSchema,
   milestonesQuerySchema,
   nodeIdParamSchema,
   nodeIdSchema,
@@ -1136,11 +1142,27 @@ void describe("@star/protocol domain contracts", () => {
       path.dirname(fileURLToPath(import.meta.url)),
       "../src",
     );
-    const actualModules = readdirSync(srcDir)
-      .filter((name) => name.endsWith(".ts"))
-      .map((name) => name.replace(/\.ts$/u, ""))
-      .sort();
+    const collectTsModules = (dir: string, prefix = ""): string[] => {
+      const modules: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          modules.push(
+            ...collectTsModules(
+              path.join(dir, entry.name),
+              `${prefix}${entry.name}/`,
+            ),
+          );
+        } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+          modules.push(`${prefix}${entry.name.replace(/\.ts$/u, "")}`);
+        }
+      }
+      return modules;
+    };
+    const actualModules = collectTsModules(srcDir).sort();
     assert.deepEqual([...protocolBuildManifest.modules].sort(), actualModules);
+    assert.deepStrictEqual(protocolBuildManifest.subpaths, {
+      "export-delivery": "node/export-delivery.js",
+    });
   });
 
   void it("rejects '.' and '..' in urlSafeIdSchema without lookahead while preserving valid dotted IDs and JSON Schema export", () => {
@@ -1508,5 +1530,212 @@ void describe("@star/protocol domain contracts", () => {
       configuredHubUrls: [],
     });
     assert.equal(setupRes.saved, true);
+  });
+
+  void it("assembles portable export records, normalizes attachments, merges observed targets, detects gaps, and streams NDJSON", async () => {
+    assert.equal(portableExportRecordSchema, hubExportRecordSchema);
+
+    const merged = mergeObservedTargetsForExport(
+      {
+        harnessVersion: "0.177.0",
+        provider: "openai",
+        model: "gpt-5",
+      },
+      {
+        model: "gpt-5-codex",
+        effort: "high",
+        nativeSessionId: "nat_1",
+      },
+    );
+    assert.deepStrictEqual(merged, {
+      harnessVersion: "0.177.0",
+      provider: "openai",
+      model: "gpt-5-codex",
+      effort: "high",
+      nativeSessionId: "nat_1",
+    });
+    assert.equal(
+      mergeObservedTargetsForExport(undefined, undefined),
+      undefined,
+    );
+
+    const inlineNorm = normalizeExportAttachmentRef({
+      attachmentId: ".att_dot",
+      delivery: "inline_bytes",
+      originalName: "../escape/secret.png",
+      byteLength: 4,
+      sha256: "abc123",
+      relativeExportPath: "transcript.jsonl",
+    });
+    assert.equal(
+      inlineNorm.relativeExportPath,
+      buildSafeAttachmentExportPath(".att_dot", "../escape/secret.png"),
+    );
+    assert.equal(
+      isSafeRelativeExportPath(inlineNorm.relativeExportPath ?? ""),
+      true,
+    );
+
+    const extNorm = normalizeExportAttachmentRef({
+      attachmentId: "att_ext",
+      delivery: "external_reference",
+      originalName: "remote.log",
+      externalUri: "https://example.invalid/remote.log",
+      relativeExportPath: "attachments/should-be-stripped.log",
+    });
+    assert.equal(extNorm.delivery, "external_reference");
+    assert.equal(extNorm.relativeExportPath, undefined);
+    assert.equal(extNorm.externalUri, "https://example.invalid/remote.log");
+
+    const now = "2026-12-14T02:00:00.000Z";
+    const localSession = {
+      sessionId: "ses_local_1",
+      nodeId: "node-local",
+      lifecycle: "open" as const,
+      summaryStatus: "idle" as const,
+      executionTarget: { harness: "codex", model: "gpt-5" },
+      effortSelection: "harness_default" as const,
+      observedTarget: { harnessVersion: "0.177.0", provider: "openai" },
+      workspace: {
+        mode: "inherit" as const,
+        requestedCwd: "/repo",
+        effectiveCwd: "/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      },
+      archiveMode: "local_only" as const,
+      nativeContextRecoverable: true,
+      turnCount: 1,
+      latestTurnId: "trn_1",
+      latestTurnStatus: "completed" as const,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const turnMeta = {
+      turnId: "trn_1",
+      sessionId: "ses_local_1",
+      turnSeq: 1,
+      status: "failed" as const,
+      requestedTarget: { harness: "codex", model: "gpt-5", effort: "high" },
+      effortSelection: "explicit" as const,
+      observedTarget: { model: "gpt-5-codex", effort: "low" },
+      targetDivergence: {
+        requested: { harness: "codex", model: "gpt-5", effort: "high" },
+        observed: { model: "gpt-5-codex", effort: "low" },
+        reason: "model_changed",
+      },
+      error: { code: "harness_error" as const, message: "tool crashed" },
+      hasTranscriptGap: false,
+      startedAt: now,
+      endedAt: now,
+    };
+
+    const completeRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_1",
+        sessionId: "ses_local_1",
+        sequence: 1,
+        turnId: "trn_1",
+        observedAt: now,
+        source: "harness",
+        harness: "codex",
+        kind: "attachment",
+        role: "standalone",
+        byteLength: 4,
+        completeness: "complete",
+        attachment: {
+          attachmentId: "att_1",
+          delivery: "inline_bytes",
+          originalName: "trace.bin",
+          byteLength: 4,
+          sha256: "deadbeef",
+        },
+        vendorCustom: { nested: true },
+      },
+      session: localSession,
+      turn: turnMeta,
+      usageLedger: [
+        {
+          ledgerId: "ldg_1",
+          nodeId: "node-local",
+          sessionId: "ses_local_1",
+          turnId: "trn_1",
+          harness: "codex",
+          observedAt: now,
+          tokens: { inputTokens: 10 },
+        },
+      ],
+    });
+    assert.equal(completeRecord.nodeId, "node-local");
+    assert.equal(completeRecord.turnSeq, 1);
+    assert.equal(completeRecord.turnStatus, "failed");
+    assert.equal(completeRecord.turnError?.code, "harness_error");
+    assert.equal(completeRecord.observedTarget?.harnessVersion, "0.177.0");
+    assert.equal(completeRecord.observedTarget?.model, "gpt-5-codex");
+    assert.equal(completeRecord.usageLedger?.length, 1);
+    assert.deepStrictEqual(
+      (completeRecord as Record<string, unknown>).vendorCustom,
+      { nested: true },
+    );
+    assert.equal(
+      completeRecord.attachment?.relativeExportPath,
+      buildSafeAttachmentExportPath("att_1", "trace.bin"),
+    );
+    assert.equal(isExportRecordGap(completeRecord), false);
+    assert.equal(isExportRecordIncomplete(completeRecord), false);
+
+    const gapRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_2",
+        sessionId: "ses_local_1",
+        sequence: 2,
+        turnId: "trn_2",
+        observedAt: now,
+        source: "star",
+        kind: "gap",
+        role: "gap",
+        byteLength: 0,
+        completeness: "missing_gap",
+        summary: "lost tail",
+      },
+      session: localSession,
+    });
+    assert.equal(isExportRecordGap(gapRecord), true);
+    assert.equal(isExportRecordIncomplete(gapRecord), true);
+
+    const truncatedRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_3",
+        sessionId: "ses_local_1",
+        sequence: 3,
+        observedAt: now,
+        source: "harness",
+        kind: "thought",
+        role: "final",
+        byteLength: 10,
+        completeness: "truncated_by_harness",
+        omittedBytes: 128,
+      },
+      session: localSession,
+    });
+    assert.equal(isExportRecordGap(truncatedRecord), true);
+    assert.equal(isExportRecordIncomplete(truncatedRecord), true);
+
+    const countsOnlyRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_4",
+        sessionId: "ses_local_1",
+        sequence: 4,
+        observedAt: now,
+        source: "harness",
+        kind: "thought",
+        role: "standalone",
+        byteLength: 0,
+        completeness: "empty",
+      },
+      session: localSession,
+    });
+    assert.equal(isExportRecordGap(countsOnlyRecord), false);
+    assert.equal(isExportRecordIncomplete(countsOnlyRecord), false);
   });
 });
