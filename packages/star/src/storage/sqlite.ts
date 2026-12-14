@@ -1328,7 +1328,7 @@ export class StarStorage {
                     target_divergence_json = COALESCE(?, target_divergence_json),
                     error_json = COALESCE(?, error_json),
                     has_transcript_gap = 1,
-                    dispatch_state = CASE WHEN dispatch_state = 'dispatching' THEN 'confirmed' ELSE dispatch_state END,
+                    dispatch_state = CASE WHEN dispatch_state IN ('dispatching', 'uncertain') AND ? IN ('completed', 'interrupted', 'failed') THEN 'confirmed' ELSE dispatch_state END,
                     unknown_reason = NULL,
                     unknown_detail = NULL,
                     ended_at = ?
@@ -1347,6 +1347,7 @@ export class StarStorage {
                   input.error !== undefined
                     ? JSON.stringify(input.error)
                     : null,
+                  input.status,
                   endedAt,
                   turnId,
                 );
@@ -2599,11 +2600,171 @@ export class StarStorage {
     this.#db
       .prepare(
         `UPDATE turns SET
-          dispatch_state = CASE WHEN dispatch_state = 'dispatching' THEN 'confirmed' ELSE dispatch_state END,
+          dispatch_state = CASE WHEN dispatch_state IN ('dispatching', 'uncertain') THEN 'confirmed' ELSE dispatch_state END,
           native_turn_id = COALESCE(?, native_turn_id)
          WHERE turn_id = ?`,
       )
       .run(nativeTurnId ?? null, turnId);
+  }
+
+  /**
+   * Transitions an active (`running` or `stopping`) turn to `unknown` when
+   * dispatch acknowledgement times out or live harness observation is lost,
+   * preserving `dispatch_state = 'uncertain'` if dispatch was not yet confirmed
+   * and avoiding duplicate gaps/milestones on repeated calls.
+   */
+  markTurnDispatchUncertain(options: {
+    readonly turnId: string;
+    readonly unknownReason: TurnUnknownReason;
+    readonly unknownDetail: string;
+    readonly observedAt?: string;
+  }): ReverifyTurnResult | undefined {
+    const observedAt = options.observedAt ?? nowIso();
+    return this.#inImmediateTransaction(() => {
+      const raw = this.#db
+        .prepare("SELECT * FROM turns WHERE turn_id = ?")
+        .get(options.turnId);
+      if (raw === undefined) {
+        return undefined;
+      }
+      const existing = asPlainRow(raw);
+      const sessionId = reqStr(existing, "session_id");
+      const turnSeq = reqNum(existing, "turn_seq");
+      const currentStatus = parseTurnStatus(reqStr(existing, "status"));
+
+      if (isTerminalTurnStatus(currentStatus)) {
+        const sessionRow = asPlainRow(
+          this.#db
+            .prepare("SELECT * FROM sessions WHERE session_id = ?")
+            .get(sessionId),
+        );
+        return {
+          turn: this.#projectTurn(existing),
+          session: this.#projectSession(sessionRow),
+          changed: false,
+        };
+      }
+
+      if (currentStatus === "unknown") {
+        if (
+          optStr(existing, "unknown_reason") !== options.unknownReason ||
+          optStr(existing, "unknown_detail") !== options.unknownDetail
+        ) {
+          this.#db
+            .prepare(
+              `UPDATE turns SET
+                unknown_reason = ?,
+                unknown_detail = ?
+               WHERE turn_id = ?`,
+            )
+            .run(options.unknownReason, options.unknownDetail, options.turnId);
+        }
+        const reloadedTurn = asPlainRow(
+          this.#db
+            .prepare("SELECT * FROM turns WHERE turn_id = ?")
+            .get(options.turnId),
+        );
+        const sessionRow = asPlainRow(
+          this.#db
+            .prepare("SELECT * FROM sessions WHERE session_id = ?")
+            .get(sessionId),
+        );
+        return {
+          turn: this.#projectTurn(reloadedTurn),
+          session: this.#projectSession(sessionRow),
+          changed: false,
+        };
+      }
+
+      this.#db
+        .prepare(
+          `UPDATE turns SET
+            status = 'unknown',
+            has_transcript_gap = 1,
+            dispatch_state = CASE WHEN dispatch_state = 'dispatching' THEN 'uncertain' ELSE dispatch_state END,
+            unknown_reason = ?,
+            unknown_detail = ?
+           WHERE turn_id = ?`,
+        )
+        .run(options.unknownReason, options.unknownDetail, options.turnId);
+
+      if (!this.#hasGapEntryForTurnInTx(options.turnId)) {
+        this.#db.exec("SAVEPOINT sp_uncertain_gap");
+        try {
+          this.#insertTranscriptEntryRowInTx({
+            sessionId,
+            turnId: options.turnId,
+            observedAt,
+            source: "star",
+            kind: "gap",
+            role: "gap",
+            byteLength: 0,
+            completeness: "missing_gap",
+            summary: `Turn execution state became unknown (${options.unknownReason}): ${options.unknownDetail}`,
+          });
+          this.#db.exec("RELEASE sp_uncertain_gap");
+        } catch (gapErr) {
+          if (!isDiskFullError(gapErr) || !this.#db.isTransaction) {
+            throw gapErr;
+          }
+          this.#db.exec("ROLLBACK TO sp_uncertain_gap");
+          this.#db.exec("RELEASE sp_uncertain_gap");
+          this.#deferredGapTurnIds.add(options.turnId);
+        }
+      }
+
+      let milestone: MilestoneEvent | undefined;
+      this.#db.exec("SAVEPOINT sp_uncertain_milestone");
+      try {
+        milestone = this.#insertMilestoneInTx({
+          sessionId,
+          turnId: options.turnId,
+          kind: "turn.status_changed",
+          observedAt,
+          turnStatus: "unknown",
+          completeness: "missing_gap",
+          summary: `Turn ${String(turnSeq)} transitioned to unknown (${options.unknownReason}): ${options.unknownDetail}`,
+        });
+        this.#db.exec("RELEASE sp_uncertain_milestone");
+      } catch (milestoneErr) {
+        if (!isDiskFullError(milestoneErr) || !this.#db.isTransaction) {
+          throw milestoneErr;
+        }
+        this.#db.exec("ROLLBACK TO sp_uncertain_milestone");
+        this.#db.exec("RELEASE sp_uncertain_milestone");
+      }
+
+      this.#db.exec("SAVEPOINT sp_uncertain_outbox");
+      try {
+        this.#enqueueSessionByIdInTx(sessionId, observedAt);
+        this.#enqueueTurnByIdInTx(options.turnId, observedAt);
+        this.#db.exec("RELEASE sp_uncertain_outbox");
+      } catch (outboxErr) {
+        if (!isDiskFullError(outboxErr) || !this.#db.isTransaction) {
+          throw outboxErr;
+        }
+        this.#db.exec("ROLLBACK TO sp_uncertain_outbox");
+        this.#db.exec("RELEASE sp_uncertain_outbox");
+        this.#deferredOutboxTurnIds.add(options.turnId);
+      }
+
+      const reloadedTurn = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM turns WHERE turn_id = ?")
+          .get(options.turnId),
+      );
+      const reloadedSession = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(sessionId),
+      );
+      return {
+        turn: this.#projectTurn(reloadedTurn),
+        session: this.#projectSession(reloadedSession),
+        changed: true,
+        ...(milestone !== undefined ? { milestone } : {}),
+      };
+    });
   }
 
   /**
@@ -2628,7 +2789,7 @@ export class StarStorage {
             observed_effort = COALESCE(?, observed_effort),
             observed_native_session_id = COALESCE(?, observed_native_session_id),
             target_divergence_json = COALESCE(?, target_divergence_json)
-           WHERE turn_id = ? AND status IN ('running', 'stopping')`,
+           WHERE turn_id = ? AND status IN ('running', 'stopping', 'unknown')`,
         )
         .run(
           observedTarget.harnessVersion ?? null,
@@ -3401,7 +3562,10 @@ export class StarStorage {
           }
         }
 
-        const effectiveHasGap = initialHasGap || capacityGapDetected;
+        const effectiveHasGap =
+          initialHasGap ||
+          capacityGapDetected ||
+          reqBool(existing, "has_transcript_gap");
         this.#db
           .prepare(
             `UPDATE turns SET
@@ -3415,7 +3579,7 @@ export class StarStorage {
               result_blob_hash = COALESCE(?, result_blob_hash),
               error_json = COALESCE(?, error_json),
               has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
-              dispatch_state = CASE WHEN dispatch_state = 'dispatching' THEN 'confirmed' ELSE dispatch_state END,
+              dispatch_state = CASE WHEN dispatch_state IN ('dispatching', 'uncertain') AND ? IN ('completed', 'interrupted', 'failed') THEN 'confirmed' ELSE dispatch_state END,
               unknown_reason = NULL,
               unknown_detail = NULL,
               ended_at = ?
@@ -3434,6 +3598,7 @@ export class StarStorage {
             resultBlobHash ?? null,
             input.error !== undefined ? JSON.stringify(input.error) : null,
             effectiveHasGap ? 1 : 0,
+            input.status,
             endedAt,
             input.turnId,
           );
@@ -3561,7 +3726,7 @@ export class StarStorage {
                 target_divergence_json = COALESCE(?, target_divergence_json),
                 error_json = COALESCE(?, error_json),
                 has_transcript_gap = 1,
-                dispatch_state = CASE WHEN dispatch_state = 'dispatching' THEN 'confirmed' ELSE dispatch_state END,
+                dispatch_state = CASE WHEN dispatch_state IN ('dispatching', 'uncertain') AND ? IN ('completed', 'interrupted', 'failed') THEN 'confirmed' ELSE dispatch_state END,
                 unknown_reason = NULL,
                 unknown_detail = NULL,
                 ended_at = ?
@@ -3578,6 +3743,7 @@ export class StarStorage {
                 ? JSON.stringify(input.targetDivergence)
                 : null,
               input.error !== undefined ? JSON.stringify(input.error) : null,
+              input.status,
               endedAt,
               input.turnId,
             );

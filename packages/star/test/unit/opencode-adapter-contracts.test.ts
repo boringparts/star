@@ -19,6 +19,7 @@ import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
+  buildIsolatedPathWithoutHarnesses,
   sanitizeIsolatedBaseEnv,
   withPackageTempDir,
 } from "../support/codex-test-env.ts";
@@ -1545,9 +1546,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     },
   );
 
-  // MF-3: crash -> lost + pgid isolation + accurate nativeContextRecoverable across :memory:/persistent/404/catalog-rejection.
+  // MF-3: crash -> keep live -pgid tool child alive as unknown, settle lost only when group exits, and compute accurate nativeContextRecoverable.
   void it(
-    "MF-3: reports pgid, kills process group and settles as lost on crash, and computes accurate nativeContextRecoverable",
+    "MF-3: reports pgid, preserves live -pgid tool child as unknown on unexpected crash, settles as lost when group exits, and computes accurate nativeContextRecoverable",
     { timeout: 30_000 },
     async () => {
       await withPackageTempDir("oc-s1-mf3-", async (tmpDir) => {
@@ -1604,6 +1605,9 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(${JSON.stringify(childPidFile)}, String(sleeper.pid));
       emitSse({ id: "3", type: "session.text.delta", data: { sessionID: "ses_mf3", assistantMessageID: "m1", ordinal: 0, delta: "partial " } });
       setTimeout(() => process.exit(1), 40);
+    } else if (body.text === "stream-then-crash-no-child") {
+      emitSse({ id: "3", type: "session.text.delta", data: { sessionID: "ses_mf3", assistantMessageID: "m1", ordinal: 0, delta: "partial " } });
+      setTimeout(() => process.exit(1), 40);
     } else if (body.text === "crash-before-stream") {
       setTimeout(() => process.exit(1), 30);
     }
@@ -1620,8 +1624,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
 `,
         );
 
-        // 1. :memory: mode crash after streaming delta -> status="lost", code="process_crashed", hasTranscriptGap=true,
-        //    nativeContextRecoverable=false, pgid reported & grandchild process group killed!
+        // 1. :memory: mode unexpected crash with live grandchild in -pgid ->
+        //    grandchild MUST stay alive, turn becomes `unknown` (NOT `lost`!),
+        //    and :memory: crash with no live process group settles as `lost` with nativeContextRecoverable=false!
         const memAdapter = new OpenCodeAdapter({
           daemonEnv: {
             PATH: `${binDir}:${process.env.PATH ?? ""}`,
@@ -1629,8 +1634,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           },
           catalogSettleTimeoutMs: 5000,
         });
+        let attachedPgid: number | undefined;
+        let grandchildPid: number | undefined;
         try {
-          let attachedPgid: number | undefined;
           const outMem = await memAdapter.runTurn(
             {
               sessionId: "sess_mf3_mem",
@@ -1645,23 +1651,62 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
               attachedPgid = w.pgid;
             },
           );
+          grandchildPid = Number(readFileSync(childPidFile, "utf8").trim());
           if (process.platform !== "win32") {
             assert.ok(attachedPgid !== undefined && attachedPgid > 0);
-            assert.equal(isProcessGroupAlive(attachedPgid), false);
+            assert.equal(isProcessGroupAlive(attachedPgid), true);
+            assert.equal(
+              isPidAlive(grandchildPid),
+              true,
+              "Live tool grandchild in -pgid must NOT be killed on unexpected server crash",
+            );
+            assert.equal(outMem.status, "unknown");
+            if (outMem.status === "unknown") {
+              assert.equal(outMem.unknownReason, "adapter_stream_disconnected");
+            }
+          } else {
+            assert.equal(outMem.status, "lost");
           }
-          const grandchildPid = Number(
-            readFileSync(childPidFile, "utf8").trim(),
-          );
-          assert.equal(
-            isPidAlive(grandchildPid),
-            false,
-            "Background shell grandchild must not outlive crashed server process group",
-          );
-          assert.equal(outMem.status, "lost");
           assert.equal(outMem.error?.code, "process_crashed");
           assert.equal(outMem.hasTranscriptGap, true);
           assert.equal(outMem.nativeContextRecoverable, false);
+
+          // Clean crash without live grandchild settles directly as `lost` with nativeContextRecoverable=false.
+          const outMemNoChild = await memAdapter.runTurn(
+            {
+              sessionId: "sess_mf3_mem_clean",
+              turnId: "turn_mf3_mem_clean",
+              target: { harness: "opencode", model: "star-one/same/id" },
+              prompt: "stream-then-crash-no-child",
+              cwd: tmpDir,
+              tracingEnabled: false,
+            },
+            () => {},
+          );
+          assert.equal(outMemNoChild.status, "lost");
+          assert.equal(outMemNoChild.error?.code, "process_crashed");
+          assert.equal(outMemNoChild.hasTranscriptGap, true);
+          assert.equal(outMemNoChild.nativeContextRecoverable, false);
         } finally {
+          if (
+            process.platform !== "win32" &&
+            attachedPgid !== undefined &&
+            attachedPgid > 1 &&
+            attachedPgid !== process.pid
+          ) {
+            try {
+              process.kill(-attachedPgid, "SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          }
+          if (grandchildPid !== undefined && isPidAlive(grandchildPid)) {
+            try {
+              process.kill(grandchildPid, "SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          }
           await memAdapter.shutdown();
         }
 
@@ -2360,6 +2405,673 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
   );
 
   void it(
+    "protects workspace during OpenCode delayed /prompt ACK, 503 ambiguity, and persistent SSE disconnect while settling explicit 400 as failed",
+    { timeout: 30_000 },
+    async () => {
+      await withPackageTempDir("oc-06-dispatch-uncertain-", async (tmpDir) => {
+        const binDir = path.join(tmpDir, "bin");
+        const repoDir = path.join(tmpDir, "repo");
+        const stateDir = path.join(tmpDir, "star-state");
+        const worktreesDir = path.join(tmpDir, "worktrees");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(repoDir, { recursive: true });
+        mkdirSync(stateDir, { recursive: true });
+        mkdirSync(worktreesDir, { recursive: true });
+
+        execFileSync("git", ["init", "-q"], { cwd: repoDir });
+        execFileSync("git", ["config", "user.email", "t@star.local"], {
+          cwd: repoDir,
+        });
+        execFileSync("git", ["config", "user.name", "Star Test"], {
+          cwd: repoDir,
+        });
+        writeFileSync(path.join(repoDir, "README.md"), "# oc 06\n", "utf8");
+        execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+        execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+        const promptLogPath = path.join(tmpDir, "oc-prompts.log");
+        const releasePromptGate = path.join(tmpDir, "release-prompt.gate");
+        const dropSseGate = path.join(tmpDir, "block-sse.gate");
+        const crashToolPidPath = path.join(tmpDir, "oc-crash-tool.pid");
+        const crashToolGatePath = path.join(tmpDir, "oc-crash-tool.gate");
+
+        writeMockOpenCodeBinary(
+          binDir,
+          `${mockOpenCodeServerPreamble}
+import { spawn } from "node:child_process";
+import path from "node:path";
+const promptLogPath = ${JSON.stringify(promptLogPath)};
+const releasePromptGate = ${JSON.stringify(releasePromptGate)};
+const dropSseGate = ${JSON.stringify(dropSseGate)};
+const crashToolPidPath = ${JSON.stringify(crashToolPidPath)};
+const crashToolGatePath = ${JSON.stringify(crashToolGatePath)};
+
+let sesSeq = 0;
+let sseConn = 0;
+const sessions = new Map();
+
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) {
+    res.statusCode = 401;
+    return res.end();
+  }
+  const u = new URL(req.url, "http://127.0.0.1");
+  if (u.pathname === "/api/info") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+  }
+  if (u.pathname === "/api/event") {
+    if (fs.existsSync(dropSseGate)) {
+      res.statusCode = 503;
+      return res.end("SSE temporarily unavailable");
+    }
+    sseConn += 1;
+    res.statusCode = 200;
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "e_conn_" + sseConn, type: "server.connected", data: { stream: "s" + sseConn } }) + "\\n\\n");
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [{ id: "b", state: { status: "active" } }] }));
+  }
+  if (u.pathname === "/api/provider") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [{ id: "star-one", activation: "enabled" }] }));
+  }
+  if (u.pathname === "/api/model") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({
+      data: [
+        { id: "same/id", modelID: "same/id", providerID: "star-one", name: "S1", type: "chat", enabled: true, status: "active", variants: [{ id: "high" }], cost: [] },
+      ],
+    }));
+  }
+  if (u.pathname === "/api/experimental/usage/limits") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: null }));
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    const body = await readJson(req);
+    const sid = "ses_oc06_" + (++sesSeq);
+    const dir = body.location?.directory || ${JSON.stringify(repoDir)};
+    sessions.set(sid, { id: sid, dir, model: body.model, outcome: null, messages: [] });
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: { id: sid, model: body.model, location: { directory: dir } } }));
+  }
+  const sesGetMatch = /^\\/api\\/session\\/([^/]+)$/.exec(u.pathname);
+  if (req.method === "GET" && sesGetMatch) {
+    const s = sessions.get(decodeURIComponent(sesGetMatch[1]));
+    if (!s) {
+      res.statusCode = 404;
+      return res.end(JSON.stringify({ error: "not found" }));
+    }
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: { id: s.id, model: s.model, outcome: s.outcome } }));
+  }
+  const msgGetMatch = /^\\/api\\/session\\/([^/]+)\\/message$/.exec(u.pathname);
+  if (req.method === "GET" && msgGetMatch) {
+    const s = sessions.get(decodeURIComponent(msgGetMatch[1]));
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: s ? s.messages : [] }));
+  }
+  const promptMatch = /^\\/api\\/session\\/([^/]+)\\/prompt$/.exec(u.pathname);
+  if (req.method === "POST" && promptMatch) {
+    const sid = decodeURIComponent(promptMatch[1]);
+    const s = sessions.get(sid);
+    const body = await readJson(req);
+    fs.appendFileSync(promptLogPath, body.text + "\\n", "utf8");
+
+    if (body.text === "explicit-400") {
+      res.statusCode = 400;
+      res.setHeader("content-type", "application/json");
+      return res.end(JSON.stringify({ error: "Invalid prompt payload" }));
+    }
+
+    if (body.text === "503-ambiguous") {
+      s.outcome = "running";
+      const ambigFile = s.dir + "/oc-503-progress.txt";
+      fs.appendFileSync(ambigFile, "tick-1\\n", "utf8");
+      res.statusCode = 503;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: "Upstream proxy 503" }));
+      let c = 1;
+      const iv = setInterval(() => {
+        c += 1;
+        fs.appendFileSync(ambigFile, "tick-" + c + "\\n", "utf8");
+        if (c >= 6) {
+          clearInterval(iv);
+          s.outcome = "succeeded";
+          emitSse({
+            id: "e_503_text",
+            type: "session.text.ended",
+            data: {
+              sessionID: sid,
+              assistantMessageID: "msg_503",
+              ordinal: 0,
+              text: "Recovered past 503 ambiguity",
+            },
+          });
+          emitSse({
+            id: "e_503_done",
+            type: "session.execution.succeeded",
+            data: { sessionID: sid },
+          });
+        }
+      }, 25);
+      return;
+    }
+
+    if (body.text === "delay-ack-and-write") {
+      const progressFile = s.dir + "/oc-progress.txt";
+      let count = 0;
+      s.outcome = "running";
+      const iv = setInterval(() => {
+        count += 1;
+        fs.appendFileSync(progressFile, "oc-" + count + "\\n", "utf8");
+        if (fs.existsSync(releasePromptGate)) {
+          clearInterval(iv);
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ data: { id: "inb_late_1", sessionID: sid } }));
+          s.outcome = "succeeded";
+          emitSse({
+            id: "e_txt_late",
+            type: "session.text.ended",
+            data: {
+              sessionID: sid,
+              assistantMessageID: "msg_late",
+              ordinal: 0,
+              text: "OpenCode late ACK completed",
+            },
+          });
+          emitSse({
+            id: "e_done_late",
+            type: "session.execution.succeeded",
+            data: { sessionID: sid },
+          });
+        }
+      }, 25);
+      return;
+    }
+
+    if (body.text === "crash-with-live-tool") {
+      s.outcome = "running";
+      const toolFile = path.join(s.dir, "oc-tool-bg.txt");
+      const toolChild = spawn(
+        process.execPath,
+        [
+          "-e",
+          "const fs = require('fs'); let i = 0; const iv = setInterval(() => { i += 1; fs.appendFileSync(process.argv[1], 'tick-' + i + ';'); if (fs.existsSync(process.argv[2])) { clearInterval(iv); process.exit(0); } }, 25);",
+          toolFile,
+          crashToolGatePath,
+        ],
+        { stdio: "ignore" },
+      );
+      fs.writeFileSync(crashToolPidPath, String(toolChild.pid), "utf8");
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_crash_tool", sessionID: sid } }));
+      emitSse({ id: "e_crash_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_crash_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_crash_tool" } });
+      setTimeout(() => process.exit(1), 60);
+      return;
+    }
+
+    if (body.text === "sse-disconnect-write") {
+      s.outcome = "running";
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_sse_1", sessionID: sid } }));
+      emitSse({ id: "e_sse_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_sse_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_sse_1" } });
+
+      // Block subsequent /api/event reconnects and sever all open SSE streams while writing files!
+      fs.writeFileSync(dropSseGate, "blocked\\n", "utf8");
+      for (const clientRes of sseClients) {
+        clientRes.destroy(new Error("forced persistent sse drop"));
+      }
+      const sseFile = s.dir + "/oc-sse-progress.txt";
+      let k = 0;
+      const iv = setInterval(() => {
+        k += 1;
+        fs.appendFileSync(sseFile, "sse-" + k + "\\n", "utf8");
+        if (!fs.existsSync(dropSseGate)) {
+          clearInterval(iv);
+          s.messages.push({
+            id: "msg_sse_recon",
+            type: "assistant",
+            model: s.model,
+            content: [{ type: "text", text: "OpenCode SSE reconnected completion" }],
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 5, output: 3, reasoning: 0, cache: { read: 0, write: 0 } },
+          });
+          s.outcome = "succeeded";
+          emitSse({
+            id: "e_sse_recon_txt",
+            type: "session.text.ended",
+            data: {
+              sessionID: sid,
+              assistantMessageID: "msg_sse_recon",
+              ordinal: 0,
+              text: "OpenCode SSE reconnected completion",
+            },
+          });
+          emitSse({
+            id: "e_sse_recon_done",
+            type: "session.execution.succeeded",
+            data: { sessionID: sid },
+          });
+        }
+      }, 25);
+      return;
+    }
+  }
+  res.statusCode = 404;
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + server.address().port }) + "\\n");
+});
+process.stdin.resume();
+process.stdin.on("end", () => { server.closeAllConnections(); server.close(() => process.exit(0)); });
+`,
+        );
+
+        const daemonEnv = sanitizeIsolatedBaseEnv(process.env, {
+          PATH: buildIsolatedPathWithoutHarnesses(
+            `${binDir}:${process.env.PATH ?? ""}`,
+            new Set(["agy", "codex", "mcode"]),
+            tmpDir,
+          ),
+          HOME: tmpDir,
+          STAR_STATE_DIR: stateDir,
+          STAR_WORKTREES_DIR: worktreesDir,
+        });
+
+        const storage = new StarStorage({
+          dbPath: path.join(stateDir, "star.sqlite"),
+          stateDir,
+          nodeId: "node-oc-06",
+        });
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv,
+          dbInitMs: 1,
+          dispatchAckTimeoutMs: 250,
+          sseDisconnectGraceMs: 250,
+        });
+
+        try {
+          // 1. Explicit pre-execution HTTP 400 -> settles normally as `failed`.
+          const rejInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "explicit-400",
+          });
+          assert.equal(rejInv.ok, true);
+          if (!rejInv.ok) return;
+          const waitRej = await coordinator.waitForTurns({
+            targets: [rejInv.body.turn.turnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitRej.ok, true);
+          if (!waitRej.ok) return;
+          assert.equal(waitRej.body.satisfied, true);
+          assert.equal(waitRej.body.turns[0]?.status, "failed");
+          assert.deepStrictEqual(waitRej.body.unknownTurnIds, []);
+
+          // 2. Delayed POST /prompt ACK in isolated worktree -> `unknown`, protects file/worktree, settles ONCE on late response + SSE.
+          const delayedInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "delay-ack-and-write",
+          });
+          assert.equal(delayedInv.ok, true);
+          if (!delayedInv.ok) return;
+          const delayedSessionId = delayedInv.body.session.sessionId;
+          const delayedTurnId = delayedInv.body.turn.turnId;
+          const wtPath = delayedInv.body.session.workspace.worktreePath!;
+
+          const waitUnk = await coordinator.waitForTurns({
+            targets: [delayedTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitUnk.ok, true);
+          if (!waitUnk.ok) return;
+          assert.equal(waitUnk.body.satisfied, false);
+          assert.deepStrictEqual(waitUnk.body.unknownTurnIds, [delayedTurnId]);
+          const own1 = storage.getTurnOwnership(delayedTurnId);
+          assert.ok(own1?.workerPid !== undefined && own1.workerPid > 0);
+          assert.equal(own1?.dispatchState, "uncertain");
+          assert.equal(own1?.unknownReason, "dispatch_ack_timeout");
+
+          const ocProg = path.join(wtPath, "oc-progress.txt");
+          while (!existsSync(ocProg)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const snap1 = readFileSync(ocProg, "utf8");
+          let snap2 = snap1;
+          const dl = Date.now() + 1000;
+          while (snap2 === snap1 && Date.now() < dl) {
+            await new Promise((r) => setTimeout(r, 25));
+            snap2 = readFileSync(ocProg, "utf8");
+          }
+          assert.notEqual(snap2, snap1);
+
+          const sendBlocked = await coordinator.sendTurn(delayedSessionId, {
+            prompt: "must-block",
+          });
+          assert.equal(sendBlocked.ok, false);
+          const closeBlocked = await coordinator.closeSession(delayedSessionId);
+          assert.equal(closeBlocked.ok, false);
+          const gcHold = await coordinator.runGc();
+          assert.equal(gcHold.removedWorktreePaths.includes(wtPath), false);
+
+          writeFileSync(releasePromptGate, "go\n", "utf8");
+          const settleDl = Date.now() + 3000;
+          while (Date.now() < settleDl) {
+            const d = await coordinator.getTurnStatusLive(delayedTurnId);
+            if (d?.turn.status === "completed") break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const waitSettled = await coordinator.waitForTurns({
+            targets: [delayedTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitSettled.ok, true);
+          if (!waitSettled.ok) return;
+          assert.equal(waitSettled.body.satisfied, true);
+          assert.equal(
+            waitSettled.body.turns[0]?.resultText,
+            "OpenCode late ACK completed",
+          );
+          assert.equal(waitSettled.body.turns[0]?.hasTranscriptGap, true);
+          assert.equal(
+            storage
+              .getMilestones(delayedSessionId, {})
+              .filter(
+                (m) =>
+                  m.turnId === delayedTurnId &&
+                  m.kind === "turn.status_changed" &&
+                  m.turnStatus === "completed",
+              ).length,
+            1,
+          );
+          assert.equal(
+            readFileSync(promptLogPath, "utf8")
+              .trim()
+              .split("\n")
+              .filter((p) => p === "delay-ack-and-write").length,
+            1,
+          );
+          await coordinator.closeSession(delayedSessionId, {
+            keepWorktree: true,
+          });
+
+          // 3. Persistent SSE disconnect -> `unknown` (`adapter_stream_disconnected`), protects files, settles ONCE on reconnect.
+          const sseInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "sse-disconnect-write",
+          });
+          assert.equal(sseInv.ok, true);
+          if (!sseInv.ok) return;
+          const sseTurnId = sseInv.body.turn.turnId;
+          const waitSseUnk = await coordinator.waitForTurns({
+            targets: [sseTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitSseUnk.ok, true);
+          if (!waitSseUnk.ok) return;
+          assert.equal(waitSseUnk.body.satisfied, false);
+          assert.deepStrictEqual(waitSseUnk.body.unknownTurnIds, [sseTurnId]);
+          assert.equal(
+            storage.getTurnOwnership(sseTurnId)?.unknownReason,
+            "adapter_stream_disconnected",
+          );
+
+          const sseFile = path.join(repoDir, "oc-sse-progress.txt");
+          while (!existsSync(sseFile)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const s1 = readFileSync(sseFile, "utf8");
+          let s2 = s1;
+          const dl2 = Date.now() + 1000;
+          while (s2 === s1 && Date.now() < dl2) {
+            await new Promise((r) => setTimeout(r, 25));
+            s2 = readFileSync(sseFile, "utf8");
+          }
+          assert.notEqual(s2, s1);
+
+          // Allow SSE reconnect and reconcile to succeed cleanly!
+          const { unlinkSync } = await import("node:fs");
+          unlinkSync(dropSseGate);
+          const reconDl = Date.now() + 4000;
+          while (Date.now() < reconDl) {
+            const d = await coordinator.getTurnStatusLive(sseTurnId);
+            if (d?.turn.status === "completed") break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const waitSseDone = await coordinator.waitForTurns({
+            targets: [sseTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitSseDone.ok, true);
+          if (!waitSseDone.ok) return;
+          assert.equal(waitSseDone.body.satisfied, true);
+          assert.equal(
+            waitSseDone.body.turns[0]?.resultText,
+            "OpenCode SSE reconnected completion",
+          );
+          assert.equal(waitSseDone.body.turns[0]?.hasTranscriptGap, true);
+
+          // 4. HTTP 503 ambiguous /prompt response while server still runs -> enters `unknown`, recovers via SSE!
+          const ambigInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "503-ambiguous",
+          });
+          assert.equal(ambigInv.ok, true);
+          if (!ambigInv.ok) return;
+          const ambigTurnId = ambigInv.body.turn.turnId;
+          const waitAmbig = await coordinator.waitForTurns({
+            targets: [ambigTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitAmbig.ok, true);
+          if (!waitAmbig.ok) return;
+          assert.equal(waitAmbig.body.satisfied, false);
+          assert.deepStrictEqual(waitAmbig.body.unknownTurnIds, [ambigTurnId]);
+          const ambigDl = Date.now() + 3000;
+          while (Date.now() < ambigDl) {
+            const d = await coordinator.getTurnStatusLive(ambigTurnId);
+            if (d?.turn.status === "completed") break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const finalAmbig = await coordinator.getTurnStatusLive(ambigTurnId);
+          assert.equal(finalAmbig?.turn.status, "completed");
+          assert.equal(
+            finalAmbig?.turn.resultText,
+            "Recovered past 503 ambiguity",
+          );
+          assert.equal(
+            readFileSync(promptLogPath, "utf8")
+              .trim()
+              .split("\n")
+              .filter((p) => p === "503-ambiguous").length,
+            1,
+          );
+
+          // 5. opencode serve crashes unexpectedly while same -pgid tool child writes workspace file ->
+          //    tool child stays alive, turn stays `unknown`, blocks wait/send/close/gc,
+          //    and auto-reverifies cleanly to `lost` only after tool child exits!
+          const crashInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "crash-with-live-tool",
+          });
+          assert.equal(crashInv.ok, true);
+          if (!crashInv.ok) return;
+          const crashSessionId = crashInv.body.session.sessionId;
+          const crashTurnId = crashInv.body.turn.turnId;
+          const crashWtPath = crashInv.body.session.workspace.worktreePath!;
+
+          const waitCrashUnknown = await coordinator.waitForTurns({
+            targets: [crashTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitCrashUnknown.ok, true);
+          if (!waitCrashUnknown.ok) return;
+          assert.equal(waitCrashUnknown.body.satisfied, false);
+          assert.deepStrictEqual(waitCrashUnknown.body.unknownTurnIds, [
+            crashTurnId,
+          ]);
+          assert.equal(waitCrashUnknown.body.turns[0]?.status, "unknown");
+
+          const crashToolPid = Number(
+            readFileSync(crashToolPidPath, "utf8").trim(),
+          );
+          assert.equal(
+            isPidAlive(crashToolPid),
+            true,
+            "Tool child in -pgid must stay alive while opencode serve leader crashed",
+          );
+          const crashToolFile = path.join(crashWtPath, "oc-tool-bg.txt");
+          while (!existsSync(crashToolFile)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const ct1 = readFileSync(crashToolFile, "utf8");
+          let ct2 = ct1;
+          const ctDl = Date.now() + 1000;
+          while (ct2 === ct1 && Date.now() < ctDl) {
+            await new Promise((r) => setTimeout(r, 25));
+            ct2 = readFileSync(crashToolFile, "utf8");
+          }
+          assert.notEqual(
+            ct2,
+            ct1,
+            "Tool child must continue writing workspace file after opencode serve crash",
+          );
+
+          const sendBlockedCrash = await coordinator.sendTurn(crashSessionId, {
+            prompt: "must-block-while-tool-writes",
+          });
+          assert.equal(sendBlockedCrash.ok, false);
+          if (!sendBlockedCrash.ok) {
+            assert.equal(sendBlockedCrash.error.status, 409);
+          }
+          const closeBlockedCrash =
+            await coordinator.closeSession(crashSessionId);
+          assert.equal(closeBlockedCrash.ok, false);
+          if (!closeBlockedCrash.ok) {
+            assert.equal(closeBlockedCrash.error.status, 409);
+          }
+          const gcHoldCrash = await coordinator.runGc();
+          assert.equal(
+            gcHoldCrash.removedWorktreePaths.includes(crashWtPath),
+            false,
+          );
+          assert.equal(existsSync(crashWtPath), true);
+
+          // Once the tool child exits, auto-reverify converges cleanly to `lost`.
+          writeFileSync(crashToolGatePath, "stop\n", "utf8");
+          const toolExitDl = Date.now() + 5000;
+          while (Date.now() < toolExitDl && isPidAlive(crashToolPid)) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          assert.equal(isPidAlive(crashToolPid), false);
+
+          const waitAfterCrashToolExit = await coordinator.waitForTurns({
+            targets: [crashTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitAfterCrashToolExit.ok, true);
+          if (!waitAfterCrashToolExit.ok) return;
+          assert.equal(waitAfterCrashToolExit.body.satisfied, true);
+          assert.deepStrictEqual(
+            waitAfterCrashToolExit.body.unknownTurnIds,
+            [],
+          );
+          assert.equal(waitAfterCrashToolExit.body.turns[0]?.status, "lost");
+          assert.equal(
+            waitAfterCrashToolExit.body.turns[0]?.hasTranscriptGap,
+            true,
+          );
+          await coordinator.closeSession(crashSessionId, {
+            keepWorktree: true,
+          });
+
+          // 6. When opencode serve crashes with live -pgid tool child, user explicit `close --force`
+          //    kills the tool child process group and settles session to `aborted`.
+          const { rmSync } = await import("node:fs");
+          rmSync(crashToolGatePath, { force: true });
+          const forceCrashInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "crash-with-live-tool",
+          });
+          assert.equal(forceCrashInv.ok, true);
+          if (!forceCrashInv.ok) return;
+          const forceCrashSid = forceCrashInv.body.session.sessionId;
+          const forceCrashTid = forceCrashInv.body.turn.turnId;
+
+          const waitForceUnk = await coordinator.waitForTurns({
+            targets: [forceCrashTid],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitForceUnk.ok, true);
+          if (!waitForceUnk.ok) return;
+          assert.equal(waitForceUnk.body.satisfied, false);
+          assert.deepStrictEqual(waitForceUnk.body.unknownTurnIds, [
+            forceCrashTid,
+          ]);
+          const forceToolPid = Number(
+            readFileSync(crashToolPidPath, "utf8").trim(),
+          );
+          assert.equal(isPidAlive(forceToolPid), true);
+
+          const forceClosed = await coordinator.closeSession(forceCrashSid, {
+            force: true,
+            keepWorktree: true,
+          });
+          assert.equal(forceClosed.ok, true);
+          if (forceClosed.ok) {
+            assert.equal(forceClosed.body.session.lifecycle, "aborted");
+          }
+          assert.equal(isPidAlive(forceToolPid), false);
+        } finally {
+          writeFileSync(releasePromptGate, "go\n", "utf8");
+          writeFileSync(crashToolGatePath, "stop\n", "utf8");
+          await coordinator.shutdown();
+        }
+      });
+    },
+  );
+
+  void it(
     "serializes delayed session interrupt cascade against follow-up turn start and aborts stale cascade steps once turn settles",
     { timeout: 30_000 },
     async () => {
@@ -2654,6 +3366,477 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           );
         } finally {
           await adapter.shutdown();
+        }
+      });
+    },
+  );
+
+  void it(
+    "protects concurrent probe borrows and draining OpenCode lease during force-close of in-flight unknown turns, and permits gentle cancel on shared server",
+    { timeout: 30_000 },
+    async () => {
+      await withPackageTempDir("oc-unk-close-cross-", async (tmpDir) => {
+        const binDir = path.join(tmpDir, "bin");
+        const stateDir = path.join(tmpDir, "state");
+        const worktreesDir = path.join(tmpDir, "worktrees");
+        const repoDir = path.join(tmpDir, "repo");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(stateDir, { recursive: true });
+        mkdirSync(worktreesDir, { recursive: true });
+        mkdirSync(repoDir, { recursive: true });
+
+        execFileSync("git", ["init", "-q"], { cwd: repoDir });
+        execFileSync("git", ["config", "user.email", "t@star.local"], {
+          cwd: repoDir,
+        });
+        execFileSync("git", ["config", "user.name", "Star Test"], {
+          cwd: repoDir,
+        });
+        writeFileSync(
+          path.join(repoDir, "README.md"),
+          "# oc cross 06 07\n",
+          "utf8",
+        );
+        execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+        execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+        const pluginGateEnablePath = path.join(tmpDir, "plugin-gate.enable");
+        const pluginPausedPath = path.join(tmpDir, "plugin-paused.flag");
+        const pluginReleasePath = path.join(tmpDir, "plugin-release.flag");
+        const terminateStartedPath = path.join(tmpDir, "oc-term-started.flag");
+        const dropSseGatePath = path.join(tmpDir, "oc-drop-sse.flag");
+        const allowReconnectPath = path.join(tmpDir, "oc-allow-reconn.flag");
+        const sseReconnectedPath = path.join(tmpDir, "oc-sse-reconn.flag");
+        const gateBPath = path.join(tmpDir, "oc-gate-b.flag");
+
+        writeMockOpenCodeBinary(
+          binDir,
+          `${mockOpenCodeServerPreamble}
+const pluginGateEnablePath = ${JSON.stringify(pluginGateEnablePath)};
+const pluginPausedPath = ${JSON.stringify(pluginPausedPath)};
+const pluginReleasePath = ${JSON.stringify(pluginReleasePath)};
+const terminateStartedPath = ${JSON.stringify(terminateStartedPath)};
+const dropSseGatePath = ${JSON.stringify(dropSseGatePath)};
+const allowReconnectPath = ${JSON.stringify(allowReconnectPath)};
+const sseReconnectedPath = ${JSON.stringify(sseReconnectedPath)};
+const gateBPath = ${JSON.stringify(gateBPath)};
+
+let sesSeq = 0;
+let sseConn = 0;
+const sessions = new Map();
+let ignoreStdinEnd = false;
+
+process.on("SIGTERM", () => {
+  if (ignoreStdinEnd) {
+    fs.writeFileSync(terminateStartedPath, String(process.pid), "utf8");
+    return;
+  }
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+});
+
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) {
+    res.statusCode = 401;
+    return res.end();
+  }
+  const u = new URL(req.url, "http://127.0.0.1");
+  if (u.pathname === "/api/info") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+  }
+  if (u.pathname === "/api/event") {
+    if (fs.existsSync(dropSseGatePath) && !fs.existsSync(allowReconnectPath)) {
+      res.statusCode = 503;
+      return res.end("SSE reconnecting paused");
+    }
+    sseConn += 1;
+    res.statusCode = 200;
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "e_conn_" + sseConn, type: "server.connected", data: { stream: "s" + sseConn } }) + "\\n\\n");
+    if (fs.existsSync(allowReconnectPath)) {
+      fs.writeFileSync(sseReconnectedPath, String(sseConn), "utf8");
+    }
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") {
+    res.setHeader("content-type", "application/json");
+    if (fs.existsSync(pluginGateEnablePath) && !fs.existsSync(pluginReleasePath)) {
+      fs.writeFileSync(pluginPausedPath, "1", "utf8");
+      const iv = setInterval(() => {
+        if (fs.existsSync(pluginReleasePath)) {
+          clearInterval(iv);
+          res.end(JSON.stringify({ data: [{ id: "b", state: { status: "active" } }] }));
+        }
+      }, 15);
+      iv.unref();
+      return;
+    }
+    return res.end(JSON.stringify({ data: [{ id: "b", state: { status: "active" } }] }));
+  }
+  if (u.pathname === "/api/provider") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [{ id: "star-one", activation: "enabled" }] }));
+  }
+  if (u.pathname === "/api/model") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({
+      data: [{ id: "same/id", modelID: "same/id", providerID: "star-one", name: "S1", type: "chat", enabled: true, status: "active", variants: [], cost: [] }],
+    }));
+  }
+  if (u.pathname === "/api/experimental/usage/limits") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: null }));
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    const body = await readJson(req);
+    const sid = "ses_occ_" + String(++sesSeq);
+    sessions.set(sid, { id: sid, dir: body.location?.directory || "/", model: body.model, outcome: null, messages: [] });
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: { id: sid, model: body.model, location: { directory: body.location?.directory } } }));
+  }
+  const sesGetMatch = /^\\/api\\/session\\/([^/]+)$/.exec(u.pathname);
+  if (req.method === "GET" && sesGetMatch) {
+    const s = sessions.get(decodeURIComponent(sesGetMatch[1]));
+    if (!s) { res.statusCode = 404; return res.end(JSON.stringify({ error: "not found" })); }
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: { id: s.id, model: s.model, outcome: s.outcome } }));
+  }
+  const msgGetMatch = /^\\/api\\/session\\/([^/]+)\\/message$/.exec(u.pathname);
+  if (req.method === "GET" && msgGetMatch) {
+    const s = sessions.get(decodeURIComponent(msgGetMatch[1]));
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: s ? s.messages : [] }));
+  }
+  if (req.method === "GET" && u.pathname === "/api/experimental/job") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [] }));
+  }
+  const inbGetMatch = /^\\/api\\/session\\/([^/]+)\\/inbox$/.exec(u.pathname);
+  if (req.method === "GET" && inbGetMatch) {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [] }));
+  }
+  const intPostMatch = /^\\/api\\/session\\/([^/]+)\\/interrupt$/.exec(u.pathname);
+  if (req.method === "POST" && intPostMatch) {
+    const sid = decodeURIComponent(intPostMatch[1]);
+    const s = sessions.get(sid);
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { interrupted: true } }));
+    if (s && s.promptText === "sse-drop-cancelable") {
+      s.outcome = "interrupted";
+      setTimeout(() => {
+        emitSse({ id: "e_int_" + sid, type: "session.execution.interrupted", data: { sessionID: sid } });
+      }, 25);
+    }
+    return;
+  }
+  const promptMatch = /^\\/api\\/session\\/([^/]+)\\/prompt$/.exec(u.pathname);
+  if (req.method === "POST" && promptMatch) {
+    const sid = decodeURIComponent(promptMatch[1]);
+    const s = sessions.get(sid);
+    const body = await readJson(req);
+    s.promptText = body.text;
+    s.outcome = "running";
+    if (body.text === "hang-and-catch-sigterm") {
+      ignoreStdinEnd = true;
+      return;
+    }
+    if (body.text === "fast-complete-after-drain") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_fast", sessionID: sid } }));
+      emitSse({ id: "e_fast_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_fast_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_fast" } });
+      setTimeout(() => {
+        s.outcome = "succeeded";
+        emitSse({ id: "e_fast_txt", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: "m_fast", ordinal: 0, text: "OC-fresh-completed" } });
+        emitSse({ id: "e_fast_done", type: "session.execution.succeeded", data: { sessionID: sid } });
+      }, 30);
+      return;
+    }
+    if (body.text === "sse-drop-cancelable") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_drop_a", sessionID: sid } }));
+      emitSse({ id: "e_drop_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_drop_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_drop_a" } });
+      setTimeout(() => {
+        fs.writeFileSync(dropSseGatePath, "1", "utf8");
+        for (const clientRes of sseClients) {
+          clientRes.destroy(new Error("transient sse drop"));
+        }
+      }, 30);
+      return;
+    }
+    if (body.text === "gated-running-b") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_gate_b", sessionID: sid } }));
+      emitSse({ id: "e_gb_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_gb_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_gate_b" } });
+      const iv = setInterval(() => {
+        if (fs.existsSync(gateBPath)) {
+          clearInterval(iv);
+          s.outcome = "succeeded";
+          emitSse({ id: "e_gb_txt", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: "m_gb", ordinal: 0, text: "OC-B-completed" } });
+          emitSse({ id: "e_gb_done", type: "session.execution.succeeded", data: { sessionID: sid } });
+        }
+      }, 20);
+      iv.unref();
+      return;
+    }
+  }
+  res.statusCode = 404;
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + server.address().port }) + "\\n");
+});
+process.stdin.resume();
+process.stdin.on("end", () => {
+  if (ignoreStdinEnd) {
+    fs.writeFileSync(terminateStartedPath, String(process.pid), "utf8");
+    return;
+  }
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+});
+`,
+        );
+
+        const env = sanitizeIsolatedBaseEnv(process.env, {
+          HOME: tmpDir,
+          STAR_STATE_DIR: stateDir,
+          STAR_WORKTREES_DIR: worktreesDir,
+          PATH: buildIsolatedPathWithoutHarnesses(
+            `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+            new Set(["agy", "codex", "mcode"]),
+            tmpDir,
+          ),
+        });
+        const storage = new StarStorage({
+          dbPath: path.join(stateDir, "star.sqlite"),
+          stateDir,
+          nodeId: "node-oc-unk-close",
+        });
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv: env,
+          dbInitMs: 1,
+          dispatchAckTimeoutMs: 140,
+          sseDisconnectGraceMs: 140,
+        });
+
+        try {
+          // Counter-example A1 + A2:
+          // A1: In-flight unknown turn on resident OpenCode lease + concurrent probe (`getModels refresh`) holding borrow.
+          const invA = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "hang-and-catch-sigterm",
+          });
+          assert.equal(invA.ok, true);
+          if (!invA.ok) return;
+          const sesA = invA.body.session.sessionId;
+          const turnA = invA.body.turn.turnId;
+
+          const waitAUnk = await coordinator.waitForTurns({
+            targets: [turnA],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitAUnk.ok, true);
+          if (!waitAUnk.ok) return;
+          assert.equal(waitAUnk.body.unknownTurnIds?.[0], turnA);
+          const pidA = (
+            await coordinator.getDiagnostics()
+          ).workerPool.managedProcesses.find(
+            (p) => p.harness === "opencode",
+          )?.pid;
+          assert.ok(pidA !== undefined && isPidAlive(pidA));
+
+          // Gate /api/plugin and launch concurrent probe (`getModels refresh`) holding `lease.activeBorrows > 1`.
+          writeFileSync(pluginGateEnablePath, "1", "utf8");
+          const modelsPromise = coordinator.getModels({
+            cwd: repoDir,
+            refresh: true,
+          });
+          const pauseDl = Date.now() + 5000;
+          while (Date.now() < pauseDl && !existsSync(pluginPausedPath)) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          assert.equal(existsSync(pluginPausedPath), true);
+
+          const refusedClose = await coordinator.closeSession(sesA, {
+            force: true,
+          });
+          assert.equal(
+            refusedClose.ok,
+            false,
+            `Counter-example A1 failed: force-close must refuse while concurrent probe borrows resident lease, got ${JSON.stringify(refusedClose)}`,
+          );
+          if (!refusedClose.ok) {
+            assert.equal(
+              refusedClose.error.body.code,
+              "SHARED_WORKER_FORCE_CLOSE_REFUSED",
+            );
+          }
+          assert.equal(isPidAlive(pidA), true);
+
+          writeFileSync(pluginReleasePath, "go\n", "utf8");
+          const catalog = await modelsPromise;
+          const ocProbe = catalog.harnesses.find(
+            (h) => h.harness === "opencode",
+          );
+          assert.equal(
+            ocProbe?.status,
+            "ready",
+            `Concurrent probe must finish ready without SIGKILL interruption: ${JSON.stringify(ocProbe)}`,
+          );
+
+          // A2: Now probe borrow released; `forceStopTurnWorker` must set `lease.draining = true` & clear resident lease BEFORE terminate() closes stdin / SIGKILLs.
+          const closeAPromise = coordinator.closeSession(sesA, { force: true });
+          const termDl = Date.now() + 5000;
+          while (Date.now() < termDl && !existsSync(terminateStartedPath)) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          assert.equal(existsSync(terminateStartedPath), true);
+
+          const invB = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "fast-complete-after-drain",
+          });
+          assert.equal(invB.ok, true);
+          if (!invB.ok) return;
+          const sesB = invB.body.session.sessionId;
+          const turnB = invB.body.turn.turnId;
+
+          const [closeADone, waitBDone] = await Promise.all([
+            closeAPromise,
+            coordinator.waitForTurns({
+              targets: [turnB],
+              mode: "all",
+              timeoutMs: 8000,
+            }),
+          ]);
+          assert.equal(closeADone.ok, true);
+          if (!closeADone.ok) return;
+          assert.equal(closeADone.body.session.lifecycle, "aborted");
+          assert.equal(
+            (await coordinator.getTurnDetailLive(turnA))?.turn.status,
+            "lost",
+          );
+          assert.equal(isPidAlive(pidA), false);
+
+          assert.equal(waitBDone.ok, true);
+          if (!waitBDone.ok) return;
+          assert.equal(waitBDone.body.turns[0]?.status, "completed");
+          assert.equal(
+            waitBDone.body.turns[0]?.resultText,
+            "OC-fresh-completed",
+          );
+          const pidB = storage.getTurnOwnership(turnB)?.workerPid;
+          assert.ok(pidB !== undefined && pidB !== pidA);
+          await coordinator.closeSession(sesB);
+
+          // Counter-example B (OpenCode): Shared server hosts unknown turn C (from SSE grace) + running turn D;
+          // `closeSession(C, { force: true })` uses gentle `/interrupt` cleanly without returning 409 or harming D.
+          const invC = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "sse-drop-cancelable",
+          });
+          assert.equal(invC.ok, true);
+          if (!invC.ok) return;
+          const sesC = invC.body.session.sessionId;
+          const turnC = invC.body.turn.turnId;
+
+          const waitCUnk = await coordinator.waitForTurns({
+            targets: [turnC],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitCUnk.ok, true);
+          if (!waitCUnk.ok) return;
+          assert.equal(waitCUnk.body.unknownTurnIds?.[0], turnC);
+
+          writeFileSync(allowReconnectPath, "1", "utf8");
+          const reconnDl = Date.now() + 5000;
+          while (Date.now() < reconnDl && !existsSync(sseReconnectedPath)) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          assert.equal(existsSync(sseReconnectedPath), true);
+          const invD = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "gated-running-b",
+          });
+          assert.equal(invD.ok, true);
+          if (!invD.ok) return;
+          const sesD = invD.body.session.sessionId;
+          const turnD = invD.body.turn.turnId;
+
+          let pidSharedOc: number | undefined;
+          const shareOcDl = Date.now() + 5000;
+          while (Date.now() < shareOcDl) {
+            const detailD = await coordinator.getTurnDetailLive(turnD);
+            const ownershipC = storage.getTurnOwnership(turnC);
+            const ownershipD = storage.getTurnOwnership(turnD);
+            const diagOc = (
+              await coordinator.getDiagnostics()
+            ).workerPool.managedProcesses.find(
+              (p) => p.harness === "opencode" && p.activeSessions === 2,
+            );
+            if (
+              ownershipC?.workerPid !== undefined &&
+              ownershipC.workerPid === ownershipD?.workerPid &&
+              diagOc?.pid === ownershipC.workerPid &&
+              detailD?.turn.status === "running"
+            ) {
+              pidSharedOc = ownershipC.workerPid;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          assert.ok(pidSharedOc !== undefined && isPidAlive(pidSharedOc));
+
+          const closeC = await coordinator.closeSession(sesC, { force: true });
+          assert.equal(
+            closeC.ok,
+            true,
+            `OpenCode Counter-example B failed: gentle /interrupt must close shared unknown session C cleanly, got ${JSON.stringify(closeC)}`,
+          );
+          if (!closeC.ok) return;
+          assert.equal(closeC.body.session.lifecycle, "aborted");
+          assert.equal(
+            (await coordinator.getTurnDetailLive(turnC))?.turn.status,
+            "interrupted",
+          );
+          assert.equal(isPidAlive(pidSharedOc), true);
+
+          writeFileSync(gateBPath, "go\n", "utf8");
+          const waitDDone = await coordinator.waitForTurns({
+            targets: [turnD],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitDDone.ok, true);
+          if (!waitDDone.ok) return;
+          assert.equal(waitDDone.body.turns[0]?.status, "completed");
+          assert.equal(waitDDone.body.turns[0]?.resultText, "OC-B-completed");
+          await coordinator.closeSession(sesD);
+        } finally {
+          await coordinator.shutdown();
         }
       });
     },
