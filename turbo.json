@@ -53,7 +53,7 @@
         "@star/api#build",
         "@star/protocol#build",
         "@star/star#build",
-        "@star/star-hub#build"
+        "@boringparts/star-hub#build"
       ],
       "outputs": [],
       "tags": ["quality:light"]

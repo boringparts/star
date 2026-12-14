@@ -211,6 +211,83 @@ function asObjectRecord(
   return value as Record<string, unknown>;
 }
 
+async function snapshotDirectoryTree(
+  rootDir: string,
+): Promise<ReadonlyMap<string, string>> {
+  const snapshot = new Map<string, string>();
+  const walk = async (currentDir: string): Promise<void> => {
+    for (const entry of await readdir(currentDir, { withFileTypes: true })) {
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(fullPath);
+      } else {
+        snapshot.set(
+          path.relative(rootDir, fullPath),
+          await readFile(fullPath, "utf8"),
+        );
+      }
+    }
+  };
+  await walk(rootDir);
+  return snapshot;
+}
+
+async function seedSentinelAgentConfigs(
+  homeDir: string,
+): Promise<ReadonlyMap<string, string>> {
+  const files: readonly [string, string][] = [
+    [".codex/config.toml", 'model = "gpt-5-codex"\n'],
+    [".claude/settings.json", '{"theme":"dark"}\n'],
+    [".gemini/settings.json", '{"selectedAuthType":"oauth"}\n'],
+    [".agents/skills/sentinel/SKILL.md", "# Sentinel Skill\n"],
+    [".config/opencode/opencode.json", '{"provider":{}}\n'],
+  ];
+  for (const [relPath, content] of files) {
+    const absPath = path.join(homeDir, relPath);
+    await mkdir(path.dirname(absPath), { recursive: true });
+    await writeFile(absPath, content, "utf8");
+  }
+  return await snapshotDirectoryTree(homeDir);
+}
+
+function assertHubForbiddenWithoutTokenLeak(options: {
+  readonly result: {
+    readonly exitCode: number;
+    readonly stdout: string;
+    readonly stderr: string;
+  };
+  readonly ingestToken: string;
+  readonly readToken: string;
+}): void {
+  assert.equal(options.result.exitCode, 1);
+  assert.equal(options.result.stdout, "");
+  assert.equal(
+    options.result.stderr.includes(options.ingestToken),
+    false,
+    "star-hub 403 stderr must not leak ingest token plaintext",
+  );
+  assert.equal(
+    options.result.stderr.includes(options.readToken),
+    false,
+    "star-hub 403 stderr must not leak read token plaintext",
+  );
+  const parsed = asObjectRecord(
+    JSON.parse(options.result.stderr),
+    "star-hub 403 stderr",
+  );
+  assert.equal(parsed.schemaVersion, "3");
+  assert.equal(parsed.kind, "failure");
+  assert.equal(parsed.variant, "requestFailed");
+  const data = asObjectRecord(parsed.data, "star-hub 403 stderr.data");
+  assert.equal(data.code, "FORBIDDEN");
+  assert.equal(data.statusCode, 403);
+  if (typeof data.message !== "string") {
+    assert.fail("Expected string message in star-hub 403 stderr.data");
+  }
+  assert.match(data.message, /403/u);
+  assert.match(data.message, /read-only/iu);
+}
+
 async function loadInstalledStarSdk(
   installDir: string,
 ): Promise<InstalledStarSdkModule> {
@@ -257,6 +334,9 @@ void test("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lif
       fakeBinDir,
       initialHubMode: "unconfigured",
     });
+    const initialHubHomeSnapshot = await seedSentinelAgentConfigs(
+      nodeCtx.hubHomeDir,
+    );
     const inheritWorkDir = path.join(nodeCtx.rootDir, "inherit-cwd");
     await mkdir(inheritWorkDir, { recursive: true });
     const secrets = [
@@ -301,7 +381,53 @@ void test("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lif
       return parseCliDataEnvelope(result.stdout, `star-hub ${label}`, parser);
     };
 
-    // 0. Container runtime evidence, /healthz, and token role isolation.
+    // 0. Container runtime evidence, /healthz, standalone star-hub discovery, and token role isolation.
+    const hubVersionCli = await runCliSubprocess(
+      clis.starHub.binPath,
+      ["--version"],
+      {
+        cwd: clis.starHub.installDir,
+        env: nodeCtx.starHubEnv,
+      },
+    );
+    assert.equal(hubVersionCli.exitCode, 0, hubVersionCli.stderr);
+    assert.equal(
+      hubVersionCli.stdout,
+      `star-hub ${clis.starHub.artifact.version}\n`,
+    );
+    assert.equal(hubVersionCli.stderr, "");
+
+    const hubHelpCli = await runCliSubprocess(
+      clis.starHub.binPath,
+      ["--help"],
+      {
+        cwd: clis.starHub.installDir,
+        env: nodeCtx.starHubEnv,
+      },
+    );
+    assert.equal(hubHelpCli.exitCode, 0, hubHelpCli.stderr);
+    assert.equal(hubHelpCli.stderr, "");
+    for (const cmd of ["nodes", "sessions", "session", "entry", "export"]) {
+      assert.ok(hubHelpCli.stdout.includes(cmd), `Missing ${cmd} in --help`);
+    }
+
+    const hubSchemaCli = await runCliSubprocess(
+      clis.starHub.binPath,
+      ["--schema"],
+      {
+        cwd: clis.starHub.installDir,
+        env: nodeCtx.starHubEnv,
+      },
+    );
+    assert.equal(hubSchemaCli.exitCode, 0, hubSchemaCli.stderr);
+    assert.equal(hubSchemaCli.stderr, "");
+    const hubSchemaDoc = asObjectRecord(
+      JSON.parse(hubSchemaCli.stdout),
+      "star-hub --schema",
+    );
+    assert.equal(hubSchemaDoc.schemaVersion, "6");
+    assert.equal(hubSchemaDoc.kind, "directory");
+
     const runtime = await hubA.inspectRuntimeEvidence();
     assert.ok(
       runtime.idOutput.includes("uid=1001(app) gid=1001(nodejs)"),
@@ -353,10 +479,31 @@ void test("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lif
       {
         cwd: clis.starHub.installDir,
         env: nodeCtx.starHubEnv,
-        redactSecrets: secrets,
       },
     );
-    assert.notEqual(wrongTokenCli.exitCode, 0);
+    assertHubForbiddenWithoutTokenLeak({
+      result: wrongTokenCli,
+      ingestToken: hubA.ingestToken,
+      readToken: hubA.readToken,
+    });
+
+    const wrongEnvTokenCli = await runCliSubprocess(
+      clis.starHub.binPath,
+      ["sessions", "--json"],
+      {
+        cwd: clis.starHub.installDir,
+        env: {
+          ...nodeCtx.starHubEnv,
+          STAR_HUB_URL: hubA.baseUrl,
+          STAR_HUB_READ_TOKEN: hubA.ingestToken,
+        },
+      },
+    );
+    assertHubForbiddenWithoutTokenLeak({
+      result: wrongEnvTokenCli,
+      ingestToken: hubA.ingestToken,
+      readToken: hubA.readToken,
+    });
 
     // 1. Cold-start passive checks must not launch daemon or create SQLite.
     const coldCliStatus = await runCliSubprocess(
@@ -1334,6 +1481,122 @@ void test("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lif
       Buffer.compare(localExportAttBytes, FAKE_ACP_ATTACHMENT_BYTES),
       0,
     );
+
+    // 10. Standalone env-var-only star-hub query & export from an empty dir with zero star daemon/harnesses/agent mutation.
+    const standaloneEmptyDir = await mkdtemp(
+      path.join(tmpdir(), "star-hub-env-only-"),
+    );
+    try {
+      const envHubVars = {
+        ...nodeCtx.starHubEnv,
+        STAR_HUB_URL: hubA.baseUrl,
+        STAR_HUB_READ_TOKEN: hubA.readToken,
+      };
+      const envSessionsCli = await runCliSubprocess(
+        clis.starHub.binPath,
+        ["sessions", "--node", nodeCtx.nodeId, "--json"],
+        {
+          cwd: standaloneEmptyDir,
+          env: envHubVars,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(
+        envSessionsCli.exitCode,
+        0,
+        envSessionsCli.stderr || envSessionsCli.stdout,
+      );
+      const envSessions = parseCliDataEnvelope(
+        envSessionsCli.stdout,
+        "env-only star-hub sessions",
+        (raw) => hubSessionsResponseSchema.parse(raw),
+      );
+      assert.ok(envSessions.items.some((s) => s.sessionId === sessionId));
+
+      const envSessionCli = await runCliSubprocess(
+        clis.starHub.binPath,
+        ["session", sessionId, "--json"],
+        {
+          cwd: standaloneEmptyDir,
+          env: envHubVars,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(
+        envSessionCli.exitCode,
+        0,
+        envSessionCli.stderr || envSessionCli.stdout,
+      );
+      const envSessionDetail = parseCliDataEnvelope(
+        envSessionCli.stdout,
+        "env-only star-hub session",
+        (raw) => hubSessionDetailResponseSchema.parse(raw),
+      );
+      const envAssistantIdx = envSessionDetail.transcriptEntries.find(
+        (e) => e.kind === "assistant_message",
+      );
+      assert.ok(envAssistantIdx !== undefined);
+
+      const envEntryCli = await runCliSubprocess(
+        clis.starHub.binPath,
+        ["entry", envAssistantIdx.entryId, "--json"],
+        {
+          cwd: standaloneEmptyDir,
+          env: envHubVars,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(
+        envEntryCli.exitCode,
+        0,
+        envEntryCli.stderr || envEntryCli.stdout,
+      );
+      const envEntry = parseCliDataEnvelope(
+        envEntryCli.stdout,
+        "env-only star-hub entry",
+        (raw) => transcriptRecordSchema.parse(raw),
+      );
+      assert.ok(envEntry.contentText?.includes("Fake ACP response"));
+
+      const envExportDir = path.join(standaloneEmptyDir, "exported");
+      const envExportMovedDir = path.join(
+        standaloneEmptyDir,
+        "exported-relocated",
+      );
+      const envExportCli = await runCliSubprocess(
+        clis.starHub.binPath,
+        ["export", "--session", sessionId, "--out", envExportDir, "--json"],
+        {
+          cwd: standaloneEmptyDir,
+          env: envHubVars,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(
+        envExportCli.exitCode,
+        0,
+        envExportCli.stderr || envExportCli.stdout,
+      );
+      const envExportVerified = await moveAndVerifyOfflineExport({
+        exportDir: envExportDir,
+        movedExportDir: envExportMovedDir,
+        expectedSessionIds: [sessionId],
+        expectedAttachmentContents: new Map([
+          [FAKE_ACP_ATTACHMENT_NAME, FAKE_ACP_ATTACHMENT_BYTES],
+        ]),
+      });
+      assert.equal(envExportVerified.verifiedAttachments.length, 1);
+
+      assert.deepStrictEqual(
+        await snapshotDirectoryTree(nodeCtx.hubHomeDir),
+        initialHubHomeSnapshot,
+        "Standalone star-hub usage must not modify caller Agent configuration",
+      );
+    } finally {
+      await rm(standaloneEmptyDir, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+    }
   } catch (error) {
     if (hubA !== undefined && !failureCaptured) {
       failureCaptured = true;
