@@ -15,8 +15,18 @@ const onSigint = () => {
 const onSigterm = () => {
   controller.abort("SIGTERM");
 };
+const onStdoutError = (error: NodeJS.ErrnoException) => {
+  if (error.code === "EPIPE") {
+    if (process.exitCode === undefined) {
+      process.exitCode = 0;
+    }
+    return;
+  }
+  throw error;
+};
 process.on("SIGINT", onSigint);
 process.on("SIGTERM", onSigterm);
+process.stdout.on("error", onStdoutError);
 
 try {
   process.exitCode = await runCli({
@@ -33,4 +43,5 @@ try {
 } finally {
   process.off("SIGINT", onSigint);
   process.off("SIGTERM", onSigterm);
+  process.stdout.off("error", onStdoutError);
 }

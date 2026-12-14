@@ -193,6 +193,10 @@ async function captureManagedProcessDiagnosticSnapshot(options: {
       timeoutMs: 15_000,
       redactSecrets: options.secrets,
     });
+    assert.ok(
+      doctorData.diagnostics !== undefined,
+      "Expected running daemon diagnostics in captureManagedProcessDiagnosticSnapshot",
+    );
     return {
       capturedAt: new Date().toISOString(),
       daemonPid: doctorData.diagnostics.pid,
@@ -581,12 +585,16 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
     assert.equal(doctorRes.exitCode, 0, doctorRes.stderr || doctorRes.stdout);
     const doctorData = parseDoctorOutput(doctorRes.stdout);
     assert.equal(doctorData.ok, true, "star doctor reported ok=false");
-    daemonPid = doctorData.diagnostics.pid;
+    const liveDiagnostics = doctorData.diagnostics;
+    assert.ok(
+      liveDiagnostics !== undefined,
+      "Expected running daemon diagnostics in live preflight star doctor",
+    );
+    daemonPid = liveDiagnostics.pid;
 
     for (const harnessName of ["codex", "agy", "mcode", "opencode"] as const) {
-      const health = doctorData.diagnostics.harnesses.find(
-        (item) => item.harness === harnessName,
-      );
+      const health: DaemonDiagnostics["harnesses"][number] | undefined =
+        liveDiagnostics.harnesses.find((item) => item.harness === harnessName);
       assert.equal(
         health?.status,
         "ready",

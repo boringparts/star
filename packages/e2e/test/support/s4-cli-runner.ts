@@ -15,7 +15,7 @@ import path from "node:path";
 import {
   agentSessionSchema,
   catalogModelSchema,
-  daemonDiagnosticsSchema,
+  doctorResponseSchema,
   gcResponseSchema,
   harnessHealthSchema,
   milestoneEventSchema,
@@ -24,7 +24,7 @@ import {
   workspaceSchema,
   type AgentSession,
   type CatalogModel,
-  type DaemonDiagnostics,
+  type DoctorResponse,
   type GcResponse,
   type HarnessHealth,
   type MilestoneEvent,
@@ -69,10 +69,7 @@ export type ArchiveSyncSnapshot = {
   readonly lastSyncError?: string;
 };
 
-export type StarDoctorData = {
-  readonly ok: boolean;
-  readonly diagnostics: DaemonDiagnostics;
-};
+export type StarDoctorData = DoctorResponse;
 
 export type StarModelsData = {
   readonly nodeId: string;
@@ -293,14 +290,14 @@ function parseArchiveSync(
 function buildLivePath(currentPath: string | undefined): string {
   const userHome = homedir();
   const candidates = [
+    ...(currentPath !== undefined && currentPath.length > 0
+      ? currentPath.split(path.delimiter)
+      : []),
     path.dirname(process.execPath),
     path.join(userHome, ".local", "share", "pnpm", "bin"),
     path.join(userHome, ".opencode", "bin"),
     path.join(userHome, ".minimax-code", "bin"),
     path.join(userHome, ".local", "bin"),
-    ...(currentPath !== undefined && currentPath.length > 0
-      ? currentPath.split(path.delimiter)
-      : []),
     "/usr/local/bin",
     "/usr/bin",
     "/bin",
@@ -342,6 +339,7 @@ export async function runCliSubprocess(
   options: {
     readonly cwd: string;
     readonly env: Readonly<Record<string, string | undefined>>;
+    readonly stdin?: string | undefined;
     readonly timeoutMs?: number | undefined;
     readonly redactSecrets?: readonly string[] | undefined;
   },
@@ -353,8 +351,12 @@ export async function runCliSubprocess(
     const child = spawn(command, [...args], {
       cwd: options.cwd,
       env: options.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [options.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
+    if (options.stdin !== undefined && child.stdin !== null) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(options.stdin);
+    }
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let timedOut = false;
@@ -370,6 +372,10 @@ export async function runCliSubprocess(
     }, timeoutMs);
     timer.unref();
 
+    assert.ok(
+      child.stdout !== null && child.stderr !== null,
+      "Expected piped stdout and stderr for CLI subprocess",
+    );
     child.stdout.on("data", (chunk: Buffer) => {
       stdoutChunks.push(chunk);
     });
@@ -439,13 +445,9 @@ export function parseCliDataEnvelope<T>(
 }
 
 export function parseDoctorOutput(stdout: string): StarDoctorData {
-  return parseCliDataEnvelope(stdout, "star doctor", (raw) => {
-    const obj = expectRecord(raw, "star doctor.data");
-    return {
-      ok: expectBoolean(obj.ok, "doctor.ok"),
-      diagnostics: daemonDiagnosticsSchema.parse(obj.diagnostics),
-    };
-  });
+  return parseCliDataEnvelope(stdout, "star doctor", (raw) =>
+    doctorResponseSchema.parse(raw),
+  );
 }
 
 export function parseGcOutput(stdout: string, label = "star gc"): GcResponse {
@@ -700,6 +702,7 @@ export async function createIsolatedNodeContext(options: {
   readonly hub: StartedS4HubCompose;
   readonly fakeBinDir?: string;
   readonly syncIntervalMs?: number;
+  readonly initialHubMode?: "env" | "unconfigured";
 }): Promise<IsolatedNodeContext> {
   // Keep root prefix short so Unix domain socket paths always remain under 96 UTF-8 bytes.
   const rootDir = await mkdtemp(path.join(tmpdir(), "s4n-"));
@@ -756,10 +759,12 @@ export async function createIsolatedNodeContext(options: {
     starEnv.STAR_STATE_DIR = stateDir;
     starEnv.STAR_SOCKET_PATH = socketPath;
     starEnv.STAR_WORKTREES_DIR = worktreesDir;
-    starEnv.STAR_NODE_NAME = nodeId;
-    starEnv.STAR_HUB_URL = options.hub.baseUrl;
-    starEnv.STAR_HUB_INGEST_TOKEN = options.hub.ingestToken;
     starEnv.STAR_HUB_SYNC_INTERVAL_MS = String(options.syncIntervalMs ?? 200);
+    if (options.initialHubMode !== "unconfigured") {
+      starEnv.STAR_NODE_NAME = nodeId;
+      starEnv.STAR_HUB_URL = options.hub.baseUrl;
+      starEnv.STAR_HUB_INGEST_TOKEN = options.hub.ingestToken;
+    }
 
     // star-hub gets an empty home without ambient tokens; tests pass explicit --hub-url and --token.
     const starHubEnv: Record<string, string> = {
@@ -879,6 +884,10 @@ export async function stopStarDaemonCleanly(options: {
       ? { redactSecrets: options.redactSecrets }
       : {}),
   });
+  assert.ok(
+    doctorBefore.diagnostics !== undefined,
+    "Expected running daemon diagnostics in star doctor before stop",
+  );
   const pid = options.knownPid ?? doctorBefore.diagnostics.pid;
   if (options.knownPid !== undefined) {
     assert.equal(
@@ -955,6 +964,10 @@ export async function stopStarDaemonCleanly(options: {
       ? { redactSecrets: options.redactSecrets }
       : {}),
   });
+  assert.ok(
+    doctorAfter.diagnostics !== undefined,
+    "Expected running daemon diagnostics in star doctor after gc",
+  );
   assert.deepStrictEqual(
     doctorAfter.diagnostics.workerPool.managedProcesses,
     [],
@@ -973,15 +986,51 @@ export async function stopStarDaemonCleanly(options: {
   }
 
   if (isPidAlive(pid)) {
-    process.kill(pid, "SIGTERM");
+    const stopRes = await runCliSubprocess(
+      options.starBinPath,
+      ["daemon", "stop", "--json"],
+      {
+        cwd: options.cwd,
+        env: options.env,
+        timeoutMs: 30_000,
+        redactSecrets: options.redactSecrets,
+      },
+    );
+    assert.equal(
+      stopRes.timedOut,
+      false,
+      `star daemon stop --json timed out: ${stopRes.stderr || stopRes.stdout}`,
+    );
+    assert.equal(
+      stopRes.exitCode,
+      0,
+      `star daemon stop --json failed (exit=${String(stopRes.exitCode)}): ${stopRes.stderr || stopRes.stdout}`,
+    );
+    const stopData = parseCliDataEnvelope(
+      stopRes.stdout,
+      "star daemon stop",
+      (raw) => {
+        const obj = expectRecord(raw, "star daemon stop.data");
+        return {
+          stopped: expectBoolean(obj.stopped, "daemonStop.stopped"),
+          alreadyStopped: expectBoolean(
+            obj.alreadyStopped,
+            "daemonStop.alreadyStopped",
+          ),
+        };
+      },
+    );
+    assert.equal(
+      stopData.stopped,
+      true,
+      `Expected star daemon stop to confirm stopped=true, got ${JSON.stringify(stopData)}`,
+    );
     const exited = await waitForPidExit(pid, 10_000);
-    if (!exited) {
-      process.kill(pid, "SIGKILL");
-      await waitForPidExit(pid, 2_000);
-      throw new Error(
-        `Star daemon PID ${String(pid)} did not exit cleanly after SIGTERM.`,
-      );
-    }
+    assert.equal(
+      exited,
+      true,
+      `Star daemon PID ${String(pid)} did not exit cleanly after star daemon stop`,
+    );
   }
 
   return {

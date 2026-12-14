@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -15,6 +16,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import type { HubApi } from "@star/api/rpc";
 import {
@@ -3166,6 +3168,85 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
 
       assert.equal(trap.requestCount(), 0);
       assert.equal(existsSync(exportTargetDir), false);
+    },
+  );
+
+  void it(
+    "redacts STAR_HUB_READ_TOKEN / --token in HTTP failures and exits 0 silently on stdout EPIPE",
+    { timeout: 30_000 },
+    async (t) => {
+      const secretReadToken = "hub_read_sensitive_token_xyz_123";
+      const echoingServer = http.createServer((_req, res) => {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            code: "UNAUTHORIZED",
+            message: `Invalid token received: ${secretReadToken}`,
+          }),
+        );
+      });
+      await new Promise<void>((resolve) =>
+        echoingServer.listen(0, "127.0.0.1", resolve),
+      );
+      t.after(async () => {
+        await new Promise<void>((resolve) =>
+          echoingServer.close(() => resolve()),
+        );
+      });
+      const address = echoingServer.address();
+      assert.ok(address !== null && typeof address !== "string");
+      const hubUrl = `http://127.0.0.1:${String(address.port)}`;
+
+      const errRes = testRuntime({
+        args: ["nodes", "--hub-url", hubUrl, "--token", secretReadToken],
+      });
+      assert.equal(await runCli(errRes.runtime), 1);
+      assert.equal(errRes.stderr().includes(secretReadToken), false);
+      assert.match(errRes.stderr(), /\[REDACTED\]/u);
+
+      // Managed rejection with failing stderr write stays exit 1 (never 70).
+      const brokenManagedRuntime: CliRuntime = {
+        argv: ["node", identity.commandName, "nodes"],
+        cwd: process.cwd(),
+        env: { STAR_MANAGED: "1" },
+        identity,
+        write: () => {
+          throw new Error("stderr EPIPE");
+        },
+      };
+      assert.equal(await runCli(brokenManagedRuntime), 1);
+
+      // Subprocess broken stdout pipe exits 0 silently without uncaught EPIPE stack traces.
+      const pkgRoot = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../..",
+      );
+      const child = spawn(
+        process.execPath,
+        [
+          "--disable-warning=ExperimentalWarning",
+          "--conditions=source",
+          path.join(pkgRoot, "src", "cli.ts"),
+          "--schema",
+        ],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let childStderr = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => {
+        childStderr += chunk;
+      });
+      child.stdout.once("data", () => {
+        child.stdout.destroy();
+      });
+      const exitCode = await new Promise<number>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (code) => resolve(code ?? 1));
+      });
+      assert.equal(exitCode, 0, childStderr);
+      assert.equal(childStderr, "");
     },
   );
 });

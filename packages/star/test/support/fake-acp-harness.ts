@@ -36,6 +36,8 @@ export type FakeAcpTurnRule = {
   readonly ignoreInterrupt?: boolean | undefined;
   readonly keepAliveOnStdinEof?: boolean | undefined;
   readonly exitOnTurnFinishWhenStdinClosed?: boolean | undefined;
+  readonly interruptStartedFile?: string | undefined;
+  readonly waitForFileBeforeInterruptReply?: string | undefined;
   readonly interruptDelayMs?: number | undefined;
   readonly raceCompleteOnInterrupt?: boolean | undefined;
   readonly failTurn?: {
@@ -555,6 +557,13 @@ rl.on("line", (line) => {
         }
         if (rule.hangUntilInterrupt) {
           await cancelledPromise;
+          if (rule.interruptStartedFile) {
+            mkdirSync(path.dirname(rule.interruptStartedFile), { recursive: true });
+            writeFileSync(rule.interruptStartedFile, prompt, "utf8");
+          }
+          if (rule.waitForFileBeforeInterruptReply) {
+            await waitForFile(rule.waitForFileBeforeInterruptReply);
+          }
           if (rule.interruptDelayMs && rule.interruptDelayMs > 0) {
             await new Promise((r) => setTimeout(r, rule.interruptDelayMs));
           }
@@ -583,6 +592,13 @@ rl.on("line", (line) => {
           ]);
         }
         if (controller.signal.aborted) {
+          if (rule.interruptStartedFile) {
+            mkdirSync(path.dirname(rule.interruptStartedFile), { recursive: true });
+            writeFileSync(rule.interruptStartedFile, prompt, "utf8");
+          }
+          if (rule.waitForFileBeforeInterruptReply) {
+            await waitForFile(rule.waitForFileBeforeInterruptReply);
+          }
           if (rule.interruptDelayMs && rule.interruptDelayMs > 0) {
             await new Promise((r) => setTimeout(r, rule.interruptDelayMs));
           }
