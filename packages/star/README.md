@@ -50,4 +50,4 @@ See the [root README](https://github.com/boringparts/star#readme) for a complete
 
 ## License
 
-[MIT](./LICENSE) — Copyright (c) 2026 boringparts.
+[MIT](https://github.com/boringparts/star/blob/main/LICENSE) — Copyright (c) 2026 boringparts.

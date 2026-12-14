@@ -37,4 +37,4 @@ star-hub <command> --schema
 
 ## License
 
-[MIT](./LICENSE) — Copyright (c) 2026 boringparts.
+[MIT](https://github.com/boringparts/star/blob/main/LICENSE) — Copyright (c) 2026 boringparts.
