@@ -58,10 +58,15 @@
       "outputs": [],
       "tags": ["quality:light"]
     },
-    "//#dev": {
+    "//#prepare:npm-tarballs": {
+      "tags": ["work:preparation"],
+      "dependsOn": [
+        "@boringparts/star#build",
+        "@boringparts/star-hub#build",
+        "@star/api#build"
+      ],
       "cache": false,
-      "persistent": true,
-      "tags": ["work:development"]
+      "passThroughEnv": ["STAR_RELEASE_BATCH_DIR"]
     },
     "//#prepare:hub-images": {
       "tags": ["work:preparation"],
@@ -78,6 +83,7 @@
       ]
     },
     "//#test:release": {
+      "dependsOn": ["//#prepare:npm-tarballs"],
       "tags": ["quality:heavy"],
       "cache": false,
       "outputs": [],
@@ -90,9 +96,10 @@
         "REMOTE_CONTAINERS_IPC"
       ]
     },
-    "//#publication:pack": {
-      "tags": ["work:release"],
-      "cache": false
+    "//#dev": {
+      "cache": false,
+      "persistent": true,
+      "tags": ["work:development"]
     },
     "//#publication:publish": {
       "tags": ["work:release"],
