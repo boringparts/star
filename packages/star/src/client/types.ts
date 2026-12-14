@@ -3,8 +3,11 @@ import type {
   AgentSessionLifecycle,
   AgentSessionSummaryStatus,
   ArchiveMode,
+  CloseReceipt,
   EffortSelection,
   ExecutionTarget,
+  GcResponse,
+  InterruptResponse,
   KnownHarness,
   ObservedTarget,
   SessionArchiveSyncStatus,
@@ -19,6 +22,7 @@ import type {
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
+  WorktreeRetainedReason,
 } from "@star/protocol";
 
 export type {
@@ -26,8 +30,11 @@ export type {
   AgentSessionLifecycle,
   AgentSessionSummaryStatus,
   ArchiveMode,
+  CloseReceipt,
   EffortSelection,
   ExecutionTarget,
+  GcResponse,
+  InterruptResponse,
   KnownHarness,
   ObservedTarget,
   SessionArchiveSyncStatus,
@@ -42,6 +49,7 @@ export type {
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
+  WorktreeRetainedReason,
 };
 
 /** Identifier of an agent session (`ses_*`). */
@@ -105,6 +113,35 @@ export type GetStatusInput = {
 export type StatusResult = SessionStatusResponse | TurnStatusResponse;
 
 /**
+ * Input for interrupting an active or stopping turn.
+ *
+ * Supply either `id` (resolved as a session or turn ID), `sessionId`,
+ * `turnId`, or `sessionId`/`id` paired with `turnId` for kernel-verified
+ * ownership (`turn.sessionId === sessionId`).
+ */
+export type InterruptInput = {
+  readonly id?: string | undefined;
+  readonly sessionId?: SessionId | undefined;
+  readonly turnId?: TurnId | undefined;
+};
+
+/** Input for closing an agent session and optionally forcing worker stop or preserving its worktree. */
+export type CloseSessionInput = {
+  readonly sessionId: SessionId;
+  readonly force?: boolean | undefined;
+  readonly keepWorktree?: boolean | undefined;
+};
+
+/** Receipt returned by `StarClient.closeSession`. */
+export type CloseSessionResponse = CloseReceipt;
+
+/** Input for reclaiming idle worker processes and obsolete worktrees. */
+export type GcInput = {
+  /** Override minimum idle age in milliseconds before evicting idle workers (defaults to daemon setting). */
+  readonly idleMs?: number | undefined;
+};
+
+/**
  * Typed Node.js client for interacting with the local `star` node daemon
  * over IPC without spawning a shell or bypassing daemon rules.
  */
@@ -128,4 +165,16 @@ export interface StarClient {
     input: GetStatusInput,
     options?: RequestCallOptions,
   ): Promise<StatusResult>;
+
+  interrupt(
+    input: InterruptInput,
+    options?: RequestCallOptions,
+  ): Promise<InterruptResponse>;
+
+  closeSession(
+    input: CloseSessionInput,
+    options?: RequestCallOptions,
+  ): Promise<CloseSessionResponse>;
+
+  gc(input?: GcInput, options?: RequestCallOptions): Promise<GcResponse>;
 }

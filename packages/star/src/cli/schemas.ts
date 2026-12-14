@@ -30,6 +30,7 @@ import {
   urlSafeIdSchema,
   workspaceModeSchema,
   workspaceSchema,
+  worktreeRetainedReasonSchema,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -186,6 +187,7 @@ export const killInputSchema = z.object({
 export const closeOutputSchema = z.object({
   session: agentSessionSchema,
   worktreeRetained: z.boolean(),
+  worktreeRetainedReason: worktreeRetainedReasonSchema.optional(),
   preservedGitRef: z.string().min(1).optional(),
 });
 
@@ -193,6 +195,10 @@ export const gcInputSchema = z.object({
   idleMs: z
     .string()
     .regex(/^\d+$/u, "Must be a non-negative integer.")
+    .refine((value) => {
+      const parsed = Number(value);
+      return Number.isSafeInteger(parsed) && parsed >= 0;
+    }, "Must be a non-negative safe integer.")
     .optional(),
 });
 

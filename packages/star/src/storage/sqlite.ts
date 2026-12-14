@@ -1,5 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, statfsSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statfsSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
@@ -475,6 +482,188 @@ function isSignalTargetAlive(target: number): boolean {
   }
 }
 
+export type VerifiedWorkerProcessIdentityVerdict =
+  | { readonly kind: "unverified" }
+  | { readonly kind: "already_dead" }
+  | {
+      readonly kind: "verified_alive";
+      readonly canSignalLeader: boolean;
+      readonly canSignalGroup: boolean;
+    };
+
+function readLinuxBootId(): string {
+  try {
+    return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  } catch {
+    return "noboot";
+  }
+}
+
+function parseLinuxStatAfterComm(statRaw: string):
+  | {
+      readonly pgrp: number;
+      readonly startTicks: bigint;
+    }
+  | undefined {
+  const closeParen = statRaw.lastIndexOf(")");
+  if (closeParen === -1) {
+    return undefined;
+  }
+  const rest = statRaw
+    .slice(closeParen + 1)
+    .trim()
+    .split(/\s+/u);
+  const pgrpRaw = rest[2];
+  const startRaw = rest[19];
+  if (
+    pgrpRaw === undefined ||
+    startRaw === undefined ||
+    !/^\d+$/u.test(pgrpRaw) ||
+    !/^\d+$/u.test(startRaw)
+  ) {
+    return undefined;
+  }
+  return {
+    pgrp: Number.parseInt(pgrpRaw, 10),
+    startTicks: BigInt(startRaw),
+  };
+}
+
+/**
+ * Captures an OS-verifiable process identity token (`linux:<bootId>:<startTicks>`)
+ * so delayed force-close checks can detect PID wraparound/recycling before signaling.
+ */
+export function readProcessIdentity(pid: number): string | undefined {
+  if (!Number.isInteger(pid) || pid <= 0 || process.platform !== "linux") {
+    return undefined;
+  }
+  try {
+    const statRaw = readFileSync(`/proc/${String(pid)}/stat`, "utf8");
+    const parsed = parseLinuxStatAfterComm(statRaw);
+    if (parsed === undefined) {
+      return undefined;
+    }
+    return `linux:${readLinuxBootId()}:${parsed.startTicks.toString()}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseRecordedProcessIdentity(
+  token: string,
+): { readonly bootId: string; readonly startTicks: bigint } | undefined {
+  const match = /^linux:([^:]+):(\d+)$/u.exec(token);
+  if (match === null) {
+    return undefined;
+  }
+  const [, bootId, ticksStr] = match;
+  if (bootId === undefined || ticksStr === undefined) {
+    return undefined;
+  }
+  return {
+    bootId,
+    startTicks: BigInt(ticksStr),
+  };
+}
+
+function areGroupMembersStartedAtOrAfter(
+  pgid: number,
+  recordedStartTicks: bigint,
+): boolean {
+  try {
+    let foundMember = false;
+    for (const entry of readdirSync("/proc", { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^\d+$/u.test(entry.name)) {
+        continue;
+      }
+      try {
+        const statRaw = readFileSync(`/proc/${entry.name}/stat`, "utf8");
+        const parsed = parseLinuxStatAfterComm(statRaw);
+        if (parsed !== undefined && parsed.pgrp === pgid) {
+          if (parsed.startTicks < recordedStartTicks) {
+            return false;
+          }
+          foundMember = true;
+        }
+      } catch {
+        // Process exited concurrently while scanning /proc.
+      }
+    }
+    return foundMember;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies whether a recorded worker PID/PGID still refers to the exact process
+ * instance recorded when the turn started (or its strictly younger PGID children).
+ */
+export function verifyWorkerProcessIdentity(options: {
+  readonly pid: number | undefined;
+  readonly pgid: number | undefined;
+  readonly processIdentity: string | undefined;
+}): VerifiedWorkerProcessIdentityVerdict {
+  const { pid, pgid, processIdentity } = options;
+  if (
+    pid === undefined ||
+    pid <= 0 ||
+    pid === process.pid ||
+    processIdentity === undefined ||
+    process.platform !== "linux"
+  ) {
+    return { kind: "unverified" };
+  }
+  if (pgid !== undefined && (pgid <= 0 || pgid === process.pid)) {
+    return { kind: "unverified" };
+  }
+
+  const expected = parseRecordedProcessIdentity(processIdentity);
+  if (expected === undefined) {
+    return { kind: "unverified" };
+  }
+
+  const currentBootId = readLinuxBootId();
+  if (
+    expected.bootId !== "noboot" &&
+    currentBootId !== "noboot" &&
+    expected.bootId !== currentBootId
+  ) {
+    return !isWorkerProcessOrGroupAlive(pid, pgid)
+      ? { kind: "already_dead" }
+      : { kind: "unverified" };
+  }
+
+  const currentIdentity = readProcessIdentity(pid);
+  if (currentIdentity !== undefined) {
+    if (currentIdentity !== processIdentity) {
+      // Leader PID was recycled by the OS to an unrelated process.
+      return { kind: "unverified" };
+    }
+    return {
+      kind: "verified_alive",
+      canSignalLeader: true,
+      canSignalGroup: pgid !== undefined && pgid > 0 && pgid !== process.pid,
+    };
+  }
+
+  // Leader PID has exited; confirm whether an orphaned descendant process group remains.
+  if (pgid === undefined || !isSignalTargetAlive(-pgid)) {
+    return { kind: "already_dead" };
+  }
+  if (
+    pgid === pid &&
+    areGroupMembersStartedAtOrAfter(pgid, expected.startTicks)
+  ) {
+    return {
+      kind: "verified_alive",
+      canSignalLeader: false,
+      canSignalGroup: true,
+    };
+  }
+  return { kind: "unverified" };
+}
+
 export function isWorkerProcessOrGroupAlive(
   pid: number | undefined,
   pgid: number | undefined,
@@ -623,6 +812,7 @@ export class StarStorage {
         has_transcript_gap INTEGER NOT NULL DEFAULT 0,
         worker_pid INTEGER,
         worker_pgid INTEGER,
+        worker_process_identity TEXT,
         started_at TEXT NOT NULL,
         ended_at TEXT,
         UNIQUE(session_id, turn_seq)
@@ -804,6 +994,7 @@ export class StarStorage {
     this.#ensureColumn("outbox", "session_id", "TEXT");
     this.#ensureColumn("outbox", "conflict_error", "TEXT");
     this.#ensureColumn("turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn("turns", "worker_process_identity", "TEXT");
   }
 
   #ensureColumn(table: string, column: string, definition: string): void {
@@ -2364,12 +2555,20 @@ export class StarStorage {
     turnId: string,
     pid: number,
     pgid: number | undefined,
+    options?: {
+      readonly processIdentity?: string | undefined;
+      readonly skipIdentityLookup?: boolean | undefined;
+    },
   ): void {
+    const processIdentity =
+      options?.skipIdentityLookup === true
+        ? undefined
+        : (options?.processIdentity ?? readProcessIdentity(pid));
     this.#db
       .prepare(
-        "UPDATE turns SET worker_pid = ?, worker_pgid = ? WHERE turn_id = ?",
+        "UPDATE turns SET worker_pid = ?, worker_pgid = ?, worker_process_identity = ? WHERE turn_id = ?",
       )
-      .run(pid, pgid ?? null, turnId);
+      .run(pid, pgid ?? null, processIdentity ?? null, turnId);
   }
 
   /**
@@ -3852,11 +4051,17 @@ export class StarStorage {
     return raw === undefined ? undefined : this.#projectTurn(asPlainRow(raw));
   }
 
-  getTurnWorkerProcess(
-    turnId: string,
-  ): { readonly pid?: number; readonly pgid?: number } | undefined {
+  getTurnWorkerProcess(turnId: string):
+    | {
+        readonly pid?: number;
+        readonly pgid?: number;
+        readonly processIdentity?: string;
+      }
+    | undefined {
     const raw = this.#db
-      .prepare("SELECT worker_pid, worker_pgid FROM turns WHERE turn_id = ?")
+      .prepare(
+        "SELECT worker_pid, worker_pgid, worker_process_identity FROM turns WHERE turn_id = ?",
+      )
       .get(turnId);
     if (raw === undefined) {
       return undefined;
@@ -3864,10 +4069,47 @@ export class StarStorage {
     const row = asPlainRow(raw);
     const pid = optNum(row, "worker_pid");
     const pgid = optNum(row, "worker_pgid");
+    const processIdentity = optStr(row, "worker_process_identity");
     return {
       ...(pid !== undefined ? { pid } : {}),
       ...(pgid !== undefined ? { pgid } : {}),
+      ...(processIdentity !== undefined ? { processIdentity } : {}),
     };
+  }
+
+  listOtherNonTerminalTurnsForWorkerProcess(
+    turnId: string,
+    pid: number | undefined,
+    pgid: number | undefined,
+  ): readonly { readonly sessionId: string; readonly turnId: string }[] {
+    if (pid === undefined && pgid === undefined) {
+      return [];
+    }
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [turnId];
+    if (pid !== undefined) {
+      clauses.push("worker_pid = ?");
+      params.push(pid);
+    }
+    if (pgid !== undefined) {
+      clauses.push("worker_pgid = ?");
+      params.push(pgid);
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT session_id, turn_id FROM turns
+         WHERE status IN ('running', 'stopping', 'unknown')
+           AND turn_id != ?
+           AND (${clauses.join(" OR ")})`,
+      )
+      .all(...params);
+    return rows.map((raw) => {
+      const row = asPlainRow(raw);
+      return {
+        sessionId: reqStr(row, "session_id"),
+        turnId: reqStr(row, "turn_id"),
+      };
+    });
   }
 
   updateSessionWorkspace(

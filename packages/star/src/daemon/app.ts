@@ -5,6 +5,7 @@ import {
   doctorRequestSchema,
   entryIdParamSchema,
   gcRequestSchema,
+  interruptRequestSchema,
   invokeRequestSchema,
   milestonesQuerySchema,
   modelsQuerySchema,
@@ -278,6 +279,29 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       },
     )
     .post(
+      "/v1/interrupt",
+      zValidator("json", interruptRequestSchema),
+      async (c) => {
+        const body = c.req.valid("json");
+        const outcome = await coordinator.interrupt(body);
+        if (!outcome.ok) {
+          switch (outcome.error.status) {
+            case 400:
+              return c.json(outcome.error.body, 400);
+            case 409:
+              return c.json(outcome.error.body, 409);
+            case 422:
+              return c.json(outcome.error.body, 422);
+            case 507:
+              return c.json(outcome.error.body, 507);
+            default:
+              return c.json(outcome.error.body, 404);
+          }
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
+    .post(
       "/v1/turns/:turnId/interrupt",
       zValidator("param", turnIdParamSchema),
       async (c) => {
@@ -294,7 +318,7 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       zValidator("param", sessionIdParamSchema),
       async (c) => {
         const { sessionId } = c.req.valid("param");
-        const outcome = await coordinator.interruptByTarget(sessionId);
+        const outcome = await coordinator.interruptSession(sessionId);
         if (!outcome.ok) {
           return outcome.error.status === 409
             ? c.json(outcome.error.body, 409)

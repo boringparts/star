@@ -261,10 +261,15 @@ void test(
   createStarClient as createFromRoot,
   isStarClientError,
   StarClientError,
+  type CloseReceipt,
+  type CloseSessionResponse,
+  type GcResponse,
+  type InterruptResponse,
   type ListSessionsResponse,
   type SessionStatusResponse,
   type StarClient,
   type TurnStatusResponse,
+  type WorktreeRetainedReason,
 } from "@star/star";
 import { createStarClient } from "@star/star/client";
 
@@ -286,9 +291,25 @@ async function exerciseTypes(): Promise<void> {
       const ts: TurnStatusResponse = await client.getTurnStatus({
         turnId: ss.latestTurn.turnId,
       });
+      const ir: InterruptResponse = await client.interrupt({
+        sessionId: first.sessionId,
+        turnId: ss.latestTurn.turnId,
+      });
       void ts.turn.status;
+      void ir.status;
     }
+    const closed: CloseSessionResponse = await client.closeSession({
+      sessionId: first.sessionId,
+      force: false,
+      keepWorktree: true,
+    });
+    const receipt: CloseReceipt = closed;
+    const retainedReason: WorktreeRetainedReason | undefined =
+      receipt.worktreeRetainedReason;
+    void retainedReason;
   }
+  const gcSummary: GcResponse = await client.gc({ idleMs: 0 });
+  void gcSummary.evictedWorkerCount;
   try {
     await client.getStatus({ id: "ses_check" });
   } catch (error) {
@@ -303,6 +324,8 @@ void exerciseTypes;
 
 // @ts-expect-error limit must be a number, not a string
 void client.listSessions({ allRepos: true, limit: "10" });
+// @ts-expect-error idleMs must be a number, not a string
+void client.gc({ idleMs: "0" });
 `,
         "utf8",
       );
@@ -465,7 +488,13 @@ const idleStatus = await sdk.getStatus({ id: sessionId });
 assert.equal(idleStatus.kind, "session");
 assert.equal(idleStatus.session.summaryStatus, "idle");
 
-execFileSync(packedBin, ["close", sessionId], { cwd: repoDir, encoding: "utf8" });
+const closedReceipt = await sdk.closeSession({ sessionId });
+assert.equal(closedReceipt.session.lifecycle, "closed");
+assert.equal(closedReceipt.worktreeRetained, false);
+assert.equal(closedReceipt.worktreeRetainedReason, undefined);
+
+const gcReceipt = await sdk.gc({ idleMs: 0 });
+assert.equal(typeof gcReceipt.evictedWorkerCount, "number");
 
 const closedTurn = await sdk.getStatus({ id: turnId });
 assert.equal(closedTurn.kind, "turn");
@@ -480,6 +509,10 @@ await assert.rejects(
 await assert.rejects(
   () => sdk.getStatus({ id: "ses_nonexistent" }),
   (err) => isStarClientError(err) && err.category === "not_found",
+);
+await assert.rejects(
+  () => sdk.interrupt({ id: "nosuchsession", turnId }),
+  (err) => isStarClientError(err) && err.category === "not_found" && err.code === "SESSION_NOT_FOUND",
 );
 
 const diagRes = JSON.parse(

@@ -8,6 +8,7 @@ import type {
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
+  WorktreeRetainedReason,
 } from "@star/protocol";
 
 import { resolveExistingDirectory } from "../shared/paths.ts";
@@ -389,6 +390,7 @@ export async function inspectWorkspaceLiveState(workspace: Workspace): Promise<{
 
 export type ReclaimWorktreeResult = {
   readonly worktreeRetained: boolean;
+  readonly retainedReason?: WorktreeRetainedReason | undefined;
   readonly removed: boolean;
   readonly headCommit?: string;
   readonly dirty?: WorkspaceDirtyState;
@@ -448,6 +450,7 @@ export async function reclaimWorktreeIfSafe(options: {
   if (keep || protectedDirty) {
     return {
       worktreeRetained: true,
+      retainedReason: keep ? "keep_worktree" : "dirty_worktree",
       removed: false,
       ...(live.headCommit !== undefined ? { headCommit: live.headCommit } : {}),
       ...(live.dirty !== undefined ? { dirty: live.dirty } : {}),
@@ -483,6 +486,7 @@ export async function reclaimWorktreeIfSafe(options: {
       if (!refResult.ok) {
         return {
           worktreeRetained: true,
+          retainedReason: "git_ref_preserve_failed",
           removed: false,
           headCommit: live.headCommit,
           ...(live.dirty !== undefined ? { dirty: live.dirty } : {}),
@@ -497,6 +501,7 @@ export async function reclaimWorktreeIfSafe(options: {
   if (workspace.repoRoot === undefined) {
     return {
       worktreeRetained: true,
+      retainedReason: "missing_repo_root",
       removed: false,
       ...(live.headCommit !== undefined ? { headCommit: live.headCommit } : {}),
       ...(live.dirty !== undefined ? { dirty: live.dirty } : {}),
@@ -514,6 +519,7 @@ export async function reclaimWorktreeIfSafe(options: {
   } catch {
     return {
       worktreeRetained: true,
+      retainedReason: "git_worktree_remove_failed",
       removed: false,
       ...(live.headCommit !== undefined ? { headCommit: live.headCommit } : {}),
       ...(live.dirty !== undefined ? { dirty: live.dirty } : {}),

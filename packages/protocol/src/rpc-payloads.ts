@@ -14,6 +14,7 @@ import {
   requestIdSchema,
   sessionIdSchema,
   turnIdSchema,
+  urlSafeIdSchema,
 } from "./identifiers.ts";
 import { milestoneEventSchema } from "./milestone.ts";
 import {
@@ -166,6 +167,13 @@ export const waitResponseSchema = z.object({
 });
 export type WaitResponse = z.output<typeof waitResponseSchema>;
 
+export const interruptRequestSchema = z.strictObject({
+  id: urlSafeIdSchema.optional(),
+  sessionId: sessionIdSchema.optional(),
+  turnId: turnIdSchema.optional(),
+});
+export type InterruptRequest = z.output<typeof interruptRequestSchema>;
+
 export const interruptResponseSchema = z.object({
   turnId: turnIdSchema,
   sessionId: sessionIdSchema,
@@ -202,9 +210,21 @@ export const closeRequestSchema = z.strictObject({
 });
 export type CloseRequest = z.output<typeof closeRequestSchema>;
 
+export const worktreeRetainedReasonSchema = z.enum([
+  "keep_worktree",
+  "dirty_worktree",
+  "git_ref_preserve_failed",
+  "missing_repo_root",
+  "git_worktree_remove_failed",
+]);
+export type WorktreeRetainedReason = z.output<
+  typeof worktreeRetainedReasonSchema
+>;
+
 export const closeReceiptSchema = z.object({
   session: agentSessionSchema,
   worktreeRetained: z.boolean(),
+  worktreeRetainedReason: worktreeRetainedReasonSchema.optional(),
   preservedGitRef: z.string().min(1).optional(),
 });
 export type CloseReceipt = z.output<typeof closeReceiptSchema>;

@@ -52,6 +52,7 @@ import {
   type OpenCodeCatalogLookupEntry,
 } from "./opencode-protocol.ts";
 import type {
+  ForceStopTurnWorkerResult,
   HarnessAdapter,
   HarnessProbeOutcome,
   HarnessStreamEvent,
@@ -248,6 +249,7 @@ class OpenCodeServerLease {
 
   idleSince: string | undefined = undefined;
   catalogEventVersion = 0;
+  draining = false;
   terminating = false;
 
   #isAlive = true;
@@ -481,7 +483,12 @@ class OpenCodeServerLease {
   }
 
   get isAlive(): boolean {
-    return this.#isAlive && !this.terminating && this.child.exitCode === null;
+    return (
+      this.#isAlive &&
+      !this.draining &&
+      !this.terminating &&
+      this.child.exitCode === null
+    );
   }
 
   get pid(): number | undefined {
@@ -863,6 +870,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
   readonly #modelHasCostByDirAndModel = new Map<string, boolean>();
   readonly #sessionIdsOpen = new Set<string>();
   readonly #inflightQuotaPromises = new Set<Promise<unknown>>();
+  readonly #pendingInterruptsByStarSession = new Map<
+    string,
+    Set<Promise<void>>
+  >();
+  readonly #pendingInterruptsByNativeSession = new Map<
+    string,
+    Set<Promise<void>>
+  >();
 
   constructor(options: OpenCodeAdapterOptions) {
     this.#daemonEnv = options.daemonEnv;
@@ -1333,13 +1348,72 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
   }
 
+  async #awaitPendingInterrupts(
+    starSessionId: string,
+    nativeSessionId?: string,
+  ): Promise<void> {
+    while (true) {
+      const pending: Promise<void>[] = [];
+      const byStar = this.#pendingInterruptsByStarSession.get(starSessionId);
+      if (byStar !== undefined) {
+        pending.push(...byStar);
+      }
+      if (nativeSessionId !== undefined) {
+        const byNative =
+          this.#pendingInterruptsByNativeSession.get(nativeSessionId);
+        if (byNative !== undefined) {
+          pending.push(...byNative);
+        }
+      }
+      if (pending.length === 0) {
+        return;
+      }
+      await Promise.allSettled(pending);
+    }
+  }
+
+  #trackInterruptCascade(
+    starSessionId: string,
+    nativeSessionId: string,
+    promise: Promise<void>,
+  ): void {
+    let byStar = this.#pendingInterruptsByStarSession.get(starSessionId);
+    if (byStar === undefined) {
+      byStar = new Set();
+      this.#pendingInterruptsByStarSession.set(starSessionId, byStar);
+    }
+    byStar.add(promise);
+
+    let byNative = this.#pendingInterruptsByNativeSession.get(nativeSessionId);
+    if (byNative === undefined) {
+      byNative = new Set();
+      this.#pendingInterruptsByNativeSession.set(nativeSessionId, byNative);
+    }
+    byNative.add(promise);
+
+    void promise.finally(() => {
+      byStar.delete(promise);
+      if (byStar.size === 0) {
+        this.#pendingInterruptsByStarSession.delete(starSessionId);
+      }
+      byNative.delete(promise);
+      if (byNative.size === 0) {
+        this.#pendingInterruptsByNativeSession.delete(nativeSessionId);
+      }
+    });
+  }
+
   async #releaseLeaseIfIdle(lease: OpenCodeServerLease): Promise<void> {
     if (
+      !lease.draining &&
+      !lease.terminating &&
       lease.activeBorrows === 0 &&
       lease.openSessionIds.size === 0 &&
       lease.activeTurnIds.size === 0 &&
+      this.#pendingInterruptsByNativeSession.size === 0 &&
       this.#residentLease === lease
     ) {
+      lease.draining = true;
       this.#residentLease = undefined;
       this.#invalidateCatalogCache();
       await this.#terminateAndRecord(lease);
@@ -2514,6 +2588,11 @@ export class OpenCodeAdapter implements HarnessAdapter {
       };
     }
 
+    await this.#awaitPendingInterrupts(
+      request.sessionId,
+      request.nativeSessionId,
+    );
+
     let lease: OpenCodeServerLease;
     let cacheHit = false;
     try {
@@ -2708,13 +2787,16 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
         lease.activeTurnsByTurnId.set(request.turnId, turnState);
 
-        void lease
-          .postJson(
-            `/api/session/${encodeURIComponent(nativeSessionId)}/prompt`,
-            { text: request.prompt },
-            openCodePromptResponseSchema,
-          )
-          .then((promptRes) => {
+        void this.#awaitPendingInterrupts(request.sessionId, nativeSessionId)
+          .then(async () => {
+            if (settled) {
+              return;
+            }
+            const promptRes = await lease.postJson(
+              `/api/session/${encodeURIComponent(nativeSessionId)}/prompt`,
+              { text: request.prompt },
+              openCodePromptResponseSchema,
+            );
             turnState.inboxID = promptRes.data.id;
             turnState.promptPosted = true;
             onTurnDispatched?.(workerHandle);
@@ -2786,10 +2868,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
     lease: OpenCodeServerLease,
     nativeSessionId: string,
     preferInboxId?: string,
+    shouldContinue?: () => boolean,
   ): Promise<
     | { readonly ok: true; readonly remainingCount: number }
     | { readonly ok: false; readonly error: string }
   > {
+    if (shouldContinue !== undefined && !shouldContinue()) {
+      return { ok: false, error: "Turn already settled" };
+    }
     if (preferInboxId !== undefined) {
       await lease
         .requestRaw(
@@ -2798,13 +2884,22 @@ export class OpenCodeAdapter implements HarnessAdapter {
         )
         .catch(() => {});
     }
+    if (shouldContinue !== undefined && !shouldContinue()) {
+      return { ok: false, error: "Turn already settled" };
+    }
     try {
       const inboxRes = await lease.getJson(
         `/api/session/${encodeURIComponent(nativeSessionId)}/inbox`,
         openCodeInboxListResponseSchema,
       );
+      if (shouldContinue !== undefined && !shouldContinue()) {
+        return { ok: false, error: "Turn already settled" };
+      }
       let remaining = 0;
       for (const item of inboxRes.data) {
+        if (shouldContinue !== undefined && !shouldContinue()) {
+          return { ok: false, error: "Turn already settled" };
+        }
         try {
           await lease.requestRaw(
             `/api/session/${encodeURIComponent(nativeSessionId)}/inbox/${encodeURIComponent(item.id)}`,
@@ -2827,7 +2922,12 @@ export class OpenCodeAdapter implements HarnessAdapter {
     lease: OpenCodeServerLease,
     turn: ActiveOpenCodeTurn,
   ): Promise<void> {
-    if (!lease.isAlive || !turn.promptPosted) {
+    const isTurnActive = (): boolean =>
+      lease.isAlive &&
+      !lease.terminating &&
+      lease.activeTurnsByTurnId.get(turn.request.turnId) === turn;
+
+    if (!isTurnActive() || !turn.promptPosted) {
       return;
     }
     if (turn.interruptCascadePromise !== undefined) {
@@ -2839,16 +2939,21 @@ export class OpenCodeAdapter implements HarnessAdapter {
     const runner = (async () => {
       do {
         turn.interruptCascadePending = false;
-        if (
-          !lease.isAlive ||
-          !lease.activeTurnsByTurnId.has(turn.request.turnId)
-        ) {
+        if (!isTurnActive()) {
           break;
         }
         const nativeSessionId = turn.nativeSessionId;
 
         // 1. Withdraw undelivered prompt & queued items before interrupting active work.
-        await this.#withdrawInboxItems(lease, nativeSessionId, turn.inboxID);
+        await this.#withdrawInboxItems(
+          lease,
+          nativeSessionId,
+          turn.inboxID,
+          isTurnActive,
+        );
+        if (!isTurnActive()) {
+          break;
+        }
 
         // 2. Cascade interrupt/cancel across all running descendant jobs BEFORE interrupting
         // the parent so job cancellation's synthetic wakeup can be swept before parent idles.
@@ -2875,8 +2980,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
             });
           }
         }
+        if (!isTurnActive()) {
+          break;
+        }
 
         for (const job of jobsList) {
+          if (!isTurnActive()) {
+            break;
+          }
           if (job.kind === "subagent" && job.childSessionID !== undefined) {
             await lease
               .requestRaw(
@@ -2884,6 +2995,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
                 { method: "POST" },
               )
               .catch(() => {});
+            if (!isTurnActive()) {
+              break;
+            }
           }
           await lease
             .requestRaw(
@@ -2891,6 +3005,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
               { method: "POST" },
             )
             .catch(() => {});
+          if (!isTurnActive()) {
+            break;
+          }
           if (job.kind === "shell" && job.shellID !== undefined) {
             await lease
               .requestRaw(`/api/shell/${encodeURIComponent(job.shellID)}`, {
@@ -2899,10 +3016,21 @@ export class OpenCodeAdapter implements HarnessAdapter {
               .catch(() => {});
           }
         }
+        if (!isTurnActive()) {
+          break;
+        }
 
         // 3. Sweep any synthetic `<background-result state="cancelled">` inbox items
         // enqueued by job cancellation, then interrupt the parent session cleanly.
-        await this.#withdrawInboxItems(lease, nativeSessionId);
+        await this.#withdrawInboxItems(
+          lease,
+          nativeSessionId,
+          undefined,
+          isTurnActive,
+        );
+        if (!isTurnActive()) {
+          break;
+        }
 
         const interruptRes = await lease
           .postJson(
@@ -2911,6 +3039,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
             openCodeInterruptResponseSchema,
           )
           .catch(() => undefined);
+        if (!isTurnActive()) {
+          break;
+        }
 
         if (turn.request.tracingEnabled) {
           turn.onEvent({
@@ -2924,7 +3055,12 @@ export class OpenCodeAdapter implements HarnessAdapter {
         const finalInbox = await this.#withdrawInboxItems(
           lease,
           nativeSessionId,
+          undefined,
+          isTurnActive,
         );
+        if (!isTurnActive()) {
+          break;
+        }
         if (!finalInbox.ok && turn.request.tracingEnabled) {
           turn.onEvent({
             kind: "trace",
@@ -2952,12 +3088,17 @@ export class OpenCodeAdapter implements HarnessAdapter {
           });
           break;
         }
-      } while (turn.interruptCascadePending);
+      } while (turn.interruptCascadePending && isTurnActive());
     })().finally(() => {
       turn.interruptCascadePromise = undefined;
     });
 
     turn.interruptCascadePromise = runner;
+    this.#trackInterruptCascade(
+      turn.request.sessionId,
+      turn.nativeSessionId,
+      runner,
+    );
     await runner;
   }
 
@@ -2977,6 +3118,40 @@ export class OpenCodeAdapter implements HarnessAdapter {
     await this.#performInterruptCascade(lease, turn);
   }
 
+  async forceStopTurnWorker(
+    turnId: string,
+  ): Promise<ForceStopTurnWorkerResult> {
+    const lease = this.#residentLease;
+    if (lease === undefined || !lease.activeTurnIds.has(turnId)) {
+      return { kind: "not_found" };
+    }
+    const blockingTurnIds = [...lease.activeTurnIds].filter(
+      (id) => id !== turnId,
+    );
+    if (blockingTurnIds.length > 0 || lease.activeBorrows > 1) {
+      return {
+        kind: "shared_refused",
+        blockingTurnIds,
+      };
+    }
+
+    lease.draining = true;
+    this.#residentLease = undefined;
+    this.#invalidateCatalogCache();
+    await this.#terminateAndRecord(lease);
+
+    const groupStopped =
+      process.platform === "win32" ||
+      lease.pgid === undefined ||
+      !isProcessGroupAlive(lease.pgid);
+    const processStopped =
+      lease.child.exitCode !== null || lease.child.signalCode !== null;
+    return {
+      kind: "stopped",
+      confirmed: groupStopped && processStopped,
+    };
+  }
+
   async closeSession(sessionId: string): Promise<void> {
     this.#sessionIdsOpen.delete(sessionId);
     const lease = this.#residentLease;
@@ -2992,8 +3167,11 @@ export class OpenCodeAdapter implements HarnessAdapter {
     const lease = this.#residentLease;
     if (
       lease === undefined ||
+      lease.draining ||
+      lease.terminating ||
       lease.activeBorrows > 0 ||
-      lease.activeTurnIds.size > 0
+      lease.activeTurnIds.size > 0 ||
+      this.#pendingInterruptsByNativeSession.size > 0
     ) {
       return { evictedCount: 0, evictedPids: [] };
     }
@@ -3020,7 +3198,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
     if (!shouldEvict) {
       return { evictedCount: 0, evictedPids: [] };
     }
-    const pid = lease.isAlive ? lease.pid : undefined;
+    lease.draining = true;
+    const pid = lease.pid;
     this.#evictions += 1;
     if (this.#residentLease === lease) {
       this.#residentLease = undefined;

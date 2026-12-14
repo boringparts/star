@@ -2,7 +2,10 @@ import path from "node:path";
 
 import {
   agentSessionSummaryStatusSchema,
+  closeReceiptSchema,
   daemonErrorBodySchema,
+  gcResponseSchema,
+  interruptResponseSchema,
   isManagedSubagentEnv,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
@@ -15,9 +18,15 @@ import type { z } from "zod";
 import { ensureDaemonClient } from "../rpc/ensure-daemon.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
+  CloseSessionInput,
+  CloseSessionResponse,
+  GcInput,
+  GcResponse,
   GetSessionStatusInput,
   GetStatusInput,
   GetTurnStatusInput,
+  InterruptInput,
+  InterruptResponse,
   ListSessionsInput,
   ListSessionsResponse,
   RequestCallOptions,
@@ -572,6 +581,134 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         }
         throw error;
       }
+    },
+
+    async interrupt(
+      input: InterruptInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<InterruptResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+
+      if (input.id !== undefined) {
+        validateUrlSafeIdentifier(input.id, "Target ID");
+      }
+      if (input.sessionId !== undefined) {
+        validateUrlSafeIdentifier(input.sessionId, "Session ID");
+      }
+      if (input.turnId !== undefined) {
+        validateUrlSafeIdentifier(input.turnId, "Turn ID");
+      }
+      if (
+        input.id !== undefined &&
+        input.sessionId !== undefined &&
+        input.id !== input.sessionId
+      ) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "CONFLICTING_OPTIONS",
+          message: "Cannot combine differing 'id' and 'sessionId' values.",
+          retryable: false,
+        });
+      }
+      if (
+        input.id === undefined &&
+        input.sessionId === undefined &&
+        input.turnId === undefined
+      ) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "INVALID_ARGUMENT",
+          message: "Specify 'id', 'sessionId', or 'turnId'.",
+          retryable: false,
+        });
+      }
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.interrupt.$post(
+            {
+              json: {
+                ...(input.id !== undefined ? { id: input.id } : {}),
+                ...(input.sessionId !== undefined
+                  ? { sessionId: input.sessionId }
+                  : {}),
+                ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        interruptResponseSchema,
+      );
+    },
+
+    async closeSession(
+      input: CloseSessionInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<CloseSessionResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      validateUrlSafeIdentifier(input.sessionId, "Session ID");
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.sessions[":sessionId"].close.$post(
+            {
+              param: { sessionId: input.sessionId },
+              json: {
+                ...(input.force !== undefined ? { force: input.force } : {}),
+                ...(input.keepWorktree !== undefined
+                  ? { keepWorktree: input.keepWorktree }
+                  : {}),
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        closeReceiptSchema,
+      );
+    },
+
+    async gc(
+      input?: GcInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<GcResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+
+      if (
+        input?.idleMs !== undefined &&
+        (!Number.isSafeInteger(input.idleMs) || input.idleMs < 0)
+      ) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "INVALID_ARGUMENT",
+          message: "Option 'idleMs' must be a non-negative safe integer.",
+          retryable: false,
+        });
+      }
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.gc.$post(
+            {
+              json:
+                input?.idleMs !== undefined
+                  ? { idleWorkerMaxAgeMs: input.idleMs }
+                  : {},
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        gcResponseSchema,
+      );
     },
   };
 }

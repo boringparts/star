@@ -17,6 +17,7 @@ import {
   type Turn,
   type TurnStatusResponse,
   type WaitResponse,
+  type WorktreeRetainedReason,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -647,13 +648,7 @@ export async function* streamSessionMilestones(
   }
 }
 
-export async function executeInterruptCommand(
-  deps: StarCliDependencies,
-  input: {
-    readonly id: string;
-    readonly turn?: string | undefined;
-  },
-): Promise<
+export type InterruptCommandResult =
   | { readonly kind: "interrupted"; readonly result: InterruptResponse }
   | { readonly kind: "not_found"; readonly message: string }
   | {
@@ -662,75 +657,68 @@ export async function executeInterruptCommand(
       readonly message: string;
       readonly sessionId?: string;
     }
-> {
-  const client = await connectDaemon(deps);
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
 
-  if (input.turn !== undefined) {
-    if (input.id.startsWith("trn_") && input.id !== input.turn) {
-      return {
-        kind: "conflict",
-        code: "TARGET_MISMATCH",
-        message: `Positional turn '${input.id}' does not match --turn '${input.turn}'.`,
-      };
-    }
-    if (input.id.startsWith("ses_")) {
-      const turnDetailRes = await client.v1.turns[":turnId"].$get({
-        param: { turnId: input.turn },
-      });
-      if (turnDetailRes.status === 404) {
-        const err = await turnDetailRes.json();
-        return { kind: "not_found", message: err.message };
-      }
-      const turnDetail = await turnDetailRes.json();
-      if (turnDetail.session.sessionId !== input.id) {
-        return {
-          kind: "conflict",
-          code: "TARGET_MISMATCH",
-          message: `Turn '${input.turn}' belongs to session '${turnDetail.session.sessionId}', not '${input.id}'.`,
-          sessionId: input.id,
-        };
-      }
-    }
-    const res = await client.v1.turns[":turnId"].interrupt.$post({
-      param: { turnId: input.turn },
-    });
-    if (res.status === 404) {
-      const err = await res.json();
-      return { kind: "not_found", message: err.message };
-    }
-    return { kind: "interrupted", result: await res.json() };
-  }
-
-  if (input.id.startsWith("trn_")) {
-    const res = await client.v1.turns[":turnId"].interrupt.$post({
-      param: { turnId: input.id },
-    });
-    if (res.status === 404) {
-      const err = await res.json();
-      return { kind: "not_found", message: err.message };
-    }
-    return { kind: "interrupted", result: await res.json() };
-  }
-
-  const res = await client.v1.sessions[":sessionId"].interrupt.$post({
-    param: { sessionId: input.id },
-  });
-  if (res.status === 404) {
-    const err = await res.json();
-    return { kind: "not_found", message: err.message };
-  }
-  if (res.status === 409) {
-    const err = await res.json();
+export async function executeInterruptCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly id: string;
+    readonly turn?: string | undefined;
+  },
+): Promise<InterruptCommandResult> {
+  if (
+    input.turn !== undefined &&
+    input.id.startsWith("trn_") &&
+    input.id !== input.turn
+  ) {
     return {
       kind: "conflict",
-      code: err.code,
-      message: err.message,
-      ...(err.existingSessionId !== undefined
-        ? { sessionId: err.existingSessionId }
-        : {}),
+      code: "TARGET_MISMATCH",
+      message: `Positional turn '${input.id}' does not match --turn '${input.turn}'.`,
     };
   }
-  return { kind: "interrupted", result: await res.json() };
+
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const result = await client.interrupt(
+      input.turn !== undefined
+        ? input.id.startsWith("trn_") && input.id === input.turn
+          ? { turnId: input.turn }
+          : { id: input.id, turnId: input.turn }
+        : { id: input.id },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "interrupted", result };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", message: error.message };
+      }
+      if (error.category === "state_conflict") {
+        const existingSessionId = error.details?.["existingSessionId"];
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+          ...(typeof existingSessionId === "string"
+            ? { sessionId: existingSessionId }
+            : {}),
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
+  }
 }
 
 export async function executeWaitCommand(
@@ -829,18 +817,12 @@ export async function executeWaitCommand(
   }
 }
 
-export async function executeCloseCommand(
-  deps: StarCliDependencies,
-  input: {
-    readonly id: string;
-    readonly force?: boolean | undefined;
-    readonly keepWorktree?: boolean | undefined;
-  },
-): Promise<
+export type CloseCommandResult =
   | {
       readonly kind: "closed";
       readonly session: AgentSession;
       readonly worktreeRetained: boolean;
+      readonly worktreeRetainedReason?: WorktreeRetainedReason;
       readonly preservedGitRef?: string;
     }
   | { readonly kind: "not_found"; readonly message: string }
@@ -850,52 +832,104 @@ export async function executeCloseCommand(
       readonly message: string;
       readonly turnId?: string;
     }
-> {
-  const client = await connectDaemon(deps);
-  const res = await client.v1.sessions[":sessionId"].close.$post({
-    param: { sessionId: input.id },
-    json: {
-      ...(input.force === true ? { force: true } : {}),
-      ...(input.keepWorktree === true ? { keepWorktree: true } : {}),
-    },
-  });
-  if (res.status === 404) {
-    const err = await res.json();
-    return { kind: "not_found", message: err.message };
-  }
-  if (res.status === 409) {
-    const err = await res.json();
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeCloseCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly id: string;
+    readonly force?: boolean | undefined;
+    readonly keepWorktree?: boolean | undefined;
+  },
+): Promise<CloseCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const receipt = await client.closeSession(
+      {
+        sessionId: input.id,
+        ...(input.force !== undefined ? { force: input.force } : {}),
+        ...(input.keepWorktree !== undefined
+          ? { keepWorktree: input.keepWorktree }
+          : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
     return {
-      kind: "conflict",
-      code: err.code,
-      message: err.message,
-      ...(err.existingTurnId !== undefined
-        ? { turnId: err.existingTurnId }
+      kind: "closed",
+      session: receipt.session,
+      worktreeRetained: receipt.worktreeRetained,
+      ...(receipt.worktreeRetainedReason !== undefined
+        ? { worktreeRetainedReason: receipt.worktreeRetainedReason }
+        : {}),
+      ...(receipt.preservedGitRef !== undefined
+        ? { preservedGitRef: receipt.preservedGitRef }
         : {}),
     };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", message: error.message };
+      }
+      if (error.category === "state_conflict") {
+        const existingTurnId = error.details?.["existingTurnId"];
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+          ...(typeof existingTurnId === "string"
+            ? { turnId: existingTurnId }
+            : {}),
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
   }
-  const receipt = await res.json();
-  return {
-    kind: "closed",
-    session: receipt.session,
-    worktreeRetained: receipt.worktreeRetained,
-    ...(receipt.preservedGitRef !== undefined
-      ? { preservedGitRef: receipt.preservedGitRef }
-      : {}),
-  };
 }
+
+export type GcCommandResult =
+  | { readonly kind: "cleaned"; readonly result: GcResponse }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
 
 export async function executeGcCommand(
   deps: StarCliDependencies,
   input: { readonly idleMs?: string | undefined },
-): Promise<GcResponse> {
-  const client = await connectDaemon(deps);
-  const idleWorkerMaxAgeMs =
-    input.idleMs !== undefined ? Number.parseInt(input.idleMs, 10) : undefined;
-  const res = await client.v1.gc.$post({
-    json: idleWorkerMaxAgeMs !== undefined ? { idleWorkerMaxAgeMs } : {},
-  });
-  return await res.json();
+): Promise<GcCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const idleMs =
+      input.idleMs !== undefined ? Number(input.idleMs) : undefined;
+    const result = await client.gc(
+      idleMs !== undefined ? { idleMs } : undefined,
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "cleaned", result };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
+  }
 }
 
 export async function executeDoctorCommand(
