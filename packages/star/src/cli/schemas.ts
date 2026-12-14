@@ -3,11 +3,13 @@ import {
   agentSessionSchema,
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
+  attachmentIdSchema,
   catalogModelSchema,
   daemonDiagnosticsSchema,
   daemonStatusResultSchema,
   effortSchema,
   effortSelectionSchema,
+  entryIdSchema,
   executionTargetSchema,
   harnessHealthSchema,
   harnessSchema,
@@ -24,9 +26,13 @@ import {
   retainedWorktreeEntrySchema,
   sessionArchiveSyncStatusSchema,
   sessionIdSchema,
+  sessionLedgerResponseSchema,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
+  sessionTranscriptResponseSchema,
   targetDivergenceSchema,
+  transcriptAttachmentRefSchema,
+  transcriptRecordSchema,
   turnErrorSchema,
   turnIdSchema,
   turnSchema,
@@ -296,3 +302,43 @@ export const daemonFailurePayloadSchema = cliFailurePayloadSchema.extend({
   ownerIpcEndpoint: z.string().min(1).optional(),
   recommendedAction: z.string().min(1).optional(),
 });
+
+export const transcriptInputSchema = z.object({
+  id: urlSafeIdSchema,
+  turn: turnIdSchema.optional(),
+});
+
+export const transcriptOutputSchema = sessionTranscriptResponseSchema;
+
+export const entryInputSchema = z.object({
+  entryId: entryIdSchema,
+  session: sessionIdSchema.optional(),
+});
+
+export const entryOutputSchema = transcriptRecordSchema;
+
+export const attachmentInputSchema = z.object({
+  attachmentId: attachmentIdSchema,
+  out: z.string().trim().min(1),
+  session: sessionIdSchema.optional(),
+});
+
+export const attachmentOutputSchema = z.object({
+  attachmentId: attachmentIdSchema,
+  outPath: z.string().min(1),
+  byteLength: z.number().int().nonnegative(),
+  sha256: z.string().min(1),
+  mediaType: z.string().min(1).optional(),
+  originalName: z.string().min(1).optional(),
+});
+
+export const attachmentFailurePayloadSchema = cliFailurePayloadSchema.extend({
+  reason: z.string().min(1).optional(),
+  attachment: transcriptAttachmentRefSchema.optional(),
+});
+
+export const ledgerInputSchema = z.object({
+  sessionId: sessionIdSchema,
+});
+
+export const ledgerOutputSchema = sessionLedgerResponseSchema;
