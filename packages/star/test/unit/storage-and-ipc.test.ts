@@ -1596,6 +1596,10 @@ void describe("IPC endpoint and SQLite storage", () => {
         { input: "secret_with\ttab", secret: "secret_with" },
         { input: "secret_with\x00nul", secret: "secret_with" },
         { input: "secret_with\rcr", secret: "secret_with" },
+        { input: "secret_with\x7fdel", secret: "secret_with" },
+        { input: "secret_with_é_latin1", secret: "secret_with" },
+        { input: "secret_with_中文", secret: "secret_with" },
+        { input: `${"secret_long_".repeat(400)}tail`, secret: "secret_long_" },
       ];
       for (const tc of invalidCases) {
         const res = parseIngestTokenFromStdin(tc.input);
@@ -1697,6 +1701,142 @@ void describe("IPC endpoint and SQLite storage", () => {
         );
         assert.equal(statSync(roDir).mode & 0o777, 0o500);
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("tracks and filters quota_snapshots by origin_scope and never enqueues local_only_turn snapshots to outbox", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-quota-scope-"));
+    try {
+      const dbPath = path.join(dir, "state.db");
+      const hubA = "http://127.0.0.1:4310";
+
+      // Simulate a legacy DB lacking the `origin_scope` column on `quota_snapshots`.
+      const legacyDb = new DatabaseSync(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE quota_snapshots (
+          snapshot_id TEXT PRIMARY KEY,
+          node_id TEXT NOT NULL,
+          harness TEXT NOT NULL,
+          observed_at TEXT NOT NULL,
+          auth_error TEXT,
+          rate_limit_error TEXT,
+          windows_json TEXT NOT NULL
+        );
+        INSERT INTO quota_snapshots (
+          snapshot_id, node_id, harness, observed_at, auth_error, rate_limit_error, windows_json
+        ) VALUES (
+          'q_legacy_1',
+          'node-scope-test',
+          'codex',
+          '2026-12-13T00:00:00.000Z',
+          NULL,
+          NULL,
+          '[]'
+        );
+      `);
+      legacyDb.close();
+
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-scope-test",
+        minFreeDiskBytes: 0,
+      });
+
+      const probeSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "codex",
+          observedAt: "2026-12-14T00:01:00.000Z",
+          windows: [],
+        },
+        { targetHubUrl: hubA, originScope: "node_probe" },
+      );
+      const archiveableTurnSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "codex",
+          observedAt: "2026-12-14T00:02:00.000Z",
+          windows: [],
+        },
+        { targetHubUrl: hubA, originScope: "archiveable_turn" },
+      );
+      const localOnlyTurnSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "codex",
+          observedAt: "2026-12-14T00:03:00.000Z",
+          windows: [],
+        },
+        { targetHubUrl: hubA, originScope: "local_only_turn" },
+      );
+
+      // Even if a caller passes targetHubUrl alongside `local_only_turn`, outbox MUST remain empty of it.
+      const pending = storage.readPendingOutboxBatch({ targetHubUrl: hubA });
+      assert.ok(pending !== undefined);
+      const queuedIds = pending.sentRows
+        .filter((row) => row.factKind === "quota_snapshot")
+        .map((row) => row.factId);
+      assert.deepStrictEqual(queuedIds, [
+        probeSnap.snapshotId,
+        archiveableTurnSnap.snapshotId,
+      ]);
+      assert.equal(queuedIds.includes(localOnlyTurnSnap.snapshotId), false);
+
+      // Unfiltered reads retain local visibility (e.g. `star quota` on this machine).
+      const unfiltered = storage.getLatestQuotaSnapshots();
+      assert.equal(unfiltered.length, 1);
+      assert.equal(unfiltered[0]?.snapshotId, localOnlyTurnSnap.snapshotId);
+
+      // Scoped queries isolate `node_probe` and `archiveable_turn` from `local_only_turn`.
+      assert.equal(
+        storage.getLatestQuotaSnapshotForHarness("codex", {
+          originScopes: ["node_probe"],
+        })?.snapshotId,
+        probeSnap.snapshotId,
+      );
+      assert.deepStrictEqual(
+        storage
+          .getLatestQuotaSnapshots({
+            originScopes: ["node_probe", "archiveable_turn"],
+          })
+          .map((s) => s.snapshotId),
+        [archiveableTurnSnap.snapshotId],
+      );
+      assert.equal(
+        storage.getLatestQuotaSnapshotForHarness("codex", {
+          originScopes: [],
+        }),
+        undefined,
+      );
+
+      storage.close();
+
+      // Verify persisted column + migrated legacy default directly in SQLite.
+      const inspectDb = new DatabaseSync(dbPath, { readOnly: true });
+      const rows = inspectDb
+        .prepare(
+          "SELECT snapshot_id, origin_scope FROM quota_snapshots ORDER BY observed_at ASC",
+        )
+        .all() as { snapshot_id: string; origin_scope: string }[];
+      inspectDb.close();
+      assert.deepStrictEqual(
+        rows.map((r) => ({
+          snapshot_id: r.snapshot_id,
+          origin_scope: r.origin_scope,
+        })),
+        [
+          { snapshot_id: "q_legacy_1", origin_scope: "node_probe" },
+          { snapshot_id: probeSnap.snapshotId, origin_scope: "node_probe" },
+          {
+            snapshot_id: archiveableTurnSnap.snapshotId,
+            origin_scope: "archiveable_turn",
+          },
+          {
+            snapshot_id: localOnlyTurnSnap.snapshotId,
+            origin_scope: "local_only_turn",
+          },
+        ],
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

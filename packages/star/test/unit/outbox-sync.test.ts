@@ -19,9 +19,15 @@ import { hc } from "hono/client";
 
 import { createDaemonApp } from "../../src/daemon/app.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
-import { normalizeHubUrl, resolveArchiveConfig } from "../../src/shared/env.ts";
 import {
+  buildCallerArchiveIntent,
+  normalizeHubUrl,
+  resolveArchiveConfig,
+} from "../../src/shared/env.ts";
+import {
+  fingerprintToken,
   readNodeConfig,
+  summarizeDaemonConfig,
   writeNodeConfigAtomic,
 } from "../../src/shared/node-config.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
@@ -215,7 +221,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
       archiveMode: "local_only",
     });
     assert.deepStrictEqual(
-      resolveArchiveConfig({ STAR_HUB_URL: "http://127.0.0.1:4310/" }),
+      resolveArchiveConfig({
+        STAR_HUB_URL: "http://127.0.0.1:4310/",
+        STAR_HUB_INGEST_TOKEN: "tok_test_env",
+      }),
       {
         ok: true,
         archiveMode: "hub",
@@ -3565,6 +3574,667 @@ void describe("Outbox storage and OutboxSyncer", () => {
           resolve();
         }
       });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("requires paired STAR_HUB_URL and STAR_HUB_INGEST_TOKEN, rejects read-only token alone, and builds sanitized callerArchiveIntent", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-env-intent-"));
+    try {
+      const secretIngest = "super_secret_ingest_token_xyz";
+      const secretRead = "super_secret_read_token_abc";
+
+      assert.deepStrictEqual(resolveArchiveConfig({}), {
+        ok: true,
+        archiveMode: "local_only",
+      });
+      assert.deepStrictEqual(
+        resolveArchiveConfig({
+          STAR_HUB_URL: "http://127.0.0.1:4310/",
+          STAR_HUB_INGEST_TOKEN: secretIngest,
+        }),
+        {
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: "http://127.0.0.1:4310",
+        },
+      );
+      assert.deepStrictEqual(
+        resolveArchiveConfig({
+          STAR_HUB_URL: "http://127.0.0.1:4310/",
+          STAR_HUB_INGEST_TOKEN: secretIngest,
+          STAR_HUB_READ_TOKEN: secretRead,
+        }),
+        {
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: "http://127.0.0.1:4310",
+        },
+      );
+
+      const urlOnly = resolveArchiveConfig({
+        STAR_HUB_URL: "http://127.0.0.1:4310/",
+      });
+      assert.equal(urlOnly.ok, false);
+      if (!urlOnly.ok) {
+        assert.equal(urlOnly.code, "INCOMPLETE_HUB_ENV_PAIR");
+      }
+
+      const ingestOnly = resolveArchiveConfig({
+        STAR_HUB_INGEST_TOKEN: secretIngest,
+      });
+      assert.equal(ingestOnly.ok, false);
+      if (!ingestOnly.ok) {
+        assert.equal(ingestOnly.code, "INCOMPLETE_HUB_ENV_PAIR");
+        assert.equal(ingestOnly.message.includes(secretIngest), false);
+      }
+
+      const readOnly = resolveArchiveConfig({
+        STAR_HUB_READ_TOKEN: secretRead,
+      });
+      assert.equal(readOnly.ok, false);
+      if (!readOnly.ok) {
+        assert.equal(readOnly.code, "HUB_READ_TOKEN_CANNOT_ARCHIVE");
+        assert.match(readOnly.message, /star-hub/u);
+        assert.match(readOnly.message, /--hub-url/u);
+        assert.match(readOnly.message, /STAR_HUB_INGEST_TOKEN/u);
+        assert.match(readOnly.message, /star setup/u);
+        assert.equal(readOnly.message.includes(secretRead), false);
+      }
+
+      const urlPlusRead = resolveArchiveConfig({
+        STAR_HUB_URL: "http://127.0.0.1:4310",
+        STAR_HUB_READ_TOKEN: secretRead,
+      });
+      assert.equal(urlPlusRead.ok, false);
+      if (!urlPlusRead.ok) {
+        assert.equal(urlPlusRead.code, "HUB_READ_TOKEN_CANNOT_ARCHIVE");
+        assert.equal(urlPlusRead.message.includes(secretRead), false);
+      }
+
+      const validIntent = buildCallerArchiveIntent({
+        STAR_HUB_URL: "  HTTPS://Hub.Example.COM:8443/prefix/// ",
+        STAR_HUB_INGEST_TOKEN: secretIngest,
+        STAR_HUB_READ_TOKEN: secretRead,
+      });
+      assert.deepStrictEqual(validIntent, {
+        hubUrlPresent: true,
+        hubUrl: "https://hub.example.com:8443/prefix",
+        ingestTokenPresent: true,
+        ingestTokenFingerprint: fingerprintToken(secretIngest),
+        readTokenPresent: true,
+      });
+      assert.equal(JSON.stringify(validIntent).includes(secretIngest), false);
+      assert.equal(JSON.stringify(validIntent).includes(secretRead), false);
+
+      // Invalid STAR_HUB_INGEST_TOKEN variants (whitespace, newlines, control chars, non-ByteString, over-length)
+      // must be rejected cleanly without leaking token fragments.
+      const invalidTokenCases = [
+        { token: "   ", fragments: [] },
+        { token: `  ${secretIngest}  `, fragments: [secretIngest] },
+        {
+          token: `${secretIngest}_part1 ${secretIngest}_part2`,
+          fragments: [secretIngest],
+        },
+        {
+          token: `${secretIngest}_line1\n${secretIngest}_line2`,
+          fragments: [`${secretIngest}_line1`, `${secretIngest}_line2`],
+        },
+        {
+          token: `${secretIngest}_trailing_nl\n`,
+          fragments: [`${secretIngest}_trailing_nl`],
+        },
+        {
+          token: `${secretIngest}_ctrl\u0007bell`,
+          fragments: [`${secretIngest}_ctrl`, "bell"],
+        },
+        { token: `${secretIngest}_latin1_\u00e9`, fragments: [secretIngest] },
+        { token: `${secretIngest}_nonascii_中文`, fragments: [secretIngest] },
+        {
+          token: `${"x".repeat(4500)}_${secretIngest}`,
+          fragments: [secretIngest, "xxxx"],
+        },
+      ] as const;
+
+      for (const tc of invalidTokenCases) {
+        const cfgInvalid = resolveArchiveConfig({
+          STAR_HUB_URL: "http://127.0.0.1:4310",
+          STAR_HUB_INGEST_TOKEN: tc.token,
+        });
+        assert.equal(cfgInvalid.ok, false);
+        if (!cfgInvalid.ok) {
+          assert.equal(cfgInvalid.code, "INVALID_HUB_INGEST_TOKEN");
+          for (const frag of tc.fragments) {
+            assert.equal(
+              cfgInvalid.message.includes(frag),
+              false,
+              `resolveArchiveConfig leaked fragment '${frag}'`,
+            );
+          }
+        }
+
+        const intentInvalid = buildCallerArchiveIntent({
+          STAR_HUB_URL: "http://127.0.0.1:4310",
+          STAR_HUB_INGEST_TOKEN: tc.token,
+        });
+        assert.equal(intentInvalid.ingestTokenPresent, true);
+        assert.equal(intentInvalid.ingestTokenFingerprint, undefined);
+        assert.ok(intentInvalid.ingestTokenError);
+        const serializedIntent = JSON.stringify(intentInvalid);
+        for (const frag of tc.fragments) {
+          assert.equal(
+            serializedIntent.includes(frag),
+            false,
+            `buildCallerArchiveIntent leaked fragment '${frag}'`,
+          );
+        }
+      }
+
+      const credIntent = buildCallerArchiveIntent({
+        STAR_HUB_URL: "https://admin:top_secret_pw@hub.example.com",
+      });
+      assert.equal(credIntent.hubUrlPresent, true);
+      assert.equal(credIntent.hubUrl, "<invalid>");
+      assert.ok(credIntent.hubUrlError);
+      assert.equal(JSON.stringify(credIntent).includes("top_secret_pw"), false);
+
+      // Cold summarizeDaemonConfig matches incomplete env pair semantics cleanly.
+      const realDir = realpathSync(dir);
+      const coldIncomplete = summarizeDaemonConfig({
+        stateDirRealpath: realDir,
+        env: { STAR_HUB_URL: "http://127.0.0.1:4310" },
+      });
+      assert.equal(coldIncomplete.archiveMode, "local_only");
+      assert.equal(coldIncomplete.effectiveSource, "none");
+      assert.ok(coldIncomplete.archiveConfigError);
+      assert.match(coldIncomplete.archiveConfigError, /STAR_HUB_INGEST_TOKEN/u);
+
+      const coldReadOnly = summarizeDaemonConfig({
+        stateDirRealpath: realDir,
+        env: { STAR_HUB_READ_TOKEN: secretRead },
+      });
+      assert.equal(coldReadOnly.archiveMode, "local_only");
+      assert.equal(coldReadOnly.effectiveSource, "none");
+      assert.ok(coldReadOnly.archiveConfigError);
+      assert.equal(coldReadOnly.archiveConfigError.includes(secretRead), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("suspends OutboxSyncer uploads and missing_token writes while configState is corrupt, and resumes sync after applyPersistedConfig", async () => {
+    const dir = realpathSync(
+      mkdtempSync(path.join(tmpdir(), "star-corrupt-sync-")),
+    );
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://127.0.0.1:4398";
+    const tokenA = "tok_corrupt_resume_a";
+    let srv: ReturnType<typeof createServer> | undefined;
+    try {
+      // Part 1: Direct OutboxSyncer suspension while getArchiveConfig returns NODE_CONFIG_CORRUPT.
+      const unitStorage = new StarStorage({
+        dbPath: path.join(dir, "unit.sqlite"),
+        stateDir: dir,
+        nodeId: "node-corrupt-unit",
+      });
+      try {
+        unitStorage.acceptInvoke({
+          sessionId: "ses_corrupt_unit",
+          requestHash: "req_corrupt_unit",
+          requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+          effortSelection: "harness_default",
+          workspace: createWorkspace(dir),
+          prompt: "queued before corruption",
+          archiveMode: "hub",
+          archiveHubUrl: hubA,
+        });
+        unitStorage.recordHubTelemetrySynced(hubA, "2026-12-14T01:00:00.000Z");
+
+        let configCorrupt = true;
+        let authToken: string | null = tokenA;
+        let fetchCount = 0;
+
+        const syncer = new OutboxSyncer({
+          storage: unitStorage,
+          getArchiveConfig: () =>
+            configCorrupt
+              ? {
+                  ok: false,
+                  code: "NODE_CONFIG_CORRUPT",
+                  message: "config.json is corrupt",
+                }
+              : { ok: true, archiveMode: "hub", archiveHubUrl: hubA },
+          resolveHubAuth: () =>
+            authToken !== null
+              ? { token: authToken, source: "ephemeral" }
+              : { token: null, source: "none" },
+          heartbeatIntervalMs: 50,
+          fetchImpl: async (_input, init) => {
+            fetchCount += 1;
+            const body = hubIngestBatchRequestSchema.parse(
+              JSON.parse(typeof init?.body === "string" ? init.body : ""),
+            );
+            return new Response(
+              JSON.stringify({
+                acked: [
+                  ...body.blobs.map((b) => ({
+                    factKind: "blob" as const,
+                    factId: b.blobHash,
+                    factHash: b.blobHash,
+                  })),
+                  ...body.sessions.map((s) => ({
+                    factKind: "session" as const,
+                    factId: s.session.sessionId,
+                    factHash: s.factHash,
+                  })),
+                  ...body.turns.map((t) => ({
+                    factKind: "turn" as const,
+                    factId: t.turn.turnId,
+                    factHash: t.factHash,
+                  })),
+                  ...body.transcriptEntries.map((e) => ({
+                    factKind: "transcript_entry" as const,
+                    factId: e.entry.entryId,
+                    factHash: e.factHash,
+                  })),
+                  ...body.milestones.map((m) => ({
+                    factKind: "milestone" as const,
+                    factId: m.milestone.milestoneId,
+                    factHash: m.factHash,
+                  })),
+                ],
+                unconfirmed: [],
+                conflicts: [],
+              } satisfies HubIngestBatchAck),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        });
+
+        try {
+          // Counterexample 3a: corrupt config + ephemeral token -> zero outbound POSTs.
+          syncer.start();
+          syncer.kick({ telemetryDirty: true });
+          await syncer.flushOnce({ includeTelemetry: true });
+          assert.equal(fetchCount, 0);
+          assert.ok(
+            unitStorage.getStorageAndOutboxStats().outbox.pendingCount > 0,
+          );
+
+          // Counterexample 3b: corrupt config + missing token -> hub_sync_state is NOT overwritten to missing_token.
+          authToken = null;
+          await syncer.flushOnce({ includeTelemetry: true });
+          syncer.notifyAuthUpdated(hubA);
+          await new Promise((r) => setTimeout(r, 80));
+          const stateDuringCorrupt = unitStorage
+            .listHubSyncStates()
+            .find((s) => s.hubUrl === hubA);
+          assert.equal(stateDuringCorrupt?.authState, "ok");
+          assert.equal(
+            stateDuringCorrupt?.lastSyncAt,
+            "2026-12-14T01:00:00.000Z",
+          );
+          assert.equal(stateDuringCorrupt?.lastSyncError, undefined);
+          assert.equal(fetchCount, 0);
+
+          // Repair config & restore token -> notifyAuthUpdated wakes and drains outbox.
+          configCorrupt = false;
+          authToken = tokenA;
+          syncer.notifyAuthUpdated(hubA);
+          const unitDeadline = Date.now() + 3000;
+          while (
+            unitStorage.getStorageAndOutboxStats().outbox.pendingCount > 0 &&
+            Date.now() < unitDeadline
+          ) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          assert.equal(
+            unitStorage.getStorageAndOutboxStats().outbox.pendingCount,
+            0,
+          );
+          assert.ok(fetchCount >= 1);
+        } finally {
+          await syncer.stop();
+        }
+      } finally {
+        unitStorage.close();
+      }
+
+      // Part 2: DaemonCoordinator restricted startup + applyPersistedConfig recovery against a real HTTP Hub.
+      let ingestRequests = 0;
+      const server = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
+            ingestRequests += 1;
+            const body = hubIngestBatchRequestSchema.parse(
+              JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            );
+            const ack = hubIngestBatchAckSchema.parse({
+              acked: [
+                ...body.blobs.map((b) => ({
+                  factKind: "blob" as const,
+                  factId: b.blobHash,
+                  factHash: b.blobHash,
+                })),
+                ...body.sessions.map((s) => ({
+                  factKind: "session" as const,
+                  factId: s.session.sessionId,
+                  factHash: s.factHash,
+                })),
+                ...body.turns.map((t) => ({
+                  factKind: "turn" as const,
+                  factId: t.turn.turnId,
+                  factHash: t.factHash,
+                })),
+                ...body.transcriptEntries.map((e) => ({
+                  factKind: "transcript_entry" as const,
+                  factId: e.entry.entryId,
+                  factHash: e.factHash,
+                })),
+                ...body.milestones.map((m) => ({
+                  factKind: "milestone" as const,
+                  factId: m.milestone.milestoneId,
+                  factHash: m.factHash,
+                })),
+                ...body.quotaSnapshots.map((q) => ({
+                  factKind: "quota_snapshot" as const,
+                  factId: q.snapshotId,
+                  factHash: q.snapshotId,
+                })),
+              ],
+              unconfirmed: [],
+              conflicts: [],
+            });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(ack));
+            return;
+          }
+          res.writeHead(404).end();
+        });
+      });
+      srv = server;
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const addr = server.address();
+      assert.ok(addr !== null && typeof addr !== "string");
+      const liveHubUrl = `http://127.0.0.1:${String(addr.port)}`;
+
+      const seedStorage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-corrupt-coord",
+      });
+      seedStorage.acceptInvoke({
+        sessionId: "ses_corrupt_coord",
+        requestHash: "req_corrupt_coord",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "pending before corruption",
+        archiveMode: "hub",
+        archiveHubUrl: liveHubUrl,
+      });
+      seedStorage.recordHubTelemetrySynced(
+        liveHubUrl,
+        "2026-12-14T01:30:00.000Z",
+      );
+      seedStorage.close();
+
+      writeFileSync(path.join(dir, "config.json"), "{ corrupt json", "utf8");
+
+      // 3a: Coordinator starts with corrupt config + ephemeral STAR_HUB_* env -> ZERO outbound syncs.
+      const storage3a = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-corrupt-coord",
+      });
+      const coord3a = new DaemonCoordinator({
+        storage: storage3a,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: liveHubUrl,
+          STAR_HUB_INGEST_TOKEN: tokenA,
+          STAR_HUB_SYNC_INTERVAL_MS: "50",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        assert.equal(coord3a.configState, "corrupt");
+        assert.deepStrictEqual(coord3a.resolveHubAuth(liveHubUrl), {
+          token: null,
+          source: "none",
+        });
+        await new Promise((r) => setTimeout(r, 220));
+        assert.equal(
+          ingestRequests,
+          0,
+          "Corrupt startup with ephemeral env must never POST /api/v1/ingest/batch",
+        );
+        assert.ok(storage3a.getStorageAndOutboxStats().outbox.pendingCount > 0);
+      } finally {
+        await coord3a.shutdown();
+      }
+
+      // 3b: Coordinator starts with corrupt config + clean env -> does NOT overwrite hub_sync_state to missing_token;
+      // repairing config.json + applyPersistedConfig resumes sync immediately!
+      const storage3b = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-corrupt-coord",
+      });
+      const coord3b = new DaemonCoordinator({
+        storage: storage3b,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_SYNC_INTERVAL_MS: "50",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        assert.equal(coord3b.configState, "corrupt");
+        await new Promise((r) => setTimeout(r, 220));
+        assert.equal(ingestRequests, 0);
+
+        const rawSyncRow = storage3b
+          .listHubSyncStates()
+          .find((s) => s.hubUrl === liveHubUrl);
+        assert.equal(rawSyncRow?.authState, "ok");
+        assert.equal(rawSyncRow?.lastSyncAt, "2026-12-14T01:30:00.000Z");
+        assert.equal(rawSyncRow?.lastSyncError, undefined);
+        assert.ok(storage3b.getStorageAndOutboxStats().outbox.pendingCount > 0);
+
+        writeNodeConfigAtomic(dir, {
+          schemaVersion: 1,
+          nodeId: "node-corrupt-coord",
+          defaultHubUrl: liveHubUrl,
+          hubs: {
+            [liveHubUrl]: {
+              ingestToken: tokenA,
+              updatedAt: new Date().toISOString(),
+            },
+          },
+          updatedAt: new Date().toISOString(),
+        });
+        const app3b = createDaemonApp(coord3b);
+        const applyRes = await app3b.request("/v1/config/apply", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        assert.equal(applyRes.status, 200);
+        assert.equal(coord3b.configState, "ok");
+
+        const syncDeadline = Date.now() + 3000;
+        while (
+          storage3b.getStorageAndOutboxStats().outbox.pendingCount > 0 &&
+          Date.now() < syncDeadline
+        ) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(
+          storage3b.getStorageAndOutboxStats().outbox.pendingCount,
+          0,
+        );
+        assert.ok(ingestRequests >= 1);
+      } finally {
+        await coord3b.shutdown();
+      }
+    } finally {
+      await new Promise<void>((resolve) => {
+        if (srv !== undefined) {
+          srv.close(() => resolve());
+        } else {
+          resolve();
+        }
+      });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("redacts ingestToken and all non-empty line substrings from OutboxSyncer error diagnostics and SQLite hub_sync_state", async () => {
+    const { dir, storage } = createTempStorage("node-redact");
+    try {
+      const hubUrl = "http://hub-redact.test:4310";
+      const line1 = "CANARY_TOK_LINE_ONE_9911";
+      const line2 = "CANARY_TOK_LINE_TWO_8822";
+      const multiLineToken = `${line1}\n${line2}`;
+
+      const invoked = storage.acceptInvoke({
+        sessionId: "ses_redact_1",
+        requestHash: "req_redact_1",
+        requestedTarget: { harness: "codex", model: "gpt-5.4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "redact check",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(invoked.kind, "accepted");
+
+      let failureKind: "headers_or_throw" | "http_401_echo" | "http_409_echo" =
+        "headers_or_throw";
+      let currentToken = multiLineToken;
+
+      const syncer = new OutboxSyncer({
+        storage,
+        getArchiveConfig: () => ({
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: hubUrl,
+        }),
+        resolveHubAuth: () => ({ token: currentToken, source: "ephemeral" }),
+        fetchImpl: async () => {
+          if (failureKind === "headers_or_throw") {
+            throw new TypeError(
+              `Headers.append: invalid header "Bearer ${multiLineToken}" (line1=${line1}, line2=${line2})`,
+            );
+          }
+          if (failureKind === "http_401_echo") {
+            return new Response(
+              `${"x".repeat(210)} leaked=${line1} and ${line2}`,
+              {
+                status: 401,
+                statusText: `Unauthorized ${line1}`,
+              },
+            );
+          }
+          return new Response(
+            `conflict raw ${line2} ${"y".repeat(200)} ${line1}`,
+            {
+              status: 409,
+              statusText: `Conflict ${line2}`,
+            },
+          );
+        },
+      });
+
+      const assertZeroTokenLeak = (label: string) => {
+        const states = storage.listHubSyncStates();
+        const hubState = states.find((s) => s.hubUrl === hubUrl);
+        assert.ok(hubState?.lastSyncError !== undefined, label);
+        assert.ok(
+          hubState.lastSyncError.includes("[REDACTED]"),
+          `${label}: expected [REDACTED] marker in '${hubState.lastSyncError}'`,
+        );
+        for (const secret of [multiLineToken, line1, line2]) {
+          assert.equal(
+            hubState.lastSyncError.includes(secret),
+            false,
+            `${label}: lastSyncError leaked '${secret}'`,
+          );
+        }
+        const stats = storage.getStorageAndOutboxStats();
+        assert.equal(
+          JSON.stringify(stats).includes(line1),
+          false,
+          `${label}: stats leaked line1`,
+        );
+        assert.equal(
+          JSON.stringify(stats).includes(line2),
+          false,
+          `${label}: stats leaked line2`,
+        );
+        const sesStatus = storage.getSessionArchiveSyncStatus("ses_redact_1");
+        assert.equal(
+          JSON.stringify(sesStatus).includes(line1),
+          false,
+          `${label}: session archiveSync leaked line1`,
+        );
+        assert.equal(
+          JSON.stringify(sesStatus).includes(line2),
+          false,
+          `${label}: session archiveSync leaked line2`,
+        );
+      };
+
+      try {
+        failureKind = "headers_or_throw";
+        await syncer.flushOnce();
+        assertZeroTokenLeak("throw with multiline token");
+
+        // Also exercise real Node fetch/Headers rejection when a multiline token reaches `hc`!
+        const realHeadersSyncer = new OutboxSyncer({
+          storage,
+          getArchiveConfig: () => ({
+            ok: true,
+            archiveMode: "hub",
+            archiveHubUrl: hubUrl,
+          }),
+          resolveHubAuth: () => ({
+            token: multiLineToken,
+            source: "ephemeral",
+          }),
+          fetchImpl: globalThis.fetch,
+        });
+        try {
+          await realHeadersSyncer.flushOnce();
+          assertZeroTokenLeak("real Headers/fetch TypeError");
+        } finally {
+          await realHeadersSyncer.stop();
+        }
+
+        currentToken = multiLineToken;
+        failureKind = "http_401_echo";
+        await syncer.flushOnce();
+        assertZeroTokenLeak("401 echoing token past 200 chars");
+
+        failureKind = "http_409_echo";
+        await syncer.flushOnce();
+        assertZeroTokenLeak("409 echoing token fragments");
+      } finally {
+        await syncer.stop();
+      }
+    } finally {
+      storage.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -290,6 +290,8 @@ export type CreateSessionInput = {
   readonly workspace: WorkspaceMode;
   readonly cwd?: string;
   readonly requestId?: string;
+  /** Keep this session strictly local on the node instead of archiving to a Hub. */
+  readonly localOnly?: boolean;
 };
 
 /** Receipt returned immediately after durable session creation or idempotent replay. */
@@ -341,6 +343,8 @@ export type InvokeInput = {
   readonly cwd?: string;
   readonly prompt: string;
   readonly requestId?: string;
+  /** Keep this session strictly local on the node instead of archiving to a Hub. */
+  readonly localOnly?: boolean;
 };
 
 /** Receipt returned immediately after atomic session and first-turn acceptance or idempotent replay. */

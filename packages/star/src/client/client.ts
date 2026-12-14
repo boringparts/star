@@ -51,6 +51,7 @@ import {
   stopRunningDaemon,
 } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
+import { buildCallerArchiveIntent } from "../shared/env.ts";
 import { executeConfigureNode } from "./configure-node.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
@@ -241,6 +242,39 @@ function validateNonEmptyPrompt(prompt: string): string {
     });
   }
   return prompt;
+}
+
+function validateArchiveDispatchOptions(
+  input: Readonly<Record<string, unknown>>,
+  allowLocalOnly: boolean,
+): void {
+  if (
+    input.archiveMode !== undefined ||
+    input.archiveHubUrl !== undefined ||
+    input.hubUrl !== undefined ||
+    (!allowLocalOnly && input.localOnly !== undefined)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "ARCHIVE_OVERRIDE_FORBIDDEN",
+      message: allowLocalOnly
+        ? "Per-session Hub URL overrides (archiveMode, archiveHubUrl, hubUrl) are not supported. Use node setup, matching STAR_HUB_* variables, or `localOnly: true`."
+        : "Cannot change archiveMode, archiveHubUrl, or localOnly on an existing session.",
+      retryable: false,
+    });
+  }
+  if (
+    allowLocalOnly &&
+    input.localOnly !== undefined &&
+    typeof input.localOnly !== "boolean"
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "'localOnly' must be a boolean when provided.",
+      retryable: false,
+    });
+  }
 }
 
 function validateDispatchTargetInput(input: {
@@ -442,6 +476,7 @@ async function readHttpError(
     if (
       (response.status === 422 || response.status === 409) &&
       (code === "INVALID_HUB_URL" ||
+        code === "INVALID_HUB_INGEST_TOKEN" ||
         code === "NODE_CONFIG_CORRUPT" ||
         code === "NODE_CONFIG_MISSING" ||
         code === "UNAPPLIED_NODE_CONFIG" ||
@@ -1185,6 +1220,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         retryable: false,
       });
     }
+    validateArchiveDispatchOptions(rawExtra, false);
     validateUrlSafeIdentifier(input.sessionId, "Session ID");
     const prompt = validateNonEmptyPrompt(input.prompt);
     const requestId = validateOptionalRequestId(input.requestId);
@@ -1218,7 +1254,8 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     input: InvokeInput,
     callOptions?: InternalRpcCallOptions,
   ): Promise<InvokeResult> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
+    const effectiveEnv = resolveEffectiveEnv();
+    assertNotManagedCaller(effectiveEnv);
     const signals: RpcTransportSignals = {
       connectSignal: callOptions?.connectSignal ?? callOptions?.signal,
       requestSignal: callOptions?.requestSignal ?? callOptions?.signal,
@@ -1226,6 +1263,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     assertNotAborted(signals.connectSignal);
     assertNotAborted(signals.requestSignal);
     validateDispatchTargetInput(input);
+    validateArchiveDispatchOptions(input, true);
     const prompt = validateNonEmptyPrompt(input.prompt);
     const requestId = validateOptionalRequestId(input.requestId);
     const resolvedCwd = resolveCallerCwd(
@@ -1233,6 +1271,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input.cwd,
       "Current working directory no longer exists; provide an explicit 'cwd'.",
     );
+    const callerArchiveIntent = buildCallerArchiveIntent(effectiveEnv);
 
     const data = await withRpcTransport(
       signals,
@@ -1247,6 +1286,10 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               cwd: resolvedCwd,
               prompt,
               ...(requestId !== undefined ? { requestId } : {}),
+              ...(input.localOnly !== undefined
+                ? { localOnly: input.localOnly }
+                : {}),
+              callerArchiveIntent,
             },
           },
           requestSignal !== undefined
@@ -2403,15 +2446,18 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: CreateSessionInput,
       callOptions?: RequestCallOptions,
     ): Promise<CreateSessionResult> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
       assertNotAborted(callOptions?.signal);
       validateDispatchTargetInput(input);
+      validateArchiveDispatchOptions(input, true);
       const requestId = validateOptionalRequestId(input.requestId);
       const resolvedCwd = resolveCallerCwd(
         options?.cwd,
         input.cwd,
         "Current working directory no longer exists; provide an explicit 'cwd'.",
       );
+      const callerArchiveIntent = buildCallerArchiveIntent(effectiveEnv);
 
       const data = await withRpcTransport(
         callOptions?.signal,
@@ -2425,6 +2471,10 @@ export function createStarClient(options?: StarClientOptions): StarClient {
                 workspace: input.workspace,
                 cwd: resolvedCwd,
                 ...(requestId !== undefined ? { requestId } : {}),
+                ...(input.localOnly !== undefined
+                  ? { localOnly: input.localOnly }
+                  : {}),
+                callerArchiveIntent,
               },
             },
             callOptions?.signal !== undefined

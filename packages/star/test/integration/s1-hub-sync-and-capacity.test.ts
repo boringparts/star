@@ -33,6 +33,7 @@ import { hc } from "hono/client";
 
 import { createDaemonApp } from "../../src/daemon/app.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
+import { buildCallerArchiveIntent } from "../../src/shared/env.ts";
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
@@ -2094,7 +2095,11 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                   "turn-one",
                 ],
                 cwd: envCtx.repoDir,
-                env: envCtx.env,
+                env: {
+                  ...envCtx.env,
+                  STAR_HUB_URL: proxyA.proxyUrl,
+                  STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+                },
               });
               assert.equal(invA.exitCode, 0, invA.stderr);
               const invAData = parseStructuredData<{
@@ -3241,6 +3246,10 @@ rl.on("line", (line) => {
             workspace: "inherit",
             cwd: sqlFullDir,
             prompt: "full-hub-gap",
+            callerArchiveIntent: buildCallerArchiveIntent({
+              STAR_HUB_URL: hub.baseUrl,
+              STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+            }),
           });
           assert.equal(invFull.ok, true);
           if (!invFull.ok) return;

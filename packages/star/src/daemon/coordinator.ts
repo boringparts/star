@@ -59,6 +59,7 @@ import {
   type WorkspaceMode,
   type WorktreeRetentionReason,
 } from "@star/protocol";
+import type { CallerArchiveIntent } from "@star/protocol";
 
 import {
   createAgyAdapter,
@@ -75,12 +76,15 @@ import type {
 } from "../adapters/types.ts";
 import {
   formatMissingHubTokenError,
+  isValidIngestToken,
   normalizeHubUrl,
   resolveArchiveConfig,
   resolveEffectiveHubAuthStatus,
+  validateIngestToken,
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
 import {
+  fingerprintToken,
   readNodeConfig,
   summarizeDaemonConfig,
   writeNodeConfigAtomic,
@@ -97,6 +101,7 @@ import {
   inspectWorkerProcessExecution,
   isDiskFullError,
   isLiveManagedWorkerAssessment,
+  type QuotaSnapshotOriginScope,
   type SettleTurnInput,
   StarStorage,
   type SessionArchiveSyncStatus,
@@ -121,6 +126,10 @@ import {
   resolveExistingDirectory,
   resolveMainRepoRoot,
 } from "../worktree/repo-root.ts";
+import {
+  resolveSessionArchiveIntent,
+  type SessionArchiveIntentResolution,
+} from "./archive-intent.ts";
 import {
   buildIdempotencyConflictError,
   computeCreateRequestFingerprint,
@@ -551,16 +560,8 @@ export class DaemonCoordinator {
     }
 
     this.#resolvePersistedHubAuth = options.resolvePersistedHubAuth;
-    const initialArchive = resolveArchiveConfig(options.daemonEnv);
-    const initialToken = options.daemonEnv.STAR_HUB_INGEST_TOKEN?.trim();
-    if (
-      initialArchive.ok &&
-      initialArchive.archiveMode === "hub" &&
-      initialToken !== undefined &&
-      initialToken.length > 0
-    ) {
-      // Keep startup env tokens strictly in process memory; never persist them.
-      this.#ephemeralHubTokens.set(initialArchive.archiveHubUrl, initialToken);
+    if (this.#configState === "ok") {
+      this.#loadStartupEphemeralTokenFromEnv();
     }
     const rawTtl = Number.parseInt(
       options.daemonEnv.STAR_IDLE_WORKER_TTL_MS ?? "",
@@ -685,23 +686,39 @@ export class DaemonCoordinator {
       },
     });
     this.#storage.setOnOutboxEnqueued(() => {
-      if (!this.#shuttingDown) {
+      if (!this.#shuttingDown && this.#configState === "ok") {
         const archive = this.getArchiveConfig();
         this.#syncer.kick({
           telemetryDirty: archive.ok && archive.archiveMode === "hub",
         });
       }
     });
-    this.#reconcileStaleMissingTokenStates(initialArchive);
-    const retiredStartupHubs = Object.keys(this.#persistedHubTokens).filter(
-      (url) => url !== this.#persistedDefaultHubUrl,
-    );
-    if (retiredStartupHubs.length > 0) {
-      this.#pruneRetiredHubsIfUnreferenced(retiredStartupHubs);
+    if (this.#configState === "ok") {
+      this.#reconcileStaleMissingTokenStates(this.getArchiveConfig());
+      const retiredStartupHubs = Object.keys(this.#persistedHubTokens).filter(
+        (url) => url !== this.#persistedDefaultHubUrl,
+      );
+      if (retiredStartupHubs.length > 0) {
+        this.#pruneRetiredHubsIfUnreferenced(retiredStartupHubs);
+      }
+      this.#syncer.start();
     }
-    this.#syncer.start();
     if (options.enableBackgroundTelemetry === true) {
       this.startBackgroundTelemetry();
+    }
+  }
+
+  #loadStartupEphemeralTokenFromEnv(): void {
+    const initialArchive = resolveArchiveConfig(this.#daemonEnv);
+    const initialToken = this.#daemonEnv.STAR_HUB_INGEST_TOKEN;
+    if (
+      initialArchive.ok &&
+      initialArchive.archiveMode === "hub" &&
+      initialToken !== undefined &&
+      isValidIngestToken(initialToken)
+    ) {
+      // Keep startup env tokens strictly in process memory; never persist them.
+      this.#ephemeralHubTokens.set(initialArchive.archiveHubUrl, initialToken);
     }
   }
 
@@ -800,17 +817,30 @@ export class DaemonCoordinator {
 
   #saveQuotaSnapshotSafely(
     snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">,
+    options?: {
+      readonly originScope?: QuotaSnapshotOriginScope;
+      readonly targetHubUrl?: string;
+      readonly resolveNodeDefaultHub?: boolean;
+    },
   ): QuotaSnapshot | undefined {
-    const archive = this.getArchiveConfig();
-    const targetHubUrl =
-      archive.ok && archive.archiveMode === "hub"
-        ? archive.archiveHubUrl
-        : undefined;
+    const originScope = options?.originScope ?? "node_probe";
+    let targetHubUrl =
+      originScope === "local_only_turn" ? undefined : options?.targetHubUrl;
+    if (
+      originScope !== "local_only_turn" &&
+      targetHubUrl === undefined &&
+      options?.resolveNodeDefaultHub !== false
+    ) {
+      const archive = this.getArchiveConfig();
+      if (archive.ok && archive.archiveMode === "hub") {
+        targetHubUrl = archive.archiveHubUrl;
+      }
+    }
     try {
-      return this.#storage.saveQuotaSnapshot(
-        snapshot,
-        targetHubUrl !== undefined ? { targetHubUrl } : undefined,
-      );
+      return this.#storage.saveQuotaSnapshot(snapshot, {
+        originScope,
+        ...(targetHubUrl !== undefined ? { targetHubUrl } : {}),
+      });
     } catch (error) {
       if (!isDiskFullError(error)) {
         throw error;
@@ -939,7 +969,9 @@ export class DaemonCoordinator {
         models: [],
       },
     );
-    const quotaSnapshots = this.#storage.getLatestQuotaSnapshots();
+    const quotaSnapshots = this.#storage.getLatestQuotaSnapshots({
+      originScopes: ["node_probe"],
+    });
     return {
       ...(catalog !== undefined ? { catalog } : {}),
       diagnostics,
@@ -1252,8 +1284,94 @@ export class DaemonCoordinator {
     };
   }
 
-  #retainInFlightArchiveHub(archiveConfig: ResolvedArchiveConfig): () => void {
-    if (!archiveConfig.ok || archiveConfig.archiveMode !== "hub") {
+  #resolveArchiveIntentForRequest(input: {
+    readonly localOnly?: boolean | undefined;
+    readonly callerArchiveIntent?: CallerArchiveIntent | undefined;
+  }): SessionArchiveIntentResolution {
+    const disk = readNodeConfig(this.#stateDirRealpath, {
+      expectedNodeId: this.#storage.nodeId,
+    });
+    const configState: "ok" | "missing" | "corrupt" =
+      disk.kind === "corrupt"
+        ? "corrupt"
+        : disk.kind === "ok"
+          ? "ok"
+          : this.#configState === "corrupt"
+            ? "corrupt"
+            : "missing";
+    const configError =
+      disk.kind === "corrupt" ? disk.error : this.#configError;
+    const hasPendingConfigChanges =
+      disk.kind === "ok"
+        ? disk.digest !== this.#loadedConfigDigest
+        : disk.kind === "missing"
+          ? this.#loadedConfigDigest !== null
+          : false;
+
+    const envArchive = resolveArchiveConfig(this.#daemonEnv);
+    let effectiveSource: "none" | "persisted" | "ephemeral_env" = "none";
+    let effectiveHubUrl: string | undefined;
+    let effectiveTokenFingerprint: string | undefined;
+    let daemonArchiveError: string | undefined;
+    let daemonArchiveErrorCode:
+      | "INVALID_HUB_URL"
+      | "INVALID_HUB_INGEST_TOKEN"
+      | "INCOMPLETE_HUB_ENV_PAIR"
+      | "HUB_READ_TOKEN_CANNOT_ARCHIVE"
+      | "NODE_CONFIG_CORRUPT"
+      | undefined;
+
+    if (this.#persistedDefaultHubUrl !== null) {
+      effectiveSource = "persisted";
+      effectiveHubUrl = this.#persistedDefaultHubUrl;
+      const persistedToken = this.#persistedHubTokens[effectiveHubUrl];
+      if (persistedToken !== undefined && persistedToken.length > 0) {
+        effectiveTokenFingerprint = fingerprintToken(persistedToken);
+      }
+    } else if (!this.#ephemeralDefaultSuppressed) {
+      if (!envArchive.ok) {
+        daemonArchiveError = envArchive.message;
+        daemonArchiveErrorCode = envArchive.code;
+      } else if (envArchive.archiveMode === "hub") {
+        effectiveSource = "ephemeral_env";
+        effectiveHubUrl = envArchive.archiveHubUrl;
+        const ephToken = this.#ephemeralHubTokens.get(effectiveHubUrl);
+        if (ephToken !== undefined && ephToken.length > 0) {
+          effectiveTokenFingerprint = fingerprintToken(ephToken);
+        }
+      }
+    }
+
+    return resolveSessionArchiveIntent({
+      ...(input.localOnly !== undefined ? { localOnly: input.localOnly } : {}),
+      ...(input.callerArchiveIntent !== undefined
+        ? { callerArchiveIntent: input.callerArchiveIntent }
+        : {}),
+      daemon: {
+        configState,
+        ...(configError !== undefined ? { configError } : {}),
+        hasPendingConfigChanges,
+        effectiveSource,
+        ...(effectiveHubUrl !== undefined ? { effectiveHubUrl } : {}),
+        ...(effectiveTokenFingerprint !== undefined
+          ? { effectiveTokenFingerprint }
+          : {}),
+        ...(daemonArchiveError !== undefined ? { daemonArchiveError } : {}),
+        ...(daemonArchiveErrorCode !== undefined
+          ? { daemonArchiveErrorCode }
+          : {}),
+      },
+    });
+  }
+
+  #retainInFlightArchiveHub(
+    archiveConfig: SessionArchiveIntentResolution | ResolvedArchiveConfig,
+  ): () => void {
+    if (
+      !archiveConfig.ok ||
+      archiveConfig.archiveMode !== "hub" ||
+      archiveConfig.archiveHubUrl === undefined
+    ) {
       return () => {};
     }
     const url = archiveConfig.archiveHubUrl;
@@ -1532,6 +1650,7 @@ export class DaemonCoordinator {
       nextTokens[url] = cred.ingestToken;
     }
 
+    const wasConfigCorrupt = this.#configState === "corrupt";
     this.#configState = "ok";
     this.#configError = undefined;
     this.#loadedConfigDigest = persistedDigest;
@@ -1542,9 +1661,18 @@ export class DaemonCoordinator {
     } else if (request?.clearEphemeralDefault === true) {
       this.#ephemeralDefaultSuppressed = true;
     }
+    if (
+      this.#persistedDefaultHubUrl === null &&
+      !this.#ephemeralDefaultSuppressed
+    ) {
+      this.#loadStartupEphemeralTokenFromEnv();
+    }
 
     const effectiveArchive = this.getArchiveConfig();
     this.#reconcileStaleMissingTokenStates(effectiveArchive);
+    if (wasConfigCorrupt) {
+      this.#syncer.start();
+    }
 
     const urlsToNotify = new Set<string>();
     for (const [url, token] of Object.entries(nextTokens)) {
@@ -1800,6 +1928,9 @@ export class DaemonCoordinator {
    * when configured, falling back to in-memory `ephemeral` env tokens).
    */
   resolveHubAuth(hubUrl: string): ResolvedHubAuth {
+    if (this.#configState === "corrupt") {
+      return { token: null, source: "none" };
+    }
     const normalized = normalizeHubUrl(hubUrl);
     const key = normalized.ok ? normalized.hubUrl : hubUrl.trim();
     const injected = this.#resolvePersistedHubAuth?.(key);
@@ -1827,13 +1958,16 @@ export class DaemonCoordinator {
     if (!normalized.ok) {
       throw new Error(normalized.message);
     }
-    const trimmed = token.trim();
-    if (trimmed.length === 0) {
+    if (token.length === 0) {
       this.#ephemeralHubTokens.delete(normalized.hubUrl);
     } else {
-      this.#ephemeralHubTokens.set(normalized.hubUrl, trimmed);
+      const validated = validateIngestToken(token);
+      if (!validated.ok) {
+        throw new Error(validated.message);
+      }
+      this.#ephemeralHubTokens.set(normalized.hubUrl, validated.token);
     }
-    if (!this.#shuttingDown) {
+    if (!this.#shuttingDown && this.#configState === "ok") {
       this.#syncer.notifyAuthUpdated(normalized.hubUrl);
     }
   }
@@ -2782,6 +2916,7 @@ export class DaemonCoordinator {
           effort: input.effort,
           workspace: input.workspace,
           cwd: input.cwd,
+          localOnly: input.localOnly,
         });
 
         if (requestId !== undefined) {
@@ -2825,22 +2960,25 @@ export class DaemonCoordinator {
           };
         }
 
-        const archiveConfig = this.getArchiveConfig();
-        if (!archiveConfig.ok) {
+        const archiveResolution = this.#resolveArchiveIntentForRequest({
+          localOnly: input.localOnly,
+          callerArchiveIntent: input.callerArchiveIntent,
+        });
+        if (!archiveResolution.ok) {
           return {
             ok: false,
             error: {
-              status: 422,
+              status: 409,
               body: {
-                code: archiveConfig.code,
-                message: archiveConfig.message,
+                code: archiveResolution.code,
+                message: archiveResolution.message,
               },
             },
           };
         }
 
         const releaseInFlightHub =
-          this.#retainInFlightArchiveHub(archiveConfig);
+          this.#retainInFlightArchiveHub(archiveResolution);
         try {
           const preparedGuard =
             await this.#acquireInheritedWorktreeAndCheckCapacity({
@@ -2925,9 +3063,10 @@ export class DaemonCoordinator {
                 ...(inheritedWorktreePath !== undefined
                   ? { inheritedWorktreePath }
                   : {}),
-                archiveMode: archiveConfig.archiveMode,
-                ...(archiveConfig.archiveMode === "hub"
-                  ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+                archiveMode: archiveResolution.archiveMode,
+                ...(archiveResolution.archiveMode === "hub" &&
+                archiveResolution.archiveHubUrl !== undefined
+                  ? { archiveHubUrl: archiveResolution.archiveHubUrl }
                   : {}),
               });
             };
@@ -3334,6 +3473,9 @@ export class DaemonCoordinator {
           workspace: input.workspace,
           cwd: input.cwd,
           prompt: input.prompt,
+          ...(input.localOnly !== undefined
+            ? { localOnly: input.localOnly }
+            : {}),
         });
 
         const effortSelection =
@@ -3383,22 +3525,25 @@ export class DaemonCoordinator {
           };
         }
 
-        const archiveConfig = this.getArchiveConfig();
-        if (!archiveConfig.ok) {
+        const archiveResolution = this.#resolveArchiveIntentForRequest({
+          localOnly: input.localOnly,
+          callerArchiveIntent: input.callerArchiveIntent,
+        });
+        if (!archiveResolution.ok) {
           return {
             ok: false,
             error: {
-              status: 422,
+              status: 409,
               body: {
-                code: archiveConfig.code,
-                message: archiveConfig.message,
+                code: archiveResolution.code,
+                message: archiveResolution.message,
               },
             },
           };
         }
 
         const releaseInFlightHub =
-          this.#retainInFlightArchiveHub(archiveConfig);
+          this.#retainInFlightArchiveHub(archiveResolution);
         try {
           // Defer target validation until `prepareWorkspace` resolves the actual execution
           // directory (`worktree` checkout or `inherit` cwd), while still acquiring any
@@ -3515,9 +3660,10 @@ export class DaemonCoordinator {
                   ? { inheritedWorktreePath }
                   : {}),
                 prompt: input.prompt,
-                archiveMode: archiveConfig.archiveMode,
-                ...(archiveConfig.archiveMode === "hub"
-                  ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+                archiveMode: archiveResolution.archiveMode,
+                ...(archiveResolution.archiveMode === "hub" &&
+                archiveResolution.archiveHubUrl !== undefined
+                  ? { archiveHubUrl: archiveResolution.archiveHubUrl }
                   : {}),
               });
             };
@@ -4025,7 +4171,16 @@ export class DaemonCoordinator {
     }
 
     if (event.kind === "quota_snapshot") {
-      const saved = this.#saveQuotaSnapshotSafely(event.snapshot);
+      const isLocalOnlySession = session.archiveMode === "local_only";
+      const saved = this.#saveQuotaSnapshotSafely(event.snapshot, {
+        originScope: isLocalOnlySession
+          ? "local_only_turn"
+          : "archiveable_turn",
+        ...(!isLocalOnlySession && session.archiveHubUrl !== undefined
+          ? { targetHubUrl: session.archiveHubUrl }
+          : {}),
+        resolveNodeDefaultHub: false,
+      });
       if (saved !== undefined) {
         turnRuntime.latestQuotaSnapshotId = saved.snapshotId;
       }
@@ -4093,6 +4248,12 @@ export class DaemonCoordinator {
         turnRuntime.latestQuotaSnapshotId ??
         this.#storage.getLatestQuotaSnapshotForHarness(
           session.executionTarget.harness,
+          {
+            originScopes:
+              session.archiveMode === "local_only"
+                ? ["local_only_turn", "node_probe"]
+                : ["node_probe"],
+          },
         )?.snapshotId;
       try {
         this.#storage.appendUsageLedger({

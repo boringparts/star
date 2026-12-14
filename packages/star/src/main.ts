@@ -648,6 +648,11 @@ function formatDaemonStatusText(payload: DaemonStatusResult) {
       `ConfigError: ${toSingleSafeLine(payload.config.configError, payload.config.configError)}`,
     );
   }
+  if (payload.config.archiveConfigError !== undefined) {
+    lines.push(
+      `ArchiveConfigError: ${toSingleSafeLine(payload.config.archiveConfigError, payload.config.archiveConfigError)}`,
+    );
+  }
   if (payload.runtime !== undefined) {
     lines.push(
       `Runtime: startedAt=${payload.runtime.startedAt} openSessions=${String(payload.runtime.openSessionsCount)} activeTurns=${String(payload.runtime.activeTurnsCount)} unknownTurns=${String(payload.runtime.unknownTurnsCount)} subscribers=${String(payload.runtime.activeLogSubscribers)} workers=${String(payload.runtime.managedWorkersCount)}`,
@@ -1183,6 +1188,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
             placeholder: "id",
             description: "Optional idempotency request identifier.",
           },
+          localOnly: {
+            kind: "flag",
+            longOption: "--local-only",
+            description:
+              "Keep this session strictly local on the node without uploading to any Hub.",
+          },
         },
         input: createInputSchema,
         outputs: (mode) => {
@@ -1206,7 +1217,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Idempotency requestId collided with different parameters",
+                  "Idempotency conflict, archive destination conflict, corrupt or unapplied node config, or worktree ownership conflict",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
@@ -1291,7 +1302,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     text.line(
                       toSingleSafeLine(
                         payload.message,
-                        "Idempotency conflict.",
+                        "Configuration or idempotency conflict.",
                       ),
                     ),
                   rejected: (payload) =>
@@ -1478,6 +1489,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
             placeholder: "id",
             description: "Optional idempotency request identifier.",
           },
+          localOnly: {
+            kind: "flag",
+            longOption: "--local-only",
+            description:
+              "Keep this session strictly local on the node without uploading to any Hub.",
+          },
         },
         input: invokeInputSchema,
         outputs: (mode) => {
@@ -1507,7 +1524,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Idempotency requestId collided with different parameters",
+                  "Idempotency conflict, archive destination conflict, corrupt or unapplied node config, or worktree ownership conflict",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
@@ -1561,7 +1578,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     text.line(
                       toSingleSafeLine(
                         payload.message,
-                        "Idempotency conflict.",
+                        "Configuration or idempotency conflict.",
                       ),
                     ),
                   rejected: (payload) =>

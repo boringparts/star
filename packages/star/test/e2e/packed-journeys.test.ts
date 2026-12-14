@@ -513,14 +513,26 @@ void client.listSessions({ allRepos: true, limit: "10" });
 void client.gc({ idleMs: "0" });
 // @ts-expect-error sendTurn forbids overriding target model or harness
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
+// @ts-expect-error sendTurn forbids overriding localOnly on an existing session
+void client.sendTurn({ sessionId: "ses_1", prompt: "hi", localOnly: true });
+// @ts-expect-error sendTurn forbids overriding archiveMode on an existing session
+void client.sendTurn({ sessionId: "ses_1", prompt: "hi", archiveMode: "local_only" });
 // @ts-expect-error createSession requires valid workspace mode
 void client.createSession({ harness: "mcode", model: "m", workspace: "invalid" });
+// @ts-expect-error createSession forbids arbitrary Hub destination override
+void client.createSession({ harness: "mcode", model: "m", workspace: "inherit", archiveHubUrl: "http://127.0.0.1:4310" });
+// @ts-expect-error invoke forbids arbitrary Hub destination override
+void client.invoke({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", archiveHubUrl: "http://127.0.0.1:4310" });
 // @ts-expect-error subscribeMilestones requires sessionId, turnId, or id
 void client.subscribeMilestones({});
 // @ts-expect-error waitForTurns rejects unknown mode
 void client.waitForTurns({ ids: ["ses_1"], mode: "some" });
 // @ts-expect-error sendTurnAndWait forbids overriding target model or harness
 void client.sendTurnAndWait({ sessionId: "ses_1", prompt: "hi", model: "other" });
+// Positive compile-time checks for localOnly option without leaking internal types:
+void client.createSession({ harness: "mcode", model: "m", workspace: "inherit", localOnly: true });
+void client.invoke({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", localOnly: true });
+void client.invokeAndWait({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", localOnly: true });
 `,
         "utf8",
       );

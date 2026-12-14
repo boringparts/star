@@ -100,6 +100,11 @@ export type {
   WorkerProcessEvidence,
 } from "./process-liveness.ts";
 
+export type QuotaSnapshotOriginScope =
+  | "node_probe"
+  | "archiveable_turn"
+  | "local_only_turn";
+
 export type StarStorageOptions = {
   readonly dbPath: string;
   readonly stateDir: string;
@@ -866,7 +871,8 @@ export class StarStorage {
         observed_at TEXT NOT NULL,
         auth_error TEXT,
         rate_limit_error TEXT,
-        windows_json TEXT NOT NULL
+        windows_json TEXT NOT NULL,
+        origin_scope TEXT NOT NULL DEFAULT 'node_probe'
       ) STRICT;
 
       CREATE TABLE IF NOT EXISTS outbox (
@@ -932,6 +938,11 @@ export class StarStorage {
     this.#ensureColumn("turns", "worker_start_ticks", "INTEGER");
     this.#ensureColumn("turns", "worker_started_at", "TEXT");
     this.#ensureColumn("turns", "native_turn_id", "TEXT");
+    this.#ensureColumn(
+      "quota_snapshots",
+      "origin_scope",
+      "TEXT NOT NULL DEFAULT 'node_probe'",
+    );
     this.#ensureColumn(
       "transcript_entries",
       "has_content_text",
@@ -3416,15 +3427,19 @@ export class StarStorage {
 
   saveQuotaSnapshot(
     snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">,
-    options?: { readonly targetHubUrl?: string },
+    options?: {
+      readonly targetHubUrl?: string;
+      readonly originScope?: QuotaSnapshotOriginScope;
+    },
   ): QuotaSnapshot {
+    const originScope = options?.originScope ?? "node_probe";
     return this.#inImmediateTransaction(() => {
       const snapshotId = makeId("qta");
       this.#db
         .prepare(
           `INSERT INTO quota_snapshots (
-            snapshot_id, node_id, harness, observed_at, auth_error, rate_limit_error, windows_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            snapshot_id, node_id, harness, observed_at, auth_error, rate_limit_error, windows_json, origin_scope
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           snapshotId,
@@ -3434,14 +3449,18 @@ export class StarStorage {
           snapshot.authError ?? null,
           snapshot.rateLimitError ?? null,
           JSON.stringify(snapshot.windows),
+          originScope,
         );
       const saved: QuotaSnapshot = {
         snapshotId,
         nodeId: this.#nodeId,
         ...snapshot,
       };
+      // `local_only_turn` snapshots stay strictly local (e.g. turn-triggered 429s never leak to a Hub).
       const canonicalTargetHubUrl =
-        options?.targetHubUrl !== undefined && options.targetHubUrl.length > 0
+        originScope !== "local_only_turn" &&
+        options?.targetHubUrl !== undefined &&
+        options.targetHubUrl.length > 0
           ? canonicalizeOptionalHubUrl(options.targetHubUrl)
           : undefined;
       if (canonicalTargetHubUrl !== undefined) {
@@ -5783,27 +5802,52 @@ export class StarStorage {
     };
   }
 
-  getLatestQuotaSnapshotForHarness(harness: string): QuotaSnapshot | undefined {
+  getLatestQuotaSnapshotForHarness(
+    harness: string,
+    options?: { readonly originScopes?: readonly QuotaSnapshotOriginScope[] },
+  ): QuotaSnapshot | undefined {
+    const originScopes = options?.originScopes;
+    if (originScopes !== undefined && originScopes.length === 0) {
+      return undefined;
+    }
+    const scopeClause =
+      originScopes === undefined
+        ? ""
+        : ` AND origin_scope IN (${originScopes.map(() => "?").join(", ")})`;
+    const params: SQLInputValue[] =
+      originScopes === undefined ? [harness] : [harness, ...originScopes];
     const raw = this.#db
       .prepare(
         `SELECT * FROM quota_snapshots
-         WHERE harness = ?
+         WHERE harness = ?${scopeClause}
          ORDER BY observed_at DESC, rowid DESC
          LIMIT 1`,
       )
-      .get(harness);
+      .get(...params);
     return raw === undefined
       ? undefined
       : this.#projectQuotaSnapshotRow(asPlainRow(raw));
   }
 
-  getLatestQuotaSnapshots(): readonly QuotaSnapshot[] {
+  getLatestQuotaSnapshots(options?: {
+    readonly originScopes?: readonly QuotaSnapshotOriginScope[];
+  }): readonly QuotaSnapshot[] {
+    const originScopes = options?.originScopes;
+    if (originScopes !== undefined && originScopes.length === 0) {
+      return [];
+    }
+    const whereClause =
+      originScopes === undefined
+        ? ""
+        : `WHERE origin_scope IN (${originScopes.map(() => "?").join(", ")}) `;
+    const params: SQLInputValue[] =
+      originScopes === undefined ? [] : [...originScopes];
     const rows = this.#db
       .prepare(
         `SELECT * FROM quota_snapshots
-         ORDER BY observed_at DESC, rowid DESC`,
+         ${whereClause}ORDER BY observed_at DESC, rowid DESC`,
       )
-      .all()
+      .all(...params)
       .map(asPlainRow);
 
     const latestByHarness = new Map<string, QuotaSnapshot>();
