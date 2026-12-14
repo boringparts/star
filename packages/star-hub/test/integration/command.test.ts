@@ -40,6 +40,7 @@ import {
   TEST_READ_TOKEN,
   seedPrimaryHubDataset,
   seedSecondaryHubDataset,
+  sha256Hex,
   startBuiltHubServer,
   startExternalTrapServer,
 } from "../support/hub-test-harness.ts";
@@ -102,6 +103,10 @@ function parseStructuredFailure(stderr: string): {
   assert.equal(envelope.schemaVersion, "3");
   assert.equal(envelope.kind, "failure");
   return { variant: envelope.variant, data: envelope.data };
+}
+
+function extractHarnessLines(textOut: string): string[] {
+  return textOut.split("\n").filter((line) => line.startsWith("  Harness "));
 }
 
 void describe("S1 star-hub CLI contract, queries, auth, error handling, and streaming export", () => {
@@ -1874,6 +1879,14 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
         lostData.items.map((s) => s.sessionId),
         ["ses_cli_tz_2"],
       );
+      const lostDirect = await client.api.v1.sessions.$get(
+        { query: { nodeId: "node-diag-cli", summaryStatus: "lost" } },
+        { headers: { authorization: `Bearer ${hub.readToken}` } },
+      );
+      assert.equal(lostDirect.status, 200);
+      if (lostDirect.status === 200) {
+        assert.deepStrictEqual(lostData, await lostDirect.json());
+      }
 
       // Paginate sessions across t2 (with ms), t1 (no ms), t0 (+08:00) via CLI.
       const p1Run = testRuntime({
@@ -1907,6 +1920,705 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
         ["ses_cli_tz_1"],
       );
       assert.equal(p2.nextCursor, undefined);
+    },
+  );
+
+  void it(
+    "matches Hub API, star-hub nodes, and star-hub node harness health conclusions across JSON and text while preserving raw detail snapshots",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        await hub.stop();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const tOlderUtc = "2026-12-13T10:00:00.000Z";
+      const tOlderOffset = "2026-12-13T18:00:00+08:00";
+      const tNewerUtc = "2026-12-13T10:05:00Z";
+      const tNewerOffset = "2026-12-13T18:05:00+08:00";
+
+      const ingestRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-parity",
+            sentAt: tNewerUtc,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+            catalog: {
+              nodeId: "node-parity",
+              observedAt: tNewerUtc,
+              harnesses: [
+                {
+                  harness: "opencode",
+                  status: "ready",
+                  version: "2.4.5",
+                  observedAt: tNewerOffset,
+                },
+                {
+                  harness: "codex",
+                  status: "ready",
+                  version: "0.177.0",
+                  observedAt: tOlderOffset,
+                },
+                {
+                  harness: "mcode",
+                  status: "ready",
+                  observedAt: tOlderUtc,
+                },
+              ],
+              models: [],
+            },
+            diagnostics: {
+              nodeId: "node-parity",
+              pid: 777,
+              startedAt: tOlderUtc,
+              observedAt: tNewerUtc,
+              tracingEnabled: false,
+              workerPool: {
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                managedProcesses: [],
+              },
+              phaseTimingsMs: {},
+              storage: { dbBytes: 1024, blobBytes: 0, capacityBlocked: false },
+              outbox: { pendingCount: 0, pendingBytes: 0, ackedCount: 0 },
+              harnesses: [
+                {
+                  harness: "codex",
+                  status: "protocol_error",
+                  version: "0.177.0",
+                  message: "Diagnostics tie-break win",
+                  observedAt: tOlderUtc,
+                },
+                {
+                  harness: "opencode",
+                  status: "spawn_failed",
+                  observedAt: tOlderUtc,
+                },
+                {
+                  harness: "agy",
+                  status: "auth_failed",
+                  message: "Diagnostics only",
+                  observedAt: tNewerUtc,
+                },
+              ],
+              transcriptGapsCount: 0,
+            },
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(ingestRes.status, 200);
+
+      // Single-source catalog-only node to verify API + CLI parity when diagnostics is absent.
+      const ingestCatalogOnlyRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-catalog-only",
+            sentAt: tNewerUtc,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+            catalog: {
+              nodeId: "node-catalog-only",
+              observedAt: tNewerUtc,
+              harnesses: [
+                {
+                  harness: "opencode",
+                  status: "ready",
+                  version: "2.4.5",
+                  observedAt: tNewerOffset,
+                },
+                {
+                  harness: "agy",
+                  status: "auth_failed",
+                  observedAt: tOlderUtc,
+                },
+              ],
+              models: [],
+            },
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(ingestCatalogOnlyRes.status, 200);
+
+      const env = {
+        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_TOKEN: hub.readToken,
+      };
+      const apiNodesRes = await client.api.v1.nodes.$get(undefined, {
+        headers: { authorization: `Bearer ${hub.readToken}` },
+      });
+      assert.equal(apiNodesRes.status, 200);
+      if (apiNodesRes.status !== 200) return;
+      const apiNodes = await apiNodesRes.json();
+
+      const cliNodesJson = testRuntime({ args: ["nodes", "--json"], env });
+      assert.equal(await runCli(cliNodesJson.runtime), 0);
+      const nodesJson = parseStructuredData<HubNodesResponse>(
+        cliNodesJson.stdout(),
+      );
+      assert.deepStrictEqual(nodesJson, apiNodes);
+
+      for (const nodeId of ["node-parity", "node-catalog-only"]) {
+        const apiNodeRes = await client.api.v1.nodes[":nodeId"].$get(
+          { param: { nodeId } },
+          { headers: { authorization: `Bearer ${hub.readToken}` } },
+        );
+        assert.equal(apiNodeRes.status, 200);
+        if (apiNodeRes.status !== 200) return;
+        const apiNode = await apiNodeRes.json();
+
+        const cliNodeJson = testRuntime({
+          args: ["node", nodeId, "--json"],
+          env,
+        });
+        assert.equal(await runCli(cliNodeJson.runtime), 0);
+        const nodeJson = parseStructuredData<HubNodeDetailResponse>(
+          cliNodeJson.stdout(),
+        );
+
+        const apiListItem = apiNodes.items.find((n) => n.nodeId === nodeId);
+        assert.ok(apiListItem !== undefined);
+        assert.deepStrictEqual(apiNode.harnesses, apiListItem.harnesses);
+        assert.deepStrictEqual(nodeJson, apiNode);
+      }
+
+      const cliParityNodeJson = testRuntime({
+        args: ["node", "node-parity", "--json"],
+        env,
+      });
+      assert.equal(await runCli(cliParityNodeJson.runtime), 0);
+      const nodeJson = parseStructuredData<HubNodeDetailResponse>(
+        cliParityNodeJson.stdout(),
+      );
+      assert.equal(
+        nodeJson.catalog?.harnesses.find((h) => h.harness === "codex")?.status,
+        "ready",
+      );
+      assert.equal(
+        nodeJson.diagnostics?.harnesses.find((h) => h.harness === "opencode")
+          ?.status,
+        "spawn_failed",
+      );
+
+      const cliNodesText = testRuntime({
+        args: ["nodes", "--node", "node-parity", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(cliNodesText.runtime), 0);
+
+      const cliNodeText = testRuntime({
+        args: ["node", "node-parity", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(cliNodeText.runtime), 0);
+
+      const nodesHarnessLines = extractHarnessLines(cliNodesText.stdout());
+      const nodeHarnessLines = extractHarnessLines(cliNodeText.stdout());
+      assert.deepStrictEqual(nodeHarnessLines, nodesHarnessLines);
+      assert.deepStrictEqual(
+        nodesHarnessLines.map((line) => line.trim()),
+        [
+          `Harness agy: status=auth_failed observedAt=${tNewerUtc} message=Diagnostics only`,
+          `Harness codex: status=protocol_error version=0.177.0 observedAt=${tOlderUtc} message=Diagnostics tie-break win`,
+          `Harness mcode: status=ready observedAt=${tOlderUtc}`,
+          `Harness opencode: status=ready version=2.4.5 observedAt=${tNewerOffset}`,
+        ],
+      );
+
+      const cliCatalogOnlyNodesText = testRuntime({
+        args: ["nodes", "--node", "node-catalog-only", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(cliCatalogOnlyNodesText.runtime), 0);
+      const cliCatalogOnlyNodeText = testRuntime({
+        args: ["node", "node-catalog-only", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(cliCatalogOnlyNodeText.runtime), 0);
+      assert.deepStrictEqual(
+        extractHarnessLines(cliCatalogOnlyNodeText.stdout()),
+        extractHarnessLines(cliCatalogOnlyNodesText.stdout()),
+      );
+    },
+  );
+
+  void it(
+    "renders interrupted thought fragments, summaries, counts-only, and gap entries truthfully via session, turn, and entry CLI commands",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        await hub.stop();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-13T11:00:00.000Z";
+      const target = { harness: "codex", model: "gpt-5-codex" };
+      const ws = {
+        mode: "inherit" as const,
+        requestedCwd: "/repo",
+        effectiveCwd: "/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+      const partialBuf = Buffer.from("hmm", "utf8");
+      const summaryBuf = Buffer.from("sum", "utf8");
+      const fullBuf = Buffer.from("verified thought", "utf8");
+
+      const ingestRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-thoughts",
+            sentAt: t0,
+            blobs: [
+              {
+                blobHash: sha256Hex("hmm"),
+                byteLength: partialBuf.byteLength,
+                encoding: "base64",
+                contentBase64: partialBuf.toString("base64"),
+              },
+              {
+                blobHash: sha256Hex("sum"),
+                byteLength: summaryBuf.byteLength,
+                encoding: "base64",
+                contentBase64: summaryBuf.toString("base64"),
+              },
+              {
+                blobHash: sha256Hex("verified thought"),
+                byteLength: fullBuf.byteLength,
+                encoding: "base64",
+                contentBase64: fullBuf.toString("base64"),
+              },
+            ],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_thought_cli"),
+                session: {
+                  sessionId: "ses_thought_cli",
+                  nodeId: "node-thoughts",
+                  lifecycle: "open",
+                  summaryStatus: "interrupted",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_thought_cli",
+                  latestTurnStatus: "interrupted",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex("trn_thought_cli"),
+                turn: {
+                  turnId: "trn_thought_cli",
+                  sessionId: "ses_thought_cli",
+                  turnSeq: 1,
+                  status: "interrupted",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: true,
+                  startedAt: t0,
+                  endedAt: t0,
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: sha256Hex("ent_th_partial_delta"),
+                entry: {
+                  entryId: "ent_th_partial_delta",
+                  sessionId: "ses_thought_cli",
+                  sequence: 1,
+                  turnId: "trn_thought_cli",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "thought",
+                  role: "delta",
+                  contentBlobHash: sha256Hex("hmm"),
+                  byteLength: partialBuf.byteLength,
+                  completeness: "partial_interrupted",
+                },
+              },
+              {
+                factHash: sha256Hex("ent_th_sum_partial"),
+                entry: {
+                  entryId: "ent_th_sum_partial",
+                  sessionId: "ses_thought_cli",
+                  sequence: 2,
+                  turnId: "trn_thought_cli",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "thought_summary",
+                  role: "delta",
+                  contentBlobHash: sha256Hex("sum"),
+                  byteLength: summaryBuf.byteLength,
+                  completeness: "partial_interrupted",
+                },
+              },
+              {
+                factHash: sha256Hex("ent_th_counts"),
+                entry: {
+                  entryId: "ent_th_counts",
+                  sessionId: "ses_thought_cli",
+                  sequence: 3,
+                  turnId: "trn_thought_cli",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "thought",
+                  role: "standalone",
+                  byteLength: 0,
+                  completeness: "empty",
+                  nativePayload: { reasoningTokensOnly: 42 },
+                },
+              },
+              {
+                factHash: sha256Hex("ent_th_gap"),
+                entry: {
+                  entryId: "ent_th_gap",
+                  sessionId: "ses_thought_cli",
+                  sequence: 4,
+                  turnId: "trn_thought_cli",
+                  observedAt: t0,
+                  source: "star",
+                  kind: "thought",
+                  role: "gap",
+                  byteLength: 0,
+                  completeness: "missing_gap",
+                  summary: "Thought stream interrupted before completion",
+                },
+              },
+              {
+                factHash: sha256Hex("ent_th_full"),
+                entry: {
+                  entryId: "ent_th_full",
+                  sessionId: "ses_thought_cli",
+                  sequence: 5,
+                  turnId: "trn_thought_cli",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "thought",
+                  role: "final",
+                  contentBlobHash: sha256Hex("verified thought"),
+                  byteLength: fullBuf.byteLength,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(ingestRes.status, 200);
+
+      const env = {
+        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_TOKEN: hub.readToken,
+      };
+
+      const sessionText = testRuntime({
+        args: ["session", "ses_thought_cli", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(sessionText.runtime), 0);
+
+      const turnText = testRuntime({
+        args: ["turn", "trn_thought_cli", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(turnText.runtime), 0);
+
+      for (const output of [sessionText.stdout(), turnText.stdout()]) {
+        const lines = output.split("\n");
+        const partialLine = lines.find((l) =>
+          l.includes("ent_th_partial_delta"),
+        );
+        assert.ok(partialLine !== undefined);
+        assert.equal(partialLine.includes("full-text"), false);
+        assert.match(partialLine, /role=delta/u);
+        assert.match(partialLine, /completeness=partial_interrupted/u);
+
+        const sumPartialLine = lines.find((l) =>
+          l.includes("ent_th_sum_partial"),
+        );
+        assert.ok(sumPartialLine !== undefined);
+        assert.equal(sumPartialLine.includes("full-text"), false);
+        assert.equal(sumPartialLine.includes("summary-only"), false);
+
+        const countsLine = lines.find((l) => l.includes("ent_th_counts"));
+        assert.ok(countsLine !== undefined);
+        assert.match(countsLine, /thought \(counts-only\/no-text\)/u);
+
+        const gapLine = lines.find((l) => l.includes("ent_th_gap"));
+        assert.ok(gapLine !== undefined);
+        assert.equal(gapLine.includes("full-text"), false);
+        assert.match(gapLine, /missing-gap\/no-text/u);
+
+        const fullLine = lines.find((l) => l.includes("ent_th_full"));
+        assert.ok(fullLine !== undefined);
+        assert.match(fullLine, /thought \(full-text\)/u);
+      }
+
+      const partialEntryText = testRuntime({
+        args: ["entry", "ent_th_partial_delta", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(partialEntryText.runtime), 0);
+      assert.equal(partialEntryText.stdout().includes("full-text"), false);
+      assert.match(partialEntryText.stdout(), /Content: hmm/u);
+      assert.match(
+        partialEntryText.stdout(),
+        /Completeness: partial_interrupted byteLength=3/u,
+      );
+
+      const gapEntryText = testRuntime({
+        args: ["entry", "ent_th_gap", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(gapEntryText.runtime), 0);
+      assert.equal(gapEntryText.stdout().includes("full-text"), false);
+      assert.match(
+        gapEntryText.stdout(),
+        /Summary: Thought stream interrupted before completion/u,
+      );
+      assert.match(gapEntryText.stdout(), /Content: \(none\)/u);
+    },
+  );
+
+  void it(
+    "preserves field-level validation reasons (nodes --limit 1001), reuses protocol export date validation, and separates errors, invalid bodies, and valid empty results",
+    { timeout: 30_000 },
+    async (t) => {
+      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-s1-err-"));
+      const emptyHub = await startBuiltHubServer();
+      const backupHub = await startBuiltHubServer({
+        ingestToken: "backup-ingest-token",
+        readToken: "backup-read-token",
+      });
+
+      let mockMode: "html_empty_200" | "json_200" | "bad_gateway_502" =
+        "html_empty_200";
+      const badProxy = http.createServer((_req, res) => {
+        if (mockMode === "html_empty_200") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end("");
+          return;
+        }
+        if (mockMode === "json_200") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end('{"error":"soft-200"}');
+          return;
+        }
+        res.writeHead(502, { "content-type": "text/html; charset=utf-8" });
+        res.end("<html><body>502 Bad Gateway</body></html>");
+      });
+      await new Promise<void>((resolve, reject) => {
+        badProxy.once("error", reject);
+        badProxy.listen(0, "127.0.0.1", () => resolve());
+      });
+      const proxyAddr = badProxy.address();
+      if (proxyAddr === null || typeof proxyAddr === "string") {
+        throw new Error("Expected TCP address");
+      }
+      const proxyUrl = `http://127.0.0.1:${String(proxyAddr.port)}`;
+
+      t.after(async () => {
+        try {
+          await emptyHub.stop();
+        } finally {
+          try {
+            await backupHub.stop();
+          } finally {
+            try {
+              await new Promise<void>((resolve) => {
+                badProxy.close(() => resolve());
+                badProxy.closeAllConnections();
+              });
+            } finally {
+              rmSync(workDir, { recursive: true, force: true });
+            }
+          }
+        }
+      });
+
+      const backupEnv = {
+        STAR_HUB_URL: backupHub.baseUrl,
+        STAR_HUB_READ_TOKEN: backupHub.readToken,
+      };
+
+      // 1. Reproduce `nodes --limit 1001` against real Hub: must preserve field-level limit 1000 in JSON & text without fallback.
+      for (const modeArgs of [["--json"], ["--output", "text"]] as const) {
+        const limitFail = testRuntime({
+          args: [
+            "nodes",
+            "--limit",
+            "1001",
+            "--hub-url",
+            emptyHub.baseUrl,
+            "--token",
+            emptyHub.readToken,
+            ...modeArgs,
+          ],
+          env: backupEnv,
+        });
+        assert.equal(await runCli(limitFail.runtime), 1);
+        assert.equal(limitFail.stdout(), "");
+        if (modeArgs[0] === "--json") {
+          const fail = parseStructuredFailure(limitFail.stderr());
+          assert.equal(fail.data.code, "BAD_REQUEST");
+          assert.equal(fail.data.statusCode, 400);
+          assert.match(fail.data.message, /limit/u);
+          assert.match(fail.data.message, /1000/u);
+        } else {
+          assert.match(limitFail.stderr(), /\[BAD_REQUEST\]/u);
+          assert.match(limitFail.stderr(), /limit/u);
+          assert.match(limitFail.stderr(), /1000/u);
+        }
+      }
+
+      // 2. Export time-range validation reuses @star/protocol rule across timezone formats.
+      const invalidRangeOut = path.join(workDir, "invalid-range-out");
+      const invalidExportRange = testRuntime({
+        args: [
+          "export",
+          "--from",
+          "2026-12-13T18:00:01+08:00",
+          "--to",
+          "2026-12-13T10:00:00Z",
+          "--out",
+          invalidRangeOut,
+          "--hub-url",
+          emptyHub.baseUrl,
+          "--token",
+          emptyHub.readToken,
+        ],
+        env: backupEnv,
+      });
+      assert.equal(await runCli(invalidExportRange.runtime), 1);
+      const rangeFail = parseStructuredFailure(invalidExportRange.stderr());
+      assert.equal(rangeFail.data.code, "BAD_REQUEST");
+      assert.match(
+        rangeFail.data.message,
+        /`from` timestamp must be earlier than or equal to `to`\./u,
+      );
+      assert.equal(existsSync(invalidRangeOut), false);
+
+      const equalInstantExportOut = path.join(workDir, "equal-instant-out");
+      const equalInstantExport = testRuntime({
+        args: [
+          "export",
+          "--from",
+          "2026-12-13T18:00:00+08:00",
+          "--to",
+          "2026-12-13T10:00:00Z",
+          "--out",
+          equalInstantExportOut,
+          "--hub-url",
+          emptyHub.baseUrl,
+          "--token",
+          emptyHub.readToken,
+        ],
+        env: backupEnv,
+      });
+      assert.equal(await runCli(equalInstantExport.runtime), 0);
+      assert.equal(
+        readFileSync(
+          path.join(equalInstantExportOut, "transcript.jsonl"),
+          "utf8",
+        ),
+        "",
+      );
+
+      // 3. Valid empty query results succeed cleanly on an empty Hub (not treated as errors).
+      for (const emptyArgs of [["nodes"], ["models"], ["sessions"]] as const) {
+        const okEmpty = testRuntime({
+          args: [
+            ...emptyArgs,
+            "--hub-url",
+            emptyHub.baseUrl,
+            "--token",
+            emptyHub.readToken,
+          ],
+          env: backupEnv,
+        });
+        assert.equal(await runCli(okEmpty.runtime), 0);
+        const body = parseStructuredData<{
+          readonly items: readonly unknown[];
+          readonly totalCount: number;
+        }>(okEmpty.stdout());
+        assert.deepStrictEqual(body.items, []);
+        assert.equal(body.totalCount, 0);
+      }
+
+      // 4. Invalid HTTP 200 non-NDJSON bodies (including empty text/html or soft-200 JSON) must fail as INVALID_RESPONSE, never empty export.
+      for (const mode of ["html_empty_200", "json_200"] as const) {
+        mockMode = mode;
+        const badExportOut = path.join(workDir, `bad-export-${mode}`);
+        const badExport = testRuntime({
+          args: [
+            "export",
+            "--out",
+            badExportOut,
+            "--hub-url",
+            proxyUrl,
+            "--token",
+            TEST_READ_TOKEN,
+          ],
+          env: backupEnv,
+        });
+        assert.equal(await runCli(badExport.runtime), 1);
+        const fail = parseStructuredFailure(badExport.stderr());
+        assert.equal(fail.data.code, "INVALID_RESPONSE");
+        assert.equal(fail.data.statusCode, 200);
+        assert.equal(existsSync(badExportOut), false);
+      }
+
+      // 5. HTTP 502 error response must return HTTP_ERROR 502 on queries and export, never valid empty result.
+      mockMode = "bad_gateway_502";
+      for (const args of [
+        ["nodes"],
+        ["export", "--out", path.join(workDir, "out-502")],
+      ] as const) {
+        const errRun = testRuntime({
+          args: [...args, "--hub-url", proxyUrl, "--token", TEST_READ_TOKEN],
+          env: backupEnv,
+        });
+        assert.equal(await runCli(errRun.runtime), 1);
+        const fail = parseStructuredFailure(errRun.stderr());
+        assert.equal(fail.data.code, "HTTP_ERROR");
+        assert.equal(fail.data.statusCode, 502);
+      }
     },
   );
 });

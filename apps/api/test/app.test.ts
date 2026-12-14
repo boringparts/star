@@ -4614,4 +4614,223 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("serves identical merged harnesses on GET /api/v1/nodes and GET /api/v1/nodes/:nodeId while preserving raw catalog and diagnostics", async (t) => {
+    const hub = await startTempHubServer();
+    t.after(async () => {
+      await hub.close();
+    });
+
+    const client = hc<HubApi>(hub.baseUrl);
+    const tOlder = "2026-12-13T10:00:00.000Z";
+    const tOlderOffset = "2026-12-13T18:00:00+08:00";
+    const tNewer = "2026-12-13T10:05:00Z";
+    const tNewerOffset = "2026-12-13T18:05:00+08:00";
+
+    const ingestMerged = await client.api.v1.ingest.batch.$post(
+      {
+        json: {
+          nodeId: "node-harness-parity",
+          sentAt: tNewer,
+          blobs: [],
+          attachments: [],
+          sessions: [],
+          turns: [],
+          transcriptEntries: [],
+          toolCalls: [],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+          catalog: {
+            nodeId: "node-harness-parity",
+            observedAt: tNewer,
+            harnesses: [
+              {
+                harness: "opencode",
+                status: "ready",
+                version: "2.4.5",
+                observedAt: tNewerOffset,
+              },
+              {
+                harness: "codex",
+                status: "ready",
+                version: "0.177.0",
+                observedAt: tOlderOffset,
+              },
+              {
+                harness: "mcode",
+                status: "ready",
+                observedAt: tOlder,
+              },
+            ],
+            models: [
+              {
+                harness: "codex",
+                model: "gpt-5-codex",
+                supportedEfforts: ["medium"],
+                enabled: true,
+                observedAt: tNewer,
+              },
+            ],
+          },
+          diagnostics: makeDaemonDiagnostics({
+            nodeId: "node-harness-parity",
+            observedAt: tNewer,
+            pendingCount: 0,
+            gapsCount: 0,
+            harnesses: [
+              {
+                harness: "codex",
+                status: "protocol_error",
+                version: "0.177.0",
+                message: "Tie-breaker diagnostics wins over +08:00 catalog",
+                observedAt: tOlder,
+              },
+              {
+                harness: "opencode",
+                status: "spawn_failed",
+                observedAt: tOlder,
+              },
+              {
+                harness: "agy",
+                status: "auth_failed",
+                message: "Diagnostics-only harness",
+                observedAt: tNewer,
+              },
+            ],
+          }),
+        },
+      },
+      { headers: makeAuthHeaders(INGEST_TOKEN) },
+    );
+    assert.equal(ingestMerged.status, 200);
+
+    // Single-source diagnostics-only node (no catalog at all).
+    const ingestDiagOnly = await client.api.v1.ingest.batch.$post(
+      {
+        json: {
+          nodeId: "node-diag-only",
+          sentAt: tNewer,
+          blobs: [],
+          attachments: [],
+          sessions: [],
+          turns: [],
+          transcriptEntries: [],
+          toolCalls: [],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+          diagnostics: makeDaemonDiagnostics({
+            nodeId: "node-diag-only",
+            observedAt: tNewer,
+            pendingCount: 0,
+            gapsCount: 0,
+            harnesses: [
+              {
+                harness: "codex",
+                status: "not_found",
+                observedAt: tNewer,
+              },
+            ],
+          }),
+        },
+      },
+      { headers: makeAuthHeaders(INGEST_TOKEN) },
+    );
+    assert.equal(ingestDiagOnly.status, 200);
+
+    // Single-source catalog-only node (no diagnostics at all).
+    const ingestCatalogOnly = await client.api.v1.ingest.batch.$post(
+      {
+        json: {
+          nodeId: "node-catalog-only",
+          sentAt: tNewer,
+          blobs: [],
+          attachments: [],
+          sessions: [],
+          turns: [],
+          transcriptEntries: [],
+          toolCalls: [],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+          catalog: {
+            nodeId: "node-catalog-only",
+            observedAt: tNewer,
+            harnesses: [
+              {
+                harness: "opencode",
+                status: "ready",
+                version: "2.4.5",
+                observedAt: tNewerOffset,
+              },
+              {
+                harness: "agy",
+                status: "auth_failed",
+                observedAt: tOlder,
+              },
+            ],
+            models: [],
+          },
+        },
+      },
+      { headers: makeAuthHeaders(INGEST_TOKEN) },
+    );
+    assert.equal(ingestCatalogOnly.status, 200);
+
+    const nodesRes = await client.api.v1.nodes.$get(undefined, {
+      headers: makeAuthHeaders(READ_TOKEN),
+    });
+    assert.equal(nodesRes.status, 200);
+    if (nodesRes.status !== 200) return;
+    const nodesBody = await nodesRes.json();
+
+    for (const nodeId of [
+      "node-harness-parity",
+      "node-diag-only",
+      "node-catalog-only",
+    ]) {
+      const listItem = nodesBody.items.find((n) => n.nodeId === nodeId);
+      assert.ok(listItem !== undefined);
+
+      const detailRes = await client.api.v1.nodes[":nodeId"].$get(
+        { param: { nodeId } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(detailRes.status, 200);
+      if (detailRes.status !== 200) return;
+      const detail = await detailRes.json();
+      assert.deepStrictEqual(detail.harnesses, listItem.harnesses);
+    }
+
+    const parityDetailRes = await client.api.v1.nodes[":nodeId"].$get(
+      { param: { nodeId: "node-harness-parity" } },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(parityDetailRes.status, 200);
+    if (parityDetailRes.status !== 200) return;
+    const parityDetail = await parityDetailRes.json();
+
+    assert.deepStrictEqual(
+      parityDetail.harnesses.map((h) => [h.harness, h.status]),
+      [
+        ["agy", "auth_failed"],
+        ["codex", "protocol_error"],
+        ["mcode", "ready"],
+        ["opencode", "ready"],
+      ],
+    );
+    // Raw catalog & diagnostics snapshots remain intact and unmutated on detail.
+    assert.equal(parityDetail.catalog?.models.length, 1);
+    assert.equal(
+      parityDetail.catalog?.harnesses.find((h) => h.harness === "codex")
+        ?.status,
+      "ready",
+    );
+    assert.equal(
+      parityDetail.diagnostics?.harnesses.find((h) => h.harness === "opencode")
+        ?.status,
+      "spawn_failed",
+    );
+  });
 });

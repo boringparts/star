@@ -409,6 +409,7 @@ export const hubNodeDetailResponseSchema = z.object({
   catalogObservedAt: isoTimestampSchema.optional(),
   diagnostics: daemonDiagnosticsSchema.optional(),
   catalog: rawCatalogSchema.optional(),
+  harnesses: z.array(harnessHealthSchema),
   quotaSnapshots: z.array(quotaSnapshotSchema),
   sessions: z.array(agentSessionSchema),
   sessionsCount: z.number().int().nonnegative(),

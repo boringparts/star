@@ -161,6 +161,22 @@ export function mapHubRequestException(
   };
 }
 
+/** Formats Zod/server field validation issues into a readable semicolon-separated summary. */
+export function formatHubValidationIssues(
+  issues: readonly {
+    readonly path: readonly PropertyKey[];
+    readonly message: string;
+  }[],
+  emptyPathLabel = "input",
+): string {
+  return issues
+    .map(
+      (issue) =>
+        `${issue.path.map(String).join(".") || emptyPathLabel}: ${issue.message}`,
+    )
+    .join("; ");
+}
+
 /** Parses non-200 HTTP responses from Hub read endpoints into consistent CLI failures. */
 export async function readHubHttpFailure(
   response: { readonly status: number; json(): Promise<unknown> },
@@ -171,25 +187,30 @@ export async function readHubHttpFailure(
 
   try {
     const raw: unknown = await response.json();
-    const hubErr = hubErrorBodySchema.safeParse(raw);
-    if (hubErr.success) {
-      serverCode = hubErr.data.code;
-      serverMessage = hubErr.data.message;
+    // Match validation errors before the broader Hub error shape so field-level `issues` are preserved.
+    const valErr = validationErrorBodySchema.safeParse(raw);
+    if (valErr.success) {
+      serverCode = valErr.data.code;
+      const issueMsg =
+        valErr.data.issues !== undefined
+          ? formatHubValidationIssues(valErr.data.issues)
+          : undefined;
+      serverMessage =
+        issueMsg !== undefined && issueMsg.length > 0
+          ? `${valErr.data.message} (${issueMsg})`
+          : valErr.data.message;
     } else {
-      const valErr = validationErrorBodySchema.safeParse(raw);
-      if (valErr.success) {
-        serverCode = valErr.data.code;
-        const issueMsg = valErr.data.issues
-          ?.map((i) => `${i.path.join(".") || "input"}: ${i.message}`)
-          .join("; ");
-        serverMessage =
-          issueMsg !== undefined && issueMsg.length > 0
-            ? `${valErr.data.message} (${issueMsg})`
-            : valErr.data.message;
+      const hubErr = hubErrorBodySchema.safeParse(raw);
+      if (hubErr.success) {
+        serverCode = hubErr.data.code;
+        serverMessage = hubErr.data.message;
       }
     }
-  } catch {
-    // Response may not contain JSON body.
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw error;
+    }
+    // Response may not contain a JSON body.
   }
 
   if (response.status === 401) {

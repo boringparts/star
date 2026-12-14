@@ -17,6 +17,7 @@ import path from "node:path";
 import {
   buildSafeAttachmentExportPath,
   hubDiagnosticsSchema,
+  hubExportJsonlQuerySchema,
   hubExportRecordSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
@@ -39,6 +40,7 @@ import {
 import type { z } from "zod";
 
 import {
+  formatHubValidationIssues,
   mapHubRequestException,
   readHubHttpFailure,
   resolveHubConnection,
@@ -427,10 +429,10 @@ async function parseHubJsonResponse<Schema extends z.ZodType>(options: {
   }
   const validated = schema.safeParse(parsedJson);
   if (!validated.success) {
-    const issueSummary = validated.error.issues
-      .slice(0, 3)
-      .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
-      .join("; ");
+    const issueSummary = formatHubValidationIssues(
+      validated.error.issues.slice(0, 3),
+      "root",
+    );
     return {
       kind: "failure",
       code: "INVALID_RESPONSE",
@@ -1048,15 +1050,18 @@ export async function executeExportCommand(
     readonly to?: string | undefined;
   },
 ): Promise<HubQueryResult<ExportCommandData>> {
-  if (
-    input.from !== undefined &&
-    input.to !== undefined &&
-    Date.parse(input.from) > Date.parse(input.to)
-  ) {
+  const parsedQuery = hubExportJsonlQuerySchema.safeParse({
+    ...(input.node !== undefined ? { nodeId: input.node } : {}),
+    ...(input.session !== undefined ? { sessionId: input.session } : {}),
+    ...(input.from !== undefined ? { from: input.from } : {}),
+    ...(input.to !== undefined ? { to: input.to } : {}),
+  });
+  if (!parsedQuery.success) {
+    const issueMsg = formatHubValidationIssues(parsedQuery.error.issues);
     return {
       kind: "failure",
       code: "BAD_REQUEST",
-      message: "`--from` timestamp must be earlier than or equal to `--to`.",
+      message: issueMsg || "Invalid export query parameters.",
     };
   }
 
@@ -1081,12 +1086,7 @@ export async function executeExportCommand(
   try {
     exportResponse = await conn.client.api.v1.export.jsonl.$get(
       {
-        query: {
-          ...(input.node !== undefined ? { nodeId: input.node } : {}),
-          ...(input.session !== undefined ? { sessionId: input.session } : {}),
-          ...(input.from !== undefined ? { from: input.from } : {}),
-          ...(input.to !== undefined ? { to: input.to } : {}),
-        },
+        query: parsedQuery.data,
       },
       requestInit(conn.headers, deps.signal),
     );
@@ -1096,6 +1096,26 @@ export async function executeExportCommand(
 
   if (exportResponse.status !== 200) {
     return readHubHttpFailure(exportResponse, conn.baseUrl);
+  }
+  const mediaType = exportResponse.headers
+    .get("content-type")
+    ?.split(";")[0]
+    ?.trim()
+    .toLowerCase();
+  if (
+    mediaType !== undefined &&
+    mediaType.length > 0 &&
+    mediaType !== "application/x-ndjson" &&
+    mediaType !== "application/ndjson" &&
+    mediaType !== "application/jsonl"
+  ) {
+    await exportResponse.body?.cancel().catch(() => {});
+    return {
+      kind: "failure",
+      code: "INVALID_RESPONSE",
+      statusCode: 200,
+      message: `Hub at '${conn.baseUrl}' returned unexpected Content-Type '${mediaType}' for NDJSON export.`,
+    };
   }
   if (exportResponse.body === null) {
     return {

@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 
 import type { HubApi } from "@star/api/rpc";
+import type { TranscriptEntryIndex, TranscriptRecord } from "@star/protocol";
 import { hc } from "hono/client";
 
 import { normalizeCliArgv } from "../../src/cli/normalize-argv.ts";
-import { presentNodeDetailText } from "../../src/cli/presenters.ts";
+import {
+  presentEntryDetailText,
+  presentNodeDetailText,
+  presentSessionDetailText,
+} from "../../src/cli/presenters.ts";
 import {
   toSafeTextLines,
   toSingleSafeLine,
 } from "../../src/cli/text-helpers.ts";
-import { resolveHubConnection } from "../../src/rpc/hub-client.ts";
+import {
+  readHubHttpFailure,
+  resolveHubConnection,
+} from "../../src/rpc/hub-client.ts";
 
 /**
  * Compile-time Hono RPC checks verified during light-gate `typecheck` against
@@ -184,7 +193,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
     }
   });
 
-  void it("renders node detail harness health from diagnostics even when catalog is absent and prefers newer observedAt", () => {
+  void it("renders Hub-merged node detail harnesses directly without re-merging raw catalog or diagnostics snapshots", () => {
     const tOlder = "2026-12-13T09:00:00.000Z";
     const tNewer = "2026-12-13T10:00:00.000Z";
     const diagOnly = presentNodeDetailText({
@@ -211,6 +220,14 @@ void describe("star-hub RPC contract and connection helpers", () => {
         ],
         transcriptGapsCount: 0,
       },
+      harnesses: [
+        {
+          harness: "codex",
+          status: "auth_failed",
+          message: "Login expired",
+          observedAt: tNewer,
+        },
+      ],
       quotaSnapshots: [],
       sessions: [],
       sessionsCount: 0,
@@ -220,7 +237,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
       /Harness codex: status=auth_failed/u,
     );
 
-    const merged = presentNodeDetailText({
+    const rendered = presentNodeDetailText({
       nodeId: "node-merged",
       lastHeartbeatAt: tNewer,
       catalogObservedAt: tOlder,
@@ -233,13 +250,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
             harness: "codex",
             status: "ready",
             version: "0.177.0",
-            observedAt: tOlder,
-          },
-          {
-            harness: "opencode",
-            status: "ready",
-            version: "2.4.5",
-            observedAt: tOlder,
+            observedAt: tNewer,
           },
         ],
         models: [],
@@ -256,28 +267,30 @@ void describe("star-hub RPC contract and connection helpers", () => {
         outbox: { pendingCount: 0, pendingBytes: 0, ackedCount: 0 },
         harnesses: [
           {
-            harness: "codex",
-            status: "protocol_error",
-            version: "0.177.0",
-            message: "429 quota",
+            harness: "opencode",
+            status: "spawn_failed",
             observedAt: tNewer,
           },
         ],
         transcriptGapsCount: 0,
       },
+      harnesses: [
+        {
+          harness: "codex",
+          status: "protocol_error",
+          version: "0.177.0",
+          message: "Hub authoritative conclusion",
+          observedAt: tOlder,
+        },
+      ],
       quotaSnapshots: [],
       sessions: [],
       sessionsCount: 0,
     });
-    const mergedText = merged.lines.join("\n");
-    assert.match(mergedText, /Harness codex: status=protocol_error/u);
-    assert.equal(
-      mergedText.includes(
-        "status=ready version=0.177.0 observedAt=2026-12-13T09",
-      ),
-      false,
-    );
-    assert.match(mergedText, /Harness opencode: status=ready/u);
+    const renderedText = rendered.lines.join("\n");
+    assert.match(renderedText, /Harness codex: status=protocol_error/u);
+    assert.equal(renderedText.includes("status=ready"), false);
+    assert.equal(renderedText.includes("Harness opencode"), false);
   });
 
   void it("normalizes --json before `--` and sanitizes multiline/NUL text safely", () => {
@@ -289,5 +302,283 @@ void describe("star-hub RPC contract and connection helpers", () => {
     assert.equal(toSingleSafeLine("   \n ", "fallback"), "fallback");
     assert.deepStrictEqual(toSafeTextLines("a\r\nb\0", "fallback"), ["a", "b"]);
     assert.deepStrictEqual(toSafeTextLines("", "fallback"), ["fallback"]);
+  });
+
+  void it("presents thought entries truthfully by kind, role, text availability, and completeness without guessing full text", () => {
+    const t0 = "2026-12-13T10:00:00.000Z";
+    const threeByteHash = createHash("sha256")
+      .update("hmm", "utf8")
+      .digest("hex");
+    const fullHash = createHash("sha256")
+      .update("complete thought", "utf8")
+      .digest("hex");
+
+    const baseSession = {
+      sessionId: "ses_thought",
+      nodeId: "node-a",
+      lifecycle: "open" as const,
+      summaryStatus: "interrupted" as const,
+      executionTarget: { harness: "codex", model: "gpt-5-codex" },
+      effortSelection: "harness_default" as const,
+      workspace: {
+        mode: "inherit" as const,
+        requestedCwd: "/repo",
+        effectiveCwd: "/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      },
+      archiveMode: "hub" as const,
+      nativeContextRecoverable: true,
+      turnCount: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    };
+
+    const entries: TranscriptEntryIndex[] = [
+      {
+        entryId: "ent_partial_delta",
+        sessionId: "ses_thought",
+        sequence: 1,
+        turnId: "trn_1",
+        observedAt: t0,
+        source: "harness",
+        harness: "codex",
+        kind: "thought",
+        role: "delta",
+        contentBlobHash: threeByteHash,
+        byteLength: 3,
+        completeness: "partial_interrupted",
+      },
+      {
+        entryId: "ent_complete_delta",
+        sessionId: "ses_thought",
+        sequence: 2,
+        turnId: "trn_1",
+        observedAt: t0,
+        source: "harness",
+        harness: "codex",
+        kind: "thought",
+        role: "delta",
+        contentBlobHash: threeByteHash,
+        byteLength: 3,
+        completeness: "complete",
+      },
+      {
+        entryId: "ent_truncated",
+        sessionId: "ses_thought",
+        sequence: 3,
+        turnId: "trn_1",
+        observedAt: t0,
+        source: "harness",
+        harness: "codex",
+        kind: "thought",
+        role: "standalone",
+        contentBlobHash: threeByteHash,
+        byteLength: 3,
+        completeness: "truncated_by_harness",
+        omittedBytes: 120,
+      },
+      {
+        entryId: "ent_counts_only",
+        sessionId: "ses_thought",
+        sequence: 4,
+        turnId: "trn_1",
+        observedAt: t0,
+        source: "harness",
+        harness: "codex",
+        kind: "thought",
+        role: "standalone",
+        byteLength: 0,
+        completeness: "empty",
+      },
+      {
+        entryId: "ent_thought_gap",
+        sessionId: "ses_thought",
+        sequence: 5,
+        turnId: "trn_1",
+        observedAt: t0,
+        source: "star",
+        kind: "thought",
+        role: "gap",
+        byteLength: 0,
+        completeness: "missing_gap",
+        summary: "Thought lost on crash",
+      },
+      {
+        entryId: "ent_summary_ok",
+        sessionId: "ses_thought",
+        sequence: 6,
+        turnId: "trn_1",
+        observedAt: t0,
+        source: "harness",
+        harness: "codex",
+        kind: "thought_summary",
+        role: "standalone",
+        contentBlobHash: threeByteHash,
+        byteLength: 3,
+        completeness: "complete",
+      },
+      {
+        entryId: "ent_summary_partial_delta",
+        sessionId: "ses_thought",
+        sequence: 7,
+        turnId: "trn_1",
+        observedAt: t0,
+        source: "harness",
+        harness: "codex",
+        kind: "thought_summary",
+        role: "delta",
+        contentBlobHash: threeByteHash,
+        byteLength: 3,
+        completeness: "partial_interrupted",
+      },
+      {
+        entryId: "ent_full_final",
+        sessionId: "ses_thought",
+        sequence: 8,
+        turnId: "trn_1",
+        observedAt: t0,
+        source: "harness",
+        harness: "codex",
+        kind: "thought",
+        role: "final",
+        contentBlobHash: fullHash,
+        byteLength: 16,
+        completeness: "complete",
+      },
+    ];
+
+    const sessionText = presentSessionDetailText({
+      session: baseSession,
+      turns: [],
+      toolCalls: [],
+      transcriptEntries: entries,
+      transcriptEntriesTotalCount: entries.length,
+      transcriptGapsCount: 1,
+      milestones: [],
+      usageLedger: [],
+    }).lines.join("\n");
+
+    const lineFor = (entryId: string): string => {
+      const found = sessionText
+        .split("\n")
+        .find((line) => line.includes(` ${entryId} `));
+      assert.ok(found !== undefined, `Missing line for ${entryId}`);
+      return found;
+    };
+
+    const partialDeltaLine = lineFor("ent_partial_delta");
+    assert.equal(partialDeltaLine.includes("full-text"), false);
+    assert.match(partialDeltaLine, /role=delta/u);
+    assert.match(partialDeltaLine, /completeness=partial_interrupted/u);
+    assert.match(partialDeltaLine, /bytes=3/u);
+
+    const completeDeltaLine = lineFor("ent_complete_delta");
+    assert.equal(completeDeltaLine.includes("full-text"), false);
+    assert.match(completeDeltaLine, /delta/u);
+
+    const truncatedLine = lineFor("ent_truncated");
+    assert.equal(truncatedLine.includes("full-text"), false);
+    assert.match(truncatedLine, /truncated_by_harness/u);
+    assert.match(truncatedLine, /omittedBytes=120/u);
+
+    const countsOnlyLine = lineFor("ent_counts_only");
+    assert.equal(countsOnlyLine.includes("full-text"), false);
+    assert.match(countsOnlyLine, /thought \(counts-only\/no-text\)/u);
+
+    const gapLine = lineFor("ent_thought_gap");
+    assert.equal(gapLine.includes("full-text"), false);
+    assert.match(gapLine, /missing-gap\/no-text/u);
+    assert.match(gapLine, /role=gap/u);
+
+    const summaryOkLine = lineFor("ent_summary_ok");
+    assert.match(summaryOkLine, /thought_summary \(summary-only\)/u);
+
+    const summaryPartialLine = lineFor("ent_summary_partial_delta");
+    assert.equal(summaryPartialLine.includes("full-text"), false);
+    assert.equal(summaryPartialLine.includes("summary-only"), false);
+    assert.match(summaryPartialLine, /delta/u);
+    assert.match(summaryPartialLine, /partial_interrupted/u);
+
+    const fullFinalLine = lineFor("ent_full_final");
+    assert.match(fullFinalLine, /thought \(full-text\)/u);
+
+    const partialRecord: TranscriptRecord = {
+      ...entries[0]!,
+      contentText: "hmm",
+    };
+    const partialEntryText =
+      presentEntryDetailText(partialRecord).lines.join("\n");
+    assert.equal(partialEntryText.includes("full-text"), false);
+    assert.match(
+      partialEntryText,
+      /Completeness: partial_interrupted byteLength=3/u,
+    );
+    assert.match(partialEntryText, /^Content: hmm$/mu);
+
+    const gapRecord: TranscriptRecord = {
+      ...entries[4]!,
+    };
+    const gapEntryText = presentEntryDetailText(gapRecord).lines.join("\n");
+    assert.equal(gapEntryText.includes("full-text"), false);
+    assert.match(gapEntryText, /^Summary: Thought lost on crash$/mu);
+    assert.match(gapEntryText, /^Content: \(none\)$/mu);
+
+    // Record declaring byteLength > 0 without contentText must not claim full-text.
+    const missingBodyRecord: TranscriptRecord = {
+      ...entries[7]!,
+      contentText: undefined,
+    };
+    const missingBodyText =
+      presentEntryDetailText(missingBodyRecord).lines.join("\n");
+    assert.equal(missingBodyText.includes("full-text"), false);
+    assert.match(missingBodyText, /^Content: \(none\)$/mu);
+  });
+
+  void it("preserves field-level validation issues in readHubHttpFailure ahead of generic error parsing", async () => {
+    const validationFailure = await readHubHttpFailure(
+      {
+        status: 400,
+        json: () =>
+          Promise.resolve({
+            code: "VALIDATION_ERROR",
+            message: "Request validation failed.",
+            issues: [
+              { path: ["limit"], message: "limit must not exceed 1000." },
+            ],
+          }),
+      },
+      "http://127.0.0.1:4999",
+    );
+    assert.equal(validationFailure.code, "BAD_REQUEST");
+    assert.equal(validationFailure.statusCode, 400);
+    assert.match(
+      validationFailure.message,
+      /limit: limit must not exceed 1000\./u,
+    );
+
+    const notFoundFailure = await readHubHttpFailure(
+      {
+        status: 404,
+        json: () =>
+          Promise.resolve({
+            code: "NODE_NOT_FOUND",
+            message: "Node 'node-missing' not found.",
+          }),
+      },
+      "http://127.0.0.1:4999",
+    );
+    assert.equal(notFoundFailure.code, "NOT_FOUND");
+    assert.equal(notFoundFailure.message, "Node 'node-missing' not found.");
+
+    const nonJson502 = await readHubHttpFailure(
+      {
+        status: 502,
+        json: () => Promise.reject(new SyntaxError("Unexpected token <")),
+      },
+      "http://127.0.0.1:4999",
+    );
+    assert.equal(nonJson502.code, "HTTP_ERROR");
+    assert.equal(nonJson502.statusCode, 502);
   });
 });
