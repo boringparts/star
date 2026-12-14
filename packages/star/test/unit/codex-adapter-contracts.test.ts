@@ -1688,9 +1688,8 @@ rl.on("line", (line) => {
 
         // 1. Direct JsonRpcStdioClient check: pre-write dead child -> requestWritten=false;
         //    chunked EPIPE during stdin.write -> requestWritten=true!
-        const { JsonRpcStdioClient } = await import(
-          "../../src/adapters/jsonrpc-stdio.ts"
-        );
+        const { JsonRpcStdioClient } =
+          await import("../../src/adapters/jsonrpc-stdio.ts");
         const fastExitClient = new JsonRpcStdioClient({
           command: process.execPath,
           args: [

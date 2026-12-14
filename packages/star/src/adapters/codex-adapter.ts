@@ -832,7 +832,8 @@ export class CodexAdapter implements HarnessAdapter {
           observedTarget: buildObservedTarget(),
           error: {
             code: "harness_error",
-            message: "Managed Codex app-server exited before turn/start dispatch.",
+            message:
+              "Managed Codex app-server exited before turn/start dispatch.",
           },
           nativeContextRecoverable: true,
         };

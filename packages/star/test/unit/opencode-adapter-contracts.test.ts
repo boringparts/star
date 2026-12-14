@@ -1662,10 +1662,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             );
             assert.equal(outMem.status, "unknown");
             if (outMem.status === "unknown") {
-              assert.equal(
-                outMem.unknownReason,
-                "adapter_stream_disconnected",
-              );
+              assert.equal(outMem.unknownReason, "adapter_stream_disconnected");
             }
           } else {
             assert.equal(outMem.status, "lost");
