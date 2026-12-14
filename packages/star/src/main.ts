@@ -670,6 +670,7 @@ function presentInvokeOrSendResult<
   TRejected,
   TTurnFailed,
   TManaged = never,
+  TAborted = never,
 >(
   result: InvokeCommandResult,
   outcome: {
@@ -709,6 +710,12 @@ function presentInvokeOrSendResult<
         readonly code: string;
         readonly message: string;
       }) => TManaged;
+      readonly aborted?: (p: {
+        readonly code: string;
+        readonly message: string;
+        readonly sessionId?: string;
+        readonly turnId?: string;
+      }) => TAborted;
       readonly conflict: (p: {
         readonly code: string;
         readonly message: string;
@@ -733,7 +740,34 @@ function presentInvokeOrSendResult<
       }) => TTurnFailed;
     };
   },
-): TAccepted | TCompleted | TConflict | TRejected | TTurnFailed | TManaged {
+):
+  | TAccepted
+  | TCompleted
+  | TConflict
+  | TRejected
+  | TTurnFailed
+  | TManaged
+  | TAborted {
+  if (result.kind === "aborted") {
+    if (outcome.failure.aborted) {
+      return outcome.failure.aborted({
+        code: result.code,
+        message: result.message,
+        ...(result.sessionId !== undefined
+          ? { sessionId: result.sessionId }
+          : {}),
+        ...(result.turnId !== undefined ? { turnId: result.turnId } : {}),
+      });
+    }
+    return outcome.failure.rejected({
+      code: result.code,
+      message: result.message,
+      ...(result.sessionId !== undefined
+        ? { sessionId: result.sessionId }
+        : {}),
+      ...(result.turnId !== undefined ? { turnId: result.turnId } : {}),
+    });
+  }
   if (result.kind === "rejected") {
     if (result.statusCode === 403 && outcome.failure.managedForbidden) {
       return outcome.failure.managedForbidden({
@@ -1234,6 +1268,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
+              aborted: {
+                description: "Local wait was cancelled by caller signal",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
             },
             handler: async ({ input, dependencies, outcome }) =>
               presentInvokeOrSendResult(
@@ -1268,6 +1307,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     ),
                   turnFailed: (payload) =>
                     formatTurnOutcomeFailureText(payload),
+                  aborted: formatFailureTextLine,
                 },
               }),
             },
@@ -1376,6 +1416,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
+              aborted: {
+                description: "Local wait was cancelled by caller signal",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
             },
             handler: async ({ input, dependencies, outcome }) =>
               presentInvokeOrSendResult(
@@ -1420,6 +1465,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     ),
                   turnFailed: (payload) =>
                     formatTurnOutcomeFailureText(payload),
+                  aborted: formatFailureTextLine,
                 },
               }),
             },
@@ -1616,11 +1662,34 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 exitCode: 1,
                 schema: notFoundFailurePayloadSchema,
               },
+              conflict: {
+                description:
+                  "Wait target session exists but has no turns to wait for",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
               unsettled: {
                 description:
                   "Wait condition could not be satisfied due to unknown or incomplete targets",
                 exitCode: 1,
                 schema: waitOutputSchema,
+              },
+              aborted: {
+                description: "Wait was cancelled by caller signal",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested wait from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Wait request failed due to invalid input, unexpected response, or local node transport error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
               },
             },
             handler: async ({ input, dependencies, outcome }) => {
@@ -1628,6 +1697,33 @@ function createStarCliContract(identity: CliCommandIdentity) {
               if (res.kind === "not_found") {
                 return outcome.failure.notFound({
                   id: input.targets.join(","),
+                  message: res.message,
+                });
+              }
+              if (res.kind === "conflict") {
+                return outcome.failure.conflict({
+                  code: res.code,
+                  message: res.message,
+                  ...(res.sessionId !== undefined
+                    ? { sessionId: res.sessionId }
+                    : {}),
+                });
+              }
+              if (res.kind === "aborted") {
+                return outcome.failure.aborted({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
                   message: res.message,
                 });
               }
@@ -1646,10 +1742,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
               | Readonly<Record<string, string>>
               | undefined;
             readonly pendingTurnIds: readonly string[];
+            readonly blockedByUnknown?: boolean | undefined;
+            readonly timedOut?: boolean | undefined;
             readonly turns: readonly Turn[];
           }) => {
             const lines: [string, ...string[]] = [
-              `Wait (${payload.mode ?? "all"}): satisfied=${String(payload.satisfied)} turns=${String(payload.turns.length)} pending=${String(payload.pendingTurnIds.length)} unknown=${String(payload.unknownTurnIds.length)}`,
+              `Wait (${payload.mode ?? "all"}): satisfied=${String(payload.satisfied)} turns=${String(payload.turns.length)} pending=${String(payload.pendingTurnIds.length)} unknown=${String(payload.unknownTurnIds.length)} blockedByUnknown=${String(payload.blockedByUnknown ?? false)} timedOut=${String(payload.timedOut ?? false)}`,
             ];
             if (payload.unknownTurnIds.length > 0) {
               lines.push(
@@ -1693,7 +1791,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 failures: {
                   notFound: (payload) =>
                     text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  conflict: formatFailureTextLine,
                   unsettled: formatWaitLines,
+                  aborted: formatFailureTextLine,
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
                 },
               }),
             },
