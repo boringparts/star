@@ -1046,6 +1046,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const pipeFollowGate = path.join(envCtx.rootDir, "pipe-follow.gate");
         envCtx.writeFakeConfig({
           harnessVersion: "0.8.8",
           authenticated: true,
@@ -1061,7 +1062,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           turns: [
             {
               matchPrompt: "pipe-follow-slow",
-              delayMs: 500,
+              waitForFileBeforeTurnComplete: pipeFollowGate,
               resultText: "Completed after pipe closed",
             },
           ],
@@ -1089,42 +1090,60 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           readonly turnId: string;
         }>(det.stdout).data;
 
-        // Spawn real CLI process running `logs <id> --follow` and destroy stdout pipe after receiving lines.
-        const exitCode = await new Promise<number>((resolve, reject) => {
-          const child = spawn(
-            process.execPath,
-            [
-              "--disable-warning=ExperimentalWarning",
-              "--conditions=source",
-              path.join(packageRoot, "src", "cli.ts"),
-              "logs",
-              sessionId,
-              "--follow",
-            ],
-            {
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-              stdio: ["ignore", "pipe", "pipe"],
-            },
-          );
-          let outputBuf = "";
-          let destroyed = false;
-          child.stdout.setEncoding("utf8");
-          child.stdout.on("data", (chunk: string) => {
-            outputBuf += chunk;
-            const lines = outputBuf.split("\n").filter(Boolean);
-            if (!destroyed && lines.length >= 2) {
-              destroyed = true;
-              child.stdout.destroy();
-            }
+        // Spawn `logs <id> --follow`, destroy stdout after receiving initial lines,
+        // and only then release the turn gate so the completion milestone hits EPIPE.
+        let gateReleased = false;
+        const releaseGate = () => {
+          if (!gateReleased) {
+            gateReleased = true;
+            writeFileSync(pipeFollowGate, "go\n", "utf8");
+          }
+        };
+        let exitCode: number;
+        try {
+          exitCode = await new Promise<number>((resolve, reject) => {
+            const child = spawn(
+              process.execPath,
+              [
+                "--disable-warning=ExperimentalWarning",
+                "--conditions=source",
+                path.join(packageRoot, "src", "cli.ts"),
+                "logs",
+                sessionId,
+                "--follow",
+              ],
+              {
+                cwd: envCtx.repoDir,
+                env: envCtx.env,
+                stdio: ["ignore", "pipe", "pipe"],
+              },
+            );
+            let outputBuf = "";
+            let destroyed = false;
+            child.stdout.setEncoding("utf8");
+            child.stdout.once("close", releaseGate);
+            child.stdout.on("data", (chunk: string) => {
+              outputBuf += chunk;
+              const lines = outputBuf.split("\n").filter(Boolean);
+              if (!destroyed && lines.length >= 2) {
+                destroyed = true;
+                child.stdout.destroy();
+              }
+            });
+            child.once("error", reject);
+            child.once("close", (code) => resolve(code ?? 1));
           });
-          child.once("error", reject);
-          child.once("close", (code) => resolve(code ?? 1));
-        });
+        } finally {
+          releaseGate();
+        }
         assert.equal(exitCode, 0);
 
-        await new Promise((r) => setTimeout(r, 80));
-        const diag = await envCtx.readDiagnostics();
+        let diag = await envCtx.readDiagnostics();
+        const subDeadline = Date.now() + 2_000;
+        while (diag?.activeLogSubscribers !== 0 && Date.now() < subDeadline) {
+          await new Promise((r) => setTimeout(r, 40));
+          diag = await envCtx.readDiagnostics();
+        }
         assert.equal(diag?.activeLogSubscribers, 0);
 
         // Wait until turn finishes and close session.

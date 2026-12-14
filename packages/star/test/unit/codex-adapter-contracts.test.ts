@@ -404,8 +404,12 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
           "rerouted-provider",
         );
 
-        const tx = coordinator.getSessionTranscript(inv.body.session.sessionId);
-        assert.ok(tx !== undefined);
+        const txOutcome = coordinator.getSessionTranscriptChecked(
+          inv.body.session.sessionId,
+        );
+        assert.equal(txOutcome.ok, true);
+        if (!txOutcome.ok) return;
+        const tx = txOutcome.body;
         const divergenceEntries = tx.items.filter(
           (item) =>
             item.kind === "native_other" &&
@@ -413,14 +417,17 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
               item.nativeType === "model/rerouted"),
         );
         assert.equal(divergenceEntries.length, 2);
+        const rerouteOutcome = coordinator.getTranscriptRecordChecked(
+          divergenceEntries[1]!.entryId,
+        );
+        assert.equal(rerouteOutcome.ok, true);
+        if (!rerouteOutcome.ok) return;
         const rerouteRecord = z
           .looseObject({
             targetDivergence: z.boolean().optional(),
             toModel: z.string().optional(),
           })
-          .parse(
-            coordinator.getTranscriptRecord(divergenceEntries[1]!.entryId),
-          );
+          .parse(rerouteOutcome.body);
         assert.equal(rerouteRecord.targetDivergence, true);
         assert.equal(rerouteRecord.toModel, "mock-model-v2");
 
@@ -698,10 +705,12 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         if (!w1.ok) return;
         assert.equal(w1.body.turns[0]?.status, "completed");
 
-        const tx1 = coordinator.getSessionTranscript(
+        const tx1Outcome = coordinator.getSessionTranscriptChecked(
           inv1.body.session.sessionId,
         );
-        assert.ok(tx1 !== undefined);
+        assert.equal(tx1Outcome.ok, true);
+        if (!tx1Outcome.ok) return;
+        const tx1 = tx1Outcome.body;
 
         // cmd_eq: 2 deltas + final collapsed into 1 final output entry (plus 1 input entry)
         const eqEntries = tx1.items.filter((i) => i.nativeItemId === "cmd_eq");
@@ -711,6 +720,11 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
           ["standalone", "final"],
         );
         assert.equal(eqEntries[1]?.nativeType, "commandExecution");
+        const eqFinalOutcome = coordinator.getTranscriptRecordChecked(
+          eqEntries[1].entryId,
+        );
+        assert.equal(eqFinalOutcome.ok, true);
+        if (!eqFinalOutcome.ok) return;
         const eqFinalRec = z
           .looseObject({
             contentText: z.string().optional(),
@@ -728,7 +742,7 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
               })
               .optional(),
           })
-          .parse(coordinator.getTranscriptRecord(eqEntries[1].entryId));
+          .parse(eqFinalOutcome.body);
         assert.equal(eqFinalRec.contentText, "hello world\n");
         const foldMeta = eqFinalRec.starFoldMetadata;
         assert.equal(foldMeta?.deltaCount, 2);
@@ -765,9 +779,13 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         assert.ok(emptyReasonIdx !== undefined);
         assert.equal(emptyReasonIdx.kind, "thought");
         assert.equal(emptyReasonIdx.completeness, "empty");
-        const emptyReasonRec = coordinator.getTranscriptRecord(
+        const emptyReasonOutcome = coordinator.getTranscriptRecordChecked(
           emptyReasonIdx.entryId,
         );
+        assert.equal(emptyReasonOutcome.ok, true);
+        const emptyReasonRec = emptyReasonOutcome.ok
+          ? emptyReasonOutcome.body
+          : undefined;
         assert.equal(
           (emptyReasonRec as Record<string, unknown> | undefined)
             ?.encrypted_content,
@@ -790,11 +808,14 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
           timeoutMs: 5000,
         });
         assert.equal(w2.ok, true);
-        const tx2 = coordinator.getSessionTranscript(
+        const tx2Outcome = coordinator.getSessionTranscriptChecked(
           inv2.body.session.sessionId,
         );
-        assert.ok(tx2?.items.some((i) => i.nativeItemId === "rs_nl"));
-        assert.ok(tx2?.items.some((i) => i.nativeItemId === "msg_nl"));
+        assert.equal(tx2Outcome.ok, true);
+        if (!tx2Outcome.ok) return;
+        const tx2 = tx2Outcome.body;
+        assert.ok(tx2.items.some((i) => i.nativeItemId === "rs_nl"));
+        assert.ok(tx2.items.some((i) => i.nativeItemId === "msg_nl"));
 
         // 3. Optional 3: shutdown() while a turn is inflight drains settleTurn before closing SQLite
         const invHang = await coordinator.invoke({
@@ -1401,8 +1422,13 @@ rl.on("line", (line) => {
             assert.equal(closeBlocked.error.status, 409);
           }
 
-          const gcRetained = await coordinator.runGc();
-          assert.equal(gcRetained.removedWorktreePaths.includes(wtPath), false);
+          const gcRetained = await coordinator.runGcOutcome();
+          assert.equal(gcRetained.ok, true);
+          if (!gcRetained.ok) return;
+          assert.equal(
+            gcRetained.body.removedWorktreePaths.includes(wtPath),
+            false,
+          );
           assert.equal(existsSync(wtPath), true);
 
           // Release delayed turn/start ACK + completion -> settles ONCE cleanly!

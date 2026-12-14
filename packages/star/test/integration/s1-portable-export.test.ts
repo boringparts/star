@@ -308,6 +308,8 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
 
           let syncedSessionId = "";
           let cleanStrictSessionId = "";
+          let partialInterruptedSessionId = "";
+          let truncatedGapSessionId = "";
           let openSessionId = "";
           let localOnlySessionId = "";
           let emptySessionId = "";
@@ -517,7 +519,7 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
               storage.getSessionDetail(syncedSessionId)!.transcriptEntries
                 .length;
 
-            // Clean gap-free completed session (archived) for --strict positive verification.
+            // Clean gap-free completed session with streaming unknown deltas and started tool call entry.
             const cleanRes = storage.acceptInvoke({
               requestHash: "req_export_clean",
               requestedTarget: { harness: "mcode", model: "acme/shared-model" },
@@ -535,6 +537,39 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
             assert.equal(cleanRes.kind, "accepted");
             if (cleanRes.kind !== "accepted") return;
             cleanStrictSessionId = cleanRes.session.sessionId;
+            storage.upsertToolCall({
+              toolCallId: "tc_clean_strict_1",
+              sessionId: cleanStrictSessionId,
+              turnId: cleanRes.turn.turnId,
+              toolName: "read_file",
+              status: "completed",
+              completeness: "complete",
+              startedAt: "2026-05-01T00:00:05.500Z",
+              endedAt: "2026-05-01T00:00:05.800Z",
+            });
+            storage.appendTranscriptEntry({
+              sessionId: cleanStrictSessionId,
+              turnId: cleanRes.turn.turnId,
+              observedAt: "2026-05-01T00:00:05.500Z",
+              source: "harness",
+              harness: "mcode",
+              kind: "tool_call",
+              role: "standalone",
+              toolCallId: "tc_clean_strict_1",
+              contentText: '{"path":"package.json"}',
+              completeness: "unknown",
+            });
+            storage.appendTranscriptEntry({
+              sessionId: cleanStrictSessionId,
+              turnId: cleanRes.turn.turnId,
+              observedAt: "2026-05-01T00:00:05.900Z",
+              source: "harness",
+              harness: "mcode",
+              kind: "assistant_message",
+              role: "delta",
+              contentText: "All complete ",
+              completeness: "unknown",
+            });
             storage.appendTranscriptEntry({
               sessionId: cleanStrictSessionId,
               turnId: cleanRes.turn.turnId,
@@ -553,6 +588,83 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
               nativeContextRecoverable: true,
             });
             storage.closeSession(cleanStrictSessionId);
+
+            // Session with partial_interrupted delta (no gap entry -> gapsCount=0, complete=false, --strict rejects).
+            const partialRes = storage.acceptInvoke({
+              requestHash: "req_export_partial",
+              requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: envCtx.repoDir,
+                effectiveCwd: envCtx.repoDir,
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              prompt: "partial interrupted check",
+              archiveMode: "local_only",
+            });
+            assert.equal(partialRes.kind, "accepted");
+            if (partialRes.kind !== "accepted") return;
+            partialInterruptedSessionId = partialRes.session.sessionId;
+            storage.appendTranscriptEntry({
+              sessionId: partialInterruptedSessionId,
+              turnId: partialRes.turn.turnId,
+              observedAt: "2026-05-01T00:00:06.100Z",
+              source: "harness",
+              harness: "mcode",
+              kind: "assistant_message",
+              role: "delta",
+              contentText: "partial chunk",
+              completeness: "partial_interrupted",
+            });
+            storage.settleTurn({
+              turnId: partialRes.turn.turnId,
+              status: "interrupted",
+              resultText: "partial chunk",
+              hasTranscriptGap: false,
+              nativeContextRecoverable: true,
+            });
+            storage.closeSession(partialInterruptedSessionId);
+
+            // Session with truncated_by_harness + omittedBytes (gapsCount=1, complete=false, --strict rejects).
+            const truncRes = storage.acceptInvoke({
+              requestHash: "req_export_trunc",
+              requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: envCtx.repoDir,
+                effectiveCwd: envCtx.repoDir,
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              prompt: "truncated check",
+              archiveMode: "local_only",
+            });
+            assert.equal(truncRes.kind, "accepted");
+            if (truncRes.kind !== "accepted") return;
+            truncatedGapSessionId = truncRes.session.sessionId;
+            storage.appendTranscriptEntry({
+              sessionId: truncatedGapSessionId,
+              turnId: truncRes.turn.turnId,
+              observedAt: "2026-05-01T00:00:06.200Z",
+              source: "harness",
+              harness: "mcode",
+              kind: "thought",
+              role: "final",
+              contentText: "truncated thought",
+              completeness: "truncated_by_harness",
+              omittedBytes: 128,
+            });
+            storage.settleTurn({
+              turnId: truncRes.turn.turnId,
+              status: "completed",
+              resultText: "done with truncation",
+              hasTranscriptGap: false,
+              nativeContextRecoverable: true,
+            });
+            storage.closeSession(truncatedGapSessionId);
 
             // Unarchived open session that syncs to Hub cleanly.
             const openRes = storage.acceptInvoke({
@@ -837,6 +949,94 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
           }>(cleanStrictRes.stdout).data;
           assert.equal(cleanStrictData.complete, true);
           assert.equal(cleanStrictData.gapsCount, 0);
+
+          const cleanStrictSdk = await client.exportSession({
+            sessionId: cleanStrictSessionId,
+            outputDir: path.join(exportWorkRoot, "strict-clean-sdk"),
+            strict: true,
+          });
+          assert.equal(cleanStrictSdk.complete, true);
+          assert.equal(cleanStrictSdk.gapsCount, 0);
+
+          // partial_interrupted reports gapsCount=0, complete=false, and fails --strict / strict: true.
+          const partialNonStrictSdk = await client.exportSession({
+            sessionId: partialInterruptedSessionId,
+            outputDir: path.join(exportWorkRoot, "partial-non-strict"),
+          });
+          assert.equal(partialNonStrictSdk.gapsCount, 0);
+          assert.equal(partialNonStrictSdk.complete, false);
+          const partialStrictFailCli = await runSourceCliCommand({
+            args: [
+              "export",
+              "--session",
+              partialInterruptedSessionId,
+              "--out",
+              path.join(exportWorkRoot, "partial-strict-cli-fail"),
+              "--strict",
+              "--json",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(partialStrictFailCli.exitCode, 1);
+          assert.equal(
+            parseStructured<{ readonly code: string }>(
+              partialStrictFailCli.stderr,
+            ).data.code,
+            "EXPORT_INCOMPLETE",
+          );
+          await assert.rejects(
+            () =>
+              client.exportSession({
+                sessionId: partialInterruptedSessionId,
+                outputDir: path.join(exportWorkRoot, "partial-strict-sdk-fail"),
+                strict: true,
+              }),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "state_conflict" &&
+              err.code === "EXPORT_INCOMPLETE",
+          );
+
+          // truncated_by_harness + omittedBytes reports gapsCount=1, complete=false, and fails --strict / strict: true.
+          const truncNonStrictSdk = await client.exportSession({
+            sessionId: truncatedGapSessionId,
+            outputDir: path.join(exportWorkRoot, "trunc-non-strict"),
+          });
+          assert.equal(truncNonStrictSdk.gapsCount, 1);
+          assert.equal(truncNonStrictSdk.complete, false);
+          const truncStrictFailCli = await runSourceCliCommand({
+            args: [
+              "export",
+              "--session",
+              truncatedGapSessionId,
+              "--out",
+              path.join(exportWorkRoot, "trunc-strict-cli-fail"),
+              "--strict",
+              "--json",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(truncStrictFailCli.exitCode, 1);
+          assert.equal(
+            parseStructured<{ readonly code: string }>(
+              truncStrictFailCli.stderr,
+            ).data.code,
+            "EXPORT_INCOMPLETE",
+          );
+          await assert.rejects(
+            () =>
+              client.exportSession({
+                sessionId: truncatedGapSessionId,
+                outputDir: path.join(exportWorkRoot, "trunc-strict-sdk-fail"),
+                strict: true,
+              }),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "state_conflict" &&
+              err.code === "EXPORT_INCOMPLETE",
+          );
 
           const protectedDir = path.join(exportWorkRoot, "protected-existing");
           mkdirSync(path.join(protectedDir, "attachments"), {

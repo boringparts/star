@@ -480,9 +480,16 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
           assert.equal(existsSync(unknownWt), true);
 
           // gc must NOT delete open/unknown worktrees
-          const gcRes = await coordinator.runGc({ idleWorkerMaxAgeMs: 0 });
+          const gcOutcome = await coordinator.runGcOutcome({
+            idleWorkerMaxAgeMs: 0,
+          });
+          assert.equal(gcOutcome.ok, true);
+          if (!gcOutcome.ok) return;
           assert.equal(existsSync(unknownWt), true);
-          assert.equal(gcRes.removedWorktreePaths.includes(unknownWt), false);
+          assert.equal(
+            gcOutcome.body.removedWorktreePaths.includes(unknownWt),
+            false,
+          );
         } finally {
           await coordinator.shutdown();
         }
@@ -857,7 +864,7 @@ rl.on("line", (line) => {
           rmSync(path.join(keepWt, "note.txt"));
 
           const createdWorktreePaths: string[] = [];
-          const gcPromise = coordinator.runGc({ idleWorkerMaxAgeMs: 0 });
+          const gcPromise = coordinator.runGcOutcome({ idleWorkerMaxAgeMs: 0 });
           const keepClosePromise = coordinator.closeSession(
             keepTarget.body.session.sessionId,
             { keepWorktree: true },
@@ -878,11 +885,14 @@ rl.on("line", (line) => {
             }
           });
 
-          const [gcRes, keepRes] = await Promise.all([
+          const [gcOutcome, keepRes] = await Promise.all([
             gcPromise,
             keepClosePromise,
             ...createPromises,
           ]);
+          assert.equal(gcOutcome.ok, true);
+          if (!gcOutcome.ok) return;
+          const gcRes = gcOutcome.body;
           assert.equal(keepRes.ok, true);
           for (const wt of createdWorktreePaths) {
             assert.equal(

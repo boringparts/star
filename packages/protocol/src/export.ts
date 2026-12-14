@@ -253,39 +253,53 @@ export function assembleExportRecord(
   };
 }
 
-function isIncompleteTranscriptState(
+function isGapTranscriptCompleteness(
   completeness: TranscriptCompleteness,
 ): boolean {
   return (
-    completeness === "missing_gap" ||
-    completeness === "truncated_by_harness" ||
-    completeness === "partial_interrupted" ||
-    completeness === "unknown"
+    completeness === "missing_gap" || completeness === "truncated_by_harness"
+  );
+}
+
+function isIncompleteTranscriptCompleteness(
+  completeness: TranscriptCompleteness,
+): boolean {
+  return (
+    isGapTranscriptCompleteness(completeness) ||
+    completeness === "partial_interrupted"
   );
 }
 
 /**
- * Reports whether an exported transcript record itself represents a missing gap
- * or truncated/partial/unknown transcript capture.
+ * Reports whether an exported transcript record itself represents an actual gap,
+ * harness truncation, or omitted byte range. Normal streaming deltas and
+ * tool-call start entries with `completeness: "unknown"` are not gaps.
  */
 export function isExportRecordGap(record: PortableExportRecord): boolean {
   return (
     record.kind === "gap" ||
     record.role === "gap" ||
-    isIncompleteTranscriptState(record.completeness) ||
+    isGapTranscriptCompleteness(record.completeness) ||
     (record.omittedBytes !== undefined && record.omittedBytes > 0)
   );
 }
 
 /**
- * Reports whether an exported record carries any incomplete evidence (entry gap,
- * truncated/partial/unknown entry, turn gap, `lost`/`unknown` turn/session state,
- * or incomplete/unknown associated tool call), used to evaluate `--strict` export.
+ * Reports whether an exported record carries incomplete transcript or lifecycle
+ * evidence (record gap or truncation, `partial_interrupted` completeness, turn
+ * transcript gap, `lost`/`unknown` turn or session summary state, or an
+ * associated tool call with `missing_gap`/`truncated_by_harness`/`partial_interrupted`
+ * completeness or `status: "unknown"`), used to evaluate `--strict` export.
+ * Streaming entries with `completeness: "unknown"` in otherwise settled turns
+ * are not treated as incomplete.
  */
 export function isExportRecordIncomplete(
   record: PortableExportRecord,
 ): boolean {
   if (isExportRecordGap(record)) {
+    return true;
+  }
+  if (record.completeness === "partial_interrupted") {
     return true;
   }
   if (record.turnHasTranscriptGap === true) {
@@ -302,7 +316,7 @@ export function isExportRecordIncomplete(
   }
   if (
     record.toolCall !== undefined &&
-    (isIncompleteTranscriptState(record.toolCall.completeness) ||
+    (isIncompleteTranscriptCompleteness(record.toolCall.completeness) ||
       record.toolCall.status === "unknown")
   ) {
     return true;

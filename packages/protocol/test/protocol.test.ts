@@ -1896,5 +1896,226 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(isExportRecordGap(countsOnlyRecord), false);
     assert.equal(isExportRecordIncomplete(countsOnlyRecord), false);
+
+    const completedTurn = {
+      ...turnMeta,
+      turnId: "trn_done",
+      turnSeq: 2,
+      status: "completed" as const,
+      error: undefined,
+    };
+    const streamingDeltaUnknown = assembleExportRecord({
+      entry: {
+        entryId: "ent_5_delta",
+        sessionId: "ses_local_1",
+        sequence: 5,
+        turnId: "trn_done",
+        observedAt: now,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "delta",
+        byteLength: 5,
+        completeness: "unknown",
+        contentText: "hello",
+      },
+      session: localSession,
+      turn: completedTurn,
+    });
+    assert.equal(isExportRecordGap(streamingDeltaUnknown), false);
+    assert.equal(isExportRecordIncomplete(streamingDeltaUnknown), false);
+
+    const toolStartUnknown = assembleExportRecord({
+      entry: {
+        entryId: "ent_6_tool_start",
+        sessionId: "ses_local_1",
+        sequence: 6,
+        turnId: "trn_done",
+        observedAt: now,
+        source: "harness",
+        harness: "codex",
+        kind: "tool_call",
+        role: "standalone",
+        toolCallId: "tc_1",
+        byteLength: 2,
+        completeness: "unknown",
+        contentText: "{}",
+      },
+      session: localSession,
+      turn: completedTurn,
+      toolCall: {
+        toolCallId: "tc_1",
+        sessionId: "ses_local_1",
+        turnId: "trn_done",
+        toolName: "read_file",
+        status: "completed",
+        startedAt: now,
+        endedAt: now,
+        durationMs: 5,
+        inputEntryId: "ent_6_tool_start",
+        completeness: "complete",
+      },
+    });
+    assert.equal(isExportRecordGap(toolStartUnknown), false);
+    assert.equal(isExportRecordIncomplete(toolStartUnknown), false);
+
+    const toolUnknownCompletenessCompleted = assembleExportRecord({
+      entry: {
+        entryId: "ent_6b_tool_out",
+        sessionId: "ses_local_1",
+        sequence: 7,
+        turnId: "trn_done",
+        observedAt: now,
+        source: "harness",
+        harness: "codex",
+        kind: "tool_call",
+        role: "final",
+        toolCallId: "tc_1b",
+        byteLength: 0,
+        completeness: "unknown",
+      },
+      session: localSession,
+      turn: completedTurn,
+      toolCall: {
+        toolCallId: "tc_1b",
+        sessionId: "ses_local_1",
+        turnId: "trn_done",
+        toolName: "exec_command",
+        status: "completed",
+        startedAt: now,
+        endedAt: now,
+        durationMs: 5,
+        completeness: "unknown",
+      },
+    });
+    assert.equal(isExportRecordGap(toolUnknownCompletenessCompleted), false);
+    assert.equal(
+      isExportRecordIncomplete(toolUnknownCompletenessCompleted),
+      false,
+    );
+
+    const partialRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_7_partial",
+        sessionId: "ses_local_1",
+        sequence: 8,
+        turnId: "trn_done",
+        observedAt: now,
+        source: "harness",
+        kind: "assistant_message",
+        role: "delta",
+        byteLength: 4,
+        completeness: "partial_interrupted",
+        contentText: "part",
+      },
+      session: localSession,
+      turn: completedTurn,
+    });
+    assert.equal(isExportRecordGap(partialRecord), false);
+    assert.equal(isExportRecordIncomplete(partialRecord), true);
+
+    const omittedBytesRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_8_omitted",
+        sessionId: "ses_local_1",
+        sequence: 9,
+        turnId: "trn_done",
+        observedAt: now,
+        source: "harness",
+        kind: "thought",
+        role: "final",
+        byteLength: 4,
+        completeness: "complete",
+        omittedBytes: 16,
+      },
+      session: localSession,
+      turn: completedTurn,
+    });
+    assert.equal(isExportRecordGap(omittedBytesRecord), true);
+    assert.equal(isExportRecordIncomplete(omittedBytesRecord), true);
+
+    const turnGapRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_9_turn_gap",
+        sessionId: "ses_local_1",
+        sequence: 10,
+        turnId: "trn_done",
+        observedAt: now,
+        source: "harness",
+        kind: "assistant_message",
+        role: "final",
+        byteLength: 2,
+        completeness: "complete",
+      },
+      session: localSession,
+      turn: { ...completedTurn, hasTranscriptGap: true },
+    });
+    assert.equal(isExportRecordGap(turnGapRecord), false);
+    assert.equal(isExportRecordIncomplete(turnGapRecord), true);
+
+    const unknownTurnRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_10_unk_turn",
+        sessionId: "ses_local_1",
+        sequence: 11,
+        turnId: "trn_done",
+        observedAt: now,
+        source: "harness",
+        kind: "assistant_message",
+        role: "final",
+        byteLength: 2,
+        completeness: "complete",
+      },
+      session: localSession,
+      turn: { ...completedTurn, status: "unknown" },
+    });
+    assert.equal(isExportRecordGap(unknownTurnRecord), false);
+    assert.equal(isExportRecordIncomplete(unknownTurnRecord), true);
+
+    const unknownSessionRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_11_unk_session",
+        sessionId: "ses_local_1",
+        sequence: 12,
+        observedAt: now,
+        source: "harness",
+        kind: "assistant_message",
+        role: "final",
+        byteLength: 2,
+        completeness: "complete",
+      },
+      session: { ...localSession, summaryStatus: "unknown" },
+    });
+    assert.equal(isExportRecordGap(unknownSessionRecord), false);
+    assert.equal(isExportRecordIncomplete(unknownSessionRecord), true);
+
+    const unknownToolStatusRecord = assembleExportRecord({
+      entry: {
+        entryId: "ent_12_unk_tool",
+        sessionId: "ses_local_1",
+        sequence: 13,
+        turnId: "trn_done",
+        observedAt: now,
+        source: "harness",
+        kind: "tool_call",
+        role: "standalone",
+        toolCallId: "tc_unk",
+        byteLength: 2,
+        completeness: "unknown",
+      },
+      session: localSession,
+      turn: completedTurn,
+      toolCall: {
+        toolCallId: "tc_unk",
+        sessionId: "ses_local_1",
+        turnId: "trn_done",
+        toolName: "bash",
+        status: "unknown",
+        startedAt: now,
+        completeness: "unknown",
+      },
+    });
+    assert.equal(isExportRecordGap(unknownToolStatusRecord), false);
+    assert.equal(isExportRecordIncomplete(unknownToolStatusRecord), true);
   });
 });

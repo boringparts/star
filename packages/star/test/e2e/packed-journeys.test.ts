@@ -641,6 +641,23 @@ void client.invokeAndWait({ harness: "mcode", model: "m", workspace: "inherit", 
                 },
                 resultText: "PACKED_SDK_RESULT",
               },
+              {
+                matchPrompt: "packed-gap-turn",
+                updates: [
+                  {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "packed_gap_1",
+                    omittedBytes: 128,
+                    _meta: {
+                      transcriptGap: true,
+                      gapSummary:
+                        "Controlled gap for packed export verification",
+                    },
+                    content: { type: "text", text: "" },
+                  },
+                ],
+                resultText: "PACKED_GAP_RESULT",
+              },
             ],
           }),
           "utf8",
@@ -852,9 +869,15 @@ assert.equal(ledgerSdk.items[0].cost, undefined);
 
 const packedExportSdkDir = path.join(path.dirname(repoDir), "packed-export-sdk");
 const packedExportCliDir = path.join(path.dirname(repoDir), "packed-export-cli");
+const packedExportStrictDir = path.join(path.dirname(repoDir), "packed-export-strict");
 const exportedSdk = await sdk.exportSession({
   sessionId,
   outputDir: packedExportSdkDir,
+});
+const exportedStrictSdk = await sdk.exportSession({
+  sessionId,
+  outputDir: packedExportStrictDir,
+  strict: true,
 });
 const exportedCli = JSON.parse(
   execFileSync(
@@ -865,17 +888,33 @@ const exportedCli = JSON.parse(
 );
 assert.equal(exportedSdk.sessionId, sessionId);
 assert.equal(exportedCli.data.sessionId, sessionId);
-assert.equal(exportedSdk.complete, false);
-assert.equal(exportedCli.data.complete, false);
-assert.equal(exportedSdk.gapsCount, 1);
+assert.equal(exportedSdk.complete, true);
+assert.equal(exportedStrictSdk.complete, true);
+assert.equal(exportedCli.data.complete, true);
+assert.equal(exportedSdk.gapsCount, 0);
+assert.equal(exportedStrictSdk.gapsCount, 0);
 assert.equal(exportedSdk.inlineAttachmentsDownloaded, 1);
 assert.deepStrictEqual(exportedCli.data.attachmentPaths, exportedSdk.attachmentPaths);
 assert.equal(
   readFileSync(exportedCli.data.transcriptPath, "utf8"),
   readFileSync(exportedSdk.transcriptPath, "utf8"),
 );
+const gappedInv = await sdk.invokeAndWait({
+  harness: "mcode",
+  model: "acme/shared-model",
+  workspace: "inherit",
+  prompt: "packed-gap-turn",
+});
+assert.equal(gappedInv.turn.hasTranscriptGap, true);
+await sdk.closeSession({ sessionId: gappedInv.session.sessionId });
+const exportedGapped = await sdk.exportSession({
+  sessionId: gappedInv.session.sessionId,
+  outputDir: path.join(path.dirname(repoDir), "packed-export-gapped"),
+});
+assert.equal(exportedGapped.complete, false);
+assert.equal(exportedGapped.gapsCount, 1);
 await assert.rejects(
-  () => sdk.exportSession({ sessionId, outputDir: packedExportSdkDir, strict: true }),
+  () => sdk.exportSession({ sessionId: gappedInv.session.sessionId, outputDir: packedExportSdkDir, strict: true }),
   (err) => isStarClientError(err) && err.category === "state_conflict" && err.code === "EXPORT_INCOMPLETE",
 );
 assert.equal(existsSync(path.join(packedExportSdkDir, "transcript.jsonl")), true);

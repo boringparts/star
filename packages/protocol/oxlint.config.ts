@@ -20,6 +20,14 @@ export default defineConfig({
             ],
           },
         ],
+        "no-restricted-globals": [
+          "error",
+          {
+            name: "Buffer",
+            message:
+              "Pure protocol modules under src/*.ts must not rely on Node Buffer global.",
+          },
+        ],
       },
     },
   ],

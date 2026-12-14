@@ -126,8 +126,11 @@ import {
   waitOutputSchema,
 } from "./cli/schemas.ts";
 import { toSafeTextLines, toSingleSafeLine } from "./cli/text-helpers.ts";
-import { isStarClientError, type NodeSetupResult } from "./client/index.ts";
-import { DaemonRpcError } from "./rpc/ensure-daemon.ts";
+import {
+  isStarClientError,
+  type NodeSetupResult,
+  type StarClientError,
+} from "./client/index.ts";
 
 function formatObservedTargetLabel(observed: ObservedTarget): string {
   const parts: string[] = [];
@@ -279,11 +282,9 @@ function formatFailureTextLine(payload: {
   return text.line(formatFailureTextString(payload));
 }
 
-function buildDaemonFailurePayload(failure: {
-  readonly code: string;
-  readonly message: string;
-  readonly details?: Readonly<Record<string, unknown>> | undefined;
-}) {
+function buildDaemonFailurePayload(
+  failure: Pick<StarClientError, "code" | "message" | "details">,
+) {
   const details = failure.details ?? {};
   const pid =
     typeof details.pid === "number"
@@ -375,10 +376,9 @@ function formatDaemonFailureText(payload: {
   return text.lines(lines);
 }
 
-function classifyDaemonFailureVariant(failure: {
-  readonly category: string;
-  readonly code: string;
-}):
+function classifyDaemonFailureVariant(
+  failure: Pick<StarClientError, "category" | "code">,
+):
   | "managedForbidden"
   | "protocolIncompatible"
   | "addressInUse"
@@ -566,12 +566,7 @@ function mapDaemonQueryFailure<
   TProtocolIncompatible,
   TRejected,
 >(
-  failure: {
-    readonly category: string;
-    readonly code: string;
-    readonly message: string;
-    readonly details?: Readonly<Record<string, unknown>> | undefined;
-  },
+  failure: Pick<StarClientError, "category" | "code" | "message" | "details">,
   outcome: {
     readonly failure: {
       readonly managedForbidden: (p: {
@@ -602,20 +597,12 @@ function mapDaemonQueryFailure<
   if (failure.category === "aborted") {
     return outcome.failure.aborted(buildDaemonFailurePayload(failure));
   }
-  return mapDaemonCommandFailure(
-    { kind: "failure", ...failure } as Extract<
-      DaemonCommandResult,
-      { readonly kind: "failure" }
-    >,
-    outcome,
-  );
+  return mapDaemonCommandFailure({ kind: "failure", ...failure }, outcome);
 }
 
-function buildSetupFailurePayload(failure: {
-  readonly code: string;
-  readonly message: string;
-  readonly details?: Readonly<Record<string, unknown>> | undefined;
-}) {
+function buildSetupFailurePayload(
+  failure: Pick<StarClientError, "code" | "message" | "details">,
+) {
   const base = buildDaemonFailurePayload(failure);
   const details = failure.details ?? {};
   return {
@@ -4393,7 +4380,7 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
     ) {
       return 0;
     }
-    if (error instanceof DaemonRpcError || isStarClientError(error)) {
+    if (isStarClientError(error)) {
       const outputMode =
         parsedInvocation?.outputMode ??
         detectCliOutputModeFromArgv(runtime.argv.slice(2));

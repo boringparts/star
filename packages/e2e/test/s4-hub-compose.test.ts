@@ -147,10 +147,7 @@ type InstalledStarClient = {
       readonly archiveHubUrl?: string;
     };
   }>;
-  getSessionTranscript(input: {
-    readonly sessionId: string;
-    readonly limit?: number;
-  }): Promise<{
+  getSessionTranscript(input: { readonly sessionId: string }): Promise<{
     readonly items: readonly {
       readonly entryId: string;
       readonly kind: string;
@@ -572,7 +569,7 @@ void test("S4 unauthenticated release gate: Docker Hub + standalone CLI & SDK + 
       `Expected nativeSessionId starting with native-s4-, got ${String(observedNativeId)}`,
     );
 
-    const sdkTx1 = await sdk.getSessionTranscript({ sessionId, limit: 200 });
+    const sdkTx1 = await sdk.getSessionTranscript({ sessionId });
     const attIndex1 = sdkTx1.items.find((i) => i.attachment !== undefined);
     assert.ok(
       attIndex1?.attachment !== undefined,
@@ -712,7 +709,6 @@ void test("S4 unauthenticated release gate: Docker Hub + standalone CLI & SDK + 
     // Confirm fake ACP session/resume preserved prior turn memory under the new daemon process.
     const txAfterRestart = await sdk.getSessionTranscript({
       sessionId,
-      limit: 200,
     });
     const turn2AssistantIdx = txAfterRestart.items.find(
       (i) => i.turnId === turn2Id && i.kind === "assistant_message",

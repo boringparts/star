@@ -1,10 +1,30 @@
 import lintConfiguration from "@star/tooling-config/oxlint";
 import { defineConfig } from "oxlint";
 
+const restrictApiRuntimeImport = {
+  group: ["@star/api", "@star/api/*"],
+  allowTypeImports: true,
+  message:
+    "@star/star must have zero runtime dependency on @star/api; use `import type` only.",
+};
+
 export default defineConfig({
   extends: [lintConfiguration],
   options: { typeAware: true },
   overrides: [
+    // Fallback for src/**/*.ts files outside the explicit layer overrides below;
+    // keep this first so it never shadows layer-specific `no-restricted-imports`.
+    {
+      files: ["src/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            patterns: [restrictApiRuntimeImport],
+          },
+        ],
+      },
+    },
     {
       files: ["src/cli.ts", "src/main.ts", "src/cli/**/*.ts"],
       rules: {
@@ -18,12 +38,14 @@ export default defineConfig({
               },
               {
                 name: "node:http",
-                message: "CLI layer must use src/rpc/* instead of node:http.",
+                message:
+                  "CLI layer must use src/client/* (SDK) instead of node:http.",
               },
             ],
             patterns: [
               {
                 group: [
+                  "**/rpc/**",
                   "**/daemon/**",
                   "**/storage/**",
                   "**/worktree/**",
@@ -31,8 +53,9 @@ export default defineConfig({
                   "**/sync/**",
                 ],
                 message:
-                  "CLI layer must communicate with daemon solely via src/rpc/*.",
+                  "CLI layer must communicate with daemon solely via src/client/* (SDK).",
               },
+              restrictApiRuntimeImport,
             ],
           },
         ],
@@ -65,6 +88,7 @@ export default defineConfig({
                 message:
                   "Client SDK layer must communicate with daemon solely via src/rpc/* and src/shared/*.",
               },
+              restrictApiRuntimeImport,
             ],
           },
         ],
@@ -103,6 +127,7 @@ export default defineConfig({
                 message:
                   "RPC layer must use `import type { DaemonApi }` from daemon/app.ts.",
               },
+              restrictApiRuntimeImport,
             ],
           },
         ],
@@ -126,6 +151,7 @@ export default defineConfig({
                 message:
                   "Daemon layer must not depend on CLI, client SDK, or RPC layers.",
               },
+              restrictApiRuntimeImport,
             ],
           },
         ],
@@ -152,6 +178,7 @@ export default defineConfig({
                 message:
                   "Storage and worktree modules must remain leaf infrastructure layers.",
               },
+              restrictApiRuntimeImport,
             ],
           },
         ],
@@ -186,6 +213,7 @@ export default defineConfig({
                 message:
                   "Adapters must not depend on daemon, CLI, client, storage, or worktree modules.",
               },
+              restrictApiRuntimeImport,
             ],
           },
         ],
@@ -212,6 +240,7 @@ export default defineConfig({
                 message:
                   "Sync layer must stay decoupled from CLI, client, RPC, daemon, adapters, and worktree modules.",
               },
+              restrictApiRuntimeImport,
             ],
           },
         ],
@@ -245,24 +274,7 @@ export default defineConfig({
                 ],
                 message: "Shared leaf modules must not depend on upper layers.",
               },
-            ],
-          },
-        ],
-      },
-    },
-    {
-      files: ["src/**/*.ts"],
-      rules: {
-        "no-restricted-imports": [
-          "error",
-          {
-            patterns: [
-              {
-                group: ["@star/api", "@star/api/*"],
-                allowTypeImports: true,
-                message:
-                  "@star/star must have zero runtime dependency on @star/api; use `import type` only.",
-              },
+              restrictApiRuntimeImport,
             ],
           },
         ],

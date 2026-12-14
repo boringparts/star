@@ -587,10 +587,12 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           assert.equal(waited.body.satisfied, true);
           assert.equal(waited.body.turns[0]?.hasTranscriptGap, true);
 
-          const tx = coordinator.getSessionTranscript(
+          const txOutcome = coordinator.getSessionTranscriptChecked(
             invoked.body.session.sessionId,
           );
-          assert.ok(tx !== undefined);
+          assert.equal(txOutcome.ok, true);
+          if (!txOutcome.ok) return;
+          const tx = txOutcome.body;
           assert.ok(
             tx.items.some(
               (e) => e.kind === "gap" && e.completeness === "missing_gap",
@@ -598,10 +600,13 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             "Expected explicit gap entry with missing_gap completeness",
           );
           const texts = tx.items.map((e) => {
-            const rec = coordinator.getTranscriptRecord(e.entryId);
-            return rec !== undefined
-              ? z.looseObject({ contentText: z.string().optional() }).parse(rec)
-                  .contentText
+            const recOutcome = coordinator.getTranscriptRecordChecked(
+              e.entryId,
+            );
+            return recOutcome.ok
+              ? z
+                  .looseObject({ contentText: z.string().optional() })
+                  .parse(recOutcome.body).contentText
               : undefined;
           });
           // "hello " was already received live; replaying message msg_1:text:0 MUST deduplicate it cleanly.
@@ -1165,13 +1170,17 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           );
 
           // B. Now the idle lease terminated; backend later gains `opencode-go` while no SSE was active.
-          //    Neither adapter.probe(realRepo) nor coordinator.getModels({ refresh: false }) may return frozen partial cache!
-          const coordBefore = await coordinator.getModels({
+          //    Neither adapter.probe(realRepo) nor coordinator.getModelsChecked({ refresh: false }) may return frozen partial cache!
+          const coordBeforeOutcome = await coordinator.getModelsChecked({
             cwd: linkRepo,
             refresh: false,
           });
+          assert.equal(coordBeforeOutcome.ok, true);
+          if (!coordBeforeOutcome.ok) return;
           assert.equal(
-            coordBefore.models.some((m) => m.model === "opencode-go/glm-5"),
+            coordBeforeOutcome.data.models.some(
+              (m) => m.model === "opencode-go/glm-5",
+            ),
             false,
           );
 
@@ -1186,13 +1195,17 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             probeAfter.models.some((m) => m.model === "opencode-go/glm-5"),
             "After ephemeral lease termination, adapter.probe without refresh must not freeze partial catalog",
           );
-          const coordAfter = await coordinator.getModels({
+          const coordAfterOutcome = await coordinator.getModelsChecked({
             cwd: realRepo,
             refresh: false,
           });
+          assert.equal(coordAfterOutcome.ok, true);
+          if (!coordAfterOutcome.ok) return;
           assert.ok(
-            coordAfter.models.some((m) => m.model === "opencode-go/glm-5"),
-            "After ephemeral lease termination, coordinator.getModels({ refresh: false }) must not freeze partial catalog",
+            coordAfterOutcome.data.models.some(
+              (m) => m.model === "opencode-go/glm-5",
+            ),
+            "After ephemeral lease termination, coordinator.getModelsChecked({ refresh: false }) must not freeze partial catalog",
           );
 
           // C. Active session keeps lease alive; real Plugin.State="active" initially returns partial catalog,
@@ -2100,10 +2113,12 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           if (!waited.ok) return;
           assert.equal(waited.body.turns[0]?.status, "completed");
 
-          const tx = coordinator.getSessionTranscript(
+          const txOutcome = coordinator.getSessionTranscriptChecked(
             invoked.body.session.sessionId,
           );
-          assert.ok(tx !== undefined);
+          assert.equal(txOutcome.ok, true);
+          if (!txOutcome.ok) return;
+          const tx = txOutcome.body;
 
           // Check deltas had completeness="unknown" + nativePayload, and tool.input deltas were recorded.
           const textDeltas = tx.items.filter(
@@ -2116,8 +2131,13 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           assert.ok(reasoningDeltas.length > 0);
           for (const d of [...textDeltas, ...reasoningDeltas]) {
             assert.equal(d.completeness, "unknown");
-            const rec = coordinator.getTranscriptRecord(d.entryId);
-            assert.ok(rec?.nativePayload !== undefined);
+            const recOutcome = coordinator.getTranscriptRecordChecked(
+              d.entryId,
+            );
+            assert.equal(recOutcome.ok, true);
+            if (recOutcome.ok) {
+              assert.ok(recOutcome.body.nativePayload !== undefined);
+            }
           }
 
           // Unfinished streaming message during reconnect must NOT emit a premature final+complete before real session.text.ended!
@@ -2128,10 +2148,15 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
               e.nativeItemId === "msg_mf5:text:0",
           );
           assert.equal(textFinals.length, 1);
-          const finalTextRec = coordinator.getTranscriptRecord(
+          const finalTextOutcome = coordinator.getTranscriptRecordChecked(
             textFinals[0]!.entryId,
           );
-          assert.equal(finalTextRec?.contentText, "still streaming final");
+          assert.equal(finalTextOutcome.ok, true);
+          if (!finalTextOutcome.ok) return;
+          assert.equal(
+            finalTextOutcome.body.contentText,
+            "still streaming final",
+          );
 
           // Tool input delta/ended must be recorded cleanly.
           assert.ok(
@@ -2150,10 +2175,15 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           assert.ok(reconTool !== undefined);
           assert.equal(reconTool.status, "completed");
           assert.ok(reconTool.outputEntryId !== undefined);
-          const toolOutRec = coordinator.getTranscriptRecord(
+          const toolOutOutcome = coordinator.getTranscriptRecordChecked(
             reconTool.outputEntryId,
           );
-          assert.equal(toolOutRec?.contentText, "wrote a.txt during gap");
+          assert.equal(toolOutOutcome.ok, true);
+          if (!toolOutOutcome.ok) return;
+          assert.equal(
+            toolOutOutcome.body.contentText,
+            "wrote a.txt during gap",
+          );
         } finally {
           await coordinator.shutdown();
         }
@@ -2230,7 +2260,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
   );
 
   void it(
-    "spawns OpenCode server in durable cwd (not transient worktree) and evicts idle persistent-DB lease via coordinator.runGc(maxIdleMs)",
+    "spawns OpenCode server in durable cwd (not transient worktree) and evicts idle persistent-DB lease via coordinator.runGcOutcome(maxIdleMs)",
     { timeout: 30_000 },
     async () => {
       await withPackageTempDir("oc-s1-gc-cwd-", async (tmpDir) => {
@@ -2363,16 +2393,22 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           const ocPid = diagBefore.workerPool.managedProcesses[0]!.pid;
 
           // High TTL keeps the live resident OpenCode server alive.
-          const gcHold = await coordinator.runGc({
+          const gcHold = await coordinator.runGcOutcome({
             idleWorkerMaxAgeMs: 60_000,
           });
-          assert.equal(gcHold.evictedWorkerCount, 0);
+          assert.equal(gcHold.ok, true);
+          if (!gcHold.ok) return;
+          assert.equal(gcHold.body.evictedWorkerCount, 0);
 
           // Expired TTL evicts the idle persistent-DB OpenCode server cleanly.
           await new Promise((r) => setTimeout(r, 25));
-          const gcEvict = await coordinator.runGc({ idleWorkerMaxAgeMs: 10 });
-          assert.equal(gcEvict.evictedWorkerCount, 1);
-          assert.deepStrictEqual(gcEvict.evictedWorkerPids, [ocPid]);
+          const gcEvict = await coordinator.runGcOutcome({
+            idleWorkerMaxAgeMs: 10,
+          });
+          assert.equal(gcEvict.ok, true);
+          if (!gcEvict.ok) return;
+          assert.equal(gcEvict.body.evictedWorkerCount, 1);
+          assert.deepStrictEqual(gcEvict.body.evictedWorkerPids, [ocPid]);
 
           // Follow-up send cold-resumes from persistent OPENCODE_DB after GC eviction.
           const turn2 = await coordinator.sendTurn(
@@ -2772,8 +2808,13 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           assert.equal(sendBlocked.ok, false);
           const closeBlocked = await coordinator.closeSession(delayedSessionId);
           assert.equal(closeBlocked.ok, false);
-          const gcHold = await coordinator.runGc();
-          assert.equal(gcHold.removedWorktreePaths.includes(wtPath), false);
+          const gcHold = await coordinator.runGcOutcome();
+          assert.equal(gcHold.ok, true);
+          if (!gcHold.ok) return;
+          assert.equal(
+            gcHold.body.removedWorktreePaths.includes(wtPath),
+            false,
+          );
 
           writeFileSync(releasePromptGate, "go\n", "utf8");
           const settleDl = Date.now() + 3000;
@@ -2985,9 +3026,11 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           if (!closeBlockedCrash.ok) {
             assert.equal(closeBlockedCrash.error.status, 409);
           }
-          const gcHoldCrash = await coordinator.runGc();
+          const gcHoldCrash = await coordinator.runGcOutcome();
+          assert.equal(gcHoldCrash.ok, true);
+          if (!gcHoldCrash.ok) return;
           assert.equal(
-            gcHoldCrash.removedWorktreePaths.includes(crashWtPath),
+            gcHoldCrash.body.removedWorktreePaths.includes(crashWtPath),
             false,
           );
           assert.equal(existsSync(crashWtPath), true);
@@ -3658,9 +3701,9 @@ process.stdin.on("end", () => {
           )?.pid;
           assert.ok(pidA !== undefined && isPidAlive(pidA));
 
-          // Gate /api/plugin and launch concurrent probe (`getModels refresh`) holding `lease.activeBorrows > 1`.
+          // Gate /api/plugin and launch concurrent probe (`getModelsChecked refresh`) holding `lease.activeBorrows > 1`.
           writeFileSync(pluginGateEnablePath, "1", "utf8");
-          const modelsPromise = coordinator.getModels({
+          const modelsPromise = coordinator.getModelsChecked({
             cwd: repoDir,
             refresh: true,
           });
@@ -3687,8 +3730,10 @@ process.stdin.on("end", () => {
           assert.equal(isPidAlive(pidA), true);
 
           writeFileSync(pluginReleasePath, "go\n", "utf8");
-          const catalog = await modelsPromise;
-          const ocProbe = catalog.harnesses.find(
+          const catalogOutcome = await modelsPromise;
+          assert.equal(catalogOutcome.ok, true);
+          if (!catalogOutcome.ok) return;
+          const ocProbe = catalogOutcome.data.harnesses.find(
             (h) => h.harness === "opencode",
           );
           assert.equal(

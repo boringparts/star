@@ -871,7 +871,10 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
                 action: "gc",
                 detail: { idleWorkerMaxAgeMs: 0 },
               });
-              await coordinator.runGc({ idleWorkerMaxAgeMs: 0 });
+              const gcOutcome = await coordinator.runGcOutcome({
+                idleWorkerMaxAgeMs: 0,
+              });
+              assert.equal(gcOutcome.ok, true);
               verifyAllInvariants(wave);
             }
 
@@ -937,7 +940,10 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
               }
             }
           }
-          await coordinator.runGc({ idleWorkerMaxAgeMs: 0 });
+          const finalGcOutcome = await coordinator.runGcOutcome({
+            idleWorkerMaxAgeMs: 0,
+          });
+          assert.equal(finalGcOutcome.ok, true);
           verifyAllInvariants(999);
         } catch (error) {
           t.diagnostic(

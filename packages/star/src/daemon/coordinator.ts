@@ -2356,7 +2356,7 @@ export class DaemonCoordinator {
         const postMonitored = adapter?.isCatalogMonitored?.() ?? true;
         // Retain the latest probed outcome for background Hub telemetry even
         // when the adapter released its ephemeral lease, while marking
-        // `monitored` so subsequent getModels() calls still re-probe live.
+        // `monitored` so subsequent getModelsChecked() calls still re-probe live.
         targetEntries.set(harness, {
           outcome,
           revision: adapter?.getCatalogRevision?.() ?? 0,
@@ -2473,25 +2473,6 @@ export class DaemonCoordinator {
         ...(!archive.ok ? { archiveConfigError: archive.message } : {}),
       },
     };
-  }
-
-  async getModels(options: {
-    readonly cwd: string;
-    readonly refresh: boolean;
-    readonly signal?: AbortSignal;
-  }): Promise<RawCatalog> {
-    const existingDir = resolveExistingDirectory(options.cwd);
-    if (existingDir === undefined) {
-      throw new Error(
-        `Working directory does not exist or is not a directory: ${options.cwd}`,
-      );
-    }
-    const resolvedCwd = canonicalizePath(existingDir);
-    return await this.#probeModelsForResolvedCwd({
-      resolvedCwd,
-      refresh: options.refresh,
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    });
   }
 
   async getDiagnostics(options?: {
@@ -2759,19 +2740,6 @@ export class DaemonCoordinator {
         diagnostics,
       },
     };
-  }
-
-  async doctor(options: {
-    readonly cwd?: string;
-    readonly refresh?: boolean;
-    readonly callerEnv?: DoctorCallerEnvInput;
-    readonly signal?: AbortSignal;
-  }): Promise<DoctorResponse> {
-    const outcome = await this.doctorChecked(options);
-    if (!outcome.ok) {
-      throw new Error(outcome.error.body.message);
-    }
-    return outcome.data;
   }
 
   async getQuota(options: {
@@ -5612,14 +5580,6 @@ export class DaemonCoordinator {
     };
   }
 
-  getSessionTranscript(
-    sessionId: string,
-    turnId?: string,
-  ): SessionTranscriptResponse | undefined {
-    const outcome = this.getSessionTranscriptChecked(sessionId, turnId);
-    return outcome.ok ? outcome.body : undefined;
-  }
-
   getTranscriptRecordChecked(
     entryId: string,
     sessionId?: string,
@@ -5674,10 +5634,6 @@ export class DaemonCoordinator {
       };
     }
     return { ok: true, body: record };
-  }
-
-  getTranscriptRecord(entryId: string): TranscriptRecord | undefined {
-    return this.#storage.getTranscriptRecord(entryId);
   }
 
   getAttachmentContentChecked(
@@ -5742,17 +5698,6 @@ export class DaemonCoordinator {
       };
     }
     return { ok: true, found };
-  }
-
-  getAttachmentContent(attachmentId: string):
-    | {
-        readonly sessionId: string;
-        readonly turnId?: string;
-        readonly attachment: TranscriptAttachmentRef;
-        readonly bytes?: Uint8Array;
-      }
-    | undefined {
-    return this.#storage.getAttachmentContent(attachmentId);
   }
 
   getSessionLedger(sessionId: string): SessionLedgerResponse | undefined {
@@ -7073,14 +7018,6 @@ export class DaemonCoordinator {
 
       return finalOutcome;
     });
-  }
-
-  async runGc(input?: GcRequest): Promise<GcResponse> {
-    const outcome = await this.runGcOutcome(input);
-    if (!outcome.ok) {
-      throw new Error(outcome.error.body.message);
-    }
-    return outcome.body;
   }
 
   async runGcOutcome(input?: GcRequest): Promise<GcOutcome> {

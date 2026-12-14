@@ -874,7 +874,13 @@ void describe("acp-adapter contracts", () => {
         dbInitMs: 1,
       });
       try {
-        const probeRes = await coordinator.doctor({ cwd: dir, refresh: true });
+        const probeOutcome = await coordinator.doctorChecked({
+          cwd: dir,
+          refresh: true,
+        });
+        assert.equal(probeOutcome.ok, true);
+        if (!probeOutcome.ok) return;
+        const probeRes = probeOutcome.data;
         assert.equal(probeRes.ok, false);
         assert.equal(probeRes.overallStatus, "unhealthy");
         assert.equal(probeRes.harnessesSummary?.canDispatch, false);
@@ -2355,8 +2361,13 @@ rl.on("line", (line) => {
           assert.equal(closeBlocked.error.status, 409);
         }
 
-        const gcRetained = await coordinator.runGc();
-        assert.equal(gcRetained.removedWorktreePaths.includes(wtPath), false);
+        const gcRetained = await coordinator.runGcOutcome();
+        assert.equal(gcRetained.ok, true);
+        if (!gcRetained.ok) return;
+        assert.equal(
+          gcRetained.body.removedWorktreePaths.includes(wtPath),
+          false,
+        );
         assert.equal(existsSync(wtPath), true);
 
         writeFileSync(releaseGatePath, "release\n", "utf8");
