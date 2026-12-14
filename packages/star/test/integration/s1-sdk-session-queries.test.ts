@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
 import {
   createStarClient,
   isStarClientError,
@@ -20,6 +21,7 @@ import {
 import { createStarClient as createStarClientFromSubpath } from "@star/star/client";
 import { z } from "zod";
 
+import { resolveStarPaths } from "../../src/shared/paths.ts";
 import {
   runSourceCliCommand,
   withIsolatedTestEnv,
@@ -473,6 +475,12 @@ void describe("S1 @star/star/client SDK session queries and CLI parity", () => {
         | "drop_connection"
         | "slow" = "not_found";
 
+      const mockStateDir = path.join(rootDir, "state");
+      const mockStateHash = resolveStarPaths(
+        { STAR_STATE_DIR: mockStateDir, STAR_SOCKET_PATH: socketPath },
+        rootDir,
+      ).stateDirRealpathHash;
+
       const server = http.createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://star.local");
         if (url.pathname === "/healthz") {
@@ -480,8 +488,11 @@ void describe("S1 @star/star/client SDK session queries and CLI parity", () => {
           res.end(
             JSON.stringify({
               status: "ok",
+              protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
               pid: process.pid,
               nodeId: "mock-node",
+              daemonInstanceId: "dmn_mock_err",
+              stateDirRealpathHash: mockStateHash,
             }),
           );
           return;
@@ -655,6 +666,11 @@ void describe("S1 @star/star/client SDK session queries and CLI parity", () => {
       const untouchedWorktreesDir = path.join(rootDir, "untouched-worktrees");
       const untouchedSocket = path.join(sockDir, "u.sock");
       const trapSocket = path.join(sockDir, "t.sock");
+      const trapStateDir = path.join(rootDir, "trap-state");
+      const trapStateHash = resolveStarPaths(
+        { STAR_STATE_DIR: trapStateDir, STAR_SOCKET_PATH: trapSocket },
+        rootDir,
+      ).stateDirRealpathHash;
       const seenRequests: string[] = [];
 
       const trapServer = http.createServer((req, res) => {
@@ -665,8 +681,11 @@ void describe("S1 @star/star/client SDK session queries and CLI parity", () => {
           res.end(
             JSON.stringify({
               status: "ok",
+              protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
               pid: process.pid,
               nodeId: "trap-node",
+              daemonInstanceId: "dmn_trap",
+              stateDirRealpathHash: trapStateHash,
             }),
           );
           return;
@@ -841,6 +860,12 @@ void describe("S1 @star/star/client SDK session queries and CLI parity", () => {
       mkdirSync(existingRepoDir, { recursive: true });
       mkdirSync(doomedCwd, { recursive: true });
 
+      const cwdTestStateDir = path.join(rootDir, "state");
+      const cwdTestStateHash = resolveStarPaths(
+        { STAR_STATE_DIR: cwdTestStateDir, STAR_SOCKET_PATH: socketPath },
+        rootDir,
+      ).stateDirRealpathHash;
+
       const seenListUrls: string[] = [];
       const server = http.createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://star.local");
@@ -849,8 +874,11 @@ void describe("S1 @star/star/client SDK session queries and CLI parity", () => {
           res.end(
             JSON.stringify({
               status: "ok",
+              protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
               pid: process.pid,
               nodeId: "cwd-test-node",
+              daemonInstanceId: "dmn_cwd_test",
+              stateDirRealpathHash: cwdTestStateHash,
             }),
           );
           return;

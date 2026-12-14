@@ -16,6 +16,9 @@ import {
   createSessionRequestSchema,
   createSessionResponseSchema,
   daemonDiagnosticsSchema,
+  daemonHealthResponseSchema,
+  daemonOwnerRecordSchema,
+  daemonStatusResultSchema,
   deriveAgentSessionSummary,
   executionTargetSchema,
   gcRequestSchema,
@@ -39,9 +42,11 @@ import {
   hubTurnDetailResponseSchema,
   isSafeRelativeExportPath,
   invokeRequestSchema,
+  LOCAL_IPC_PROTOCOL_VERSION,
   mergeNodeHarnesses,
   milestoneEventSchema,
   nodeIdParamSchema,
+  nodeIdSchema,
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   rawCatalogSchema,
@@ -1267,5 +1272,81 @@ void describe("@star/protocol domain contracts", () => {
         { harness: "opencode", status: "ready", observedAt: t1Offset },
       ],
     );
+  });
+
+  void it("enforces nodeId format constraints and v2 local IPC /healthz, owner, and status schemas", () => {
+    assert.equal(LOCAL_IPC_PROTOCOL_VERSION, 2);
+
+    assert.equal(nodeIdSchema.safeParse("devbox-9f3a1c").success, true);
+    assert.equal(nodeIdSchema.safeParse("node_1.prod").success, true);
+    assert.equal(nodeIdSchema.safeParse("..two").success, true);
+    for (const invalid of [
+      "",
+      " ",
+      " node",
+      "node ",
+      "bad node",
+      "a/b",
+      ".",
+      "..",
+      "a".repeat(129),
+    ]) {
+      assert.equal(
+        nodeIdSchema.safeParse(invalid).success,
+        false,
+        `Expected nodeIdSchema to reject '${invalid}'`,
+      );
+    }
+
+    const health = daemonHealthResponseSchema.parse({
+      status: "ok",
+      protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
+      pid: 4242,
+      nodeId: "devbox-9f3a1c",
+      daemonInstanceId: "dmn_0123456789abcdef",
+      stateDirRealpathHash: "0123456789abcdef0123456789abcdef",
+    });
+    assert.equal(health.shuttingDown, false);
+    assert.equal(health.configState, "ok");
+
+    assert.equal(
+      daemonHealthResponseSchema.safeParse({
+        status: "ok",
+        pid: 4242,
+        nodeId: "legacy-node",
+      }).success,
+      false,
+    );
+
+    const owner = daemonOwnerRecordSchema.parse({
+      pid: 4242,
+      nodeId: "devbox-9f3a1c",
+      daemonInstanceId: "dmn_0123456789abcdef",
+      ipcEndpoint: "/tmp/star-1000/d-123.sock",
+      stateDirRealpath: "/tmp/state",
+      stateDirRealpathHash: "0123456789abcdef0123456789abcdef",
+      protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
+      startedAt: "2026-12-14T00:00:00Z",
+    });
+    assert.equal(owner.shuttingDown, false);
+
+    const stoppedStatus = daemonStatusResultSchema.parse({
+      status: "not_running",
+      running: false,
+      stateDir: "/tmp/state",
+      stateDirRealpath: "/tmp/state",
+      stateDirRealpathHash: "0123456789abcdef0123456789abcdef",
+      worktreesDir: "/tmp/state/worktrees",
+      ipcEndpoint: "/tmp/star-1000/d-123.sock",
+      ownerSocketPath: "/tmp/star-1000/own-123.sock",
+      config: {
+        configPath: "/tmp/state/config.json",
+        configState: "missing",
+        archiveMode: "local_only",
+        effectiveSource: "none",
+        hasPendingConfigChanges: false,
+      },
+    });
+    assert.equal(stoppedStatus.running, false);
   });
 });

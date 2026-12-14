@@ -500,6 +500,7 @@ export class StarStorage {
   readonly #dbPath: string;
   readonly #stateDir: string;
   readonly #nodeId: string;
+  readonly #wasNodeInitializedBeforeOpen: boolean;
   readonly #minFreeDiskBytes: number;
   readonly #getAvailableDiskBytes: (() => number) | undefined;
   readonly #pendingDeferredGaps: {
@@ -539,11 +540,21 @@ export class StarStorage {
       PRAGMA busy_timeout = 5000;
     `);
     this.#initializeSchema();
-    this.#nodeId = this.#resolveOrPersistNodeId(options.nodeId);
+    const nodeIdentity = this.#resolveOrPersistNodeId(options.nodeId);
+    this.#nodeId = nodeIdentity.nodeId;
+    this.#wasNodeInitializedBeforeOpen = nodeIdentity.existedBefore;
   }
 
   get nodeId(): string {
     return this.#nodeId;
+  }
+
+  get wasNodeInitializedBeforeOpen(): boolean {
+    return this.#wasNodeInitializedBeforeOpen;
+  }
+
+  get stateDir(): string {
+    return this.#stateDir;
   }
 
   setOnOutboxEnqueued(listener: (() => void) | undefined): void {
@@ -816,7 +827,10 @@ export class StarStorage {
     }
   }
 
-  #resolveOrPersistNodeId(preferredNodeId: string): string {
+  #resolveOrPersistNodeId(preferredNodeId: string): {
+    readonly nodeId: string;
+    readonly existedBefore: boolean;
+  } {
     return this.#inImmediateTransaction(() => {
       this.#db
         .prepare(
@@ -829,14 +843,71 @@ export class StarStorage {
       if (row !== undefined) {
         const existing = optStr(asPlainRow(row), "value");
         if (existing !== undefined) {
-          return existing;
+          return { nodeId: existing, existedBefore: true };
         }
       }
       this.#db
         .prepare("INSERT INTO node_meta (key, value) VALUES ('node_id', ?)")
         .run(preferredNodeId);
-      return preferredNodeId;
+      return { nodeId: preferredNodeId, existedBefore: false };
     });
+  }
+
+  /**
+   * Passively reads open session counts and active/unknown turns for `daemon status`
+   * without mutating any state.
+   */
+  getDaemonRuntimeCounts(): {
+    readonly openSessionsCount: number;
+    readonly activeTurnsCount: number;
+    readonly unknownTurnsCount: number;
+    readonly stopBlockers: readonly {
+      readonly sessionId: string;
+      readonly turnId: string;
+      readonly status: TurnStatus;
+    }[];
+  } {
+    const openRow = asPlainRow(
+      this.#db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM sessions WHERE lifecycle = 'open'",
+        )
+        .get(),
+    );
+    const activeRows = this.#db
+      .prepare(
+        "SELECT session_id, turn_id, status FROM turns WHERE status IN ('running', 'stopping', 'unknown') ORDER BY started_at ASC",
+      )
+      .all()
+      .map(asPlainRow);
+
+    let activeTurnsCount = 0;
+    let unknownTurnsCount = 0;
+    const stopBlockers: {
+      readonly sessionId: string;
+      readonly turnId: string;
+      readonly status: TurnStatus;
+    }[] = [];
+    for (const row of activeRows) {
+      const status = parseTurnStatus(reqStr(row, "status"));
+      if (status === "unknown") {
+        unknownTurnsCount += 1;
+      } else {
+        activeTurnsCount += 1;
+      }
+      stopBlockers.push({
+        sessionId: reqStr(row, "session_id"),
+        turnId: reqStr(row, "turn_id"),
+        status,
+      });
+    }
+
+    return {
+      openSessionsCount: reqNum(openRow, "cnt"),
+      activeTurnsCount,
+      unknownTurnsCount,
+      stopBlockers,
+    };
   }
 
   #inImmediateTransaction<T>(fn: () => T): T {

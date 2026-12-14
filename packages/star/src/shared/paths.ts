@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -14,18 +20,110 @@ export function resolveExistingDirectory(cwd: string): string | undefined {
   }
 }
 
+const maxSymlinkHops = 40;
+
+/**
+ * Resolves the canonical realpath of `targetPath` without creating any directories
+ * or files on disk, including when `targetPath` is a dangling symlink or resides
+ * under a symlinked parent whose leaf directories do not exist yet.
+ */
+export function resolveCanonicalPathWithoutCreate(
+  targetPath: string,
+  depth = 0,
+  visited: ReadonlySet<string> = new Set(),
+): string {
+  const absolute = path.resolve(targetPath);
+  if (depth > maxSymlinkHops || visited.has(absolute)) {
+    throw new Error(
+      `Too many levels of symbolic links while resolving '${absolute}'.`,
+    );
+  }
+
+  try {
+    return realpathSync(absolute);
+  } catch {
+    // Path or an ancestor does not exist yet (or is a dangling symlink).
+  }
+
+  let linkStat: ReturnType<typeof lstatSync> | undefined;
+  try {
+    linkStat = lstatSync(absolute);
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? error.code
+        : undefined;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw error;
+    }
+  }
+
+  if (linkStat !== undefined && linkStat.isSymbolicLink()) {
+    const linkTarget = readlinkSync(absolute);
+    const nextPath = path.resolve(path.dirname(absolute), linkTarget);
+    const nextVisited = new Set(visited);
+    nextVisited.add(absolute);
+    return resolveCanonicalPathWithoutCreate(nextPath, depth + 1, nextVisited);
+  }
+
+  const parent = path.dirname(absolute);
+  if (parent === absolute) {
+    return absolute;
+  }
+  const canonicalParent = resolveCanonicalPathWithoutCreate(
+    parent,
+    depth,
+    visited,
+  );
+  return path.join(canonicalParent, path.basename(absolute));
+}
+
+/**
+ * Ensures `targetPath` (and any symlink target it points to, even if initially
+ * dangling) exists as a directory and returns its canonical realpath.
+ */
+export function ensureCanonicalDirectory(
+  targetPath: string,
+  mode = 0o700,
+): string {
+  const canonical = resolveCanonicalPathWithoutCreate(targetPath);
+  try {
+    const existing = statSync(canonical);
+    if (!existing.isDirectory()) {
+      throw new Error(
+        `State directory path '${canonical}' exists and is not a directory.`,
+      );
+    }
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? error.code
+        : undefined;
+    if (code !== "ENOENT") {
+      throw error;
+    }
+    mkdirSync(canonical, { recursive: true, mode });
+  }
+  return realpathSync(canonical);
+}
+
 export type StarPaths = {
   readonly stateDir: string;
+  readonly stateDirRealpath: string;
+  readonly stateDirRealpathHash: string;
   readonly worktreesDir: string;
   readonly dbPath: string;
   readonly lockPath: string;
+  readonly startupLockPath: string;
   readonly endpointRecordPath: string;
+  readonly ownerRecordPath: string;
+  readonly ownerSocketPath: string;
   readonly ipcEndpoint: string;
 };
 
 const maxUnixSocketBytes = 96;
 
-function sha256Hex(value: string): string {
+export function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
@@ -42,8 +140,31 @@ function nonEmptyEnv(
 }
 
 /**
+ * Resolves the state-directory lifetime owner socket independent of
+ * `STAR_SOCKET_PATH`, `TMPDIR`, and `XDG_RUNTIME_DIR` so any two processes
+ * targeting the same physical `stateDir` contend on the same kernel socket.
+ */
+export function resolveOwnerSocketPath(
+  stateDirRealpathHash: string,
+  platform: NodeJS.Platform = process.platform,
+  uid: number | undefined = typeof process.getuid === "function"
+    ? process.getuid()
+    : undefined,
+): string {
+  if (platform === "win32") {
+    return `\\\\.\\pipe\\star-owner-${stateDirRealpathHash.slice(0, 24)}`;
+  }
+  const userSuffix = uid === undefined ? "u" : String(uid);
+  return path.posix.join(
+    "/tmp",
+    `star-${userSuffix}`,
+    `own-${stateDirRealpathHash.slice(0, 24)}.sock`,
+  );
+}
+
+/**
  * Resolves all local daemon state paths and the short IPC endpoint (`<= 96` UTF-8 bytes
- * on Unix, named pipe on Windows) without ever falling back to TCP.
+ * on Unix, named pipe on Windows) without ever creating directories or falling back to TCP.
  */
 export function resolveStarPaths(
   env: Readonly<Record<string, string | undefined>>,
@@ -59,18 +180,25 @@ export function resolveStarPaths(
     stateDirInput ??
       path.join(xdgData ?? path.join(homeDir, ".local", "share"), "star"),
   );
+  const stateDirRealpath = resolveCanonicalPathWithoutCreate(stateDir);
+  const stateDirRealpathHash = sha256Hex(stateDirRealpath);
   const worktreesDir = path.resolve(
     nonEmptyEnv(env, "STAR_WORKTREES_DIR") ?? path.join(stateDir, "worktrees"),
   );
-  const dbPath = path.join(stateDir, "star.sqlite");
-  const lockPath = path.join(stateDir, "daemon.lock");
-  const endpointRecordPath = path.join(stateDir, "daemon.endpoint");
-
-  const stateHash = sha256Hex(stateDir);
+  const dbPath = path.join(stateDirRealpath, "star.sqlite");
+  const lockPath = path.join(stateDirRealpath, "daemon.lock");
+  const startupLockPath = path.join(stateDirRealpath, "daemon.startup.lock");
+  const endpointRecordPath = path.join(stateDirRealpath, "daemon.endpoint");
+  const ownerRecordPath = path.join(stateDirRealpath, "daemon.owner.json");
+  const ownerSocketPath = resolveOwnerSocketPath(
+    stateDirRealpathHash,
+    platform,
+    uid,
+  );
 
   let ipcEndpoint: string;
   if (platform === "win32") {
-    ipcEndpoint = `\\\\.\\pipe\\star-daemon-${stateHash.slice(0, 16)}`;
+    ipcEndpoint = `\\\\.\\pipe\\star-daemon-${stateDirRealpathHash.slice(0, 16)}`;
   } else {
     const explicitSocket = nonEmptyEnv(env, "STAR_SOCKET_PATH");
     if (explicitSocket !== undefined) {
@@ -83,7 +211,7 @@ export function resolveStarPaths(
     } else {
       const runtimeBase = nonEmptyEnv(env, "XDG_RUNTIME_DIR") ?? tmpdir();
       const userSuffix = uid === undefined ? "u" : String(uid);
-      const sockName = `d-${stateHash.slice(0, 12)}.sock`;
+      const sockName = `d-${stateDirRealpathHash.slice(0, 12)}.sock`;
       const candidate = path.join(runtimeBase, `star-${userSuffix}`, sockName);
       if (Buffer.byteLength(candidate, "utf8") <= maxUnixSocketBytes) {
         ipcEndpoint = candidate;
@@ -95,10 +223,15 @@ export function resolveStarPaths(
 
   return {
     stateDir,
+    stateDirRealpath,
+    stateDirRealpathHash,
     worktreesDir,
     dbPath,
     lockPath,
+    startupLockPath,
     endpointRecordPath,
+    ownerRecordPath,
+    ownerSocketPath,
     ipcEndpoint,
   };
 }

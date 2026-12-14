@@ -7,6 +7,7 @@ import {
   type AgentSession,
   type ArchiveMode,
   type DaemonDiagnostics,
+  type DaemonStatusResult,
   type GcResponse,
   type InterruptResponse,
   type MilestoneEvent,
@@ -927,4 +928,58 @@ export async function executeQuotaCommand(
     },
   });
   return await res.json();
+}
+
+export type DaemonCommandResult =
+  | { readonly kind: "ok"; readonly status: DaemonStatusResult }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+      readonly details?: Readonly<Record<string, unknown>>;
+    };
+
+async function runDaemonLifecycleSdkCall(
+  deps: StarCliDependencies,
+  fn: (
+    client: ReturnType<typeof createStarClient>,
+  ) => Promise<DaemonStatusResult>,
+): Promise<DaemonCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const status = await fn(client);
+    return { kind: "ok", status };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    throw error;
+  }
+}
+
+export async function executeDaemonStatusCommand(
+  deps: StarCliDependencies,
+): Promise<DaemonCommandResult> {
+  return await runDaemonLifecycleSdkCall(deps, (client) =>
+    client.getDaemonStatus(
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    ),
+  );
+}
+
+export async function executeDaemonStartCommand(
+  deps: StarCliDependencies,
+): Promise<DaemonCommandResult> {
+  return await runDaemonLifecycleSdkCall(deps, (client) =>
+    client.startDaemon(
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    ),
+  );
 }

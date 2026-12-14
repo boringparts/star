@@ -12,9 +12,15 @@ import {
 } from "@star/protocol";
 import type { z } from "zod";
 
-import { ensureDaemonClient } from "../rpc/ensure-daemon.ts";
+import {
+  DaemonRpcError,
+  ensureDaemonClient,
+  fetchConnectedDaemonStatus,
+  probeDaemonStatus,
+} from "../rpc/ensure-daemon.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
+  DaemonStatusResult,
   GetSessionStatusInput,
   GetStatusInput,
   GetTurnStatusInput,
@@ -326,6 +332,45 @@ export function createStarClient(options?: StarClientOptions): StarClient {
 
   assertNotManagedCaller(resolveEffectiveEnv());
 
+  const mapDaemonConnectError = (
+    error: unknown,
+    signal?: AbortSignal,
+  ): StarClientError => {
+    if (isStarClientError(error)) {
+      return error;
+    }
+    if (error instanceof DaemonRpcError) {
+      return new StarClientError({
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+        retryable: error.retryable,
+        cause: error,
+      });
+    }
+    if (isAbortError(error, signal)) {
+      return createAbortedError(signal?.reason ?? error);
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes("STAR_SOCKET_PATH exceeds")) {
+      return new StarClientError({
+        category: "invalid_argument",
+        code: "INVALID_SOCKET_PATH",
+        message,
+        cause: error,
+        retryable: false,
+      });
+    }
+    return new StarClientError({
+      category: "transport_failed",
+      code: "DAEMON_CONNECT_FAILED",
+      message,
+      cause: error,
+      retryable: true,
+    });
+  };
+
   const connect = async (signal?: AbortSignal) => {
     const effectiveEnv = resolveEffectiveEnv();
     assertNotManagedCaller(effectiveEnv);
@@ -337,29 +382,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       });
       return connection.client;
     } catch (error) {
-      if (isStarClientError(error)) {
-        throw error;
-      }
-      if (isAbortError(error, signal)) {
-        throw createAbortedError(signal?.reason ?? error);
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      if (message.includes("STAR_SOCKET_PATH exceeds")) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "INVALID_SOCKET_PATH",
-          message,
-          cause: error,
-          retryable: false,
-        });
-      }
-      throw new StarClientError({
-        category: "transport_failed",
-        code: "DAEMON_CONNECT_FAILED",
-        message,
-        cause: error,
-        retryable: true,
-      });
+      throw mapDaemonConnectError(error, signal);
     }
   };
 
@@ -571,6 +594,49 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           });
         }
         throw error;
+      }
+    },
+
+    async getDaemonStatus(
+      callOptions?: RequestCallOptions,
+    ): Promise<DaemonStatusResult> {
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
+      assertNotAborted(callOptions?.signal);
+      try {
+        return await probeDaemonStatus({
+          env: effectiveEnv,
+          ...(callOptions?.signal !== undefined
+            ? { signal: callOptions.signal }
+            : {}),
+        });
+      } catch (error) {
+        throw mapDaemonConnectError(error, callOptions?.signal);
+      }
+    },
+
+    async startDaemon(
+      callOptions?: RequestCallOptions,
+    ): Promise<DaemonStatusResult> {
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
+      assertNotAborted(callOptions?.signal);
+      try {
+        const connection = await ensureDaemonClient({
+          env: effectiveEnv,
+          ...(callOptions?.signal !== undefined
+            ? { signal: callOptions.signal }
+            : {}),
+        });
+        return await fetchConnectedDaemonStatus({
+          connection,
+          env: effectiveEnv,
+          ...(callOptions?.signal !== undefined
+            ? { signal: callOptions.signal }
+            : {}),
+        });
+      } catch (error) {
+        throw mapDaemonConnectError(error, callOptions?.signal);
       }
     },
   };

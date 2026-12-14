@@ -1,11 +1,28 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { resolveStarPaths } from "../../src/shared/paths.ts";
+import {
+  ensurePersistedNodeId,
+  generateDefaultNodeId,
+  readNodeConfig,
+  validateNodeNameEnv,
+} from "../../src/shared/node-config.ts";
+import {
+  resolveCanonicalPathWithoutCreate,
+  resolveStarPaths,
+} from "../../src/shared/paths.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 
 void describe("IPC endpoint and SQLite storage", () => {
@@ -325,6 +342,143 @@ void describe("IPC endpoint and SQLite storage", () => {
           }
         }
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("resolves canonical state paths across dangling symlinks without disk creation, stabilizes owner socket path, and validates/persists node identity", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-paths-cfg-"));
+    try {
+      const realTarget = path.join(dir, "real-state");
+      const danglingLink = path.join(dir, "link-state");
+      symlinkSync(realTarget, danglingLink);
+
+      // Must resolve dangling symlink to canonical target WITHOUT creating realTarget.
+      const resolvedNoCreate = resolveCanonicalPathWithoutCreate(danglingLink);
+      assert.equal(
+        resolvedNoCreate,
+        resolveCanonicalPathWithoutCreate(realTarget),
+      );
+      assert.equal(existsSync(realTarget), false);
+
+      const viaLinkA = resolveStarPaths(
+        {
+          STAR_STATE_DIR: danglingLink,
+          STAR_SOCKET_PATH: "/tmp/sock-a.sock",
+          TMPDIR: path.join(dir, "tmp-a"),
+        },
+        "/home/tester",
+        "linux",
+        1000,
+      );
+      const viaRealB = resolveStarPaths(
+        {
+          STAR_STATE_DIR: realTarget,
+          STAR_SOCKET_PATH: "/tmp/sock-b.sock",
+          TMPDIR: path.join(dir, "tmp-b"),
+        },
+        "/home/tester",
+        "linux",
+        1000,
+      );
+      assert.equal(
+        viaLinkA.stateDirRealpathHash,
+        viaRealB.stateDirRealpathHash,
+      );
+      assert.equal(viaLinkA.ownerSocketPath, viaRealB.ownerSocketPath);
+      assert.equal(
+        viaLinkA.ownerSocketPath,
+        `/tmp/star-1000/own-${viaRealB.stateDirRealpathHash.slice(0, 24)}.sock`,
+      );
+      assert.equal(existsSync(realTarget), false);
+
+      // Default node ID uses sanitized hostname + random short hex (never cwd).
+      const id1 = generateDefaultNodeId("My Host!Name.local");
+      const id2 = generateDefaultNodeId("My Host!Name.local");
+      assert.match(id1, /^My-Host-Name\.local-[0-9a-f]{6}$/u);
+      assert.notEqual(id1, id2);
+      assert.match(generateDefaultNodeId("..."), /^node-[0-9a-f]{6}$/u);
+      assert.ok(generateDefaultNodeId("a".repeat(200)).length <= 128);
+
+      // Validate STAR_NODE_NAME strictly when provided.
+      assert.deepStrictEqual(validateNodeNameEnv({}), {
+        ok: true,
+        nodeName: undefined,
+      });
+      assert.deepStrictEqual(validateNodeNameEnv({ STAR_NODE_NAME: "" }), {
+        ok: true,
+        nodeName: undefined,
+      });
+      assert.equal(validateNodeNameEnv({ STAR_NODE_NAME: "   " }).ok, false);
+      assert.equal(
+        validateNodeNameEnv({ STAR_NODE_NAME: "bad name" }).ok,
+        false,
+      );
+      assert.equal(validateNodeNameEnv({ STAR_NODE_NAME: ".." }).ok, false);
+      assert.deepStrictEqual(
+        validateNodeNameEnv({ STAR_NODE_NAME: "node-alpha_1" }),
+        {
+          ok: true,
+          nodeName: "node-alpha_1",
+        },
+      );
+
+      // Atomic config persistence with 0o600 permissions and immutable nodeId.
+      mkdirSync(realTarget, { recursive: true, mode: 0o700 });
+      const missingCfg = readNodeConfig(realTarget);
+      assert.equal(missingCfg.kind, "missing");
+
+      const persisted = ensurePersistedNodeId(realTarget, "node-alpha");
+      assert.equal(persisted.kind, "ok");
+      if (persisted.kind === "ok") {
+        assert.equal(persisted.config.nodeId, "node-alpha");
+        assert.equal(statSync(persisted.configPath).mode & 0o077, 0);
+      }
+
+      // Calling ensurePersistedNodeId again never overwrites existing nodeId.
+      const kept = ensurePersistedNodeId(realTarget, "node-beta");
+      assert.equal(kept.kind, "ok");
+      if (kept.kind === "ok") {
+        assert.equal(kept.config.nodeId, "node-alpha");
+      }
+
+      // Corrupt config.json is detected and never overwritten.
+      writeFileSync(
+        path.join(realTarget, "config.json"),
+        "{broken json",
+        "utf8",
+      );
+      const corrupt = readNodeConfig(realTarget);
+      assert.equal(corrupt.kind, "corrupt");
+      const afterCorrupt = ensurePersistedNodeId(realTarget, "node-gamma");
+      assert.equal(afterCorrupt.kind, "corrupt");
+
+      // StarStorage reports whether node_id was already initialized prior to open.
+      const dbPath = path.join(realTarget, "star.sqlite");
+      const s1 = new StarStorage({
+        dbPath,
+        stateDir: realTarget,
+        nodeId: "node-alpha",
+      });
+      assert.equal(s1.wasNodeInitializedBeforeOpen, false);
+      assert.equal(s1.nodeId, "node-alpha");
+      assert.deepStrictEqual(s1.getDaemonRuntimeCounts(), {
+        openSessionsCount: 0,
+        activeTurnsCount: 0,
+        unknownTurnsCount: 0,
+        stopBlockers: [],
+      });
+      s1.close();
+
+      const s2 = new StarStorage({
+        dbPath,
+        stateDir: realTarget,
+        nodeId: "node-beta",
+      });
+      assert.equal(s2.wasNodeInitializedBeforeOpen, true);
+      assert.equal(s2.nodeId, "node-alpha");
+      s2.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

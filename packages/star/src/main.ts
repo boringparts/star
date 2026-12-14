@@ -14,6 +14,7 @@ import {
   formatManagedSubagentCliFailure,
   isManagedSubagentEnv,
   type AgentSession,
+  type DaemonStatusResult,
   type ExecutionTarget,
   type ObservedTarget,
   type SessionArchiveSyncStatus,
@@ -28,6 +29,8 @@ import type { CliCommandIdentity } from "./cli-command-identity.ts";
 import {
   executeCloseCommand,
   executeCreateCommand,
+  executeDaemonStartCommand,
+  executeDaemonStatusCommand,
   executeDoctorCommand,
   executeGcCommand,
   executeInterruptCommand,
@@ -39,6 +42,7 @@ import {
   executeWaitCommand,
   fetchModelsCatalog,
   streamSessionMilestones,
+  type DaemonCommandResult,
   type InvokeCommandResult,
   type StarCliDependencies,
 } from "./cli/handlers.ts";
@@ -49,6 +53,10 @@ import {
   closeOutputSchema,
   createInputSchema,
   createOutputSchema,
+  daemonFailurePayloadSchema,
+  daemonStartInputSchema,
+  daemonStatusInputSchema,
+  daemonStatusOutputSchema,
   doctorInputSchema,
   doctorOutputSchema,
   gcInputSchema,
@@ -204,10 +212,201 @@ function formatSessionArchiveSyncSummary(
 function formatFailureTextLine(payload: {
   readonly code: string;
   readonly message: string;
+  readonly recommendedAction?: string | undefined;
 }) {
+  const actionSuffix =
+    payload.recommendedAction !== undefined
+      ? ` Next: ${payload.recommendedAction}`
+      : "";
   return text.line(
-    toSingleSafeLine(`[${payload.code}] ${payload.message}`, "Request failed."),
+    toSingleSafeLine(
+      `[${payload.code}] ${payload.message}${actionSuffix}`,
+      "Request failed.",
+    ),
   );
+}
+
+function buildDaemonFailurePayload(
+  failure: Extract<DaemonCommandResult, { readonly kind: "failure" }>,
+) {
+  const details = failure.details ?? {};
+  const pid =
+    typeof details.pid === "number"
+      ? details.pid
+      : typeof details.ownerPid === "number"
+        ? details.ownerPid
+        : undefined;
+  const nodeId =
+    typeof details.nodeId === "string"
+      ? details.nodeId
+      : typeof details.ownerNodeId === "string"
+        ? details.ownerNodeId
+        : typeof details.persistedNodeId === "string"
+          ? details.persistedNodeId
+          : undefined;
+  const daemonInstanceId =
+    typeof details.daemonInstanceId === "string"
+      ? details.daemonInstanceId
+      : typeof details.ownerDaemonInstanceId === "string"
+        ? details.ownerDaemonInstanceId
+        : undefined;
+  const protocolVersion =
+    typeof details.actualProtocolVersion === "number"
+      ? details.actualProtocolVersion
+      : undefined;
+  const expectedProtocolVersion =
+    typeof details.expectedProtocolVersion === "number"
+      ? details.expectedProtocolVersion
+      : undefined;
+  const ipcEndpoint =
+    typeof details.ipcEndpoint === "string" ? details.ipcEndpoint : undefined;
+  const ownerIpcEndpoint =
+    typeof details.ownerIpcEndpoint === "string"
+      ? details.ownerIpcEndpoint
+      : undefined;
+  const recommendedAction =
+    typeof details.recommendedAction === "string"
+      ? details.recommendedAction
+      : undefined;
+
+  return {
+    code: failure.code,
+    message: failure.message,
+    ...(pid !== undefined ? { pid } : {}),
+    ...(nodeId !== undefined ? { nodeId } : {}),
+    ...(daemonInstanceId !== undefined ? { daemonInstanceId } : {}),
+    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+    ...(expectedProtocolVersion !== undefined
+      ? { expectedProtocolVersion }
+      : {}),
+    ...(ipcEndpoint !== undefined ? { ipcEndpoint } : {}),
+    ...(ownerIpcEndpoint !== undefined ? { ownerIpcEndpoint } : {}),
+    ...(recommendedAction !== undefined ? { recommendedAction } : {}),
+  };
+}
+
+function mapDaemonCommandFailure<
+  TManaged,
+  TUnresponsive,
+  TAddressInUse,
+  TNodeConflict,
+  TProtocolIncompatible,
+  TRejected,
+>(
+  failure: Extract<DaemonCommandResult, { readonly kind: "failure" }>,
+  outcome: {
+    readonly failure: {
+      readonly managedForbidden: (p: {
+        readonly code: string;
+        readonly message: string;
+      }) => TManaged;
+      readonly unresponsive: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TUnresponsive;
+      readonly addressInUse: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TAddressInUse;
+      readonly nodeConflict: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TNodeConflict;
+      readonly protocolIncompatible: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TProtocolIncompatible;
+      readonly rejected: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TRejected;
+    };
+  },
+):
+  | TManaged
+  | TUnresponsive
+  | TAddressInUse
+  | TNodeConflict
+  | TProtocolIncompatible
+  | TRejected {
+  if (failure.category === "managed_forbidden") {
+    return outcome.failure.managedForbidden({
+      code: failure.code,
+      message: failure.message,
+    });
+  }
+  const payload = buildDaemonFailurePayload(failure);
+  if (failure.code === "PROTOCOL_INCOMPATIBLE") {
+    return outcome.failure.protocolIncompatible(payload);
+  }
+  if (
+    failure.code === "SOCKET_OWNED_BY_OTHER_NODE" ||
+    failure.code === "SOCKET_OCCUPIED_NON_STAR"
+  ) {
+    return outcome.failure.addressInUse(payload);
+  }
+  if (failure.category === "node_conflict") {
+    return outcome.failure.nodeConflict(payload);
+  }
+  if (
+    failure.code === "DAEMON_UNRESPONSIVE" ||
+    failure.category === "transport_failed"
+  ) {
+    return outcome.failure.unresponsive(payload);
+  }
+  return outcome.failure.rejected(payload);
+}
+
+function formatDaemonStatusText(payload: DaemonStatusResult) {
+  const archiveLabel =
+    payload.config.archiveMode === "hub"
+      ? `hub (${payload.config.archiveHubUrl ?? "configured"})`
+      : "local_only";
+  if (!payload.running) {
+    const lines: [string, ...string[]] = [
+      `Daemon: not running`,
+      `Node: ${payload.nodeId ?? "(uninitialized)"}`,
+      `StateDir: ${payload.stateDirRealpath}`,
+      `Config: state=${payload.config.configState} archive=${archiveLabel} source=${payload.config.effectiveSource}`,
+    ];
+    if (payload.config.configError !== undefined) {
+      lines.push(
+        `ConfigError: ${toSingleSafeLine(payload.config.configError, payload.config.configError)}`,
+      );
+    }
+    if (payload.config.archiveConfigError !== undefined) {
+      lines.push(
+        `ArchiveConfigError: ${toSingleSafeLine(payload.config.archiveConfigError, payload.config.archiveConfigError)}`,
+      );
+    }
+    return text.lines(lines);
+  }
+
+  const startState =
+    payload.alreadyRunning === true
+      ? "running (reused existing)"
+      : payload.alreadyRunning === false
+        ? "running (started)"
+        : payload.shuttingDown === true
+          ? "running (shutting down)"
+          : "running";
+  const lines: [string, ...string[]] = [
+    `Daemon: ${startState} pid=${String(payload.pid ?? "unknown")} instance=${payload.daemonInstanceId ?? "unknown"} protocol=${String(payload.protocolVersion ?? "unknown")}`,
+    `Node: ${payload.nodeId ?? "unknown"}`,
+    `StateDir: ${payload.stateDirRealpath}`,
+    `Config: state=${payload.config.configState} archive=${archiveLabel} source=${payload.config.effectiveSource} pendingChanges=${String(payload.config.hasPendingConfigChanges)}`,
+  ];
+  if (payload.config.configError !== undefined) {
+    lines.push(
+      `ConfigError: ${toSingleSafeLine(payload.config.configError, payload.config.configError)}`,
+    );
+  }
+  if (payload.runtime !== undefined) {
+    lines.push(
+      `Runtime: startedAt=${payload.runtime.startedAt} openSessions=${String(payload.runtime.openSessionsCount)} activeTurns=${String(payload.runtime.activeTurnsCount)} unknownTurns=${String(payload.runtime.unknownTurnsCount)} subscribers=${String(payload.runtime.activeLogSubscribers)} workers=${String(payload.runtime.managedWorkersCount)}`,
+    );
+    for (const blocker of payload.runtime.stopBlockers) {
+      lines.push(
+        `StopBlocker: session=${blocker.sessionId} turn=${blocker.turnId} status=${blocker.status}`,
+      );
+    }
+  }
+  return text.lines(lines);
 }
 
 function formatArchiveLabel(
@@ -2150,6 +2349,210 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   },
                 },
                 failures: {},
+              }),
+            },
+          };
+        },
+      }),
+
+      daemon: {
+        kind: "commandGroup",
+        parent: "star",
+        name: "daemon",
+        description: "Inspect and start the local node daemon.",
+      },
+
+      ...define.command("daemonStatus")({
+        kind: "command",
+        parent: "daemon",
+        name: "status",
+        description:
+          "Passively inspect the local node daemon status and configuration without starting it.",
+        input: daemonStatusInputSchema,
+        outputs: (mode) => {
+          const failureDefinitions = {
+            managedForbidden: {
+              description:
+                "Nested daemon status check from a managed sub-agent is forbidden",
+              exitCode: 1,
+              schema: cliFailurePayloadSchema,
+            },
+            unresponsive: {
+              description: "Daemon connection timed out or failed to respond",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            addressInUse: {
+              description:
+                "Configured endpoint is occupied by another node or unrelated process",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            nodeConflict: {
+              description:
+                "State directory is managed on another endpoint or node identity conflicts",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            protocolIncompatible: {
+              description:
+                "Running daemon uses an incompatible local communication protocol",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            rejected: {
+              description: "Daemon status check failed due to invalid options",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+          } as const;
+
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                running: {
+                  description: "Local daemon is running and compatible",
+                  exitCode: 0,
+                  schema: daemonStatusOutputSchema,
+                },
+                notRunning: {
+                  description: "Local daemon is confirmed not running",
+                  exitCode: 0,
+                  schema: daemonStatusOutputSchema,
+                },
+              },
+            },
+            failures: failureDefinitions,
+            handler: async ({ dependencies, outcome }) => {
+              const res = await executeDaemonStatusCommand(dependencies);
+              if (res.kind === "failure") {
+                return mapDaemonCommandFailure(res, outcome);
+              }
+              return res.status.running
+                ? outcome.data.running(res.status)
+                : outcome.data.notRunning(res.status);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  running: formatDaemonStatusText,
+                  notRunning: formatDaemonStatusText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  unresponsive: formatFailureTextLine,
+                  addressInUse: formatFailureTextLine,
+                  nodeConflict: formatFailureTextLine,
+                  protocolIncompatible: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("daemonStart")({
+        kind: "command",
+        parent: "daemon",
+        name: "start",
+        description:
+          "Start the local node daemon or return the active compatible daemon identity.",
+        input: daemonStartInputSchema,
+        outputs: (mode) => {
+          const failureDefinitions = {
+            managedForbidden: {
+              description:
+                "Nested daemon start from a managed sub-agent is forbidden",
+              exitCode: 1,
+              schema: cliFailurePayloadSchema,
+            },
+            unresponsive: {
+              description:
+                "Daemon connection timed out or failed to become ready",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            addressInUse: {
+              description:
+                "Configured endpoint is occupied by another node or unrelated process",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            nodeConflict: {
+              description:
+                "State directory is managed on another endpoint or node identity conflicts",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            protocolIncompatible: {
+              description:
+                "Running daemon uses an incompatible local communication protocol",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            rejected: {
+              description: "Daemon start failed due to invalid options",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+          } as const;
+
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                running: {
+                  description: "Local daemon is running and ready for requests",
+                  exitCode: 0,
+                  schema: daemonStatusOutputSchema,
+                },
+              },
+            },
+            failures: failureDefinitions,
+            handler: async ({ dependencies, outcome }) => {
+              const res = await executeDaemonStartCommand(dependencies);
+              if (res.kind === "failure") {
+                return mapDaemonCommandFailure(res, outcome);
+              }
+              return outcome.data.running(res.status);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  running: formatDaemonStatusText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  unresponsive: formatFailureTextLine,
+                  addressInUse: formatFailureTextLine,
+                  nodeConflict: formatFailureTextLine,
+                  protocolIncompatible: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
               }),
             },
           };

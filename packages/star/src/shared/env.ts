@@ -57,6 +57,70 @@ export function isManagedCallerEnv(
   return isManagedSubagentEnv(env);
 }
 
+export type NormalizedHubUrlResult =
+  | { readonly ok: true; readonly url: string }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_HUB_URL";
+      readonly message: string;
+    };
+
+/**
+ * Canonicalizes and validates a Hub base URL (`http:` or `https:`, no userinfo,
+ * no query string or fragment, and no trailing slash).
+ */
+export function normalizeHubUrl(raw: string): NormalizedHubUrlResult {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_HUB_URL",
+      message:
+        "Invalid Hub URL: expected an http:// or https:// URL, received whitespace only.",
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      code: "INVALID_HUB_URL",
+      message: `Invalid Hub URL '${trimmed}': expected a valid http:// or https:// URL.`,
+    };
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.hostname.length === 0
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_HUB_URL",
+      message: `Invalid Hub URL '${trimmed}': only http:// and https:// URLs with a hostname are supported.`,
+    };
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return {
+      ok: false,
+      code: "INVALID_HUB_URL",
+      message: `Invalid Hub URL '${trimmed}': embedded credentials are not allowed.`,
+    };
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return {
+      ok: false,
+      code: "INVALID_HUB_URL",
+      message: `Invalid Hub URL '${trimmed}': query strings and fragments are not allowed.`,
+    };
+  }
+  const normalizedPathname =
+    parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/u, "");
+  return {
+    ok: true,
+    url: `${parsed.origin}${normalizedPathname}`,
+  };
+}
+
 export type ResolvedArchiveConfig =
   | { readonly ok: true; readonly archiveMode: "local_only" }
   | {
@@ -66,7 +130,7 @@ export type ResolvedArchiveConfig =
     }
   | {
       readonly ok: false;
-      readonly code: "INVALID_HUB_URL";
+      readonly code: "INVALID_HUB_URL" | "NODE_CONFIG_CORRUPT";
       readonly message: string;
     };
 
@@ -81,40 +145,20 @@ export function resolveArchiveConfig(
   if (raw === undefined || raw === "") {
     return { ok: true, archiveMode: "local_only" };
   }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
+  const normalized = normalizeHubUrl(raw);
+  if (!normalized.ok) {
     return {
       ok: false,
-      code: "INVALID_HUB_URL",
-      message:
-        "Invalid STAR_HUB_URL: expected an http:// or https:// URL, received whitespace only.",
+      code: normalized.code,
+      message: normalized.message.replace(
+        /^Invalid Hub URL/u,
+        "Invalid STAR_HUB_URL",
+      ),
     };
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return {
-      ok: false,
-      code: "INVALID_HUB_URL",
-      message: `Invalid STAR_HUB_URL '${trimmed}': expected a valid http:// or https:// URL.`,
-    };
-  }
-  if (
-    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
-    parsed.hostname.length === 0
-  ) {
-    return {
-      ok: false,
-      code: "INVALID_HUB_URL",
-      message: `Invalid STAR_HUB_URL '${trimmed}': only http:// and https:// URLs with a hostname are supported.`,
-    };
-  }
-  const normalizedPathname =
-    parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/u, "");
   return {
     ok: true,
     archiveMode: "hub",
-    archiveHubUrl: `${parsed.origin}${normalizedPathname}${parsed.search}`,
+    archiveHubUrl: normalized.url,
   };
 }

@@ -1,46 +1,49 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
 
-import type {
-  AgentSession,
-  CatalogModel,
-  CloseReceipt,
-  CloseRequest,
-  CreateSessionRequest,
-  CreateSessionResponse,
-  DaemonDiagnostics,
-  DoctorResponse,
-  ExecutionTarget,
-  GcRequest,
-  GcResponse,
-  HarnessHealth,
-  InterruptResponse,
-  InvokeRequest,
-  InvokeResponse,
-  MilestoneEvent,
-  ObservedTarget,
-  QuotaResponse,
-  QuotaSnapshot,
-  RawCatalog,
-  SendTurnRequest,
-  SendTurnResponse,
-  SessionDetailResponse,
-  SessionLedgerResponse,
-  SessionListQuery,
-  SessionListResponse,
-  SessionStatusResponse,
-  SessionTranscriptResponse,
-  TargetDivergence,
-  TranscriptAttachmentRef,
-  TranscriptRecord,
-  Turn,
-  TurnDetailResponse,
-  TurnStatusResponse,
-  WaitRequest,
-  WaitResponse,
+import {
+  isTerminalTurnStatus,
+  knownHarnessValues,
+  LOCAL_IPC_PROTOCOL_VERSION,
+  type AgentSession,
+  type CatalogModel,
+  type CloseReceipt,
+  type CloseRequest,
+  type CreateSessionRequest,
+  type CreateSessionResponse,
+  type DaemonDiagnostics,
+  type DaemonStatusResult,
+  type DoctorResponse,
+  type ExecutionTarget,
+  type GcRequest,
+  type GcResponse,
+  type HarnessHealth,
+  type InterruptResponse,
+  type InvokeRequest,
+  type InvokeResponse,
+  type MilestoneEvent,
+  type ObservedTarget,
+  type QuotaResponse,
+  type QuotaSnapshot,
+  type RawCatalog,
+  type SendTurnRequest,
+  type SendTurnResponse,
+  type SessionDetailResponse,
+  type SessionLedgerResponse,
+  type SessionListQuery,
+  type SessionListResponse,
+  type SessionStatusResponse,
+  type SessionTranscriptResponse,
+  type TargetDivergence,
+  type TranscriptAttachmentRef,
+  type TranscriptRecord,
+  type Turn,
+  type TurnDetailResponse,
+  type TurnStatusResponse,
+  type WaitRequest,
+  type WaitResponse,
 } from "@star/protocol";
-import { isTerminalTurnStatus, knownHarnessValues } from "@star/protocol";
 
 import {
   createAgyAdapter,
@@ -59,7 +62,15 @@ import {
   resolveArchiveConfig,
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
-import { resolveStarPaths } from "../shared/paths.ts";
+import {
+  readNodeConfig,
+  summarizeDaemonConfig,
+} from "../shared/node-config.ts";
+import {
+  resolveCanonicalPathWithoutCreate,
+  resolveStarPaths,
+  sha256Hex,
+} from "../shared/paths.ts";
 import {
   isDiskFullError,
   isWorkerProcessOrGroupAlive,
@@ -281,7 +292,18 @@ function formatTargetDivergenceSummary(divergence: TargetDivergence): string {
 export class DaemonCoordinator {
   readonly #storage: StarStorage;
   readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
+  readonly #daemonInstanceId: string;
+  readonly #stateDir: string;
+  readonly #stateDirRealpath: string;
+  readonly #stateDirRealpathHash: string;
   readonly #worktreesDir: string;
+  readonly #ipcEndpoint: string;
+  readonly #ownerSocketPath: string;
+  readonly #configState: "ok" | "corrupt";
+  readonly #configError: string | undefined;
+  readonly #loadedConfigDigest: string | undefined;
+  readonly #persistedDefaultHubUrl: string | null;
+  readonly #persistedHubTokens: Readonly<Record<string, string>>;
   readonly #defaultIdleWorkerMaxAgeMs: number;
   readonly #pool: StdioWorkerPool;
   readonly #adapters = new Map<string, HarnessAdapter>();
@@ -324,13 +346,59 @@ export class DaemonCoordinator {
     readonly daemonEnv: Readonly<Record<string, string | undefined>>;
     readonly dbInitMs: number;
     readonly enableBackgroundTelemetry?: boolean | undefined;
+    readonly daemonInstanceId?: string | undefined;
+    readonly configState?: "ok" | "corrupt" | undefined;
+    readonly configError?: string | undefined;
+    readonly loadedConfigDigest?: string | undefined;
+    readonly persistedDefaultHubUrl?: string | null | undefined;
+    readonly persistedHubTokens?: Readonly<Record<string, string>> | undefined;
   }) {
     this.#storage = options.storage;
     this.#daemonEnv = options.daemonEnv;
-    this.#worktreesDir = resolveStarPaths(
-      options.daemonEnv,
-      homedir(),
-    ).worktreesDir;
+    this.#daemonInstanceId =
+      options.daemonInstanceId ?? `dmn_${randomBytes(8).toString("hex")}`;
+    const paths = resolveStarPaths(options.daemonEnv, homedir());
+    this.#stateDir = paths.stateDir;
+    this.#stateDirRealpath = resolveCanonicalPathWithoutCreate(
+      options.storage.stateDir,
+    );
+    this.#stateDirRealpathHash = sha256Hex(this.#stateDirRealpath);
+    this.#worktreesDir = paths.worktreesDir;
+    this.#ipcEndpoint = paths.ipcEndpoint;
+    this.#ownerSocketPath = paths.ownerSocketPath;
+
+    if (options.configState !== undefined) {
+      this.#configState = options.configState;
+      this.#configError = options.configError;
+      this.#loadedConfigDigest = options.loadedConfigDigest;
+      this.#persistedDefaultHubUrl = options.persistedDefaultHubUrl ?? null;
+      this.#persistedHubTokens = options.persistedHubTokens ?? {};
+    } else {
+      const diskConfig = readNodeConfig(this.#stateDirRealpath);
+      if (diskConfig.kind === "corrupt") {
+        this.#configState = "corrupt";
+        this.#configError = diskConfig.error;
+        this.#loadedConfigDigest = undefined;
+        this.#persistedDefaultHubUrl = null;
+        this.#persistedHubTokens = {};
+      } else if (diskConfig.kind === "ok") {
+        this.#configState = "ok";
+        this.#configError = undefined;
+        this.#loadedConfigDigest = diskConfig.digest;
+        this.#persistedDefaultHubUrl = diskConfig.config.defaultHubUrl;
+        const tokens: Record<string, string> = {};
+        for (const [url, cred] of Object.entries(diskConfig.config.hubs)) {
+          tokens[url] = cred.ingestToken;
+        }
+        this.#persistedHubTokens = tokens;
+      } else {
+        this.#configState = "ok";
+        this.#configError = undefined;
+        this.#loadedConfigDigest = undefined;
+        this.#persistedDefaultHubUrl = null;
+        this.#persistedHubTokens = {};
+      }
+    }
     const rawTtl = Number.parseInt(
       options.daemonEnv.STAR_IDLE_WORKER_TTL_MS ?? "",
       10,
@@ -406,7 +474,16 @@ export class DaemonCoordinator {
     this.#syncer = new OutboxSyncer({
       storage: this.#storage,
       getArchiveConfig: () => this.getArchiveConfig(),
-      getIngestToken: () => this.#daemonEnv.STAR_HUB_INGEST_TOKEN,
+      getIngestToken: () => {
+        const archive = this.getArchiveConfig();
+        if (archive.ok && archive.archiveMode === "hub") {
+          const persisted = this.#persistedHubTokens[archive.archiveHubUrl];
+          if (persisted !== undefined && persisted.length > 0) {
+            return persisted;
+          }
+        }
+        return this.#daemonEnv.STAR_HUB_INGEST_TOKEN;
+      },
       getTelemetrySnapshot: () => this.#collectCachedSyncTelemetry(),
       warmTelemetry: async () => {
         this.#ensurePeriodicQuotaRefreshTimer();
@@ -712,8 +789,120 @@ export class DaemonCoordinator {
     return this.#storage.nodeId;
   }
 
+  get daemonInstanceId(): string {
+    return this.#daemonInstanceId;
+  }
+
+  get stateDirRealpathHash(): string {
+    return this.#stateDirRealpathHash;
+  }
+
+  get configState(): "ok" | "corrupt" {
+    return this.#configState;
+  }
+
+  get isShuttingDown(): boolean {
+    return this.#shuttingDown;
+  }
+
+  markShuttingDown(): void {
+    this.#shuttingDown = true;
+  }
+
   getArchiveConfig(): ResolvedArchiveConfig {
+    if (this.#configState === "corrupt") {
+      return {
+        ok: false,
+        code: "NODE_CONFIG_CORRUPT",
+        message:
+          this.#configError ??
+          "Node configuration file is corrupt; repair it with `star setup`.",
+      };
+    }
+    if (this.#persistedDefaultHubUrl !== null) {
+      return {
+        ok: true,
+        archiveMode: "hub",
+        archiveHubUrl: this.#persistedDefaultHubUrl,
+      };
+    }
     return resolveArchiveConfig(this.#daemonEnv);
+  }
+
+  /**
+   * Passively returns daemon identity, effective configuration summary, and
+   * active/unknown runtime counts without probing harnesses or mutating state.
+   */
+  getDaemonStatus(): DaemonStatusResult {
+    const counts = this.#storage.getDaemonRuntimeCounts();
+    let managedWorkersCount = 0;
+    for (const adapter of this.#adapters.values()) {
+      const stats = adapter.getWorkerPoolStats?.();
+      if (stats !== undefined) {
+        managedWorkersCount += stats.managedProcesses.length;
+      }
+    }
+    const baseSummary = summarizeDaemonConfig({
+      stateDirRealpath: this.#stateDirRealpath,
+      env: this.#daemonEnv,
+      ...(this.#loadedConfigDigest !== undefined
+        ? { loadedDigest: this.#loadedConfigDigest }
+        : {}),
+    });
+    const effectiveArchive = this.getArchiveConfig();
+    const effectiveSource: "persisted" | "ephemeral_env" | "none" =
+      this.#persistedDefaultHubUrl !== null
+        ? "persisted"
+        : effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
+          ? "ephemeral_env"
+          : "none";
+
+    return {
+      status: "running",
+      running: true,
+      protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
+      pid: process.pid,
+      daemonInstanceId: this.#daemonInstanceId,
+      nodeId: this.#storage.nodeId,
+      shuttingDown: this.#shuttingDown,
+      stateDir: this.#stateDir,
+      stateDirRealpath: this.#stateDirRealpath,
+      stateDirRealpathHash: this.#stateDirRealpathHash,
+      worktreesDir: this.#worktreesDir,
+      ipcEndpoint: this.#ipcEndpoint,
+      ownerSocketPath: this.#ownerSocketPath,
+      config: {
+        ...baseSummary,
+        ...(this.#configState === "corrupt"
+          ? {
+              configState: "corrupt" as const,
+              ...(this.#configError !== undefined
+                ? { configError: this.#configError }
+                : {}),
+            }
+          : {}),
+        archiveMode:
+          effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
+            ? "hub"
+            : "local_only",
+        ...(effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
+          ? { archiveHubUrl: effectiveArchive.archiveHubUrl }
+          : {}),
+        ...(!effectiveArchive.ok
+          ? { archiveConfigError: effectiveArchive.message }
+          : {}),
+        effectiveSource,
+      },
+      runtime: {
+        startedAt: this.#startedAt,
+        openSessionsCount: counts.openSessionsCount,
+        activeTurnsCount: counts.activeTurnsCount,
+        unknownTurnsCount: counts.unknownTurnsCount,
+        activeLogSubscribers: this.activeLogSubscribersCount,
+        managedWorkersCount,
+        stopBlockers: [...counts.stopBlockers],
+      },
+    };
   }
 
   get activeLogSubscribersCount(): number {
