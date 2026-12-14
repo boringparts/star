@@ -357,7 +357,7 @@ void describe("IPC endpoint and SQLite storage", () => {
   });
 
   void it("migrates legacy v1 turns, tracks daemon ownership and start ticks, reconciles existing unknown turns, prevents PID reuse, and keeps re-verification idempotent", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "star-storage-t03-"));
+    const dir = mkdtempSync(path.join(tmpdir(), "star-storage-v1-"));
     const liveProcessesToCleanup: number[] = [];
 
     try {
@@ -374,7 +374,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.ok(legacyLive.pid !== undefined && legacyLive.pid > 0);
       liveProcessesToCleanup.push(legacyLive.pid);
 
-      // Build an exact v1 SQLite database WITHOUT Ticket 03 columns.
+      // Build an exact v1 SQLite database without turn ownership and recovery columns.
       const rawDb = new DatabaseSync(dbPath);
       rawDb.exec(`
         CREATE TABLE node_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -879,6 +879,261 @@ void describe("IPC endpoint and SQLite storage", () => {
       const afterConverged = storage3.reverifyTurn(twoStep.turn.turnId);
       assert.equal(afterConverged?.changed, false);
       assert.equal(afterConverged?.turn.status, "lost");
+
+      // Live worker process or live process group must block even an explicit recoveredOutcome from settling early.
+      const guardWorker = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 10000)"],
+        { detached: true, stdio: "ignore" },
+      );
+      assert.ok(guardWorker.pid !== undefined && guardWorker.pid > 0);
+      liveProcessesToCleanup.push(guardWorker.pid);
+
+      const guardSes = storage3.acceptInvoke({
+        requestHash: "hash-live-guard",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "live-guard",
+        archiveMode: "local_only",
+      });
+      assert.equal(guardSes.kind, "accepted");
+      if (guardSes.kind !== "accepted") return;
+
+      storage3.attachTurnWorkerProcess(
+        guardSes.turn.turnId,
+        guardWorker.pid,
+        guardWorker.pid,
+      );
+      const prematureOutcome = {
+        status: "completed" as const,
+        resultText: "Premature recovered result",
+        nativeContextRecoverable: true,
+        hasTranscriptGap: true,
+      };
+      const startupBlocked = storage3.reconcileStartupTurn(
+        guardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(startupBlocked?.changed, true);
+      assert.equal(startupBlocked?.turn.status, "unknown");
+      assert.match(
+        storage3.getTurnOwnership(guardSes.turn.turnId)?.unknownDetail ?? "",
+        /still running/iu,
+      );
+
+      const runtimeBlocked = storage3.reverifyTurn(
+        guardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(runtimeBlocked?.changed, false);
+      assert.equal(runtimeBlocked?.turn.status, "unknown");
+
+      // Also verify live process group (`worker_group_alive`) blocks recoveredOutcome even after leader PID exits.
+      const guardGroupLeader = spawn(
+        process.execPath,
+        [
+          "-e",
+          `const { spawn } = require("node:child_process");
+           const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });
+           process.stdout.write(String(c.pid) + "\\n");
+           process.exit(0);`,
+        ],
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      assert.ok(guardGroupLeader.pid !== undefined && guardGroupLeader.pid > 0);
+      liveProcessesToCleanup.push(guardGroupLeader.pid);
+      let guardGrandchildPid = 0;
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        guardGroupLeader.stdout.setEncoding("utf8");
+        guardGroupLeader.stdout.on("data", (chunk: string) => {
+          out += chunk;
+          const parsed = Number.parseInt(out.trim(), 10);
+          if (Number.isInteger(parsed) && parsed > 0) {
+            guardGrandchildPid = parsed;
+            resolve();
+          }
+        });
+        guardGroupLeader.once("error", reject);
+      });
+      await waitPidGone(guardGroupLeader.pid);
+
+      const groupGuardSes = storage3.acceptInvoke({
+        requestHash: "hash-group-guard",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "group-guard",
+        archiveMode: "local_only",
+      });
+      assert.equal(groupGuardSes.kind, "accepted");
+      if (groupGuardSes.kind !== "accepted") return;
+      storage3.attachTurnWorkerProcess(
+        groupGuardSes.turn.turnId,
+        guardGroupLeader.pid,
+        guardGroupLeader.pid,
+        { startTicks: 1 },
+      );
+
+      const groupBlocked = storage3.reconcileStartupTurn(
+        groupGuardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(groupBlocked?.changed, true);
+      assert.equal(groupBlocked?.turn.status, "unknown");
+      assert.match(
+        storage3.getTurnOwnership(groupGuardSes.turn.turnId)?.unknownDetail ??
+          "",
+        /process group/iu,
+      );
+
+      // Once grandchild exits, reverifyTurn accepts recoveredOutcome.
+      killGroupBestEffort(guardGroupLeader.pid);
+      await waitPidGone(guardGrandchildPid);
+      const groupSettledRecovered = storage3.reverifyTurn(
+        groupGuardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(groupSettledRecovered?.changed, true);
+      assert.equal(groupSettledRecovered?.turn.status, "completed");
+
+      // Once main worker exits, reverifyTurn accepts recoveredOutcome too.
+      killGroupBestEffort(guardWorker.pid);
+      await waitPidGone(guardWorker.pid);
+      const workerSettledRecovered = storage3.reverifyTurn(
+        guardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(workerSettledRecovered?.changed, true);
+      assert.equal(workerSettledRecovered?.turn.status, "completed");
+
+      // Direct startup settlement from running -> completed with hasTranscriptGap: true must emit a symmetric gap entry,
+      // and a prior commentary assistant_message (role: "final") must NOT suppress recording a distinct final answer.
+      const gapAndMsgSes = storage3.acceptInvoke({
+        requestHash: "hash-gap-and-msg",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "commentary-then-recover",
+        archiveMode: "local_only",
+      });
+      assert.equal(gapAndMsgSes.kind, "accepted");
+      if (gapAndMsgSes.kind !== "accepted") return;
+
+      storage3.attachTurnWorkerProcess(
+        gapAndMsgSes.turn.turnId,
+        deadRun.pid,
+        deadRun.pid,
+      );
+      storage3.appendTranscriptEntry({
+        sessionId: gapAndMsgSes.session.sessionId,
+        turnId: gapAndMsgSes.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: "Checking repo state before crash...",
+        completeness: "complete",
+      });
+
+      const directRecovered = storage3.reconcileStartupTurn(
+        gapAndMsgSes.turn.turnId,
+        {
+          status: "completed",
+          resultText: "Recovered final answer after commentary",
+          nativeContextRecoverable: true,
+          hasTranscriptGap: true,
+        },
+      );
+      assert.equal(directRecovered?.changed, true);
+      assert.equal(directRecovered?.turn.status, "completed");
+      assert.equal(directRecovered?.turn.hasTranscriptGap, true);
+
+      const gapAndMsgDetail = storage3.getSessionDetail(
+        gapAndMsgSes.session.sessionId,
+      );
+      assert.equal(gapAndMsgDetail?.transcriptGapsCount, 1);
+      assert.equal(
+        gapAndMsgDetail?.transcriptEntries.filter((e) => e.kind === "gap")
+          .length,
+        1,
+      );
+      const assistantTexts = (gapAndMsgDetail?.transcriptEntries ?? [])
+        .filter((e) => e.kind === "assistant_message")
+        .map((e) => storage3.getTranscriptRecord(e.entryId)?.contentText);
+      assert.deepStrictEqual(assistantTexts, [
+        "Checking repo state before crash...",
+        "Recovered final answer after commentary",
+      ]);
+
+      // Conversely, when the exact same final answer blob was already recorded, recovery must NOT duplicate it.
+      const dedupeSes = storage3.acceptInvoke({
+        requestHash: "hash-dedupe-same-final",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "dedupe-same-final",
+        archiveMode: "local_only",
+      });
+      assert.equal(dedupeSes.kind, "accepted");
+      if (dedupeSes.kind !== "accepted") return;
+
+      storage3.attachTurnWorkerProcess(
+        dedupeSes.turn.turnId,
+        deadRun.pid,
+        deadRun.pid,
+      );
+      storage3.appendTranscriptEntry({
+        sessionId: dedupeSes.session.sessionId,
+        turnId: dedupeSes.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: "Exact final answer already streamed",
+        completeness: "complete",
+      });
+      storage3.reconcileStartupTurn(dedupeSes.turn.turnId, {
+        status: "completed",
+        resultText: "Exact final answer already streamed",
+        nativeContextRecoverable: true,
+        hasTranscriptGap: true,
+      });
+      const dedupeDetail = storage3.getSessionDetail(
+        dedupeSes.session.sessionId,
+      );
+      assert.equal(dedupeDetail?.transcriptGapsCount, 1);
+      assert.equal(
+        dedupeDetail?.transcriptEntries.filter(
+          (e) => e.kind === "assistant_message",
+        ).length,
+        1,
+      );
 
       storage3.close();
     } finally {

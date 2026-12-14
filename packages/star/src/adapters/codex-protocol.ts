@@ -919,13 +919,14 @@ export const codexThreadReadResultSchema = z.looseObject({
     id: z.string().min(1),
     cliVersion: z.string().optional(),
     modelProvider: z.string().optional(),
-    model: z.string().optional(),
+    model: z.string().nullable().optional(),
     reasoningEffort: z.string().nullable().optional(),
     turns: z
       .array(
         z.looseObject({
           id: z.string().min(1),
           status: z.string(),
+          completedAt: z.number().nullable().optional(),
           error: z.unknown().nullable().optional(),
           items: z.array(z.looseObject({ type: z.string() })).default([]),
         }),
@@ -952,8 +953,9 @@ function extractUserMessageItemText(item: Record<string, unknown>): string {
 /**
  * Maps a Codex `thread/read` (`includeTurns: true`) payload to a reliable
  * terminal `HarnessTurnOutcome` when the matched turn has settled on disk.
- * Returns `undefined` when the turn is still `inProgress` or cannot be
- * uniquely identified.
+ * Returns `undefined` when the turn is still `inProgress`, lacks a non-null
+ * `completedAt` timestamp (Codex synthesizes `status: "interrupted"` with
+ * `completedAt: null` for unclosed rollouts), or cannot be uniquely identified.
  */
 export function extractCodexTurnRecoveryOutcome(
   rawReadResult: unknown,
@@ -1000,7 +1002,12 @@ export function extractCodexTurnRecoveryOutcome(
     matchedTurn = candidate;
   }
 
-  if (matchedTurn === undefined || matchedTurn.status === "inProgress") {
+  if (
+    matchedTurn === undefined ||
+    matchedTurn.status === "inProgress" ||
+    matchedTurn.completedAt === null ||
+    matchedTurn.completedAt === undefined
+  ) {
     return undefined;
   }
 

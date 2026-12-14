@@ -805,7 +805,7 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
     });
   });
 
-  void it("recovers completed, interrupted, and failed turn outcomes via thread/read without turning inProgress or missing threads into stopped", async () => {
+  void it("recovers completed, interrupted, and failed turn outcomes via thread/read only when completedAt is non-null", async () => {
     await withPackageTempDir("codex-recover-outcome-", async (dir) => {
       const binDir = path.join(dir, "bin");
       const codexHome = path.join(dir, "codex-home");
@@ -825,11 +825,35 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
               {
                 id: "trn_ip",
                 status: "inProgress",
+                completedAt: null,
+                durationMs: null,
                 items: [
                   {
                     id: "u1",
                     type: "userMessage",
                     content: [{ type: "text", text: "still running" }],
+                  },
+                ],
+              },
+            ],
+          },
+          thr_unclosed_rollout: {
+            id: "thr_unclosed_rollout",
+            cliVersion: "0.177.0",
+            cwd: dir,
+            modelProvider: "mock",
+            turns: [
+              {
+                id: "trn_unclosed",
+                status: "interrupted",
+                completedAt: null,
+                durationMs: null,
+                error: null,
+                items: [
+                  {
+                    id: "u1",
+                    type: "userMessage",
+                    content: [{ type: "text", text: "crashed mid-turn" }],
                   },
                 ],
               },
@@ -844,6 +868,8 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
               {
                 id: "trn_done",
                 status: "completed",
+                completedAt: 1_797_218_055,
+                durationMs: 43,
                 items: [
                   {
                     id: "u1",
@@ -875,6 +901,8 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
               {
                 id: "trn_int",
                 status: "interrupted",
+                completedAt: 1_797_218_056,
+                durationMs: 9,
                 items: [
                   {
                     id: "u1",
@@ -894,6 +922,8 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
               {
                 id: "trn_fail",
                 status: "failed",
+                completedAt: 1_797_218_057,
+                durationMs: 40,
                 error: {
                   message: "Upstream rate limit hit",
                   codexErrorInfo: "usageLimitExceeded",
@@ -973,6 +1003,17 @@ rl.on("line", (line) => {
           cwd: dir,
         });
         assert.equal(inProgress, undefined);
+
+        const unclosedRollout = await adapter.recoverTurnOutcome({
+          sessionId: "ses_1b",
+          turnId: "trn_1b",
+          turnSeq: 1,
+          nativeSessionId: "thr_unclosed_rollout",
+          nativeTurnId: "trn_unclosed",
+          promptText: "crashed mid-turn",
+          cwd: dir,
+        });
+        assert.equal(unclosedRollout, undefined);
 
         const missingThread = await adapter.recoverTurnOutcome({
           sessionId: "ses_2",

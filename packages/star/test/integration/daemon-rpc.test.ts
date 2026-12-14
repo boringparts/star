@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -1331,10 +1332,12 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         }
       });
 
-      // Scenario B: Codex worker survives crash, finishes rollout & exits -> startup/runtime recovery settles as `completed` (not `lost`)!
+      // Scenario B: Codex worker survives crash -> stays unknown without calling thread/read while alive,
+      // finishes rollout & exits -> runtime recovery settles as `completed`, and SIGKILLed rollout (completedAt: null) converges to `lost`!
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         const codexGate = path.join(envCtx.rootDir, "codex-finish.gate");
         const codexStarted = path.join(envCtx.rootDir, "codex.started");
+        const threadReadLog = path.join(envCtx.rootDir, "thread-read.log");
         const rolloutsDir = path.join(envCtx.rootDir, "codex-rollouts");
         mkdirSync(rolloutsDir, { recursive: true });
         const mockCodexBin = path.join(envCtx.binDir, "codex");
@@ -1342,10 +1345,11 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         writeFileSync(
           mockCodexBin,
           `#!${process.execPath} --disable-warning=ExperimentalWarning
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 const rolloutsDir = ${JSON.stringify(rolloutsDir)};
+const threadReadLog = ${JSON.stringify(threadReadLog)};
 mkdirSync(rolloutsDir, { recursive: true });
 let thrSeq = 0;
 let trnSeq = 0;
@@ -1418,6 +1422,7 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "thread/read") {
+    appendFileSync(threadReadLog, msg.params.threadId + "\\n", "utf8");
     const thread = loadThread(msg.params.threadId);
     if (!thread) {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "not found" } }) + "\\n");
@@ -1431,23 +1436,35 @@ rl.on("line", (line) => {
     trnSeq += 1;
     const tid = msg.params.threadId;
     const turnId = "trn_surv_" + String(process.pid) + "_" + String(trnSeq);
+    const promptText = msg.params.input?.[0]?.text ?? "";
     const thread = loadThread(tid);
     thread.turns.push({
       id: turnId,
-      status: "inProgress",
-      items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: msg.params.input?.[0]?.text ?? "" }] }],
+      // Real codex 0.177.0 reconstructs unfinished rollouts as interrupted with completedAt: null.
+      status: promptText === "sigkill-unclosed-rollout" ? "interrupted" : "inProgress",
+      completedAt: null,
+      durationMs: null,
+      items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: promptText }] }],
     });
     saveThread(tid, thread);
     reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
     notify("turn/started", { threadId: tid, turn: { id: turnId, items: [], status: "inProgress" } });
     void (async () => {
       writeFileSync(${JSON.stringify(codexStarted)}, String(process.pid), "utf8");
+      if (promptText === "sigkill-unclosed-rollout") {
+        // Stay alive until externally SIGKILLed without ever writing completedAt.
+        return;
+      }
+      // Simulate real background execution that already wrote completed status while a worker/tool still holds execution open,
+      // OR wait for gate before exiting cleanly.
       while (!existsSync(${JSON.stringify(codexGate)})) {
         await new Promise((r) => setTimeout(r, 15));
       }
       const updated = loadThread(tid);
       const tObj = updated.turns.find((x) => x.id === turnId);
       tObj.status = "completed";
+      tObj.completedAt = Math.floor(Date.now() / 1000);
+      tObj.durationMs = 25;
       tObj.items.push({ id: "a1", type: "agentMessage", phase: "final_answer", text: "CODEX_RECOVERED_AFTER_CRASH" });
       saveThread(tid, updated);
       if (keepAliveTimer) clearInterval(keepAliveTimer);
@@ -1496,6 +1513,11 @@ rl.on("line", (line) => {
           }
           const detail1 = await detail1Res.json();
           assert.equal(detail1.turn.status, "unknown");
+          assert.equal(
+            existsSync(threadReadLog),
+            false,
+            "Must NOT spawn temporary codex app-server for thread/read while worker is still alive",
+          );
 
           // Let Codex worker finish rollout and exit on its own.
           writeFileSync(codexGate, "go\n", "utf8");
@@ -1514,6 +1536,7 @@ rl.on("line", (line) => {
           assert.equal(detail2.turn.resultText, "CODEX_RECOVERED_AFTER_CRASH");
           assert.equal(detail2.session.summaryStatus, "idle");
           assert.equal(detail2.session.nativeContextRecoverable, true);
+          assert.equal(existsSync(threadReadLog), true);
 
           await client2.v1.sessions[":sessionId"].close.$post({
             param: { sessionId: accepted.session.sessionId },
@@ -1523,6 +1546,67 @@ rl.on("line", (line) => {
           killProcessOrGroup(codexPid);
           await waitForPidExit(codexPid, 2000);
         }
+
+        // Scenario C: Codex worker crashes via SIGKILL leaving `{ status: "interrupted", completedAt: null }` on disk ->
+        // startup/runtime recovery MUST converge to `lost` (not `interrupted`)!
+        rmSync(codexStarted, { force: true });
+        rmSync(threadReadLog, { force: true });
+        const clientSigkill1 = await envCtx.getDaemonClient();
+        const invKillRes = await clientSigkill1.v1.sessions.invoke.$post({
+          json: {
+            harness: "codex",
+            model: "mock-codex",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "sigkill-unclosed-rollout",
+          },
+        });
+        assert.equal(invKillRes.status, 201);
+        const acceptedKill = await invKillRes.json();
+
+        while (!existsSync(codexStarted)) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const killCodexPid = Number.parseInt(
+          readFileSync(codexStarted, "utf8").trim(),
+          10,
+        );
+        assert.ok(isPidAlive(killCodexPid));
+
+        await envCtx.killDaemonForcefully();
+        // While codex is STILL alive with status="interrupted", completedAt: null -> daemon2 keeps unknown & skips thread/read!
+        const clientSigkill2 = await envCtx.getDaemonClient();
+        const whileAliveRes = await clientSigkill2.v1.turns[":turnId"].$get({
+          param: { turnId: acceptedKill.turn.turnId },
+        });
+        assert.equal(whileAliveRes.status, 200);
+        if (whileAliveRes.status !== 200) {
+          throw new Error("Expected 200 from whileAliveRes");
+        }
+        assert.equal((await whileAliveRes.json()).turn.status, "unknown");
+        assert.equal(existsSync(threadReadLog), false);
+
+        // Now SIGKILL codex mid-turn -> next status check reads thread/read (completedAt: null -> undefined) and converges to `lost`!
+        killProcessOrGroup(killCodexPid);
+        await waitForPidExit(killCodexPid, 5000);
+
+        const afterKillRes = await clientSigkill2.v1.turns[":turnId"].$get({
+          param: { turnId: acceptedKill.turn.turnId },
+        });
+        assert.equal(afterKillRes.status, 200);
+        if (afterKillRes.status !== 200) {
+          throw new Error("Expected 200 from afterKillRes");
+        }
+        const afterKillDetail = await afterKillRes.json();
+        assert.equal(afterKillDetail.turn.status, "lost");
+        assert.equal(afterKillDetail.turn.error?.code, "process_crashed");
+        assert.equal(afterKillDetail.session.summaryStatus, "lost");
+        assert.equal(existsSync(threadReadLog), true);
+
+        await clientSigkill2.v1.sessions[":sessionId"].close.$post({
+          param: { sessionId: acceptedKill.session.sessionId },
+          json: {},
+        });
       });
     },
   );

@@ -302,6 +302,20 @@ export function inspectWorkerProcessExecution(
   };
 }
 
+/**
+ * Returns true when a liveness assessment confirms that the original worker
+ * process or an associated process in its process group is still running.
+ */
+export function isLiveManagedWorkerAssessment(
+  assessment: WorkerLivenessAssessment,
+): boolean {
+  return (
+    assessment.state === "uncertain" &&
+    (assessment.reason === "worker_process_alive" ||
+      assessment.reason === "worker_group_alive")
+  );
+}
+
 export function isWorkerProcessOrGroupAlive(
   pid: number | undefined,
   pgid: number | undefined,

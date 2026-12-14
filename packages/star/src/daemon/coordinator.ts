@@ -63,6 +63,7 @@ import { readLinuxProcessStartTicks } from "../storage/process-liveness.ts";
 import {
   inspectWorkerProcessExecution,
   isDiskFullError,
+  isLiveManagedWorkerAssessment,
   type SettleTurnInput,
   StarStorage,
   type TurnOwnershipInfo,
@@ -1054,7 +1055,15 @@ export class DaemonCoordinator {
         if (mode === "runtime" && latest.status !== "unknown") {
           return undefined;
         }
-        const recoveredOutcome = await this.#recoverTurnOutcomeSafely(latest);
+        const assessment = inspectWorkerProcessExecution({
+          pid: latest.workerPid,
+          pgid: latest.workerPgid,
+          startTicks: latest.workerStartTicks,
+          startedAt: latest.workerStartedAt,
+        });
+        const recoveredOutcome = isLiveManagedWorkerAssessment(assessment)
+          ? undefined
+          : await this.#recoverTurnOutcomeSafely(latest);
         const result =
           mode === "startup"
             ? this.#storage.reconcileStartupTurn(
@@ -1076,8 +1085,8 @@ export class DaemonCoordinator {
 
   /**
    * Reconciles legacy `running`, `stopping`, and pre-existing `unknown` turns
-   * at daemon startup by checking harness recovery first and process liveness
-   * second.
+   * at daemon startup by checking worker process/group liveness first and
+   * attempting harness recovery only when no live managed process is observed.
    */
   async reconcileTurnsOnStartup(): Promise<readonly Turn[]> {
     const pending = this.#storage.listTurnsPendingStartupReconciliation();

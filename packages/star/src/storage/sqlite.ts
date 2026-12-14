@@ -69,11 +69,16 @@ import { z } from "zod";
 
 import {
   inspectWorkerProcessExecution,
+  isLiveManagedWorkerAssessment,
   isWorkerProcessOrGroupAlive,
   readLinuxProcessStartTicks,
 } from "./process-liveness.ts";
 
-export { inspectWorkerProcessExecution, isWorkerProcessOrGroupAlive };
+export {
+  inspectWorkerProcessExecution,
+  isLiveManagedWorkerAssessment,
+  isWorkerProcessOrGroupAlive,
+};
 export type {
   WorkerLivenessAssessment,
   WorkerProcessEvidence,
@@ -3825,20 +3830,78 @@ export class StarStorage {
       ...outcome,
       turnId,
     });
-    if (
-      settled.changed &&
-      outcome.resultText !== undefined &&
-      outcome.resultText.length > 0
-    ) {
-      this.#recordRecoveredAssistantMessageIfMissing(
-        settled.session.sessionId,
-        turnId,
-        settled.turn.requestedTarget.harness,
-        settled.turn.observedTarget?.harnessVersion,
-        outcome.resultText,
-      );
+    if (settled.changed) {
+      const effectiveHasGap =
+        settled.turn.hasTranscriptGap || outcome.hasTranscriptGap === true;
+      if (effectiveHasGap && !this.#deferredGapTurnIds.has(turnId)) {
+        this.#recordRecoveredGapIfMissing(
+          settled.session.sessionId,
+          turnId,
+          settled.turn.endedAt ?? nowIso(),
+        );
+      }
+      if (outcome.resultText !== undefined && outcome.resultText.length > 0) {
+        this.#recordRecoveredAssistantMessageIfMissing(
+          settled.session.sessionId,
+          turnId,
+          settled.turn.requestedTarget.harness,
+          settled.turn.observedTarget?.harnessVersion,
+          outcome.resultText,
+        );
+      }
     }
     return settled;
+  }
+
+  #recordRecoveredGapIfMissing(
+    sessionId: string,
+    turnId: string,
+    observedAt: string,
+  ): void {
+    const summary =
+      "Turn settled from harness recovery after daemon interruption; intermediate transcript entries may be missing.";
+    try {
+      const capacityBlocked = this.#inImmediateTransaction(() => {
+        if (this.#hasGapEntryForTurnInTx(turnId)) {
+          return false;
+        }
+        if (this.#checkAvailableDiskBytes(0).capacityBlocked) {
+          return true;
+        }
+        this.#insertTranscriptEntryRowInTx({
+          sessionId,
+          turnId,
+          observedAt,
+          source: "star",
+          kind: "gap",
+          role: "gap",
+          byteLength: 0,
+          completeness: "missing_gap",
+          summary,
+        });
+        return false;
+      });
+      if (capacityBlocked) {
+        this.#pendingDeferredGaps.push({
+          sessionId,
+          turnId,
+          observedAt,
+          summary,
+        });
+        this.#deferredGapTurnIds.add(turnId);
+      }
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+      this.#pendingDeferredGaps.push({
+        sessionId,
+        turnId,
+        observedAt,
+        summary,
+      });
+      this.#deferredGapTurnIds.add(turnId);
+    }
   }
 
   #recordRecoveredAssistantMessageIfMissing(
@@ -3850,17 +3913,18 @@ export class StarStorage {
   ): void {
     try {
       this.#inImmediateTransaction(() => {
-        const existingFinal = this.#db
+        const buf = Buffer.from(resultText, "utf8");
+        const expectedBlobHash = sha256Buffer(buf);
+        const existingMatch = this.#db
           .prepare(
             `SELECT 1 FROM transcript_entries
-             WHERE session_id = ? AND turn_id = ? AND kind = 'assistant_message' AND role IN ('final', 'standalone')
+             WHERE session_id = ? AND turn_id = ? AND kind = 'assistant_message' AND role IN ('final', 'standalone') AND blob_hash = ?
              LIMIT 1`,
           )
-          .get(sessionId, turnId);
-        if (existingFinal !== undefined) {
+          .get(sessionId, turnId, expectedBlobHash);
+        if (existingMatch !== undefined) {
           return;
         }
-        const buf = Buffer.from(resultText, "utf8");
         if (this.#checkAvailableDiskBytes(buf.byteLength).capacityBlocked) {
           return;
         }
@@ -3887,109 +3951,96 @@ export class StarStorage {
     }
   }
 
+  #reconcileTurnWithOptionalOutcome(
+    turnId: string,
+    recoveredOutcome: Omit<SettleTurnInput, "turnId"> | undefined,
+    options: { readonly allowInflightToUnknown: boolean },
+  ): ReverifyTurnResult | undefined {
+    const existingRaw = this.#db
+      .prepare("SELECT * FROM turns WHERE turn_id = ?")
+      .get(turnId);
+    if (existingRaw === undefined) {
+      return undefined;
+    }
+    const existingRow = asPlainRow(existingRaw);
+    const existingStatus = parseTurnStatus(reqStr(existingRow, "status"));
+    if (
+      isTerminalTurnStatus(existingStatus) ||
+      (!options.allowInflightToUnknown && existingStatus !== "unknown")
+    ) {
+      const sessionRow = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(reqStr(existingRow, "session_id")),
+      );
+      return {
+        turn: this.#projectTurn(existingRow),
+        session: this.#projectSession(sessionRow),
+        changed: false,
+      };
+    }
+
+    const assessment = inspectWorkerProcessExecution({
+      pid: optNum(existingRow, "worker_pid"),
+      pgid: optNum(existingRow, "worker_pgid"),
+      startTicks: optNum(existingRow, "worker_start_ticks"),
+      startedAt: optStr(existingRow, "worker_started_at"),
+    });
+    if (
+      recoveredOutcome !== undefined &&
+      !isLiveManagedWorkerAssessment(assessment)
+    ) {
+      return this.#settleWithRecoveredOutcome(turnId, {
+        ...recoveredOutcome,
+        turnId,
+        hasTranscriptGap:
+          recoveredOutcome.hasTranscriptGap === true ||
+          reqBool(existingRow, "has_transcript_gap"),
+      });
+    }
+
+    return this.#inImmediateTransaction(() => {
+      const raw = this.#db
+        .prepare("SELECT * FROM turns WHERE turn_id = ?")
+        .get(turnId);
+      if (raw === undefined) {
+        return undefined;
+      }
+      return this.#reconcileTurnByProcessInTx(
+        asPlainRow(raw),
+        nowIso(),
+        options,
+      );
+    });
+  }
+
   /**
-   * Re-verifies a single `unknown` turn against either a reliably recovered
-   * harness outcome or live worker process/group evidence. Never regresses
+   * Re-verifies a single `unknown` turn by checking worker process/group
+   * liveness first and only adopting a reliably recovered harness outcome when
+   * no managed worker process or process group is still alive. Never regresses
    * terminal states and writes zero duplicate gaps or milestones when unchanged.
    */
   reverifyTurn(
     turnId: string,
     recoveredOutcome?: Omit<SettleTurnInput, "turnId">,
   ): ReverifyTurnResult | undefined {
-    const existingRaw = this.#db
-      .prepare("SELECT * FROM turns WHERE turn_id = ?")
-      .get(turnId);
-    if (existingRaw === undefined) {
-      return undefined;
-    }
-    const existingRow = asPlainRow(existingRaw);
-    const existingStatus = parseTurnStatus(reqStr(existingRow, "status"));
-    if (isTerminalTurnStatus(existingStatus)) {
-      const sessionRow = asPlainRow(
-        this.#db
-          .prepare("SELECT * FROM sessions WHERE session_id = ?")
-          .get(reqStr(existingRow, "session_id")),
-      );
-      return {
-        turn: this.#projectTurn(existingRow),
-        session: this.#projectSession(sessionRow),
-        changed: false,
-      };
-    }
-
-    if (recoveredOutcome !== undefined) {
-      return this.#settleWithRecoveredOutcome(turnId, {
-        ...recoveredOutcome,
-        turnId,
-        hasTranscriptGap:
-          recoveredOutcome.hasTranscriptGap === true ||
-          reqBool(existingRow, "has_transcript_gap"),
-      });
-    }
-
-    return this.#inImmediateTransaction(() => {
-      const raw = this.#db
-        .prepare("SELECT * FROM turns WHERE turn_id = ?")
-        .get(turnId);
-      if (raw === undefined) {
-        return undefined;
-      }
-      return this.#reconcileTurnByProcessInTx(asPlainRow(raw), nowIso(), {
-        allowInflightToUnknown: false,
-      });
+    return this.#reconcileTurnWithOptionalOutcome(turnId, recoveredOutcome, {
+      allowInflightToUnknown: false,
     });
   }
 
   /**
    * Reconciles a single turn at daemon startup (`running`, `stopping`, or
-   * pre-existing `unknown`), applying a reliably recovered harness outcome when
-   * available or otherwise checking worker process/group liveness.
+   * pre-existing `unknown`) by checking worker process/group liveness first,
+   * then adopting a reliably recovered harness outcome only when no managed
+   * worker process or process group is confirmed alive.
    */
   reconcileStartupTurn(
     turnId: string,
     recoveredOutcome?: Omit<SettleTurnInput, "turnId">,
   ): ReverifyTurnResult | undefined {
-    const existingRaw = this.#db
-      .prepare("SELECT * FROM turns WHERE turn_id = ?")
-      .get(turnId);
-    if (existingRaw === undefined) {
-      return undefined;
-    }
-    const existingRow = asPlainRow(existingRaw);
-    const existingStatus = parseTurnStatus(reqStr(existingRow, "status"));
-    if (isTerminalTurnStatus(existingStatus)) {
-      const sessionRow = asPlainRow(
-        this.#db
-          .prepare("SELECT * FROM sessions WHERE session_id = ?")
-          .get(reqStr(existingRow, "session_id")),
-      );
-      return {
-        turn: this.#projectTurn(existingRow),
-        session: this.#projectSession(sessionRow),
-        changed: false,
-      };
-    }
-
-    if (recoveredOutcome !== undefined) {
-      return this.#settleWithRecoveredOutcome(turnId, {
-        ...recoveredOutcome,
-        turnId,
-        hasTranscriptGap:
-          recoveredOutcome.hasTranscriptGap === true ||
-          reqBool(existingRow, "has_transcript_gap"),
-      });
-    }
-
-    return this.#inImmediateTransaction(() => {
-      const raw = this.#db
-        .prepare("SELECT * FROM turns WHERE turn_id = ?")
-        .get(turnId);
-      if (raw === undefined) {
-        return undefined;
-      }
-      return this.#reconcileTurnByProcessInTx(asPlainRow(raw), nowIso(), {
-        allowInflightToUnknown: true,
-      });
+    return this.#reconcileTurnWithOptionalOutcome(turnId, recoveredOutcome, {
+      allowInflightToUnknown: true,
     });
   }
 
