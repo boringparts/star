@@ -21,6 +21,7 @@
     "release:publish-npm": "node --conditions=source scripts/release/publish-npm.ts",
     "release:publish-ghcr": "node --conditions=source scripts/release/publish-ghcr.ts",
     "release:verify-public": "node --conditions=source scripts/release/verify-public.ts",
+    "release:github-release": "node --conditions=source scripts/release/create-product-release.ts",
     "test:release": "node --conditions=source --test --test-timeout=180000 --test-reporter=spec 'test/release/**/*.test.ts'"
   },
   "devDependencies": {
