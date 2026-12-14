@@ -11,6 +11,7 @@ import {
 } from "@boringparts/cli-contract";
 import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
 import {
+  detectCliOutputModeFromArgv,
   formatManagedSubagentCliFailure,
   isManagedSubagentEnv,
   type AgentSession,
@@ -84,6 +85,8 @@ import {
   waitOutputSchema,
 } from "./cli/schemas.ts";
 import { toSafeTextLines, toSingleSafeLine } from "./cli/text-helpers.ts";
+import { isStarClientError } from "./client/index.ts";
+import { DaemonRpcError } from "./rpc/ensure-daemon.ts";
 
 function formatObservedTargetLabel(observed: ObservedTarget): string {
   const parts: string[] = [];
@@ -209,26 +212,34 @@ function formatSessionArchiveSyncSummary(
   return `confirmed (session-wide${nodeContact !== undefined ? `, nodeLastContactAt=${nodeContact}` : ""})`;
 }
 
+function formatFailureTextString(payload: {
+  readonly code: string;
+  readonly message: string;
+  readonly recommendedAction?: string | undefined;
+}): string {
+  const actionSuffix =
+    payload.recommendedAction !== undefined
+      ? ` Next: ${payload.recommendedAction}`
+      : "";
+  return toSingleSafeLine(
+    `[${payload.code}] ${payload.message}${actionSuffix}`,
+    "Request failed.",
+  );
+}
+
 function formatFailureTextLine(payload: {
   readonly code: string;
   readonly message: string;
   readonly recommendedAction?: string | undefined;
 }) {
-  const actionSuffix =
-    payload.recommendedAction !== undefined
-      ? ` Next: ${payload.recommendedAction}`
-      : "";
-  return text.line(
-    toSingleSafeLine(
-      `[${payload.code}] ${payload.message}${actionSuffix}`,
-      "Request failed.",
-    ),
-  );
+  return text.line(formatFailureTextString(payload));
 }
 
-function buildDaemonFailurePayload(
-  failure: Extract<DaemonCommandResult, { readonly kind: "failure" }>,
-) {
+function buildDaemonFailurePayload(failure: {
+  readonly code: string;
+  readonly message: string;
+  readonly details?: Readonly<Record<string, unknown>> | undefined;
+}) {
   const details = failure.details ?? {};
   const pid =
     typeof details.pid === "number"
@@ -285,6 +296,40 @@ function buildDaemonFailurePayload(
   };
 }
 
+function classifyDaemonFailureVariant(failure: {
+  readonly category: string;
+  readonly code: string;
+}):
+  | "managedForbidden"
+  | "protocolIncompatible"
+  | "addressInUse"
+  | "nodeConflict"
+  | "unresponsive"
+  | "rejected" {
+  if (failure.category === "managed_forbidden") {
+    return "managedForbidden";
+  }
+  if (failure.code === "PROTOCOL_INCOMPATIBLE") {
+    return "protocolIncompatible";
+  }
+  if (
+    failure.code === "SOCKET_OWNED_BY_OTHER_NODE" ||
+    failure.code === "SOCKET_OCCUPIED_NON_STAR"
+  ) {
+    return "addressInUse";
+  }
+  if (failure.category === "node_conflict") {
+    return "nodeConflict";
+  }
+  if (
+    failure.code === "DAEMON_UNRESPONSIVE" ||
+    failure.category === "transport_failed"
+  ) {
+    return "unresponsive";
+  }
+  return "rejected";
+}
+
 function mapDaemonCommandFailure<
   TManaged,
   TUnresponsive,
@@ -324,32 +369,26 @@ function mapDaemonCommandFailure<
   | TNodeConflict
   | TProtocolIncompatible
   | TRejected {
-  if (failure.category === "managed_forbidden") {
+  const variant = classifyDaemonFailureVariant(failure);
+  if (variant === "managedForbidden") {
     return outcome.failure.managedForbidden({
       code: failure.code,
       message: failure.message,
     });
   }
   const payload = buildDaemonFailurePayload(failure);
-  if (failure.code === "PROTOCOL_INCOMPATIBLE") {
-    return outcome.failure.protocolIncompatible(payload);
+  switch (variant) {
+    case "protocolIncompatible":
+      return outcome.failure.protocolIncompatible(payload);
+    case "addressInUse":
+      return outcome.failure.addressInUse(payload);
+    case "nodeConflict":
+      return outcome.failure.nodeConflict(payload);
+    case "unresponsive":
+      return outcome.failure.unresponsive(payload);
+    case "rejected":
+      return outcome.failure.rejected(payload);
   }
-  if (
-    failure.code === "SOCKET_OWNED_BY_OTHER_NODE" ||
-    failure.code === "SOCKET_OCCUPIED_NON_STAR"
-  ) {
-    return outcome.failure.addressInUse(payload);
-  }
-  if (failure.category === "node_conflict") {
-    return outcome.failure.nodeConflict(payload);
-  }
-  if (
-    failure.code === "DAEMON_UNRESPONSIVE" ||
-    failure.category === "transport_failed"
-  ) {
-    return outcome.failure.unresponsive(payload);
-  }
-  return outcome.failure.rejected(payload);
 }
 
 function formatDaemonStatusText(payload: DaemonStatusResult) {
@@ -1513,7 +1552,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description:
                   "Status lookup failed due to invalid input, unexpected response, or local node transport error",
                 exitCode: 1,
-                schema: cliFailurePayloadSchema,
+                schema: daemonFailurePayloadSchema,
               },
             },
             handler: async ({ input, dependencies, outcome }) => {
@@ -1531,10 +1570,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     message: result.message,
                   });
                 }
-                return outcome.failure.requestFailed({
-                  code: result.code,
-                  message: result.message,
-                });
+                return outcome.failure.requestFailed(
+                  buildDaemonFailurePayload(result),
+                );
               }
               if (result.kind === "turn") {
                 return outcome.data.turn(result);
@@ -1738,13 +1776,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
               rejected: {
                 description: "Invalid directory or query filter rejected",
                 exitCode: 1,
-                schema: cliFailurePayloadSchema,
+                schema: daemonFailurePayloadSchema,
               },
               requestFailed: {
                 description:
                   "Session listing failed due to unexpected response or local node transport error",
                 exitCode: 1,
-                schema: cliFailurePayloadSchema,
+                schema: daemonFailurePayloadSchema,
               },
             },
             handler: async ({ input, dependencies, outcome }) => {
@@ -1756,21 +1794,16 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     message: list.message,
                   });
                 }
+                const payload = buildDaemonFailurePayload(list);
                 if (
                   list.category === "invalid_argument" ||
                   list.category === "config_conflict" ||
                   list.category === "node_conflict" ||
                   list.category === "state_conflict"
                 ) {
-                  return outcome.failure.rejected({
-                    code: list.code,
-                    message: list.message,
-                  });
+                  return outcome.failure.rejected(payload);
                 }
-                return outcome.failure.requestFailed({
-                  code: list.code,
-                  message: list.message,
-                });
+                return outcome.failure.requestFailed(payload);
               }
               return outcome.data.sessions({
                 items: [...list.items],
@@ -2675,6 +2708,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
  * `2` on usage failure, and `70` on unexpected runtime or write failure).
  */
 export async function runCli(runtime: CliRuntime): Promise<number> {
+  let parsedInvocation:
+    | { readonly command: string; readonly outputMode: string }
+    | undefined;
   try {
     if (isManagedSubagentEnv(runtime.env)) {
       await runtime.write(
@@ -2688,6 +2724,12 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
     const contract = createStarCliContract(runtime.identity);
     const normalizedArgs = normalizeCliArgv(runtime.argv.slice(2));
     const invocation = parseCliInvocation(contract, normalizedArgs);
+    if (invocation.kind === "parsed") {
+      parsedInvocation = {
+        command: invocation.command,
+        outputMode: invocation.outputMode,
+      };
+    }
     const dependencies: StarCliDependencies = {
       cwd: runtime.cwd,
       env: runtime.env,
@@ -2718,6 +2760,33 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
       isNodeBrokenPipe(error)
     ) {
       return 0;
+    }
+    if (error instanceof DaemonRpcError || isStarClientError(error)) {
+      const outputMode =
+        parsedInvocation?.outputMode ??
+        detectCliOutputModeFromArgv(runtime.argv.slice(2));
+      const command = parsedInvocation?.command ?? "star";
+      const payload = buildDaemonFailurePayload(error);
+      const chunk =
+        outputMode === "text"
+          ? `${formatFailureTextString(payload)}\n`
+          : `${JSON.stringify({
+              schemaVersion: "3",
+              command,
+              outputMode,
+              kind: "failure",
+              variant: classifyDaemonFailureVariant(error),
+              data: payload,
+            })}\n`;
+      try {
+        await runtime.write({
+          destination: "stderr",
+          chunk,
+        });
+      } catch {
+        // Preserve controlled failure exit code even if stderr write fails.
+      }
+      return 1;
     }
     try {
       await runtime.write({

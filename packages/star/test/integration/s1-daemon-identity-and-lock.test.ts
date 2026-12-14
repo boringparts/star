@@ -319,6 +319,23 @@ void describe("S1 daemon lifetime owner lock, IPC v2 handshake payloads, and sta
       assert.match(raceSameDir.stderr, /STATE_DIR_ALREADY_MANAGED/u);
       assert.equal(existsSync(socket2), false);
 
+      // Second client targeting the same stateDir with a different STAR_SOCKET_PATH while turn is `running`
+      // must fail with STATE_DIR_ALREADY_MANAGED and must NOT flip the inflight turn to `unknown`.
+      const secondSockClient = createStarClient({
+        env: envSameDirDiffSock,
+        cwd: repoDir,
+      });
+      await assert.rejects(
+        () => secondSockClient.listSessions({ allRepos: true }),
+        (err: unknown) =>
+          isStarClientError(err) &&
+          err.category === "node_conflict" &&
+          err.code === "STATE_DIR_ALREADY_MANAGED" &&
+          err.details?.ownerIpcEndpoint === socket1 &&
+          err.details?.pid === daemon1Pid,
+      );
+      assert.equal(existsSync(socket2), false);
+
       // Verify inflight turn on Daemon 1 remained `running` (NOT flipped to `unknown`!)
       // and appears in GET /v1/daemon/status stopBlockers.
       const duringRes = await conn1.client.v1.turns[":turnId"].$get({
@@ -401,6 +418,88 @@ void describe("S1 daemon lifetime owner lock, IPC v2 handshake payloads, and sta
       assert.equal(existsSync(paths1.ownerRecordPath), false);
       assert.equal(existsSync(paths1.ownerSocketPath), false);
       assert.equal(existsSync(socket1), false);
+
+      // Concurrent startup race across nested symlinked stateDir alias vs realParent with different STAR_SOCKET_PATH:
+      // ownerServer responds immediately with pid/daemonInstanceId/ipcEndpoint/stateDirRealpathHash even during startup,
+      // so one wins and the other fails deterministically with STATE_DIR_ALREADY_MANAGED (never exiting 0 silently).
+      const raceRealParent = path.join(rootDir, "a", "b", "real-parent");
+      mkdirSync(raceRealParent, { recursive: true });
+      const raceAliasParent = path.join(rootDir, "alias-parent");
+      symlinkSync(raceRealParent, raceAliasParent);
+      symlinkSync(
+        "../shared-race-state",
+        path.join(raceRealParent, "state-link"),
+      );
+
+      const raceSockA = path.join(sockDir, "race-a.sock");
+      const raceSockB = path.join(sockDir, "race-b.sock");
+      const raceEnvA = {
+        ...baseEnv,
+        STAR_STATE_DIR: path.join(raceAliasParent, "state-link"),
+        STAR_SOCKET_PATH: raceSockA,
+      };
+      const raceEnvB = {
+        ...baseEnv,
+        STAR_STATE_DIR: path.join(raceRealParent, "state-link"),
+        STAR_SOCKET_PATH: raceSockB,
+      };
+
+      const raceCliPrefix = [
+        "--disable-warning=ExperimentalWarning",
+        "--conditions=source",
+        path.join(packageRoot, "src", "cli.ts"),
+      ];
+      const [raceResA, raceResB] = await Promise.all([
+        spawnCliProcess({
+          executable: process.execPath,
+          prefix: raceCliPrefix,
+          args: ["daemon", "start"],
+          cwd: repoDir,
+          env: raceEnvA,
+        }),
+        spawnCliProcess({
+          executable: process.execPath,
+          prefix: raceCliPrefix,
+          args: ["daemon", "start"],
+          cwd: repoDir,
+          env: raceEnvB,
+        }),
+      ]);
+      const racePair = [raceResA, raceResB];
+      const winners = racePair.filter((r) => r.exitCode === 0);
+      const losers = racePair.filter((r) => r.exitCode !== 0);
+      assert.equal(winners.length, 1);
+      assert.equal(losers.length, 1);
+      const winnerData = JSON.parse(winners[0]!.stdout).data as {
+        readonly pid: number;
+        readonly daemonInstanceId: string;
+        readonly ipcEndpoint: string;
+        readonly stateDirRealpathHash: string;
+        readonly stateDirRealpath: string;
+      };
+      daemon1Pid = winnerData.pid;
+      assert.equal(
+        winnerData.stateDirRealpath.endsWith(
+          path.join("a", "b", "shared-race-state"),
+        ),
+        true,
+      );
+      assert.equal(existsSync(path.join(rootDir, "shared-race-state")), false);
+      const loserErr = JSON.parse(losers[0]!.stderr) as {
+        readonly variant: string;
+        readonly data: {
+          readonly code: string;
+          readonly pid?: number;
+          readonly daemonInstanceId?: string;
+          readonly ownerIpcEndpoint?: string;
+        };
+      };
+      assert.equal(losers[0]!.exitCode, 1);
+      assert.equal(loserErr.variant, "nodeConflict");
+      assert.equal(loserErr.data.code, "STATE_DIR_ALREADY_MANAGED");
+      assert.equal(loserErr.data.pid, winnerData.pid);
+      assert.equal(loserErr.data.daemonInstanceId, winnerData.daemonInstanceId);
+      assert.equal(loserErr.data.ownerIpcEndpoint, winnerData.ipcEndpoint);
     },
   );
 
@@ -771,24 +870,178 @@ void describe("S1 daemon lifetime owner lock, IPC v2 handshake payloads, and sta
       await new Promise<void>((resolve) =>
         hangServer.listen(hangSock, resolve),
       );
+      const hangSockInode = statSync(hangSock).ino;
+      const hangPaths = resolveStarPaths(
+        { ...env, STAR_STATE_DIR: hangState, STAR_SOCKET_PATH: hangSock },
+        homeDir,
+      );
       const hangClient = createStarClient({
         env: { ...env, STAR_STATE_DIR: hangState, STAR_SOCKET_PATH: hangSock },
       });
       try {
-        await assert.rejects(
+        for (const fn of [
           () => hangClient.getDaemonStatus(),
-          (err: unknown) =>
-            isStarClientError(err) &&
-            err.category === "transport_failed" &&
-            err.code === "DAEMON_UNRESPONSIVE",
-        );
+          () => hangClient.startDaemon(),
+        ]) {
+          await assert.rejects(
+            fn,
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "transport_failed" &&
+              err.code === "DAEMON_UNRESPONSIVE",
+          );
+        }
         assert.equal(existsSync(hangSock), true);
-        assert.equal(existsSync(hangState), false);
+        assert.equal(statSync(hangSock).ino, hangSockInode);
+        assert.equal(existsSync(path.join(hangState, "star.sqlite")), false);
+        assert.equal(existsSync(hangPaths.ownerSocketPath), false);
       } finally {
         for (const s of hangSockets) {
           s.destroy();
         }
         await new Promise<void>((resolve) => hangServer.close(() => resolve()));
+      }
+
+      // 6c-2. Invalid STAR_NODE_NAME="bad name" is rejected cleanly by SDK without creating state.
+      const invalidNameState = path.join(rootDir, "invalid-name-state");
+      const invalidNameClient = createStarClient({
+        env: {
+          ...env,
+          STAR_STATE_DIR: invalidNameState,
+          STAR_NODE_NAME: "bad name",
+        },
+        cwd: repoDir,
+      });
+      for (const fn of [
+        () => invalidNameClient.getDaemonStatus(),
+        () => invalidNameClient.startDaemon(),
+      ]) {
+        await assert.rejects(
+          fn,
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "invalid_argument" &&
+            err.code === "INVALID_NODE_NAME",
+        );
+      }
+      assert.equal(existsSync(invalidNameState), false);
+
+      // 6c-3. Rich status fallback only applies on HTTP 404 (not 5xx, invalid schema, or timeout).
+      const richStubSock = path.join(sockDir, "rich-stub.sock");
+      const richStubState = path.join(rootDir, "rich-stub-state");
+      const richStubPaths = resolveStarPaths(
+        {
+          ...env,
+          STAR_STATE_DIR: richStubState,
+          STAR_SOCKET_PATH: richStubSock,
+        },
+        homeDir,
+      );
+      let richStatusMode: "404" | "503" | "invalid_schema" | "hang" = "404";
+      const hangingStatusResponses = new Set<http.ServerResponse>();
+      const richStubServer = http.createServer((req, res) => {
+        if (req.url === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
+              pid: process.pid,
+              nodeId: "stub-v2-node",
+              daemonInstanceId: "dmn_stub_v2",
+              stateDirRealpathHash: richStubPaths.stateDirRealpathHash,
+              shuttingDown: false,
+              configState: "ok",
+            }),
+          );
+          return;
+        }
+        if (req.url === "/v1/daemon/status") {
+          if (richStatusMode === "404") {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          if (richStatusMode === "503") {
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ message: "backend unavailable" }));
+            return;
+          }
+          if (richStatusMode === "invalid_schema") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ invalid: "payload" }));
+            return;
+          }
+          hangingStatusResponses.add(res);
+          res.once("close", () => hangingStatusResponses.delete(res));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) =>
+        richStubServer.listen(richStubSock, resolve),
+      );
+      const richStubClient = createStarClient({
+        env: {
+          ...env,
+          STAR_STATE_DIR: richStubState,
+          STAR_SOCKET_PATH: richStubSock,
+          STAR_NODE_NAME: "stub-v2-node",
+        },
+        cwd: repoDir,
+      });
+      try {
+        richStatusMode = "404";
+        const fallbackStatus = await richStubClient.getDaemonStatus();
+        assert.equal(fallbackStatus.running, true);
+        assert.equal(fallbackStatus.nodeId, "stub-v2-node");
+
+        richStatusMode = "503";
+        await assert.rejects(
+          () => richStubClient.getDaemonStatus(),
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "transport_failed" &&
+            err.code === "DAEMON_UNRESPONSIVE",
+        );
+
+        richStatusMode = "invalid_schema";
+        await assert.rejects(
+          () => richStubClient.getDaemonStatus(),
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "invalid_response" &&
+            err.code === "INVALID_RESPONSE_SCHEMA",
+        );
+
+        richStatusMode = "hang";
+        const { probeDaemonStatus } =
+          await import("../../src/rpc/ensure-daemon.ts");
+        await assert.rejects(
+          () =>
+            probeDaemonStatus({
+              env: {
+                ...env,
+                STAR_STATE_DIR: richStubState,
+                STAR_SOCKET_PATH: richStubSock,
+                STAR_NODE_NAME: "stub-v2-node",
+              },
+              probeTimeoutMs: 250,
+            }),
+          (err: unknown) =>
+            err !== null &&
+            typeof err === "object" &&
+            "code" in err &&
+            err.code === "DAEMON_UNRESPONSIVE",
+        );
+      } finally {
+        for (const res of hangingStatusResponses) {
+          res.destroy();
+        }
+        await new Promise<void>((resolve) =>
+          richStubServer.close(() => resolve()),
+        );
       }
 
       // 6d. Graceful shutdown handoff: startDaemon waits until a draining owner lock releases before starting cleanly,
@@ -1107,7 +1360,8 @@ void describe("S1 daemon lifetime owner lock, IPC v2 handshake payloads, and sta
         );
       }
 
-      // 8. Unresponsive socket via CLI reports `unresponsive` without creating state or spawning daemon.
+      // 8. Unresponsive socket via CLI (`daemon status` & `daemon start`) reports `unresponsive`
+      // without unlinking hang.sock or spawning any daemon process.
       const hangCliSock = path.join(sockDir, "hang-cli.sock");
       const hangCliState = path.join(rootDir, "hang-cli-state");
       const hangCliSockets = new Set<net.Socket>();
@@ -1118,26 +1372,46 @@ void describe("S1 daemon lifetime owner lock, IPC v2 handshake payloads, and sta
       await new Promise<void>((resolve) =>
         hangCliServer.listen(hangCliSock, resolve),
       );
+      const hangCliInode = statSync(hangCliSock).ino;
+      const hangCliPaths = resolveStarPaths(
+        {
+          ...env,
+          STAR_STATE_DIR: hangCliState,
+          STAR_SOCKET_PATH: hangCliSock,
+        },
+        homeDir,
+      );
       try {
-        const hangCli = await spawnCliProcess({
-          executable: process.execPath,
-          prefix: cliPrefix,
-          args: ["daemon", "status"],
-          cwd: term1Cwd,
-          env: {
-            ...env,
-            STAR_STATE_DIR: hangCliState,
-            STAR_SOCKET_PATH: hangCliSock,
-          },
-        });
-        assert.equal(hangCli.exitCode, 1);
-        const hangErr = JSON.parse(hangCli.stderr) as {
-          readonly variant: string;
-          readonly data: { readonly code: string };
-        };
-        assert.equal(hangErr.variant, "unresponsive");
-        assert.equal(hangErr.data.code, "DAEMON_UNRESPONSIVE");
-        assert.equal(existsSync(hangCliState), false);
+        for (const subcmd of ["status", "start"]) {
+          const hangCli = await spawnCliProcess({
+            executable: process.execPath,
+            prefix: cliPrefix,
+            args: ["daemon", subcmd],
+            cwd: term1Cwd,
+            env: {
+              ...env,
+              STAR_STATE_DIR: hangCliState,
+              STAR_SOCKET_PATH: hangCliSock,
+            },
+          });
+          assert.equal(hangCli.exitCode, 1);
+          const hangErr = JSON.parse(hangCli.stderr) as {
+            readonly variant: string;
+            readonly data: { readonly code: string };
+          };
+          assert.equal(hangErr.variant, "unresponsive");
+          assert.equal(hangErr.data.code, "DAEMON_UNRESPONSIVE");
+          assert.equal(existsSync(hangCliSock), true);
+          assert.equal(statSync(hangCliSock).ino, hangCliInode);
+          assert.equal(
+            existsSync(path.join(hangCliState, "star.sqlite")),
+            false,
+          );
+          assert.equal(existsSync(hangCliPaths.ownerSocketPath), false);
+          if (subcmd === "status") {
+            assert.equal(existsSync(hangCliState), false);
+          }
+        }
       } finally {
         for (const sock of hangCliSockets) {
           sock.destroy();
@@ -1146,6 +1420,473 @@ void describe("S1 daemon lifetime owner lock, IPC v2 handshake payloads, and sta
           hangCliServer.close(() => resolve()),
         );
       }
+
+      // 9. Different client package versions sharing protocolVersion=2 reuse the exact same running daemon.
+      const { runCli } = await import("../../src/main.ts");
+      const invokeRunCli = async (version: string) => {
+        let out = "";
+        let err = "";
+        const exitCode = await runCli({
+          argv: ["node", "star", "daemon", "start"],
+          cwd: term1Cwd,
+          env,
+          identity: { commandName: "star", version },
+          write: async (chunk) => {
+            if (chunk.destination === "stdout") {
+              out += chunk.chunk;
+            } else {
+              err += chunk.chunk;
+            }
+          },
+        });
+        return { exitCode, out, err };
+      };
+      const verA = await invokeRunCli("0.1.0-client-a");
+      const verB = await invokeRunCli("9.9.9-client-b");
+      assert.equal(verA.exitCode, 0, verA.err);
+      assert.equal(verB.exitCode, 0, verB.err);
+      const verAData = JSON.parse(verA.out).data as {
+        readonly pid: number;
+        readonly daemonInstanceId: string;
+        readonly protocolVersion: number;
+      };
+      const verBData = JSON.parse(verB.out).data as {
+        readonly pid: number;
+        readonly daemonInstanceId: string;
+        readonly protocolVersion: number;
+      };
+      assert.equal(verAData.protocolVersion, LOCAL_IPC_PROTOCOL_VERSION);
+      assert.equal(verAData.pid, s1Data.pid);
+      assert.equal(verAData.daemonInstanceId, s1Data.daemonInstanceId);
+      assert.equal(verBData.pid, s1Data.pid);
+      assert.equal(verBData.daemonInstanceId, s1Data.daemonInstanceId);
+    },
+  );
+
+  void it(
+    "anchors initialized nodeId independently of manual config.json edits while rejecting renames and never reverse-rejecting the valid STAR_NODE_NAME",
+    { timeout: 60_000 },
+    async (t) => {
+      const rootDir = mkdtempSync(path.join(tmpdir(), "star-anchor-"));
+      const sockDir = mkdtempSync(path.join(tmpdir(), "anc-"));
+      const homeDir = path.join(rootDir, "home");
+      const repoDir = path.join(rootDir, "repo");
+      const stateDir = path.join(rootDir, "state");
+      const worktreesDir = path.join(rootDir, "worktrees");
+      const sockPath = path.join(sockDir, "anchor.sock");
+      mkdirSync(homeDir, { recursive: true });
+      mkdirSync(repoDir, { recursive: true });
+
+      const baseEnv = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: homeDir,
+        STAR_STATE_DIR: stateDir,
+        STAR_WORKTREES_DIR: worktreesDir,
+        STAR_SOCKET_PATH: sockPath,
+      });
+      delete baseEnv.STAR_NODE_NAME;
+      delete baseEnv.STAR_HUB_URL;
+
+      const pidsToStop: number[] = [];
+      t.after(async () => {
+        for (const pid of pidsToStop) {
+          if (isPidAlive(pid)) {
+            try {
+              process.kill(pid, "SIGTERM");
+              await waitForPidExit(pid, 3000);
+            } catch {
+              // Ignore.
+            }
+          }
+        }
+        rmSync(rootDir, { recursive: true, force: true });
+        rmSync(sockDir, { recursive: true, force: true });
+      });
+
+      // 1. Passive getDaemonStatus on uninitialized node creates no stateDir, anchor, or config.
+      const neutralSdk = createStarClient({ env: baseEnv, cwd: repoDir });
+      const beforeInit = await neutralSdk.getDaemonStatus();
+      assert.equal(beforeInit.running, false);
+      assert.equal(beforeInit.nodeId, undefined);
+      assert.equal(existsSync(stateDir), false);
+      assert.equal(
+        existsSync(path.join(stateDir, "node-identity.json")),
+        false,
+      );
+
+      // 2. Initialize node with STAR_NODE_NAME="node-original", verify 0o600 anchor file, then stop.
+      const originalSdk = createStarClient({
+        env: { ...baseEnv, STAR_NODE_NAME: "node-original" },
+        cwd: repoDir,
+      });
+      const initialized = await originalSdk.startDaemon();
+      assert.equal(initialized.running, true);
+      assert.equal(initialized.nodeId, "node-original");
+      assert.ok(initialized.pid !== undefined);
+      pidsToStop.push(initialized.pid);
+
+      const anchorPath = path.join(stateDir, "node-identity.json");
+      assert.equal(existsSync(anchorPath), true);
+      assert.equal(statSync(anchorPath).mode & 0o077, 0);
+      assert.equal(
+        (JSON.parse(readFileSync(anchorPath, "utf8")) as { nodeId: string })
+          .nodeId,
+        "node-original",
+      );
+
+      process.kill(initialized.pid, "SIGTERM");
+      assert.equal(await waitForPidExit(initialized.pid, 4000), true);
+
+      // 3. Manually edit config.json.nodeId to "node-renamed" while daemon is stopped.
+      const configPath = path.join(stateDir, "config.json");
+      const rawCfg = JSON.parse(readFileSync(configPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      writeFileSync(
+        configPath,
+        `${JSON.stringify({ ...rawCfg, nodeId: "node-renamed" }, null, 2)}\n`,
+        { encoding: "utf8", mode: 0o600 },
+      );
+
+      // 3a. Stopped daemon status must report authoritative "node-original" (NOT "node-renamed")
+      // and must NOT report configState="ok".
+      const stoppedStatus = await neutralSdk.getDaemonStatus();
+      assert.equal(stoppedStatus.running, false);
+      assert.equal(stoppedStatus.nodeId, "node-original");
+      assert.equal(stoppedStatus.config.configState, "corrupt");
+      assert.match(stoppedStatus.config.configError ?? "", /node-renamed/u);
+      assert.match(stoppedStatus.config.configError ?? "", /node-original/u);
+
+      // 3b. Valid STAR_NODE_NAME="node-original" must NOT be reverse-rejected when stopped.
+      const stoppedOriginalName = await originalSdk.getDaemonStatus();
+      assert.equal(stoppedOriginalName.running, false);
+      assert.equal(stoppedOriginalName.nodeId, "node-original");
+      assert.equal(stoppedOriginalName.config.configState, "corrupt");
+
+      // 3c. STAR_NODE_NAME="node-renamed" must be rejected citing persistedNodeId="node-original".
+      const renamedSdk = createStarClient({
+        env: { ...baseEnv, STAR_NODE_NAME: "node-renamed" },
+        cwd: repoDir,
+      });
+      for (const fn of [
+        () => renamedSdk.getDaemonStatus(),
+        () => renamedSdk.startDaemon(),
+      ]) {
+        await assert.rejects(
+          fn,
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "node_conflict" &&
+            err.code === "NODE_IDENTITY_CONFLICT" &&
+            err.details?.persistedNodeId === "node-original" &&
+            err.details?.requestedNodeId === "node-renamed",
+        );
+      }
+
+      // 4. Starting without STAR_NODE_NAME must keep "node-original" and never report configState="ok".
+      const startedNoEnv = await neutralSdk.startDaemon();
+      assert.equal(startedNoEnv.running, true);
+      assert.equal(startedNoEnv.nodeId, "node-original");
+      assert.equal(startedNoEnv.config.configState, "corrupt");
+      assert.match(startedNoEnv.config.configError ?? "", /node-renamed/u);
+      assert.ok(startedNoEnv.pid !== undefined);
+      pidsToStop.push(startedNoEnv.pid);
+
+      // Matching STAR_NODE_NAME="node-original" reuses running daemon cleanly while conflicting config stays flagged.
+      const runningOriginalStatus = await originalSdk.getDaemonStatus();
+      assert.equal(runningOriginalStatus.running, true);
+      assert.equal(runningOriginalStatus.pid, startedNoEnv.pid);
+      assert.equal(runningOriginalStatus.nodeId, "node-original");
+      assert.equal(runningOriginalStatus.config.configState, "corrupt");
+
+      // Mismatched STAR_NODE_NAME="node-renamed" still rejects against running daemon.
+      await assert.rejects(
+        () => renamedSdk.startDaemon(),
+        (err: unknown) =>
+          isStarClientError(err) &&
+          err.category === "node_conflict" &&
+          err.code === "NODE_IDENTITY_CONFLICT" &&
+          err.details?.persistedNodeId === "node-original",
+      );
+
+      // 5. Stop, start with valid STAR_NODE_NAME="node-original" directly (must not be reverse-rejected).
+      process.kill(startedNoEnv.pid, "SIGTERM");
+      assert.equal(await waitForPidExit(startedNoEnv.pid, 4000), true);
+
+      const startedWithOriginalEnv = await originalSdk.startDaemon();
+      assert.equal(startedWithOriginalEnv.running, true);
+      assert.equal(startedWithOriginalEnv.nodeId, "node-original");
+      assert.equal(startedWithOriginalEnv.config.configState, "corrupt");
+      assert.ok(startedWithOriginalEnv.pid !== undefined);
+      pidsToStop.push(startedWithOriginalEnv.pid);
+
+      // 6. Stop, restore config.json to "node-original", start cleanly (configState="ok"),
+      // then edit config.json to "node-renamed" while running -> running status immediately flags conflict.
+      process.kill(startedWithOriginalEnv.pid, "SIGTERM");
+      assert.equal(
+        await waitForPidExit(startedWithOriginalEnv.pid, 4000),
+        true,
+      );
+
+      writeFileSync(
+        configPath,
+        `${JSON.stringify({ ...rawCfg, nodeId: "node-original" }, null, 2)}\n`,
+        { encoding: "utf8", mode: 0o600 },
+      );
+      const startedClean = await neutralSdk.startDaemon();
+      assert.equal(startedClean.nodeId, "node-original");
+      assert.equal(startedClean.config.configState, "ok");
+      assert.ok(startedClean.pid !== undefined);
+      pidsToStop.push(startedClean.pid);
+
+      writeFileSync(
+        configPath,
+        `${JSON.stringify({ ...rawCfg, nodeId: "node-renamed" }, null, 2)}\n`,
+        { encoding: "utf8", mode: 0o600 },
+      );
+      const runningAfterLiveEdit = await neutralSdk.getDaemonStatus();
+      assert.equal(runningAfterLiveEdit.nodeId, "node-original");
+      assert.equal(runningAfterLiveEdit.config.configState, "corrupt");
+      assert.equal(runningAfterLiveEdit.config.hasPendingConfigChanges, true);
+      assert.match(
+        runningAfterLiveEdit.config.configError ?? "",
+        /node-renamed/u,
+      );
+    },
+  );
+
+  void it(
+    "maps unhandled DaemonRpcError and StarClientError in ordinary auto-start CLI commands to exit code 1 with structured v3 failure or actionable text (never 70)",
+    { timeout: 60_000 },
+    async (t) => {
+      const rootDir = mkdtempSync(path.join(tmpdir(), "star-cli-rpc-err-"));
+      const sockDir = mkdtempSync(path.join(tmpdir(), "scre-"));
+      const homeDir = path.join(rootDir, "home");
+      const repoDir = path.join(rootDir, "repo");
+      const stateDir = path.join(rootDir, "state");
+      const worktreesDir = path.join(rootDir, "worktrees");
+      const sockPath = path.join(sockDir, "main.sock");
+      mkdirSync(homeDir, { recursive: true });
+      mkdirSync(repoDir, { recursive: true });
+
+      const env = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: homeDir,
+        STAR_STATE_DIR: stateDir,
+        STAR_WORKTREES_DIR: worktreesDir,
+        STAR_SOCKET_PATH: sockPath,
+        STAR_NODE_NAME: "cli-rpc-node",
+      });
+      delete env.STAR_HUB_URL;
+
+      const pidsToStop: number[] = [];
+      t.after(async () => {
+        for (const pid of pidsToStop) {
+          if (isPidAlive(pid)) {
+            try {
+              process.kill(pid, "SIGTERM");
+              await waitForPidExit(pid, 3000);
+            } catch {
+              // Ignore.
+            }
+          }
+        }
+        rmSync(rootDir, { recursive: true, force: true });
+        rmSync(sockDir, { recursive: true, force: true });
+      });
+
+      const cliPrefix = [
+        "--disable-warning=ExperimentalWarning",
+        "--conditions=source",
+        path.join(packageRoot, "src", "cli.ts"),
+      ];
+
+      // 1. PROTOCOL_INCOMPATIBLE on ordinary auto-starting commands (`models`, `doctor`, `quota`, `list`).
+      const legacySock = path.join(sockDir, "legacy.sock");
+      const legacyState = path.join(rootDir, "legacy-state");
+      const legacyServer = http.createServer((req, res) => {
+        if (req.url === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              pid: process.pid,
+              nodeId: "legacy-node",
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) =>
+        legacyServer.listen(legacySock, resolve),
+      );
+      try {
+        for (const args of [
+          ["models"],
+          ["doctor"],
+          ["quota"],
+          ["list"],
+          ["status", "ses_dummy"],
+        ]) {
+          const res = await spawnCliProcess({
+            executable: process.execPath,
+            prefix: cliPrefix,
+            args,
+            cwd: repoDir,
+            env: {
+              ...env,
+              STAR_STATE_DIR: legacyState,
+              STAR_SOCKET_PATH: legacySock,
+            },
+          });
+          assert.equal(
+            res.exitCode,
+            1,
+            `Expected exit=1 for ${args.join(" ")}, got ${String(res.exitCode)} stderr=${res.stderr}`,
+          );
+          const body = JSON.parse(res.stderr) as {
+            readonly schemaVersion: string;
+            readonly command: string;
+            readonly kind: string;
+            readonly variant: string;
+            readonly data: {
+              readonly code: string;
+              readonly message: string;
+              readonly recommendedAction?: string;
+            };
+          };
+          assert.equal(body.schemaVersion, "3");
+          assert.equal(body.command, args[0]);
+          assert.equal(body.kind, "failure");
+          assert.equal(body.data.code, "PROTOCOL_INCOMPATIBLE");
+          assert.match(
+            body.data.recommendedAction ?? "",
+            /restart|stop|align/iu,
+          );
+        }
+
+        const modelsText = await spawnCliProcess({
+          executable: process.execPath,
+          prefix: cliPrefix,
+          args: ["models", "--output", "text"],
+          cwd: repoDir,
+          env: {
+            ...env,
+            STAR_STATE_DIR: legacyState,
+            STAR_SOCKET_PATH: legacySock,
+          },
+        });
+        assert.equal(modelsText.exitCode, 1);
+        assert.match(modelsText.stderr, /PROTOCOL_INCOMPATIBLE/u);
+        assert.match(modelsText.stderr, /Next:/u);
+      } finally {
+        await new Promise<void>((resolve) =>
+          legacyServer.close(() => resolve()),
+        );
+      }
+
+      // 2. INVALID_NODE_NAME on ordinary commands (`models`, `doctor`, `daemon status`).
+      for (const args of [["models"], ["doctor"], ["daemon", "status"]]) {
+        const badNameRes = await spawnCliProcess({
+          executable: process.execPath,
+          prefix: cliPrefix,
+          args,
+          cwd: repoDir,
+          env: { ...env, STAR_NODE_NAME: "bad name" },
+        });
+        assert.equal(badNameRes.exitCode, 1);
+        const body = JSON.parse(badNameRes.stderr) as {
+          readonly schemaVersion: string;
+          readonly kind: string;
+          readonly data: {
+            readonly code: string;
+            readonly recommendedAction?: string;
+          };
+        };
+        assert.equal(body.schemaVersion, "3");
+        assert.equal(body.kind, "failure");
+        assert.equal(body.data.code, "INVALID_NODE_NAME");
+        assert.ok((body.data.recommendedAction ?? "").length > 0);
+      }
+
+      // 3. Start a real daemon, then test STATE_DIR_ALREADY_MANAGED, SOCKET_OWNED_BY_OTHER_NODE,
+      // and NODE_IDENTITY_CONFLICT across `star models` and `star doctor`.
+      const started = await createStarClient({
+        env,
+        cwd: repoDir,
+      }).startDaemon();
+      assert.ok(started.pid !== undefined);
+      pidsToStop.push(started.pid);
+
+      const managedAlt = await spawnCliProcess({
+        executable: process.execPath,
+        prefix: cliPrefix,
+        args: ["doctor"],
+        cwd: repoDir,
+        env: { ...env, STAR_SOCKET_PATH: path.join(sockDir, "alt.sock") },
+      });
+      assert.equal(managedAlt.exitCode, 1);
+      const managedAltBody = JSON.parse(managedAlt.stderr) as {
+        readonly schemaVersion: string;
+        readonly command: string;
+        readonly kind: string;
+        readonly variant: string;
+        readonly data: {
+          readonly code: string;
+          readonly ownerIpcEndpoint?: string;
+          readonly recommendedAction?: string;
+        };
+      };
+      assert.equal(managedAltBody.schemaVersion, "3");
+      assert.equal(managedAltBody.command, "doctor");
+      assert.equal(managedAltBody.kind, "failure");
+      assert.equal(managedAltBody.variant, "nodeConflict");
+      assert.equal(managedAltBody.data.code, "STATE_DIR_ALREADY_MANAGED");
+      assert.equal(managedAltBody.data.ownerIpcEndpoint, sockPath);
+      assert.ok((managedAltBody.data.recommendedAction ?? "").length > 0);
+
+      const ownedOther = await spawnCliProcess({
+        executable: process.execPath,
+        prefix: cliPrefix,
+        args: ["models"],
+        cwd: repoDir,
+        env: { ...env, STAR_STATE_DIR: path.join(rootDir, "other-state") },
+      });
+      assert.equal(ownedOther.exitCode, 1);
+      const ownedOtherBody = JSON.parse(ownedOther.stderr) as {
+        readonly kind: string;
+        readonly variant: string;
+        readonly data: {
+          readonly code: string;
+          readonly recommendedAction?: string;
+        };
+      };
+      assert.equal(ownedOtherBody.kind, "failure");
+      assert.equal(ownedOtherBody.variant, "addressInUse");
+      assert.equal(ownedOtherBody.data.code, "SOCKET_OWNED_BY_OTHER_NODE");
+      assert.ok((ownedOtherBody.data.recommendedAction ?? "").length > 0);
+
+      const idConflict = await spawnCliProcess({
+        executable: process.execPath,
+        prefix: cliPrefix,
+        args: ["models"],
+        cwd: repoDir,
+        env: { ...env, STAR_NODE_NAME: "different-node" },
+      });
+      assert.equal(idConflict.exitCode, 1);
+      const idConflictBody = JSON.parse(idConflict.stderr) as {
+        readonly kind: string;
+        readonly variant: string;
+        readonly data: {
+          readonly code: string;
+          readonly recommendedAction?: string;
+        };
+      };
+      assert.equal(idConflictBody.kind, "failure");
+      assert.equal(idConflictBody.variant, "nodeConflict");
+      assert.equal(idConflictBody.data.code, "NODE_IDENTITY_CONFLICT");
+      assert.ok((idConflictBody.data.recommendedAction ?? "").length > 0);
     },
   );
 });

@@ -24,16 +24,32 @@ function splitRelativeSegments(relPath: string): string[] {
   return relPath.split(/[\\/]+/u).filter((segment) => segment.length > 0);
 }
 
-/**
- * Resolves `targetPath` to its canonical physical path by inspecting symlinks
- * segment-by-segment with `lstatSync` / `readlinkSync` (bounded by a finite hop
- * depth to prevent `ELOOP`), resolving symlinks to not-yet-created targets.
- */
-export function canonicalizePath(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  const parsed = path.parse(resolved);
-  let current = parsed.root;
-  const remaining = splitRelativeSegments(resolved.slice(parsed.root.length));
+function walkCanonicalPath(
+  targetPath: string,
+  onError: "fallback" | "throw",
+): string {
+  const fallback = path.resolve(targetPath);
+  let current: string;
+  let remaining: string[];
+
+  if (path.isAbsolute(targetPath)) {
+    const parsed = path.parse(targetPath);
+    current = parsed.root;
+    remaining = splitRelativeSegments(targetPath.slice(parsed.root.length));
+  } else if (process.platform === "win32" && /^[A-Za-z]:/u.test(targetPath)) {
+    const parsed = path.parse(fallback);
+    current = parsed.root;
+    remaining = splitRelativeSegments(fallback.slice(parsed.root.length));
+  } else {
+    const cwd = process.cwd();
+    const parsedCwd = path.parse(cwd);
+    current = parsedCwd.root;
+    remaining = [
+      ...splitRelativeSegments(cwd.slice(parsedCwd.root.length)),
+      ...splitRelativeSegments(targetPath),
+    ];
+  }
+
   let hops = 0;
 
   while (remaining.length > 0) {
@@ -55,19 +71,30 @@ export function canonicalizePath(targetPath: string): string {
       if (code === "ENOENT" || code === "ENOTDIR") {
         return path.resolve(candidate, ...remaining);
       }
-      return resolved;
+      if (onError === "throw") {
+        throw error;
+      }
+      return fallback;
     }
 
     if (stat.isSymbolicLink()) {
       hops += 1;
       if (hops > maxSymlinkHops) {
-        return resolved;
+        if (onError === "throw") {
+          throw new Error(
+            `Too many levels of symbolic links while resolving '${fallback}'.`,
+          );
+        }
+        return fallback;
       }
       let rawLink: string;
       try {
         rawLink = readlinkSync(candidate);
-      } catch {
-        return resolved;
+      } catch (error) {
+        if (onError === "throw") {
+          throw error;
+        }
+        return fallback;
       }
       if (path.isAbsolute(rawLink)) {
         const parsedLink = path.parse(rawLink);
@@ -85,6 +112,16 @@ export function canonicalizePath(targetPath: string): string {
   }
 
   return current;
+}
+
+/**
+ * Resolves `targetPath` to its canonical physical path by inspecting symlinks
+ * segment-by-segment left-to-right with `lstatSync` / `readlinkSync` (bounded
+ * by a finite hop depth to prevent `ELOOP`), resolving symlinks to not-yet-created
+ * targets and falling back to the resolved path on filesystem or loop errors.
+ */
+export function canonicalizePath(targetPath: string): string {
+  return walkCanonicalPath(targetPath, "fallback");
 }
 
 /**
@@ -126,59 +163,13 @@ export function resolveExistingDirectory(cwd: string): string | undefined {
 }
 
 /**
- * Resolves the canonical realpath of `targetPath` without creating any directories
- * or files on disk, including when `targetPath` is a dangling symlink or resides
- * under a symlinked parent whose leaf directories do not exist yet.
+ * Resolves the canonical realpath of `targetPath` left-to-right segment-by-segment
+ * without creating any directories or files on disk, including when `targetPath`
+ * is a dangling symlink or resides under symlinked ancestors whose leaf targets
+ * do not exist yet, while throwing on `ELOOP` or unexpected filesystem errors.
  */
-export function resolveCanonicalPathWithoutCreate(
-  targetPath: string,
-  depth = 0,
-  visited: ReadonlySet<string> = new Set(),
-): string {
-  const absolute = path.resolve(targetPath);
-  if (depth > maxSymlinkHops || visited.has(absolute)) {
-    throw new Error(
-      `Too many levels of symbolic links while resolving '${absolute}'.`,
-    );
-  }
-
-  try {
-    return realpathSync(absolute);
-  } catch {
-    // Path or an ancestor does not exist yet (or is a dangling symlink).
-  }
-
-  let linkStat: ReturnType<typeof lstatSync> | undefined;
-  try {
-    linkStat = lstatSync(absolute);
-  } catch (error) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error
-        ? error.code
-        : undefined;
-    if (code !== "ENOENT" && code !== "ENOTDIR") {
-      throw error;
-    }
-  }
-
-  if (linkStat !== undefined && linkStat.isSymbolicLink()) {
-    const linkTarget = readlinkSync(absolute);
-    const nextPath = path.resolve(path.dirname(absolute), linkTarget);
-    const nextVisited = new Set(visited);
-    nextVisited.add(absolute);
-    return resolveCanonicalPathWithoutCreate(nextPath, depth + 1, nextVisited);
-  }
-
-  const parent = path.dirname(absolute);
-  if (parent === absolute) {
-    return absolute;
-  }
-  const canonicalParent = resolveCanonicalPathWithoutCreate(
-    parent,
-    depth,
-    visited,
-  );
-  return path.join(canonicalParent, path.basename(absolute));
+export function resolveCanonicalPathWithoutCreate(targetPath: string): string {
+  return walkCanonicalPath(targetPath, "throw");
 }
 
 /**
@@ -198,10 +189,7 @@ export function ensureCanonicalDirectory(
       );
     }
   } catch (error) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error
-        ? error.code
-        : undefined;
+    const code = getFsErrorCode(error);
     if (code !== "ENOENT") {
       throw error;
     }
@@ -279,11 +267,11 @@ export function resolveStarPaths(
 ): StarPaths {
   const xdgData = nonEmptyEnv(env, "XDG_DATA_HOME");
   const stateDirInput = nonEmptyEnv(env, "STAR_STATE_DIR");
-  const stateDir = path.resolve(
+  const rawStateDir =
     stateDirInput ??
-      path.join(xdgData ?? path.join(homeDir, ".local", "share"), "star"),
-  );
-  const stateDirRealpath = resolveCanonicalPathWithoutCreate(stateDir);
+    path.join(xdgData ?? path.join(homeDir, ".local", "share"), "star");
+  const stateDir = path.resolve(rawStateDir);
+  const stateDirRealpath = resolveCanonicalPathWithoutCreate(rawStateDir);
   const stateDirRealpathHash = sha256Hex(stateDirRealpath);
   const worktreesDir = path.resolve(
     nonEmptyEnv(env, "STAR_WORKTREES_DIR") ?? path.join(stateDir, "worktrees"),

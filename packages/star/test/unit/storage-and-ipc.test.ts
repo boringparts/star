@@ -15,12 +15,16 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import {
+  ensureNodeIdentityAnchor,
   ensurePersistedNodeId,
   generateDefaultNodeId,
   readNodeConfig,
+  readNodeIdentityAnchor,
   validateNodeNameEnv,
 } from "../../src/shared/node-config.ts";
 import {
+  canonicalizePath,
+  ensureCanonicalDirectory,
   resolveCanonicalPathWithoutCreate,
   resolveStarPaths,
 } from "../../src/shared/paths.ts";
@@ -455,6 +459,76 @@ void describe("IPC endpoint and SQLite storage", () => {
       );
       assert.equal(existsSync(realTarget), false);
 
+      // MF-1 regression: symlinked intermediate parent + relative dangling leaf symlink
+      const realParent = path.join(dir, "a", "b", "real-parent");
+      mkdirSync(realParent, { recursive: true });
+      const aliasParent = path.join(dir, "alias-parent");
+      symlinkSync(realParent, aliasParent);
+
+      const expectedSharedState = resolveCanonicalPathWithoutCreate(
+        path.join(dir, "a", "b", "shared-state"),
+      );
+      const wrongSharedState = path.join(dir, "shared-state");
+      const leafLink = path.join(realParent, "state-link");
+      symlinkSync("../shared-state", leafLink);
+
+      const viaAliasParent = path.join(aliasParent, "state-link");
+      const viaRealParent = path.join(realParent, "state-link");
+
+      assert.equal(
+        resolveCanonicalPathWithoutCreate(viaAliasParent),
+        expectedSharedState,
+      );
+      assert.equal(
+        resolveCanonicalPathWithoutCreate(viaRealParent),
+        expectedSharedState,
+      );
+      assert.equal(canonicalizePath(viaAliasParent), expectedSharedState);
+      assert.equal(
+        resolveCanonicalPathWithoutCreate(
+          `${aliasParent}${path.sep}..${path.sep}shared-state`,
+        ),
+        expectedSharedState,
+      );
+
+      // ELOOP protection: symlink cycles must throw in resolveCanonicalPathWithoutCreate.
+      const loopA = path.join(dir, "loop-a");
+      const loopB = path.join(dir, "loop-b");
+      symlinkSync(loopB, loopA);
+      symlinkSync(loopA, loopB);
+      assert.throws(
+        () => resolveCanonicalPathWithoutCreate(loopA),
+        /symbolic links/iu,
+      );
+      assert.throws(
+        () => resolveCanonicalPathWithoutCreate(path.join(loopA, "leaf")),
+        /symbolic links/iu,
+      );
+
+      const aliasPaths = resolveStarPaths(
+        { STAR_STATE_DIR: viaAliasParent },
+        "/home/tester",
+        "linux",
+        1000,
+      );
+      const realPaths = resolveStarPaths(
+        { STAR_STATE_DIR: viaRealParent },
+        "/home/tester",
+        "linux",
+        1000,
+      );
+      assert.equal(aliasPaths.stateDirRealpath, expectedSharedState);
+      assert.equal(aliasPaths.stateDirRealpath, realPaths.stateDirRealpath);
+      assert.equal(aliasPaths.ownerSocketPath, realPaths.ownerSocketPath);
+      assert.equal(existsSync(expectedSharedState), false);
+      assert.equal(existsSync(wrongSharedState), false);
+
+      const ensured = ensureCanonicalDirectory(viaAliasParent, 0o700);
+      assert.equal(ensured, expectedSharedState);
+      assert.equal(existsSync(expectedSharedState), true);
+      assert.equal(existsSync(viaAliasParent), true);
+      assert.equal(existsSync(wrongSharedState), false);
+
       // Default node ID uses sanitized hostname + random short hex (never cwd).
       const id1 = generateDefaultNodeId("My Host!Name.local");
       const id2 = generateDefaultNodeId("My Host!Name.local");
@@ -486,6 +560,25 @@ void describe("IPC endpoint and SQLite storage", () => {
         },
       );
 
+      // Atomic node-identity.json anchor persistence with 0o600 permissions and passive read.
+      const uninitDir = path.join(dir, "uninit-anchor");
+      assert.equal(readNodeIdentityAnchor(uninitDir).kind, "missing");
+      assert.equal(existsSync(uninitDir), false);
+
+      const anchored = ensureNodeIdentityAnchor(realTarget, "node-alpha");
+      assert.equal(anchored.kind, "ok");
+      if (anchored.kind === "ok") {
+        assert.equal(anchored.identity.nodeId, "node-alpha");
+        assert.equal(statSync(anchored.anchorPath).mode & 0o077, 0);
+      }
+      const anchorConflict = ensureNodeIdentityAnchor(realTarget, "node-beta");
+      assert.equal(anchorConflict.kind, "corrupt");
+      const anchorReRead = readNodeIdentityAnchor(realTarget);
+      assert.equal(anchorReRead.kind, "ok");
+      if (anchorReRead.kind === "ok") {
+        assert.equal(anchorReRead.identity.nodeId, "node-alpha");
+      }
+
       // Atomic config persistence with 0o600 permissions and immutable nodeId.
       mkdirSync(realTarget, { recursive: true, mode: 0o700 });
       const missingCfg = readNodeConfig(realTarget);
@@ -498,11 +591,17 @@ void describe("IPC endpoint and SQLite storage", () => {
         assert.equal(statSync(persisted.configPath).mode & 0o077, 0);
       }
 
-      // Calling ensurePersistedNodeId again never overwrites existing nodeId.
+      // Calling ensurePersistedNodeId with a conflicting nodeId flags conflict without overwriting disk config.json.
       const kept = ensurePersistedNodeId(realTarget, "node-beta");
-      assert.equal(kept.kind, "ok");
-      if (kept.kind === "ok") {
-        assert.equal(kept.config.nodeId, "node-alpha");
+      assert.equal(kept.kind, "corrupt");
+      if (kept.kind === "corrupt") {
+        assert.match(kept.error, /node-alpha/u);
+        assert.match(kept.error, /node-beta/u);
+      }
+      const persistedAfterConflict = readNodeConfig(realTarget);
+      assert.equal(persistedAfterConflict.kind, "ok");
+      if (persistedAfterConflict.kind === "ok") {
+        assert.equal(persistedAfterConflict.config.nodeId, "node-alpha");
       }
 
       // Corrupt config.json is detected and never overwritten.

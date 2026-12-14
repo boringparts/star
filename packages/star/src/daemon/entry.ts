@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  existsSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -23,9 +24,11 @@ import {
 
 import { stripParentAgentPollution } from "../shared/env.ts";
 import {
+  ensureNodeIdentityAnchor,
   ensurePersistedNodeId,
   generateDefaultNodeId,
   readNodeConfig,
+  readNodeIdentityAnchor,
   validateNodeNameEnv,
 } from "../shared/node-config.ts";
 import { probeOwnerSocket } from "../shared/owner-probe.ts";
@@ -307,7 +310,7 @@ async function runDaemon(): Promise<void> {
   let realStateDir: string;
   try {
     paths = resolveStarPaths(daemonEnv, homedir());
-    realStateDir = ensureCanonicalDirectory(paths.stateDir, 0o700);
+    realStateDir = ensureCanonicalDirectory(paths.stateDirRealpath, 0o700);
   } catch (error) {
     reportFatalStartupError(daemonEnv, {
       code: "INVALID_STATE_DIR",
@@ -328,21 +331,47 @@ async function runDaemon(): Promise<void> {
     });
   }
 
-  const initialDiskConfig = readNodeConfig(realStateDir);
-  if (
-    initialDiskConfig.kind === "ok" &&
-    initialDiskConfig.config.nodeId !== undefined &&
-    requestedEnvNodeName !== undefined &&
-    initialDiskConfig.config.nodeId !== requestedEnvNodeName
-  ) {
+  const initialAnchor = readNodeIdentityAnchor(realStateDir);
+  if (initialAnchor.kind === "corrupt") {
     reportFatalStartupError(daemonEnv, {
       code: "NODE_IDENTITY_CONFLICT",
       category: "node_conflict",
-      message: `Node at '${realStateDir}' is already initialized with nodeId '${initialDiskConfig.config.nodeId}'; refusing conflicting STAR_NODE_NAME '${requestedEnvNodeName}'.`,
+      message: initialAnchor.error,
       details: {
-        persistedNodeId: initialDiskConfig.config.nodeId,
+        stateDirRealpath: realStateDir,
+        recommendedAction: `Inspect or repair '${initialAnchor.anchorPath}' before starting the daemon.`,
+      },
+    });
+    return;
+  }
+
+  const initialDiskConfig = readNodeConfig(
+    realStateDir,
+    initialAnchor.kind === "ok"
+      ? { expectedNodeId: initialAnchor.identity.nodeId }
+      : undefined,
+  );
+  const preKnownNodeId =
+    initialAnchor.kind === "ok"
+      ? initialAnchor.identity.nodeId
+      : !existsSync(paths.dbPath) && initialDiskConfig.kind === "ok"
+        ? initialDiskConfig.config.nodeId
+        : undefined;
+  if (
+    preKnownNodeId !== undefined &&
+    requestedEnvNodeName !== undefined &&
+    preKnownNodeId !== requestedEnvNodeName
+  ) {
+    const recommendedAction = `Unset STAR_NODE_NAME or set STAR_NODE_NAME='${preKnownNodeId}' to match the initialized node identity.`;
+    reportFatalStartupError(daemonEnv, {
+      code: "NODE_IDENTITY_CONFLICT",
+      category: "node_conflict",
+      message: `Node at '${realStateDir}' is already initialized with nodeId '${preKnownNodeId}'; refusing conflicting STAR_NODE_NAME '${requestedEnvNodeName}'. ${recommendedAction}`,
+      details: {
+        persistedNodeId: preKnownNodeId,
         requestedNodeId: requestedEnvNodeName,
         stateDirRealpath: realStateDir,
+        recommendedAction,
       },
     });
     return;
@@ -354,8 +383,17 @@ async function runDaemon(): Promise<void> {
   let ownerServer: net.Server | undefined;
   let boundOwnerSocket = false;
   let ownerRecordWritten = false;
-  let ownerRecord: DaemonOwnerRecord | undefined;
-  const pendingOwnerProbes = new Set<net.Socket>();
+  let ownerRecord: DaemonOwnerRecord = {
+    pid: process.pid,
+    ...(preKnownNodeId !== undefined ? { nodeId: preKnownNodeId } : {}),
+    daemonInstanceId,
+    ipcEndpoint: paths.ipcEndpoint,
+    stateDirRealpath: realStateDir,
+    stateDirRealpathHash: paths.stateDirRealpathHash,
+    protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
+    startedAt,
+    shuttingDown: false,
+  };
   const activeOwnerSockets = new Set<net.Socket>();
 
   let storage: StarStorage | undefined;
@@ -382,7 +420,7 @@ async function runDaemon(): Promise<void> {
   });
 
   const writeOwnerRecordToSocket = (socket: net.Socket) => {
-    if (ownerRecord === undefined || socket.destroyed) {
+    if (socket.destroyed) {
       return;
     }
     const payload: DaemonOwnerRecord = {
@@ -436,10 +474,6 @@ async function runDaemon(): Promise<void> {
     }
 
     // Release state-dir owner lock only after SQLite and business IPC are completely closed.
-    for (const sock of pendingOwnerProbes) {
-      sock.destroy();
-    }
-    pendingOwnerProbes.clear();
     for (const sock of activeOwnerSockets) {
       sock.destroy();
     }
@@ -521,13 +555,15 @@ async function runDaemon(): Promise<void> {
           // Same endpoint and stateDir already managed by a concurrent/existing daemon: exit quietly.
           return;
         } else {
+          const nodeDesc =
+            rec.nodeId !== undefined ? `nodeId='${rec.nodeId}', ` : "";
           reportFatalStartupError(daemonEnv, {
             code: "STATE_DIR_ALREADY_MANAGED",
             category: "node_conflict",
-            message: `State directory '${realStateDir}' is already managed by daemon pid ${String(rec.pid)} (nodeId='${rec.nodeId}', instance='${rec.daemonInstanceId}') on IPC endpoint '${rec.ipcEndpoint}'; refusing to start a second daemon on '${paths.ipcEndpoint}'.`,
+            message: `State directory '${realStateDir}' is already managed by daemon pid ${String(rec.pid)} (${nodeDesc}instance='${rec.daemonInstanceId}') on IPC endpoint '${rec.ipcEndpoint}'; refusing to start a second daemon on '${paths.ipcEndpoint}'.`,
             details: {
               pid: rec.pid,
-              nodeId: rec.nodeId,
+              ...(rec.nodeId !== undefined ? { nodeId: rec.nodeId } : {}),
               daemonInstanceId: rec.daemonInstanceId,
               ownerIpcEndpoint: rec.ipcEndpoint,
               requestedIpcEndpoint: paths.ipcEndpoint,
@@ -547,13 +583,8 @@ async function runDaemon(): Promise<void> {
           activeOwnerSockets.add(socket);
           socket.once("close", () => {
             activeOwnerSockets.delete(socket);
-            pendingOwnerProbes.delete(socket);
           });
-          if (ownerRecord !== undefined) {
-            writeOwnerRecordToSocket(socket);
-          } else {
-            pendingOwnerProbes.add(socket);
-          }
+          writeOwnerRecordToSocket(socket);
         });
 
         await new Promise<void>((resolve, reject) => {
@@ -653,10 +684,12 @@ async function runDaemon(): Promise<void> {
     const dbStart = performance.now();
     const minFreeDiskBytes = parseMinFreeDiskBytes(daemonEnv);
     const preferredNodeId =
-      initialDiskConfig.kind === "ok" &&
-      initialDiskConfig.config.nodeId !== undefined
-        ? initialDiskConfig.config.nodeId
-        : (requestedEnvNodeName ?? generateDefaultNodeId());
+      initialAnchor.kind === "ok"
+        ? initialAnchor.identity.nodeId
+        : initialDiskConfig.kind === "ok" &&
+            initialDiskConfig.config.nodeId !== undefined
+          ? initialDiskConfig.config.nodeId
+          : (requestedEnvNodeName ?? generateDefaultNodeId());
 
     storage = new StarStorage({
       dbPath: paths.dbPath,
@@ -667,17 +700,58 @@ async function runDaemon(): Promise<void> {
     });
 
     if (
+      initialAnchor.kind === "ok" &&
+      storage.wasNodeInitializedBeforeOpen &&
+      storage.nodeId !== initialAnchor.identity.nodeId
+    ) {
+      const recommendedAction = `Inspect '${initialAnchor.anchorPath}' and SQLite metadata before starting the daemon.`;
+      reportFatalStartupError(daemonEnv, {
+        code: "NODE_IDENTITY_CONFLICT",
+        category: "node_conflict",
+        message: `Node identity anchor at '${initialAnchor.anchorPath}' specifies '${initialAnchor.identity.nodeId}', which conflicts with initialized storage nodeId '${storage.nodeId}'. ${recommendedAction}`,
+        details: {
+          persistedNodeId: storage.nodeId,
+          requestedNodeId: initialAnchor.identity.nodeId,
+          stateDirRealpath: realStateDir,
+          recommendedAction,
+        },
+      });
+      await cleanupAndDrain();
+      return;
+    }
+
+    if (
       requestedEnvNodeName !== undefined &&
       storage.wasNodeInitializedBeforeOpen &&
       storage.nodeId !== requestedEnvNodeName
     ) {
+      const recommendedAction = `Unset STAR_NODE_NAME or set STAR_NODE_NAME='${storage.nodeId}' to match the initialized node identity.`;
       reportFatalStartupError(daemonEnv, {
         code: "NODE_IDENTITY_CONFLICT",
         category: "node_conflict",
-        message: `Node at '${realStateDir}' is already initialized with nodeId '${storage.nodeId}'; refusing conflicting STAR_NODE_NAME '${requestedEnvNodeName}'.`,
+        message: `Node at '${realStateDir}' is already initialized with nodeId '${storage.nodeId}'; refusing conflicting STAR_NODE_NAME '${requestedEnvNodeName}'. ${recommendedAction}`,
         details: {
           persistedNodeId: storage.nodeId,
           requestedNodeId: requestedEnvNodeName,
+          stateDirRealpath: realStateDir,
+          recommendedAction,
+        },
+      });
+      await cleanupAndDrain();
+      return;
+    }
+
+    const anchorAfterInit = ensureNodeIdentityAnchor(
+      realStateDir,
+      storage.nodeId,
+    );
+    if (anchorAfterInit.kind === "corrupt") {
+      reportFatalStartupError(daemonEnv, {
+        code: "NODE_IDENTITY_CONFLICT",
+        category: "node_conflict",
+        message: anchorAfterInit.error,
+        details: {
+          persistedNodeId: storage.nodeId,
           stateDirRealpath: realStateDir,
         },
       });
@@ -685,10 +759,7 @@ async function runDaemon(): Promise<void> {
       return;
     }
 
-    const configAfterSync =
-      initialDiskConfig.kind === "corrupt"
-        ? initialDiskConfig
-        : ensurePersistedNodeId(realStateDir, storage.nodeId);
+    const configAfterSync = ensurePersistedNodeId(realStateDir, storage.nodeId);
 
     const dbInitMs = Number((performance.now() - dbStart).toFixed(2));
 
@@ -720,20 +791,9 @@ async function runDaemon(): Promise<void> {
     app = createDaemonApp(coordinator);
 
     ownerRecord = {
-      pid: process.pid,
+      ...ownerRecord,
       nodeId: storage.nodeId,
-      daemonInstanceId,
-      ipcEndpoint: paths.ipcEndpoint,
-      stateDirRealpath: realStateDir,
-      stateDirRealpathHash: paths.stateDirRealpathHash,
-      protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
-      startedAt,
-      shuttingDown: false,
     };
-    for (const sock of pendingOwnerProbes) {
-      writeOwnerRecordToSocket(sock);
-    }
-    pendingOwnerProbes.clear();
 
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);

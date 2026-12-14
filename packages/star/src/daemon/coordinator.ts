@@ -443,7 +443,9 @@ export class DaemonCoordinator {
       this.#persistedDefaultHubUrl = options.persistedDefaultHubUrl ?? null;
       this.#persistedHubTokens = options.persistedHubTokens ?? {};
     } else {
-      const diskConfig = readNodeConfig(this.#stateDirRealpath);
+      const diskConfig = readNodeConfig(this.#stateDirRealpath, {
+        expectedNodeId: options.storage.nodeId,
+      });
       if (diskConfig.kind === "corrupt") {
         this.#configState = "corrupt";
         this.#configError = diskConfig.error;
@@ -943,6 +945,7 @@ export class DaemonCoordinator {
     const baseSummary = summarizeDaemonConfig({
       stateDirRealpath: this.#stateDirRealpath,
       env: this.#daemonEnv,
+      expectedNodeId: this.#storage.nodeId,
       ...(this.#loadedConfigDigest !== undefined
         ? { loadedDigest: this.#loadedConfigDigest }
         : {}),

@@ -27,6 +27,7 @@ import type { DaemonApi } from "../daemon/app.ts";
 import { stripParentAgentPollution } from "../shared/env.ts";
 import {
   readNodeConfig,
+  readNodeIdentityAnchor,
   summarizeDaemonConfig,
   validateNodeNameEnv,
 } from "../shared/node-config.ts";
@@ -188,10 +189,13 @@ function validateAndResolvePaths(options: {
 } {
   const nodeNameCheck = validateNodeNameEnv(options.env);
   if (!nodeNameCheck.ok) {
+    const recommendedAction =
+      "Unset STAR_NODE_NAME or set it to 1-128 characters from [A-Za-z0-9._-] (not '.' or '..').";
     throw new DaemonRpcError({
       category: "invalid_argument",
       code: nodeNameCheck.code,
-      message: nodeNameCheck.message,
+      message: `${nodeNameCheck.message} ${recommendedAction}`,
+      details: { recommendedAction },
       retryable: false,
     });
   }
@@ -201,12 +205,15 @@ function validateAndResolvePaths(options: {
     paths = resolveStarPaths(options.env, options.homeDir ?? homedir());
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const isSocketPath = message.includes("STAR_SOCKET_PATH");
+    const recommendedAction = isSocketPath
+      ? "Provide a shorter STAR_SOCKET_PATH (at most 96 UTF-8 bytes) or unset STAR_SOCKET_PATH."
+      : "Check STAR_STATE_DIR and ensure it resolves to a valid directory path.";
     throw new DaemonRpcError({
       category: "invalid_argument",
-      code: message.includes("STAR_SOCKET_PATH")
-        ? "INVALID_SOCKET_PATH"
-        : "INVALID_STATE_DIR",
+      code: isSocketPath ? "INVALID_SOCKET_PATH" : "INVALID_STATE_DIR",
       message,
+      details: { recommendedAction },
       cause: error,
       retryable: false,
     });
@@ -215,10 +222,16 @@ function validateAndResolvePaths(options: {
   try {
     const st = statSync(paths.stateDirRealpath);
     if (!st.isDirectory()) {
+      const recommendedAction =
+        "Point STAR_STATE_DIR to a directory path rather than an existing file.";
       throw new DaemonRpcError({
         category: "invalid_argument",
         code: "INVALID_STATE_DIR",
-        message: `State directory path '${paths.stateDirRealpath}' exists and is not a directory.`,
+        message: `State directory path '${paths.stateDirRealpath}' exists and is not a directory. ${recommendedAction}`,
+        details: {
+          stateDirRealpath: paths.stateDirRealpath,
+          recommendedAction,
+        },
         retryable: false,
       });
     }
@@ -228,10 +241,16 @@ function validateAndResolvePaths(options: {
     }
     const code = getErrorCode(error);
     if (code !== "ENOENT" && code !== "ENOTDIR") {
+      const recommendedAction =
+        "Check filesystem permissions for STAR_STATE_DIR and retry.";
       throw new DaemonRpcError({
         category: "invalid_argument",
         code: "INVALID_STATE_DIR",
         message: `Cannot inspect state directory '${paths.stateDirRealpath}': ${error instanceof Error ? error.message : String(error)}`,
+        details: {
+          stateDirRealpath: paths.stateDirRealpath,
+          recommendedAction,
+        },
         cause: error,
         retryable: false,
       });
@@ -533,9 +552,10 @@ function throwForOwnerManagedElsewhere(
   paths: StarPaths,
 ): never {
   const rec = ownerProbe.record;
+  const nodeDesc = rec?.nodeId !== undefined ? `nodeId='${rec.nodeId}', ` : "";
   const endpointInfo =
     rec !== undefined
-      ? `pid ${String(rec.pid)} (nodeId='${rec.nodeId}', instance='${rec.daemonInstanceId}') on IPC endpoint '${rec.ipcEndpoint}'`
+      ? `pid ${String(rec.pid)} (${nodeDesc}instance='${rec.daemonInstanceId}') on IPC endpoint '${rec.ipcEndpoint}'`
       : "an active daemon process";
   const recommendedAction =
     rec !== undefined
@@ -550,7 +570,7 @@ function throwForOwnerManagedElsewhere(
       ...(rec !== undefined
         ? {
             pid: rec.pid,
-            nodeId: rec.nodeId,
+            ...(rec.nodeId !== undefined ? { nodeId: rec.nodeId } : {}),
             daemonInstanceId: rec.daemonInstanceId,
             ownerIpcEndpoint: rec.ipcEndpoint,
           }
@@ -591,6 +611,7 @@ function buildFallbackDaemonStatus(options: {
     config: summarizeDaemonConfig({
       stateDirRealpath: options.paths.stateDirRealpath,
       env: options.env,
+      expectedNodeId: options.health.nodeId,
     }),
   };
 }
@@ -617,6 +638,9 @@ function buildStatusFromOwnerRecord(options: {
     config: summarizeDaemonConfig({
       stateDirRealpath: options.paths.stateDirRealpath,
       env: options.env,
+      ...(options.record.nodeId !== undefined
+        ? { expectedNodeId: options.record.nodeId }
+        : {}),
     }),
   };
 }
@@ -638,39 +662,212 @@ async function fetchRichDaemonStatus(options: {
     const client = hc<DaemonApi>("http://star.local", {
       fetch: options.ipcFetch,
     });
-    const res = await client.v1.daemon.status.$get(undefined, {
-      init: { signal: controller.signal },
-    });
-    if (res.status === 200) {
-      const parsed = daemonStatusResultSchema.safeParse(await res.json());
-      if (parsed.success) {
-        return {
-          ...parsed.data,
-          stateDir: options.paths.stateDir,
-          ipcEndpoint: options.paths.ipcEndpoint,
-          ...(options.alreadyRunning !== undefined
-            ? { alreadyRunning: options.alreadyRunning }
-            : {}),
-        };
+    let res: Response;
+    try {
+      res = await client.v1.daemon.status.$get(undefined, {
+        init: { signal: controller.signal },
+      });
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw toAbortError(options.signal.reason);
       }
+      const timedOut =
+        controller.signal.aborted ||
+        (error instanceof Error && error.name === "AbortError");
+      if (timedOut) {
+        const recommendedAction =
+          "Check whether the running daemon is overloaded or wedged, and inspect its process state before intervening.";
+        throw new DaemonRpcError({
+          category: "transport_failed",
+          code: "DAEMON_UNRESPONSIVE",
+          message: `Daemon status request to '${options.paths.ipcEndpoint}' timed out after ${String(options.timeoutMs)}ms. ${recommendedAction}`,
+          details: {
+            status: "unresponsive",
+            ipcEndpoint: options.paths.ipcEndpoint,
+            stateDirRealpath: options.paths.stateDirRealpath,
+            timedOut: true,
+            recommendedAction,
+          },
+          cause: error,
+          retryable: true,
+        });
+      }
+      throw new DaemonRpcError({
+        category: "transport_failed",
+        code: "DAEMON_TRANSPORT_FAILED",
+        message: `Failed requesting daemon status from '${options.paths.ipcEndpoint}': ${error instanceof Error ? error.message : String(error)}`,
+        details: {
+          ipcEndpoint: options.paths.ipcEndpoint,
+          stateDirRealpath: options.paths.stateDirRealpath,
+        },
+        cause: error,
+        retryable: true,
+      });
     }
-  } catch {
-    if (options.signal?.aborted) {
-      throw toAbortError(options.signal.reason);
+
+    if (res.status === 404) {
+      // Lightweight test stubs that only serve /healthz return HTTP 404 here.
+      return buildFallbackDaemonStatus({
+        health: options.health,
+        paths: options.paths,
+        env: options.env,
+        ...(options.alreadyRunning !== undefined
+          ? { alreadyRunning: options.alreadyRunning }
+          : {}),
+      });
     }
-    // Fall back to /healthz summary if /v1/daemon/status is unavailable on a mock server.
+
+    if (res.status >= 500) {
+      const recommendedAction =
+        "Check whether the running daemon is healthy or inspect daemon diagnostics before retrying.";
+      throw new DaemonRpcError({
+        category: "transport_failed",
+        code: "DAEMON_UNRESPONSIVE",
+        message: `Daemon at '${options.paths.ipcEndpoint}' returned HTTP ${String(res.status)} from /v1/daemon/status. ${recommendedAction}`,
+        details: {
+          status: "unresponsive",
+          ipcEndpoint: options.paths.ipcEndpoint,
+          httpStatus: res.status,
+          recommendedAction,
+        },
+        retryable: true,
+      });
+    }
+
+    if (res.status !== 200) {
+      throw new DaemonRpcError({
+        category: "invalid_response",
+        code: "INVALID_RESPONSE_SCHEMA",
+        message: `Daemon at '${options.paths.ipcEndpoint}' returned unexpected HTTP ${String(res.status)} from /v1/daemon/status.`,
+        details: {
+          ipcEndpoint: options.paths.ipcEndpoint,
+          httpStatus: res.status,
+        },
+        retryable: false,
+      });
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = await res.json();
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw toAbortError(options.signal.reason);
+      }
+      if (controller.signal.aborted) {
+        throw new DaemonRpcError({
+          category: "transport_failed",
+          code: "DAEMON_UNRESPONSIVE",
+          message: `Daemon status response body from '${options.paths.ipcEndpoint}' timed out.`,
+          details: {
+            status: "unresponsive",
+            ipcEndpoint: options.paths.ipcEndpoint,
+            timedOut: true,
+          },
+          cause: error,
+          retryable: true,
+        });
+      }
+      throw new DaemonRpcError({
+        category: "invalid_response",
+        code: "INVALID_RESPONSE_JSON",
+        message: `Daemon at '${options.paths.ipcEndpoint}' returned malformed JSON from /v1/daemon/status.`,
+        details: { ipcEndpoint: options.paths.ipcEndpoint },
+        cause: error,
+        retryable: false,
+      });
+    }
+
+    const parsed = daemonStatusResultSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      throw new DaemonRpcError({
+        category: "invalid_response",
+        code: "INVALID_RESPONSE_SCHEMA",
+        message: `Daemon status response from '${options.paths.ipcEndpoint}' failed schema validation: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`,
+        details: {
+          ipcEndpoint: options.paths.ipcEndpoint,
+          issues: parsed.error.issues.map((issue) => ({
+            path: issue.path.map(String),
+            message: issue.message,
+          })),
+        },
+        retryable: false,
+      });
+    }
+
+    return {
+      ...parsed.data,
+      stateDir: options.paths.stateDir,
+      ipcEndpoint: options.paths.ipcEndpoint,
+      ...(options.alreadyRunning !== undefined
+        ? { alreadyRunning: options.alreadyRunning }
+        : {}),
+    };
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", onParentAbort);
   }
-  return buildFallbackDaemonStatus({
-    health: options.health,
-    paths: options.paths,
-    env: options.env,
-    ...(options.alreadyRunning !== undefined
-      ? { alreadyRunning: options.alreadyRunning }
-      : {}),
-  });
+}
+
+function resolveStoppedNodeIdentityOrThrow(options: {
+  readonly paths: StarPaths;
+  readonly requestedNodeName: string | undefined;
+}): {
+  readonly anchoredNodeId: string | undefined;
+  readonly persistedNodeId: string | undefined;
+} {
+  const anchor = readNodeIdentityAnchor(options.paths.stateDirRealpath);
+  if (anchor.kind === "corrupt") {
+    const recommendedAction = `Inspect or repair '${anchor.anchorPath}' before continuing.`;
+    throw new DaemonRpcError({
+      category: "node_conflict",
+      code: "NODE_IDENTITY_CONFLICT",
+      message: `${anchor.error} ${recommendedAction}`,
+      details: {
+        status: "node_conflict",
+        stateDirRealpath: options.paths.stateDirRealpath,
+        ipcEndpoint: options.paths.ipcEndpoint,
+        recommendedAction,
+      },
+      retryable: false,
+    });
+  }
+
+  const anchoredNodeId =
+    anchor.kind === "ok" ? anchor.identity.nodeId : undefined;
+  const diskConfig = readNodeConfig(
+    options.paths.stateDirRealpath,
+    anchoredNodeId !== undefined
+      ? { expectedNodeId: anchoredNodeId }
+      : undefined,
+  );
+  const persistedNodeId =
+    anchoredNodeId ??
+    (diskConfig.kind === "ok" ? diskConfig.config.nodeId : undefined);
+
+  if (
+    persistedNodeId !== undefined &&
+    options.requestedNodeName !== undefined &&
+    persistedNodeId !== options.requestedNodeName
+  ) {
+    const recommendedAction = `Unset STAR_NODE_NAME or set STAR_NODE_NAME='${persistedNodeId}' to match the initialized node identity.`;
+    throw new DaemonRpcError({
+      category: "node_conflict",
+      code: "NODE_IDENTITY_CONFLICT",
+      message: `Node at '${options.paths.stateDirRealpath}' is already initialized with nodeId '${persistedNodeId}'; refusing conflicting STAR_NODE_NAME '${options.requestedNodeName}'. ${recommendedAction}`,
+      details: {
+        status: "node_conflict",
+        persistedNodeId,
+        requestedNodeId: options.requestedNodeName,
+        stateDirRealpath: options.paths.stateDirRealpath,
+        ipcEndpoint: options.paths.ipcEndpoint,
+        recommendedAction,
+      },
+      retryable: false,
+    });
+  }
+
+  return { anchoredNodeId, persistedNodeId };
 }
 
 /**
@@ -689,7 +886,6 @@ export async function probeDaemonStatus(options: {
   }
 
   const { paths, requestedNodeName } = validateAndResolvePaths(options);
-  const diskConfig = readNodeConfig(paths.stateDirRealpath);
   const ipcFetch = createIpcFetch(paths.ipcEndpoint);
   const timeoutMs = options.probeTimeoutMs ?? 1500;
 
@@ -756,35 +952,17 @@ export async function probeDaemonStatus(options: {
     throwForOwnerManagedElsewhere(ownerProbe, paths);
   }
 
-  if (
-    diskConfig.kind === "ok" &&
-    diskConfig.config.nodeId !== undefined &&
-    requestedNodeName !== undefined &&
-    diskConfig.config.nodeId !== requestedNodeName
-  ) {
-    const recommendedAction = `Unset STAR_NODE_NAME or set STAR_NODE_NAME='${diskConfig.config.nodeId}' to match the initialized node identity.`;
-    throw new DaemonRpcError({
-      category: "node_conflict",
-      code: "NODE_IDENTITY_CONFLICT",
-      message: `Node at '${paths.stateDirRealpath}' is already initialized with nodeId '${diskConfig.config.nodeId}'; refusing conflicting STAR_NODE_NAME '${requestedNodeName}'. ${recommendedAction}`,
-      details: {
-        status: "node_conflict",
-        persistedNodeId: diskConfig.config.nodeId,
-        requestedNodeId: requestedNodeName,
-        stateDirRealpath: paths.stateDirRealpath,
-        ipcEndpoint: paths.ipcEndpoint,
-        recommendedAction,
-      },
-      retryable: false,
-    });
-  }
+  const { anchoredNodeId, persistedNodeId } = resolveStoppedNodeIdentityOrThrow(
+    {
+      paths,
+      requestedNodeName,
+    },
+  );
 
   return {
     status: "not_running",
     running: false,
-    ...(diskConfig.kind === "ok" && diskConfig.config.nodeId !== undefined
-      ? { nodeId: diskConfig.config.nodeId }
-      : {}),
+    ...(persistedNodeId !== undefined ? { nodeId: persistedNodeId } : {}),
     stateDir: paths.stateDir,
     stateDirRealpath: paths.stateDirRealpath,
     stateDirRealpathHash: paths.stateDirRealpathHash,
@@ -794,6 +972,9 @@ export async function probeDaemonStatus(options: {
     config: summarizeDaemonConfig({
       stateDirRealpath: paths.stateDirRealpath,
       env: options.env,
+      ...(anchoredNodeId !== undefined
+        ? { expectedNodeId: anchoredNodeId }
+        : {}),
     }),
   };
 }
@@ -992,30 +1173,13 @@ export async function ensureDaemonClient(options: {
         throwForOwnerManagedElsewhere(initialOwnerProbe, paths);
       }
     }
-    const diskConfig = readNodeConfig(paths.stateDirRealpath);
-    if (
-      diskConfig.kind === "ok" &&
-      diskConfig.config.nodeId !== undefined &&
-      requestedNodeName !== undefined &&
-      diskConfig.config.nodeId !== requestedNodeName
-    ) {
-      throw new DaemonRpcError({
-        category: "node_conflict",
-        code: "NODE_IDENTITY_CONFLICT",
-        message: `Node at '${paths.stateDirRealpath}' is already initialized with nodeId '${diskConfig.config.nodeId}'; refusing conflicting STAR_NODE_NAME '${requestedNodeName}'.`,
-        details: {
-          status: "node_conflict",
-          persistedNodeId: diskConfig.config.nodeId,
-          requestedNodeId: requestedNodeName,
-          stateDirRealpath: paths.stateDirRealpath,
-          ipcEndpoint: paths.ipcEndpoint,
-        },
-        retryable: false,
-      });
-    }
+    resolveStoppedNodeIdentityOrThrow({
+      paths,
+      requestedNodeName,
+    });
   }
 
-  ensureCanonicalDirectory(paths.stateDir, 0o700);
+  ensureCanonicalDirectory(paths.stateDirRealpath, 0o700);
   if (process.platform !== "win32") {
     mkdirSync(path.dirname(paths.ipcEndpoint), {
       recursive: true,

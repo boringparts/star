@@ -22,6 +22,13 @@ import {
 
 export { normalizeHubUrl, type NormalizedHubUrlResult };
 
+export const nodeIdentityAnchorSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  nodeId: nodeIdSchema,
+  initializedAt: z.string().min(1),
+});
+export type NodeIdentityAnchor = z.output<typeof nodeIdentityAnchorSchema>;
+
 export const persistedHubCredentialSchema = z.strictObject({
   ingestToken: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -172,6 +179,20 @@ export function computePersistedConfigDigest(
     .digest("hex");
 }
 
+export type ReadNodeIdentityAnchorResult =
+  | { readonly kind: "missing"; readonly anchorPath: string }
+  | {
+      readonly kind: "ok";
+      readonly anchorPath: string;
+      readonly identity: NodeIdentityAnchor;
+      readonly permissionsTooBroad: boolean;
+    }
+  | {
+      readonly kind: "corrupt";
+      readonly anchorPath: string;
+      readonly error: string;
+    };
+
 export type ReadNodeConfigResult =
   | { readonly kind: "missing"; readonly configPath: string }
   | {
@@ -187,34 +208,45 @@ export type ReadNodeConfigResult =
       readonly error: string;
     };
 
-/**
- * Passively reads and validates `${stateDirRealpath}/config.json` without creating
- * directories or files.
- */
-export function readNodeConfig(stateDirRealpath: string): ReadNodeConfigResult {
-  const configPath = path.join(stateDirRealpath, "config.json");
+function readStrictJsonFile<TSchema extends z.ZodType>(options: {
+  readonly filePath: string;
+  readonly label: string;
+  readonly schema: TSchema;
+}):
+  | { readonly kind: "missing"; readonly filePath: string }
+  | {
+      readonly kind: "ok";
+      readonly filePath: string;
+      readonly value: z.output<TSchema>;
+      readonly permissionsTooBroad: boolean;
+    }
+  | {
+      readonly kind: "corrupt";
+      readonly filePath: string;
+      readonly error: string;
+    } {
   let rawText: string;
   try {
-    rawText = readFileSync(configPath, "utf8");
+    rawText = readFileSync(options.filePath, "utf8");
   } catch (error) {
     const code =
       typeof error === "object" && error !== null && "code" in error
         ? error.code
         : undefined;
     if (code === "ENOENT" || code === "ENOTDIR") {
-      return { kind: "missing", configPath };
+      return { kind: "missing", filePath: options.filePath };
     }
     return {
       kind: "corrupt",
-      configPath,
-      error: `Failed reading node config '${configPath}': ${error instanceof Error ? error.message : String(error)}`,
+      filePath: options.filePath,
+      error: `Failed reading ${options.label} '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 
   let permissionsTooBroad = false;
   if (process.platform !== "win32") {
     try {
-      const mode = statSync(configPath).mode;
+      const mode = statSync(options.filePath).mode;
       permissionsTooBroad = (mode & 0o077) !== 0;
     } catch {
       // Ignore stat race.
@@ -227,12 +259,12 @@ export function readNodeConfig(stateDirRealpath: string): ReadNodeConfigResult {
   } catch (error) {
     return {
       kind: "corrupt",
-      configPath,
-      error: `Invalid JSON in '${configPath}': ${error instanceof Error ? error.message : String(error)}`,
+      filePath: options.filePath,
+      error: `Invalid JSON in '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 
-  const parsed = persistedNodeConfigSchema.safeParse(parsedJson);
+  const parsed = options.schema.safeParse(parsedJson);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     const where =
@@ -241,17 +273,149 @@ export function readNodeConfig(stateDirRealpath: string): ReadNodeConfigResult {
         : "";
     return {
       kind: "corrupt",
+      filePath: options.filePath,
+      error: `Invalid ${options.label} in '${options.filePath}': ${where}${issue?.message ?? "schema validation failed."}`,
+    };
+  }
+
+  return {
+    kind: "ok",
+    filePath: options.filePath,
+    value: parsed.data,
+    permissionsTooBroad,
+  };
+}
+
+function writeJsonFile0600Atomic(filePath: string, value: unknown): void {
+  const dir = path.dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const base = path.basename(filePath);
+  const tempPath = path.join(
+    dir,
+    `.${base}.tmp-${String(process.pid)}-${randomBytes(4).toString("hex")}`,
+  );
+  const body = `${JSON.stringify(value, null, 2)}\n`;
+  try {
+    writeFileSync(tempPath, body, { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") {
+      chmodSync(tempPath, 0o600);
+    }
+    renameSync(tempPath, filePath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Passively reads and validates `${stateDirRealpath}/node-identity.json` without
+ * creating directories or files.
+ */
+export function readNodeIdentityAnchor(
+  stateDirRealpath: string,
+): ReadNodeIdentityAnchorResult {
+  const anchorPath = path.join(stateDirRealpath, "node-identity.json");
+  const result = readStrictJsonFile({
+    filePath: anchorPath,
+    label: "node identity anchor",
+    schema: nodeIdentityAnchorSchema,
+  });
+  if (result.kind === "missing") {
+    return { kind: "missing", anchorPath };
+  }
+  if (result.kind === "corrupt") {
+    return { kind: "corrupt", anchorPath, error: result.error };
+  }
+  return {
+    kind: "ok",
+    anchorPath,
+    identity: result.value,
+    permissionsTooBroad: result.permissionsTooBroad,
+  };
+}
+
+/**
+ * Writes the immutable internal node identity anchor (`0o600`) when missing,
+ * never overwriting an existing anchor or a corrupt anchor file.
+ */
+export function ensureNodeIdentityAnchor(
+  stateDirRealpath: string,
+  nodeId: string,
+): ReadNodeIdentityAnchorResult {
+  const existing = readNodeIdentityAnchor(stateDirRealpath);
+  if (existing.kind === "corrupt") {
+    return existing;
+  }
+  if (existing.kind === "ok") {
+    if (existing.identity.nodeId === nodeId) {
+      return existing;
+    }
+    return {
+      kind: "corrupt",
+      anchorPath: existing.anchorPath,
+      error: `Node identity anchor conflict in '${existing.anchorPath}': initialized nodeId is '${existing.identity.nodeId}', refusing conflicting nodeId '${nodeId}'.`,
+    };
+  }
+  const initial: NodeIdentityAnchor = nodeIdentityAnchorSchema.parse({
+    schemaVersion: 1,
+    nodeId,
+    initializedAt: new Date().toISOString(),
+  });
+  writeJsonFile0600Atomic(existing.anchorPath, initial);
+  return readNodeIdentityAnchor(stateDirRealpath);
+}
+
+export function formatNodeConfigIdentityConflictError(options: {
+  readonly configPath: string;
+  readonly configuredNodeId: string;
+  readonly expectedNodeId: string;
+}): string {
+  return `Node identity conflict in '${options.configPath}': config.json specifies nodeId '${options.configuredNodeId}', which conflicts with initialized nodeId '${options.expectedNodeId}'; node renaming is not permitted.`;
+}
+
+/**
+ * Passively reads and validates `${stateDirRealpath}/config.json` without creating
+ * directories or files. When `options.expectedNodeId` is provided, an explicit
+ * mismatched `config.nodeId` is reported as a corrupt/conflicting config.
+ */
+export function readNodeConfig(
+  stateDirRealpath: string,
+  options?: { readonly expectedNodeId?: string },
+): ReadNodeConfigResult {
+  const configPath = path.join(stateDirRealpath, "config.json");
+  const result = readStrictJsonFile({
+    filePath: configPath,
+    label: "node config",
+    schema: persistedNodeConfigSchema,
+  });
+  if (result.kind === "missing") {
+    return { kind: "missing", configPath };
+  }
+  if (result.kind === "corrupt") {
+    return { kind: "corrupt", configPath, error: result.error };
+  }
+  if (
+    options?.expectedNodeId !== undefined &&
+    result.value.nodeId !== undefined &&
+    result.value.nodeId !== options.expectedNodeId
+  ) {
+    return {
+      kind: "corrupt",
       configPath,
-      error: `Invalid node config in '${configPath}': ${where}${issue?.message ?? "schema validation failed."}`,
+      error: formatNodeConfigIdentityConflictError({
+        configPath,
+        configuredNodeId: result.value.nodeId,
+        expectedNodeId: options.expectedNodeId,
+      }),
     };
   }
 
   return {
     kind: "ok",
     configPath,
-    config: parsed.data,
-    digest: computePersistedConfigDigest(parsed.data),
-    permissionsTooBroad,
+    config: result.value,
+    digest: computePersistedConfigDigest(result.value),
+    permissionsTooBroad: result.permissionsTooBroad,
   };
 }
 
@@ -262,24 +426,9 @@ export function writeNodeConfigAtomic(
   stateDirRealpath: string,
   config: PersistedNodeConfig,
 ): { readonly configPath: string; readonly digest: string } {
-  mkdirSync(stateDirRealpath, { recursive: true, mode: 0o700 });
   const configPath = path.join(stateDirRealpath, "config.json");
-  const tempPath = path.join(
-    stateDirRealpath,
-    `.config.json.tmp-${String(process.pid)}-${randomBytes(4).toString("hex")}`,
-  );
   const validated = persistedNodeConfigSchema.parse(config);
-  const body = `${JSON.stringify(validated, null, 2)}\n`;
-  try {
-    writeFileSync(tempPath, body, { encoding: "utf8", mode: 0o600 });
-    if (process.platform !== "win32") {
-      chmodSync(tempPath, 0o600);
-    }
-    renameSync(tempPath, configPath);
-  } catch (error) {
-    rmSync(tempPath, { force: true });
-    throw error;
-  }
+  writeJsonFile0600Atomic(configPath, validated);
   return {
     configPath,
     digest: computePersistedConfigDigest(validated),
@@ -288,13 +437,14 @@ export function writeNodeConfigAtomic(
 
 /**
  * Mirrors the initialized `nodeId` into `${stateDirRealpath}/config.json` if missing
- * or unset, never overwriting an already-persisted `nodeId` or a corrupt file.
+ * or unset, reporting a conflict (`corrupt`) if `config.json` specifies a different
+ * `nodeId` and never silently overwriting user edits or corrupt files.
  */
 export function ensurePersistedNodeId(
   stateDirRealpath: string,
   nodeId: string,
 ): ReadNodeConfigResult {
-  const existing = readNodeConfig(stateDirRealpath);
+  const existing = readNodeConfig(stateDirRealpath, { expectedNodeId: nodeId });
   if (existing.kind === "corrupt") {
     return existing;
   }
@@ -308,7 +458,7 @@ export function ensurePersistedNodeId(
       updatedAt: new Date().toISOString(),
     };
     writeNodeConfigAtomic(stateDirRealpath, updated);
-    return readNodeConfig(stateDirRealpath);
+    return readNodeConfig(stateDirRealpath, { expectedNodeId: nodeId });
   }
 
   const initial: PersistedNodeConfig = {
@@ -319,7 +469,7 @@ export function ensurePersistedNodeId(
     updatedAt: new Date().toISOString(),
   };
   writeNodeConfigAtomic(stateDirRealpath, initial);
-  return readNodeConfig(stateDirRealpath);
+  return readNodeConfig(stateDirRealpath, { expectedNodeId: nodeId });
 }
 
 /**
@@ -330,8 +480,14 @@ export function summarizeDaemonConfig(options: {
   readonly stateDirRealpath: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly loadedDigest?: string;
+  readonly expectedNodeId?: string;
 }): DaemonConfigSummary {
-  const disk = readNodeConfig(options.stateDirRealpath);
+  const disk = readNodeConfig(
+    options.stateDirRealpath,
+    options.expectedNodeId !== undefined
+      ? { expectedNodeId: options.expectedNodeId }
+      : undefined,
+  );
   const envArchive = resolveArchiveConfig(options.env);
 
   let archiveMode: "local_only" | "hub" = "local_only";

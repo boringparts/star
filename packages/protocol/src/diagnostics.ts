@@ -30,7 +30,7 @@ export type HealthzResponse = DaemonHealthResponse;
 
 export const daemonOwnerRecordSchema = z.object({
   pid: z.number().int().positive(),
-  nodeId: nodeIdSchema,
+  nodeId: nodeIdSchema.optional(),
   daemonInstanceId: z.string().min(1),
   ipcEndpoint: z.string().min(1),
   stateDirRealpath: z.string().min(1),

@@ -465,6 +465,7 @@ export type StatusCommandResult =
       readonly category: StarClientErrorCategory;
       readonly code: string;
       readonly message: string;
+      readonly details?: Readonly<Record<string, unknown>>;
     };
 
 export async function executeStatusCommand(
@@ -490,6 +491,7 @@ export async function executeStatusCommand(
         category: error.category,
         code: error.code,
         message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
       };
     }
     throw error;
@@ -507,6 +509,7 @@ export type ListCommandResult =
       readonly category: StarClientErrorCategory;
       readonly code: string;
       readonly message: string;
+      readonly details?: Readonly<Record<string, unknown>>;
     };
 
 export async function executeListCommand(
@@ -540,6 +543,7 @@ export async function executeListCommand(
         category: error.category,
         code: error.code,
         message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
       };
     }
     throw error;
