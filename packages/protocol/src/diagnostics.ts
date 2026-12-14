@@ -24,6 +24,36 @@ export const managedWorkerProcessSchema = z.object({
 });
 export type ManagedWorkerProcess = z.output<typeof managedWorkerProcessSchema>;
 
+export const hubOutboxAuthStateSchema = z.enum([
+  "ok",
+  "missing_token",
+  "rejected",
+]);
+export type HubOutboxAuthState = z.output<typeof hubOutboxAuthStateSchema>;
+
+export const hubOutboxAuthSourceSchema = z.enum([
+  "persisted",
+  "ephemeral",
+  "none",
+]);
+export type HubOutboxAuthSource = z.output<typeof hubOutboxAuthSourceSchema>;
+
+export const hubOutboxSyncStatusSchema = z.object({
+  hubUrl: z.string().min(1),
+  isDefault: z.boolean().optional(),
+  authState: hubOutboxAuthStateSchema,
+  authAvailable: z.boolean().optional(),
+  authSource: hubOutboxAuthSourceSchema.optional(),
+  pendingCount: z.number().int().nonnegative(),
+  pendingBytes: z.number().int().nonnegative(),
+  ackedCount: z.number().int().nonnegative(),
+  lastFactAckAt: isoTimestampSchema.optional(),
+  lastHeartbeatAt: isoTimestampSchema.optional(),
+  lastSyncAt: isoTimestampSchema.optional(),
+  lastSyncError: z.string().optional(),
+});
+export type HubOutboxSyncStatus = z.output<typeof hubOutboxSyncStatusSchema>;
+
 export const daemonDiagnosticsSchema = z.object({
   nodeId: nodeIdSchema,
   pid: z.number().int().positive(),
@@ -50,8 +80,11 @@ export const daemonDiagnosticsSchema = z.object({
     pendingCount: z.number().int().nonnegative(),
     pendingBytes: z.number().int().nonnegative(),
     ackedCount: z.number().int().nonnegative(),
+    lastFactAckAt: isoTimestampSchema.optional(),
+    lastHeartbeatAt: isoTimestampSchema.optional(),
     lastSyncAt: isoTimestampSchema.optional(),
     lastSyncError: z.string().optional(),
+    hubs: z.array(hubOutboxSyncStatusSchema).optional(),
   }),
   harnesses: z.array(harnessHealthSchema),
   transcriptGapsCount: z.number().int().nonnegative(),

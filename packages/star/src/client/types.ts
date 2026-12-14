@@ -6,11 +6,16 @@ import type {
   EffortSelection,
   ExecutionTarget,
   KnownHarness,
+  MilestoneControlEvent,
+  MilestoneControlType,
+  MilestoneEvent,
+  MilestoneKind,
   ObservedTarget,
   SessionArchiveSyncStatus,
   SessionListResponse,
   SessionStatusResponse,
   TargetDivergence,
+  TranscriptCompleteness,
   Turn,
   TurnError,
   TurnErrorCode,
@@ -29,11 +34,16 @@ export type {
   EffortSelection,
   ExecutionTarget,
   KnownHarness,
+  MilestoneControlEvent,
+  MilestoneControlType,
+  MilestoneEvent,
+  MilestoneKind,
   ObservedTarget,
   SessionArchiveSyncStatus,
   SessionListResponse,
   SessionStatusResponse,
   TargetDivergence,
+  TranscriptCompleteness,
   Turn,
   TurnError,
   TurnErrorCode,
@@ -104,6 +114,90 @@ export type GetStatusInput = {
 /** Discriminated union returned by `StarClient.getStatus`. */
 export type StatusResult = SessionStatusResponse | TurnStatusResponse;
 
+/** Input for creating an unstarted agent session with an explicit target and workspace. */
+export type CreateSessionInput = {
+  readonly harness: HarnessId;
+  readonly model: string;
+  readonly effort?: string;
+  readonly workspace: WorkspaceMode;
+  readonly cwd?: string;
+  readonly requestId?: string;
+};
+
+/** Receipt returned immediately after durable session creation or idempotent replay. */
+export type CreateSessionResult = {
+  readonly session: AgentSession;
+  readonly reused: boolean;
+};
+
+/** Input for dispatching a prompt turn to an existing open agent session. */
+export type SendTurnInput = {
+  readonly sessionId: SessionId;
+  readonly prompt: string;
+  readonly requestId?: string;
+};
+
+/** Receipt returned immediately after durable turn acceptance or idempotent replay. */
+export type SendTurnResult = {
+  readonly session: AgentSession;
+  readonly turn: Turn;
+  readonly reused: boolean;
+};
+
+/** Input for atomically creating a session and dispatching its first turn. */
+export type InvokeInput = {
+  readonly harness: HarnessId;
+  readonly model: string;
+  readonly effort?: string;
+  readonly workspace: WorkspaceMode;
+  readonly cwd?: string;
+  readonly prompt: string;
+  readonly requestId?: string;
+};
+
+/** Receipt returned immediately after atomic session and first-turn acceptance or idempotent replay. */
+export type InvokeResult = {
+  readonly session: AgentSession;
+  readonly turn: Turn;
+  readonly reused: boolean;
+};
+
+/** Target scope for `StarClient.subscribeMilestones`. */
+export type SubscribeMilestonesTarget =
+  | {
+      readonly sessionId: SessionId;
+      readonly turnId?: TurnId;
+      readonly id?: undefined;
+    }
+  | {
+      readonly sessionId?: undefined;
+      readonly turnId: TurnId;
+      readonly id?: undefined;
+    }
+  | {
+      readonly id: string;
+      readonly sessionId?: undefined;
+      readonly turnId?: undefined;
+    };
+
+/** Input for reading or following ordered milestones for a session or turn. */
+export type SubscribeMilestonesInput = SubscribeMilestonesTarget & {
+  readonly tail?: number;
+  readonly afterSeq?: number;
+  readonly follow?: boolean;
+};
+
+/** Frame yielded by `StarClient.subscribeMilestones`. */
+export type MilestoneStreamFrame =
+  | {
+      readonly kind: "milestone";
+      readonly event: MilestoneEvent;
+    }
+  | {
+      readonly kind: "control";
+      readonly control: MilestoneControlEvent;
+    };
+
 /**
  * Typed Node.js client for interacting with the local `star` node daemon
  * over IPC without spawning a shell or bypassing daemon rules.
@@ -128,4 +222,24 @@ export interface StarClient {
     input: GetStatusInput,
     options?: RequestCallOptions,
   ): Promise<StatusResult>;
+
+  createSession(
+    input: CreateSessionInput,
+    options?: RequestCallOptions,
+  ): Promise<CreateSessionResult>;
+
+  sendTurn(
+    input: SendTurnInput,
+    options?: RequestCallOptions,
+  ): Promise<SendTurnResult>;
+
+  invoke(
+    input: InvokeInput,
+    options?: RequestCallOptions,
+  ): Promise<InvokeResult>;
+
+  subscribeMilestones(
+    input: SubscribeMilestonesInput,
+    options?: RequestCallOptions,
+  ): AsyncIterable<MilestoneStreamFrame>;
 }

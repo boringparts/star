@@ -5,7 +5,10 @@ import {
   harnessHealthSchema,
   rawCatalogSchema,
 } from "./catalog.ts";
-import { daemonDiagnosticsSchema } from "./diagnostics.ts";
+import {
+  daemonDiagnosticsSchema,
+  hubOutboxAuthStateSchema,
+} from "./diagnostics.ts";
 import {
   attachmentIdSchema,
   entryIdSchema,
@@ -15,7 +18,11 @@ import {
   sessionIdSchema,
   turnIdSchema,
 } from "./identifiers.ts";
-import { milestoneEventSchema } from "./milestone.ts";
+import {
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
+  milestoneEventSchema,
+} from "./milestone.ts";
 import {
   agentSessionLifecycleSchema,
   agentSessionSchema,
@@ -84,6 +91,7 @@ export type CreateSessionRequest = z.output<typeof createSessionRequestSchema>;
 export const createSessionResponseSchema = z.object({
   session: agentSessionSchema,
   idempotentReplay: z.boolean(),
+  reused: z.boolean().optional(),
 });
 export type CreateSessionResponse = z.output<
   typeof createSessionResponseSchema
@@ -110,6 +118,7 @@ export const invokeResponseSchema = z.object({
   session: agentSessionSchema,
   turn: turnSchema,
   idempotentReplay: z.boolean(),
+  reused: z.boolean().optional(),
 });
 export type InvokeResponse = z.output<typeof invokeResponseSchema>;
 
@@ -187,15 +196,30 @@ export const interruptResponseSchema = z.object({
 export type InterruptResponse = z.output<typeof interruptResponseSchema>;
 
 export const milestonesQuerySchema = z.object({
+  turnId: turnIdSchema.optional(),
   tail: z
     .string()
     .regex(/^[1-9]\d*$/u, "tail must be a positive integer.")
     .transform(Number)
+    .refine(
+      (value) =>
+        Number.isSafeInteger(value) &&
+        value >= 1 &&
+        value <= MAX_MILESTONES_TAIL,
+      `tail must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+    )
     .optional(),
   afterSeq: z
     .string()
     .regex(/^\d+$/u, "afterSeq must be a non-negative integer.")
     .transform(Number)
+    .refine(
+      (value) =>
+        Number.isSafeInteger(value) &&
+        value >= 0 &&
+        value <= MAX_MILESTONE_AFTER_SEQ,
+      "afterSeq must be a non-negative safe integer.",
+    )
     .optional(),
   follow: z.enum(["true", "false"]).optional(),
 });
@@ -247,8 +271,11 @@ export const sessionArchiveSyncStatusSchema = z.object({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   state: z.enum(["local_only", "pending", "confirmed"]),
+  authState: hubOutboxAuthStateSchema.optional(),
   pendingCount: z.number().int().nonnegative(),
   pendingBytes: z.number().int().nonnegative(),
+  lastFactAckAt: isoTimestampSchema.optional(),
+  lastHeartbeatAt: isoTimestampSchema.optional(),
   lastSyncAt: isoTimestampSchema.optional(),
   lastNodeContactAt: isoTimestampSchema.optional(),
   lastSyncError: z.string().min(1).optional(),

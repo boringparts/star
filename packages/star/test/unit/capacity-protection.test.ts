@@ -723,7 +723,10 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
               archiveMode: "hub",
               archiveHubUrl: hubUrl,
             }),
-            getIngestToken: () => ingestToken,
+            resolveHubAuth: (url) =>
+              url === hubUrl
+                ? { token: ingestToken, source: "ephemeral" }
+                : { token: null, source: "none" },
             heartbeatIntervalMs: 60_000,
           });
         try {
@@ -968,7 +971,10 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
               archiveMode: "hub",
               archiveHubUrl: hubUrl,
             }),
-            getIngestToken: () => ingestToken,
+            resolveHubAuth: (url) =>
+              url === hubUrl
+                ? { token: ingestToken, source: "ephemeral" }
+                : { token: null, source: "none" },
             heartbeatIntervalMs: 60_000,
           });
 
