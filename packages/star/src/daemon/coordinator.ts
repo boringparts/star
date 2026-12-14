@@ -55,6 +55,7 @@ import {
   type WorkspaceMode,
   type WorktreeRetentionReason,
 } from "@star/protocol";
+import type { CallerArchiveIntent } from "@star/protocol";
 
 import {
   createAgyAdapter,
@@ -77,6 +78,7 @@ import {
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
 import {
+  fingerprintToken,
   readNodeConfig,
   summarizeDaemonConfig,
   writeNodeConfigAtomic,
@@ -93,6 +95,7 @@ import {
   inspectWorkerProcessExecution,
   isDiskFullError,
   isLiveManagedWorkerAssessment,
+  type QuotaSnapshotOriginScope,
   type SettleTurnInput,
   StarStorage,
   type SessionArchiveSyncStatus,
@@ -117,6 +120,10 @@ import {
   resolveExistingDirectory,
   resolveMainRepoRoot,
 } from "../worktree/repo-root.ts";
+import {
+  resolveSessionArchiveIntent,
+  type SessionArchiveIntentResolution,
+} from "./archive-intent.ts";
 import {
   buildIdempotencyConflictError,
   computeCreateRequestFingerprint,
@@ -772,17 +779,30 @@ export class DaemonCoordinator {
 
   #saveQuotaSnapshotSafely(
     snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">,
+    options?: {
+      readonly originScope?: QuotaSnapshotOriginScope;
+      readonly targetHubUrl?: string;
+      readonly resolveNodeDefaultHub?: boolean;
+    },
   ): QuotaSnapshot | undefined {
-    const archive = this.getArchiveConfig();
-    const targetHubUrl =
-      archive.ok && archive.archiveMode === "hub"
-        ? archive.archiveHubUrl
-        : undefined;
+    const originScope = options?.originScope ?? "node_probe";
+    let targetHubUrl =
+      originScope === "local_only_turn" ? undefined : options?.targetHubUrl;
+    if (
+      originScope !== "local_only_turn" &&
+      targetHubUrl === undefined &&
+      options?.resolveNodeDefaultHub !== false
+    ) {
+      const archive = this.getArchiveConfig();
+      if (archive.ok && archive.archiveMode === "hub") {
+        targetHubUrl = archive.archiveHubUrl;
+      }
+    }
     try {
-      return this.#storage.saveQuotaSnapshot(
-        snapshot,
-        targetHubUrl !== undefined ? { targetHubUrl } : undefined,
-      );
+      return this.#storage.saveQuotaSnapshot(snapshot, {
+        originScope,
+        ...(targetHubUrl !== undefined ? { targetHubUrl } : {}),
+      });
     } catch (error) {
       if (!isDiskFullError(error)) {
         throw error;
@@ -911,7 +931,9 @@ export class DaemonCoordinator {
         models: [],
       },
     );
-    const quotaSnapshots = this.#storage.getLatestQuotaSnapshots();
+    const quotaSnapshots = this.#storage.getLatestQuotaSnapshots({
+      originScopes: ["node_probe"],
+    });
     return {
       ...(catalog !== undefined ? { catalog } : {}),
       diagnostics,
@@ -1224,8 +1246,91 @@ export class DaemonCoordinator {
     };
   }
 
-  #retainInFlightArchiveHub(archiveConfig: ResolvedArchiveConfig): () => void {
-    if (!archiveConfig.ok || archiveConfig.archiveMode !== "hub") {
+  #resolveArchiveIntentForRequest(input: {
+    readonly localOnly?: boolean | undefined;
+    readonly callerArchiveIntent?: CallerArchiveIntent | undefined;
+  }): SessionArchiveIntentResolution {
+    const disk = readNodeConfig(this.#stateDirRealpath);
+    const configState: "ok" | "missing" | "corrupt" =
+      disk.kind === "corrupt"
+        ? "corrupt"
+        : disk.kind === "ok"
+          ? "ok"
+          : this.#configState === "corrupt"
+            ? "corrupt"
+            : "missing";
+    const configError =
+      disk.kind === "corrupt" ? disk.error : this.#configError;
+    const hasPendingConfigChanges =
+      disk.kind === "ok"
+        ? disk.digest !== this.#loadedConfigDigest
+        : disk.kind === "missing"
+          ? this.#loadedConfigDigest !== null
+          : false;
+
+    const envArchive = resolveArchiveConfig(this.#daemonEnv);
+    let effectiveSource: "none" | "persisted" | "ephemeral_env" = "none";
+    let effectiveHubUrl: string | undefined;
+    let effectiveTokenFingerprint: string | undefined;
+    let daemonArchiveError: string | undefined;
+    let daemonArchiveErrorCode:
+      | "INVALID_HUB_URL"
+      | "INCOMPLETE_HUB_ENV_PAIR"
+      | "HUB_READ_TOKEN_CANNOT_ARCHIVE"
+      | "NODE_CONFIG_CORRUPT"
+      | undefined;
+
+    if (this.#persistedDefaultHubUrl !== null) {
+      effectiveSource = "persisted";
+      effectiveHubUrl = this.#persistedDefaultHubUrl;
+      const persistedToken = this.#persistedHubTokens[effectiveHubUrl];
+      if (persistedToken !== undefined && persistedToken.length > 0) {
+        effectiveTokenFingerprint = fingerprintToken(persistedToken);
+      }
+    } else if (!this.#ephemeralDefaultSuppressed) {
+      if (!envArchive.ok) {
+        daemonArchiveError = envArchive.message;
+        daemonArchiveErrorCode = envArchive.code;
+      } else if (envArchive.archiveMode === "hub") {
+        effectiveSource = "ephemeral_env";
+        effectiveHubUrl = envArchive.archiveHubUrl;
+        const ephToken = this.#ephemeralHubTokens.get(effectiveHubUrl);
+        if (ephToken !== undefined && ephToken.length > 0) {
+          effectiveTokenFingerprint = fingerprintToken(ephToken);
+        }
+      }
+    }
+
+    return resolveSessionArchiveIntent({
+      ...(input.localOnly !== undefined ? { localOnly: input.localOnly } : {}),
+      ...(input.callerArchiveIntent !== undefined
+        ? { callerArchiveIntent: input.callerArchiveIntent }
+        : {}),
+      daemon: {
+        configState,
+        ...(configError !== undefined ? { configError } : {}),
+        hasPendingConfigChanges,
+        effectiveSource,
+        ...(effectiveHubUrl !== undefined ? { effectiveHubUrl } : {}),
+        ...(effectiveTokenFingerprint !== undefined
+          ? { effectiveTokenFingerprint }
+          : {}),
+        ...(daemonArchiveError !== undefined ? { daemonArchiveError } : {}),
+        ...(daemonArchiveErrorCode !== undefined
+          ? { daemonArchiveErrorCode }
+          : {}),
+      },
+    });
+  }
+
+  #retainInFlightArchiveHub(
+    archiveConfig: SessionArchiveIntentResolution | ResolvedArchiveConfig,
+  ): () => void {
+    if (
+      !archiveConfig.ok ||
+      archiveConfig.archiveMode !== "hub" ||
+      archiveConfig.archiveHubUrl === undefined
+    ) {
       return () => {};
     }
     const url = archiveConfig.archiveHubUrl;
@@ -2598,6 +2703,7 @@ export class DaemonCoordinator {
         effort: input.effort,
         workspace: input.workspace,
         cwd: input.cwd,
+        localOnly: input.localOnly,
       });
 
       if (requestId !== undefined) {
@@ -2641,21 +2747,25 @@ export class DaemonCoordinator {
         };
       }
 
-      const archiveConfig = this.getArchiveConfig();
-      if (!archiveConfig.ok) {
+      const archiveResolution = this.#resolveArchiveIntentForRequest({
+        localOnly: input.localOnly,
+        callerArchiveIntent: input.callerArchiveIntent,
+      });
+      if (!archiveResolution.ok) {
         return {
           ok: false,
           error: {
-            status: 422,
+            status: 409,
             body: {
-              code: archiveConfig.code,
-              message: archiveConfig.message,
+              code: archiveResolution.code,
+              message: archiveResolution.message,
             },
           },
         };
       }
 
-      const releaseInFlightHub = this.#retainInFlightArchiveHub(archiveConfig);
+      const releaseInFlightHub =
+        this.#retainInFlightArchiveHub(archiveResolution);
       try {
         const preparedGuard =
           await this.#acquireInheritedWorktreeAndCheckCapacity({
@@ -2731,9 +2841,10 @@ export class DaemonCoordinator {
               ...(inheritedWorktreePath !== undefined
                 ? { inheritedWorktreePath }
                 : {}),
-              archiveMode: archiveConfig.archiveMode,
-              ...(archiveConfig.archiveMode === "hub"
-                ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+              archiveMode: archiveResolution.archiveMode,
+              ...(archiveResolution.archiveMode === "hub" &&
+              archiveResolution.archiveHubUrl !== undefined
+                ? { archiveHubUrl: archiveResolution.archiveHubUrl }
                 : {}),
             });
 
@@ -3118,6 +3229,9 @@ export class DaemonCoordinator {
         workspace: input.workspace,
         cwd: input.cwd,
         prompt: input.prompt,
+        ...(input.localOnly !== undefined
+          ? { localOnly: input.localOnly }
+          : {}),
       });
 
       const effortSelection =
@@ -3167,21 +3281,25 @@ export class DaemonCoordinator {
         };
       }
 
-      const archiveConfig = this.getArchiveConfig();
-      if (!archiveConfig.ok) {
+      const archiveResolution = this.#resolveArchiveIntentForRequest({
+        localOnly: input.localOnly,
+        callerArchiveIntent: input.callerArchiveIntent,
+      });
+      if (!archiveResolution.ok) {
         return {
           ok: false,
           error: {
-            status: 422,
+            status: 409,
             body: {
-              code: archiveConfig.code,
-              message: archiveConfig.message,
+              code: archiveResolution.code,
+              message: archiveResolution.message,
             },
           },
         };
       }
 
-      const releaseInFlightHub = this.#retainInFlightArchiveHub(archiveConfig);
+      const releaseInFlightHub =
+        this.#retainInFlightArchiveHub(archiveResolution);
       try {
         // Defer target validation until `prepareWorkspace` resolves the actual execution
         // directory (`worktree` checkout or `inherit` cwd), while still acquiring any
@@ -3289,9 +3407,10 @@ export class DaemonCoordinator {
                 ? { inheritedWorktreePath }
                 : {}),
               prompt: input.prompt,
-              archiveMode: archiveConfig.archiveMode,
-              ...(archiveConfig.archiveMode === "hub"
-                ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+              archiveMode: archiveResolution.archiveMode,
+              ...(archiveResolution.archiveMode === "hub" &&
+              archiveResolution.archiveHubUrl !== undefined
+                ? { archiveHubUrl: archiveResolution.archiveHubUrl }
                 : {}),
             });
 
@@ -3786,7 +3905,16 @@ export class DaemonCoordinator {
     }
 
     if (event.kind === "quota_snapshot") {
-      const saved = this.#saveQuotaSnapshotSafely(event.snapshot);
+      const isLocalOnlySession = session.archiveMode === "local_only";
+      const saved = this.#saveQuotaSnapshotSafely(event.snapshot, {
+        originScope: isLocalOnlySession
+          ? "local_only_turn"
+          : "archiveable_turn",
+        ...(!isLocalOnlySession && session.archiveHubUrl !== undefined
+          ? { targetHubUrl: session.archiveHubUrl }
+          : {}),
+        resolveNodeDefaultHub: false,
+      });
       if (saved !== undefined) {
         turnRuntime.latestQuotaSnapshotId = saved.snapshotId;
       }
@@ -3854,6 +3982,12 @@ export class DaemonCoordinator {
         turnRuntime.latestQuotaSnapshotId ??
         this.#storage.getLatestQuotaSnapshotForHarness(
           session.executionTarget.harness,
+          {
+            originScopes:
+              session.archiveMode === "local_only"
+                ? ["local_only_turn", "node_probe"]
+                : ["node_probe"],
+          },
         )?.snapshotId;
       try {
         this.#storage.appendUsageLedger({

@@ -2094,7 +2094,11 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                   "turn-one",
                 ],
                 cwd: envCtx.repoDir,
-                env: envCtx.env,
+                env: {
+                  ...envCtx.env,
+                  STAR_HUB_URL: proxyA.proxyUrl,
+                  STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
+                },
               });
               assert.equal(invA.exitCode, 0, invA.stderr);
               const invAData = parseStructuredData<{

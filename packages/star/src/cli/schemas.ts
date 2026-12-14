@@ -68,6 +68,7 @@ export const createInputSchema = z.object({
   workspace: workspaceModeSchema,
   cwd: z.string().min(1).optional(),
   requestId: requestIdSchema.optional(),
+  localOnly: z.boolean().optional(),
 });
 
 export const createOutputSchema = z.object({
@@ -100,6 +101,7 @@ export const invokeInputSchema = z.object({
   prompt: z.string().min(1),
   detach: z.boolean().default(false),
   requestId: requestIdSchema.optional(),
+  localOnly: z.boolean().optional(),
 });
 
 export const invokeAcceptedOutputSchema = z.object({

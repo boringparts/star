@@ -570,6 +570,11 @@ function formatDaemonStatusText(payload: DaemonStatusResult) {
       `ConfigError: ${toSingleSafeLine(payload.config.configError, payload.config.configError)}`,
     );
   }
+  if (payload.config.archiveConfigError !== undefined) {
+    lines.push(
+      `ArchiveConfigError: ${toSingleSafeLine(payload.config.archiveConfigError, payload.config.archiveConfigError)}`,
+    );
+  }
   if (payload.runtime !== undefined) {
     lines.push(
       `Runtime: startedAt=${payload.runtime.startedAt} openSessions=${String(payload.runtime.openSessionsCount)} activeTurns=${String(payload.runtime.activeTurnsCount)} unknownTurns=${String(payload.runtime.unknownTurnsCount)} subscribers=${String(payload.runtime.activeLogSubscribers)} workers=${String(payload.runtime.managedWorkersCount)}`,
@@ -1078,6 +1083,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
             placeholder: "id",
             description: "Optional idempotency request identifier.",
           },
+          localOnly: {
+            kind: "flag",
+            longOption: "--local-only",
+            description:
+              "Keep this session strictly local on the node without uploading to any Hub.",
+          },
         },
         input: createInputSchema,
         outputs: (mode) => {
@@ -1372,6 +1383,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--request-id",
             placeholder: "id",
             description: "Optional idempotency request identifier.",
+          },
+          localOnly: {
+            kind: "flag",
+            longOption: "--local-only",
+            description:
+              "Keep this session strictly local on the node without uploading to any Hub.",
           },
         },
         input: invokeInputSchema,

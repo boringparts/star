@@ -12,6 +12,7 @@ import {
   canonicalSha256,
   canonicalizeValue,
   canDispatchTurn,
+  callerArchiveIntentSchema,
   closeRequestSchema,
   configApplyRequestSchema,
   configApplyResponseSchema,
@@ -485,8 +486,73 @@ void describe("@star/protocol domain contracts", () => {
       workspace: "worktree",
       cwd: "/tmp/repo",
       requestId: "req-create-1",
+      localOnly: true,
+      callerArchiveIntent: {
+        hubUrlPresent: false,
+        ingestTokenPresent: false,
+        readTokenPresent: false,
+      },
     });
     assert.equal(createReq.workspace, "worktree");
+    assert.equal(createReq.localOnly, true);
+
+    assert.equal(
+      createSessionRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "worktree",
+        cwd: "/tmp/repo",
+        archiveMode: "local_only",
+      }).success,
+      false,
+    );
+
+    const invokeReq = invokeRequestSchema.parse({
+      harness: "codex",
+      model: "gpt-5-codex",
+      workspace: "inherit",
+      cwd: "/tmp/repo",
+      prompt: "run once",
+      localOnly: false,
+      callerArchiveIntent: {
+        hubUrlPresent: true,
+        hubUrl: "http://127.0.0.1:4310",
+        ingestTokenPresent: true,
+        ingestTokenFingerprint: "0123456789abcdef",
+        readTokenPresent: false,
+      },
+    });
+    assert.equal(invokeReq.localOnly, false);
+    assert.equal(
+      invokeRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "inherit",
+        cwd: "/tmp/repo",
+        prompt: "bad override",
+        archiveHubUrl: "http://127.0.0.1:4310",
+      }).success,
+      false,
+    );
+    assert.equal(
+      callerArchiveIntentSchema.safeParse({
+        hubUrlPresent: true,
+        hubUrl: "http://127.0.0.1:4310",
+        ingestTokenPresent: true,
+        ingestToken: "plaintext-secret",
+        readTokenPresent: false,
+      }).success,
+      false,
+    );
+    assert.equal(
+      callerArchiveIntentSchema.safeParse({
+        hubUrlPresent: false,
+        ingestTokenPresent: true,
+        ingestTokenFingerprint: "not-hex",
+        readTokenPresent: false,
+      }).success,
+      false,
+    );
 
     assert.equal(
       createSessionRequestSchema.safeParse({
@@ -544,6 +610,27 @@ void describe("@star/protocol domain contracts", () => {
       sendTurnRequestSchema.safeParse({
         prompt: "switch harness",
         harness: "opencode",
+      }).success,
+      false,
+    );
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "flip local only",
+        localOnly: true,
+      }).success,
+      false,
+    );
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "override hub",
+        archiveMode: "local_only",
+      }).success,
+      false,
+    );
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "override hub url",
+        archiveHubUrl: "http://127.0.0.1:4310",
       }).success,
       false,
     );

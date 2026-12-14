@@ -87,7 +87,8 @@ function mapClientErrorToRejection(error: StarClientError): RejectionResult {
       : error.category === "not_found"
         ? 404
         : error.category === "state_conflict" ||
-            error.category === "node_conflict"
+            error.category === "node_conflict" ||
+            error.category === "config_conflict"
           ? 409
           : 422);
   const existingSessionId =
@@ -158,6 +159,7 @@ export async function executeCreateCommand(
     readonly workspace: "worktree" | "inherit";
     readonly cwd?: string | undefined;
     readonly requestId?: string | undefined;
+    readonly localOnly?: boolean | undefined;
   },
 ): Promise<CreateCommandResult> {
   try {
@@ -171,6 +173,9 @@ export async function executeCreateCommand(
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         ...(input.requestId !== undefined
           ? { requestId: input.requestId }
+          : {}),
+        ...(input.localOnly !== undefined
+          ? { localOnly: input.localOnly }
           : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
@@ -311,6 +316,7 @@ export async function executeInvokeCommand(
     readonly prompt: string;
     readonly detach: boolean;
     readonly requestId?: string | undefined;
+    readonly localOnly?: boolean | undefined;
   },
 ): Promise<InvokeCommandResult> {
   const payload = {
@@ -321,6 +327,7 @@ export async function executeInvokeCommand(
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
     prompt: input.prompt,
     ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
+    ...(input.localOnly !== undefined ? { localOnly: input.localOnly } : {}),
   };
   return await runDispatchCommand({
     deps,

@@ -85,6 +85,24 @@ export const daemonErrorBodySchema = z.object({
 });
 export type DaemonErrorBody = z.output<typeof daemonErrorBodySchema>;
 
+/**
+ * Sanitised archival-intent metadata forwarded by a client CLI or SDK caller.
+ * Never carries plaintext Hub tokens or credential-bearing URLs.
+ */
+export const callerArchiveIntentSchema = z.strictObject({
+  hubUrlPresent: z.boolean(),
+  hubUrl: z.string().min(1).optional(),
+  hubUrlError: z.string().min(1).optional(),
+  ingestTokenPresent: z.boolean(),
+  ingestTokenFingerprint: z
+    .string()
+    .regex(/^[0-9a-f]{16,64}$/iu)
+    .optional(),
+  readTokenPresent: z.boolean(),
+});
+
+export type CallerArchiveIntent = z.infer<typeof callerArchiveIntentSchema>;
+
 export const createSessionRequestSchema = z.strictObject({
   harness: harnessSchema,
   model: modelSchema,
@@ -92,6 +110,8 @@ export const createSessionRequestSchema = z.strictObject({
   workspace: workspaceModeSchema,
   cwd: z.string().min(1),
   requestId: requestIdSchema.optional(),
+  localOnly: z.boolean().optional(),
+  callerArchiveIntent: callerArchiveIntentSchema.optional(),
 });
 export type CreateSessionRequest = z.output<typeof createSessionRequestSchema>;
 
@@ -110,7 +130,7 @@ export const sendTurnRequestSchema = z.strictObject({
 });
 export type SendTurnRequest = z.output<typeof sendTurnRequestSchema>;
 
-export const invokeRequestSchema = z.object({
+export const invokeRequestSchema = z.strictObject({
   harness: harnessSchema,
   model: modelSchema,
   effort: effortSchema.optional(),
@@ -118,6 +138,8 @@ export const invokeRequestSchema = z.object({
   cwd: z.string().min(1),
   prompt: z.string().min(1),
   requestId: requestIdSchema.optional(),
+  localOnly: z.boolean().optional(),
+  callerArchiveIntent: callerArchiveIntentSchema.optional(),
 });
 export type InvokeRequest = z.output<typeof invokeRequestSchema>;
 

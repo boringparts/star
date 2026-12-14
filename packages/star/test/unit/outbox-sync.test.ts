@@ -19,9 +19,15 @@ import { hc } from "hono/client";
 
 import { createDaemonApp } from "../../src/daemon/app.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
-import { normalizeHubUrl, resolveArchiveConfig } from "../../src/shared/env.ts";
 import {
+  buildCallerArchiveIntent,
+  normalizeHubUrl,
+  resolveArchiveConfig,
+} from "../../src/shared/env.ts";
+import {
+  fingerprintToken,
   readNodeConfig,
+  summarizeDaemonConfig,
   writeNodeConfigAtomic,
 } from "../../src/shared/node-config.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
@@ -215,7 +221,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
       archiveMode: "local_only",
     });
     assert.deepStrictEqual(
-      resolveArchiveConfig({ STAR_HUB_URL: "http://127.0.0.1:4310/" }),
+      resolveArchiveConfig({
+        STAR_HUB_URL: "http://127.0.0.1:4310/",
+        STAR_HUB_INGEST_TOKEN: "tok_test_env",
+      }),
       {
         ok: true,
         archiveMode: "hub",
@@ -3565,6 +3574,127 @@ void describe("Outbox storage and OutboxSyncer", () => {
           resolve();
         }
       });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("requires paired STAR_HUB_URL and STAR_HUB_INGEST_TOKEN, rejects read-only token alone, and builds sanitized callerArchiveIntent", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-env-intent-"));
+    try {
+      const secretIngest = "super_secret_ingest_token_xyz";
+      const secretRead = "super_secret_read_token_abc";
+
+      assert.deepStrictEqual(resolveArchiveConfig({}), {
+        ok: true,
+        archiveMode: "local_only",
+      });
+      assert.deepStrictEqual(
+        resolveArchiveConfig({
+          STAR_HUB_URL: "http://127.0.0.1:4310/",
+          STAR_HUB_INGEST_TOKEN: secretIngest,
+        }),
+        {
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: "http://127.0.0.1:4310",
+        },
+      );
+      assert.deepStrictEqual(
+        resolveArchiveConfig({
+          STAR_HUB_URL: "http://127.0.0.1:4310/",
+          STAR_HUB_INGEST_TOKEN: secretIngest,
+          STAR_HUB_READ_TOKEN: secretRead,
+        }),
+        {
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: "http://127.0.0.1:4310",
+        },
+      );
+
+      const urlOnly = resolveArchiveConfig({
+        STAR_HUB_URL: "http://127.0.0.1:4310/",
+      });
+      assert.equal(urlOnly.ok, false);
+      if (!urlOnly.ok) {
+        assert.equal(urlOnly.code, "INCOMPLETE_HUB_ENV_PAIR");
+      }
+
+      const ingestOnly = resolveArchiveConfig({
+        STAR_HUB_INGEST_TOKEN: secretIngest,
+      });
+      assert.equal(ingestOnly.ok, false);
+      if (!ingestOnly.ok) {
+        assert.equal(ingestOnly.code, "INCOMPLETE_HUB_ENV_PAIR");
+        assert.equal(ingestOnly.message.includes(secretIngest), false);
+      }
+
+      const readOnly = resolveArchiveConfig({
+        STAR_HUB_READ_TOKEN: secretRead,
+      });
+      assert.equal(readOnly.ok, false);
+      if (!readOnly.ok) {
+        assert.equal(readOnly.code, "HUB_READ_TOKEN_CANNOT_ARCHIVE");
+        assert.match(readOnly.message, /star-hub/u);
+        assert.match(readOnly.message, /--hub-url/u);
+        assert.match(readOnly.message, /STAR_HUB_INGEST_TOKEN/u);
+        assert.match(readOnly.message, /star setup/u);
+        assert.equal(readOnly.message.includes(secretRead), false);
+      }
+
+      const urlPlusRead = resolveArchiveConfig({
+        STAR_HUB_URL: "http://127.0.0.1:4310",
+        STAR_HUB_READ_TOKEN: secretRead,
+      });
+      assert.equal(urlPlusRead.ok, false);
+      if (!urlPlusRead.ok) {
+        assert.equal(urlPlusRead.code, "HUB_READ_TOKEN_CANNOT_ARCHIVE");
+        assert.equal(urlPlusRead.message.includes(secretRead), false);
+      }
+
+      const validIntent = buildCallerArchiveIntent({
+        STAR_HUB_URL: "  HTTPS://Hub.Example.COM:8443/prefix/// ",
+        STAR_HUB_INGEST_TOKEN: `  ${secretIngest}  `,
+        STAR_HUB_READ_TOKEN: secretRead,
+      });
+      assert.deepStrictEqual(validIntent, {
+        hubUrlPresent: true,
+        hubUrl: "https://hub.example.com:8443/prefix",
+        ingestTokenPresent: true,
+        ingestTokenFingerprint: fingerprintToken(secretIngest),
+        readTokenPresent: true,
+      });
+      assert.equal(JSON.stringify(validIntent).includes(secretIngest), false);
+      assert.equal(JSON.stringify(validIntent).includes(secretRead), false);
+
+      const credIntent = buildCallerArchiveIntent({
+        STAR_HUB_URL: "https://admin:top_secret_pw@hub.example.com",
+      });
+      assert.equal(credIntent.hubUrlPresent, true);
+      assert.equal(credIntent.hubUrl, "<invalid>");
+      assert.ok(credIntent.hubUrlError);
+      assert.equal(JSON.stringify(credIntent).includes("top_secret_pw"), false);
+
+      // Cold summarizeDaemonConfig matches incomplete env pair semantics cleanly.
+      const realDir = realpathSync(dir);
+      const coldIncomplete = summarizeDaemonConfig({
+        stateDirRealpath: realDir,
+        env: { STAR_HUB_URL: "http://127.0.0.1:4310" },
+      });
+      assert.equal(coldIncomplete.archiveMode, "local_only");
+      assert.equal(coldIncomplete.effectiveSource, "none");
+      assert.ok(coldIncomplete.archiveConfigError);
+      assert.match(coldIncomplete.archiveConfigError, /STAR_HUB_INGEST_TOKEN/u);
+
+      const coldReadOnly = summarizeDaemonConfig({
+        stateDirRealpath: realDir,
+        env: { STAR_HUB_READ_TOKEN: secretRead },
+      });
+      assert.equal(coldReadOnly.archiveMode, "local_only");
+      assert.equal(coldReadOnly.effectiveSource, "none");
+      assert.ok(coldReadOnly.archiveConfigError);
+      assert.equal(coldReadOnly.archiveConfigError.includes(secretRead), false);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
