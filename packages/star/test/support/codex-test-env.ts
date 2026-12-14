@@ -349,7 +349,7 @@ export function buildIsolatedPathWithoutHarnesses(
 /**
  * Provisions an empty isolated `CODEX_HOME` inside `packages/star/test-results/`
  * (outside `/tmp`), retains the host `$HOME`, isolates `MINIMAX_DATA_DIR`, excludes
- * `agy`/`mcode` from `PATH`, initializes an isolated git repo, and ensures all
+ * `agy`/`mcode`/`opencode` from `PATH`, initializes an isolated git repo, and ensures all
  * daemon-managed `codex` worker processes exit cleanly on teardown.
  */
 export async function withIsolatedCodexTestEnv(
@@ -397,7 +397,7 @@ export async function withIsolatedCodexTestEnv(
 
   const isolatedPath = buildIsolatedPathWithoutHarnesses(
     options.extraEnv?.PATH ?? process.env.PATH,
-    new Set(["agy", "mcode"]),
+    new Set(["agy", "mcode", "opencode"]),
     rootDir,
   );
 
