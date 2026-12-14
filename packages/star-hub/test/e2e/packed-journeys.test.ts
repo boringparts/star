@@ -15,6 +15,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { z } from "zod";
+
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { runJourneys } from "./run-journeys.ts";
 
@@ -170,6 +172,68 @@ void test(
 
       const passed = await runJourneys({ mode: "packed", packedBin });
       assert.deepStrictEqual(passed, ["packed:hub-queries-and-export:passed"]);
+
+      // Packed binary contract & help alignment checks in isolated consumer environment.
+      const packedRootHelp = runExec(packedBin, ["--help"], consumerDir);
+      assert.match(packedRootHelp, /\nNotes\n/u);
+      assert.match(packedRootHelp, /STAR_HUB_URL/u);
+      assert.match(packedRootHelp, /STAR_HUB_READ_TOKEN/u);
+      assert.match(packedRootHelp, /STAR_MANAGED/u);
+      assert.match(packedRootHelp, /local_only/u);
+
+      const packedSessionsHelp = runExec(
+        packedBin,
+        ["sessions", "--help"],
+        consumerDir,
+      );
+      assert.match(packedSessionsHelp, /--cursor <nextCursor>/u);
+      assert.match(packedSessionsHelp, /1000/u);
+      assert.match(packedSessionsHelp, /\nExamples\n/u);
+
+      const packedSessionHelp = runExec(
+        packedBin,
+        ["session", "--help"],
+        consumerDir,
+      );
+      assert.match(packedSessionHelp, /--cursor <seq>/u);
+      assert.match(packedSessionHelp, /nextTranscriptCursor/u);
+      assert.match(packedSessionHelp, /omitting --limit returns all/iu);
+
+      const packedExportHelp = runExec(
+        packedBin,
+        ["export", "--help"],
+        consumerDir,
+      );
+      assert.match(packedExportHelp, /\[--strict\] \(default: false\)/u);
+      assert.match(packedExportHelp, /observedAt/u);
+      assert.match(packedExportHelp, /recordsCount: 0/u);
+      assert.match(packedExportHelp, /\nExamples\n/u);
+
+      const packedExportInputRaw: unknown = JSON.parse(
+        runExec(packedBin, ["export", "--schema=input"], consumerDir),
+      );
+      const packedExportInput = z
+        .object({
+          fields: z.array(
+            z.object({
+              key: z.string(),
+              default: z.unknown().optional(),
+            }),
+          ),
+        })
+        .parse(packedExportInputRaw);
+      assert.equal(
+        packedExportInput.fields.find((f) => f.key === "strict")?.default,
+        false,
+      );
+
+      const packedExportSummaryRaw: unknown = JSON.parse(
+        runExec(packedBin, ["export", "--schema"], consumerDir),
+      );
+      const packedExportSummary = z
+        .object({ examples: z.array(z.unknown()) })
+        .parse(packedExportSummaryRaw);
+      assert.ok(packedExportSummary.examples.length >= 1);
 
       // Artifact-level STAR_MANAGED=1 guard on packed `star-hub`: zero network hits, zero file writes.
       let managedHttpHits = 0;

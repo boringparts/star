@@ -102,7 +102,7 @@ export const exportInputSchema = z.object({
   session: sessionIdSchema.optional(),
   from: isoTimestampSchema.optional(),
   to: isoTimestampSchema.optional(),
-  strict: z.boolean().optional(),
+  strict: z.boolean().default(false),
   ...connectionInputShape,
 });
 
