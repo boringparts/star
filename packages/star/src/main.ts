@@ -317,6 +317,7 @@ function presentInvokeOrSendResult<
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
         readonly idempotentReplay: boolean;
+        readonly reused: boolean;
       }) => TAccepted;
       completed: (p: {
         readonly sessionId: string;
@@ -331,6 +332,7 @@ function presentInvokeOrSendResult<
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
         readonly idempotentReplay: boolean;
+        readonly reused: boolean;
       }) => TCompleted;
     };
     readonly failure: {
@@ -413,6 +415,7 @@ function presentInvokeOrSendResult<
         ? { archiveHubUrl: result.session.archiveHubUrl }
         : {}),
       idempotentReplay: result.idempotentReplay,
+      reused: result.idempotentReplay,
     });
   }
 
@@ -438,6 +441,7 @@ function presentInvokeOrSendResult<
         ? { archiveHubUrl: result.session.archiveHubUrl }
         : {}),
       idempotentReplay: result.idempotentReplay,
+      reused: result.idempotentReplay,
     });
   }
 
@@ -737,6 +741,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   : {}),
                 turnCount: res.session.turnCount,
                 idempotentReplay: res.idempotentReplay,
+                reused: res.idempotentReplay,
               });
             },
           });

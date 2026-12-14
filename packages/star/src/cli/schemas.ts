@@ -70,6 +70,7 @@ export const createOutputSchema = z.object({
   archiveHubUrl: z.string().min(1).optional(),
   turnCount: z.number().int().nonnegative(),
   idempotentReplay: z.boolean(),
+  reused: z.boolean(),
 });
 
 export const sendInputSchema = z.object({
@@ -102,6 +103,7 @@ export const invokeAcceptedOutputSchema = z.object({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   idempotentReplay: z.boolean(),
+  reused: z.boolean(),
 });
 
 export const invokeCompletedOutputSchema = z.object({
@@ -117,6 +119,7 @@ export const invokeCompletedOutputSchema = z.object({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   idempotentReplay: z.boolean(),
+  reused: z.boolean(),
 });
 
 export const interruptInputSchema = z.object({

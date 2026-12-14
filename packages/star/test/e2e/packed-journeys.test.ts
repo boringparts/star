@@ -263,9 +263,12 @@ void test(
   StarClientError,
   type CloseReceipt,
   type CloseSessionResponse,
+  type CreateSessionResult,
   type GcResponse,
   type InterruptResponse,
+  type InvokeResult,
   type ListSessionsResponse,
+  type SendTurnResult,
   type SessionStatusResponse,
   type StarClient,
   type TurnStatusResponse,
@@ -278,6 +281,32 @@ const rootClient: StarClient = createFromRoot({ cwd: "/tmp" });
 
 async function exerciseTypes(): Promise<void> {
   const controller = new AbortController();
+  const created: CreateSessionResult = await client.createSession(
+    {
+      harness: "mcode",
+      model: "acme/shared-model",
+      workspace: "inherit",
+      requestId: "req-type-create",
+    },
+    { signal: controller.signal },
+  );
+  if (created.session.summaryStatus === "created") {
+    const sent: SendTurnResult = await rootClient.sendTurn({
+      sessionId: created.session.sessionId,
+      prompt: "hello",
+      requestId: "req-type-send",
+    });
+    void sent.reused;
+    void sent.turn.turnId;
+  }
+  const invoked: InvokeResult = await client.invoke({
+    harness: "mcode",
+    model: "acme/shared-model",
+    effort: "low",
+    workspace: "worktree",
+    prompt: "hello",
+  });
+  void invoked.reused;
   const list: ListSessionsResponse = await client.listSessions(
     { allRepos: true, includeClosed: true, limit: 20 },
     { signal: controller.signal },
@@ -326,6 +355,10 @@ void exerciseTypes;
 void client.listSessions({ allRepos: true, limit: "10" });
 // @ts-expect-error idleMs must be a number, not a string
 void client.gc({ idleMs: "0" });
+// @ts-expect-error sendTurn forbids overriding target model or harness
+void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
+// @ts-expect-error createSession requires valid workspace mode
+void client.createSession({ harness: "mcode", model: "m", workspace: "invalid" });
 `,
         "utf8",
       );
@@ -461,7 +494,7 @@ for (const args of [["--help"], ["--version"], ["--schema"], ["list"], ["status"
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 
-// B. Coexistence: CLI creates & runs session, SDK queries same daemon node over IPC.
+// B. Coexistence: CLI creates & runs session, SDK creates/dispatches/replays & queries same daemon node over IPC.
 const sdk = createStarClient({ cwd: repoDir });
 assert.deepStrictEqual((await sdk.listSessions()).items, []);
 
@@ -501,6 +534,70 @@ assert.equal(closedTurn.kind, "turn");
 assert.equal(closedTurn.session.summaryStatus, "closed");
 assert.equal(closedTurn.turn.status, "completed");
 assert.equal(closedTurn.turn.resultText, "PACKED_SDK_RESULT");
+
+// C. Packed SDK createSession / sendTurn / invoke receipts & CLI replay parity.
+const sdkCreated = await sdk.createSession({
+  harness: "mcode",
+  model: "acme/shared-model",
+  workspace: "inherit",
+  requestId: "req-packed-sdk-create",
+});
+assert.equal(sdkCreated.reused, false);
+assert.equal(sdkCreated.session.summaryStatus, "created");
+
+const sdkCreatedReplay = await sdk.createSession({
+  harness: "mcode",
+  model: "acme/shared-model",
+  workspace: "inherit",
+  requestId: "req-packed-sdk-create",
+});
+assert.equal(sdkCreatedReplay.reused, true);
+assert.equal(sdkCreatedReplay.session.sessionId, sdkCreated.session.sessionId);
+
+const sdkSent = await sdk.sendTurn({
+  sessionId: sdkCreated.session.sessionId,
+  prompt: "packed-sdk-turn",
+  requestId: "req-packed-sdk-send",
+});
+assert.equal(sdkSent.reused, false);
+for (let i = 0; i < 40; i += 1) {
+  const st = await sdk.getTurnStatus({ turnId: sdkSent.turn.turnId });
+  if (st.turn.status === "completed") break;
+  await new Promise((r) => setTimeout(r, 25));
+}
+execFileSync(packedBin, ["close", sdkCreated.session.sessionId], { cwd: repoDir, encoding: "utf8" });
+
+const sdkInvoked = await sdk.invoke({
+  harness: "mcode",
+  model: "acme/shared-model",
+  workspace: "inherit",
+  prompt: "packed-sdk-turn",
+  requestId: "req-packed-sdk-invoke",
+});
+assert.equal(sdkInvoked.reused, false);
+const cliInvReplay = JSON.parse(
+  execFileSync(
+    packedBin,
+    [
+      "invoke",
+      "--harness",
+      "mcode",
+      "--model",
+      "acme/shared-model",
+      "--workspace",
+      "inherit",
+      "-p",
+      "packed-sdk-turn",
+      "--request-id",
+      "req-packed-sdk-invoke",
+    ],
+    { cwd: repoDir, encoding: "utf8" },
+  ),
+);
+assert.equal(cliInvReplay.data.turnId, sdkInvoked.turn.turnId);
+assert.equal(cliInvReplay.data.reused, true);
+assert.equal(cliInvReplay.data.resultText, "PACKED_SDK_RESULT");
+execFileSync(packedBin, ["close", sdkInvoked.session.sessionId], { cwd: repoDir, encoding: "utf8" });
 
 await assert.rejects(
   () => sdk.listSessions({ cwd: path.join(repoDir, "nonexistent-sub") }),

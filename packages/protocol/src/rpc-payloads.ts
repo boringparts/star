@@ -88,6 +88,7 @@ export type CreateSessionRequest = z.output<typeof createSessionRequestSchema>;
 export const createSessionResponseSchema = z.object({
   session: agentSessionSchema,
   idempotentReplay: z.boolean(),
+  reused: z.boolean().optional(),
 });
 export type CreateSessionResponse = z.output<
   typeof createSessionResponseSchema
@@ -114,6 +115,7 @@ export const invokeResponseSchema = z.object({
   session: agentSessionSchema,
   turn: turnSchema,
   idempotentReplay: z.boolean(),
+  reused: z.boolean().optional(),
 });
 export type InvokeResponse = z.output<typeof invokeResponseSchema>;
 
