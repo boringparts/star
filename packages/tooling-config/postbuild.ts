@@ -1,5 +1,6 @@
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -9,20 +10,22 @@ import {
 import path from "node:path";
 
 const protocolImportPattern =
-  /(from\s+["']|import\s*\(\s*["']|import\s+["'])@star\/protocol(["'])/gu;
+  /(from\s+|import\s*\(\s*|import\s+)(["'])@star\/protocol(?:\/([^"']+))?\2/gu;
 
 export type ProtocolVendorOptions = {
   readonly pkgDir: string;
   readonly entryModule: string;
   readonly moduleBasenames: readonly string[];
+  readonly subpaths?: Readonly<Record<string, string>>;
   readonly resolveDistFilePath: (distRelativePath: string) => string;
   readonly executableBins?: readonly string[];
 };
 
 function rewriteDistImports(
   dir: string,
-  vendorEntry: string,
   vendorRoot: string,
+  entryModule: string,
+  subpaths: Readonly<Record<string, string>>,
 ): void {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
@@ -30,7 +33,7 @@ function rewriteDistImports(
       continue;
     }
     if (entry.isDirectory()) {
-      rewriteDistImports(fullPath, vendorEntry, vendorRoot);
+      rewriteDistImports(fullPath, vendorRoot, entryModule, subpaths);
       continue;
     }
     if (!entry.name.endsWith(".js") && !entry.name.endsWith(".d.ts")) {
@@ -40,24 +43,38 @@ function rewriteDistImports(
     if (!source.includes("@star/protocol")) {
       continue;
     }
-    let rel = path
-      .relative(path.dirname(fullPath), vendorEntry)
-      .split(path.sep)
-      .join("/");
-    if (!rel.startsWith(".")) {
-      rel = `./${rel}`;
-    }
-    writeFileSync(
-      fullPath,
-      source.replace(protocolImportPattern, `$1${rel}$2`),
-      "utf8",
+    const rewritten = source.replace(
+      protocolImportPattern,
+      (_match, prefix: string, quote: string, subpath: string | undefined) => {
+        let targetRel = entryModule;
+        if (subpath !== undefined) {
+          const mapped = subpaths[subpath];
+          if (mapped === undefined) {
+            throw new Error(
+              `Undeclared @star/protocol subpath '@star/protocol/${subpath}' referenced from ${fullPath}`,
+            );
+          }
+          targetRel = mapped;
+        }
+        const targetFile = path.join(vendorRoot, targetRel);
+        let rel = path
+          .relative(path.dirname(fullPath), targetFile)
+          .split(path.sep)
+          .join("/");
+        if (!rel.startsWith(".")) {
+          rel = `./${rel}`;
+        }
+        return `${prefix}${quote}${rel}${quote}`;
+      },
     );
+    writeFileSync(fullPath, rewritten, "utf8");
   }
 }
 
 /**
  * Vendors declared `@star/protocol` build artifacts into `./dist/_protocol` and
- * rewrites `@star/protocol` specifiers so standalone CLI tarballs run without workspace symlinks.
+ * rewrites `@star/protocol` specifiers (including declared subpaths) so
+ * standalone CLI tarballs run without workspace symlinks.
  */
 export function vendorProtocolIntoDist(options: ProtocolVendorOptions): void {
   const distDir = path.join(options.pkgDir, "dist");
@@ -78,17 +95,25 @@ export function vendorProtocolIntoDist(options: ProtocolVendorOptions): void {
     const dtsRel = `${basename}.d.ts`;
     try {
       const dtsCode = readFileSync(options.resolveDistFilePath(dtsRel), "utf8");
-      writeFileSync(path.join(vendorDir, dtsRel), dtsCode, "utf8");
+      const outDts = path.join(vendorDir, dtsRel);
+      mkdirSync(path.dirname(outDts), { recursive: true });
+      writeFileSync(outDts, dtsCode, "utf8");
     } catch {
       // Runtime execution only requires .js; .d.ts sidecar is best-effort.
     }
   }
 
-  rewriteDistImports(
-    distDir,
-    path.join(vendorDir, options.entryModule),
-    vendorDir,
-  );
+  const subpaths = options.subpaths ?? {};
+  for (const [subpath, targetRel] of Object.entries(subpaths)) {
+    const vendoredTarget = path.join(vendorDir, targetRel);
+    if (!existsSync(vendoredTarget)) {
+      throw new Error(
+        `Configured @star/protocol subpath '${subpath}' targets missing vendored file '${targetRel}'.`,
+      );
+    }
+  }
+
+  rewriteDistImports(distDir, vendorDir, options.entryModule, subpaths);
 
   if (process.platform !== "win32") {
     for (const binFile of options.executableBins ?? ["cli.js"]) {

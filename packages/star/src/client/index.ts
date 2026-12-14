@@ -27,6 +27,8 @@ export type {
   EffortSelection,
   EntryId,
   ExecutionTarget,
+  ExportSessionInput,
+  ExportSessionResult,
   GcInput,
   GcResponse,
   GetAttachmentBytesResult,

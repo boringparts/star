@@ -365,3 +365,22 @@ export const ledgerInputSchema = z.object({
 });
 
 export const ledgerOutputSchema = sessionLedgerResponseSchema;
+
+export const exportInputSchema = z.object({
+  session: sessionIdSchema,
+  out: z.string().trim().min(1),
+  strict: z.boolean().optional(),
+});
+
+export const exportOutputSchema = z.object({
+  sessionId: sessionIdSchema,
+  outDir: z.string().min(1),
+  transcriptPath: z.string().min(1),
+  recordsCount: z.number().int().nonnegative(),
+  gapsCount: z.number().int().nonnegative(),
+  complete: z.boolean(),
+  inlineAttachmentsDownloaded: z.number().int().nonnegative(),
+  externalReferencesCount: z.number().int().nonnegative(),
+  totalAttachmentBytes: z.number().int().nonnegative(),
+  attachmentPaths: z.array(z.string().min(1)),
+});

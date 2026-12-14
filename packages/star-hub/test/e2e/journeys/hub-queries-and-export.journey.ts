@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, renameSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import type {
@@ -32,6 +38,7 @@ type JourneyState = {
   readonly seeded: SeededHubDataset;
   readonly exportInitialDir: string;
   readonly exportFilteredDir: string;
+  readonly exportStrictDir: string;
   hubsStopped: boolean;
 };
 
@@ -71,6 +78,14 @@ const journey: CliJourney = {
         ingestToken: hubB.ingestToken,
       });
 
+      const exportStrictDir = path.join(context.workDir, "export-strict-gap");
+      mkdirSync(exportStrictDir, { recursive: true });
+      writeFileSync(
+        path.join(exportStrictDir, "unrelated.txt"),
+        "keep-hub-unrelated",
+        "utf8",
+      );
+
       states.set(context.workDir, {
         hubA,
         hubB,
@@ -78,6 +93,7 @@ const journey: CliJourney = {
         seeded,
         exportInitialDir: path.join(context.workDir, "export-initial"),
         exportFilteredDir: path.join(context.workDir, "export-filtered"),
+        exportStrictDir,
         hubsStopped: false,
       });
     } catch (error) {
@@ -180,6 +196,18 @@ const journey: CliJourney = {
         ],
         env: envHubA,
       },
+      {
+        name: "12: strict export rejects gapped node-alpha without clobbering unrelated files",
+        args: [
+          "export",
+          "--node",
+          "node-alpha",
+          "--strict",
+          "--out",
+          state.exportStrictDir,
+        ],
+        env: envHubA,
+      },
     ];
   },
 
@@ -276,6 +304,18 @@ const journey: CliJourney = {
     assert.equal(results[10]?.exitCode, 0);
     assert.equal(results[11]?.exitCode, 0);
     assert.equal(state.trap.requestCount(), 0);
+
+    // 12: --strict rejected gapped records while leaving unrelated files intact.
+    assert.equal(results[12]?.exitCode, 1);
+    assert.match(results[12]?.stderr ?? "", /EXPORT_INCOMPLETE/u);
+    assert.equal(
+      existsSync(path.join(state.exportStrictDir, "transcript.jsonl")),
+      false,
+    );
+    assert.equal(
+      readFileSync(path.join(state.exportStrictDir, "unrelated.txt"), "utf8"),
+      "keep-hub-unrelated",
+    );
 
     // STOP BOTH HUBS completely before moving and verifying exported directories offline!
     await state.hubA.stop();

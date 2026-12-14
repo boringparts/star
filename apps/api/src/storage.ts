@@ -5,9 +5,10 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import {
+  KNOWN_TRANSCRIPT_RECORD_KEYS,
   agentSessionLifecycleSchema,
   archiveModeSchema,
-  buildSafeAttachmentExportPath,
+  assembleExportRecord,
   canonicalJsonEqual,
   canonicalSha256,
   daemonDiagnosticsSchema,
@@ -18,9 +19,11 @@ import {
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
   mergeNodeHarnesses,
+  mergeObservedTargetsForExport,
   milestoneKindSchema,
   quotaWindowSchema,
   rawCatalogSchema,
+  sanitizeExtraRecordFields,
   targetDivergenceSchema,
   tokenUsageSchema,
   toolCallStatusRank,
@@ -29,7 +32,6 @@ import {
   transcriptCompletenessSchema,
   transcriptEntryKindSchema,
   transcriptEntryRoleSchema,
-  transcriptRecordSchema,
   turnErrorSchema,
   turnStatusSchema,
   usageCostSchema,
@@ -91,9 +93,6 @@ type SqlRow = Record<string, unknown>;
 
 const GZIP_MIN_BYTES = 64;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/iu;
-const KNOWN_TRANSCRIPT_RECORD_KEYS = new Set<string>(
-  Object.keys(transcriptRecordSchema.shape),
-);
 const FORBIDDEN_EXTRA_KEYS = new Set<string>([
   "__proto__",
   "constructor",
@@ -498,34 +497,7 @@ function normalizeTranscriptRecordForHash(
   return out;
 }
 
-function mergeObservedTarget(
-  existing: ObservedTarget | undefined,
-  incoming: ObservedTarget | undefined,
-): ObservedTarget | undefined {
-  const harnessVersion = incoming?.harnessVersion ?? existing?.harnessVersion;
-  const provider = incoming?.provider ?? existing?.provider;
-  const model = incoming?.model ?? existing?.model;
-  const effort = incoming?.effort ?? existing?.effort;
-  const nativeSessionId =
-    incoming?.nativeSessionId ?? existing?.nativeSessionId;
-
-  if (
-    harnessVersion === undefined &&
-    provider === undefined &&
-    model === undefined &&
-    effort === undefined &&
-    nativeSessionId === undefined
-  ) {
-    return undefined;
-  }
-  return {
-    ...(harnessVersion !== undefined ? { harnessVersion } : {}),
-    ...(provider !== undefined ? { provider } : {}),
-    ...(model !== undefined ? { model } : {}),
-    ...(effort !== undefined ? { effort } : {}),
-    ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
-  };
-}
+const mergeObservedTarget = mergeObservedTargetsForExport;
 
 const TURN_STATUS_RANK: Readonly<Record<TurnStatus, number>> = {
   running: 1,
@@ -544,20 +516,7 @@ function turnStatusRank(status: TurnStatus): number {
 function extractUnknownExtraFields(
   record: TranscriptRecord,
 ): Readonly<Record<string, unknown>> | undefined {
-  const extras: Record<string, unknown> = {};
-  let hasKeys = false;
-  for (const [key, value] of Object.entries(record)) {
-    if (
-      KNOWN_TRANSCRIPT_RECORD_KEYS.has(key) ||
-      FORBIDDEN_EXTRA_KEYS.has(key) ||
-      value === undefined
-    ) {
-      continue;
-    }
-    extras[key] = value;
-    hasKeys = true;
-  }
-  return hasKeys ? extras : undefined;
+  return sanitizeExtraRecordFields(record, KNOWN_TRANSCRIPT_RECORD_KEYS);
 }
 
 function validateBatchNodeOwnership(
@@ -785,6 +744,7 @@ export class HubStorage {
         attachment_json TEXT,
         native_payload_json TEXT,
         extra_json TEXT,
+        has_content_text INTEGER NOT NULL DEFAULT 0,
         UNIQUE (session_id, sequence)
       ) STRICT;
 
@@ -841,6 +801,11 @@ export class HubStorage {
     `);
 
     this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn(
+      "hub_transcript_entries",
+      "has_content_text",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
   }
 
   #ensureColumn(table: string, column: string, columnDef: string): void {
@@ -2578,6 +2543,7 @@ export class HubStorage {
     }
 
     let effectiveBlobHash: string | undefined;
+    let hasContentText = false;
     if (entry.contentBlobHash !== undefined) {
       if (
         options.conflictedBlobHashes.has(entry.contentBlobHash) ||
@@ -2590,12 +2556,28 @@ export class HubStorage {
         });
         return;
       }
-      effectiveBlobHash = entry.contentBlobHash;
+      if (entry.contentText !== undefined) {
+        const textBytes = Buffer.from(entry.contentText, "utf8");
+        effectiveBlobHash =
+          sha256Bytes(textBytes) === entry.contentBlobHash.toLowerCase()
+            ? entry.contentBlobHash
+            : this.#ensureInternalTextBlobInTx(
+                entry.contentText,
+                options.receivedAt,
+              );
+        hasContentText = true;
+      } else {
+        effectiveBlobHash = entry.contentBlobHash;
+        if (entry.kind !== "attachment") {
+          hasContentText = true;
+        }
+      }
     } else if (entry.contentText !== undefined) {
       effectiveBlobHash = this.#ensureInternalTextBlobInTx(
         entry.contentText,
         options.receivedAt,
       );
+      hasContentText = true;
     } else if (
       entry.byteLength > 0 &&
       entry.kind !== "gap" &&
@@ -2642,8 +2624,15 @@ export class HubStorage {
           });
           return;
         }
-        if (effectiveBlobHash === undefined) {
-          effectiveBlobHash = attBlobHash;
+        if (
+          entry.kind === "attachment" &&
+          entry.contentText === undefined &&
+          entry.contentBlobHash !== undefined &&
+          entry.contentBlobHash !== attBlobHash &&
+          entry.contentBlobHash.toLowerCase() !==
+            entry.attachment.sha256?.toLowerCase()
+        ) {
+          hasContentText = true;
         }
       } else {
         const attRaw = this.#db
@@ -2662,6 +2651,15 @@ export class HubStorage {
           });
           return;
         }
+        if (
+          entry.kind === "attachment" &&
+          entry.contentText === undefined &&
+          entry.contentBlobHash !== undefined &&
+          entry.contentBlobHash.toLowerCase() !==
+            entry.attachment.sha256?.toLowerCase()
+        ) {
+          hasContentText = true;
+        }
       }
     }
 
@@ -2675,8 +2673,8 @@ export class HubStorage {
           tool_call_id, parent_tool_call_id, role, content_blob_hash,
           effective_blob_hash, replaces_entry_ids_json, byte_length,
           completeness, omitted_bytes, summary, attachment_id, attachment_json,
-          native_payload_json, extra_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          native_payload_json, extra_json, has_content_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         entry.entryId,
@@ -2711,6 +2709,7 @@ export class HubStorage {
           ? JSON.stringify(entry.nativePayload)
           : null,
         extraFields !== undefined ? JSON.stringify(extraFields) : null,
+        hasContentText ? 1 : 0,
       );
 
     options.acked.push({
@@ -3601,11 +3600,6 @@ export class HubStorage {
           }
 
           const entry = this.#hydrateTranscriptRecord(row);
-
-          const normalizedAttachment =
-            entry.attachment !== undefined
-              ? this.#normalizeExportAttachment(entry.attachment)
-              : undefined;
           const turn =
             entry.turnId !== undefined
               ? turnsById.get(entry.turnId)
@@ -3618,43 +3612,14 @@ export class HubStorage {
             entry.turnId !== undefined
               ? usageByTurnId.get(entry.turnId)
               : undefined;
-          const mergedObserved = mergeObservedTarget(
-            session.observedTarget,
-            turn?.observedTarget,
-          );
 
-          yield {
-            ...entry,
-            ...(normalizedAttachment !== undefined
-              ? { attachment: normalizedAttachment }
-              : {}),
-            nodeId: session.nodeId,
-            sessionLifecycle: session.lifecycle,
-            sessionSummaryStatus: session.summaryStatus,
-            executionTarget: turn?.requestedTarget ?? session.executionTarget,
-            effortSelection: turn?.effortSelection ?? session.effortSelection,
-            ...(mergedObserved !== undefined
-              ? { observedTarget: mergedObserved }
-              : {}),
-            workspace: session.workspace,
-            ...(turn !== undefined
-              ? {
-                  turnSeq: turn.turnSeq,
-                  turnStatus: turn.status,
-                  ...(turn.targetDivergence !== undefined
-                    ? { targetDivergence: turn.targetDivergence }
-                    : {}),
-                  ...(turn.error !== undefined
-                    ? { turnError: turn.error }
-                    : {}),
-                  turnHasTranscriptGap: turn.hasTranscriptGap,
-                }
-              : {}),
-            ...(toolCall !== undefined ? { toolCall } : {}),
-            ...(usageLedger !== undefined && usageLedger.length > 0
-              ? { usageLedger }
-              : {}),
-          };
+          yield assembleExportRecord({
+            entry,
+            session,
+            turn,
+            toolCall,
+            usageLedger,
+          });
         }
 
         if (batchRows.length < EXPORT_BATCH_SIZE) {
@@ -3664,54 +3629,15 @@ export class HubStorage {
     }
   }
 
-  #normalizeExportAttachment(
-    attachment: TranscriptAttachmentRef,
-  ): TranscriptAttachmentRef {
-    if (attachment.delivery === "external_reference") {
-      return {
-        attachmentId: attachment.attachmentId,
-        delivery: "external_reference",
-        ...(attachment.mediaType !== undefined
-          ? { mediaType: attachment.mediaType }
-          : {}),
-        ...(attachment.originalName !== undefined
-          ? { originalName: attachment.originalName }
-          : {}),
-        ...(attachment.byteLength !== undefined
-          ? { byteLength: attachment.byteLength }
-          : {}),
-        ...(attachment.sha256 !== undefined
-          ? { sha256: attachment.sha256 }
-          : {}),
-        ...(attachment.externalUri !== undefined
-          ? { externalUri: attachment.externalUri }
-          : {}),
-      };
-    }
-
-    return {
-      ...attachment,
-      relativeExportPath: buildSafeAttachmentExportPath(
-        attachment.attachmentId,
-        attachment.originalName,
-      ),
-    };
-  }
-
   #hydrateTranscriptRecord(row: SqlRow): TranscriptRecord {
     const index = this.#projectTranscriptEntryIndex(row);
     const effectiveBlobHash = optStr(row, "effective_blob_hash");
-    let contentText: string | undefined;
-    if (effectiveBlobHash !== undefined) {
-      if (index.kind !== "attachment") {
-        contentText = this.#readBlobText(effectiveBlobHash);
-      } else {
-        const blob = this.#readBlobBytes(effectiveBlobHash);
-        if (blob !== undefined && blob.encoding === "utf8") {
-          contentText = Buffer.from(blob.bytes).toString("utf8");
-        }
-      }
-    }
+    const shouldReadText =
+      index.kind !== "attachment" || optBool(row, "has_content_text") === true;
+    const contentText =
+      effectiveBlobHash !== undefined && shouldReadText
+        ? this.#readBlobText(effectiveBlobHash)
+        : undefined;
     const nativePayload = parseJsonUnknown(optStr(row, "native_payload_json"));
     const extras = parseJsonWithSchema(
       optStr(row, "extra_json"),

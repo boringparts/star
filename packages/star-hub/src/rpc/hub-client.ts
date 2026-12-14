@@ -25,7 +25,8 @@ export type HubConnectionFailure = {
     | "ABORTED"
     | "INVALID_RESPONSE"
     | "WRITE_FAILED"
-    | "EXPORT_FAILED";
+    | "EXPORT_FAILED"
+    | "EXPORT_INCOMPLETE";
   readonly message: string;
   readonly statusCode?: number;
 };
