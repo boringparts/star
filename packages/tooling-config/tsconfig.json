@@ -9,6 +9,7 @@
     "*.config.ts",
     "verule.ts",
     "harness-versions.ts",
+    "hub-candidates.ts",
     "scripts/**/*.ts",
     "rules/**/*.ts"
   ]

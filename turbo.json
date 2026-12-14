@@ -63,6 +63,33 @@
       "persistent": true,
       "tags": ["work:development"]
     },
+    "//#prepare:hub-images": {
+      "tags": ["work:preparation"],
+      "dependsOn": ["@star/api#build"],
+      "cache": false,
+      "outputs": [],
+      "passThroughEnv": [
+        "STAR_RELEASE_BATCH_DIR",
+        "STAR_VERIFY_PLATFORMS",
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
+        "REMOTE_CONTAINERS_IPC"
+      ]
+    },
+    "//#test:release": {
+      "tags": ["quality:heavy"],
+      "cache": false,
+      "outputs": [],
+      "passThroughEnv": [
+        "STAR_RELEASE_BATCH_DIR",
+        "STAR_VERIFY_PLATFORMS",
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
+        "REMOTE_CONTAINERS_IPC"
+      ]
+    },
     "//#publication:pack": {
       "tags": ["work:release"],
       "cache": false

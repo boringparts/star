@@ -15,6 +15,8 @@
     "boundaries": "turbo boundaries",
     "verule": "verule check",
     "dev": "turbo run dev",
+    "prepare:hub-images": "node --conditions=source scripts/release/prepare-hub-images.ts",
+    "test:release": "node --conditions=source --test --test-timeout=180000 --test-reporter=spec 'test/release/**/*.test.ts'",
     "publication:pack": "turbo run build && changeset pack --out-dir .changeset/packed",
     "publication:publish": "changeset publish --from-pack-dir .changeset/packed"
   },

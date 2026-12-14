@@ -14,7 +14,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after, before, describe, it } from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   hubDiagnosticsSchema,
@@ -28,6 +28,15 @@ import {
   transcriptRecordSchema,
   type HubIngestBatchRequest,
 } from "@star/protocol";
+import {
+  HUB_RUNTIME_EVIDENCE_FILENAME,
+  readVerifiedHubCandidates,
+  selectHubCandidateForPlatform,
+  writeJsonAtomic,
+  type HubPlatformCandidate,
+  type HubRuntimeEvidence,
+  type VerifiedHubCandidates,
+} from "@star/tooling-config/hub-candidates";
 
 import {
   installCliPackages,
@@ -63,13 +72,12 @@ import {
 } from "./support/fake-acp-harness.ts";
 import {
   assertStandaloneComposeDefaults,
-  buildHubCandidateImage,
   dockerImageExists,
   inspectComposeConfig,
+  inspectDockerImageId,
   makeStandaloneComposeEnv,
   prepareIsolatedComposeWorkspace,
   startIsolatedHubCompose,
-  type BuiltHubCandidateImage,
   type RunningHub,
 } from "./support/hub-compose.ts";
 import { moveAndVerifyOfflineExport } from "./support/verify-export.ts";
@@ -331,9 +339,11 @@ async function loadInstalledStarSdk(
 }
 
 void test("Standalone compose.yaml resolves GHCR default and pinned tag without build context", async () => {
-  const workspace = await prepareIsolatedComposeWorkspace(
-    "star-compose-default-",
-  );
+  const verified = await readVerifiedHubCandidates();
+  const workspace = await prepareIsolatedComposeWorkspace({
+    sourceComposePath: verified.composePath,
+    prefix: "star-compose-default-",
+  });
   try {
     const dirEntries = await readdir(workspace.composeDir);
     assert.deepStrictEqual(dirEntries, ["compose.yaml"]);
@@ -373,19 +383,42 @@ function sha256Hex(input: string | Uint8Array): string {
 }
 
 void describe("Standalone Hub Compose deployment and release gate", () => {
-  let candidateImage: BuiltHubCandidateImage | undefined;
+  let candidates: VerifiedHubCandidates | undefined;
+  let nativeCandidate: HubPlatformCandidate | undefined;
 
   before(async () => {
-    candidateImage = await buildHubCandidateImage();
+    candidates = await readVerifiedHubCandidates();
+    nativeCandidate = selectHubCandidateForPlatform(candidates);
+    assert.equal(
+      await dockerImageExists(nativeCandidate.localTag),
+      true,
+      `Expected prepared Hub candidate image '${nativeCandidate.localTag}' to be loaded before e2e tests`,
+    );
+    assert.equal(
+      await inspectDockerImageId(nativeCandidate.localTag),
+      nativeCandidate.imageId,
+    );
   });
 
   after(async () => {
-    await candidateImage?.cleanup().catch(() => undefined);
+    if (nativeCandidate !== undefined) {
+      assert.equal(
+        await dockerImageExists(nativeCandidate.localTag),
+        true,
+        `Shared candidate image '${nativeCandidate.localTag}' must remain intact after instance cleanups`,
+      );
+      assert.equal(
+        await inspectDockerImageId(nativeCandidate.localTag),
+        nativeCandidate.imageId,
+      );
+    }
   });
 
   void it("deploys standalone compose.yaml in source-free directory with custom tokens, healthcheck, restart persistence, and shared image cleanup", async () => {
-    assert.ok(candidateImage !== undefined);
-    assert.ok(candidateImage.hubImageId.startsWith("sha256:"));
+    assert.ok(candidates !== undefined);
+    assert.ok(nativeCandidate !== undefined);
+    assert.ok(nativeCandidate.imageId.startsWith("sha256:"));
+    assert.ok(nativeCandidate.platformManifestDigest.startsWith("sha256:"));
 
     const customIngestToken = `deployer-ingest-${randomBytes(12).toString("hex")}`;
     const customReadToken = `deployer-read-${randomBytes(12).toString("hex")}`;
@@ -395,7 +428,10 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
     try {
       primaryHub = await startIsolatedHubCompose({
         mode: "e2e",
-        candidateImage,
+        instanceName: "primaryHub",
+        candidate: nativeCandidate,
+        productVersion: candidates.productVersion,
+        sourceComposePath: candidates.composePath,
         ingestToken: customIngestToken,
         readToken: customReadToken,
       });
@@ -410,8 +446,20 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
         existsSync(path.join(primaryHub.composeDir, "node_modules")),
         false,
       );
-      assert.equal(primaryHub.imageTag, candidateImage.imageTag);
-      assert.equal(primaryHub.hubImageId, candidateImage.hubImageId);
+      assert.equal(primaryHub.imageTag, nativeCandidate.localTag);
+      assert.equal(primaryHub.hubImageId, nativeCandidate.imageId);
+      assert.equal(
+        primaryHub.platformManifestDigest,
+        nativeCandidate.platformManifestDigest,
+      );
+      assert.equal(
+        primaryHub.getRuntimeIdentityChecks().startup.observedNodeArch,
+        nativeCandidate.expectedNodeArch,
+      );
+      assert.equal(
+        primaryHub.getRuntimeIdentityChecks().startup.observedServiceVersion,
+        candidates.productVersion,
+      );
       assertStandaloneComposeDefaults(primaryHub.defaultConfig);
 
       const runtime = await primaryHub.inspectRuntimeEvidence();
@@ -584,16 +632,23 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       // Cleaning up another instance that shares the same candidate image must not remove it.
       secondaryHub = await startIsolatedHubCompose({
         mode: "e2e",
-        candidateImage,
+        instanceName: "secondaryHub",
+        candidate: nativeCandidate,
+        productVersion: candidates.productVersion,
+        sourceComposePath: candidates.composePath,
       });
-      assert.equal(secondaryHub.imageTag, candidateImage.imageTag);
-      assert.equal(secondaryHub.hubImageId, candidateImage.hubImageId);
+      assert.equal(secondaryHub.imageTag, nativeCandidate.localTag);
+      assert.equal(secondaryHub.hubImageId, nativeCandidate.imageId);
       assert.deepStrictEqual(await readdir(secondaryHub.composeDir), [
         "compose.yaml",
       ]);
       await secondaryHub.cleanup();
       secondaryHub = undefined;
-      assert.equal(await dockerImageExists(candidateImage.imageTag), true);
+      assert.equal(await dockerImageExists(nativeCandidate.localTag), true);
+      assert.equal(
+        await inspectDockerImageId(nativeCandidate.localTag),
+        nativeCandidate.imageId,
+      );
       const healthDuringSecondaryCleanup = await fetch(
         `${primaryHub.baseUrl}/healthz`,
       );
@@ -605,6 +660,17 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       assert.equal(stopResult.exitCode, 0);
       assert.equal(stopResult.oomKilled, false);
       await primaryHub.restart();
+      const primaryRestartIdentity =
+        primaryHub.getRuntimeIdentityChecks().afterRestart;
+      assert.ok(primaryRestartIdentity !== undefined);
+      assert.equal(
+        primaryRestartIdentity.observedImageId,
+        nativeCandidate.imageId,
+      );
+      assert.equal(
+        primaryRestartIdentity.observedNodeArch,
+        nativeCandidate.expectedNodeArch,
+      );
 
       const sessionAfterRestartRes = await fetch(
         `${primaryHub.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}`,
@@ -640,34 +706,77 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
   });
 
   void it("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lifecycle + export", async () => {
-    assert.ok(candidateImage !== undefined);
+    assert.ok(candidates !== undefined);
+    assert.ok(nativeCandidate !== undefined);
     let clis: InstalledClis | undefined;
     let hubA: RunningHub | undefined;
     let hubB: RunningHub | undefined;
     let fakeBinDir: string | undefined;
     let nodeCtx: IsolatedNodeContext | undefined;
     let daemonPid: number | undefined;
+    let hubAQueryExportPassed = false;
+    let hubBQueryExportPassed = false;
     let failureCaptured = false;
 
     try {
       clis = await installCliPackages("star-e2e-clis-");
+      assert.equal(clis.star.artifact.version, candidates.productVersion);
+      assert.equal(clis.starHub.artifact.version, candidates.productVersion);
+
       hubA = await startIsolatedHubCompose({
         mode: "e2e",
-        candidateImage,
+        instanceName: "hubA",
+        candidate: nativeCandidate,
+        productVersion: candidates.productVersion,
+        sourceComposePath: candidates.composePath,
       });
       hubB = await startIsolatedHubCompose({
         mode: "e2e",
-        candidateImage,
+        instanceName: "hubB",
+        candidate: nativeCandidate,
+        productVersion: candidates.productVersion,
+        sourceComposePath: candidates.composePath,
       });
-      assert.equal(hubA.imageTag, candidateImage.imageTag);
-      assert.equal(hubB.imageTag, candidateImage.imageTag);
-      assert.equal(hubA.hubImageId, candidateImage.hubImageId);
-      assert.equal(hubB.hubImageId, candidateImage.hubImageId);
+      assert.equal(hubA.imageTag, nativeCandidate.localTag);
+      assert.equal(hubB.imageTag, nativeCandidate.localTag);
+      assert.equal(hubA.hubImageId, nativeCandidate.imageId);
+      assert.equal(hubB.hubImageId, nativeCandidate.imageId);
+      assert.equal(
+        hubA.platformManifestDigest,
+        nativeCandidate.platformManifestDigest,
+      );
+      assert.equal(
+        hubB.platformManifestDigest,
+        nativeCandidate.platformManifestDigest,
+      );
+      assert.notEqual(hubA.port, hubB.port);
+      assert.notEqual(hubA.ingestToken, hubB.ingestToken);
+      assert.notEqual(hubA.readToken, hubB.readToken);
       assert.deepStrictEqual(await readdir(hubA.composeDir), ["compose.yaml"]);
       assert.deepStrictEqual(await readdir(hubB.composeDir), ["compose.yaml"]);
       assert.ok(
         hubA.hubImageId.startsWith("sha256:"),
         `Expected Hub Docker image SHA-256 digest, got '${hubA.hubImageId}'`,
+      );
+      const hubAStartupCheck = hubA.getRuntimeIdentityChecks().startup;
+      const hubBStartupCheck = hubB.getRuntimeIdentityChecks().startup;
+      assert.equal(hubAStartupCheck.observedImageId, nativeCandidate.imageId);
+      assert.equal(hubBStartupCheck.observedImageId, nativeCandidate.imageId);
+      assert.equal(
+        hubAStartupCheck.observedNodeArch,
+        nativeCandidate.expectedNodeArch,
+      );
+      assert.equal(
+        hubBStartupCheck.observedNodeArch,
+        nativeCandidate.expectedNodeArch,
+      );
+      assert.equal(
+        hubAStartupCheck.observedServiceVersion,
+        candidates.productVersion,
+      );
+      assert.equal(
+        hubBStartupCheck.observedServiceVersion,
+        candidates.productVersion,
       );
       fakeBinDir = await mkdtemp(path.join(tmpdir(), "star-e2e-bins-"));
       await installFakeAcpBinaries(fakeBinDir);
@@ -883,6 +992,17 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
         },
       );
       assert.equal(readOnIngestRes.status, 403);
+
+      const hubBUnauthRes = await fetch(`${hubB.baseUrl}/api/v1/nodes`);
+      assert.equal(hubBUnauthRes.status, 401);
+      const hubBIngestOnReadRes = await fetch(`${hubB.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${hubB.ingestToken}` },
+      });
+      assert.equal(hubBIngestOnReadRes.status, 403);
+      const hubATokenOnHubBRes = await fetch(`${hubB.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${hubA.readToken}` },
+      });
+      assert.equal(hubATokenOnHubBRes.status, 401);
 
       const wrongTokenCli = await runCliSubprocess(
         clis.starHub.binPath,
@@ -1398,6 +1518,16 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       );
       assert.equal(switchHubB.exitCode, 0, switchHubB.stderr);
 
+      // Existing Hub A session retains its original archive destination after switching default hub.
+      const existingStatusAfterSwitch = await sdk.getSessionStatus({
+        sessionId,
+      });
+      assert.equal(existingStatusAfterSwitch.archiveSync?.archiveMode, "hub");
+      assert.equal(
+        existingStatusAfterSwitch.archiveSync?.archiveHubUrl,
+        hubA.baseUrl,
+      );
+
       const sesHubB = await sdk.invokeAndWait({
         harness: "mcode",
         model: FAKE_ACP_MODEL,
@@ -1420,6 +1550,11 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
         { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
       );
       assert.equal(noHubRes.exitCode, 0, noHubRes.stderr);
+      assert.equal(
+        (await sdk.getSessionStatus({ sessionId: sesHubB.session.sessionId }))
+          .archiveSync?.archiveHubUrl,
+        hubB.baseUrl,
+      );
 
       // Restart while --no-hub so unreferenced Hub B credentials are pruned cleanly before simulating paused ephemeral backlog recovery.
       const pruneRestart = await runCliSubprocess(
@@ -1465,7 +1600,7 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
         model: FAKE_ACP_MODEL,
         workspace: "inherit",
         cwd: inheritWorkDir,
-        prompt: "Hub B ephemeral recovery catch-up turn",
+        prompt: "Hub B ephemeral recovery catch-up turn [INLINE_ATTACHMENT]",
       });
       await ephemClient.closeSession({
         sessionId: ephemRecoverySes.session.sessionId,
@@ -1561,6 +1696,106 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       assert.equal(hubBSids.has(sesHubB.session.sessionId), true);
       assert.equal(hubBSids.has(ephemRecoverySes.session.sessionId), true);
       assert.equal(hubBSids.has(localCanary.session.sessionId), false);
+
+      // Verify hubB runtime identity after restart, full detail queries, and offline export.
+      const hubBRestartCheck = hubB.getRuntimeIdentityChecks().afterRestart;
+      assert.ok(hubBRestartCheck !== undefined);
+      assert.equal(hubBRestartCheck.observedImageId, nativeCandidate.imageId);
+      assert.equal(
+        hubBRestartCheck.observedNodeArch,
+        nativeCandidate.expectedNodeArch,
+      );
+      assert.equal(
+        hubBRestartCheck.observedServiceVersion,
+        candidates.productVersion,
+      );
+
+      const hubBPrimaryDetail = await runStarHub(
+        hubB,
+        ["session", sesHubB.session.sessionId, "--limit", "500"],
+        "hubB primary session detail after restart",
+        (raw) => hubSessionDetailResponseSchema.parse(raw),
+      );
+      assert.equal(hubBPrimaryDetail.turns.length, 1);
+
+      const hubBRecoveryDetail = await runStarHub(
+        hubB,
+        ["session", ephemRecoverySes.session.sessionId, "--limit", "500"],
+        "hubB recovery session detail after restart",
+        (raw) => hubSessionDetailResponseSchema.parse(raw),
+      );
+      assert.equal(hubBRecoveryDetail.turns.length, 1);
+      assert.ok(
+        hubBRecoveryDetail.transcriptEntries.some(
+          (entry) => entry.kind === "attachment",
+        ),
+      );
+
+      const hubBExportDir = path.join(nodeCtx.rootDir, "hub-b-export");
+      const hubBMovedExportDir = path.join(
+        nodeCtx.rootDir,
+        "hub-b-export-relocated",
+      );
+      const hubBExportRes = await runCliSubprocess(
+        clis.starHub.binPath,
+        [
+          "export",
+          "--out",
+          hubBExportDir,
+          "--node",
+          nodeCtx.nodeId,
+          "--hub-url",
+          hubB.baseUrl,
+          "--token",
+          hubB.readToken,
+          "--json",
+        ],
+        {
+          cwd: clis.starHub.installDir,
+          env: nodeCtx.starHubEnv,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(
+        hubBExportRes.exitCode,
+        0,
+        hubBExportRes.stderr || hubBExportRes.stdout,
+      );
+      const hubBExportSummary = parseExportSummaryOutput(
+        hubBExportRes.stdout,
+        "hubB star-hub export",
+      );
+      assert.equal(hubBExportSummary.inlineAttachmentsDownloaded, 1);
+
+      const hubBVerifiedExport = await moveAndVerifyOfflineExport({
+        exportDir: hubBExportDir,
+        movedExportDir: hubBMovedExportDir,
+        expectedSessionIds: [
+          sesHubB.session.sessionId,
+          ephemRecoverySes.session.sessionId,
+        ],
+        expectedAttachmentContents: new Map([
+          [FAKE_ACP_ATTACHMENT_NAME, FAKE_ACP_ATTACHMENT_BYTES],
+        ]),
+      });
+      assert.equal(hubBVerifiedExport.verifiedAttachments.length, 1);
+      assert.ok(
+        hubBVerifiedExport.records.some(
+          (record) =>
+            record.sessionId === sesHubB.session.sessionId &&
+            record.contentText?.includes("Hub B primary destination turn"),
+        ),
+      );
+      assert.ok(
+        hubBVerifiedExport.records.some(
+          (record) =>
+            record.sessionId === ephemRecoverySes.session.sessionId &&
+            record.contentText?.includes(
+              "Hub B ephemeral recovery catch-up turn",
+            ),
+        ),
+      );
+      hubBQueryExportPassed = true;
 
       // 8. Artifact-level STAR_MANAGED=1 checks on installed CLI, star-hub CLI, and SDK with zero side effects.
       const untouchedManagedState = path.join(
@@ -1706,6 +1941,17 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       );
       assert.equal(stopResult.oomKilled, false);
       await hubA.restart();
+      const hubARestartCheck = hubA.getRuntimeIdentityChecks().afterRestart;
+      assert.ok(hubARestartCheck !== undefined);
+      assert.equal(hubARestartCheck.observedImageId, nativeCandidate.imageId);
+      assert.equal(
+        hubARestartCheck.observedNodeArch,
+        nativeCandidate.expectedNodeArch,
+      );
+      assert.equal(
+        hubARestartCheck.observedServiceVersion,
+        candidates.productVersion,
+      );
 
       const nodesResp = await runStarHub(
         hubA,
@@ -1911,6 +2157,7 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
             record.contentText?.includes("Fake ACP response"),
         ),
       );
+      hubAQueryExportPassed = true;
 
       const localExportAttBytes = await readFile(
         path.join(localSessionExportDir, localExportMeta.attachmentPaths[0]!),
@@ -2107,16 +2354,104 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
           incompatServer.close(() => resolve());
         });
       }
+
+      const hubAStartupEvidence = hubA.getRuntimeIdentityChecks().startup;
+      const hubARestartEvidence = hubA.getRuntimeIdentityChecks().afterRestart;
+      const hubBStartupEvidence = hubB.getRuntimeIdentityChecks().startup;
+      const hubBRestartEvidence = hubB.getRuntimeIdentityChecks().afterRestart;
+      assert.ok(hubARestartEvidence !== undefined);
+      assert.ok(hubBRestartEvidence !== undefined);
+      assert.equal(hubAQueryExportPassed, true);
+      assert.equal(hubBQueryExportPassed, true);
+
+      const runtimeEvidence: HubRuntimeEvidence = {
+        schemaVersion: 1,
+        generatedAt: new Date().toISOString(),
+        platformMode: candidates.platformMode,
+        productVersion: candidates.productVersion,
+        composeSha256: candidates.compose.sha256,
+        hubRuntimeInstances: [
+          {
+            instance: "hubA",
+            platform: nativeCandidate.platform,
+            expectedNodeArch: nativeCandidate.expectedNodeArch,
+            observedPlatform: hubARestartEvidence.observedPlatform,
+            observedNodeArch: hubARestartEvidence.observedNodeArch,
+            observedServiceName: hubARestartEvidence.observedServiceName,
+            observedServiceVersion: hubARestartEvidence.observedServiceVersion,
+            expectedImageId: nativeCandidate.imageId,
+            observedImageId: hubARestartEvidence.observedImageId,
+            platformManifestDigest: nativeCandidate.platformManifestDigest,
+            localTag: nativeCandidate.localTag,
+            verifiedAtStartup:
+              hubAStartupEvidence.observedImageId === nativeCandidate.imageId,
+            verifiedAfterRestart:
+              hubARestartEvidence.observedImageId === nativeCandidate.imageId,
+            ingestRestartQueryExportPassed: hubAQueryExportPassed,
+          },
+          {
+            instance: "hubB",
+            platform: nativeCandidate.platform,
+            expectedNodeArch: nativeCandidate.expectedNodeArch,
+            observedPlatform: hubBRestartEvidence.observedPlatform,
+            observedNodeArch: hubBRestartEvidence.observedNodeArch,
+            observedServiceName: hubBRestartEvidence.observedServiceName,
+            observedServiceVersion: hubBRestartEvidence.observedServiceVersion,
+            expectedImageId: nativeCandidate.imageId,
+            observedImageId: hubBRestartEvidence.observedImageId,
+            platformManifestDigest: nativeCandidate.platformManifestDigest,
+            localTag: nativeCandidate.localTag,
+            verifiedAtStartup:
+              hubBStartupEvidence.observedImageId === nativeCandidate.imageId,
+            verifiedAfterRestart:
+              hubBRestartEvidence.observedImageId === nativeCandidate.imageId,
+            ingestRestartQueryExportPassed: hubBQueryExportPassed,
+          },
+        ],
+      };
+
+      const batchEvidencePath = path.join(
+        candidates.batchDir,
+        HUB_RUNTIME_EVIDENCE_FILENAME,
+      );
+      const testResultsEvidencePath = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "..",
+        "test-results",
+        HUB_RUNTIME_EVIDENCE_FILENAME,
+      );
+      await writeJsonAtomic(batchEvidencePath, runtimeEvidence);
+      await writeJsonAtomic(testResultsEvidencePath, runtimeEvidence);
+
+      process.stdout.write(
+        [
+          `=== HUB CANDIDATE RUNTIME VERIFICATION (${runtimeEvidence.platformMode}) ===`,
+          `  productVersion=${runtimeEvidence.productVersion}`,
+          `  platform=${nativeCandidate.platform} expectedNodeArch=${nativeCandidate.expectedNodeArch}`,
+          `  imageId=${nativeCandidate.imageId}`,
+          `  platformManifestDigest=${nativeCandidate.platformManifestDigest}`,
+          `  hubA: observed=${hubARestartEvidence.observedPlatform}/${hubARestartEvidence.observedNodeArch} version=${hubARestartEvidence.observedServiceVersion} imageId=${hubARestartEvidence.observedImageId}`,
+          `  hubB: observed=${hubBRestartEvidence.observedPlatform}/${hubBRestartEvidence.observedNodeArch} version=${hubBRestartEvidence.observedServiceVersion} imageId=${hubBRestartEvidence.observedImageId}`,
+          `  evidencePaths=${batchEvidencePath}, ${testResultsEvidencePath}`,
+        ].join("\n") + "\n",
+      );
     } catch (error) {
-      if (hubA !== undefined && !failureCaptured) {
+      if (!failureCaptured) {
         failureCaptured = true;
-        const diagnostics = await hubA
-          .captureDiagnostics(
-            error instanceof Error ? error.message : String(error),
-          )
-          .catch(() => "");
-        if (diagnostics.length > 0) {
-          process.stderr.write(`${diagnostics}\n`);
+        const reason = error instanceof Error ? error.message : String(error);
+        for (const [label, hubInstance] of [
+          ["hubA", hubA],
+          ["hubB", hubB],
+        ] as const) {
+          if (hubInstance === undefined) {
+            continue;
+          }
+          const diagnostics = await hubInstance
+            .captureDiagnostics(`${label}: ${reason}`)
+            .catch(() => "");
+          if (diagnostics.length > 0) {
+            process.stderr.write(`${diagnostics}\n`);
+          }
         }
       }
       throw error;

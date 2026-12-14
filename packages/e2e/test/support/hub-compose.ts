@@ -6,7 +6,14 @@ import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+
+import {
+  readVerifiedHubCandidates,
+  selectHubCandidateForPlatform,
+  type HubNodeArch,
+  type HubPlatform,
+  type HubPlatformCandidate,
+} from "@star/tooling-config/hub-candidates";
 
 export type HubRunMode = "e2e" | "live";
 
@@ -39,10 +46,35 @@ export type IsolatedComposeWorkspace = {
   readonly cleanup: () => Promise<void>;
 };
 
-export type BuiltHubCandidateImage = {
-  readonly imageTag: string;
-  readonly hubImageId: string;
-  readonly cleanup: () => Promise<void>;
+export type HubDockerCommandOutput = {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+};
+
+export type HubDockerCommandRunner = (
+  args: readonly string[],
+  env?: Readonly<Record<string, string | undefined>>,
+  timeoutMs?: number,
+  cwd?: string,
+) => Promise<HubDockerCommandOutput>;
+
+export type HubRuntimeIdentityCheckResult = {
+  readonly instance: string;
+  readonly containerId: string;
+  readonly expectedImageId: string;
+  readonly observedImageId: string;
+  readonly expectedPlatform: HubPlatform;
+  readonly expectedNodeArch: HubNodeArch;
+  readonly observedPlatform: string;
+  readonly observedNodeArch: string;
+  readonly expectedServiceName: "@star/api";
+  readonly observedServiceName: string;
+  readonly expectedServiceVersion: string;
+  readonly observedServiceVersion: string;
+  readonly platformManifestDigest: string;
+  readonly localTag: string;
+  readonly verifiedAt: string;
 };
 
 export type ContainerRuntimeEvidence = {
@@ -56,18 +88,26 @@ export type ContainerRuntimeEvidence = {
 };
 
 export type RunningHub = {
+  readonly instanceName: string;
   readonly projectName: string;
   readonly composeDir: string;
   readonly composePath: string;
   readonly defaultConfig: ComposeConfigSummary;
+  readonly candidate: HubPlatformCandidate;
+  readonly productVersion: string;
   readonly imageTag: string;
   readonly hubImageId: string;
+  readonly platformManifestDigest: string;
   readonly bindHost: string;
   readonly port: number;
   readonly baseUrl: string;
   readonly ingestToken: string;
   readonly readToken: string;
   readonly getContainerId: () => string;
+  readonly getRuntimeIdentityChecks: () => {
+    readonly startup: HubRuntimeIdentityCheckResult;
+    readonly afterRestart?: HubRuntimeIdentityCheckResult;
+  };
   readonly inspectRuntimeEvidence: () => Promise<ContainerRuntimeEvidence>;
   readonly stopGracefully: (timeoutSeconds?: number) => Promise<{
     readonly status: string;
@@ -78,22 +118,6 @@ export type RunningHub = {
   readonly waitForReady: (timeoutMs?: number) => Promise<void>;
   readonly captureDiagnostics: (reason: string) => Promise<string>;
   readonly cleanup: () => Promise<void>;
-};
-
-const repoRoot = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../../..",
-);
-
-// Track active container/instance references per local image tag so one instance's
-// cleanup never deletes a shared candidate image still used by another instance.
-const activeImageUsageCount = new Map<string, number>();
-const imagesMarkedForRemoval = new Set<string>();
-
-type CommandOutput = {
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
 };
 
 type ComposePsEntry = {
@@ -119,13 +143,14 @@ function toComposePsEntry(value: unknown): ComposePsEntry {
   };
 }
 
-async function runDockerCommand(
+/** Executes a Docker CLI invocation with captured output and timeout protection. */
+export async function runDockerCommand(
   args: readonly string[],
   env: Readonly<Record<string, string | undefined>> = process.env,
   timeoutMs = 180_000,
   cwd = process.cwd(),
-): Promise<CommandOutput> {
-  return await new Promise<CommandOutput>((resolve, reject) => {
+): Promise<HubDockerCommandOutput> {
+  return await new Promise<HubDockerCommandOutput>((resolve, reject) => {
     const child = spawn("docker", [...args], {
       cwd,
       env,
@@ -172,43 +197,12 @@ async function runDockerCommand(
   });
 }
 
-function acquireImageUsage(imageTag: string): void {
-  activeImageUsageCount.set(
-    imageTag,
-    (activeImageUsageCount.get(imageTag) ?? 0) + 1,
-  );
-}
-
-async function removeDockerImageIfUnused(imageTag: string): Promise<void> {
-  const remaining = activeImageUsageCount.get(imageTag) ?? 0;
-  if (remaining > 0 || !imagesMarkedForRemoval.has(imageTag)) {
-    return;
-  }
-  imagesMarkedForRemoval.delete(imageTag);
-  await runDockerCommand(
-    ["image", "rm", "-f", imageTag],
-    process.env,
-    20_000,
-  ).catch(() => undefined);
-}
-
-async function releaseImageUsage(imageTag: string): Promise<void> {
-  const remaining = Math.max(0, (activeImageUsageCount.get(imageTag) ?? 0) - 1);
-  if (remaining > 0) {
-    activeImageUsageCount.set(imageTag, remaining);
-    return;
-  }
-  activeImageUsageCount.delete(imageTag);
-  await removeDockerImageIfUnused(imageTag);
-}
-
-async function requestImageRemoval(imageTag: string): Promise<void> {
-  imagesMarkedForRemoval.add(imageTag);
-  await removeDockerImageIfUnused(imageTag);
-}
-
-async function inspectDockerImageId(imageTag: string): Promise<string> {
-  const inspectImageRes = await runDockerCommand(
+/** Inspects the Docker daemon image ID (`sha256:...`) for a local image tag. */
+export async function inspectDockerImageId(
+  imageTag: string,
+  runDocker: HubDockerCommandRunner = runDockerCommand,
+): Promise<string> {
+  const inspectImageRes = await runDocker(
     ["image", "inspect", "--format", "{{.Id}}", imageTag],
     process.env,
     15_000,
@@ -228,13 +222,139 @@ async function inspectDockerImageId(imageTag: string): Promise<string> {
 }
 
 /** Checks whether a Docker image tag currently exists in the local daemon. */
-export async function dockerImageExists(imageTag: string): Promise<boolean> {
-  const res = await runDockerCommand(
+export async function dockerImageExists(
+  imageTag: string,
+  runDocker: HubDockerCommandRunner = runDockerCommand,
+): Promise<boolean> {
+  const res = await runDocker(
     ["image", "inspect", "--format", "{{.Id}}", imageTag],
     process.env,
     10_000,
   );
   return res.exitCode === 0;
+}
+
+/**
+ * Verifies a running Hub container against its expected candidate `imageId`,
+ * Linux OS platform, Node CPU architecture, and `@star/api` package version.
+ * Throws a diagnostic error naming the specific instance, expected values, and
+ * observed values on any mismatch or probe failure.
+ */
+export async function verifyHubContainerIdentity(options: {
+  readonly instanceName: string;
+  readonly containerId: string;
+  readonly candidate: HubPlatformCandidate;
+  readonly expectedProductVersion: string;
+  readonly runDocker?: HubDockerCommandRunner | undefined;
+}): Promise<HubRuntimeIdentityCheckResult> {
+  const runDocker = options.runDocker ?? runDockerCommand;
+  const { instanceName, containerId, candidate, expectedProductVersion } =
+    options;
+
+  if (containerId.trim().length === 0) {
+    throw new Error(
+      `Hub instance '${instanceName}' runtime identity check failed: missing running container ID (expected imageId=${candidate.imageId}, platform=${candidate.platform}, arch=${candidate.expectedNodeArch}, version=${expectedProductVersion}).`,
+    );
+  }
+
+  const inspectImageRes = await runDocker(
+    ["inspect", "--format", "{{.Image}}", containerId],
+    process.env,
+    15_000,
+  );
+  if (inspectImageRes.exitCode !== 0) {
+    throw new Error(
+      `Hub instance '${instanceName}' runtime identity check failed: docker inspect failed for container '${containerId}' (expected imageId=${candidate.imageId}): ${inspectImageRes.stderr.trim() || inspectImageRes.stdout.trim()}`,
+    );
+  }
+  const observedImageId = inspectImageRes.stdout.trim();
+  if (observedImageId !== candidate.imageId) {
+    throw new Error(
+      `Hub instance '${instanceName}' image ID mismatch: expected '${candidate.imageId}' (platform=${candidate.platform}, manifest=${candidate.platformManifestDigest}), observed '${observedImageId}'.`,
+    );
+  }
+
+  const execRes = await runDocker(
+    [
+      "exec",
+      containerId,
+      "node",
+      "-e",
+      'const p = require("./package.json"); process.stdout.write(JSON.stringify({ platform: process.platform, arch: process.arch, name: p.name, version: p.version }));',
+    ],
+    process.env,
+    15_000,
+  );
+  if (execRes.exitCode !== 0) {
+    throw new Error(
+      `Hub instance '${instanceName}' runtime probe failed: docker exec failed for container '${containerId}' (expected platform=linux, arch=${candidate.expectedNodeArch}, package=@star/api@${expectedProductVersion}): ${execRes.stderr.trim() || execRes.stdout.trim()}`,
+    );
+  }
+
+  let probe: unknown;
+  try {
+    probe = JSON.parse(execRes.stdout) as unknown;
+  } catch (error) {
+    throw new Error(
+      `Hub instance '${instanceName}' runtime probe returned invalid JSON from container '${containerId}' (expected platform=linux, arch=${candidate.expectedNodeArch}, package=@star/api@${expectedProductVersion}): ${error instanceof Error ? error.message : String(error)}; raw='${execRes.stdout}'`,
+      { cause: error },
+    );
+  }
+  if (!isRecord(probe)) {
+    throw new Error(
+      `Hub instance '${instanceName}' runtime probe returned non-object payload from container '${containerId}': '${execRes.stdout}'.`,
+    );
+  }
+
+  const observedPlatform =
+    typeof probe.platform === "string"
+      ? probe.platform
+      : String(probe.platform);
+  const observedNodeArch =
+    typeof probe.arch === "string" ? probe.arch : String(probe.arch);
+  const observedServiceName =
+    typeof probe.name === "string" ? probe.name : String(probe.name);
+  const observedServiceVersion =
+    typeof probe.version === "string" ? probe.version : String(probe.version);
+
+  if (observedPlatform !== "linux") {
+    throw new Error(
+      `Hub instance '${instanceName}' OS platform mismatch: expected 'linux', observed '${observedPlatform}'.`,
+    );
+  }
+  if (observedNodeArch !== candidate.expectedNodeArch) {
+    throw new Error(
+      `Hub instance '${instanceName}' Node architecture mismatch for '${candidate.platform}': expected '${candidate.expectedNodeArch}', observed '${observedNodeArch}'.`,
+    );
+  }
+  if (observedServiceName !== "@star/api") {
+    throw new Error(
+      `Hub instance '${instanceName}' service package name mismatch: expected '@star/api', observed '${observedServiceName}'.`,
+    );
+  }
+  if (observedServiceVersion !== expectedProductVersion) {
+    throw new Error(
+      `Hub instance '${instanceName}' service version mismatch: expected '${expectedProductVersion}', observed '${observedServiceVersion}'.`,
+    );
+  }
+
+  return {
+    instance: instanceName,
+    containerId,
+    expectedImageId: candidate.imageId,
+    observedImageId,
+    expectedPlatform: candidate.platform,
+    expectedNodeArch: candidate.expectedNodeArch,
+    observedPlatform,
+    observedNodeArch,
+    expectedServiceName: "@star/api",
+    observedServiceName,
+    expectedServiceVersion: expectedProductVersion,
+    observedServiceVersion,
+    platformManifestDigest: candidate.platformManifestDigest,
+    localTag: candidate.localTag,
+    verifiedAt: new Date().toISOString(),
+  };
 }
 
 /**
@@ -262,17 +382,23 @@ export function makeStandaloneComposeEnv(
 }
 
 /**
- * Copies root `compose.yaml` into a fresh empty temporary directory outside the
- * repository workspace (with no source code, `Dockerfile`, or `node_modules`).
+ * Copies the verified candidate `compose/compose.yaml` into a fresh empty
+ * temporary directory outside the repository workspace (with no source code,
+ * `Dockerfile`, or `node_modules`).
  */
-export async function prepareIsolatedComposeWorkspace(
-  prefix = "star-hub-compose-",
-): Promise<IsolatedComposeWorkspace> {
+export async function prepareIsolatedComposeWorkspace(options?: {
+  readonly sourceComposePath?: string | undefined;
+  readonly batchDir?: string | undefined;
+  readonly prefix?: string | undefined;
+}): Promise<IsolatedComposeWorkspace> {
+  const prefix = options?.prefix ?? "star-hub-compose-";
+  const sourceComposePath =
+    options?.sourceComposePath ??
+    (await readVerifiedHubCandidates(options?.batchDir)).composePath;
   const composeDir = await mkdtemp(path.join(os.tmpdir(), prefix));
   const composePath = path.join(composeDir, "compose.yaml");
   try {
-    // verule-ignore-next-code-line package-fs-boundary -- Copy root compose.yaml into an empty temp directory outside the repo to verify standalone deployment.
-    await copyFile(path.join(repoRoot, "compose.yaml"), composePath);
+    await copyFile(sourceComposePath, composePath);
     return {
       composeDir,
       composePath,
@@ -449,49 +575,6 @@ export function assertStandaloneComposeDefaults(
   }
 }
 
-/**
- * Builds a local Hub candidate image explicitly from the root `Dockerfile`
- * so multiple Compose stacks can share one build and defer image cleanup
- * until all active Hub instances have stopped.
- */
-export async function buildHubCandidateImage(options?: {
-  readonly imageTag?: string;
-  readonly buildTimeoutMs?: number;
-}): Promise<BuiltHubCandidateImage> {
-  const imageTag =
-    options?.imageTag ??
-    `star-hub:candidate-${String(process.pid)}-${randomBytes(3).toString("hex")}`;
-  const buildTimeoutMs = options?.buildTimeoutMs ?? 300_000;
-  const dockerfilePath = path.join(repoRoot, "Dockerfile");
-
-  const buildResult = await runDockerCommand(
-    ["build", "-t", imageTag, "-f", dockerfilePath, repoRoot],
-    process.env,
-    buildTimeoutMs,
-    repoRoot,
-  );
-  if (buildResult.exitCode !== 0) {
-    throw new Error(
-      `docker build failed for ${imageTag}:\n${buildResult.stdout}\n${buildResult.stderr}`,
-    );
-  }
-
-  const hubImageId = await inspectDockerImageId(imageTag);
-  let cleanedUp = false;
-
-  return {
-    imageTag,
-    hubImageId,
-    cleanup: async () => {
-      if (cleanedUp) {
-        return;
-      }
-      cleanedUp = true;
-      await requestImageRemoval(imageTag);
-    },
-  };
-}
-
 function redactSecrets(text: string, secrets: readonly string[]): string {
   let redacted = text;
   for (const secret of secrets) {
@@ -581,51 +664,70 @@ function parseComposePsJson(rawOutput: string): ComposePsEntry[] {
     .map((line) => toComposePsEntry(JSON.parse(line)));
 }
 
+function sanitizeProjectSegment(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9_-]+/gu, "-");
+}
+
 /**
- * Starts an isolated Hub Docker Compose stack by copying root `compose.yaml`
- * into an empty temporary directory outside the repo, validating its default
- * standalone resolution, and overriding `STAR_HUB_IMAGE` with a local
- * candidate image (`--pull never --no-build`).
+ * Starts an isolated Hub Docker Compose stack by copying the verified candidate
+ * `compose/compose.yaml` into a fresh empty temporary directory, overriding
+ * `STAR_HUB_IMAGE` with the prepared local candidate (`--pull never --no-build`),
+ * and verifying running container image ID, architecture, and `@star/api` version.
+ *
+ * Cleanup tears down only this Compose project and its temp directory and never
+ * removes the shared candidate Docker image.
  */
 export async function startIsolatedHubCompose(options: {
   readonly mode: HubRunMode;
-  readonly candidateImage?: BuiltHubCandidateImage;
-  readonly imageTag?: string;
-  readonly ingestToken?: string;
-  readonly readToken?: string;
-  readonly readyTimeoutMs?: number;
-  readonly buildTimeoutMs?: number;
+  readonly instanceName?: string | undefined;
+  readonly candidate?: HubPlatformCandidate | undefined;
+  readonly productVersion?: string | undefined;
+  readonly sourceComposePath?: string | undefined;
+  readonly batchDir?: string | undefined;
+  readonly ingestToken?: string | undefined;
+  readonly readToken?: string | undefined;
+  readonly readyTimeoutMs?: number | undefined;
 }): Promise<RunningHub> {
-  if (options.candidateImage !== undefined && options.imageTag !== undefined) {
-    throw new Error(
-      "startIsolatedHubCompose accepts either candidateImage or imageTag, not both.",
-    );
-  }
-
   const suffix = `${String(process.pid)}-${randomBytes(3).toString("hex")}`;
-  const projectName = `star-hub-${options.mode}-${suffix}`;
+  const instanceName = options.instanceName ?? `hub-${options.mode}-${suffix}`;
+  const projectName = `star-hub-${options.mode}-${sanitizeProjectSegment(instanceName)}-${suffix}`;
   const ingestToken =
     options.ingestToken ?? `hub-ingest-${randomBytes(18).toString("hex")}`;
   const readToken =
     options.readToken ?? `hub-read-${randomBytes(18).toString("hex")}`;
   const secrets = [ingestToken, readToken];
   const bindHost = await resolveComposeBindHost();
-  const buildTimeoutMs = options.buildTimeoutMs ?? 300_000;
   const readyTimeoutMs = options.readyTimeoutMs ?? 45_000;
 
-  let ownedCandidateImage: BuiltHubCandidateImage | undefined;
-  let imageTag = "";
-  let hubImageId = "";
-  let imageUsageAcquired = false;
+  let candidate: HubPlatformCandidate;
+  let productVersion: string;
+  let sourceComposePath: string;
+  if (
+    options.candidate !== undefined &&
+    options.productVersion !== undefined &&
+    options.sourceComposePath !== undefined
+  ) {
+    candidate = options.candidate;
+    productVersion = options.productVersion;
+    sourceComposePath = options.sourceComposePath;
+  } else {
+    const verified = await readVerifiedHubCandidates(options.batchDir);
+    candidate = options.candidate ?? selectHubCandidateForPlatform(verified);
+    productVersion = options.productVersion ?? verified.productVersion;
+    sourceComposePath = options.sourceComposePath ?? verified.composePath;
+  }
+
   let composeWorkspace: IsolatedComposeWorkspace | undefined;
   let defaultConfig: ComposeConfigSummary | undefined;
   let activePort = await allocateCandidatePort(bindHost);
   let activeContainerId = "";
+  let startupIdentityCheck: HubRuntimeIdentityCheckResult | undefined;
+  let afterRestartIdentityCheck: HubRuntimeIdentityCheckResult | undefined;
   let cleanedUp = false;
 
   const makeComposeEnv = (port: number): Record<string, string | undefined> =>
     makeStandaloneComposeEnv({
-      STAR_HUB_IMAGE: imageTag,
+      STAR_HUB_IMAGE: candidate.localTag,
       STAR_HUB_BIND_HOST: bindHost,
       STAR_HUB_PORT: String(port),
       STAR_HUB_INGEST_TOKEN: ingestToken,
@@ -636,7 +738,7 @@ export async function startIsolatedHubCompose(options: {
     args: readonly string[],
     port = activePort,
     timeoutMs = 60_000,
-  ): Promise<CommandOutput> => {
+  ): Promise<HubDockerCommandOutput> => {
     assert.ok(
       composeWorkspace !== undefined,
       "Expected isolated Compose workspace to be initialized",
@@ -693,8 +795,8 @@ export async function startIsolatedHubCompose(options: {
 
     return redactSecrets(
       [
-        `=== Hub Compose Diagnostics (${projectName}): ${reason} ===`,
-        `baseUrl=http://${bindHost}:${String(activePort)} containerId=${activeContainerId || "<none>"}`,
+        `=== Hub Compose Diagnostics (${instanceName} / ${projectName}): ${reason} ===`,
+        `baseUrl=http://${bindHost}:${String(activePort)} containerId=${activeContainerId || "<none>"} expectedImage=${candidate.localTag} (${candidate.imageId})`,
         `--- compose ps ---\n${psOut.stdout}\n${psOut.stderr}`,
         `--- compose logs ---\n${logsOut.stdout}\n${logsOut.stderr}`,
         `--- docker inspect ---\n${inspectOut.stdout}\n${inspectOut.stderr}`,
@@ -715,12 +817,6 @@ export async function startIsolatedHubCompose(options: {
         45_000,
       ).catch(() => undefined);
       await composeWorkspace.cleanup().catch(() => undefined);
-    }
-    if (imageUsageAcquired) {
-      await releaseImageUsage(imageTag).catch(() => undefined);
-    }
-    if (ownedCandidateImage !== undefined) {
-      await ownedCandidateImage.cleanup().catch(() => undefined);
     }
   };
 
@@ -773,29 +869,17 @@ export async function startIsolatedHubCompose(options: {
   };
 
   try {
-    if (options.candidateImage !== undefined) {
-      imageTag = options.candidateImage.imageTag;
-      hubImageId = options.candidateImage.hubImageId;
-      acquireImageUsage(imageTag);
-      imageUsageAcquired = true;
-    } else if (options.imageTag !== undefined) {
-      imageTag = options.imageTag;
-      acquireImageUsage(imageTag);
-      imageUsageAcquired = true;
-      hubImageId = await inspectDockerImageId(imageTag);
-    } else {
-      ownedCandidateImage = await buildHubCandidateImage({
-        imageTag: `star-hub:${projectName}`,
-        buildTimeoutMs,
-      });
-      imageTag = ownedCandidateImage.imageTag;
-      hubImageId = ownedCandidateImage.hubImageId;
-      acquireImageUsage(imageTag);
-      imageUsageAcquired = true;
+    const loadedImageId = await inspectDockerImageId(candidate.localTag);
+    if (loadedImageId !== candidate.imageId) {
+      throw new Error(
+        `Hub instance '${instanceName}' local Docker tag '${candidate.localTag}' ID mismatch before startup: expected '${candidate.imageId}', observed '${loadedImageId}'.`,
+      );
     }
 
-    composeWorkspace =
-      await prepareIsolatedComposeWorkspace("star-hub-compose-");
+    composeWorkspace = await prepareIsolatedComposeWorkspace({
+      sourceComposePath,
+      prefix: "star-hub-compose-",
+    });
     defaultConfig = await inspectComposeConfig({
       composePath: composeWorkspace.composePath,
       projectName,
@@ -839,24 +923,40 @@ export async function startIsolatedHubCompose(options: {
     }
 
     await waitForReady(readyTimeoutMs);
+    startupIdentityCheck = await verifyHubContainerIdentity({
+      instanceName,
+      containerId: activeContainerId,
+      candidate,
+      expectedProductVersion: productVersion,
+    });
   } catch (error) {
     await cleanup();
     throw error;
   }
 
   return {
+    instanceName,
     projectName,
     composeDir: composeWorkspace.composeDir,
     composePath: composeWorkspace.composePath,
     defaultConfig,
-    imageTag,
-    hubImageId,
+    candidate,
+    productVersion,
+    imageTag: candidate.localTag,
+    hubImageId: candidate.imageId,
+    platformManifestDigest: candidate.platformManifestDigest,
     bindHost,
     port: activePort,
     baseUrl: `http://${bindHost}:${String(activePort)}`,
     ingestToken,
     readToken,
     getContainerId: () => activeContainerId,
+    getRuntimeIdentityChecks: () => ({
+      startup: startupIdentityCheck,
+      ...(afterRestartIdentityCheck !== undefined
+        ? { afterRestart: afterRestartIdentityCheck }
+        : {}),
+    }),
     inspectRuntimeEvidence: async () => {
       assert.ok(
         activeContainerId.length > 0,
@@ -944,6 +1044,12 @@ export async function startIsolatedHubCompose(options: {
         throw new Error(diagnostics);
       }
       await waitForReady(readyTimeoutMs);
+      afterRestartIdentityCheck = await verifyHubContainerIdentity({
+        instanceName,
+        containerId: activeContainerId,
+        candidate,
+        expectedProductVersion: productVersion,
+      });
     },
     waitForReady,
     captureDiagnostics,
