@@ -31,6 +31,7 @@ import {
 import {
   HUB_RUNTIME_EVIDENCE_FILENAME,
   readVerifiedHubCandidates,
+  resolveVerifyPlatformMode,
   selectHubCandidateForPlatform,
   writeJsonAtomic,
   type HubPlatformCandidate,
@@ -346,7 +347,9 @@ async function loadInstalledStarSdk(
 }
 
 void test("Standalone compose.yaml resolves GHCR default and pinned tag without build context", async () => {
-  const verified = await readVerifiedHubCandidates();
+  const verified = await readVerifiedHubCandidates(undefined, {
+    expectedPlatformMode: resolveVerifyPlatformMode(),
+  });
   const workspace = await prepareIsolatedComposeWorkspace({
     sourceComposePath: verified.composePath,
     prefix: "star-compose-default-",
@@ -394,7 +397,9 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
   let nativeCandidate: HubPlatformCandidate | undefined;
 
   before(async () => {
-    candidates = await readVerifiedHubCandidates();
+    candidates = await readVerifiedHubCandidates(undefined, {
+      expectedPlatformMode: resolveVerifyPlatformMode(),
+    });
     for (const candidate of candidates.platforms) {
       assert.equal(
         await dockerImageExists(candidate.localTag),
