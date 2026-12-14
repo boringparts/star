@@ -2,52 +2,55 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
 
-import type {
-  AgentSession,
-  CatalogModel,
-  CloseReceipt,
-  CloseRequest,
-  CreateSessionRequest,
-  CreateSessionResponse,
-  DaemonDiagnostics,
-  DoctorResponse,
-  ExecutionTarget,
-  GcRequest,
-  GcResponse,
-  HarnessHealth,
-  HubOutboxSyncStatus,
-  InterruptRequest,
-  InterruptResponse,
-  InvokeRequest,
-  InvokeResponse,
-  MilestoneEvent,
-  ObservedTarget,
-  QuotaResponse,
-  QuotaSnapshot,
-  RawCatalog,
-  RetainedWorktreeEntry,
-  SendTurnRequest,
-  SendTurnResponse,
-  SessionDetailResponse,
-  SessionLedgerResponse,
-  SessionListQuery,
-  SessionListResponse,
-  SessionStatusResponse,
-  SessionTranscriptResponse,
-  TargetDivergence,
-  TranscriptAttachmentRef,
-  TranscriptRecord,
-  Turn,
-  TurnDetailResponse,
-  TurnStatusResponse,
-  TurnUnknownReason,
-  WaitRequest,
-  WaitResponse,
-  Workspace,
-  WorkspaceMode,
-  WorktreeRetentionReason,
+import {
+  isTerminalTurnStatus,
+  knownHarnessValues,
+  LOCAL_IPC_PROTOCOL_VERSION,
+  type AgentSession,
+  type CatalogModel,
+  type CloseReceipt,
+  type CloseRequest,
+  type CreateSessionRequest,
+  type CreateSessionResponse,
+  type DaemonDiagnostics,
+  type DaemonStatusResult,
+  type DoctorResponse,
+  type ExecutionTarget,
+  type GcRequest,
+  type GcResponse,
+  type HarnessHealth,
+  type HubOutboxSyncStatus,
+  type InterruptRequest,
+  type InterruptResponse,
+  type InvokeRequest,
+  type InvokeResponse,
+  type MilestoneEvent,
+  type ObservedTarget,
+  type QuotaResponse,
+  type QuotaSnapshot,
+  type RawCatalog,
+  type RetainedWorktreeEntry,
+  type SendTurnRequest,
+  type SendTurnResponse,
+  type SessionDetailResponse,
+  type SessionLedgerResponse,
+  type SessionListQuery,
+  type SessionListResponse,
+  type SessionStatusResponse,
+  type SessionTranscriptResponse,
+  type TargetDivergence,
+  type TranscriptAttachmentRef,
+  type TranscriptRecord,
+  type Turn,
+  type TurnDetailResponse,
+  type TurnStatusResponse,
+  type TurnUnknownReason,
+  type WaitRequest,
+  type WaitResponse,
+  type Workspace,
+  type WorkspaceMode,
+  type WorktreeRetentionReason,
 } from "@star/protocol";
-import { isTerminalTurnStatus, knownHarnessValues } from "@star/protocol";
 
 import {
   createAgyAdapter,
@@ -70,9 +73,15 @@ import {
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
 import {
+  readNodeConfig,
+  summarizeDaemonConfig,
+} from "../shared/node-config.ts";
+import {
   canonicalizePath,
   findManagedWorktreeRoot,
+  resolveCanonicalPathWithoutCreate,
   resolveStarPaths,
+  sha256Hex,
 } from "../shared/paths.ts";
 import {
   inspectWorkerProcessExecution,
@@ -375,7 +384,18 @@ function formatTargetDivergenceSummary(divergence: TargetDivergence): string {
 export class DaemonCoordinator {
   readonly #storage: StarStorage;
   readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
+  readonly #daemonInstanceId: string;
+  readonly #stateDir: string;
+  readonly #stateDirRealpath: string;
+  readonly #stateDirRealpathHash: string;
   readonly #worktreesDir: string;
+  readonly #ipcEndpoint: string;
+  readonly #ownerSocketPath: string;
+  readonly #configState: "ok" | "corrupt";
+  readonly #configError: string | undefined;
+  readonly #loadedConfigDigest: string | undefined;
+  readonly #persistedDefaultHubUrl: string | null;
+  readonly #persistedHubTokens: Readonly<Record<string, string>>;
   readonly #defaultIdleWorkerMaxAgeMs: number;
   readonly #pool: StdioWorkerPool;
   readonly #adapters = new Map<string, HarnessAdapter>();
@@ -401,7 +421,6 @@ export class DaemonCoordinator {
   readonly #worktreePathLocks = new Map<string, Promise<void>>();
   readonly #inFlightWorktreeRefs = new Map<string, number>();
   readonly #reverifyLocksByTurnId = new Map<string, Promise<void>>();
-  readonly #daemonInstanceId: string;
   readonly #closingSessionIds = new Set<string>();
   readonly #creatingSessionIds = new Set<string>();
   readonly #ephemeralHubTokens = new Map<string, string>();
@@ -430,12 +449,62 @@ export class DaemonCoordinator {
     readonly dbInitMs: number;
     readonly daemonInstanceId?: string | undefined;
     readonly enableBackgroundTelemetry?: boolean | undefined;
+    readonly configState?: "ok" | "corrupt" | undefined;
+    readonly configError?: string | undefined;
+    readonly loadedConfigDigest?: string | undefined;
+    readonly persistedDefaultHubUrl?: string | null | undefined;
+    readonly persistedHubTokens?: Readonly<Record<string, string>> | undefined;
     readonly resolvePersistedHubAuth?: HubAuthResolver | undefined;
   }) {
     this.#storage = options.storage;
+    this.#daemonEnv = options.daemonEnv;
     this.#daemonInstanceId =
       options.daemonInstanceId ?? options.storage.daemonInstanceId;
-    this.#daemonEnv = options.daemonEnv;
+    const paths = resolveStarPaths(options.daemonEnv, homedir());
+    this.#stateDir = paths.stateDir;
+    this.#stateDirRealpath = resolveCanonicalPathWithoutCreate(
+      options.storage.stateDir,
+    );
+    this.#stateDirRealpathHash = sha256Hex(this.#stateDirRealpath);
+    this.#worktreesDir = paths.worktreesDir;
+    this.#ipcEndpoint = paths.ipcEndpoint;
+    this.#ownerSocketPath = paths.ownerSocketPath;
+
+    if (options.configState !== undefined) {
+      this.#configState = options.configState;
+      this.#configError = options.configError;
+      this.#loadedConfigDigest = options.loadedConfigDigest;
+      this.#persistedDefaultHubUrl = options.persistedDefaultHubUrl ?? null;
+      this.#persistedHubTokens = options.persistedHubTokens ?? {};
+    } else {
+      const diskConfig = readNodeConfig(this.#stateDirRealpath, {
+        expectedNodeId: options.storage.nodeId,
+      });
+      if (diskConfig.kind === "corrupt") {
+        this.#configState = "corrupt";
+        this.#configError = diskConfig.error;
+        this.#loadedConfigDigest = undefined;
+        this.#persistedDefaultHubUrl = null;
+        this.#persistedHubTokens = {};
+      } else if (diskConfig.kind === "ok") {
+        this.#configState = "ok";
+        this.#configError = undefined;
+        this.#loadedConfigDigest = diskConfig.digest;
+        this.#persistedDefaultHubUrl = diskConfig.config.defaultHubUrl;
+        const tokens: Record<string, string> = {};
+        for (const [url, cred] of Object.entries(diskConfig.config.hubs)) {
+          tokens[url] = cred.ingestToken;
+        }
+        this.#persistedHubTokens = tokens;
+      } else {
+        this.#configState = "ok";
+        this.#configError = undefined;
+        this.#loadedConfigDigest = undefined;
+        this.#persistedDefaultHubUrl = null;
+        this.#persistedHubTokens = {};
+      }
+    }
+
     this.#resolvePersistedHubAuth = options.resolvePersistedHubAuth;
     const initialArchive = resolveArchiveConfig(options.daemonEnv);
     const initialToken = options.daemonEnv.STAR_HUB_INGEST_TOKEN?.trim();
@@ -448,10 +517,6 @@ export class DaemonCoordinator {
       // Keep startup env tokens strictly in process memory; never persist them.
       this.#ephemeralHubTokens.set(initialArchive.archiveHubUrl, initialToken);
     }
-    this.#worktreesDir = resolveStarPaths(
-      options.daemonEnv,
-      homedir(),
-    ).worktreesDir;
     const rawTtl = Number.parseInt(
       options.daemonEnv.STAR_IDLE_WORKER_TTL_MS ?? "",
       10,
@@ -980,6 +1045,27 @@ export class DaemonCoordinator {
     return this.#storage.nodeId;
   }
 
+  get daemonInstanceId(): string {
+    return this.#daemonInstanceId;
+  }
+
+  get stateDirRealpathHash(): string {
+    return this.#stateDirRealpathHash;
+  }
+
+  get configState(): "ok" | "corrupt" {
+    return this.#configState;
+  }
+
+  get isShuttingDown(): boolean {
+    return this.#shuttingDown;
+  }
+
+  /** Immediately rejects new mutations and marks `/healthz` as shutting down. */
+  markShuttingDown(): void {
+    this.#shuttingDown = true;
+  }
+
   #worktreesOwnership(): WorktreesDirOwnershipContext {
     return {
       stateDir: this.#storage.stateDir,
@@ -1031,7 +1117,100 @@ export class DaemonCoordinator {
   }
 
   getArchiveConfig(): ResolvedArchiveConfig {
+    if (this.#configState === "corrupt") {
+      return {
+        ok: false,
+        code: "NODE_CONFIG_CORRUPT",
+        message:
+          this.#configError ??
+          "Node configuration file is corrupt; repair it with `star setup`.",
+      };
+    }
+    if (this.#persistedDefaultHubUrl !== null) {
+      return {
+        ok: true,
+        archiveMode: "hub",
+        archiveHubUrl: this.#persistedDefaultHubUrl,
+      };
+    }
     return resolveArchiveConfig(this.#daemonEnv);
+  }
+
+  /**
+   * Passively returns daemon identity, effective configuration summary, and
+   * active/unknown runtime counts without probing harnesses or mutating state.
+   */
+  getDaemonStatus(): DaemonStatusResult {
+    const counts = this.#storage.getDaemonRuntimeCounts();
+    let managedWorkersCount = 0;
+    for (const adapter of this.#adapters.values()) {
+      const stats = adapter.getWorkerPoolStats?.();
+      if (stats !== undefined) {
+        managedWorkersCount += stats.managedProcesses.length;
+      }
+    }
+    const baseSummary = summarizeDaemonConfig({
+      stateDirRealpath: this.#stateDirRealpath,
+      env: this.#daemonEnv,
+      expectedNodeId: this.#storage.nodeId,
+      ...(this.#loadedConfigDigest !== undefined
+        ? { loadedDigest: this.#loadedConfigDigest }
+        : {}),
+    });
+    const effectiveArchive = this.getArchiveConfig();
+    const effectiveSource: "persisted" | "ephemeral_env" | "none" =
+      this.#persistedDefaultHubUrl !== null
+        ? "persisted"
+        : effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
+          ? "ephemeral_env"
+          : "none";
+
+    return {
+      status: "running",
+      running: true,
+      protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
+      pid: process.pid,
+      daemonInstanceId: this.#daemonInstanceId,
+      nodeId: this.#storage.nodeId,
+      shuttingDown: this.#shuttingDown,
+      stateDir: this.#stateDir,
+      stateDirRealpath: this.#stateDirRealpath,
+      stateDirRealpathHash: this.#stateDirRealpathHash,
+      worktreesDir: this.#worktreesDir,
+      ipcEndpoint: this.#ipcEndpoint,
+      ownerSocketPath: this.#ownerSocketPath,
+      config: {
+        ...baseSummary,
+        ...(this.#configState === "corrupt"
+          ? {
+              configState: "corrupt" as const,
+              ...(this.#configError !== undefined
+                ? { configError: this.#configError }
+                : {}),
+            }
+          : {}),
+        archiveMode:
+          effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
+            ? "hub"
+            : "local_only",
+        ...(effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
+          ? { archiveHubUrl: effectiveArchive.archiveHubUrl }
+          : {}),
+        ...(!effectiveArchive.ok
+          ? { archiveConfigError: effectiveArchive.message }
+          : {}),
+        effectiveSource,
+      },
+      runtime: {
+        startedAt: this.#startedAt,
+        openSessionsCount: counts.openSessionsCount,
+        activeTurnsCount: counts.activeTurnsCount,
+        unknownTurnsCount: counts.unknownTurnsCount,
+        activeLogSubscribers: this.activeLogSubscribersCount,
+        managedWorkersCount,
+        stopBlockers: [...counts.stopBlockers],
+      },
+    };
   }
 
   /**
@@ -1041,13 +1220,17 @@ export class DaemonCoordinator {
   resolveHubAuth(hubUrl: string): ResolvedHubAuth {
     const normalized = normalizeHubUrl(hubUrl);
     const key = normalized.ok ? normalized.hubUrl : hubUrl.trim();
-    const persisted = this.#resolvePersistedHubAuth?.(key);
+    const injected = this.#resolvePersistedHubAuth?.(key);
     if (
-      persisted !== undefined &&
-      persisted.token !== null &&
-      persisted.token.trim().length > 0
+      injected !== undefined &&
+      injected.token !== null &&
+      injected.token.trim().length > 0
     ) {
-      return { token: persisted.token.trim(), source: persisted.source };
+      return { token: injected.token.trim(), source: injected.source };
+    }
+    const persisted = this.#persistedHubTokens[key];
+    if (persisted !== undefined && persisted.trim().length > 0) {
+      return { token: persisted.trim(), source: "persisted" };
     }
     const ephemeral = this.#ephemeralHubTokens.get(key);
     if (ephemeral !== undefined && ephemeral.length > 0) {
@@ -1079,15 +1262,6 @@ export class DaemonCoordinator {
       count += wakeups.size;
     }
     return count;
-  }
-
-  get isShuttingDown(): boolean {
-    return this.#shuttingDown;
-  }
-
-  /** Immediately rejects new mutations and marks `/healthz` as shutting down. */
-  markShuttingDown(): void {
-    this.#shuttingDown = true;
   }
 
   #recordTrace(phase: string, detail?: string): void {
@@ -1305,11 +1479,6 @@ export class DaemonCoordinator {
     }
     return this.#withKeyedLock(this.#requestIdLocks, requestId, fn);
   }
-
-  get daemonInstanceId(): string {
-    return this.#daemonInstanceId;
-  }
-
   async #withWorktreePathLock<T>(
     worktreePath: string,
     fn: () => Promise<T>,

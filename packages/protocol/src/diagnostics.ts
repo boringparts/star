@@ -1,15 +1,99 @@
 import { z } from "zod";
 
 import { harnessHealthSchema } from "./catalog.ts";
-import { isoTimestampSchema, nodeIdSchema } from "./identifiers.ts";
+import {
+  isoTimestampSchema,
+  nodeIdSchema,
+  sessionIdSchema,
+  turnIdSchema,
+} from "./identifiers.ts";
+import { archiveModeSchema, turnStatusSchema } from "./session.ts";
 import { harnessSchema } from "./target.ts";
 
-export const healthzResponseSchema = z.object({
+/** Local IPC protocol version checked during client/daemon `/healthz` handshake. */
+export const LOCAL_IPC_PROTOCOL_VERSION = 2 as const;
+
+export const daemonHealthResponseSchema = z.object({
   status: z.literal("ok"),
+  protocolVersion: z.number().int(),
   pid: z.number().int().positive(),
   nodeId: nodeIdSchema,
+  daemonInstanceId: z.string().min(1),
+  stateDirRealpathHash: z.string().min(16),
+  shuttingDown: z.boolean().default(false),
+  configState: z.enum(["ok", "corrupt"]).default("ok"),
 });
-export type HealthzResponse = z.output<typeof healthzResponseSchema>;
+export type DaemonHealthResponse = z.output<typeof daemonHealthResponseSchema>;
+
+export const healthzResponseSchema = daemonHealthResponseSchema;
+export type HealthzResponse = DaemonHealthResponse;
+
+export const daemonOwnerRecordSchema = z.object({
+  pid: z.number().int().positive(),
+  nodeId: nodeIdSchema.optional(),
+  daemonInstanceId: z.string().min(1),
+  ipcEndpoint: z.string().min(1),
+  stateDirRealpath: z.string().min(1),
+  stateDirRealpathHash: z.string().min(16),
+  protocolVersion: z.number().int(),
+  startedAt: isoTimestampSchema,
+  shuttingDown: z.boolean().default(false),
+});
+export type DaemonOwnerRecord = z.output<typeof daemonOwnerRecordSchema>;
+
+export const daemonConfigStateSchema = z.enum(["ok", "corrupt", "missing"]);
+export type DaemonConfigState = z.output<typeof daemonConfigStateSchema>;
+
+export const daemonConfigSummarySchema = z.object({
+  configPath: z.string().min(1),
+  configState: daemonConfigStateSchema,
+  configError: z.string().optional(),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  archiveConfigError: z.string().optional(),
+  effectiveSource: z.enum(["persisted", "ephemeral_env", "none"]),
+  hasPendingConfigChanges: z.boolean().default(false),
+});
+export type DaemonConfigSummary = z.output<typeof daemonConfigSummarySchema>;
+
+export const daemonStopBlockerSchema = z.object({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema,
+  status: turnStatusSchema,
+  ownerDaemonInstanceId: z.string().min(1).optional(),
+});
+export type DaemonStopBlocker = z.output<typeof daemonStopBlockerSchema>;
+
+export const daemonRuntimeSummarySchema = z.object({
+  startedAt: isoTimestampSchema,
+  openSessionsCount: z.number().int().nonnegative(),
+  activeTurnsCount: z.number().int().nonnegative(),
+  unknownTurnsCount: z.number().int().nonnegative(),
+  activeLogSubscribers: z.number().int().nonnegative(),
+  managedWorkersCount: z.number().int().nonnegative(),
+  stopBlockers: z.array(daemonStopBlockerSchema),
+});
+export type DaemonRuntimeSummary = z.output<typeof daemonRuntimeSummarySchema>;
+
+export const daemonStatusResultSchema = z.object({
+  status: z.enum(["running", "not_running"]),
+  running: z.boolean(),
+  alreadyRunning: z.boolean().optional(),
+  protocolVersion: z.number().int().positive().optional(),
+  pid: z.number().int().positive().optional(),
+  daemonInstanceId: z.string().min(1).optional(),
+  nodeId: nodeIdSchema.optional(),
+  shuttingDown: z.boolean().optional(),
+  stateDir: z.string().min(1),
+  stateDirRealpath: z.string().min(1),
+  stateDirRealpathHash: z.string().min(16),
+  worktreesDir: z.string().min(1),
+  ipcEndpoint: z.string().min(1),
+  ownerSocketPath: z.string().min(1),
+  config: daemonConfigSummarySchema,
+  runtime: daemonRuntimeSummarySchema.optional(),
+});
+export type DaemonStatusResult = z.output<typeof daemonStatusResultSchema>;
 
 export const hubHealthzResponseSchema = z.object({
   status: z.literal("ok"),

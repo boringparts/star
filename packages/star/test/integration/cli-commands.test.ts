@@ -101,6 +101,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           "gc",
           "quota",
           "doctor",
+          "daemon",
         ] as const;
         for (const cmd of subcommands) {
           assert.ok(rootHelp.stdout.includes(cmd), `Missing ${cmd} in --help`);
