@@ -1112,7 +1112,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               const res = await executeInterruptCommand(dependencies, input);
               if (res.kind === "not_found") {
                 return outcome.failure.notFound({
-                  id: input.turn ?? input.id,
+                  id: res.id,
                   message: res.message,
                 });
               }
@@ -1123,6 +1123,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   ...(res.sessionId !== undefined
                     ? { sessionId: res.sessionId }
                     : {}),
+                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
                 });
               }
               if (res.kind === "failure") {

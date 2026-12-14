@@ -4459,7 +4459,11 @@ export class StarStorage {
     turnId: string,
     pid: number | undefined,
     pgid: number | undefined,
-  ): readonly { readonly sessionId: string; readonly turnId: string }[] {
+  ): readonly {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly status: TurnStatus;
+  }[] {
     if (pid === undefined && pgid === undefined) {
       return [];
     }
@@ -4475,7 +4479,7 @@ export class StarStorage {
     }
     const rows = this.#db
       .prepare(
-        `SELECT session_id, turn_id FROM turns
+        `SELECT session_id, turn_id, status FROM turns
          WHERE status IN ('running', 'stopping', 'unknown')
            AND turn_id != ?
            AND (${clauses.join(" OR ")})`,
@@ -4486,6 +4490,7 @@ export class StarStorage {
       return {
         sessionId: reqStr(row, "session_id"),
         turnId: reqStr(row, "turn_id"),
+        status: parseTurnStatus(reqStr(row, "status")),
       };
     });
   }

@@ -609,6 +609,10 @@ await assert.rejects(
 );
 await assert.rejects(
   () => sdk.interrupt({ id: "nosuchsession", turnId }),
+  (err) => isStarClientError(err) && err.category === "not_found" && err.code === "TURN_OR_SESSION_NOT_FOUND",
+);
+await assert.rejects(
+  () => sdk.interrupt({ sessionId: "nosuchsession", turnId }),
   (err) => isStarClientError(err) && err.category === "not_found" && err.code === "SESSION_NOT_FOUND",
 );
 

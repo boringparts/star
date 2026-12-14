@@ -209,25 +209,27 @@ function parseJsonStdout<T>(stdout: string): {
   };
 }
 
-function parseJsonStderr(stderr: string): {
+function parseJsonStderr<
+  T = {
+    readonly code: string;
+    readonly message: string;
+    readonly id?: string;
+  },
+>(
+  stderr: string,
+): {
   readonly schemaVersion: string;
   readonly command: string;
   readonly kind: string;
   readonly variant: string;
-  readonly data: {
-    readonly code: string;
-    readonly message: string;
-  };
+  readonly data: T;
 } {
   return JSON.parse(stderr) as {
     readonly schemaVersion: string;
     readonly command: string;
     readonly kind: string;
     readonly variant: string;
-    readonly data: {
-      readonly code: string;
-      readonly message: string;
-    };
+    readonly data: T;
   };
 }
 
@@ -772,28 +774,46 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
         }>(createdEmpty.stdout).data.sessionId;
 
         // 3. Invalid & mismatched dual-ID / empty-session / session-route attacks must reject and leave turnA running.
-        const cliNotFoundDual = await runSourceCliCommand({
-          args: ["interrupt", "nosuchsession", "--turn", dataA.turnId],
-          cwd: envCtx.repoDir,
-          env: envCtx.env,
-        });
-        assert.equal(cliNotFoundDual.exitCode, 1);
-        assert.equal(
-          parseJsonStderr(cliNotFoundDual.stderr).variant,
-          "notFound",
-        );
+        for (const missingId of ["nosuchsession", "trn_does_not_exist"]) {
+          const cliNotFoundDual = await runSourceCliCommand({
+            args: ["interrupt", missingId, "--turn", dataA.turnId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cliNotFoundDual.exitCode, 1, `missingId=${missingId}`);
+          const notFoundErr = parseJsonStderr(cliNotFoundDual.stderr);
+          assert.equal(
+            notFoundErr.variant,
+            "notFound",
+            `missingId=${missingId}`,
+          );
+          assert.equal(
+            notFoundErr.data.id,
+            missingId,
+            `missingId=${missingId}`,
+          );
 
-        await assert.rejects(
-          () =>
-            client.interrupt({
-              id: "nosuchsession",
+          await assert.rejects(
+            () =>
+              client.interrupt({
+                id: missingId,
+                turnId: dataA.turnId,
+              }),
+            (error: unknown) =>
+              isStarClientError(error) &&
+              error.category === "not_found" &&
+              error.code === "TURN_OR_SESSION_NOT_FOUND",
+          );
+
+          const rawNotFoundRes = await rawDaemon.v1.interrupt.$post({
+            json: {
+              id: missingId,
               turnId: dataA.turnId,
-            }),
-          (error: unknown) =>
-            isStarClientError(error) &&
-            error.category === "not_found" &&
-            error.code === "SESSION_NOT_FOUND",
-        );
+            },
+          });
+          assert.equal(rawNotFoundRes.status, 404);
+        }
+
         await assert.rejects(
           () =>
             client.interrupt({
@@ -804,6 +824,41 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
             isStarClientError(error) &&
             error.category === "not_found" &&
             error.code === "SESSION_NOT_FOUND",
+        );
+
+        for (const validTargetId of [dataA.sessionId, dataA.turnId]) {
+          const cliMissingTurn = await runSourceCliCommand({
+            args: ["interrupt", validTargetId, "--turn", "trn_does_not_exist"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cliMissingTurn.exitCode, 1);
+          const missingTurnErr = parseJsonStderr(cliMissingTurn.stderr);
+          assert.equal(missingTurnErr.variant, "notFound");
+          assert.equal(missingTurnErr.data.id, "trn_does_not_exist");
+
+          await assert.rejects(
+            () =>
+              client.interrupt({
+                id: validTargetId,
+                turnId: "trn_does_not_exist",
+              }),
+            (error: unknown) =>
+              isStarClientError(error) &&
+              error.category === "not_found" &&
+              error.code === "TURN_NOT_FOUND",
+          );
+        }
+        await assert.rejects(
+          () =>
+            client.interrupt({
+              sessionId: dataA.sessionId,
+              turnId: "trn_does_not_exist",
+            }),
+          (error: unknown) =>
+            isStarClientError(error) &&
+            error.category === "not_found" &&
+            error.code === "TURN_NOT_FOUND",
         );
 
         for (const wrongSessionId of [dataB.sessionId, sesEmpty]) {
@@ -820,6 +875,18 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
           await assert.rejects(
             () =>
               client.interrupt({
+                id: wrongSessionId,
+                turnId: dataA.turnId,
+              }),
+            (error: unknown) =>
+              isStarClientError(error) &&
+              error.category === "state_conflict" &&
+              error.code === "TURN_SESSION_MISMATCH",
+          );
+
+          await assert.rejects(
+            () =>
+              client.interrupt({
                 sessionId: wrongSessionId,
                 turnId: dataA.turnId,
               }),
@@ -830,16 +897,62 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
           );
         }
 
+        // Same valid turnId passed via both `id` and `turnId` succeeds identically across CLI, SDK, and HTTP.
+        const cliSameTurn = await runSourceCliCommand({
+          args: ["interrupt", dataB.turnId, "--turn", dataB.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(cliSameTurn.exitCode, 0, cliSameTurn.stderr);
+        assert.equal(
+          parseJsonStdout<{ readonly turnId: string }>(cliSameTurn.stdout).data
+            .turnId,
+          dataB.turnId,
+        );
+        const sdkSameTurn = await client.interrupt({
+          id: dataB.turnId,
+          turnId: dataB.turnId,
+        });
+        assert.equal(sdkSameTurn.turnId, dataB.turnId);
+        assert.equal(sdkSameTurn.status, "completed");
+        const rawSameTurn = await rawDaemon.v1.interrupt.$post({
+          json: {
+            id: dataB.turnId,
+            turnId: dataB.turnId,
+          },
+        });
+        assert.equal(rawSameTurn.status, 200);
+
+        // Two distinct valid turnIds return 409 state_conflict (TARGET_MISMATCH) identically across CLI, SDK, and HTTP.
         const cliTurnMismatch = await runSourceCliCommand({
           args: ["interrupt", dataB.turnId, "--turn", dataA.turnId],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
         assert.equal(cliTurnMismatch.exitCode, 1);
-        assert.equal(
-          parseJsonStderr(cliTurnMismatch.stderr).data.code,
-          "TARGET_MISMATCH",
+        const cliTurnMismatchErr = parseJsonStderr(cliTurnMismatch.stderr);
+        assert.equal(cliTurnMismatchErr.variant, "conflict");
+        assert.equal(cliTurnMismatchErr.data.code, "TARGET_MISMATCH");
+
+        await assert.rejects(
+          () =>
+            client.interrupt({
+              id: dataB.turnId,
+              turnId: dataA.turnId,
+            }),
+          (error: unknown) =>
+            isStarClientError(error) &&
+            error.category === "state_conflict" &&
+            error.code === "TARGET_MISMATCH",
         );
+
+        const rawTurnMismatch = await rawDaemon.v1.interrupt.$post({
+          json: {
+            id: dataB.turnId,
+            turnId: dataA.turnId,
+          },
+        });
+        assert.equal(rawTurnMismatch.status, 409);
 
         const cliEmptyInt = await runSourceCliCommand({
           args: ["interrupt", sesEmpty],
@@ -1587,6 +1700,220 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
             } catch {
               // Already dead.
             }
+          }
+        }
+      });
+    },
+  );
+
+  void it(
+    "reverifies stale unknown turns on PID reuse instead of falsely refusing force-close",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "stale-pid-ignore-interrupt",
+              hangUntilInterrupt: true,
+              ignoreInterrupt: true,
+            },
+          ],
+        });
+
+        const client = createStarClient({
+          env: envCtx.env,
+          cwd: envCtx.repoDir,
+        });
+        const { client: rawDaemon } = await ensureDaemonClient({
+          env: envCtx.env,
+        });
+
+        // A. Running turn whose live worker PID happens to match a stale unknown row from a dead predecessor.
+        const invLive = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--detach",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "stale-pid-ignore-interrupt",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(invLive.exitCode, 0, invLive.stderr);
+        const liveData = parseJsonStdout<{
+          readonly sessionId: string;
+          readonly turnId: string;
+        }>(invLive.stdout).data;
+
+        const livePid = await waitFor(async () => {
+          const res = await rawDaemon.diagnostics.$get();
+          if (res.status !== 200) return undefined;
+          const diag = await res.json();
+          const procs = diag.workerPool.managedProcesses.filter(
+            (p) => p.harness === "mcode" && p.activeSessions === 1,
+          );
+          return procs.length === 1 ? procs[0]?.pid : undefined;
+        });
+
+        const stateDir = envCtx.env.STAR_STATE_DIR!;
+        const dbPath = path.join(stateDir, "star.sqlite");
+        const exclusiveUnknownPidHolder = spawn(
+          process.execPath,
+          ["-e", "setInterval(() => {}, 10000)"],
+          { detached: true, stdio: "ignore" },
+        );
+        const unknownPid = exclusiveUnknownPidHolder.pid!;
+
+        try {
+          let staleTurnForRunningId: string;
+          let staleTurnForUnknownId: string;
+          let liveUnknownSessionId: string;
+
+          const storage = new StarStorage({
+            dbPath,
+            stateDir,
+            nodeId: "test-stale-unknown-reverify-node",
+          });
+          try {
+            const createStaleForRunning = storage.acceptInvoke({
+              requestHash: "req_stale_pid_running",
+              requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: envCtx.repoDir,
+                effectiveCwd: envCtx.repoDir,
+                repoRoot: envCtx.repoDir,
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              prompt: "stale-predecessor-running",
+              archiveMode: "local_only",
+            });
+            const createStaleForUnknown = storage.acceptInvoke({
+              requestHash: "req_stale_pid_unknown",
+              requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: envCtx.repoDir,
+                effectiveCwd: envCtx.repoDir,
+                repoRoot: envCtx.repoDir,
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              prompt: "stale-predecessor-unknown",
+              archiveMode: "local_only",
+            });
+            const createLiveUnknown = storage.acceptInvoke({
+              requestHash: "req_live_unknown",
+              requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: envCtx.repoDir,
+                effectiveCwd: envCtx.repoDir,
+                repoRoot: envCtx.repoDir,
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              prompt: "live-unknown-target",
+              archiveMode: "local_only",
+            });
+            assert.equal(createStaleForRunning.kind, "accepted");
+            assert.equal(createStaleForUnknown.kind, "accepted");
+            assert.equal(createLiveUnknown.kind, "accepted");
+            if (
+              createStaleForRunning.kind !== "accepted" ||
+              createStaleForUnknown.kind !== "accepted" ||
+              createLiveUnknown.kind !== "accepted"
+            ) {
+              return;
+            }
+
+            staleTurnForRunningId = createStaleForRunning.turn.turnId;
+            staleTurnForUnknownId = createStaleForUnknown.turn.turnId;
+            liveUnknownSessionId = createLiveUnknown.session.sessionId;
+
+            storage.attachTurnWorkerProcess(
+              staleTurnForRunningId,
+              livePid,
+              livePid,
+            );
+            storage.reconcileStartupTurn(staleTurnForRunningId);
+            storage.attachTurnWorkerProcess(
+              staleTurnForRunningId,
+              livePid,
+              livePid,
+              { startTicks: 999_999_999 },
+            );
+
+            storage.attachTurnWorkerProcess(
+              staleTurnForUnknownId,
+              unknownPid,
+              unknownPid,
+            );
+            storage.attachTurnWorkerProcess(
+              createLiveUnknown.turn.turnId,
+              unknownPid,
+              unknownPid,
+            );
+            storage.reconcileStartupTurn(staleTurnForUnknownId);
+            storage.reconcileStartupTurn(createLiveUnknown.turn.turnId);
+            storage.attachTurnWorkerProcess(
+              staleTurnForUnknownId,
+              unknownPid,
+              unknownPid,
+              { startTicks: 999_999_999 },
+            );
+          } finally {
+            storage.close();
+          }
+
+          const closedLive = await client.closeSession({
+            sessionId: liveData.sessionId,
+            force: true,
+          });
+          assert.equal(closedLive.session.lifecycle, "aborted");
+          assert.equal(isPidAlive(livePid), false);
+          const reverifiedStaleRunning = await client.getTurnStatus({
+            turnId: staleTurnForRunningId,
+          });
+          assert.equal(reverifiedStaleRunning.turn.status, "lost");
+
+          const closedUnknown = await client.closeSession({
+            sessionId: liveUnknownSessionId,
+            force: true,
+          });
+          assert.equal(closedUnknown.session.lifecycle, "aborted");
+          assert.equal(isPidAlive(unknownPid), false);
+          const reverifiedStaleUnknown = await client.getTurnStatus({
+            turnId: staleTurnForUnknownId,
+          });
+          assert.equal(reverifiedStaleUnknown.turn.status, "lost");
+        } finally {
+          try {
+            process.kill(-unknownPid, "SIGKILL");
+          } catch {
+            // Already dead.
           }
         }
       });

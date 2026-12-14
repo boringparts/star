@@ -673,12 +673,17 @@ export async function* streamSessionMilestones(
 
 export type InterruptCommandResult =
   | { readonly kind: "interrupted"; readonly result: InterruptResponse }
-  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "not_found";
+      readonly id: string;
+      readonly message: string;
+    }
   | {
       readonly kind: "conflict";
       readonly code: string;
       readonly message: string;
       readonly sessionId?: string;
+      readonly turnId?: string;
     }
   | {
       readonly kind: "failure";
@@ -694,25 +699,11 @@ export async function executeInterruptCommand(
     readonly turn?: string | undefined;
   },
 ): Promise<InterruptCommandResult> {
-  if (
-    input.turn !== undefined &&
-    input.id.startsWith("trn_") &&
-    input.id !== input.turn
-  ) {
-    return {
-      kind: "conflict",
-      code: "TARGET_MISMATCH",
-      message: `Positional turn '${input.id}' does not match --turn '${input.turn}'.`,
-    };
-  }
-
   try {
     const client = createStarClient({ cwd: deps.cwd, env: deps.env });
     const result = await client.interrupt(
       input.turn !== undefined
-        ? input.id.startsWith("trn_") && input.id === input.turn
-          ? { turnId: input.turn }
-          : { id: input.id, turnId: input.turn }
+        ? { id: input.id, turnId: input.turn }
         : { id: input.id },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     );
@@ -720,16 +711,27 @@ export async function executeInterruptCommand(
   } catch (error) {
     if (isStarClientError(error)) {
       if (error.category === "not_found") {
-        return { kind: "not_found", message: error.message };
+        return {
+          kind: "not_found",
+          id:
+            error.code === "TURN_NOT_FOUND"
+              ? (input.turn ?? input.id)
+              : input.id,
+          message: error.message,
+        };
       }
       if (error.category === "state_conflict") {
         const existingSessionId = error.details?.["existingSessionId"];
+        const existingTurnId = error.details?.["existingTurnId"];
         return {
           kind: "conflict",
           code: error.code,
           message: error.message,
           ...(typeof existingSessionId === "string"
             ? { sessionId: existingSessionId }
+            : {}),
+          ...(typeof existingTurnId === "string"
+            ? { turnId: existingTurnId }
             : {}),
         };
       }
