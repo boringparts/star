@@ -220,6 +220,34 @@ function formatArchiveLabel(
     : archiveMode;
 }
 
+function buildCloseSuccessText(payload: {
+  readonly session: AgentSession;
+  readonly worktreeRetained: boolean;
+  readonly worktreePath?: string | undefined;
+  readonly worktreeRetainedReason?: string | undefined;
+  readonly worktreeRetainedDetail?: string | undefined;
+  readonly preservedGitRef?: string | undefined;
+}) {
+  const wtPath = payload.worktreePath ?? payload.session.workspace.worktreePath;
+  return text.lines([
+    `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
+    ...(payload.worktreeRetained && wtPath !== undefined
+      ? [`WorktreePath: ${wtPath}`]
+      : []),
+    ...(payload.worktreeRetained && payload.worktreeRetainedReason !== undefined
+      ? [`WorktreeRetainedReason: ${payload.worktreeRetainedReason}`]
+      : []),
+    ...(payload.worktreeRetained && payload.worktreeRetainedDetail !== undefined
+      ? [
+          `WorktreeRetainedDetail: ${toSingleSafeLine(payload.worktreeRetainedDetail, payload.worktreeRetainedDetail)}`,
+        ]
+      : []),
+    ...(payload.preservedGitRef !== undefined
+      ? [`PreservedGitRef: ${payload.preservedGitRef}`]
+      : []),
+  ]);
+}
+
 function buildAcceptedTurnText(payload: {
   readonly sessionId: string;
   readonly turnId: string;
@@ -1181,6 +1209,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
             readonly satisfied: boolean;
             readonly mode?: string | undefined;
             readonly unknownTurnIds: readonly string[];
+            readonly unknownReasons?:
+              | Readonly<Record<string, string>>
+              | undefined;
             readonly pendingTurnIds: readonly string[];
             readonly turns: readonly Turn[];
           }) => {
@@ -1191,6 +1222,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
               lines.push(
                 `UnverifiedTargets: ${payload.unknownTurnIds.join(", ")}`,
               );
+              for (const turnId of payload.unknownTurnIds) {
+                const detail = payload.unknownReasons?.[turnId];
+                if (detail !== undefined) {
+                  lines.push(
+                    `  ${turnId}: ${toSingleSafeLine(detail, detail)}`,
+                  );
+                }
+              }
             }
             for (const turn of payload.turns) {
               lines.push(`${turn.turnId} (${turn.sessionId}): ${turn.status}`);
@@ -1341,6 +1380,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       lines.push(
                         `Latest Turn ${payload.latestTurn.turnId}: ${payload.latestTurn.status}`,
                       );
+                      if (
+                        payload.latestTurn.status === "unknown" &&
+                        (payload.unknownDetail ?? payload.unknownReason) !==
+                          undefined
+                      ) {
+                        const detail =
+                          payload.unknownDetail ?? payload.unknownReason!;
+                        lines.push(
+                          `Unknown Reason: ${toSingleSafeLine(detail, detail)}`,
+                        );
+                      }
                       if (payload.latestTurn.error !== undefined) {
                         lines.push(
                           `TurnError: code=${payload.latestTurn.error.code} message=${toSingleSafeLine(payload.latestTurn.error.message, "Turn failed.")}`,
@@ -1380,6 +1430,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     ) {
                       lines.push(
                         "ArchiveScopeNote: sessionSync reflects session-wide outbox state; nodeLastContactAt is node-level Hub contact, not per-turn archive proof.",
+                      );
+                    }
+                    if (
+                      payload.turn.status === "unknown" &&
+                      (payload.unknownDetail ?? payload.unknownReason) !==
+                        undefined
+                    ) {
+                      const detail =
+                        payload.unknownDetail ?? payload.unknownReason!;
+                      lines.push(
+                        `Unknown Reason: ${toSingleSafeLine(detail, detail)}`,
                       );
                     }
                     if (payload.turn.error !== undefined) {
@@ -1804,6 +1865,15 @@ function createStarCliContract(identity: CliCommandIdentity) {
               return outcome.data.closed({
                 session: res.session,
                 worktreeRetained: res.worktreeRetained,
+                ...(res.worktreePath !== undefined
+                  ? { worktreePath: res.worktreePath }
+                  : {}),
+                ...(res.worktreeRetainedReason !== undefined
+                  ? { worktreeRetainedReason: res.worktreeRetainedReason }
+                  : {}),
+                ...(res.worktreeRetainedDetail !== undefined
+                  ? { worktreeRetainedDetail: res.worktreeRetainedDetail }
+                  : {}),
                 ...(res.preservedGitRef !== undefined
                   ? { preservedGitRef: res.preservedGitRef }
                   : {}),
@@ -1823,13 +1893,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
-                  closed: (payload) =>
-                    text.lines([
-                      `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
-                      ...(payload.preservedGitRef !== undefined
-                        ? [`PreservedGitRef: ${payload.preservedGitRef}`]
-                        : []),
-                    ]),
+                  closed: buildCloseSuccessText,
                 },
                 failures: {
                   notFound: (payload) =>
@@ -1916,6 +1980,15 @@ function createStarCliContract(identity: CliCommandIdentity) {
               return outcome.data.closed({
                 session: res.session,
                 worktreeRetained: res.worktreeRetained,
+                ...(res.worktreePath !== undefined
+                  ? { worktreePath: res.worktreePath }
+                  : {}),
+                ...(res.worktreeRetainedReason !== undefined
+                  ? { worktreeRetainedReason: res.worktreeRetainedReason }
+                  : {}),
+                ...(res.worktreeRetainedDetail !== undefined
+                  ? { worktreeRetainedDetail: res.worktreeRetainedDetail }
+                  : {}),
                 ...(res.preservedGitRef !== undefined
                   ? { preservedGitRef: res.preservedGitRef }
                   : {}),
@@ -1935,13 +2008,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
-                  closed: (payload) =>
-                    text.lines([
-                      `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
-                      ...(payload.preservedGitRef !== undefined
-                        ? [`PreservedGitRef: ${payload.preservedGitRef}`]
-                        : []),
-                    ]),
+                  closed: buildCloseSuccessText,
                 },
                 failures: {
                   notFound: (payload) =>
@@ -1988,10 +2055,34 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
               },
             },
-            failures: {},
+            failures: {
+              conflict: {
+                description:
+                  "Managed worktrees directory is owned by another node or cannot be verified",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
             handler: async ({ input, dependencies, outcome }) => {
               const result = await executeGcCommand(dependencies, input);
-              return outcome.data.cleaned(result);
+              if (result.kind === "conflict") {
+                return outcome.failure.conflict({
+                  code: result.code,
+                  message: result.message,
+                });
+              }
+              return outcome.data.cleaned({
+                nodeId: result.nodeId,
+                observedAt: result.observedAt,
+                evictedWorkerCount: result.evictedWorkerCount,
+                evictedWorkerPids: result.evictedWorkerPids,
+                removedWorktreePaths: result.removedWorktreePaths,
+                retainedWorktreePaths: result.retainedWorktreePaths,
+                ...(result.retainedWorktrees !== undefined
+                  ? { retainedWorktrees: result.retainedWorktrees }
+                  : {}),
+                preservedGitRefs: result.preservedGitRefs,
+              });
             },
           });
 
@@ -2011,11 +2102,22 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     const lines: [string, ...string[]] = [
                       `GC (${payload.nodeId}): evictedWorkers=${String(payload.evictedWorkerCount)} removedWorktrees=${String(payload.removedWorktreePaths.length)} retainedWorktrees=${String(payload.retainedWorktreePaths.length)} preservedGitRefs=${String(payload.preservedGitRefs.length)}`,
                     ];
+                    const retainedByPath = new Map(
+                      (payload.retainedWorktrees ?? []).map((entry) => [
+                        entry.path,
+                        entry,
+                      ]),
+                    );
                     for (const p of payload.removedWorktreePaths) {
                       lines.push(`Removed: ${p}`);
                     }
                     for (const p of payload.retainedWorktreePaths) {
-                      lines.push(`Retained: ${p}`);
+                      const entry = retainedByPath.get(p);
+                      lines.push(
+                        entry !== undefined
+                          ? `Retained: ${p} (${entry.reason}: ${toSingleSafeLine(entry.detail, entry.detail)})`
+                          : `Retained: ${p}`,
+                      );
                     }
                     for (const r of payload.preservedGitRefs) {
                       lines.push(`PreservedGitRef: ${r}`);
@@ -2023,7 +2125,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     return text.lines(lines);
                   },
                 },
-                failures: {},
+                failures: {
+                  conflict: (payload) =>
+                    text.line(
+                      toSingleSafeLine(payload.message, "GC rejected."),
+                    ),
+                },
               }),
             },
           };

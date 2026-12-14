@@ -46,7 +46,12 @@ import {
   transcriptRecordSchema,
 } from "./transcript.ts";
 import { quotaSnapshotSchema, usageLedgerEntrySchema } from "./usage.ts";
-import { workspaceModeSchema, workspaceSchema } from "./workspace.ts";
+import {
+  retainedWorktreeEntrySchema,
+  workspaceModeSchema,
+  workspaceSchema,
+  worktreeRetentionReasonSchema,
+} from "./workspace.ts";
 
 export const validationErrorBodySchema = z.object({
   code: z.enum(["INVALID_CONTENT_TYPE", "VALIDATION_ERROR"]),
@@ -161,11 +166,19 @@ export const waitRequestSchema = z.object({
 });
 export type WaitRequest = z.output<typeof waitRequestSchema>;
 
+export const turnUnknownReasonSchema = z.enum([
+  "daemon_restarted",
+  "dispatch_ack_timeout",
+  "adapter_stream_disconnected",
+]);
+export type TurnUnknownReason = z.output<typeof turnUnknownReasonSchema>;
+
 export const waitResponseSchema = z.object({
   satisfied: z.boolean(),
   mode: z.enum(["all", "any"]),
   turns: z.array(turnSchema),
   unknownTurnIds: z.array(turnIdSchema),
+  unknownReasons: z.record(turnIdSchema, z.string()).optional(),
   pendingTurnIds: z.array(turnIdSchema),
 });
 export type WaitResponse = z.output<typeof waitResponseSchema>;
@@ -224,6 +237,9 @@ export type CloseRequest = z.output<typeof closeRequestSchema>;
 export const closeReceiptSchema = z.object({
   session: agentSessionSchema,
   worktreeRetained: z.boolean(),
+  worktreePath: z.string().min(1).optional(),
+  worktreeRetainedReason: worktreeRetentionReasonSchema.optional(),
+  worktreeRetainedDetail: z.string().min(1).optional(),
   preservedGitRef: z.string().min(1).optional(),
 });
 export type CloseReceipt = z.output<typeof closeReceiptSchema>;
@@ -240,6 +256,7 @@ export const gcResponseSchema = z.object({
   evictedWorkerPids: z.array(z.number().int().positive()),
   removedWorktreePaths: z.array(z.string().min(1)),
   retainedWorktreePaths: z.array(z.string().min(1)),
+  retainedWorktrees: z.array(retainedWorktreeEntrySchema).optional(),
   preservedGitRefs: z.array(z.string().min(1)),
 });
 export type GcResponse = z.output<typeof gcResponseSchema>;
@@ -264,6 +281,8 @@ export const sessionStatusResponseSchema = z.object({
   session: agentSessionSchema,
   workspaceScope: z.literal("session"),
   latestTurn: turnSchema.optional(),
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCallsCount: z.number().int().nonnegative(),
   transcriptGapsCount: z.number().int().nonnegative(),
   archiveSync: sessionArchiveSyncStatusSchema.optional(),
@@ -277,6 +296,8 @@ export const turnStatusResponseSchema = z.object({
   session: agentSessionSchema,
   workspaceScope: z.literal("session"),
   turn: turnSchema,
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCallsCount: z.number().int().nonnegative(),
   archiveSync: sessionArchiveSyncStatusSchema.optional(),
 });
@@ -286,6 +307,8 @@ export const sessionDetailResponseSchema = z.object({
   session: agentSessionSchema,
   turns: z.array(turnSchema),
   latestTurn: turnSchema.optional(),
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCalls: z.array(toolCallSchema),
   transcriptEntries: z.array(transcriptEntryIndexSchema),
   transcriptGapsCount: z.number().int().nonnegative(),
@@ -297,6 +320,8 @@ export type SessionDetailResponse = z.output<
 export const turnDetailResponseSchema = z.object({
   session: agentSessionSchema,
   turn: turnSchema,
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCalls: z.array(toolCallSchema),
   transcriptEntries: z.array(transcriptEntryIndexSchema),
 });

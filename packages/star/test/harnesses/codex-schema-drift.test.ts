@@ -186,6 +186,7 @@ void describe("S3 Codex static JSON schema drift check", () => {
         "model/list",
         "thread/start",
         "thread/resume",
+        "thread/read",
         "turn/start",
         "turn/interrupt",
         "account/read",
@@ -387,6 +388,45 @@ void describe("S3 Codex static JSON schema drift check", () => {
         resumeThreadDef,
         ["id", "cliVersion", "cwd", "modelProvider"],
         "ThreadResumeResponse.Thread",
+      );
+
+      // thread/read (used for crash/unknown turn recovery)
+      const threadReadParams = readSchema(
+        path.join(outDir, "v2", "ThreadReadParams.json"),
+      );
+      assertHasRequired(threadReadParams, ["threadId"], "v2/ThreadReadParams");
+      assertHasProperties(
+        threadReadParams,
+        ["includeTurns"],
+        "v2/ThreadReadParams",
+      );
+      const threadReadResp = readSchema(
+        path.join(outDir, "v2", "ThreadReadResponse.json"),
+      );
+      assertHasRequired(threadReadResp, ["thread"], "v2/ThreadReadResponse");
+      const readThreadDef = threadReadResp.definitions?.Thread;
+      assert.ok(readThreadDef !== undefined);
+      assertHasRequired(
+        readThreadDef,
+        ["id", "cliVersion", "cwd", "modelProvider", "turns"],
+        "ThreadReadResponse.Thread",
+      );
+      assertHasProperties(
+        readThreadDef,
+        ["model", "reasoningEffort"],
+        "ThreadReadResponse.Thread",
+      );
+      const readTurnDef = threadReadResp.definitions?.Turn;
+      assert.ok(readTurnDef !== undefined);
+      assertHasRequired(
+        readTurnDef,
+        ["id", "items", "status"],
+        "ThreadReadResponse.Turn",
+      );
+      assertHasProperties(
+        readTurnDef,
+        ["completedAt", "durationMs", "error"],
+        "ThreadReadResponse.Turn",
       );
 
       // turn/start & turn/interrupt & turn/started & turn/completed
