@@ -95,6 +95,7 @@ export const callerArchiveIntentSchema = z.strictObject({
     .string()
     .regex(/^[0-9a-f]{16,64}$/iu)
     .optional(),
+  ingestTokenError: z.string().min(1).optional(),
   readTokenPresent: z.boolean(),
 });
 

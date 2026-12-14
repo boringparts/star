@@ -1116,7 +1116,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Idempotency requestId collided with different parameters",
+                  "Idempotency conflict, archive destination conflict, corrupt or unapplied node config, or worktree ownership conflict",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
@@ -1201,7 +1201,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     text.line(
                       toSingleSafeLine(
                         payload.message,
-                        "Idempotency conflict.",
+                        "Configuration or idempotency conflict.",
                       ),
                     ),
                   rejected: (payload) =>
@@ -1423,7 +1423,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Idempotency requestId collided with different parameters",
+                  "Idempotency conflict, archive destination conflict, corrupt or unapplied node config, or worktree ownership conflict",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
@@ -1477,7 +1477,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     text.line(
                       toSingleSafeLine(
                         payload.message,
-                        "Idempotency conflict.",
+                        "Configuration or idempotency conflict.",
                       ),
                     ),
                   rejected: (payload) =>

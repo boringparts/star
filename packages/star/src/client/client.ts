@@ -462,6 +462,7 @@ async function readHttpError(
     if (
       (response.status === 422 || response.status === 409) &&
       (code === "INVALID_HUB_URL" ||
+        code === "INVALID_HUB_INGEST_TOKEN" ||
         code === "NODE_CONFIG_CORRUPT" ||
         code === "NODE_CONFIG_MISSING" ||
         code === "UNAPPLIED_NODE_CONFIG" ||

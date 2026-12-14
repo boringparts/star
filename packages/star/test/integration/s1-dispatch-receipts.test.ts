@@ -19,6 +19,7 @@ import { describe, it } from "node:test";
 import { createStarClient, isStarClientError } from "@star/star";
 import { createStarClient as createStarClientFromSubpath } from "@star/star/client";
 
+import { buildCallerArchiveIntent } from "../../src/shared/env.ts";
 import {
   runSourceCliCommand,
   withIsolatedTestEnv,
@@ -678,6 +679,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
               cwd: envCtx.repoDir,
               prompt: "disconnect-once",
               requestId: "req-pre-response-drop",
+              callerArchiveIntent: buildCallerArchiveIntent(changedHubEnv),
             }),
           );
           req.end(() => {

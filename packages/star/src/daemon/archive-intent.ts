@@ -15,6 +15,7 @@ export interface ArchiveIntentDaemonState {
   readonly daemonArchiveError?: string;
   readonly daemonArchiveErrorCode?:
     | "INVALID_HUB_URL"
+    | "INVALID_HUB_INGEST_TOKEN"
     | "INCOMPLETE_HUB_ENV_PAIR"
     | "HUB_READ_TOKEN_CANNOT_ARCHIVE"
     | "NODE_CONFIG_CORRUPT";
@@ -22,6 +23,7 @@ export interface ArchiveIntentDaemonState {
 
 export type ArchiveIntentConflictCode =
   | "INVALID_HUB_URL"
+  | "INVALID_HUB_INGEST_TOKEN"
   | "NODE_CONFIG_CORRUPT"
   | "UNAPPLIED_NODE_CONFIG"
   | "INCOMPLETE_HUB_ENV_PAIR"
@@ -100,7 +102,27 @@ export function resolveSessionArchiveIntent(options: {
         };
       }
       normalizedCallerHubUrl = normalized.hubUrl;
+    }
 
+    if (caller.ingestTokenPresent) {
+      if (caller.ingestTokenError !== undefined) {
+        return {
+          ok: false,
+          code: "INVALID_HUB_INGEST_TOKEN",
+          message: caller.ingestTokenError,
+        };
+      }
+      if (caller.ingestTokenFingerprint === undefined) {
+        return {
+          ok: false,
+          code: "INVALID_HUB_INGEST_TOKEN",
+          message:
+            "Invalid STAR_HUB_INGEST_TOKEN in caller environment: missing token fingerprint. Provide a single-line printable ASCII token, unset STAR_HUB_INGEST_TOKEN, or pass `--local-only`.",
+        };
+      }
+    }
+
+    if (normalizedCallerHubUrl !== undefined) {
       if (!caller.ingestTokenPresent) {
         if (caller.readTokenPresent) {
           return {
@@ -156,22 +178,11 @@ export function resolveSessionArchiveIntent(options: {
     };
   }
 
-  if (caller === undefined) {
-    if (
-      (daemon.effectiveSource === "persisted" ||
-        daemon.effectiveSource === "ephemeral_env") &&
-      daemon.effectiveHubUrl !== undefined
-    ) {
-      return {
-        ok: true,
-        archiveMode: "hub",
-        archiveHubUrl: daemon.effectiveHubUrl,
-      };
-    }
-    return { ok: true, archiveMode: "local_only" };
-  }
-
-  if (normalizedCallerHubUrl !== undefined && caller.ingestTokenPresent) {
+  if (
+    caller !== undefined &&
+    normalizedCallerHubUrl !== undefined &&
+    caller.ingestTokenPresent
+  ) {
     if (
       daemon.effectiveSource === "none" ||
       daemon.effectiveHubUrl === undefined

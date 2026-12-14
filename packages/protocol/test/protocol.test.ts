@@ -530,6 +530,16 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(invokeReq.localOnly, false);
     assert.equal(
+      callerArchiveIntentSchema.safeParse({
+        hubUrlPresent: true,
+        hubUrl: "http://127.0.0.1:4310",
+        ingestTokenPresent: true,
+        ingestTokenError: "Invalid STAR_HUB_INGEST_TOKEN.",
+        readTokenPresent: false,
+      }).success,
+      true,
+    );
+    assert.equal(
       invokeRequestSchema.safeParse({
         harness: "codex",
         model: "gpt-5-codex",

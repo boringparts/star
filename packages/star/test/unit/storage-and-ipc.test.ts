@@ -1596,6 +1596,10 @@ void describe("IPC endpoint and SQLite storage", () => {
         { input: "secret_with\ttab", secret: "secret_with" },
         { input: "secret_with\x00nul", secret: "secret_with" },
         { input: "secret_with\rcr", secret: "secret_with" },
+        { input: "secret_with\x7fdel", secret: "secret_with" },
+        { input: "secret_with_é_latin1", secret: "secret_with" },
+        { input: "secret_with_中文", secret: "secret_with" },
+        { input: `${"secret_long_".repeat(400)}tail`, secret: "secret_long_" },
       ];
       for (const tc of invalidCases) {
         const res = parseIngestTokenFromStdin(tc.input);

@@ -73,9 +73,11 @@ import type {
 } from "../adapters/types.ts";
 import {
   formatMissingHubTokenError,
+  isValidIngestToken,
   normalizeHubUrl,
   resolveArchiveConfig,
   resolveEffectiveHubAuthStatus,
+  validateIngestToken,
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
 import {
@@ -531,16 +533,8 @@ export class DaemonCoordinator {
     }
 
     this.#resolvePersistedHubAuth = options.resolvePersistedHubAuth;
-    const initialArchive = resolveArchiveConfig(options.daemonEnv);
-    const initialToken = options.daemonEnv.STAR_HUB_INGEST_TOKEN?.trim();
-    if (
-      initialArchive.ok &&
-      initialArchive.archiveMode === "hub" &&
-      initialToken !== undefined &&
-      initialToken.length > 0
-    ) {
-      // Keep startup env tokens strictly in process memory; never persist them.
-      this.#ephemeralHubTokens.set(initialArchive.archiveHubUrl, initialToken);
+    if (this.#configState === "ok") {
+      this.#loadStartupEphemeralTokenFromEnv();
     }
     const rawTtl = Number.parseInt(
       options.daemonEnv.STAR_IDLE_WORKER_TTL_MS ?? "",
@@ -665,23 +659,39 @@ export class DaemonCoordinator {
       },
     });
     this.#storage.setOnOutboxEnqueued(() => {
-      if (!this.#shuttingDown) {
+      if (!this.#shuttingDown && this.#configState === "ok") {
         const archive = this.getArchiveConfig();
         this.#syncer.kick({
           telemetryDirty: archive.ok && archive.archiveMode === "hub",
         });
       }
     });
-    this.#reconcileStaleMissingTokenStates(initialArchive);
-    const retiredStartupHubs = Object.keys(this.#persistedHubTokens).filter(
-      (url) => url !== this.#persistedDefaultHubUrl,
-    );
-    if (retiredStartupHubs.length > 0) {
-      this.#pruneRetiredHubsIfUnreferenced(retiredStartupHubs);
+    if (this.#configState === "ok") {
+      this.#reconcileStaleMissingTokenStates(this.getArchiveConfig());
+      const retiredStartupHubs = Object.keys(this.#persistedHubTokens).filter(
+        (url) => url !== this.#persistedDefaultHubUrl,
+      );
+      if (retiredStartupHubs.length > 0) {
+        this.#pruneRetiredHubsIfUnreferenced(retiredStartupHubs);
+      }
+      this.#syncer.start();
     }
-    this.#syncer.start();
     if (options.enableBackgroundTelemetry === true) {
       this.startBackgroundTelemetry();
+    }
+  }
+
+  #loadStartupEphemeralTokenFromEnv(): void {
+    const initialArchive = resolveArchiveConfig(this.#daemonEnv);
+    const initialToken = this.#daemonEnv.STAR_HUB_INGEST_TOKEN;
+    if (
+      initialArchive.ok &&
+      initialArchive.archiveMode === "hub" &&
+      initialToken !== undefined &&
+      isValidIngestToken(initialToken)
+    ) {
+      // Keep startup env tokens strictly in process memory; never persist them.
+      this.#ephemeralHubTokens.set(initialArchive.archiveHubUrl, initialToken);
     }
   }
 
@@ -1251,7 +1261,9 @@ export class DaemonCoordinator {
     readonly localOnly?: boolean | undefined;
     readonly callerArchiveIntent?: CallerArchiveIntent | undefined;
   }): SessionArchiveIntentResolution {
-    const disk = readNodeConfig(this.#stateDirRealpath);
+    const disk = readNodeConfig(this.#stateDirRealpath, {
+      expectedNodeId: this.#storage.nodeId,
+    });
     const configState: "ok" | "missing" | "corrupt" =
       disk.kind === "corrupt"
         ? "corrupt"
@@ -1276,6 +1288,7 @@ export class DaemonCoordinator {
     let daemonArchiveError: string | undefined;
     let daemonArchiveErrorCode:
       | "INVALID_HUB_URL"
+      | "INVALID_HUB_INGEST_TOKEN"
       | "INCOMPLETE_HUB_ENV_PAIR"
       | "HUB_READ_TOKEN_CANNOT_ARCHIVE"
       | "NODE_CONFIG_CORRUPT"
@@ -1604,6 +1617,7 @@ export class DaemonCoordinator {
       nextTokens[url] = cred.ingestToken;
     }
 
+    const wasConfigCorrupt = this.#configState === "corrupt";
     this.#configState = "ok";
     this.#configError = undefined;
     this.#loadedConfigDigest = persistedDigest;
@@ -1614,9 +1628,18 @@ export class DaemonCoordinator {
     } else if (request?.clearEphemeralDefault === true) {
       this.#ephemeralDefaultSuppressed = true;
     }
+    if (
+      this.#persistedDefaultHubUrl === null &&
+      !this.#ephemeralDefaultSuppressed
+    ) {
+      this.#loadStartupEphemeralTokenFromEnv();
+    }
 
     const effectiveArchive = this.getArchiveConfig();
     this.#reconcileStaleMissingTokenStates(effectiveArchive);
+    if (wasConfigCorrupt) {
+      this.#syncer.start();
+    }
 
     const urlsToNotify = new Set<string>();
     for (const [url, token] of Object.entries(nextTokens)) {
@@ -1756,6 +1779,9 @@ export class DaemonCoordinator {
    * when configured, falling back to in-memory `ephemeral` env tokens).
    */
   resolveHubAuth(hubUrl: string): ResolvedHubAuth {
+    if (this.#configState === "corrupt") {
+      return { token: null, source: "none" };
+    }
     const normalized = normalizeHubUrl(hubUrl);
     const key = normalized.ok ? normalized.hubUrl : hubUrl.trim();
     const injected = this.#resolvePersistedHubAuth?.(key);
@@ -1783,13 +1809,16 @@ export class DaemonCoordinator {
     if (!normalized.ok) {
       throw new Error(normalized.message);
     }
-    const trimmed = token.trim();
-    if (trimmed.length === 0) {
+    if (token.length === 0) {
       this.#ephemeralHubTokens.delete(normalized.hubUrl);
     } else {
-      this.#ephemeralHubTokens.set(normalized.hubUrl, trimmed);
+      const validated = validateIngestToken(token);
+      if (!validated.ok) {
+        throw new Error(validated.message);
+      }
+      this.#ephemeralHubTokens.set(normalized.hubUrl, validated.token);
     }
-    if (!this.#shuttingDown) {
+    if (!this.#shuttingDown && this.#configState === "ok") {
       this.#syncer.notifyAuthUpdated(normalized.hubUrl);
     }
   }
