@@ -1,9 +1,6 @@
 services:
   hub:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: ${STAR_HUB_IMAGE:-star-hub:local}
+    image: ${STAR_HUB_IMAGE:-ghcr.io/boringparts/star-hub:latest}
     restart: unless-stopped
     ports:
       - "${STAR_HUB_BIND_HOST:-127.0.0.1}:${STAR_HUB_PORT:-4310}:4310"

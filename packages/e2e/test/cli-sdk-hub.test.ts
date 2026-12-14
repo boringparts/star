@@ -12,11 +12,12 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after, before, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 
 import {
   hubDiagnosticsSchema,
+  hubIngestBatchAckSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
@@ -24,6 +25,7 @@ import {
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
   transcriptRecordSchema,
+  type HubIngestBatchRequest,
 } from "@star/protocol";
 
 import {
@@ -59,7 +61,14 @@ import {
   installFakeAcpBinaries,
 } from "./support/fake-acp-harness.ts";
 import {
+  assertStandaloneComposeDefaults,
+  buildHubCandidateImage,
+  dockerImageExists,
+  inspectComposeConfig,
+  makeStandaloneComposeEnv,
+  prepareIsolatedComposeWorkspace,
   startIsolatedHubCompose,
+  type BuiltHubCandidateImage,
   type RunningHub,
 } from "./support/hub-compose.ts";
 import { moveAndVerifyOfflineExport } from "./support/verify-export.ts";
@@ -230,1139 +239,1487 @@ async function loadInstalledStarSdk(
   };
 }
 
-void test("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lifecycle + export", async () => {
-  let clis: InstalledClis | undefined;
-  let hubA: RunningHub | undefined;
-  let hubB: RunningHub | undefined;
-  let fakeBinDir: string | undefined;
-  let nodeCtx: IsolatedNodeContext | undefined;
-  let daemonPid: number | undefined;
-  let failureCaptured = false;
-
+void test("Standalone compose.yaml resolves GHCR default and pinned tag without build context", async () => {
+  const workspace = await prepareIsolatedComposeWorkspace(
+    "star-compose-default-",
+  );
   try {
-    clis = await installCliPackages("star-e2e-clis-");
-    hubA = await startIsolatedHubCompose({ mode: "e2e" });
-    hubB = await startIsolatedHubCompose({ mode: "e2e" });
-    assert.ok(
-      hubA.hubImageId.startsWith("sha256:"),
-      `Expected Hub Docker image SHA-256 digest, got '${hubA.hubImageId}'`,
+    const dirEntries = await readdir(workspace.composeDir);
+    assert.deepStrictEqual(dirEntries, ["compose.yaml"]);
+    assert.equal(
+      existsSync(path.join(workspace.composeDir, "Dockerfile")),
+      false,
     );
-    fakeBinDir = await mkdtemp(path.join(tmpdir(), "star-e2e-bins-"));
-    await installFakeAcpBinaries(fakeBinDir);
+    assert.equal(
+      existsSync(path.join(workspace.composeDir, "node_modules")),
+      false,
+    );
 
-    // Start cold with no ambient Hub/node env vars so setup/restart/conflict flows stay authentic.
-    nodeCtx = await createIsolatedNodeContext({
-      mode: "fake",
-      hub: hubA,
-      fakeBinDir,
-      initialHubMode: "unconfigured",
+    const projectName = `star-compose-cfg-${String(process.pid)}-${randomBytes(3).toString("hex")}`;
+    const defaultConfig = await inspectComposeConfig({
+      composePath: workspace.composePath,
+      projectName,
+      env: makeStandaloneComposeEnv(),
     });
-    const inheritWorkDir = path.join(nodeCtx.rootDir, "inherit-cwd");
-    await mkdir(inheritWorkDir, { recursive: true });
-    const secrets = [
-      hubA.ingestToken,
-      hubA.readToken,
-      hubB.ingestToken,
-      hubB.readToken,
-    ];
-    const sdkModule = await loadInstalledStarSdk(clis.star.installDir);
-    const sdk = sdkModule.createStarClient({
-      cwd: nodeCtx.repoDir,
-      env: nodeCtx.starEnv,
-    });
+    assertStandaloneComposeDefaults(defaultConfig);
 
-    const runStarHub = async <T>(
-      targetHub: RunningHub,
-      args: readonly string[],
-      label: string,
-      parser: (raw: unknown) => T,
-    ): Promise<T> => {
-      const result = await runCliSubprocess(
-        clis!.starHub.binPath,
+    const pinnedConfig = await inspectComposeConfig({
+      composePath: workspace.composePath,
+      projectName,
+      env: makeStandaloneComposeEnv({
+        STAR_HUB_IMAGE: "ghcr.io/boringparts/star-hub:0.1.0",
+      }),
+    });
+    assert.equal(pinnedConfig.image, "ghcr.io/boringparts/star-hub:0.1.0");
+    assert.equal(pinnedConfig.hasBuild, false);
+  } finally {
+    await workspace.cleanup();
+  }
+});
+
+function sha256Hex(input: string | Uint8Array): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
+void describe("Standalone Hub Compose deployment and release gate", () => {
+  let candidateImage: BuiltHubCandidateImage | undefined;
+
+  before(async () => {
+    candidateImage = await buildHubCandidateImage();
+  });
+
+  after(async () => {
+    await candidateImage?.cleanup().catch(() => undefined);
+  });
+
+  void it("deploys standalone compose.yaml in source-free directory with custom tokens, healthcheck, restart persistence, and shared image cleanup", async () => {
+    assert.ok(candidateImage !== undefined);
+    assert.ok(candidateImage.hubImageId.startsWith("sha256:"));
+
+    const customIngestToken = `deployer-ingest-${randomBytes(12).toString("hex")}`;
+    const customReadToken = `deployer-read-${randomBytes(12).toString("hex")}`;
+    let primaryHub: RunningHub | undefined;
+    let secondaryHub: RunningHub | undefined;
+
+    try {
+      primaryHub = await startIsolatedHubCompose({
+        mode: "e2e",
+        candidateImage,
+        ingestToken: customIngestToken,
+        readToken: customReadToken,
+      });
+      assert.deepStrictEqual(await readdir(primaryHub.composeDir), [
+        "compose.yaml",
+      ]);
+      assert.equal(
+        existsSync(path.join(primaryHub.composeDir, "Dockerfile")),
+        false,
+      );
+      assert.equal(
+        existsSync(path.join(primaryHub.composeDir, "node_modules")),
+        false,
+      );
+      assert.equal(primaryHub.imageTag, candidateImage.imageTag);
+      assert.equal(primaryHub.hubImageId, candidateImage.hubImageId);
+      assertStandaloneComposeDefaults(primaryHub.defaultConfig);
+
+      const runtime = await primaryHub.inspectRuntimeEvidence();
+      assert.equal(runtime.healthStatus, "healthy");
+      const healthRes = await fetch(`${primaryHub.baseUrl}/healthz`);
+      assert.equal(healthRes.status, 200);
+      assert.deepStrictEqual(await healthRes.json(), { status: "ok" });
+
+      // Deployer-chosen tokens enforce strict read vs ingest separation.
+      const unauthNodes = await fetch(`${primaryHub.baseUrl}/api/v1/nodes`);
+      assert.equal(unauthNodes.status, 401);
+      const unauthIngest = await fetch(
+        `${primaryHub.baseUrl}/api/v1/ingest/batch`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        },
+      );
+      assert.equal(unauthIngest.status, 401);
+
+      const ingestOnRead = await fetch(`${primaryHub.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${customIngestToken}` },
+      });
+      assert.equal(ingestOnRead.status, 403);
+
+      const readOnIngest = await fetch(
+        `${primaryHub.baseUrl}/api/v1/ingest/batch`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${customReadToken}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        },
+      );
+      assert.equal(readOnIngest.status, 403);
+
+      const authorizedNodes = await fetch(
+        `${primaryHub.baseUrl}/api/v1/nodes`,
+        {
+          headers: { authorization: `Bearer ${customReadToken}` },
+        },
+      );
+      assert.equal(authorizedNodes.status, 200);
+
+      // Ingest a confirmed archive batch using customIngestToken.
+      const nodeId = `deployer-node-${randomBytes(3).toString("hex")}`;
+      const sessionId = `ses_compose_${randomBytes(4).toString("hex")}`;
+      const turnId = `trn_compose_${randomBytes(4).toString("hex")}`;
+      const entryId = `ent_compose_${randomBytes(4).toString("hex")}`;
+      const observedAt = "2026-12-14T12:00:00.000Z";
+      const replyText =
+        "Confirmed archive payload across Compose stop/restart.";
+      const replyBytes = Buffer.from(replyText, "utf8");
+      const replyHash = sha256Hex(replyBytes);
+
+      const batch: HubIngestBatchRequest = {
+        nodeId,
+        sentAt: observedAt,
+        blobs: [
+          {
+            blobHash: replyHash,
+            byteLength: replyBytes.byteLength,
+            encoding: "base64",
+            contentBase64: replyBytes.toString("base64"),
+          },
+        ],
+        attachments: [],
+        sessions: [
+          {
+            factHash: sha256Hex(sessionId),
+            session: {
+              sessionId,
+              nodeId,
+              lifecycle: "closed",
+              summaryStatus: "closed",
+              executionTarget: {
+                harness: "mcode",
+                model: FAKE_ACP_MODEL,
+              },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: "/tmp/deployer-cwd",
+                effectiveCwd: "/tmp/deployer-cwd",
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              archiveMode: "hub",
+              archiveHubUrl: primaryHub.baseUrl,
+              nativeContextRecoverable: true,
+              turnCount: 1,
+              latestTurnId: turnId,
+              latestTurnStatus: "completed",
+              createdAt: observedAt,
+              updatedAt: observedAt,
+              closedAt: observedAt,
+            },
+          },
+        ],
+        turns: [
+          {
+            factHash: sha256Hex(turnId),
+            turn: {
+              turnId,
+              sessionId,
+              turnSeq: 1,
+              status: "completed",
+              requestedTarget: {
+                harness: "mcode",
+                model: FAKE_ACP_MODEL,
+              },
+              effortSelection: "harness_default",
+              promptText: "Verify standalone Compose persistence",
+              resultText: replyText,
+              hasTranscriptGap: false,
+              startedAt: observedAt,
+              endedAt: observedAt,
+            },
+          },
+        ],
+        transcriptEntries: [
+          {
+            factHash: sha256Hex(entryId),
+            entry: {
+              entryId,
+              sessionId,
+              sequence: 1,
+              turnId,
+              observedAt,
+              source: "harness",
+              harness: "mcode",
+              kind: "assistant_message",
+              role: "final",
+              contentBlobHash: replyHash,
+              byteLength: replyBytes.byteLength,
+              completeness: "complete",
+            },
+          },
+        ],
+        toolCalls: [],
+        milestones: [],
+        usageLedger: [],
+        quotaSnapshots: [],
+      };
+
+      const ingestRes = await fetch(
+        `${primaryHub.baseUrl}/api/v1/ingest/batch`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${customIngestToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(batch),
+        },
+      );
+      assert.equal(ingestRes.status, 200);
+      const ack = hubIngestBatchAckSchema.parse(await ingestRes.json());
+      assert.equal(ack.acked.length, 4);
+      assert.deepStrictEqual(
+        ack.acked.map((item) => item.factKind).toSorted(),
+        ["blob", "session", "transcript_entry", "turn"],
+      );
+      assert.equal(ack.unconfirmed.length, 0);
+      assert.equal(ack.conflicts.length, 0);
+
+      // Cleaning up another instance that shares the same candidate image must not remove it.
+      secondaryHub = await startIsolatedHubCompose({
+        mode: "e2e",
+        candidateImage,
+      });
+      assert.equal(secondaryHub.imageTag, candidateImage.imageTag);
+      assert.equal(secondaryHub.hubImageId, candidateImage.hubImageId);
+      assert.deepStrictEqual(await readdir(secondaryHub.composeDir), [
+        "compose.yaml",
+      ]);
+      await secondaryHub.cleanup();
+      secondaryHub = undefined;
+      assert.equal(await dockerImageExists(candidateImage.imageTag), true);
+      const healthDuringSecondaryCleanup = await fetch(
+        `${primaryHub.baseUrl}/healthz`,
+      );
+      assert.equal(healthDuringSecondaryCleanup.status, 200);
+
+      // Stop and restart primaryHub, then verify the confirmed archive is fully readable.
+      const stopResult = await primaryHub.stopGracefully(15);
+      assert.equal(stopResult.status, "exited");
+      assert.equal(stopResult.exitCode, 0);
+      assert.equal(stopResult.oomKilled, false);
+      await primaryHub.restart();
+
+      const sessionAfterRestartRes = await fetch(
+        `${primaryHub.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+        {
+          headers: { authorization: `Bearer ${customReadToken}` },
+        },
+      );
+      assert.equal(sessionAfterRestartRes.status, 200);
+      const sessionAfterRestart = hubSessionDetailResponseSchema.parse(
+        await sessionAfterRestartRes.json(),
+      );
+      assert.equal(sessionAfterRestart.session.sessionId, sessionId);
+      assert.equal(sessionAfterRestart.turns.length, 1);
+      assert.equal(sessionAfterRestart.turns[0]?.turnId, turnId);
+      assert.equal(sessionAfterRestart.transcriptEntries.length, 1);
+      assert.equal(sessionAfterRestart.transcriptEntries[0]?.entryId, entryId);
+
+      const entryAfterRestartRes = await fetch(
+        `${primaryHub.baseUrl}/api/v1/transcript-entries/${encodeURIComponent(entryId)}`,
+        {
+          headers: { authorization: `Bearer ${customReadToken}` },
+        },
+      );
+      assert.equal(entryAfterRestartRes.status, 200);
+      const entryAfterRestart = transcriptRecordSchema.parse(
+        await entryAfterRestartRes.json(),
+      );
+      assert.equal(entryAfterRestart.contentText, replyText);
+    } finally {
+      await secondaryHub?.cleanup().catch(() => undefined);
+      await primaryHub?.cleanup().catch(() => undefined);
+    }
+  });
+
+  void it("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lifecycle + export", async () => {
+    assert.ok(candidateImage !== undefined);
+    let clis: InstalledClis | undefined;
+    let hubA: RunningHub | undefined;
+    let hubB: RunningHub | undefined;
+    let fakeBinDir: string | undefined;
+    let nodeCtx: IsolatedNodeContext | undefined;
+    let daemonPid: number | undefined;
+    let failureCaptured = false;
+
+    try {
+      clis = await installCliPackages("star-e2e-clis-");
+      hubA = await startIsolatedHubCompose({
+        mode: "e2e",
+        candidateImage,
+      });
+      hubB = await startIsolatedHubCompose({
+        mode: "e2e",
+        candidateImage,
+      });
+      assert.equal(hubA.imageTag, candidateImage.imageTag);
+      assert.equal(hubB.imageTag, candidateImage.imageTag);
+      assert.equal(hubA.hubImageId, candidateImage.hubImageId);
+      assert.equal(hubB.hubImageId, candidateImage.hubImageId);
+      assert.deepStrictEqual(await readdir(hubA.composeDir), ["compose.yaml"]);
+      assert.deepStrictEqual(await readdir(hubB.composeDir), ["compose.yaml"]);
+      assert.ok(
+        hubA.hubImageId.startsWith("sha256:"),
+        `Expected Hub Docker image SHA-256 digest, got '${hubA.hubImageId}'`,
+      );
+      fakeBinDir = await mkdtemp(path.join(tmpdir(), "star-e2e-bins-"));
+      await installFakeAcpBinaries(fakeBinDir);
+
+      // Start cold with no ambient Hub/node env vars so setup/restart/conflict flows stay authentic.
+      nodeCtx = await createIsolatedNodeContext({
+        mode: "fake",
+        hub: hubA,
+        fakeBinDir,
+        initialHubMode: "unconfigured",
+      });
+      const inheritWorkDir = path.join(nodeCtx.rootDir, "inherit-cwd");
+      await mkdir(inheritWorkDir, { recursive: true });
+      const secrets = [
+        hubA.ingestToken,
+        hubA.readToken,
+        hubB.ingestToken,
+        hubB.readToken,
+      ];
+      const sdkModule = await loadInstalledStarSdk(clis.star.installDir);
+      const sdk = sdkModule.createStarClient({
+        cwd: nodeCtx.repoDir,
+        env: nodeCtx.starEnv,
+      });
+
+      const runStarHub = async <T>(
+        targetHub: RunningHub,
+        args: readonly string[],
+        label: string,
+        parser: (raw: unknown) => T,
+      ): Promise<T> => {
+        const result = await runCliSubprocess(
+          clis!.starHub.binPath,
+          [
+            ...args,
+            "--hub-url",
+            targetHub.baseUrl,
+            "--token",
+            targetHub.readToken,
+            "--json",
+          ],
+          {
+            cwd: clis!.starHub.installDir,
+            env: nodeCtx!.starHubEnv,
+            redactSecrets: secrets,
+          },
+        );
+        assert.equal(
+          result.exitCode,
+          0,
+          `star-hub ${label} failed: ${result.stderr || result.stdout}`,
+        );
+        return parseCliDataEnvelope(result.stdout, `star-hub ${label}`, parser);
+      };
+
+      // 0. Container runtime evidence, /healthz, and token role isolation.
+      const runtime = await hubA.inspectRuntimeEvidence();
+      assert.ok(
+        runtime.idOutput.includes("uid=1001(app) gid=1001(nodejs)"),
+        `Unexpected container UID/GID: ${runtime.idOutput}`,
+      );
+      assert.equal(runtime.inspectUser, "1001:1001");
+      assert.equal(runtime.pid1CommandLine, "node dist/server.js");
+      assert.equal(runtime.sqliteExists, true, runtime.dataDirListing);
+      assert.equal(runtime.healthStatus, "healthy");
+
+      const healthzRes = await fetch(`${hubA.baseUrl}/healthz`);
+      assert.equal(healthzRes.status, 200);
+      assert.deepStrictEqual(await healthzRes.json(), { status: "ok" });
+
+      const unauthReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`);
+      assert.equal(unauthReadRes.status, 401);
+      const unauthIngestRes = await fetch(
+        `${hubA.baseUrl}/api/v1/ingest/batch`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        },
+      );
+      assert.equal(unauthIngestRes.status, 401);
+
+      const ingestOnReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${hubA.ingestToken}` },
+      });
+      assert.equal(ingestOnReadRes.status, 403);
+
+      const readOnIngestRes = await fetch(
+        `${hubA.baseUrl}/api/v1/ingest/batch`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${hubA.readToken}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        },
+      );
+      assert.equal(readOnIngestRes.status, 403);
+
+      const wrongTokenCli = await runCliSubprocess(
+        clis.starHub.binPath,
         [
-          ...args,
+          "nodes",
           "--hub-url",
-          targetHub.baseUrl,
+          hubA.baseUrl,
           "--token",
-          targetHub.readToken,
+          hubA.ingestToken,
           "--json",
         ],
         {
-          cwd: clis!.starHub.installDir,
-          env: nodeCtx!.starHubEnv,
+          cwd: clis.starHub.installDir,
+          env: nodeCtx.starHubEnv,
           redactSecrets: secrets,
         },
       );
-      assert.equal(
-        result.exitCode,
-        0,
-        `star-hub ${label} failed: ${result.stderr || result.stdout}`,
+      assert.notEqual(wrongTokenCli.exitCode, 0);
+
+      // 1. Cold-start passive checks must not launch daemon or create SQLite.
+      const coldCliStatus = await runCliSubprocess(
+        clis.star.binPath,
+        ["daemon", "status", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
       );
-      return parseCliDataEnvelope(result.stdout, `star-hub ${label}`, parser);
-    };
+      assert.equal(coldCliStatus.exitCode, 0, coldCliStatus.stderr);
+      const coldStatusPayload = parseCliDataEnvelope(
+        coldCliStatus.stdout,
+        "cold star daemon status",
+        (raw) => {
+          const obj = asObjectRecord(raw, "cold star daemon status");
+          return { running: obj.running };
+        },
+      );
+      assert.equal(coldStatusPayload.running, false);
 
-    // 0. Container runtime evidence, /healthz, and token role isolation.
-    const runtime = await hubA.inspectRuntimeEvidence();
-    assert.ok(
-      runtime.idOutput.includes("uid=1001(app) gid=1001(nodejs)"),
-      `Unexpected container UID/GID: ${runtime.idOutput}`,
-    );
-    assert.equal(runtime.inspectUser, "1001:1001");
-    assert.equal(runtime.pid1CommandLine, "node dist/server.js");
-    assert.equal(runtime.sqliteExists, true, runtime.dataDirListing);
-    assert.equal(runtime.healthStatus, "healthy");
+      const coldCliDoctor = await runCliSubprocess(
+        clis.star.binPath,
+        ["doctor", "--no-refresh", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(coldCliDoctor.exitCode, 0, coldCliDoctor.stderr);
+      const coldDoctorParsed = parseDoctorOutput(coldCliDoctor.stdout);
+      assert.equal(coldDoctorParsed.daemonRunning, false);
+      assert.equal(coldDoctorParsed.snapshotAvailable, false);
 
-    const healthzRes = await fetch(`${hubA.baseUrl}/healthz`);
-    assert.equal(healthzRes.status, 200);
-    assert.deepStrictEqual(await healthzRes.json(), { status: "ok" });
+      assert.equal((await sdk.getDaemonStatus()).running, false);
+      assert.equal((await sdk.doctor({ refresh: false })).daemonRunning, false);
+      assert.equal(
+        existsSync(path.join(nodeCtx.stateDir, "star.sqlite")),
+        false,
+      );
 
-    const unauthReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`);
-    assert.equal(unauthReadRes.status, 401);
-    const unauthIngestRes = await fetch(`${hubA.baseUrl}/api/v1/ingest/batch`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{}",
-    });
-    assert.equal(unauthIngestRes.status, 401);
-
-    const ingestOnReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`, {
-      headers: { authorization: `Bearer ${hubA.ingestToken}` },
-    });
-    assert.equal(ingestOnReadRes.status, 403);
-
-    const readOnIngestRes = await fetch(`${hubA.baseUrl}/api/v1/ingest/batch`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${hubA.readToken}`,
-        "content-type": "application/json",
-      },
-      body: "{}",
-    });
-    assert.equal(readOnIngestRes.status, 403);
-
-    const wrongTokenCli = await runCliSubprocess(
-      clis.starHub.binPath,
-      [
-        "nodes",
-        "--hub-url",
-        hubA.baseUrl,
-        "--token",
-        hubA.ingestToken,
-        "--json",
-      ],
-      {
-        cwd: clis.starHub.installDir,
-        env: nodeCtx.starHubEnv,
-        redactSecrets: secrets,
-      },
-    );
-    assert.notEqual(wrongTokenCli.exitCode, 0);
-
-    // 1. Cold-start passive checks must not launch daemon or create SQLite.
-    const coldCliStatus = await runCliSubprocess(
-      clis.star.binPath,
-      ["daemon", "status", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(coldCliStatus.exitCode, 0, coldCliStatus.stderr);
-    const coldStatusPayload = parseCliDataEnvelope(
-      coldCliStatus.stdout,
-      "cold star daemon status",
-      (raw) => {
-        const obj = asObjectRecord(raw, "cold star daemon status");
-        return { running: obj.running };
-      },
-    );
-    assert.equal(coldStatusPayload.running, false);
-
-    const coldCliDoctor = await runCliSubprocess(
-      clis.star.binPath,
-      ["doctor", "--no-refresh", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(coldCliDoctor.exitCode, 0, coldCliDoctor.stderr);
-    const coldDoctorParsed = parseDoctorOutput(coldCliDoctor.stdout);
-    assert.equal(coldDoctorParsed.daemonRunning, false);
-    assert.equal(coldDoctorParsed.snapshotAvailable, false);
-
-    assert.equal((await sdk.getDaemonStatus()).running, false);
-    assert.equal((await sdk.doctor({ refresh: false })).daemonRunning, false);
-    assert.equal(existsSync(path.join(nodeCtx.stateDir, "star.sqlite")), false);
-
-    // 2. Non-interactive setup (cold save without starting daemon) -> startDaemon -> verify catalog.
-    const coldSetupRes = await runCliSubprocess(
-      clis.star.binPath,
-      [
-        "setup",
-        "--node-name",
-        nodeCtx.nodeId,
-        "--hub-url",
-        hubA.baseUrl,
-        "--token-stdin",
-        "--json",
-      ],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        stdin: `${hubA.ingestToken}\n`,
-        redactSecrets: secrets,
-      },
-    );
-    assert.equal(coldSetupRes.exitCode, 0, coldSetupRes.stderr);
-    assert.equal(coldSetupRes.stdout.includes(hubA.ingestToken), false);
-    const setupData = parseCliDataEnvelope(
-      coldSetupRes.stdout,
-      "cold star setup",
-      (raw) => {
-        const obj = asObjectRecord(raw, "cold star setup");
-        return {
-          saved: obj.saved,
-          daemonRunning: obj.daemonRunning,
-          archiveMode: obj.archiveMode,
-          archiveHubUrl: obj.archiveHubUrl,
-        };
-      },
-    );
-    assert.equal(setupData.saved, true);
-    assert.equal(setupData.daemonRunning, false);
-    assert.equal(setupData.archiveMode, "hub");
-    assert.equal(setupData.archiveHubUrl, hubA.baseUrl);
-    assert.equal(existsSync(path.join(nodeCtx.stateDir, "star.sqlite")), false);
-
-    const startedSdk = await sdk.startDaemon();
-    assert.equal(startedSdk.running, true);
-    assert.equal(startedSdk.nodeId, nodeCtx.nodeId);
-    assert.equal(startedSdk.config.archiveHubUrl, hubA.baseUrl);
-    daemonPid = startedSdk.pid;
-    assert.ok(daemonPid !== undefined);
-
-    const doctorRes = await runCliSubprocess(
-      clis.star.binPath,
-      ["doctor", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(doctorRes.exitCode, 0, doctorRes.stderr);
-    const doctorData = parseDoctorOutput(doctorRes.stdout);
-    assert.equal(doctorData.ok, true);
-    assert.ok(doctorData.diagnostics !== undefined);
-    daemonPid = doctorData.diagnostics.pid;
-    assert.equal(doctorData.diagnostics.nodeId, nodeCtx.nodeId);
-    assert.equal(doctorData.diagnostics.outbox.configuredHubUrl, hubA.baseUrl);
-    const mcodeHealth = doctorData.diagnostics.harnesses.find(
-      (item) => item.harness === "mcode",
-    );
-    assert.equal(mcodeHealth?.status, "ready");
-    assert.equal(mcodeHealth?.version, FAKE_ACP_HARNESS_VERSION);
-
-    const modelsRes = await runCliSubprocess(
-      clis.star.binPath,
-      ["models", "--refresh", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(modelsRes.exitCode, 0, modelsRes.stderr);
-    const modelsData = parseModelsOutput(modelsRes.stdout);
-    assert.equal(modelsData.archiveMode, "hub");
-    assert.equal(modelsData.archiveHubUrl, hubA.baseUrl);
-    assert.ok(
-      modelsData.models.some(
-        (m) =>
-          m.harness === "mcode" &&
-          m.model === FAKE_ACP_MODEL &&
-          m.provider === FAKE_ACP_PROVIDER,
-      ),
-    );
-
-    // 3. Cross-terminal destination conflict rejection with zero session or worktree side effects.
-    const conflictEnv = {
-      ...nodeCtx.starEnv,
-      STAR_HUB_URL: hubB.baseUrl,
-      STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
-    };
-    const conflictCli = await runCliSubprocess(
-      clis.star.binPath,
-      [
-        "create",
-        "--harness",
-        "mcode",
-        "--model",
-        FAKE_ACP_MODEL,
-        "--workspace",
-        "worktree",
-        "--cwd",
-        nodeCtx.repoDir,
-        "--json",
-      ],
-      { cwd: nodeCtx.repoDir, env: conflictEnv, redactSecrets: secrets },
-    );
-    assert.equal(conflictCli.exitCode, 1);
-
-    const conflictSdk = sdkModule.createStarClient({
-      cwd: nodeCtx.repoDir,
-      env: conflictEnv,
-    });
-    await assert.rejects(
-      () =>
-        conflictSdk.createSession({
-          harness: "mcode",
-          model: FAKE_ACP_MODEL,
-          workspace: "worktree",
-          cwd: nodeCtx!.repoDir,
-        }),
-      (err) =>
-        sdkModule.isStarClientError(err) &&
-        err.category === "config_conflict" &&
-        err.code === "ARCHIVE_DESTINATION_CONFLICT",
-    );
-    assert.deepStrictEqual(
-      (await sdk.listSessions({ allRepos: true, includeClosed: true })).items,
-      [],
-    );
-    assert.deepStrictEqual(await readdir(nodeCtx.worktreesDir), []);
-
-    // 4. Cross CLI + installed SDK workflow: CLI create & send --detach -> SDK wait & inspect, plus SDK invokeAndWait -> CLI inspect.
-    const createRes = await runCliSubprocess(
-      clis.star.binPath,
-      [
-        "create",
-        "--harness",
-        "mcode",
-        "--model",
-        FAKE_ACP_MODEL,
-        "--effort",
-        "medium",
-        "--workspace",
-        "worktree",
-        "--cwd",
-        nodeCtx.repoDir,
-        "--json",
-      ],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(createRes.exitCode, 0, createRes.stderr);
-    const created = parseCreateOutput(createRes.stdout);
-    assert.equal(created.summaryStatus, "created");
-    assert.equal(created.archiveMode, "hub");
-    const sessionId = created.sessionId;
-    const worktreePath = created.workspace.worktreePath;
-    assert.ok(worktreePath !== undefined, "Expected worktreePath from create");
-
-    const turn1Prompt = "ACP turn 1 [INLINE_ATTACHMENT]";
-    const send1Res = await runCliSubprocess(
-      clis.star.binPath,
-      ["send", sessionId, "-p", turn1Prompt, "--detach", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(send1Res.exitCode, 0, send1Res.stderr);
-    const send1 = parseSendOutput(send1Res.stdout, "star send turn 1");
-    const turn1Id = send1.turnId;
-
-    const sdkWait1 = await sdk.waitForTurns({ ids: [turn1Id], mode: "all" });
-    assert.equal(sdkWait1.satisfied, true);
-    assert.equal(sdkWait1.turns[0]?.status, "completed");
-
-    const sdkStatus1 = await sdk.getSessionStatus({ sessionId });
-    assert.ok(sdkStatus1.toolCallsCount >= 1);
-    const observedNativeId = sdkStatus1.session.observedTarget?.nativeSessionId;
-    assert.ok(
-      observedNativeId !== undefined &&
-        observedNativeId.startsWith("native-acp-"),
-      `Expected nativeSessionId starting with native-acp-, got ${String(observedNativeId)}`,
-    );
-
-    const sdkTx1 = await sdk.getSessionTranscript({ sessionId });
-    const attIndex1 = sdkTx1.items.find((i) => i.attachment !== undefined);
-    assert.ok(
-      attIndex1?.attachment !== undefined,
-      "Expected inline attachment via SDK",
-    );
-    const msgIndex1 = sdkTx1.items.find((i) => i.kind === "assistant_message");
-    assert.ok(msgIndex1 !== undefined);
-    const entry1Detail = await sdk.getTranscriptEntry({
-      entryId: msgIndex1.entryId,
-      sessionId,
-    });
-    assert.ok(entry1Detail.contentText?.includes("Fake ACP response"));
-    const sdkAtt = await sdk.getAttachment({
-      attachmentId: attIndex1.attachment.attachmentId,
-    });
-    assert.equal(
-      Buffer.compare(Buffer.from(sdkAtt.bytes), FAKE_ACP_ATTACHMENT_BYTES),
-      0,
-    );
-    const sdkLedger1 = await sdk.getSessionLedger({ sessionId });
-    assert.ok(sdkLedger1.items.some((item) => item.turnId === turn1Id));
-
-    const sdkToCli = await sdk.invokeAndWait({
-      harness: "mcode",
-      model: FAKE_ACP_MODEL,
-      workspace: "inherit",
-      cwd: inheritWorkDir,
-      prompt: "SDK-to-CLI invoke",
-    });
-    assert.equal(sdkToCli.turn.status, "completed");
-    const sdkLogsCli = await runCliSubprocess(
-      clis.star.binPath,
-      ["logs", sdkToCli.session.sessionId, "--tail", "20", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(sdkLogsCli.exitCode, 0, sdkLogsCli.stderr);
-    const sdkCloseCli = await runCliSubprocess(
-      clis.star.binPath,
-      ["close", sdkToCli.session.sessionId, "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(sdkCloseCli.exitCode, 0, sdkCloseCli.stderr);
-
-    // 5. Safe restart: corrupt config refuses shutdown while old healthy PID survives -> repair -> restart -> resume native context on open session!
-    const configPath = path.join(nodeCtx.stateDir, "config.json");
-    await writeFile(configPath, "{broken-config", "utf8");
-
-    const corruptRestartCli = await runCliSubprocess(
-      clis.star.binPath,
-      ["daemon", "restart", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(corruptRestartCli.exitCode, 1);
-    assert.equal(
-      isPidAlive(daemonPid),
-      true,
-      "Healthy daemon must stay alive when restart rejects corrupt config",
-    );
-    await assert.rejects(
-      () => sdk.restartDaemon(),
-      (err) => sdkModule.isStarClientError(err),
-    );
-    assert.equal(isPidAlive(daemonPid), true);
-
-    const repairSetup = await runCliSubprocess(
-      clis.star.binPath,
-      ["setup", "--hub-url", hubA.baseUrl, "--token-stdin", "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        stdin: `${hubA.ingestToken}\n`,
-        redactSecrets: secrets,
-      },
-    );
-    assert.equal(repairSetup.exitCode, 0, repairSetup.stderr);
-
-    const restartCli = await runCliSubprocess(
-      clis.star.binPath,
-      ["daemon", "restart", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(restartCli.exitCode, 0, restartCli.stderr);
-    const restartedData = parseCliDataEnvelope(
-      restartCli.stdout,
-      "star daemon restart",
-      (raw) => {
-        const obj = asObjectRecord(raw, "star daemon restart");
-        return {
-          running: obj.running,
-          pid: typeof obj.pid === "number" ? obj.pid : undefined,
-        };
-      },
-    );
-    assert.equal(restartedData.running, true);
-    assert.ok(
-      restartedData.pid !== undefined && restartedData.pid !== daemonPid,
-    );
-    assert.equal(await waitForPidExit(daemonPid, 5_000), true);
-    daemonPid = restartedData.pid;
-
-    const turn2Prompt = "ACP turn 2 [CONTROLLED_GAP]";
-    const send2Res = await runCliSubprocess(
-      clis.star.binPath,
-      ["send", sessionId, "-p", turn2Prompt, "--detach", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(send2Res.exitCode, 0, send2Res.stderr);
-    const send2 = parseSendOutput(send2Res.stdout, "star send turn 2");
-    const turn2Id = send2.turnId;
-
-    const sdkWait2 = await sdk.waitForTurns({ ids: [turn2Id], mode: "all" });
-    assert.equal(sdkWait2.satisfied, true);
-    assert.equal(sdkWait2.turns[0]?.status, "completed");
-    assert.equal(sdkWait2.turns[0]?.hasTranscriptGap, true);
-
-    const statusRes = await runCliSubprocess(
-      clis.star.binPath,
-      ["status", sessionId, "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(statusRes.exitCode, 0, statusRes.stderr);
-    const sessionStatus = parseSessionStatusOutput(
-      statusRes.stdout,
-      "star status after restart",
-    );
-    assert.ok(sessionStatus.toolCallsCount >= 2);
-    assert.ok(sessionStatus.transcriptGapsCount >= 1);
-    assert.equal(
-      sessionStatus.session.observedTarget?.nativeSessionId,
-      observedNativeId,
-    );
-    assert.equal(
-      sessionStatus.latestTurn?.observedTarget?.nativeSessionId,
-      observedNativeId,
-    );
-
-    // Confirm fake ACP session/resume preserved prior turn memory under the new daemon process.
-    const txAfterRestart = await sdk.getSessionTranscript({
-      sessionId,
-    });
-    const turn2AssistantIdx = txAfterRestart.items.find(
-      (i) => i.turnId === turn2Id && i.kind === "assistant_message",
-    );
-    assert.ok(turn2AssistantIdx !== undefined);
-    const turn2AssistantDetail = await sdk.getTranscriptEntry({
-      entryId: turn2AssistantIdx.entryId,
-      sessionId,
-    });
-    assert.ok(
-      turn2AssistantDetail.contentText?.includes(`[resumed:1:${turn1Prompt}]`),
-      `Expected resumed native history in Turn 2 response, got: ${String(turn2AssistantDetail.contentText)}`,
-    );
-
-    const logsRes = await runCliSubprocess(
-      clis.star.binPath,
-      ["logs", sessionId, "--tail", "40", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(logsRes.exitCode, 0, logsRes.stderr);
-    const milestones = parseMilestoneLogEvents(logsRes.stdout, "star logs");
-    const milestoneKinds = new Set(milestones.map((item) => item.kind));
-    assert.ok(milestoneKinds.has("turn.accepted"));
-    assert.ok(milestoneKinds.has("tool.started"));
-    assert.ok(milestoneKinds.has("tool.ended"));
-    assert.ok(milestoneKinds.has("transcript.gap_detected"));
-
-    const worktreeLog = await readFile(
-      path.join(worktreePath, "fake-worktree.log"),
-      "utf8",
-    );
-    assert.ok(worktreeLog.includes(turn1Prompt));
-    assert.ok(worktreeLog.includes(turn2Prompt));
-    await assertGitRepoUnmodified(nodeCtx.repoDir, nodeCtx.originHeadSha);
-
-    const closeRes = await runCliSubprocess(
-      clis.star.binPath,
-      ["close", sessionId, "--keep-worktree", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(closeRes.exitCode, 0, closeRes.stderr);
-    const closedData = parseCloseOutput(closeRes.stdout, "star close");
-    assert.equal(closedData.worktreeRetained, true);
-
-    await waitForSessionsArchiveConfirmed({
-      starBinPath: clis.star.binPath,
-      cwd: nodeCtx.repoDir,
-      env: nodeCtx.starEnv,
-      sessionIds: [sessionId, sdkToCli.session.sessionId],
-      redactSecrets: secrets,
-    });
-
-    // 6. Local-only canary isolation: stays exportable locally and never reaches Hub A or Hub B.
-    const canaryMarker = `CANARY-${randomBytes(6).toString("hex")}`;
-    const localCanary = await sdk.invokeAndWait({
-      harness: "mcode",
-      model: FAKE_ACP_MODEL,
-      workspace: "inherit",
-      cwd: inheritWorkDir,
-      localOnly: true,
-      prompt: `local canary ${canaryMarker}`,
-    });
-    assert.equal(localCanary.turn.status, "completed");
-    const localCanaryStatus = await sdk.getSessionStatus({
-      sessionId: localCanary.session.sessionId,
-    });
-    assert.equal(localCanaryStatus.archiveSync?.archiveMode, "local_only");
-    assert.equal(localCanaryStatus.archiveSync?.state, "local_only");
-    await sdk.closeSession({ sessionId: localCanary.session.sessionId });
-
-    const localCanaryExportDir = path.join(
-      nodeCtx.rootDir,
-      "local-canary-export",
-    );
-    const localCanaryExport = await runCliSubprocess(
-      clis.star.binPath,
-      [
-        "export",
-        "--session",
-        localCanary.session.sessionId,
-        "--out",
-        localCanaryExportDir,
-        "--json",
-      ],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(localCanaryExport.exitCode, 0, localCanaryExport.stderr);
-    const canaryJsonl = await readFile(
-      path.join(localCanaryExportDir, "transcript.jsonl"),
-      "utf8",
-    );
-    assert.ok(canaryJsonl.includes(canaryMarker));
-
-    // 7. Hub switch (Hub A -> Hub B -> --no-hub) + paused Hub backlog recovery via --auth-only.
-    const switchHubB = await runCliSubprocess(
-      clis.star.binPath,
-      ["setup", "--hub-url", hubB.baseUrl, "--token-stdin", "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        stdin: `${hubB.ingestToken}\n`,
-        redactSecrets: secrets,
-      },
-    );
-    assert.equal(switchHubB.exitCode, 0, switchHubB.stderr);
-
-    const sesHubB = await sdk.invokeAndWait({
-      harness: "mcode",
-      model: FAKE_ACP_MODEL,
-      workspace: "inherit",
-      cwd: inheritWorkDir,
-      prompt: "Hub B primary destination turn",
-    });
-    await sdk.closeSession({ sessionId: sesHubB.session.sessionId });
-    await waitForSessionsArchiveConfirmed({
-      starBinPath: clis.star.binPath,
-      cwd: nodeCtx.repoDir,
-      env: nodeCtx.starEnv,
-      sessionIds: [sesHubB.session.sessionId],
-      redactSecrets: secrets,
-    });
-
-    const noHubRes = await runCliSubprocess(
-      clis.star.binPath,
-      ["setup", "--no-hub", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(noHubRes.exitCode, 0, noHubRes.stderr);
-
-    // Restart while --no-hub so unreferenced Hub B credentials are pruned cleanly before simulating paused ephemeral backlog recovery.
-    const pruneRestart = await runCliSubprocess(
-      clis.star.binPath,
-      ["daemon", "restart", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(pruneRestart.exitCode, 0, pruneRestart.stderr);
-    const prunedPid = parseCliDataEnvelope(
-      pruneRestart.stdout,
-      "prune restart",
-      (raw) => {
-        const obj = asObjectRecord(raw, "prune restart");
-        return typeof obj.pid === "number" ? obj.pid : undefined;
-      },
-    );
-    assert.ok(prunedPid !== undefined);
-    daemonPid = prunedPid;
-
-    const pauseHubB = await hubB.stopGracefully(15);
-    assert.equal(pauseHubB.exitCode, 0);
-
-    const stopBeforeEphem = await runCliSubprocess(
-      clis.star.binPath,
-      ["daemon", "stop", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(stopBeforeEphem.exitCode, 0, stopBeforeEphem.stderr);
-    assert.equal(await waitForPidExit(daemonPid, 10_000), true);
-
-    const ephemHubBEnv = {
-      ...nodeCtx.starEnv,
-      STAR_NODE_NAME: nodeCtx.nodeId,
-      STAR_HUB_URL: hubB.baseUrl,
-      STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
-    };
-    const ephemClient = sdkModule.createStarClient({
-      cwd: nodeCtx.repoDir,
-      env: ephemHubBEnv,
-    });
-    const ephemRecoverySes = await ephemClient.invokeAndWait({
-      harness: "mcode",
-      model: FAKE_ACP_MODEL,
-      workspace: "inherit",
-      cwd: inheritWorkDir,
-      prompt: "Hub B ephemeral recovery catch-up turn",
-    });
-    await ephemClient.closeSession({
-      sessionId: ephemRecoverySes.session.sessionId,
-    });
-
-    const stopAfterEphem = await runCliSubprocess(
-      clis.star.binPath,
-      ["daemon", "stop", "--json"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(stopAfterEphem.exitCode, 0, stopAfterEphem.stderr);
-
-    const missingTokStart = await sdk.startDaemon();
-    assert.equal(missingTokStart.running, true);
-    daemonPid = missingTokStart.pid;
-
-    const pausedDoc = parseDoctorOutput(
-      (
-        await runCliSubprocess(clis.star.binPath, ["doctor", "--json"], {
+      // 2. Non-interactive setup (cold save without starting daemon) -> startDaemon -> verify catalog.
+      const coldSetupRes = await runCliSubprocess(
+        clis.star.binPath,
+        [
+          "setup",
+          "--node-name",
+          nodeCtx.nodeId,
+          "--hub-url",
+          hubA.baseUrl,
+          "--token-stdin",
+          "--json",
+        ],
+        {
           cwd: nodeCtx.repoDir,
           env: nodeCtx.starEnv,
+          stdin: `${hubA.ingestToken}\n`,
           redactSecrets: secrets,
-        })
-      ).stdout,
-    );
-    assert.ok(
-      pausedDoc.diagnostics?.outbox.hubs?.some(
-        (h) => h.hubUrl === hubB!.baseUrl && h.authState === "missing_token",
-      ),
-      `Expected missing_token state for Hub B outbox backlog: ${JSON.stringify(pausedDoc.diagnostics?.outbox)}`,
-    );
+        },
+      );
+      assert.equal(coldSetupRes.exitCode, 0, coldSetupRes.stderr);
+      assert.equal(coldSetupRes.stdout.includes(hubA.ingestToken), false);
+      const setupData = parseCliDataEnvelope(
+        coldSetupRes.stdout,
+        "cold star setup",
+        (raw) => {
+          const obj = asObjectRecord(raw, "cold star setup");
+          return {
+            saved: obj.saved,
+            daemonRunning: obj.daemonRunning,
+            archiveMode: obj.archiveMode,
+            archiveHubUrl: obj.archiveHubUrl,
+          };
+        },
+      );
+      assert.equal(setupData.saved, true);
+      assert.equal(setupData.daemonRunning, false);
+      assert.equal(setupData.archiveMode, "hub");
+      assert.equal(setupData.archiveHubUrl, hubA.baseUrl);
+      assert.equal(
+        existsSync(path.join(nodeCtx.stateDir, "star.sqlite")),
+        false,
+      );
 
-    await hubB.restart();
-    const authOnlyRes = await runCliSubprocess(
-      clis.star.binPath,
-      [
-        "setup",
-        "--hub-url",
-        hubB.baseUrl,
-        "--token-stdin",
-        "--auth-only",
-        "--json",
-      ],
-      {
+      const startedSdk = await sdk.startDaemon();
+      assert.equal(startedSdk.running, true);
+      assert.equal(startedSdk.nodeId, nodeCtx.nodeId);
+      assert.equal(startedSdk.config.archiveHubUrl, hubA.baseUrl);
+      daemonPid = startedSdk.pid;
+      assert.ok(daemonPid !== undefined);
+
+      const doctorRes = await runCliSubprocess(
+        clis.star.binPath,
+        ["doctor", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(doctorRes.exitCode, 0, doctorRes.stderr);
+      const doctorData = parseDoctorOutput(doctorRes.stdout);
+      assert.equal(doctorData.ok, true);
+      assert.ok(doctorData.diagnostics !== undefined);
+      daemonPid = doctorData.diagnostics.pid;
+      assert.equal(doctorData.diagnostics.nodeId, nodeCtx.nodeId);
+      assert.equal(
+        doctorData.diagnostics.outbox.configuredHubUrl,
+        hubA.baseUrl,
+      );
+      const mcodeHealth = doctorData.diagnostics.harnesses.find(
+        (item) => item.harness === "mcode",
+      );
+      assert.equal(mcodeHealth?.status, "ready");
+      assert.equal(mcodeHealth?.version, FAKE_ACP_HARNESS_VERSION);
+
+      const modelsRes = await runCliSubprocess(
+        clis.star.binPath,
+        ["models", "--refresh", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(modelsRes.exitCode, 0, modelsRes.stderr);
+      const modelsData = parseModelsOutput(modelsRes.stdout);
+      assert.equal(modelsData.archiveMode, "hub");
+      assert.equal(modelsData.archiveHubUrl, hubA.baseUrl);
+      assert.ok(
+        modelsData.models.some(
+          (m) =>
+            m.harness === "mcode" &&
+            m.model === FAKE_ACP_MODEL &&
+            m.provider === FAKE_ACP_PROVIDER,
+        ),
+      );
+
+      // 3. Cross-terminal destination conflict rejection with zero session or worktree side effects.
+      const conflictEnv = {
+        ...nodeCtx.starEnv,
+        STAR_HUB_URL: hubB.baseUrl,
+        STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
+      };
+      const conflictCli = await runCliSubprocess(
+        clis.star.binPath,
+        [
+          "create",
+          "--harness",
+          "mcode",
+          "--model",
+          FAKE_ACP_MODEL,
+          "--workspace",
+          "worktree",
+          "--cwd",
+          nodeCtx.repoDir,
+          "--json",
+        ],
+        { cwd: nodeCtx.repoDir, env: conflictEnv, redactSecrets: secrets },
+      );
+      assert.equal(conflictCli.exitCode, 1);
+
+      const conflictSdk = sdkModule.createStarClient({
+        cwd: nodeCtx.repoDir,
+        env: conflictEnv,
+      });
+      await assert.rejects(
+        () =>
+          conflictSdk.createSession({
+            harness: "mcode",
+            model: FAKE_ACP_MODEL,
+            workspace: "worktree",
+            cwd: nodeCtx!.repoDir,
+          }),
+        (err) =>
+          sdkModule.isStarClientError(err) &&
+          err.category === "config_conflict" &&
+          err.code === "ARCHIVE_DESTINATION_CONFLICT",
+      );
+      assert.deepStrictEqual(
+        (await sdk.listSessions({ allRepos: true, includeClosed: true })).items,
+        [],
+      );
+      assert.deepStrictEqual(await readdir(nodeCtx.worktreesDir), []);
+
+      // 4. Cross CLI + installed SDK workflow: CLI create & send --detach -> SDK wait & inspect, plus SDK invokeAndWait -> CLI inspect.
+      const createRes = await runCliSubprocess(
+        clis.star.binPath,
+        [
+          "create",
+          "--harness",
+          "mcode",
+          "--model",
+          FAKE_ACP_MODEL,
+          "--effort",
+          "medium",
+          "--workspace",
+          "worktree",
+          "--cwd",
+          nodeCtx.repoDir,
+          "--json",
+        ],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(createRes.exitCode, 0, createRes.stderr);
+      const created = parseCreateOutput(createRes.stdout);
+      assert.equal(created.summaryStatus, "created");
+      assert.equal(created.archiveMode, "hub");
+      const sessionId = created.sessionId;
+      const worktreePath = created.workspace.worktreePath;
+      assert.ok(
+        worktreePath !== undefined,
+        "Expected worktreePath from create",
+      );
+
+      const turn1Prompt = "ACP turn 1 [INLINE_ATTACHMENT]";
+      const send1Res = await runCliSubprocess(
+        clis.star.binPath,
+        ["send", sessionId, "-p", turn1Prompt, "--detach", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(send1Res.exitCode, 0, send1Res.stderr);
+      const send1 = parseSendOutput(send1Res.stdout, "star send turn 1");
+      const turn1Id = send1.turnId;
+
+      const sdkWait1 = await sdk.waitForTurns({ ids: [turn1Id], mode: "all" });
+      assert.equal(sdkWait1.satisfied, true);
+      assert.equal(sdkWait1.turns[0]?.status, "completed");
+
+      const sdkStatus1 = await sdk.getSessionStatus({ sessionId });
+      assert.ok(sdkStatus1.toolCallsCount >= 1);
+      const observedNativeId =
+        sdkStatus1.session.observedTarget?.nativeSessionId;
+      assert.ok(
+        observedNativeId !== undefined &&
+          observedNativeId.startsWith("native-acp-"),
+        `Expected nativeSessionId starting with native-acp-, got ${String(observedNativeId)}`,
+      );
+
+      const sdkTx1 = await sdk.getSessionTranscript({ sessionId });
+      const attIndex1 = sdkTx1.items.find((i) => i.attachment !== undefined);
+      assert.ok(
+        attIndex1?.attachment !== undefined,
+        "Expected inline attachment via SDK",
+      );
+      const msgIndex1 = sdkTx1.items.find(
+        (i) => i.kind === "assistant_message",
+      );
+      assert.ok(msgIndex1 !== undefined);
+      const entry1Detail = await sdk.getTranscriptEntry({
+        entryId: msgIndex1.entryId,
+        sessionId,
+      });
+      assert.ok(entry1Detail.contentText?.includes("Fake ACP response"));
+      const sdkAtt = await sdk.getAttachment({
+        attachmentId: attIndex1.attachment.attachmentId,
+      });
+      assert.equal(
+        Buffer.compare(Buffer.from(sdkAtt.bytes), FAKE_ACP_ATTACHMENT_BYTES),
+        0,
+      );
+      const sdkLedger1 = await sdk.getSessionLedger({ sessionId });
+      assert.ok(sdkLedger1.items.some((item) => item.turnId === turn1Id));
+
+      const sdkToCli = await sdk.invokeAndWait({
+        harness: "mcode",
+        model: FAKE_ACP_MODEL,
+        workspace: "inherit",
+        cwd: inheritWorkDir,
+        prompt: "SDK-to-CLI invoke",
+      });
+      assert.equal(sdkToCli.turn.status, "completed");
+      const sdkLogsCli = await runCliSubprocess(
+        clis.star.binPath,
+        ["logs", sdkToCli.session.sessionId, "--tail", "20", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(sdkLogsCli.exitCode, 0, sdkLogsCli.stderr);
+      const sdkCloseCli = await runCliSubprocess(
+        clis.star.binPath,
+        ["close", sdkToCli.session.sessionId, "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(sdkCloseCli.exitCode, 0, sdkCloseCli.stderr);
+
+      // 5. Safe restart: corrupt config refuses shutdown while old healthy PID survives -> repair -> restart -> resume native context on open session!
+      const configPath = path.join(nodeCtx.stateDir, "config.json");
+      await writeFile(configPath, "{broken-config", "utf8");
+
+      const corruptRestartCli = await runCliSubprocess(
+        clis.star.binPath,
+        ["daemon", "restart", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(corruptRestartCli.exitCode, 1);
+      assert.equal(
+        isPidAlive(daemonPid),
+        true,
+        "Healthy daemon must stay alive when restart rejects corrupt config",
+      );
+      await assert.rejects(
+        () => sdk.restartDaemon(),
+        (err) => sdkModule.isStarClientError(err),
+      );
+      assert.equal(isPidAlive(daemonPid), true);
+
+      const repairSetup = await runCliSubprocess(
+        clis.star.binPath,
+        ["setup", "--hub-url", hubA.baseUrl, "--token-stdin", "--json"],
+        {
+          cwd: nodeCtx.repoDir,
+          env: nodeCtx.starEnv,
+          stdin: `${hubA.ingestToken}\n`,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(repairSetup.exitCode, 0, repairSetup.stderr);
+
+      const restartCli = await runCliSubprocess(
+        clis.star.binPath,
+        ["daemon", "restart", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(restartCli.exitCode, 0, restartCli.stderr);
+      const restartedData = parseCliDataEnvelope(
+        restartCli.stdout,
+        "star daemon restart",
+        (raw) => {
+          const obj = asObjectRecord(raw, "star daemon restart");
+          return {
+            running: obj.running,
+            pid: typeof obj.pid === "number" ? obj.pid : undefined,
+          };
+        },
+      );
+      assert.equal(restartedData.running, true);
+      assert.ok(
+        restartedData.pid !== undefined && restartedData.pid !== daemonPid,
+      );
+      assert.equal(await waitForPidExit(daemonPid, 5_000), true);
+      daemonPid = restartedData.pid;
+
+      const turn2Prompt = "ACP turn 2 [CONTROLLED_GAP]";
+      const send2Res = await runCliSubprocess(
+        clis.star.binPath,
+        ["send", sessionId, "-p", turn2Prompt, "--detach", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(send2Res.exitCode, 0, send2Res.stderr);
+      const send2 = parseSendOutput(send2Res.stdout, "star send turn 2");
+      const turn2Id = send2.turnId;
+
+      const sdkWait2 = await sdk.waitForTurns({ ids: [turn2Id], mode: "all" });
+      assert.equal(sdkWait2.satisfied, true);
+      assert.equal(sdkWait2.turns[0]?.status, "completed");
+      assert.equal(sdkWait2.turns[0]?.hasTranscriptGap, true);
+
+      const statusRes = await runCliSubprocess(
+        clis.star.binPath,
+        ["status", sessionId, "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(statusRes.exitCode, 0, statusRes.stderr);
+      const sessionStatus = parseSessionStatusOutput(
+        statusRes.stdout,
+        "star status after restart",
+      );
+      assert.ok(sessionStatus.toolCallsCount >= 2);
+      assert.ok(sessionStatus.transcriptGapsCount >= 1);
+      assert.equal(
+        sessionStatus.session.observedTarget?.nativeSessionId,
+        observedNativeId,
+      );
+      assert.equal(
+        sessionStatus.latestTurn?.observedTarget?.nativeSessionId,
+        observedNativeId,
+      );
+
+      // Confirm fake ACP session/resume preserved prior turn memory under the new daemon process.
+      const txAfterRestart = await sdk.getSessionTranscript({
+        sessionId,
+      });
+      const turn2AssistantIdx = txAfterRestart.items.find(
+        (i) => i.turnId === turn2Id && i.kind === "assistant_message",
+      );
+      assert.ok(turn2AssistantIdx !== undefined);
+      const turn2AssistantDetail = await sdk.getTranscriptEntry({
+        entryId: turn2AssistantIdx.entryId,
+        sessionId,
+      });
+      assert.ok(
+        turn2AssistantDetail.contentText?.includes(
+          `[resumed:1:${turn1Prompt}]`,
+        ),
+        `Expected resumed native history in Turn 2 response, got: ${String(turn2AssistantDetail.contentText)}`,
+      );
+
+      const logsRes = await runCliSubprocess(
+        clis.star.binPath,
+        ["logs", sessionId, "--tail", "40", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(logsRes.exitCode, 0, logsRes.stderr);
+      const milestones = parseMilestoneLogEvents(logsRes.stdout, "star logs");
+      const milestoneKinds = new Set(milestones.map((item) => item.kind));
+      assert.ok(milestoneKinds.has("turn.accepted"));
+      assert.ok(milestoneKinds.has("tool.started"));
+      assert.ok(milestoneKinds.has("tool.ended"));
+      assert.ok(milestoneKinds.has("transcript.gap_detected"));
+
+      const worktreeLog = await readFile(
+        path.join(worktreePath, "fake-worktree.log"),
+        "utf8",
+      );
+      assert.ok(worktreeLog.includes(turn1Prompt));
+      assert.ok(worktreeLog.includes(turn2Prompt));
+      await assertGitRepoUnmodified(nodeCtx.repoDir, nodeCtx.originHeadSha);
+
+      const closeRes = await runCliSubprocess(
+        clis.star.binPath,
+        ["close", sessionId, "--keep-worktree", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+      const closedData = parseCloseOutput(closeRes.stdout, "star close");
+      assert.equal(closedData.worktreeRetained, true);
+
+      await waitForSessionsArchiveConfirmed({
+        starBinPath: clis.star.binPath,
         cwd: nodeCtx.repoDir,
         env: nodeCtx.starEnv,
-        stdin: `${hubB.ingestToken}\n`,
-        redactSecrets: secrets,
-      },
-    );
-    assert.equal(authOnlyRes.exitCode, 0, authOnlyRes.stderr);
-    const authOnlyData = parseCliDataEnvelope(
-      authOnlyRes.stdout,
-      "star setup --auth-only",
-      (raw) => {
-        const obj = asObjectRecord(raw, "star setup --auth-only");
-        return {
-          appliedToDaemon: obj.appliedToDaemon,
-          archiveMode: obj.archiveMode,
-          archiveHubUrl: obj.archiveHubUrl,
-        };
-      },
-    );
-    assert.equal(authOnlyData.appliedToDaemon, true);
-    assert.equal(authOnlyData.archiveMode, "local_only");
-    assert.equal(authOnlyData.archiveHubUrl, undefined);
-
-    await waitForSessionsArchiveConfirmed({
-      starBinPath: clis.star.binPath,
-      cwd: nodeCtx.repoDir,
-      env: nodeCtx.starEnv,
-      sessionIds: [ephemRecoverySes.session.sessionId],
-      redactSecrets: secrets,
-    });
-
-    const hubASessionsCheck = await runStarHub(
-      hubA,
-      ["sessions", "--node", nodeCtx.nodeId],
-      "hubA sessions isolation",
-      (raw) => hubSessionsResponseSchema.parse(raw),
-    );
-    const hubBSessionsCheck = await runStarHub(
-      hubB,
-      ["sessions", "--node", nodeCtx.nodeId],
-      "hubB sessions verification",
-      (raw) => hubSessionsResponseSchema.parse(raw),
-    );
-    const hubASids = new Set(hubASessionsCheck.items.map((s) => s.sessionId));
-    const hubBSids = new Set(hubBSessionsCheck.items.map((s) => s.sessionId));
-    assert.equal(hubASids.has(sessionId), true);
-    assert.equal(hubASids.has(sesHubB.session.sessionId), false);
-    assert.equal(hubASids.has(localCanary.session.sessionId), false);
-    assert.equal(hubBSids.has(sesHubB.session.sessionId), true);
-    assert.equal(hubBSids.has(ephemRecoverySes.session.sessionId), true);
-    assert.equal(hubBSids.has(localCanary.session.sessionId), false);
-
-    // 8. Artifact-level STAR_MANAGED=1 checks on installed CLI, star-hub CLI, and SDK with zero side effects.
-    const untouchedManagedState = path.join(
-      nodeCtx.rootDir,
-      "never-managed-state",
-    );
-    const untouchedManagedSock = path.join(nodeCtx.rootDir, "nm.sock");
-    const untouchedManagedOut = path.join(
-      nodeCtx.rootDir,
-      "never-managed-export",
-    );
-    const managedStarEnv = {
-      ...nodeCtx.starEnv,
-      STAR_MANAGED: "1",
-      STAR_STATE_DIR: untouchedManagedState,
-      STAR_SOCKET_PATH: untouchedManagedSock,
-    };
-    for (const args of [
-      ["--help"],
-      ["daemon", "status"],
-      ["models"],
-      ["doctor"],
-      ["export", "--session", sessionId, "--out", untouchedManagedOut],
-    ]) {
-      const mRes = await runCliSubprocess(clis.star.binPath, args, {
-        cwd: nodeCtx.repoDir,
-        env: managedStarEnv,
+        sessionIds: [sessionId, sdkToCli.session.sessionId],
         redactSecrets: secrets,
       });
-      assert.equal(mRes.exitCode, 1);
-      assert.equal(mRes.stdout, "");
-      assert.match(mRes.stderr, /MANAGED_RECURSION_FORBIDDEN/u);
-    }
-    assert.throws(
-      () =>
-        sdkModule.createStarClient({
-          cwd: nodeCtx!.repoDir,
-          env: managedStarEnv,
-          stateDir: untouchedManagedState,
-          socketPath: untouchedManagedSock,
-        }),
-      (err) =>
-        sdkModule.isStarClientError(err) &&
-        err.code === "MANAGED_RECURSION_FORBIDDEN",
-    );
-    const managedHubEnv = { ...nodeCtx.starHubEnv, STAR_MANAGED: "1" };
-    for (const args of [
-      ["--help"],
-      ["nodes", "--hub-url", hubA.baseUrl, "--token", hubA.readToken],
-      [
-        "export",
-        "--out",
-        untouchedManagedOut,
-        "--hub-url",
-        hubA.baseUrl,
-        "--token",
-        hubA.readToken,
-      ],
-    ]) {
-      const mhRes = await runCliSubprocess(clis.starHub.binPath, args, {
-        cwd: clis.starHub.installDir,
-        env: managedHubEnv,
-        redactSecrets: secrets,
+
+      // 6. Local-only canary isolation: stays exportable locally and never reaches Hub A or Hub B.
+      const canaryMarker = `CANARY-${randomBytes(6).toString("hex")}`;
+      const localCanary = await sdk.invokeAndWait({
+        harness: "mcode",
+        model: FAKE_ACP_MODEL,
+        workspace: "inherit",
+        cwd: inheritWorkDir,
+        localOnly: true,
+        prompt: `local canary ${canaryMarker}`,
       });
-      assert.equal(mhRes.exitCode, 1);
-      assert.equal(mhRes.stdout, "");
-      assert.match(mhRes.stderr, /MANAGED_RECURSION_FORBIDDEN/u);
-    }
-    assert.equal(existsSync(untouchedManagedState), false);
-    assert.equal(existsSync(untouchedManagedOut), false);
+      assert.equal(localCanary.turn.status, "completed");
+      const localCanaryStatus = await sdk.getSessionStatus({
+        sessionId: localCanary.session.sessionId,
+      });
+      assert.equal(localCanaryStatus.archiveSync?.archiveMode, "local_only");
+      assert.equal(localCanaryStatus.archiveSync?.state, "local_only");
+      await sdk.closeSession({ sessionId: localCanary.session.sessionId });
 
-    // 9. Local vs Hub export parity, safe `star daemon stop`, Hub restart, full read queries, and offline moved check.
-    const localSessionExportDir = path.join(
-      nodeCtx.rootDir,
-      "local-session-export",
-    );
-    const localExportRes = await runCliSubprocess(
-      clis.star.binPath,
-      [
-        "export",
-        "--session",
-        sessionId,
-        "--out",
-        localSessionExportDir,
-        "--json",
-      ],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(localExportRes.exitCode, 0, localExportRes.stderr);
-    const localExportMeta = parseCliDataEnvelope(
-      localExportRes.stdout,
-      "local star export",
-      (raw) => {
-        const obj = asObjectRecord(raw, "local star export");
-        assert.ok(Array.isArray(obj.attachmentPaths));
-        return {
-          recordsCount: obj.recordsCount,
-          gapsCount: obj.gapsCount,
-          inlineAttachmentsDownloaded: obj.inlineAttachmentsDownloaded,
-          attachmentPaths: obj.attachmentPaths.filter(
-            (p): p is string => typeof p === "string",
-          ),
-        };
-      },
-    );
-    assert.equal(localExportMeta.inlineAttachmentsDownloaded, 1);
-
-    const preCleanupCheck = await stopStarDaemonCleanly({
-      starBinPath: clis.star.binPath,
-      cwd: nodeCtx.repoDir,
-      env: nodeCtx.starEnv,
-      ...(daemonPid !== undefined ? { knownPid: daemonPid } : {}),
-      expectedRetainedWorktrees: [
-        {
-          worktreePath,
-          expectedFiles: [
-            {
-              relativePath: "fake-worktree.log",
-              requiredSubstrings: [turn1Prompt, turn2Prompt],
-            },
-          ],
-        },
-      ],
-      redactSecrets: secrets,
-    });
-    assert.equal(preCleanupCheck.gcOk, true);
-    assert.ok(preCleanupCheck.retainedWorktreePaths.includes(worktreePath));
-    assert.equal(
-      preCleanupCheck.removedWorktreePaths.includes(worktreePath),
-      false,
-    );
-    assert.equal(preCleanupCheck.keptWorktreesVerifiedOnDisk, true);
-    assert.equal(preCleanupCheck.evictedPidsDead, true);
-    assert.equal(preCleanupCheck.managedProcessesAfterGc, 0);
-    assert.ok(daemonPid !== undefined && !isPidAlive(daemonPid));
-
-    const stopResult = await hubA.stopGracefully(15);
-    assert.equal(stopResult.status, "exited");
-    assert.equal(
-      stopResult.exitCode,
-      0,
-      `Expected clean SIGTERM exit 0 from Hub container, got ${String(stopResult.exitCode)}`,
-    );
-    assert.equal(stopResult.oomKilled, false);
-    await hubA.restart();
-
-    const nodesResp = await runStarHub(
-      hubA,
-      ["nodes", "--node", nodeCtx.nodeId],
-      "nodes",
-      (raw) => hubNodesResponseSchema.parse(raw),
-    );
-    assert.equal(nodesResp.items.length, 1);
-    assert.equal(nodesResp.items[0]?.nodeId, nodeCtx.nodeId);
-    assert.ok(nodesResp.items[0].quotaSnapshots.length >= 1);
-    assert.ok(nodesResp.items[0].transcriptGapsCount >= 1);
-
-    const nodeDetailResp = await runStarHub(
-      hubA,
-      ["node", nodeCtx.nodeId],
-      "node detail",
-      (raw) => hubNodeDetailResponseSchema.parse(raw),
-    );
-    assert.equal(nodeDetailResp.nodeId, nodeCtx.nodeId);
-    assert.ok(nodeDetailResp.sessionsCount >= 2);
-    assert.ok(
-      nodeDetailResp.harnesses.some(
-        (h) =>
-          h.harness === "mcode" &&
-          h.status === "ready" &&
-          h.version === FAKE_ACP_HARNESS_VERSION,
-      ),
-    );
-
-    const modelsResp = await runStarHub(
-      hubA,
-      ["models", "--node", nodeCtx.nodeId, "--harness", "mcode"],
-      "models",
-      (raw) => hubModelsResponseSchema.parse(raw),
-    );
-    assert.ok(
-      modelsResp.items.some(
-        (item) =>
-          item.harness === "mcode" &&
-          item.model === FAKE_ACP_MODEL &&
-          item.provider === FAKE_ACP_PROVIDER,
-      ),
-    );
-
-    const sessionsResp = await runStarHub(
-      hubA,
-      ["sessions", "--node", nodeCtx.nodeId],
-      "sessions",
-      (raw) => hubSessionsResponseSchema.parse(raw),
-    );
-    assert.ok(sessionsResp.items.some((item) => item.sessionId === sessionId));
-
-    const sessionDetail = await runStarHub(
-      hubA,
-      ["session", sessionId, "--limit", "500"],
-      "session detail",
-      (raw) => hubSessionDetailResponseSchema.parse(raw),
-    );
-    assert.equal(sessionDetail.turns.length, 2);
-    assert.ok(sessionDetail.toolCalls.length >= 2);
-    assert.ok(sessionDetail.transcriptGapsCount >= 1);
-    assert.ok(sessionDetail.usageLedger.length >= 2);
-
-    const turn1Detail = await runStarHub(
-      hubA,
-      ["turn", turn1Id],
-      "turn 1 detail",
-      (raw) => hubTurnDetailResponseSchema.parse(raw),
-    );
-    assert.equal(turn1Detail.turn.turnId, turn1Id);
-    const turn2Detail = await runStarHub(
-      hubA,
-      ["turn", turn2Id],
-      "turn 2 detail",
-      (raw) => hubTurnDetailResponseSchema.parse(raw),
-    );
-    assert.equal(turn2Detail.turn.turnId, turn2Id);
-    assert.equal(turn2Detail.turn.hasTranscriptGap, true);
-
-    const assistantIndex = sessionDetail.transcriptEntries.find(
-      (entry) => entry.kind === "assistant_message",
-    );
-    const gapIndex = sessionDetail.transcriptEntries.find(
-      (entry) => entry.kind === "gap",
-    );
-    const attachmentIndex = sessionDetail.transcriptEntries.find(
-      (entry) => entry.kind === "attachment",
-    );
-    assert.ok(assistantIndex !== undefined);
-    assert.ok(gapIndex !== undefined);
-    assert.ok(attachmentIndex?.attachment !== undefined);
-
-    const assistantEntry = await runStarHub(
-      hubA,
-      ["entry", assistantIndex.entryId],
-      "assistant entry",
-      (raw) => transcriptRecordSchema.parse(raw),
-    );
-    assert.ok(assistantEntry.contentText?.includes("Fake ACP response"));
-
-    const gapEntry = await runStarHub(
-      hubA,
-      ["entry", gapIndex.entryId],
-      "gap entry",
-      (raw) => transcriptRecordSchema.parse(raw),
-    );
-    assert.equal(gapEntry.completeness, "missing_gap");
-
-    const downloadedAttPath = path.join(nodeCtx.rootDir, "dl-attachment.bin");
-    const attResult = await runCliSubprocess(
-      clis.starHub.binPath,
-      [
-        "attachment",
-        attachmentIndex.attachment.attachmentId,
-        "--out",
-        downloadedAttPath,
-        "--hub-url",
-        hubA.baseUrl,
-        "--token",
-        hubA.readToken,
-        "--json",
-      ],
-      {
-        cwd: clis.starHub.installDir,
-        env: nodeCtx.starHubEnv,
-        redactSecrets: secrets,
-      },
-    );
-    assert.equal(attResult.exitCode, 0, attResult.stderr || attResult.stdout);
-    const dlMeta = parseAttachmentDownloadOutput(
-      attResult.stdout,
-      "star-hub attachment",
-    );
-    const dlBytes = await readFile(downloadedAttPath);
-    const expectedSha = createHash("sha256")
-      .update(FAKE_ACP_ATTACHMENT_BYTES)
-      .digest("hex");
-    assert.equal(dlMeta.sha256, expectedSha);
-    assert.equal(Buffer.compare(dlBytes, FAKE_ACP_ATTACHMENT_BYTES), 0);
-
-    const diagnosticsResp = await runStarHub(
-      hubA,
-      ["diagnostics"],
-      "diagnostics",
-      (raw) => hubDiagnosticsSchema.parse(raw),
-    );
-    assert.ok(diagnosticsResp.storage.sessionsCount >= 2);
-    assert.ok(diagnosticsResp.storage.turnsCount >= 3);
-    assert.ok(diagnosticsResp.storage.transcriptGapsCount >= 1);
-    assert.ok(
-      diagnosticsResp.nodes.some((item) => item.nodeId === nodeCtx!.nodeId),
-    );
-
-    const exportDir = path.join(nodeCtx.rootDir, "export-initial");
-    const movedExportDir = path.join(nodeCtx.rootDir, "export-relocated");
-    const exportRes = await runCliSubprocess(
-      clis.starHub.binPath,
-      [
-        "export",
-        "--out",
-        exportDir,
-        "--node",
-        nodeCtx.nodeId,
-        "--session",
-        sessionId,
-        "--hub-url",
-        hubA.baseUrl,
-        "--token",
-        hubA.readToken,
-        "--json",
-      ],
-      {
-        cwd: clis.starHub.installDir,
-        env: nodeCtx.starHubEnv,
-        redactSecrets: secrets,
-      },
-    );
-    assert.equal(exportRes.exitCode, 0, exportRes.stderr || exportRes.stdout);
-    const exportSummary = parseExportSummaryOutput(
-      exportRes.stdout,
-      "star-hub export",
-    );
-    assert.equal(exportSummary.recordsCount, localExportMeta.recordsCount);
-    assert.equal(exportSummary.gapsCount, localExportMeta.gapsCount);
-    assert.equal(exportSummary.inlineAttachmentsDownloaded, 1);
-
-    const verifiedExport = await moveAndVerifyOfflineExport({
-      exportDir,
-      movedExportDir,
-      expectedSessionIds: [sessionId],
-      expectedAttachmentContents: new Map([
-        [FAKE_ACP_ATTACHMENT_NAME, FAKE_ACP_ATTACHMENT_BYTES],
-      ]),
-    });
-    assert.ok(verifiedExport.gapRecordsCount >= 1);
-    assert.equal(verifiedExport.verifiedAttachments.length, 1);
-    assert.ok(
-      verifiedExport.records.some(
-        (record) =>
-          record.kind === "assistant_message" &&
-          record.contentText?.includes("Fake ACP response"),
-      ),
-    );
-
-    const localExportAttBytes = await readFile(
-      path.join(localSessionExportDir, localExportMeta.attachmentPaths[0]!),
-    );
-    assert.equal(
-      Buffer.compare(localExportAttBytes, FAKE_ACP_ATTACHMENT_BYTES),
-      0,
-    );
-  } catch (error) {
-    if (hubA !== undefined && !failureCaptured) {
-      failureCaptured = true;
-      const diagnostics = await hubA
-        .captureDiagnostics(
-          error instanceof Error ? error.message : String(error),
-        )
-        .catch(() => "");
-      if (diagnostics.length > 0) {
-        process.stderr.write(`${diagnostics}\n`);
-      }
-    }
-    throw error;
-  } finally {
-    if (daemonPid !== undefined && isPidAlive(daemonPid)) {
-      try {
-        process.kill(daemonPid, "SIGKILL");
-      } catch {
-        // Ignore already-exited daemon process.
-      }
-    }
-    await nodeCtx?.cleanup().catch(() => undefined);
-    if (fakeBinDir !== undefined) {
-      await rm(fakeBinDir, { recursive: true, force: true }).catch(
-        () => undefined,
+      const localCanaryExportDir = path.join(
+        nodeCtx.rootDir,
+        "local-canary-export",
       );
+      const localCanaryExport = await runCliSubprocess(
+        clis.star.binPath,
+        [
+          "export",
+          "--session",
+          localCanary.session.sessionId,
+          "--out",
+          localCanaryExportDir,
+          "--json",
+        ],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(localCanaryExport.exitCode, 0, localCanaryExport.stderr);
+      const canaryJsonl = await readFile(
+        path.join(localCanaryExportDir, "transcript.jsonl"),
+        "utf8",
+      );
+      assert.ok(canaryJsonl.includes(canaryMarker));
+
+      // 7. Hub switch (Hub A -> Hub B -> --no-hub) + paused Hub backlog recovery via --auth-only.
+      const switchHubB = await runCliSubprocess(
+        clis.star.binPath,
+        ["setup", "--hub-url", hubB.baseUrl, "--token-stdin", "--json"],
+        {
+          cwd: nodeCtx.repoDir,
+          env: nodeCtx.starEnv,
+          stdin: `${hubB.ingestToken}\n`,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(switchHubB.exitCode, 0, switchHubB.stderr);
+
+      const sesHubB = await sdk.invokeAndWait({
+        harness: "mcode",
+        model: FAKE_ACP_MODEL,
+        workspace: "inherit",
+        cwd: inheritWorkDir,
+        prompt: "Hub B primary destination turn",
+      });
+      await sdk.closeSession({ sessionId: sesHubB.session.sessionId });
+      await waitForSessionsArchiveConfirmed({
+        starBinPath: clis.star.binPath,
+        cwd: nodeCtx.repoDir,
+        env: nodeCtx.starEnv,
+        sessionIds: [sesHubB.session.sessionId],
+        redactSecrets: secrets,
+      });
+
+      const noHubRes = await runCliSubprocess(
+        clis.star.binPath,
+        ["setup", "--no-hub", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(noHubRes.exitCode, 0, noHubRes.stderr);
+
+      // Restart while --no-hub so unreferenced Hub B credentials are pruned cleanly before simulating paused ephemeral backlog recovery.
+      const pruneRestart = await runCliSubprocess(
+        clis.star.binPath,
+        ["daemon", "restart", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(pruneRestart.exitCode, 0, pruneRestart.stderr);
+      const prunedPid = parseCliDataEnvelope(
+        pruneRestart.stdout,
+        "prune restart",
+        (raw) => {
+          const obj = asObjectRecord(raw, "prune restart");
+          return typeof obj.pid === "number" ? obj.pid : undefined;
+        },
+      );
+      assert.ok(prunedPid !== undefined);
+      daemonPid = prunedPid;
+
+      const pauseHubB = await hubB.stopGracefully(15);
+      assert.equal(pauseHubB.exitCode, 0);
+
+      const stopBeforeEphem = await runCliSubprocess(
+        clis.star.binPath,
+        ["daemon", "stop", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(stopBeforeEphem.exitCode, 0, stopBeforeEphem.stderr);
+      assert.equal(await waitForPidExit(daemonPid, 10_000), true);
+
+      const ephemHubBEnv = {
+        ...nodeCtx.starEnv,
+        STAR_NODE_NAME: nodeCtx.nodeId,
+        STAR_HUB_URL: hubB.baseUrl,
+        STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
+      };
+      const ephemClient = sdkModule.createStarClient({
+        cwd: nodeCtx.repoDir,
+        env: ephemHubBEnv,
+      });
+      const ephemRecoverySes = await ephemClient.invokeAndWait({
+        harness: "mcode",
+        model: FAKE_ACP_MODEL,
+        workspace: "inherit",
+        cwd: inheritWorkDir,
+        prompt: "Hub B ephemeral recovery catch-up turn",
+      });
+      await ephemClient.closeSession({
+        sessionId: ephemRecoverySes.session.sessionId,
+      });
+
+      const stopAfterEphem = await runCliSubprocess(
+        clis.star.binPath,
+        ["daemon", "stop", "--json"],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(stopAfterEphem.exitCode, 0, stopAfterEphem.stderr);
+
+      const missingTokStart = await sdk.startDaemon();
+      assert.equal(missingTokStart.running, true);
+      daemonPid = missingTokStart.pid;
+
+      const pausedDoc = parseDoctorOutput(
+        (
+          await runCliSubprocess(clis.star.binPath, ["doctor", "--json"], {
+            cwd: nodeCtx.repoDir,
+            env: nodeCtx.starEnv,
+            redactSecrets: secrets,
+          })
+        ).stdout,
+      );
+      assert.ok(
+        pausedDoc.diagnostics?.outbox.hubs?.some(
+          (h) => h.hubUrl === hubB!.baseUrl && h.authState === "missing_token",
+        ),
+        `Expected missing_token state for Hub B outbox backlog: ${JSON.stringify(pausedDoc.diagnostics?.outbox)}`,
+      );
+
+      await hubB.restart();
+      const authOnlyRes = await runCliSubprocess(
+        clis.star.binPath,
+        [
+          "setup",
+          "--hub-url",
+          hubB.baseUrl,
+          "--token-stdin",
+          "--auth-only",
+          "--json",
+        ],
+        {
+          cwd: nodeCtx.repoDir,
+          env: nodeCtx.starEnv,
+          stdin: `${hubB.ingestToken}\n`,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(authOnlyRes.exitCode, 0, authOnlyRes.stderr);
+      const authOnlyData = parseCliDataEnvelope(
+        authOnlyRes.stdout,
+        "star setup --auth-only",
+        (raw) => {
+          const obj = asObjectRecord(raw, "star setup --auth-only");
+          return {
+            appliedToDaemon: obj.appliedToDaemon,
+            archiveMode: obj.archiveMode,
+            archiveHubUrl: obj.archiveHubUrl,
+          };
+        },
+      );
+      assert.equal(authOnlyData.appliedToDaemon, true);
+      assert.equal(authOnlyData.archiveMode, "local_only");
+      assert.equal(authOnlyData.archiveHubUrl, undefined);
+
+      await waitForSessionsArchiveConfirmed({
+        starBinPath: clis.star.binPath,
+        cwd: nodeCtx.repoDir,
+        env: nodeCtx.starEnv,
+        sessionIds: [ephemRecoverySes.session.sessionId],
+        redactSecrets: secrets,
+      });
+
+      const hubASessionsCheck = await runStarHub(
+        hubA,
+        ["sessions", "--node", nodeCtx.nodeId],
+        "hubA sessions isolation",
+        (raw) => hubSessionsResponseSchema.parse(raw),
+      );
+      const hubBSessionsCheck = await runStarHub(
+        hubB,
+        ["sessions", "--node", nodeCtx.nodeId],
+        "hubB sessions verification",
+        (raw) => hubSessionsResponseSchema.parse(raw),
+      );
+      const hubASids = new Set(hubASessionsCheck.items.map((s) => s.sessionId));
+      const hubBSids = new Set(hubBSessionsCheck.items.map((s) => s.sessionId));
+      assert.equal(hubASids.has(sessionId), true);
+      assert.equal(hubASids.has(sesHubB.session.sessionId), false);
+      assert.equal(hubASids.has(localCanary.session.sessionId), false);
+      assert.equal(hubBSids.has(sesHubB.session.sessionId), true);
+      assert.equal(hubBSids.has(ephemRecoverySes.session.sessionId), true);
+      assert.equal(hubBSids.has(localCanary.session.sessionId), false);
+
+      // 8. Artifact-level STAR_MANAGED=1 checks on installed CLI, star-hub CLI, and SDK with zero side effects.
+      const untouchedManagedState = path.join(
+        nodeCtx.rootDir,
+        "never-managed-state",
+      );
+      const untouchedManagedSock = path.join(nodeCtx.rootDir, "nm.sock");
+      const untouchedManagedOut = path.join(
+        nodeCtx.rootDir,
+        "never-managed-export",
+      );
+      const managedStarEnv = {
+        ...nodeCtx.starEnv,
+        STAR_MANAGED: "1",
+        STAR_STATE_DIR: untouchedManagedState,
+        STAR_SOCKET_PATH: untouchedManagedSock,
+      };
+      for (const args of [
+        ["--help"],
+        ["daemon", "status"],
+        ["models"],
+        ["doctor"],
+        ["export", "--session", sessionId, "--out", untouchedManagedOut],
+      ]) {
+        const mRes = await runCliSubprocess(clis.star.binPath, args, {
+          cwd: nodeCtx.repoDir,
+          env: managedStarEnv,
+          redactSecrets: secrets,
+        });
+        assert.equal(mRes.exitCode, 1);
+        assert.equal(mRes.stdout, "");
+        assert.match(mRes.stderr, /MANAGED_RECURSION_FORBIDDEN/u);
+      }
+      assert.throws(
+        () =>
+          sdkModule.createStarClient({
+            cwd: nodeCtx!.repoDir,
+            env: managedStarEnv,
+            stateDir: untouchedManagedState,
+            socketPath: untouchedManagedSock,
+          }),
+        (err) =>
+          sdkModule.isStarClientError(err) &&
+          err.code === "MANAGED_RECURSION_FORBIDDEN",
+      );
+      const managedHubEnv = { ...nodeCtx.starHubEnv, STAR_MANAGED: "1" };
+      for (const args of [
+        ["--help"],
+        ["nodes", "--hub-url", hubA.baseUrl, "--token", hubA.readToken],
+        [
+          "export",
+          "--out",
+          untouchedManagedOut,
+          "--hub-url",
+          hubA.baseUrl,
+          "--token",
+          hubA.readToken,
+        ],
+      ]) {
+        const mhRes = await runCliSubprocess(clis.starHub.binPath, args, {
+          cwd: clis.starHub.installDir,
+          env: managedHubEnv,
+          redactSecrets: secrets,
+        });
+        assert.equal(mhRes.exitCode, 1);
+        assert.equal(mhRes.stdout, "");
+        assert.match(mhRes.stderr, /MANAGED_RECURSION_FORBIDDEN/u);
+      }
+      assert.equal(existsSync(untouchedManagedState), false);
+      assert.equal(existsSync(untouchedManagedOut), false);
+
+      // 9. Local vs Hub export parity, safe `star daemon stop`, Hub restart, full read queries, and offline moved check.
+      const localSessionExportDir = path.join(
+        nodeCtx.rootDir,
+        "local-session-export",
+      );
+      const localExportRes = await runCliSubprocess(
+        clis.star.binPath,
+        [
+          "export",
+          "--session",
+          sessionId,
+          "--out",
+          localSessionExportDir,
+          "--json",
+        ],
+        { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(localExportRes.exitCode, 0, localExportRes.stderr);
+      const localExportMeta = parseCliDataEnvelope(
+        localExportRes.stdout,
+        "local star export",
+        (raw) => {
+          const obj = asObjectRecord(raw, "local star export");
+          assert.ok(Array.isArray(obj.attachmentPaths));
+          return {
+            recordsCount: obj.recordsCount,
+            gapsCount: obj.gapsCount,
+            inlineAttachmentsDownloaded: obj.inlineAttachmentsDownloaded,
+            attachmentPaths: obj.attachmentPaths.filter(
+              (p): p is string => typeof p === "string",
+            ),
+          };
+        },
+      );
+      assert.equal(localExportMeta.inlineAttachmentsDownloaded, 1);
+
+      const preCleanupCheck = await stopStarDaemonCleanly({
+        starBinPath: clis.star.binPath,
+        cwd: nodeCtx.repoDir,
+        env: nodeCtx.starEnv,
+        ...(daemonPid !== undefined ? { knownPid: daemonPid } : {}),
+        expectedRetainedWorktrees: [
+          {
+            worktreePath,
+            expectedFiles: [
+              {
+                relativePath: "fake-worktree.log",
+                requiredSubstrings: [turn1Prompt, turn2Prompt],
+              },
+            ],
+          },
+        ],
+        redactSecrets: secrets,
+      });
+      assert.equal(preCleanupCheck.gcOk, true);
+      assert.ok(preCleanupCheck.retainedWorktreePaths.includes(worktreePath));
+      assert.equal(
+        preCleanupCheck.removedWorktreePaths.includes(worktreePath),
+        false,
+      );
+      assert.equal(preCleanupCheck.keptWorktreesVerifiedOnDisk, true);
+      assert.equal(preCleanupCheck.evictedPidsDead, true);
+      assert.equal(preCleanupCheck.managedProcessesAfterGc, 0);
+      assert.ok(daemonPid !== undefined && !isPidAlive(daemonPid));
+
+      const stopResult = await hubA.stopGracefully(15);
+      assert.equal(stopResult.status, "exited");
+      assert.equal(
+        stopResult.exitCode,
+        0,
+        `Expected clean SIGTERM exit 0 from Hub container, got ${String(stopResult.exitCode)}`,
+      );
+      assert.equal(stopResult.oomKilled, false);
+      await hubA.restart();
+
+      const nodesResp = await runStarHub(
+        hubA,
+        ["nodes", "--node", nodeCtx.nodeId],
+        "nodes",
+        (raw) => hubNodesResponseSchema.parse(raw),
+      );
+      assert.equal(nodesResp.items.length, 1);
+      assert.equal(nodesResp.items[0]?.nodeId, nodeCtx.nodeId);
+      assert.ok(nodesResp.items[0].quotaSnapshots.length >= 1);
+      assert.ok(nodesResp.items[0].transcriptGapsCount >= 1);
+
+      const nodeDetailResp = await runStarHub(
+        hubA,
+        ["node", nodeCtx.nodeId],
+        "node detail",
+        (raw) => hubNodeDetailResponseSchema.parse(raw),
+      );
+      assert.equal(nodeDetailResp.nodeId, nodeCtx.nodeId);
+      assert.ok(nodeDetailResp.sessionsCount >= 2);
+      assert.ok(
+        nodeDetailResp.harnesses.some(
+          (h) =>
+            h.harness === "mcode" &&
+            h.status === "ready" &&
+            h.version === FAKE_ACP_HARNESS_VERSION,
+        ),
+      );
+
+      const modelsResp = await runStarHub(
+        hubA,
+        ["models", "--node", nodeCtx.nodeId, "--harness", "mcode"],
+        "models",
+        (raw) => hubModelsResponseSchema.parse(raw),
+      );
+      assert.ok(
+        modelsResp.items.some(
+          (item) =>
+            item.harness === "mcode" &&
+            item.model === FAKE_ACP_MODEL &&
+            item.provider === FAKE_ACP_PROVIDER,
+        ),
+      );
+
+      const sessionsResp = await runStarHub(
+        hubA,
+        ["sessions", "--node", nodeCtx.nodeId],
+        "sessions",
+        (raw) => hubSessionsResponseSchema.parse(raw),
+      );
+      assert.ok(
+        sessionsResp.items.some((item) => item.sessionId === sessionId),
+      );
+
+      const sessionDetail = await runStarHub(
+        hubA,
+        ["session", sessionId, "--limit", "500"],
+        "session detail",
+        (raw) => hubSessionDetailResponseSchema.parse(raw),
+      );
+      assert.equal(sessionDetail.turns.length, 2);
+      assert.ok(sessionDetail.toolCalls.length >= 2);
+      assert.ok(sessionDetail.transcriptGapsCount >= 1);
+      assert.ok(sessionDetail.usageLedger.length >= 2);
+
+      const turn1Detail = await runStarHub(
+        hubA,
+        ["turn", turn1Id],
+        "turn 1 detail",
+        (raw) => hubTurnDetailResponseSchema.parse(raw),
+      );
+      assert.equal(turn1Detail.turn.turnId, turn1Id);
+      const turn2Detail = await runStarHub(
+        hubA,
+        ["turn", turn2Id],
+        "turn 2 detail",
+        (raw) => hubTurnDetailResponseSchema.parse(raw),
+      );
+      assert.equal(turn2Detail.turn.turnId, turn2Id);
+      assert.equal(turn2Detail.turn.hasTranscriptGap, true);
+
+      const assistantIndex = sessionDetail.transcriptEntries.find(
+        (entry) => entry.kind === "assistant_message",
+      );
+      const gapIndex = sessionDetail.transcriptEntries.find(
+        (entry) => entry.kind === "gap",
+      );
+      const attachmentIndex = sessionDetail.transcriptEntries.find(
+        (entry) => entry.kind === "attachment",
+      );
+      assert.ok(assistantIndex !== undefined);
+      assert.ok(gapIndex !== undefined);
+      assert.ok(attachmentIndex?.attachment !== undefined);
+
+      const assistantEntry = await runStarHub(
+        hubA,
+        ["entry", assistantIndex.entryId],
+        "assistant entry",
+        (raw) => transcriptRecordSchema.parse(raw),
+      );
+      assert.ok(assistantEntry.contentText?.includes("Fake ACP response"));
+
+      const gapEntry = await runStarHub(
+        hubA,
+        ["entry", gapIndex.entryId],
+        "gap entry",
+        (raw) => transcriptRecordSchema.parse(raw),
+      );
+      assert.equal(gapEntry.completeness, "missing_gap");
+
+      const downloadedAttPath = path.join(nodeCtx.rootDir, "dl-attachment.bin");
+      const attResult = await runCliSubprocess(
+        clis.starHub.binPath,
+        [
+          "attachment",
+          attachmentIndex.attachment.attachmentId,
+          "--out",
+          downloadedAttPath,
+          "--hub-url",
+          hubA.baseUrl,
+          "--token",
+          hubA.readToken,
+          "--json",
+        ],
+        {
+          cwd: clis.starHub.installDir,
+          env: nodeCtx.starHubEnv,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(attResult.exitCode, 0, attResult.stderr || attResult.stdout);
+      const dlMeta = parseAttachmentDownloadOutput(
+        attResult.stdout,
+        "star-hub attachment",
+      );
+      const dlBytes = await readFile(downloadedAttPath);
+      const expectedSha = createHash("sha256")
+        .update(FAKE_ACP_ATTACHMENT_BYTES)
+        .digest("hex");
+      assert.equal(dlMeta.sha256, expectedSha);
+      assert.equal(Buffer.compare(dlBytes, FAKE_ACP_ATTACHMENT_BYTES), 0);
+
+      const diagnosticsResp = await runStarHub(
+        hubA,
+        ["diagnostics"],
+        "diagnostics",
+        (raw) => hubDiagnosticsSchema.parse(raw),
+      );
+      assert.ok(diagnosticsResp.storage.sessionsCount >= 2);
+      assert.ok(diagnosticsResp.storage.turnsCount >= 3);
+      assert.ok(diagnosticsResp.storage.transcriptGapsCount >= 1);
+      assert.ok(
+        diagnosticsResp.nodes.some((item) => item.nodeId === nodeCtx!.nodeId),
+      );
+
+      const exportDir = path.join(nodeCtx.rootDir, "export-initial");
+      const movedExportDir = path.join(nodeCtx.rootDir, "export-relocated");
+      const exportRes = await runCliSubprocess(
+        clis.starHub.binPath,
+        [
+          "export",
+          "--out",
+          exportDir,
+          "--node",
+          nodeCtx.nodeId,
+          "--session",
+          sessionId,
+          "--hub-url",
+          hubA.baseUrl,
+          "--token",
+          hubA.readToken,
+          "--json",
+        ],
+        {
+          cwd: clis.starHub.installDir,
+          env: nodeCtx.starHubEnv,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(exportRes.exitCode, 0, exportRes.stderr || exportRes.stdout);
+      const exportSummary = parseExportSummaryOutput(
+        exportRes.stdout,
+        "star-hub export",
+      );
+      assert.equal(exportSummary.recordsCount, localExportMeta.recordsCount);
+      assert.equal(exportSummary.gapsCount, localExportMeta.gapsCount);
+      assert.equal(exportSummary.inlineAttachmentsDownloaded, 1);
+
+      const verifiedExport = await moveAndVerifyOfflineExport({
+        exportDir,
+        movedExportDir,
+        expectedSessionIds: [sessionId],
+        expectedAttachmentContents: new Map([
+          [FAKE_ACP_ATTACHMENT_NAME, FAKE_ACP_ATTACHMENT_BYTES],
+        ]),
+      });
+      assert.ok(verifiedExport.gapRecordsCount >= 1);
+      assert.equal(verifiedExport.verifiedAttachments.length, 1);
+      assert.ok(
+        verifiedExport.records.some(
+          (record) =>
+            record.kind === "assistant_message" &&
+            record.contentText?.includes("Fake ACP response"),
+        ),
+      );
+
+      const localExportAttBytes = await readFile(
+        path.join(localSessionExportDir, localExportMeta.attachmentPaths[0]!),
+      );
+      assert.equal(
+        Buffer.compare(localExportAttBytes, FAKE_ACP_ATTACHMENT_BYTES),
+        0,
+      );
+    } catch (error) {
+      if (hubA !== undefined && !failureCaptured) {
+        failureCaptured = true;
+        const diagnostics = await hubA
+          .captureDiagnostics(
+            error instanceof Error ? error.message : String(error),
+          )
+          .catch(() => "");
+        if (diagnostics.length > 0) {
+          process.stderr.write(`${diagnostics}\n`);
+        }
+      }
+      throw error;
+    } finally {
+      if (daemonPid !== undefined && isPidAlive(daemonPid)) {
+        try {
+          process.kill(daemonPid, "SIGKILL");
+        } catch {
+          // Ignore already-exited daemon process.
+        }
+      }
+      await nodeCtx?.cleanup().catch(() => undefined);
+      if (fakeBinDir !== undefined) {
+        await rm(fakeBinDir, { recursive: true, force: true }).catch(
+          () => undefined,
+        );
+      }
+      await hubB?.cleanup().catch(() => undefined);
+      await hubA?.cleanup().catch(() => undefined);
+      await clis?.cleanup().catch(() => undefined);
     }
-    await hubB?.cleanup().catch(() => undefined);
-    await hubA?.cleanup().catch(() => undefined);
-    await clis?.cleanup().catch(() => undefined);
-  }
+  });
 });
