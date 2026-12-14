@@ -40,7 +40,10 @@ import {
 import type { z } from "zod";
 
 import {
+  createAbortedFailure,
+  formatHubErrorDetail,
   formatHubValidationIssues,
+  isAbortError,
   mapHubRequestException,
   readHubHttpFailure,
   resolveHubConnection,
@@ -388,17 +391,10 @@ async function withHubRequest<T>(
   }
 }
 
-function formatErrorDetail(error: unknown): string {
-  return error instanceof Error
-    ? error.cause instanceof Error
-      ? `${error.message} (${error.cause.message})`
-      : error.message
-    : String(error);
-}
-
 async function parseHubJsonResponse<Schema extends z.ZodType>(options: {
   readonly response: {
     readonly status: number;
+    readonly body?: { cancel(): Promise<unknown> } | null;
     text(): Promise<string>;
     json(): Promise<unknown>;
   };
@@ -408,7 +404,7 @@ async function parseHubJsonResponse<Schema extends z.ZodType>(options: {
 }): Promise<HubQueryResult<z.output<Schema>>> {
   const { response, baseUrl, signal, schema } = options;
   if (response.status !== 200) {
-    return readHubHttpFailure(response, baseUrl);
+    return readHubHttpFailure(response, baseUrl, signal);
   }
   let rawText: string;
   try {
@@ -424,7 +420,7 @@ async function parseHubJsonResponse<Schema extends z.ZodType>(options: {
       kind: "failure",
       code: "INVALID_RESPONSE",
       statusCode: 200,
-      message: `Hub at '${baseUrl}' returned invalid JSON in HTTP 200 response: ${formatErrorDetail(error)}`,
+      message: `Hub at '${baseUrl}' returned invalid JSON in HTTP 200 response: ${formatHubErrorDetail(error)}`,
     };
   }
   const validated = schema.safeParse(parsedJson);
@@ -490,7 +486,18 @@ async function streamAttachmentToTempFile(options: {
   if (response.status !== 200) {
     return {
       ok: false,
-      failure: await readHubHttpFailure(response, options.baseUrl),
+      failure: await readHubHttpFailure(
+        response,
+        options.baseUrl,
+        options.signal,
+      ),
+    };
+  }
+  if (options.signal?.aborted) {
+    await response.body?.cancel().catch(() => {});
+    return {
+      ok: false,
+      failure: createAbortedFailure(options.baseUrl),
     };
   }
   if (response.body === null) {
@@ -508,6 +515,7 @@ async function streamAttachmentToTempFile(options: {
   let declaredContentLength: number | undefined;
   if (contentLengthRaw !== undefined && contentLengthRaw.length > 0) {
     if (!/^\d+$/u.test(contentLengthRaw)) {
+      await response.body.cancel().catch(() => {});
       return {
         ok: false,
         failure: {
@@ -522,6 +530,7 @@ async function streamAttachmentToTempFile(options: {
       options.expectedByteLength !== undefined &&
       declaredContentLength !== options.expectedByteLength
     ) {
+      await response.body.cancel().catch(() => {});
       return {
         ok: false,
         failure: {
@@ -544,6 +553,7 @@ async function streamAttachmentToTempFile(options: {
     normalizedExpectedSha !== undefined &&
     headerSha256 !== normalizedExpectedSha
   ) {
+    await response.body.cancel().catch(() => {});
     return {
       ok: false,
       failure: {
@@ -569,13 +579,20 @@ async function streamAttachmentToTempFile(options: {
       failure: {
         kind: "failure",
         code: writeErrorCode,
-        message: `Failed to open '${options.tempPath}' for attachment '${options.attachmentId}': ${formatErrorDetail(error)}`,
+        message: `Failed to open '${options.tempPath}' for attachment '${options.attachmentId}': ${formatHubErrorDetail(error)}`,
       },
     };
   }
 
   try {
     while (true) {
+      if (options.signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        return {
+          ok: false,
+          failure: createAbortedFailure(options.baseUrl),
+        };
+      }
       let chunk: Awaited<ReturnType<typeof reader.read>>;
       try {
         chunk = await reader.read();
@@ -583,11 +600,14 @@ async function streamAttachmentToTempFile(options: {
         await reader.cancel().catch(() => {});
         return {
           ok: false,
-          failure: {
-            kind: "failure",
-            code: options.signal?.aborted ? "ABORTED" : "EXPORT_FAILED",
-            message: `Attachment '${options.attachmentId}' stream interrupted: ${formatErrorDetail(error)}`,
-          },
+          failure:
+            options.signal?.aborted || isAbortError(error)
+              ? createAbortedFailure(options.baseUrl)
+              : {
+                  kind: "failure",
+                  code: "EXPORT_FAILED",
+                  message: `Attachment '${options.attachmentId}' stream interrupted: ${formatHubErrorDetail(error)}`,
+                },
         };
       }
       if (chunk.done) {
@@ -604,7 +624,7 @@ async function streamAttachmentToTempFile(options: {
             failure: {
               kind: "failure",
               code: writeErrorCode,
-              message: `Failed to write attachment '${options.attachmentId}' to '${options.tempPath}': ${formatErrorDetail(error)}`,
+              message: `Failed to write attachment '${options.attachmentId}' to '${options.tempPath}': ${formatHubErrorDetail(error)}`,
             },
           };
         }
@@ -613,6 +633,13 @@ async function streamAttachmentToTempFile(options: {
     }
   } finally {
     await handle.close().catch(() => {});
+  }
+
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      failure: createAbortedFailure(options.baseUrl),
+    };
   }
 
   const actualSha256 = hash.digest("hex");
@@ -960,7 +987,7 @@ export async function executeAttachmentCommand(
     return {
       kind: "failure",
       code: "WRITE_FAILED",
-      message: `Cannot inspect attachment destination '${outPath}': ${formatErrorDetail(error)}`,
+      message: `Cannot inspect attachment destination '${outPath}': ${formatHubErrorDetail(error)}`,
     };
   }
 
@@ -979,6 +1006,11 @@ export async function executeAttachmentCommand(
     return streamed.failure;
   }
 
+  if (deps.signal?.aborted) {
+    cleanupTempFiles([tempPath]);
+    return createAbortedFailure(conn.baseUrl);
+  }
+
   try {
     renameSync(tempPath, outPath);
     return {
@@ -995,7 +1027,7 @@ export async function executeAttachmentCommand(
     return {
       kind: "failure",
       code: "WRITE_FAILED",
-      message: `Failed to write attachment '${input.attachmentId}' to '${outPath}': ${formatErrorDetail(error)}`,
+      message: `Failed to write attachment '${input.attachmentId}' to '${outPath}': ${formatHubErrorDetail(error)}`,
     };
   }
 }
@@ -1095,7 +1127,11 @@ export async function executeExportCommand(
   }
 
   if (exportResponse.status !== 200) {
-    return readHubHttpFailure(exportResponse, conn.baseUrl);
+    return readHubHttpFailure(exportResponse, conn.baseUrl, deps.signal);
+  }
+  if (deps.signal?.aborted) {
+    await exportResponse.body?.cancel().catch(() => {});
+    return createAbortedFailure(conn.baseUrl);
   }
   const mediaType = exportResponse.headers
     .get("content-type")
@@ -1103,18 +1139,20 @@ export async function executeExportCommand(
     ?.trim()
     .toLowerCase();
   if (
-    mediaType !== undefined &&
-    mediaType.length > 0 &&
     mediaType !== "application/x-ndjson" &&
     mediaType !== "application/ndjson" &&
     mediaType !== "application/jsonl"
   ) {
     await exportResponse.body?.cancel().catch(() => {});
+    const contentTypeDetail =
+      mediaType !== undefined && mediaType.length > 0
+        ? `unexpected Content-Type '${mediaType}'`
+        : "missing Content-Type";
     return {
       kind: "failure",
       code: "INVALID_RESPONSE",
       statusCode: 200,
-      message: `Hub at '${conn.baseUrl}' returned unexpected Content-Type '${mediaType}' for NDJSON export.`,
+      message: `Hub at '${conn.baseUrl}' returned ${contentTypeDetail} for NDJSON export.`,
     };
   }
   if (exportResponse.body === null) {
@@ -1264,8 +1302,14 @@ export async function executeExportCommand(
     };
 
     while (true) {
+      if (deps.signal?.aborted) {
+        throw new DOMException("Export aborted by signal.", "AbortError");
+      }
       const { value, done } = await reader.read();
       if (done) {
+        if (deps.signal?.aborted) {
+          throw new DOMException("Export aborted by signal.", "AbortError");
+        }
         pendingLine += decoder.decode(new Uint8Array(0), { stream: false });
         break;
       }
@@ -1313,6 +1357,14 @@ export async function executeExportCommand(
       stagedAttachments.push({
         relativeExportPath: att.relativeExportPath,
       });
+    }
+
+    if (deps.signal?.aborted) {
+      return {
+        kind: "failure",
+        code: "ABORTED",
+        message: "Export aborted by signal.",
+      };
     }
 
     // Re-verify destination symlinks right before atomic commit.
@@ -1399,23 +1451,17 @@ export async function executeExportCommand(
     if (createdParents.length > 0 && lstatSafe(outDir) === undefined) {
       cleanupEmptyCreatedDirs(createdParents);
     }
-    if (deps.signal?.aborted) {
+    if (deps.signal?.aborted || isAbortError(error)) {
       return {
         kind: "failure",
         code: "ABORTED",
         message: "Export aborted by signal.",
       };
     }
-    const detail =
-      error instanceof Error
-        ? error.cause instanceof Error
-          ? `${error.message} (${error.cause.message})`
-          : error.message
-        : String(error);
     return {
       kind: "failure",
       code: "EXPORT_FAILED",
-      message: `Export failed: ${detail}`,
+      message: `Export failed: ${formatHubErrorDetail(error)}`,
     };
   } finally {
     await jsonlHandle?.close().catch(() => {});

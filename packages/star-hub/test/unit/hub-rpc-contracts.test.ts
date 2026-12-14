@@ -581,4 +581,57 @@ void describe("star-hub RPC contract and connection helpers", () => {
     assert.equal(nonJson502.code, "HTTP_ERROR");
     assert.equal(nonJson502.statusCode, 502);
   });
+
+  void it("returns structured ABORTED failure from readHubHttpFailure without rethrowing on AbortError or signal abort reasons", async () => {
+    const directAbortError = await readHubHttpFailure(
+      {
+        status: 400,
+        json: () =>
+          Promise.reject(
+            new DOMException("The operation was aborted.", "AbortError"),
+          ),
+      },
+      "http://127.0.0.1:4999",
+    );
+    assert.equal(directAbortError.kind, "failure");
+    assert.equal(directAbortError.code, "ABORTED");
+
+    for (const trigger of [
+      (c: AbortController) => c.abort(),
+      (c: AbortController) => c.abort("SIGINT"),
+      (c: AbortController) => c.abort(new Error("custom-abort")),
+    ]) {
+      const controller = new AbortController();
+      const failure = await readHubHttpFailure(
+        {
+          status: 400,
+          json: () => {
+            trigger(controller);
+            return Promise.reject(controller.signal.reason);
+          },
+        },
+        "http://127.0.0.1:4999",
+        controller.signal,
+      );
+      assert.equal(failure.kind, "failure");
+      assert.equal(failure.code, "ABORTED");
+    }
+
+    const preAborted = new AbortController();
+    preAborted.abort("SIGTERM");
+    let jsonCalled = false;
+    const preAbortedFailure = await readHubHttpFailure(
+      {
+        status: 500,
+        json: () => {
+          jsonCalled = true;
+          return Promise.resolve({});
+        },
+      },
+      "http://127.0.0.1:4999",
+      preAborted.signal,
+    );
+    assert.equal(preAbortedFailure.code, "ABORTED");
+    assert.equal(jsonCalled, false);
+  });
 });

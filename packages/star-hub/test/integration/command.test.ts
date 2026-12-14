@@ -109,6 +109,32 @@ function extractHarnessLines(textOut: string): string[] {
   return textOut.split("\n").filter((line) => line.startsWith("  Harness "));
 }
 
+async function assertAbortedCliRun(options: {
+  readonly label: string;
+  readonly args: readonly string[];
+  readonly signal: AbortSignal;
+  readonly absentPath?: string;
+}): Promise<void> {
+  const run = testRuntime({
+    args: options.args,
+    signal: options.signal,
+  });
+  const exitCode = await runCli(run.runtime);
+  assert.equal(
+    exitCode,
+    1,
+    `Expected exit code 1 (not 70) for ${options.label}; stderr=${run.stderr()}`,
+  );
+  assert.equal(run.stdout(), "");
+  const fail = parseStructuredFailure(run.stderr());
+  assert.equal(fail.variant, "requestFailed");
+  assert.equal(fail.data.code, "ABORTED");
+  assert.ok(fail.data.message.length > 0);
+  if (options.absentPath !== undefined) {
+    assert.equal(existsSync(options.absentPath), false);
+  }
+}
+
 void describe("S1 star-hub CLI contract, queries, auth, error handling, and streaming export", () => {
   void it(
     "exposes --help, --version, and native v6 --schema discovery without network access",
@@ -2427,8 +2453,11 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
         readToken: "backup-read-token",
       });
 
-      let mockMode: "html_empty_200" | "json_200" | "bad_gateway_502" =
-        "html_empty_200";
+      let mockMode:
+        | "html_empty_200"
+        | "json_200"
+        | "missing_content_type_200"
+        | "bad_gateway_502" = "html_empty_200";
       const badProxy = http.createServer((_req, res) => {
         if (mockMode === "html_empty_200") {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -2438,6 +2467,11 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
         if (mockMode === "json_200") {
           res.writeHead(200, { "content-type": "application/json" });
           res.end('{"error":"soft-200"}');
+          return;
+        }
+        if (mockMode === "missing_content_type_200") {
+          res.writeHead(200);
+          res.end("");
           return;
         }
         res.writeHead(502, { "content-type": "text/html; charset=utf-8" });
@@ -2581,8 +2615,12 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
         assert.equal(body.totalCount, 0);
       }
 
-      // 4. Invalid HTTP 200 non-NDJSON bodies (including empty text/html or soft-200 JSON) must fail as INVALID_RESPONSE, never empty export.
-      for (const mode of ["html_empty_200", "json_200"] as const) {
+      // 4. Invalid HTTP 200 non-NDJSON or missing Content-Type bodies must fail as INVALID_RESPONSE, never empty export.
+      for (const mode of [
+        "html_empty_200",
+        "json_200",
+        "missing_content_type_200",
+      ] as const) {
         mockMode = mode;
         const badExportOut = path.join(workDir, `bad-export-${mode}`);
         const badExport = testRuntime({
@@ -2619,6 +2657,294 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
         assert.equal(fail.data.code, "HTTP_ERROR");
         assert.equal(fail.data.statusCode, 502);
       }
+    },
+  );
+
+  void it(
+    "returns exit code 1 and structured v3 ABORTED failure across pre-request, chunked non-200 body reading, and 200 streaming aborts on export, attachment, and queries",
+    { timeout: 30_000 },
+    async (t) => {
+      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-abort-400-"));
+      let pendingAbort: (() => void) | undefined;
+      let serverBehavior:
+        | "non_200"
+        | "export_att_non_200"
+        | "stream_200_pause" = "non_200";
+
+      const validExportRecord: HubExportRecord = {
+        entryId: "ent_abort_att",
+        sessionId: "ses_abort_att",
+        sequence: 1,
+        turnId: "trn_abort_att",
+        observedAt: "2026-12-13T10:00:00.000Z",
+        source: "harness",
+        kind: "attachment",
+        role: "standalone",
+        byteLength: 12,
+        completeness: "complete",
+        nodeId: "node-abort",
+        sessionLifecycle: "open",
+        sessionSummaryStatus: "idle",
+        executionTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: "/repo",
+          effectiveCwd: "/repo",
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        attachment: {
+          attachmentId: "att_abort_400",
+          delivery: "inline_bytes",
+          byteLength: 12,
+          sha256: sha256Hex("hello-world!"),
+          relativeExportPath: "attachments/att_abort_400-data.bin",
+        },
+      };
+
+      const schedulePendingAbort = () => {
+        const trigger = pendingAbort;
+        if (trigger !== undefined) {
+          setTimeout(trigger, 40);
+        }
+      };
+
+      const server = http.createServer((req, res) => {
+        const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        if (
+          serverBehavior === "stream_200_pause" &&
+          reqPath === "/api/v1/export/jsonl"
+        ) {
+          res.writeHead(200, {
+            "content-type": "application/x-ndjson",
+            "transfer-encoding": "chunked",
+          });
+          res.write(
+            `${JSON.stringify(validExportRecord)}\n`,
+            schedulePendingAbort,
+          );
+          return;
+        }
+        if (
+          serverBehavior === "stream_200_pause" &&
+          reqPath === "/api/v1/attachments/att_abort_400"
+        ) {
+          res.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "content-length": "12",
+          });
+          res.write("hello", schedulePendingAbort);
+          return;
+        }
+        if (
+          serverBehavior === "export_att_non_200" &&
+          reqPath === "/api/v1/export/jsonl"
+        ) {
+          res.writeHead(200, { "content-type": "application/x-ndjson" });
+          res.end(`${JSON.stringify(validExportRecord)}\n`);
+          return;
+        }
+        if (
+          reqPath === "/api/v1/export/jsonl" ||
+          reqPath === "/api/v1/attachments/att_abort_400" ||
+          reqPath === "/api/v1/nodes"
+        ) {
+          res.writeHead(400, {
+            "content-type": "application/json",
+            "transfer-encoding": "chunked",
+          });
+          // Hold the error body open mid-JSON so await response.json() is blocked when abort triggers.
+          res.write(
+            '{"code":"BAD_REQUEST","message":"partial',
+            schedulePendingAbort,
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const addr = server.address();
+      if (addr === null || typeof addr === "string") {
+        throw new Error("Expected TCP address");
+      }
+      const baseUrl = `http://127.0.0.1:${String(addr.port)}`;
+
+      t.after(async () => {
+        try {
+          await new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          });
+        } finally {
+          rmSync(workDir, { recursive: true, force: true });
+        }
+      });
+
+      const abortReasons: readonly {
+        readonly label: string;
+        readonly trigger: (controller: AbortController) => void;
+      }[] = [
+        { label: "default-abort", trigger: (c) => c.abort() },
+        { label: "sigint-reason", trigger: (c) => c.abort("SIGINT") },
+        {
+          label: "custom-error-reason",
+          trigger: (c) => c.abort(new Error("user-cancelled")),
+        },
+      ];
+
+      for (const reasonCase of abortReasons) {
+        const scenarios: readonly {
+          readonly name: string;
+          readonly behavior: "non_200" | "export_att_non_200";
+          readonly makeArgs: (targetPath: string) => readonly string[];
+          readonly targetPath: string;
+        }[] = [
+          {
+            name: "export-400",
+            behavior: "non_200",
+            targetPath: path.join(workDir, `export-400-${reasonCase.label}`),
+            makeArgs: (targetPath) => [
+              "export",
+              "--out",
+              targetPath,
+              "--hub-url",
+              baseUrl,
+              "--token",
+              TEST_READ_TOKEN,
+              "--json",
+            ],
+          },
+          {
+            name: "attachment-400",
+            behavior: "non_200",
+            targetPath: path.join(workDir, `att-400-${reasonCase.label}.bin`),
+            makeArgs: (targetPath) => [
+              "attachment",
+              "att_abort_400",
+              "--out",
+              targetPath,
+              "--hub-url",
+              baseUrl,
+              "--token",
+              TEST_READ_TOKEN,
+              "--json",
+            ],
+          },
+          {
+            name: "export-attachment-400",
+            behavior: "export_att_non_200",
+            targetPath: path.join(
+              workDir,
+              `export-att-400-${reasonCase.label}`,
+            ),
+            makeArgs: (targetPath) => [
+              "export",
+              "--out",
+              targetPath,
+              "--hub-url",
+              baseUrl,
+              "--token",
+              TEST_READ_TOKEN,
+              "--json",
+            ],
+          },
+        ];
+
+        for (const scenario of scenarios) {
+          serverBehavior = scenario.behavior;
+          const controller = new AbortController();
+          pendingAbort = () => reasonCase.trigger(controller);
+          await assertAbortedCliRun({
+            label: `${scenario.name}:${reasonCase.label}`,
+            args: scenario.makeArgs(scenario.targetPath),
+            signal: controller.signal,
+            absentPath: scenario.targetPath,
+          });
+          pendingAbort = undefined;
+        }
+      }
+
+      // Query non-200 body abort with custom reason must also report ABORTED (not BAD_REQUEST).
+      serverBehavior = "non_200";
+      const queryController = new AbortController();
+      pendingAbort = () => queryController.abort("SIGINT");
+      await assertAbortedCliRun({
+        label: "nodes-400:sigint-reason",
+        args: [
+          "nodes",
+          "--hub-url",
+          baseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+          "--json",
+        ],
+        signal: queryController.signal,
+      });
+      pendingAbort = undefined;
+
+      // 200 streaming aborts and pre-request aborts must also exit 1 with structured ABORTED.
+      serverBehavior = "stream_200_pause";
+      for (const streamCase of [
+        {
+          name: "export-200-stream",
+          targetPath: path.join(workDir, "export-200-stream"),
+          makeArgs: (targetPath: string) => [
+            "export",
+            "--out",
+            targetPath,
+            "--hub-url",
+            baseUrl,
+            "--token",
+            TEST_READ_TOKEN,
+            "--json",
+          ],
+        },
+        {
+          name: "attachment-200-stream",
+          targetPath: path.join(workDir, "att-200-stream.bin"),
+          makeArgs: (targetPath: string) => [
+            "attachment",
+            "att_abort_400",
+            "--out",
+            targetPath,
+            "--hub-url",
+            baseUrl,
+            "--token",
+            TEST_READ_TOKEN,
+            "--json",
+          ],
+        },
+      ]) {
+        const streamController = new AbortController();
+        pendingAbort = () => streamController.abort("SIGINT");
+        await assertAbortedCliRun({
+          label: streamCase.name,
+          args: streamCase.makeArgs(streamCase.targetPath),
+          signal: streamController.signal,
+          absentPath: streamCase.targetPath,
+        });
+        pendingAbort = undefined;
+
+        const preAborted = new AbortController();
+        preAborted.abort("SIGINT");
+        await assertAbortedCliRun({
+          label: `${streamCase.name}-pre-aborted`,
+          args: streamCase.makeArgs(`${streamCase.targetPath}-pre`),
+          signal: preAborted.signal,
+          absentPath: `${streamCase.targetPath}-pre`,
+        });
+      }
+
+      const residuals = readdirSync(workDir).filter(
+        (name) => name.includes(".tmp-") || name.includes(".star-hub-export-"),
+      );
+      assert.deepStrictEqual(residuals, []);
     },
   );
 });

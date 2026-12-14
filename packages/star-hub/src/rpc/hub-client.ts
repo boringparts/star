@@ -132,32 +132,53 @@ export function resolveHubConnection(options: {
   };
 }
 
+/** Returns true when an error value represents an abort exception (e.g. DOMException AbortError). */
+export function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof Error && error.name === "AbortError") ||
+    (typeof error === "object" &&
+      error !== null &&
+      "name" in error &&
+      error.name === "AbortError")
+  );
+}
+
+/** Formats an unknown thrown value into a safe human-readable error detail string. */
+export function formatHubErrorDetail(error: unknown): string {
+  if (error instanceof Error) {
+    return error.cause instanceof Error
+      ? `${error.message} (${error.cause.message})`
+      : error.message;
+  }
+  try {
+    return String(error);
+  } catch {
+    return "Unknown error";
+  }
+}
+
+/** Builds a structured `ABORTED` failure for cancelled Hub requests or response reads. */
+export function createAbortedFailure(baseUrl: string): HubConnectionFailure {
+  return {
+    kind: "failure",
+    code: "ABORTED",
+    message: `Request to Hub '${baseUrl}' was aborted.`,
+  };
+}
+
 /** Formats network / abort errors caught around `hc<HubApi>` calls into structured failures. */
 export function mapHubRequestException(
   error: unknown,
   baseUrl: string,
   signal?: AbortSignal,
 ): HubConnectionFailure {
-  if (
-    signal?.aborted ||
-    (error instanceof Error && error.name === "AbortError")
-  ) {
-    return {
-      kind: "failure",
-      code: "ABORTED",
-      message: `Request to Hub '${baseUrl}' was aborted.`,
-    };
+  if (signal?.aborted || isAbortError(error)) {
+    return createAbortedFailure(baseUrl);
   }
-  const causeMessage =
-    error instanceof Error
-      ? error.cause instanceof Error
-        ? `${error.message} (${error.cause.message})`
-        : error.message
-      : String(error);
   return {
     kind: "failure",
     code: "HUB_UNREACHABLE",
-    message: `Unable to reach Hub at '${baseUrl}': ${causeMessage}`,
+    message: `Unable to reach Hub at '${baseUrl}': ${formatHubErrorDetail(error)}`,
   };
 }
 
@@ -179,14 +200,27 @@ export function formatHubValidationIssues(
 
 /** Parses non-200 HTTP responses from Hub read endpoints into consistent CLI failures. */
 export async function readHubHttpFailure(
-  response: { readonly status: number; json(): Promise<unknown> },
+  response: {
+    readonly status: number;
+    readonly body?: { cancel(): Promise<unknown> } | null;
+    json(): Promise<unknown>;
+  },
   baseUrl: string,
+  signal?: AbortSignal,
 ): Promise<HubConnectionFailure> {
+  if (signal?.aborted) {
+    await response.body?.cancel().catch(() => {});
+    return createAbortedFailure(baseUrl);
+  }
+
   let serverMessage: string | undefined;
   let serverCode: string | undefined;
 
   try {
     const raw: unknown = await response.json();
+    if (signal?.aborted) {
+      return createAbortedFailure(baseUrl);
+    }
     // Match validation errors before the broader Hub error shape so field-level `issues` are preserved.
     const valErr = validationErrorBodySchema.safeParse(raw);
     if (valErr.success) {
@@ -207,8 +241,8 @@ export async function readHubHttpFailure(
       }
     }
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
-      throw error;
+    if (signal?.aborted || isAbortError(error)) {
+      return createAbortedFailure(baseUrl);
     }
     // Response may not contain a JSON body.
   }
