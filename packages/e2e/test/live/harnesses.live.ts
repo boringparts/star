@@ -49,7 +49,9 @@ import {
   type PreCleanupCheckResult,
 } from "../support/cli-runner.ts";
 import {
+  buildHubCandidateImage,
   startIsolatedHubCompose,
+  type BuiltHubCandidateImage,
   type RunningHub,
 } from "../support/hub-compose.ts";
 import { moveAndVerifyOfflineExport } from "../support/verify-export.ts";
@@ -543,6 +545,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
   );
 
   let clis: InstalledClis | undefined;
+  let candidateImage: BuiltHubCandidateImage | undefined;
   let hub: RunningHub | undefined;
   let nodeCtx: IsolatedNodeContext | undefined;
   let daemonPid: number | undefined;
@@ -567,7 +570,8 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
   try {
     clis = await installCliPackages("star-live-clis-");
-    hub = await startIsolatedHubCompose({ mode: "live" });
+    candidateImage = await buildHubCandidateImage();
+    hub = await startIsolatedHubCompose({ mode: "live", candidateImage });
     nodeCtx = await createIsolatedNodeContext({ mode: "live", hub });
     secrets = collectLiveRedactionSecrets(hub);
 
@@ -1498,8 +1502,8 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
       generatedAt: new Date().toISOString(),
       overallStatus,
       artifacts: {
-        hubImageTag: hub?.imageTag ?? null,
-        hubImageId: hub?.hubImageId ?? null,
+        hubImageTag: hub?.imageTag ?? candidateImage?.imageTag ?? null,
+        hubImageId: hub?.hubImageId ?? candidateImage?.hubImageId ?? null,
         starTarball:
           clis !== undefined
             ? {
@@ -1565,6 +1569,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
     }
     await nodeCtx?.cleanup().catch(() => undefined);
     await hub?.cleanup().catch(() => undefined);
+    await candidateImage?.cleanup().catch(() => undefined);
     await clis?.cleanup().catch(() => undefined);
   }
 });
