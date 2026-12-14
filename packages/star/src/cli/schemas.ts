@@ -23,6 +23,7 @@ import {
   turnIdSchema,
   turnSchema,
   turnStatusSchema,
+  turnUnknownReasonSchema,
   urlSafeIdSchema,
   workspaceModeSchema,
   workspaceSchema,
@@ -135,6 +136,7 @@ export const waitOutputSchema = z.object({
   mode: z.enum(["all", "any"]),
   turns: z.array(turnSchema),
   unknownTurnIds: z.array(turnIdSchema),
+  unknownReasons: z.record(turnIdSchema, z.string()).optional(),
   pendingTurnIds: z.array(turnIdSchema),
 });
 
@@ -156,6 +158,8 @@ export const sessionStatusOutputSchema = z.object({
   kind: z.literal("session"),
   session: agentSessionSchema,
   latestTurn: turnSchema.optional(),
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCallsCount: z.number().int().nonnegative(),
   transcriptGapsCount: z.number().int().nonnegative(),
   archiveSync: archiveSyncStatusSchema.optional(),
@@ -165,6 +169,8 @@ export const turnStatusOutputSchema = z.object({
   kind: z.literal("turn"),
   session: agentSessionSchema,
   turn: turnSchema,
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCallsCount: z.number().int().nonnegative(),
   archiveSync: archiveSyncStatusSchema.optional(),
 });

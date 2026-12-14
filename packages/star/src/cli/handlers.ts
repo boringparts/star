@@ -13,6 +13,7 @@ import {
   type QuotaResponse,
   type RawCatalog,
   type Turn,
+  type TurnUnknownReason,
   type WaitResponse,
 } from "@star/protocol";
 import { z } from "zod";
@@ -459,6 +460,8 @@ export type StatusCommandResult =
       readonly kind: "session";
       readonly session: AgentSession;
       readonly latestTurn?: Turn;
+      readonly unknownReason?: TurnUnknownReason;
+      readonly unknownDetail?: string;
       readonly toolCallsCount: number;
       readonly transcriptGapsCount: number;
       readonly archiveSync?: ArchiveSyncSummary;
@@ -467,6 +470,8 @@ export type StatusCommandResult =
       readonly kind: "turn";
       readonly session: AgentSession;
       readonly turn: Turn;
+      readonly unknownReason?: TurnUnknownReason;
+      readonly unknownDetail?: string;
       readonly toolCallsCount: number;
       readonly archiveSync?: ArchiveSyncSummary;
     }
@@ -488,6 +493,12 @@ export async function executeStatusCommand(
         kind: "turn",
         session: detail.session,
         turn: detail.turn,
+        ...(detail.unknownReason !== undefined
+          ? { unknownReason: detail.unknownReason }
+          : {}),
+        ...(detail.unknownDetail !== undefined
+          ? { unknownDetail: detail.unknownDetail }
+          : {}),
         toolCallsCount: detail.toolCalls.length,
         ...(detail.archiveSync !== undefined
           ? { archiveSync: detail.archiveSync }
@@ -508,6 +519,12 @@ export async function executeStatusCommand(
       ...(detail.latestTurn !== undefined
         ? { latestTurn: detail.latestTurn }
         : {}),
+      ...(detail.unknownReason !== undefined
+        ? { unknownReason: detail.unknownReason }
+        : {}),
+      ...(detail.unknownDetail !== undefined
+        ? { unknownDetail: detail.unknownDetail }
+        : {}),
       toolCallsCount: detail.toolCalls.length,
       transcriptGapsCount: detail.transcriptGapsCount,
       ...(detail.archiveSync !== undefined
@@ -525,6 +542,12 @@ export async function executeStatusCommand(
       kind: "turn",
       session: detail.session,
       turn: detail.turn,
+      ...(detail.unknownReason !== undefined
+        ? { unknownReason: detail.unknownReason }
+        : {}),
+      ...(detail.unknownDetail !== undefined
+        ? { unknownDetail: detail.unknownDetail }
+        : {}),
       toolCallsCount: detail.toolCalls.length,
       ...(detail.archiveSync !== undefined
         ? { archiveSync: detail.archiveSync }

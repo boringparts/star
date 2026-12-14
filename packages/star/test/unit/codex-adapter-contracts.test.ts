@@ -804,4 +804,247 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
       }
     });
   });
+
+  void it("recovers completed, interrupted, and failed turn outcomes via thread/read without turning inProgress or missing threads into stopped", async () => {
+    await withPackageTempDir("codex-recover-outcome-", async (dir) => {
+      const binDir = path.join(dir, "bin");
+      const codexHome = path.join(dir, "codex-home");
+      const stateFile = path.join(dir, "threads.json");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(codexHome, { recursive: true });
+
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          thr_inprogress: {
+            id: "thr_inprogress",
+            cliVersion: "0.177.0",
+            cwd: dir,
+            modelProvider: "mock",
+            turns: [
+              {
+                id: "trn_ip",
+                status: "inProgress",
+                items: [
+                  {
+                    id: "u1",
+                    type: "userMessage",
+                    content: [{ type: "text", text: "still running" }],
+                  },
+                ],
+              },
+            ],
+          },
+          thr_completed: {
+            id: "thr_completed",
+            cliVersion: "0.177.0",
+            cwd: dir,
+            modelProvider: "mock",
+            turns: [
+              {
+                id: "trn_done",
+                status: "completed",
+                items: [
+                  {
+                    id: "u1",
+                    type: "userMessage",
+                    content: [{ type: "text", text: "finish after crash" }],
+                  },
+                  {
+                    id: "a1",
+                    type: "agentMessage",
+                    phase: "commentary",
+                    text: "Checking...",
+                  },
+                  {
+                    id: "a2",
+                    type: "agentMessage",
+                    phase: "final_answer",
+                    text: "Recovered final answer",
+                  },
+                ],
+              },
+            ],
+          },
+          thr_interrupted: {
+            id: "thr_interrupted",
+            cliVersion: "0.177.0",
+            cwd: dir,
+            modelProvider: "mock",
+            turns: [
+              {
+                id: "trn_int",
+                status: "interrupted",
+                items: [
+                  {
+                    id: "u1",
+                    type: "userMessage",
+                    content: [{ type: "text", text: "cancel me" }],
+                  },
+                ],
+              },
+            ],
+          },
+          thr_failed: {
+            id: "thr_failed",
+            cliVersion: "0.177.0",
+            cwd: dir,
+            modelProvider: "mock",
+            turns: [
+              {
+                id: "trn_fail",
+                status: "failed",
+                error: {
+                  message: "Upstream rate limit hit",
+                  codexErrorInfo: "usageLimitExceeded",
+                },
+                items: [
+                  {
+                    id: "u1",
+                    type: "userMessage",
+                    content: [{ type: "text", text: "fail me" }],
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+        "utf8",
+      );
+
+      writeMockCodexBinary(
+        binDir,
+        `
+import { readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const statePath = ${JSON.stringify(stateFile)};
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function rpcError(id, code, message) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\\n");
+}
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome: process.env.CODEX_HOME });
+    return;
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/read") {
+    const threads = JSON.parse(readFileSync(statePath, "utf8"));
+    const thread = threads[msg.params.threadId];
+    if (!thread) {
+      rpcError(msg.id, -32600, "thread not found");
+      return;
+    }
+    reply(msg.id, { thread });
+    return;
+  }
+});
+`,
+      );
+
+      const sanitized = buildIsolatedPathWithoutHarnesses(
+        process.env.PATH,
+        new Set(["codex"]),
+        dir,
+      );
+      const daemonEnv = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: dir,
+        CODEX_HOME: codexHome,
+        PATH: [binDir, ...(sanitized ? [sanitized] : [])].join(path.delimiter),
+      });
+
+      const pool = new StdioWorkerPool();
+      const adapter = new CodexAdapter({ daemonEnv, pool });
+      try {
+        assert.equal(typeof adapter.recoverTurnOutcome, "function");
+        const inProgress = await adapter.recoverTurnOutcome({
+          sessionId: "ses_1",
+          turnId: "trn_1",
+          turnSeq: 1,
+          nativeSessionId: "thr_inprogress",
+          nativeTurnId: "trn_ip",
+          promptText: "still running",
+          cwd: dir,
+        });
+        assert.equal(inProgress, undefined);
+
+        const missingThread = await adapter.recoverTurnOutcome({
+          sessionId: "ses_2",
+          turnId: "trn_2",
+          turnSeq: 1,
+          nativeSessionId: "thr_nonexistent",
+          promptText: "missing",
+          cwd: dir,
+        });
+        assert.equal(missingThread, undefined);
+
+        const completed = await adapter.recoverTurnOutcome({
+          sessionId: "ses_3",
+          turnId: "trn_3",
+          turnSeq: 1,
+          nativeSessionId: "thr_completed",
+          nativeTurnId: "trn_done",
+          promptText: "finish after crash",
+          cwd: dir,
+        });
+        assert.equal(completed?.status, "completed");
+        assert.equal(completed?.resultText, "Recovered final answer");
+        assert.equal(completed?.nativeContextRecoverable, true);
+
+        // Without nativeTurnId, matches by turnSeq + promptText, and rejects mismatched promptText!
+        const matchedBySeq = await adapter.recoverTurnOutcome({
+          sessionId: "ses_3",
+          turnId: "trn_3",
+          turnSeq: 1,
+          nativeSessionId: "thr_completed",
+          promptText: "finish after crash",
+          cwd: dir,
+        });
+        assert.equal(matchedBySeq?.status, "completed");
+        assert.equal(matchedBySeq?.resultText, "Recovered final answer");
+
+        const mismatchedPrompt = await adapter.recoverTurnOutcome({
+          sessionId: "ses_3",
+          turnId: "trn_3",
+          turnSeq: 1,
+          nativeSessionId: "thr_completed",
+          promptText: "different prompt",
+          cwd: dir,
+        });
+        assert.equal(mismatchedPrompt, undefined);
+
+        const interrupted = await adapter.recoverTurnOutcome({
+          sessionId: "ses_4",
+          turnId: "trn_4",
+          turnSeq: 1,
+          nativeSessionId: "thr_interrupted",
+          nativeTurnId: "trn_int",
+          promptText: "cancel me",
+          cwd: dir,
+        });
+        assert.equal(interrupted?.status, "interrupted");
+        assert.equal(interrupted?.error?.code, "interrupted");
+
+        const failed = await adapter.recoverTurnOutcome({
+          sessionId: "ses_5",
+          turnId: "trn_5",
+          turnSeq: 1,
+          nativeSessionId: "thr_failed",
+          nativeTurnId: "trn_fail",
+          promptText: "fail me",
+          cwd: dir,
+        });
+        assert.equal(failed?.status, "failed");
+        assert.equal(failed?.error?.code, "rate_limited");
+      } finally {
+        await pool.shutdownAll();
+      }
+    });
+  });
 });

@@ -67,13 +67,59 @@ import {
 } from "@star/protocol";
 import { z } from "zod";
 
+import {
+  inspectWorkerProcessExecution,
+  isWorkerProcessOrGroupAlive,
+  readLinuxProcessStartTicks,
+} from "./process-liveness.ts";
+
+export { inspectWorkerProcessExecution, isWorkerProcessOrGroupAlive };
+export type {
+  WorkerLivenessAssessment,
+  WorkerProcessEvidence,
+} from "./process-liveness.ts";
+
 export type StarStorageOptions = {
   readonly dbPath: string;
   readonly stateDir: string;
   readonly nodeId: string;
+  readonly daemonInstanceId?: string;
   readonly minFreeDiskBytes?: number;
   readonly getAvailableDiskBytes?: () => number;
   readonly onOutboxEnqueued?: () => void;
+};
+
+export type TurnDispatchState = "dispatching" | "confirmed" | "uncertain";
+
+export type TurnUnknownReason =
+  | "daemon_restarted"
+  | "dispatch_ack_timeout"
+  | "adapter_stream_disconnected";
+
+export type TurnOwnershipInfo = {
+  readonly turnId: string;
+  readonly sessionId: string;
+  readonly turnSeq: number;
+  readonly status: TurnStatus;
+  readonly requestedHarness: string;
+  readonly promptText?: string;
+  readonly ownerDaemonInstanceId?: string;
+  readonly dispatchState: TurnDispatchState;
+  readonly unknownReason?: TurnUnknownReason;
+  readonly unknownDetail?: string;
+  readonly workerPid?: number;
+  readonly workerPgid?: number;
+  readonly workerStartTicks?: number;
+  readonly workerStartedAt?: string;
+  readonly nativeSessionId?: string;
+  readonly nativeTurnId?: string;
+};
+
+export type ReverifyTurnResult = {
+  readonly turn: Turn;
+  readonly session: AgentSession;
+  readonly changed: boolean;
+  readonly milestone?: MilestoneEvent;
 };
 
 export type AcceptInvokeInput = {
@@ -458,34 +504,24 @@ function parseArchiveMode(raw: string): ArchiveMode {
   return raw === "hub" ? "hub" : "local_only";
 }
 
-function isSignalTargetAlive(target: number): boolean {
-  try {
-    process.kill(target, 0);
-    return true;
-  } catch (error) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error
-        ? (error as { readonly code?: unknown }).code
-        : undefined;
-    // Only ESRCH proves the process or process group does not exist.
-    return code !== "ESRCH";
+function parseDispatchState(raw: string | undefined): TurnDispatchState {
+  if (raw === "dispatching" || raw === "uncertain") {
+    return raw;
   }
+  return "confirmed";
 }
 
-export function isWorkerProcessOrGroupAlive(
-  pid: number | undefined,
-  pgid: number | undefined,
-): boolean {
-  if (pid === undefined || pid <= 0) {
-    return true;
+function parseUnknownReason(
+  raw: string | undefined,
+): TurnUnknownReason | undefined {
+  if (
+    raw === "daemon_restarted" ||
+    raw === "dispatch_ack_timeout" ||
+    raw === "adapter_stream_disconnected"
+  ) {
+    return raw;
   }
-  if (isSignalTargetAlive(pid)) {
-    return true;
-  }
-  if (process.platform !== "win32" && pgid !== undefined && pgid > 0) {
-    return isSignalTargetAlive(-pgid);
-  }
-  return false;
+  return undefined;
 }
 
 /**
@@ -497,6 +533,7 @@ export class StarStorage {
   readonly #dbPath: string;
   readonly #stateDir: string;
   readonly #nodeId: string;
+  readonly #daemonInstanceId: string;
   readonly #minFreeDiskBytes: number;
   readonly #getAvailableDiskBytes: (() => number) | undefined;
   readonly #pendingDeferredGaps: {
@@ -518,6 +555,7 @@ export class StarStorage {
   constructor(options: StarStorageOptions) {
     this.#dbPath = options.dbPath;
     this.#stateDir = options.stateDir;
+    this.#daemonInstanceId = options.daemonInstanceId ?? makeId("dmn");
     this.#minFreeDiskBytes = options.minFreeDiskBytes ?? 1_048_576;
     this.#getAvailableDiskBytes = options.getAvailableDiskBytes;
     this.#onOutboxEnqueued = options.onOutboxEnqueued;
@@ -541,6 +579,10 @@ export class StarStorage {
 
   get nodeId(): string {
     return this.#nodeId;
+  }
+
+  get daemonInstanceId(): string {
+    return this.#daemonInstanceId;
   }
 
   setOnOutboxEnqueued(listener: (() => void) | undefined): void {
@@ -801,6 +843,17 @@ export class StarStorage {
     this.#ensureColumn("outbox", "session_id", "TEXT");
     this.#ensureColumn("outbox", "conflict_error", "TEXT");
     this.#ensureColumn("turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn("turns", "owner_daemon_instance_id", "TEXT");
+    this.#ensureColumn(
+      "turns",
+      "dispatch_state",
+      "TEXT NOT NULL DEFAULT 'confirmed'",
+    );
+    this.#ensureColumn("turns", "unknown_reason", "TEXT");
+    this.#ensureColumn("turns", "unknown_detail", "TEXT");
+    this.#ensureColumn("turns", "worker_start_ticks", "INTEGER");
+    this.#ensureColumn("turns", "worker_started_at", "TEXT");
+    this.#ensureColumn("turns", "native_turn_id", "TEXT");
   }
 
   #ensureColumn(table: string, column: string, definition: string): void {
@@ -1138,6 +1191,9 @@ export class StarStorage {
                     target_divergence_json = COALESCE(?, target_divergence_json),
                     error_json = COALESCE(?, error_json),
                     has_transcript_gap = 1,
+                    dispatch_state = CASE WHEN dispatch_state = 'dispatching' THEN 'confirmed' ELSE dispatch_state END,
+                    unknown_reason = NULL,
+                    unknown_detail = NULL,
                     ended_at = ?
                    WHERE turn_id = ?`,
                 )
@@ -2013,8 +2069,9 @@ export class StarStorage {
       .prepare(
         `INSERT INTO turns (
           turn_id, session_id, turn_seq, status, requested_harness, requested_model,
-          requested_effort, effort_selection, prompt_blob_hash, has_transcript_gap, started_at
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, ?)`,
+          requested_effort, effort_selection, prompt_blob_hash, has_transcript_gap,
+          owner_daemon_instance_id, dispatch_state, started_at
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, ?, 'dispatching', ?)`,
       )
       .run(
         options.turnId,
@@ -2025,6 +2082,7 @@ export class StarStorage {
         options.requestedTarget.effort ?? null,
         options.effortSelection,
         promptBlobHash,
+        this.#daemonInstanceId,
         options.timestamp,
       );
 
@@ -2361,12 +2419,31 @@ export class StarStorage {
     turnId: string,
     pid: number,
     pgid: number | undefined,
+    options?: { readonly startedAt?: string; readonly startTicks?: number },
   ): void {
+    const startedAt = options?.startedAt ?? nowIso();
+    const startTicks = options?.startTicks ?? readLinuxProcessStartTicks(pid);
     this.#db
       .prepare(
-        "UPDATE turns SET worker_pid = ?, worker_pgid = ? WHERE turn_id = ?",
+        `UPDATE turns SET
+          worker_pid = ?,
+          worker_pgid = ?,
+          worker_started_at = ?,
+          worker_start_ticks = ?
+         WHERE turn_id = ?`,
       )
-      .run(pid, pgid ?? null, turnId);
+      .run(pid, pgid ?? null, startedAt, startTicks ?? null, turnId);
+  }
+
+  markTurnDispatchConfirmed(turnId: string, nativeTurnId?: string): void {
+    this.#db
+      .prepare(
+        `UPDATE turns SET
+          dispatch_state = CASE WHEN dispatch_state = 'dispatching' THEN 'confirmed' ELSE dispatch_state END,
+          native_turn_id = COALESCE(?, native_turn_id)
+         WHERE turn_id = ?`,
+      )
+      .run(nativeTurnId ?? null, turnId);
   }
 
   /**
@@ -3173,6 +3250,9 @@ export class StarStorage {
               result_blob_hash = COALESCE(?, result_blob_hash),
               error_json = COALESCE(?, error_json),
               has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
+              dispatch_state = CASE WHEN dispatch_state = 'dispatching' THEN 'confirmed' ELSE dispatch_state END,
+              unknown_reason = NULL,
+              unknown_detail = NULL,
               ended_at = ?
              WHERE turn_id = ?`,
           )
@@ -3316,6 +3396,9 @@ export class StarStorage {
                 target_divergence_json = COALESCE(?, target_divergence_json),
                 error_json = COALESCE(?, error_json),
                 has_transcript_gap = 1,
+                dispatch_state = CASE WHEN dispatch_state = 'dispatching' THEN 'confirmed' ELSE dispatch_state END,
+                unknown_reason = NULL,
+                unknown_detail = NULL,
                 ended_at = ?
                WHERE turn_id = ?`,
             )
@@ -3445,17 +3528,483 @@ export class StarStorage {
     }
   }
 
+  #projectTurnOwnership(row: SqlRow): TurnOwnershipInfo {
+    const promptText = this.#readBlobText(optStr(row, "prompt_blob_hash"));
+    const ownerDaemonInstanceId = optStr(row, "owner_daemon_instance_id");
+    const unknownReason = parseUnknownReason(optStr(row, "unknown_reason"));
+    const unknownDetail = optStr(row, "unknown_detail");
+    const workerPid = optNum(row, "worker_pid");
+    const workerPgid = optNum(row, "worker_pgid");
+    const workerStartTicks = optNum(row, "worker_start_ticks");
+    const workerStartedAt = optStr(row, "worker_started_at");
+    const nativeSessionId = optStr(row, "observed_native_session_id");
+    const nativeTurnId = optStr(row, "native_turn_id");
+
+    return {
+      turnId: reqStr(row, "turn_id"),
+      sessionId: reqStr(row, "session_id"),
+      turnSeq: reqNum(row, "turn_seq"),
+      status: parseTurnStatus(reqStr(row, "status")),
+      requestedHarness: reqStr(row, "requested_harness"),
+      ...(promptText !== undefined ? { promptText } : {}),
+      ...(ownerDaemonInstanceId !== undefined ? { ownerDaemonInstanceId } : {}),
+      dispatchState: parseDispatchState(optStr(row, "dispatch_state")),
+      ...(unknownReason !== undefined ? { unknownReason } : {}),
+      ...(unknownDetail !== undefined ? { unknownDetail } : {}),
+      ...(workerPid !== undefined ? { workerPid } : {}),
+      ...(workerPgid !== undefined ? { workerPgid } : {}),
+      ...(workerStartTicks !== undefined ? { workerStartTicks } : {}),
+      ...(workerStartedAt !== undefined ? { workerStartedAt } : {}),
+      ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+      ...(nativeTurnId !== undefined ? { nativeTurnId } : {}),
+    };
+  }
+
+  getTurnOwnership(turnId: string): TurnOwnershipInfo | undefined {
+    const raw = this.#db
+      .prepare("SELECT * FROM turns WHERE turn_id = ?")
+      .get(turnId);
+    return raw === undefined
+      ? undefined
+      : this.#projectTurnOwnership(asPlainRow(raw));
+  }
+
+  getUnknownTurnOwnershipForSession(
+    sessionId: string,
+  ): TurnOwnershipInfo | undefined {
+    const raw = this.#db
+      .prepare(
+        "SELECT * FROM turns WHERE session_id = ? AND status = 'unknown' ORDER BY turn_seq DESC LIMIT 1",
+      )
+      .get(sessionId);
+    return raw === undefined
+      ? undefined
+      : this.#projectTurnOwnership(asPlainRow(raw));
+  }
+
+  listUnknownTurnOwnerships(): readonly TurnOwnershipInfo[] {
+    return this.#db
+      .prepare(
+        "SELECT * FROM turns WHERE status = 'unknown' ORDER BY started_at ASC",
+      )
+      .all()
+      .map((row) => this.#projectTurnOwnership(asPlainRow(row)));
+  }
+
+  listTurnsPendingStartupReconciliation(): readonly TurnOwnershipInfo[] {
+    return this.#db
+      .prepare(
+        "SELECT * FROM turns WHERE status IN ('running', 'stopping', 'unknown') ORDER BY started_at ASC",
+      )
+      .all()
+      .map((row) => this.#projectTurnOwnership(asPlainRow(row)));
+  }
+
+  #hasGapEntryForTurnInTx(turnId: string): boolean {
+    const row = this.#db
+      .prepare(
+        "SELECT 1 FROM transcript_entries WHERE turn_id = ? AND kind = 'gap' LIMIT 1",
+      )
+      .get(turnId);
+    return row !== undefined;
+  }
+
+  #reconcileTurnByProcessInTx(
+    row: SqlRow,
+    observedAt: string,
+    options: { readonly allowInflightToUnknown: boolean },
+  ): ReverifyTurnResult {
+    const turnId = reqStr(row, "turn_id");
+    const sessionId = reqStr(row, "session_id");
+    const turnSeq = reqNum(row, "turn_seq");
+    const currentStatus = parseTurnStatus(reqStr(row, "status"));
+
+    if (
+      isTerminalTurnStatus(currentStatus) ||
+      (!options.allowInflightToUnknown && currentStatus !== "unknown")
+    ) {
+      const sessionRow = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(sessionId),
+      );
+      return {
+        turn: this.#projectTurn(row),
+        session: this.#projectSession(sessionRow),
+        changed: false,
+      };
+    }
+
+    const assessment = inspectWorkerProcessExecution({
+      pid: optNum(row, "worker_pid"),
+      pgid: optNum(row, "worker_pgid"),
+      startTicks: optNum(row, "worker_start_ticks"),
+      startedAt: optStr(row, "worker_started_at"),
+    });
+
+    if (assessment.state === "stopped") {
+      const lostError: TurnError = {
+        code: "process_crashed",
+        message:
+          currentStatus === "unknown"
+            ? `Harness worker exited without reporting a terminal result (${assessment.detail}).`
+            : "Daemon restarted after harness worker process exited without reporting terminal result.",
+      };
+      this.#db
+        .prepare(
+          `UPDATE turns SET
+            status = 'lost',
+            has_transcript_gap = 1,
+            ended_at = COALESCE(ended_at, ?),
+            error_json = COALESCE(error_json, ?),
+            unknown_reason = NULL,
+            unknown_detail = NULL
+           WHERE turn_id = ?`,
+        )
+        .run(observedAt, JSON.stringify(lostError), turnId);
+
+      const recoverableAfterLostRow = asPlainRow(
+        this.#db
+          .prepare(
+            `SELECT
+              CASE WHEN s.observed_native_session_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM turns t2
+                WHERE t2.session_id = s.session_id
+                  AND t2.turn_seq < ?
+                  AND t2.status IN ('completed', 'interrupted')
+              ) THEN 1 ELSE 0 END AS keep_recoverable
+             FROM sessions s WHERE s.session_id = ?`,
+          )
+          .get(turnSeq, sessionId),
+      );
+      const sessionUpdatedAtAfterLost = this.#nextSessionUpdatedAtInTx(
+        sessionId,
+        observedAt,
+      );
+      this.#db
+        .prepare(
+          "UPDATE sessions SET native_context_recoverable = ?, updated_at = ? WHERE session_id = ?",
+        )
+        .run(
+          reqNum(recoverableAfterLostRow, "keep_recoverable"),
+          sessionUpdatedAtAfterLost,
+          sessionId,
+        );
+
+      if (!this.#hasGapEntryForTurnInTx(turnId)) {
+        this.#insertTranscriptEntryRowInTx({
+          sessionId,
+          turnId,
+          observedAt,
+          source: "star",
+          kind: "gap",
+          role: "gap",
+          byteLength: 0,
+          completeness: "missing_gap",
+          summary:
+            "Daemon restarted after harness worker process exited without terminal result; turn reconciled to lost.",
+        });
+      }
+
+      const milestone = this.#insertMilestoneInTx({
+        sessionId,
+        turnId,
+        kind: "turn.status_changed",
+        observedAt,
+        turnStatus: "lost",
+        errorCode: lostError.code,
+        summary: `Turn ${String(turnSeq)} reconciled to lost after worker process exited`,
+      });
+
+      const reloadedTurn = asPlainRow(
+        this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
+      );
+      const reloadedSession = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(sessionId),
+      );
+      this.#enqueueSessionByIdInTx(sessionId, observedAt);
+      this.#enqueueTurnByIdInTx(turnId, observedAt);
+      return {
+        turn: this.#projectTurn(reloadedTurn),
+        session: this.#projectSession(reloadedSession),
+        changed: true,
+        milestone,
+      };
+    }
+
+    // Worker process/group could not be confirmed stopped -> retain or transition to `unknown`.
+    const nextUnknownReason: TurnUnknownReason =
+      parseUnknownReason(optStr(row, "unknown_reason")) ?? "daemon_restarted";
+    const nextUnknownDetail = assessment.detail;
+
+    if (currentStatus === "unknown") {
+      if (
+        optStr(row, "unknown_reason") !== nextUnknownReason ||
+        optStr(row, "unknown_detail") !== nextUnknownDetail
+      ) {
+        this.#db
+          .prepare(
+            "UPDATE turns SET unknown_reason = ?, unknown_detail = ? WHERE turn_id = ?",
+          )
+          .run(nextUnknownReason, nextUnknownDetail, turnId);
+      }
+      const reloadedTurn = asPlainRow(
+        this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
+      );
+      const reloadedSession = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(sessionId),
+      );
+      return {
+        turn: this.#projectTurn(reloadedTurn),
+        session: this.#projectSession(reloadedSession),
+        changed: false,
+      };
+    }
+
+    this.#db
+      .prepare(
+        `UPDATE turns SET
+          status = 'unknown',
+          has_transcript_gap = 1,
+          unknown_reason = ?,
+          unknown_detail = ?
+         WHERE turn_id = ?`,
+      )
+      .run(nextUnknownReason, nextUnknownDetail, turnId);
+
+    if (!this.#hasGapEntryForTurnInTx(turnId)) {
+      this.#insertTranscriptEntryRowInTx({
+        sessionId,
+        turnId,
+        observedAt,
+        source: "star",
+        kind: "gap",
+        role: "gap",
+        byteLength: 0,
+        completeness: "missing_gap",
+        summary: `Daemon restarted while turn was in progress; execution state is unknown (${nextUnknownDetail}).`,
+      });
+    }
+
+    const milestone = this.#insertMilestoneInTx({
+      sessionId,
+      turnId,
+      kind: "turn.status_changed",
+      observedAt,
+      turnStatus: "unknown",
+      summary: `Turn ${String(turnSeq)} reconciled to unknown after daemon restart (${nextUnknownDetail})`,
+    });
+
+    const reloadedTurn = asPlainRow(
+      this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
+    );
+    const reloadedSession = asPlainRow(
+      this.#db
+        .prepare("SELECT * FROM sessions WHERE session_id = ?")
+        .get(sessionId),
+    );
+    this.#enqueueSessionByIdInTx(sessionId, observedAt);
+    this.#enqueueTurnByIdInTx(turnId, observedAt);
+    return {
+      turn: this.#projectTurn(reloadedTurn),
+      session: this.#projectSession(reloadedSession),
+      changed: true,
+      milestone,
+    };
+  }
+
+  #settleWithRecoveredOutcome(
+    turnId: string,
+    outcome: SettleTurnInput,
+  ): ReverifyTurnResult {
+    const settled = this.settleTurn({
+      ...outcome,
+      turnId,
+    });
+    if (
+      settled.changed &&
+      outcome.resultText !== undefined &&
+      outcome.resultText.length > 0
+    ) {
+      this.#recordRecoveredAssistantMessageIfMissing(
+        settled.session.sessionId,
+        turnId,
+        settled.turn.requestedTarget.harness,
+        settled.turn.observedTarget?.harnessVersion,
+        outcome.resultText,
+      );
+    }
+    return settled;
+  }
+
+  #recordRecoveredAssistantMessageIfMissing(
+    sessionId: string,
+    turnId: string,
+    harness: string,
+    harnessVersion: string | undefined,
+    resultText: string,
+  ): void {
+    try {
+      this.#inImmediateTransaction(() => {
+        const existingFinal = this.#db
+          .prepare(
+            `SELECT 1 FROM transcript_entries
+             WHERE session_id = ? AND turn_id = ? AND kind = 'assistant_message' AND role IN ('final', 'standalone')
+             LIMIT 1`,
+          )
+          .get(sessionId, turnId);
+        if (existingFinal !== undefined) {
+          return;
+        }
+        const buf = Buffer.from(resultText, "utf8");
+        if (this.#checkAvailableDiskBytes(buf.byteLength).capacityBlocked) {
+          return;
+        }
+        const blobHash = this.#insertBlobIfMissing(buf, "utf8");
+        this.#insertTranscriptEntryRowInTx({
+          sessionId,
+          turnId,
+          observedAt: nowIso(),
+          source: "harness",
+          harness,
+          ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+          kind: "assistant_message",
+          role: "final",
+          blobHash,
+          byteLength: buf.byteLength,
+          completeness: "complete",
+          summary: `Recovered assistant message (${String(buf.byteLength)} bytes, complete)`,
+        });
+      });
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+    }
+  }
+
   /**
-   * Reconciles any turns still marked `running` or `stopping` on daemon startup
-   * (after an ungraceful previous daemon termination). Checks the recorded
-   * worker PID/PGID: marks `lost` when confirmed exited (`ESRCH`), or `unknown`
-   * when still alive or unrecorded.
+   * Re-verifies a single `unknown` turn against either a reliably recovered
+   * harness outcome or live worker process/group evidence. Never regresses
+   * terminal states and writes zero duplicate gaps or milestones when unchanged.
+   */
+  reverifyTurn(
+    turnId: string,
+    recoveredOutcome?: Omit<SettleTurnInput, "turnId">,
+  ): ReverifyTurnResult | undefined {
+    const existingRaw = this.#db
+      .prepare("SELECT * FROM turns WHERE turn_id = ?")
+      .get(turnId);
+    if (existingRaw === undefined) {
+      return undefined;
+    }
+    const existingRow = asPlainRow(existingRaw);
+    const existingStatus = parseTurnStatus(reqStr(existingRow, "status"));
+    if (isTerminalTurnStatus(existingStatus)) {
+      const sessionRow = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(reqStr(existingRow, "session_id")),
+      );
+      return {
+        turn: this.#projectTurn(existingRow),
+        session: this.#projectSession(sessionRow),
+        changed: false,
+      };
+    }
+
+    if (recoveredOutcome !== undefined) {
+      return this.#settleWithRecoveredOutcome(turnId, {
+        ...recoveredOutcome,
+        turnId,
+        hasTranscriptGap:
+          recoveredOutcome.hasTranscriptGap === true ||
+          reqBool(existingRow, "has_transcript_gap"),
+      });
+    }
+
+    return this.#inImmediateTransaction(() => {
+      const raw = this.#db
+        .prepare("SELECT * FROM turns WHERE turn_id = ?")
+        .get(turnId);
+      if (raw === undefined) {
+        return undefined;
+      }
+      return this.#reconcileTurnByProcessInTx(asPlainRow(raw), nowIso(), {
+        allowInflightToUnknown: false,
+      });
+    });
+  }
+
+  /**
+   * Reconciles a single turn at daemon startup (`running`, `stopping`, or
+   * pre-existing `unknown`), applying a reliably recovered harness outcome when
+   * available or otherwise checking worker process/group liveness.
+   */
+  reconcileStartupTurn(
+    turnId: string,
+    recoveredOutcome?: Omit<SettleTurnInput, "turnId">,
+  ): ReverifyTurnResult | undefined {
+    const existingRaw = this.#db
+      .prepare("SELECT * FROM turns WHERE turn_id = ?")
+      .get(turnId);
+    if (existingRaw === undefined) {
+      return undefined;
+    }
+    const existingRow = asPlainRow(existingRaw);
+    const existingStatus = parseTurnStatus(reqStr(existingRow, "status"));
+    if (isTerminalTurnStatus(existingStatus)) {
+      const sessionRow = asPlainRow(
+        this.#db
+          .prepare("SELECT * FROM sessions WHERE session_id = ?")
+          .get(reqStr(existingRow, "session_id")),
+      );
+      return {
+        turn: this.#projectTurn(existingRow),
+        session: this.#projectSession(sessionRow),
+        changed: false,
+      };
+    }
+
+    if (recoveredOutcome !== undefined) {
+      return this.#settleWithRecoveredOutcome(turnId, {
+        ...recoveredOutcome,
+        turnId,
+        hasTranscriptGap:
+          recoveredOutcome.hasTranscriptGap === true ||
+          reqBool(existingRow, "has_transcript_gap"),
+      });
+    }
+
+    return this.#inImmediateTransaction(() => {
+      const raw = this.#db
+        .prepare("SELECT * FROM turns WHERE turn_id = ?")
+        .get(turnId);
+      if (raw === undefined) {
+        return undefined;
+      }
+      return this.#reconcileTurnByProcessInTx(asPlainRow(raw), nowIso(), {
+        allowInflightToUnknown: true,
+      });
+    });
+  }
+
+  /**
+   * Reconciles any turns still marked `running`, `stopping`, or `unknown` on
+   * daemon startup (after an ungraceful previous daemon termination). Checks
+   * recorded worker PID/PGID and start ticks: marks `lost` when confirmed
+   * exited (or PID-reused), or retains/sets `unknown` when still alive or
+   * process evidence is missing/unverifiable.
    */
   reconcileInflightTurnsOnStartup(): readonly Turn[] {
     return this.#inImmediateTransaction(() => {
       const inflightRows = this.#db
         .prepare(
-          "SELECT * FROM turns WHERE status IN ('running', 'stopping') ORDER BY started_at ASC",
+          "SELECT * FROM turns WHERE status IN ('running', 'stopping', 'unknown') ORDER BY started_at ASC",
         )
         .all()
         .map(asPlainRow);
@@ -3464,116 +4013,12 @@ export class StarStorage {
       const observedAt = nowIso();
 
       for (const row of inflightRows) {
-        const turnId = reqStr(row, "turn_id");
-        const sessionId = reqStr(row, "session_id");
-        const turnSeq = reqNum(row, "turn_seq");
-        const workerPid = optNum(row, "worker_pid");
-        const workerPgid = optNum(row, "worker_pgid");
-        const stillAlive = isWorkerProcessOrGroupAlive(workerPid, workerPgid);
-
-        if (stillAlive) {
-          this.#db
-            .prepare(
-              "UPDATE turns SET status = 'unknown', has_transcript_gap = 1 WHERE turn_id = ?",
-            )
-            .run(turnId);
-
-          this.#insertTranscriptEntryRowInTx({
-            sessionId,
-            turnId,
-            observedAt,
-            source: "star",
-            kind: "gap",
-            role: "gap",
-            byteLength: 0,
-            completeness: "missing_gap",
-            summary:
-              "Daemon restarted while turn was in progress; execution state is unknown.",
-          });
-
-          this.#insertMilestoneInTx({
-            sessionId,
-            turnId,
-            kind: "turn.status_changed",
-            observedAt,
-            turnStatus: "unknown",
-            summary: `Turn ${String(turnSeq)} reconciled to unknown after daemon restart`,
-          });
-        } else {
-          const lostError: TurnError = {
-            code: "process_crashed",
-            message:
-              "Daemon restarted after harness worker process exited without reporting terminal result.",
-          };
-          this.#db
-            .prepare(
-              `UPDATE turns SET
-                status = 'lost',
-                has_transcript_gap = 1,
-                ended_at = COALESCE(ended_at, ?),
-                error_json = COALESCE(error_json, ?)
-               WHERE turn_id = ?`,
-            )
-            .run(observedAt, JSON.stringify(lostError), turnId);
-
-          const recoverableAfterLostRow = asPlainRow(
-            this.#db
-              .prepare(
-                `SELECT
-                  CASE WHEN s.observed_native_session_id IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM turns t2
-                    WHERE t2.session_id = s.session_id
-                      AND t2.turn_seq < ?
-                      AND t2.status IN ('completed', 'interrupted')
-                  ) THEN 1 ELSE 0 END AS keep_recoverable
-                 FROM sessions s WHERE s.session_id = ?`,
-              )
-              .get(turnSeq, sessionId),
-          );
-          const sessionUpdatedAtAfterLost = this.#nextSessionUpdatedAtInTx(
-            sessionId,
-            observedAt,
-          );
-          this.#db
-            .prepare(
-              "UPDATE sessions SET native_context_recoverable = ?, updated_at = ? WHERE session_id = ?",
-            )
-            .run(
-              reqNum(recoverableAfterLostRow, "keep_recoverable"),
-              sessionUpdatedAtAfterLost,
-              sessionId,
-            );
-
-          this.#insertTranscriptEntryRowInTx({
-            sessionId,
-            turnId,
-            observedAt,
-            source: "star",
-            kind: "gap",
-            role: "gap",
-            byteLength: 0,
-            completeness: "missing_gap",
-            summary:
-              "Daemon restarted after harness worker process exited without terminal result; turn reconciled to lost.",
-          });
-
-          this.#insertMilestoneInTx({
-            sessionId,
-            turnId,
-            kind: "turn.status_changed",
-            observedAt,
-            turnStatus: "lost",
-            errorCode: lostError.code,
-            summary: `Turn ${String(turnSeq)} reconciled to lost after worker process exited`,
-          });
+        const res = this.#reconcileTurnByProcessInTx(row, observedAt, {
+          allowInflightToUnknown: true,
+        });
+        if (res.changed) {
+          updated.push(res.turn);
         }
-
-        const reloaded = asPlainRow(
-          this.#db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId),
-        );
-        this.#enqueueSessionByIdInTx(sessionId, observedAt);
-        this.#enqueueTurnByIdInTx(turnId, observedAt);
-        updated.push(this.#projectTurn(reloaded));
       }
 
       return updated;
@@ -3743,6 +4188,8 @@ export class StarStorage {
             .prepare(
               `UPDATE turns SET
                 status = 'lost',
+                unknown_reason = NULL,
+                unknown_detail = NULL,
                 ended_at = COALESCE(ended_at, ?),
                 error_json = COALESCE(error_json, ?)
                WHERE turn_id = ?`,
@@ -3849,11 +4296,18 @@ export class StarStorage {
     return raw === undefined ? undefined : this.#projectTurn(asPlainRow(raw));
   }
 
-  getTurnWorkerProcess(
-    turnId: string,
-  ): { readonly pid?: number; readonly pgid?: number } | undefined {
+  getTurnWorkerProcess(turnId: string):
+    | {
+        readonly pid?: number;
+        readonly pgid?: number;
+        readonly startTicks?: number;
+        readonly startedAt?: string;
+      }
+    | undefined {
     const raw = this.#db
-      .prepare("SELECT worker_pid, worker_pgid FROM turns WHERE turn_id = ?")
+      .prepare(
+        "SELECT worker_pid, worker_pgid, worker_start_ticks, worker_started_at FROM turns WHERE turn_id = ?",
+      )
       .get(turnId);
     if (raw === undefined) {
       return undefined;
@@ -3861,9 +4315,13 @@ export class StarStorage {
     const row = asPlainRow(raw);
     const pid = optNum(row, "worker_pid");
     const pgid = optNum(row, "worker_pgid");
+    const startTicks = optNum(row, "worker_start_ticks");
+    const startedAt = optStr(row, "worker_started_at");
     return {
       ...(pid !== undefined ? { pid } : {}),
       ...(pgid !== undefined ? { pgid } : {}),
+      ...(startTicks !== undefined ? { startTicks } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
     };
   }
 

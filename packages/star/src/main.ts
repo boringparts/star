@@ -1134,6 +1134,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
             readonly satisfied: boolean;
             readonly mode?: string | undefined;
             readonly unknownTurnIds: readonly string[];
+            readonly unknownReasons?:
+              | Readonly<Record<string, string>>
+              | undefined;
             readonly pendingTurnIds: readonly string[];
             readonly turns: readonly Turn[];
           }) => {
@@ -1144,6 +1147,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
               lines.push(
                 `UnverifiedTargets: ${payload.unknownTurnIds.join(", ")}`,
               );
+              for (const turnId of payload.unknownTurnIds) {
+                const detail = payload.unknownReasons?.[turnId];
+                if (detail !== undefined) {
+                  lines.push(
+                    `  ${turnId}: ${toSingleSafeLine(detail, detail)}`,
+                  );
+                }
+              }
             }
             for (const turn of payload.turns) {
               lines.push(`${turn.turnId} (${turn.sessionId}): ${turn.status}`);
@@ -1233,6 +1244,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   kind: "turn",
                   session: result.session,
                   turn: result.turn,
+                  ...(result.unknownReason !== undefined
+                    ? { unknownReason: result.unknownReason }
+                    : {}),
+                  ...(result.unknownDetail !== undefined
+                    ? { unknownDetail: result.unknownDetail }
+                    : {}),
                   toolCallsCount: result.toolCallsCount,
                   ...(result.archiveSync !== undefined
                     ? { archiveSync: result.archiveSync }
@@ -1244,6 +1261,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 session: result.session,
                 ...(result.latestTurn !== undefined
                   ? { latestTurn: result.latestTurn }
+                  : {}),
+                ...(result.unknownReason !== undefined
+                  ? { unknownReason: result.unknownReason }
+                  : {}),
+                ...(result.unknownDetail !== undefined
+                  ? { unknownDetail: result.unknownDetail }
                   : {}),
                 toolCallsCount: result.toolCallsCount,
                 transcriptGapsCount: result.transcriptGapsCount,
@@ -1291,6 +1314,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       lines.push(
                         `Latest Turn ${payload.latestTurn.turnId}: ${payload.latestTurn.status}`,
                       );
+                      if (
+                        payload.latestTurn.status === "unknown" &&
+                        (payload.unknownDetail ?? payload.unknownReason) !==
+                          undefined
+                      ) {
+                        const detail =
+                          payload.unknownDetail ?? payload.unknownReason!;
+                        lines.push(
+                          `Unknown Reason: ${toSingleSafeLine(detail, detail)}`,
+                        );
+                      }
                       if (payload.latestTurn.resultText !== undefined) {
                         lines.push(
                           ...toSafeTextLines(
@@ -1321,6 +1355,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       }),
                       ...buildWorkspaceStatusLines(payload.session.workspace),
                     ];
+                    if (
+                      payload.turn.status === "unknown" &&
+                      (payload.unknownDetail ?? payload.unknownReason) !==
+                        undefined
+                    ) {
+                      const detail =
+                        payload.unknownDetail ?? payload.unknownReason!;
+                      lines.push(
+                        `Unknown Reason: ${toSingleSafeLine(detail, detail)}`,
+                      );
+                    }
                     if (payload.turn.resultText !== undefined) {
                       lines.push(
                         ...toSafeTextLines(
