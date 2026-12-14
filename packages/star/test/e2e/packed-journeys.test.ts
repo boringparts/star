@@ -264,17 +264,24 @@ void test(
   type CloseReceipt,
   type CloseSessionResponse,
   type CreateSessionResult,
+  type DispatchAndWaitCallOptions,
   type GcResponse,
   type InterruptResponse,
+  type InvokeAndWaitInput,
+  type InvokeAndWaitResult,
   type InvokeResult,
   type ListSessionsResponse,
   type MilestoneControlEvent,
   type MilestoneStreamFrame,
+  type SendTurnAndWaitInput,
+  type SendTurnAndWaitResult,
   type SendTurnResult,
   type SessionStatusResponse,
   type StarClient,
   type SubscribeMilestonesInput,
   type TurnStatusResponse,
+  type WaitForTurnsInput,
+  type WaitResponse,
   type WorktreeRetentionReason,
 } from "@star/star";
 import { createStarClient } from "@star/star/client";
@@ -310,6 +317,44 @@ async function exerciseTypes(): Promise<void> {
     prompt: "hello",
   });
   void invoked.reused;
+  const waitInput: WaitForTurnsInput = {
+    ids: [invoked.session.sessionId, invoked.turn.turnId],
+    mode: "all",
+    timeoutMs: 5000,
+  };
+  const waited: WaitResponse = await client.waitForTurns(waitInput, {
+    signal: controller.signal,
+  });
+  void waited.blockedByUnknown;
+  void waited.timedOut;
+  const dispatchWaitOpts: DispatchAndWaitCallOptions = {
+    signal: controller.signal,
+    settleSignal: controller.signal,
+  };
+  const sendWaitInput: SendTurnAndWaitInput = {
+    sessionId: created.session.sessionId,
+    prompt: "hello-and-wait",
+    timeoutMs: 5000,
+    interruptOnAbort: false,
+  };
+  const sentAndWaited: SendTurnAndWaitResult = await rootClient.sendTurnAndWait(
+    sendWaitInput,
+    dispatchWaitOpts,
+  );
+  void sentAndWaited.wait.satisfied;
+  const invWaitInput: InvokeAndWaitInput = {
+    harness: "mcode",
+    model: "acme/shared-model",
+    workspace: "inherit",
+    prompt: "invoke-and-wait",
+    timeoutMs: 5000,
+    interruptOnAbort: true,
+  };
+  const invokedAndWaited: InvokeAndWaitResult = await client.invokeAndWait(
+    invWaitInput,
+    { signal: controller.signal },
+  );
+  void invokedAndWaited.turn.status;
   const list: ListSessionsResponse = await client.listSessions(
     { allRepos: true, includeClosed: true, limit: 20 },
     { signal: controller.signal },
@@ -384,6 +429,10 @@ void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
 void client.createSession({ harness: "mcode", model: "m", workspace: "invalid" });
 // @ts-expect-error subscribeMilestones requires sessionId, turnId, or id
 void client.subscribeMilestones({});
+// @ts-expect-error waitForTurns rejects unknown mode
+void client.waitForTurns({ ids: ["ses_1"], mode: "some" });
+// @ts-expect-error sendTurnAndWait forbids overriding target model or harness
+void client.sendTurnAndWait({ sessionId: "ses_1", prompt: "hi", model: "other" });
 `,
         "utf8",
       );
@@ -639,6 +688,43 @@ assert.equal(cliInvReplay.data.turnId, sdkInvoked.turn.turnId);
 assert.equal(cliInvReplay.data.reused, true);
 assert.equal(cliInvReplay.data.resultText, "PACKED_SDK_RESULT");
 execFileSync(packedBin, ["close", sdkInvoked.session.sessionId], { cwd: repoDir, encoding: "utf8" });
+
+// D. Packed SDK waitForTurns, sendTurnAndWait, invokeAndWait & NO_TURNS_IN_SESSION parity.
+const emptySes = await sdk.createSession({
+  harness: "mcode",
+  model: "acme/shared-model",
+  workspace: "inherit",
+});
+await assert.rejects(
+  () => sdk.waitForTurns({ ids: [emptySes.session.sessionId] }),
+  (err) => isStarClientError(err) && err.category === "state_conflict" && err.code === "NO_TURNS_IN_SESSION",
+);
+const emptySendWaited = await sdk.sendTurnAndWait({
+  sessionId: emptySes.session.sessionId,
+  prompt: "packed-sdk-turn",
+});
+assert.equal(emptySendWaited.turn.status, "completed");
+assert.equal(emptySendWaited.wait.satisfied, true);
+const dedupWait = await sdk.waitForTurns({
+  ids: [emptySes.session.sessionId, emptySendWaited.turn.turnId],
+});
+assert.equal(dedupWait.satisfied, true);
+assert.equal(dedupWait.turns.length, 1);
+assert.equal(dedupWait.blockedByUnknown, false);
+assert.equal(dedupWait.timedOut, false);
+await sdk.closeSession({ sessionId: emptySes.session.sessionId });
+
+const combInv = await sdk.invokeAndWait({
+  harness: "mcode",
+  model: "acme/shared-model",
+  workspace: "inherit",
+  prompt: "packed-sdk-turn",
+});
+assert.equal(combInv.reused, false);
+assert.equal(combInv.turn.status, "completed");
+assert.equal(combInv.turn.resultText, "PACKED_SDK_RESULT");
+assert.equal(combInv.session.summaryStatus, "idle");
+await sdk.closeSession({ sessionId: combInv.session.sessionId });
 
 await assert.rejects(
   () => sdk.listSessions({ cwd: path.join(repoDir, "nonexistent-sub") }),

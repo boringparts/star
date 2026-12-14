@@ -11,6 +11,7 @@ import {
   interruptResponseSchema,
   invokeResponseSchema,
   isManagedSubagentEnv,
+  isTerminalTurnStatus,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
   milestoneControlEventSchema,
@@ -24,6 +25,7 @@ import {
   turnStatusResponseSchema,
   urlSafeIdSchema,
   validationErrorBodySchema,
+  waitResponseSchema,
   workspaceModeSchema,
 } from "@star/protocol";
 import type { z } from "zod";
@@ -32,10 +34,12 @@ import { ensureDaemonClient } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
+  AgentSession,
   CloseSessionInput,
   CloseSessionResponse,
   CreateSessionInput,
   CreateSessionResult,
+  DispatchAndWaitCallOptions,
   GcInput,
   GcResponse,
   GetSessionStatusInput,
@@ -43,12 +47,16 @@ import type {
   GetTurnStatusInput,
   InterruptInput,
   InterruptResponse,
+  InvokeAndWaitInput,
+  InvokeAndWaitResult,
   InvokeInput,
   InvokeResult,
   ListSessionsInput,
   ListSessionsResponse,
   MilestoneStreamFrame,
   RequestCallOptions,
+  SendTurnAndWaitInput,
+  SendTurnAndWaitResult,
   SendTurnInput,
   SendTurnResult,
   SessionStatusResponse,
@@ -56,7 +64,10 @@ import type {
   StarClientOptions,
   StatusResult,
   SubscribeMilestonesInput,
+  Turn,
   TurnStatusResponse,
+  WaitForTurnsInput,
+  WaitResponse,
 } from "./types.ts";
 
 function isAbortError(error: unknown, signal?: AbortSignal): boolean {
@@ -467,6 +478,59 @@ function parseContractSchema<T>(
   return parsed.data;
 }
 
+function validateOptionalPositiveSafeInteger(
+  value: number | undefined,
+  label: string,
+): void {
+  if (
+    value !== undefined &&
+    (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Option '${label}' must be a positive safe integer.`,
+      retryable: false,
+    });
+  }
+}
+
+function validateWaitInput(input: WaitForTurnsInput): void {
+  if (!Array.isArray(input.ids) || input.ids.length === 0) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Option 'ids' must be a non-empty array of session or turn IDs.",
+      retryable: false,
+    });
+  }
+  for (const id of input.ids) {
+    if (typeof id !== "string") {
+      throw new StarClientError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: "Every target ID in 'ids' must be a string.",
+        retryable: false,
+      });
+    }
+    validateUrlSafeIdentifier(id, "Target ID");
+  }
+  if (
+    input.mode !== undefined &&
+    input.mode !== "all" &&
+    input.mode !== "any"
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Invalid wait mode '${String(input.mode)}'; expected 'all' or 'any'.`,
+      retryable: false,
+    });
+  }
+  validateOptionalPositiveSafeInteger(input.timeoutMs, "timeoutMs");
+  validateOptionalPositiveSafeInteger(input.pollSliceMs, "pollSliceMs");
+}
+
 function validateMilestoneSubscriptionInput(
   input: SubscribeMilestonesInput,
 ): void {
@@ -771,6 +835,382 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     );
   };
 
+  const interruptFn = async (
+    input: InterruptInput,
+    callOptions?: RequestCallOptions,
+  ): Promise<InterruptResponse> => {
+    assertNotManagedCaller(resolveEffectiveEnv());
+    assertNotAborted(callOptions?.signal);
+
+    if (input.id !== undefined) {
+      validateUrlSafeIdentifier(input.id, "Target ID");
+    }
+    if (input.sessionId !== undefined) {
+      validateUrlSafeIdentifier(input.sessionId, "Session ID");
+    }
+    if (input.turnId !== undefined) {
+      validateUrlSafeIdentifier(input.turnId, "Turn ID");
+    }
+    if (
+      input.id !== undefined &&
+      input.sessionId !== undefined &&
+      input.id !== input.sessionId
+    ) {
+      throw new StarClientError({
+        category: "invalid_argument",
+        code: "CONFLICTING_OPTIONS",
+        message: "Cannot combine differing 'id' and 'sessionId' values.",
+        retryable: false,
+      });
+    }
+    if (
+      input.id === undefined &&
+      input.sessionId === undefined &&
+      input.turnId === undefined
+    ) {
+      throw new StarClientError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: "Specify 'id', 'sessionId', or 'turnId'.",
+        retryable: false,
+      });
+    }
+
+    return await withRpcTransport(
+      callOptions?.signal,
+      (daemon) =>
+        daemon.v1.interrupt.$post(
+          {
+            json: {
+              ...(input.id !== undefined ? { id: input.id } : {}),
+              ...(input.sessionId !== undefined
+                ? { sessionId: input.sessionId }
+                : {}),
+              ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+            },
+          },
+          callOptions?.signal !== undefined
+            ? { init: { signal: callOptions.signal } }
+            : undefined,
+        ),
+      interruptResponseSchema,
+    );
+  };
+
+  const sendTurnFn = async (
+    input: SendTurnInput,
+    callOptions?: RequestCallOptions,
+  ): Promise<SendTurnResult> => {
+    assertNotManagedCaller(resolveEffectiveEnv());
+    assertNotAborted(callOptions?.signal);
+    const rawExtra = input as Readonly<Record<string, unknown>>;
+    if (
+      rawExtra.harness !== undefined ||
+      rawExtra.model !== undefined ||
+      rawExtra.effort !== undefined ||
+      rawExtra.workspace !== undefined
+    ) {
+      throw new StarClientError({
+        category: "invalid_argument",
+        code: "TARGET_OVERRIDE_FORBIDDEN",
+        message:
+          "Cannot override harness, model, effort, or workspace on an existing session.",
+        retryable: false,
+      });
+    }
+    validateUrlSafeIdentifier(input.sessionId, "Session ID");
+    const prompt = validateNonEmptyPrompt(input.prompt);
+    const requestId = validateOptionalRequestId(input.requestId);
+
+    const data = await withRpcTransport(
+      callOptions?.signal,
+      (daemon) =>
+        daemon.v1.sessions[":sessionId"].turns.$post(
+          {
+            param: { sessionId: input.sessionId },
+            json: {
+              prompt,
+              ...(requestId !== undefined ? { requestId } : {}),
+            },
+          },
+          callOptions?.signal !== undefined
+            ? { init: { signal: callOptions.signal } }
+            : undefined,
+        ),
+      sendTurnResponseSchema,
+      [200, 201],
+    );
+    return {
+      session: data.session,
+      turn: data.turn,
+      reused: data.reused ?? data.idempotentReplay,
+    };
+  };
+
+  const invokeFn = async (
+    input: InvokeInput,
+    callOptions?: RequestCallOptions,
+  ): Promise<InvokeResult> => {
+    assertNotManagedCaller(resolveEffectiveEnv());
+    assertNotAborted(callOptions?.signal);
+    validateDispatchTargetInput(input);
+    const prompt = validateNonEmptyPrompt(input.prompt);
+    const requestId = validateOptionalRequestId(input.requestId);
+    const resolvedCwd = resolveCallerCwd(
+      options?.cwd,
+      input.cwd,
+      "Current working directory no longer exists; provide an explicit 'cwd'.",
+    );
+
+    const data = await withRpcTransport(
+      callOptions?.signal,
+      (daemon) =>
+        daemon.v1.sessions.invoke.$post(
+          {
+            json: {
+              harness: input.harness,
+              model: input.model,
+              ...(input.effort !== undefined ? { effort: input.effort } : {}),
+              workspace: input.workspace,
+              cwd: resolvedCwd,
+              prompt,
+              ...(requestId !== undefined ? { requestId } : {}),
+            },
+          },
+          callOptions?.signal !== undefined
+            ? { init: { signal: callOptions.signal } }
+            : undefined,
+        ),
+      invokeResponseSchema,
+      [200, 201],
+    );
+    return {
+      session: data.session,
+      turn: data.turn,
+      reused: data.reused ?? data.idempotentReplay,
+    };
+  };
+
+  const waitForTurnsFn = async (
+    input: WaitForTurnsInput,
+    callOptions?: RequestCallOptions,
+  ): Promise<WaitResponse> => {
+    assertNotManagedCaller(resolveEffectiveEnv());
+    assertNotAborted(callOptions?.signal);
+    validateWaitInput(input);
+
+    const mode = input.mode ?? "all";
+    const maxSliceMs = Math.min(input.pollSliceMs ?? 30_000, 300_000);
+    const overallDeadline =
+      input.timeoutMs !== undefined ? Date.now() + input.timeoutMs : undefined;
+    let currentTargets: readonly string[] = [...input.ids];
+    let lastResult: WaitResponse | undefined;
+
+    while (true) {
+      assertNotAborted(callOptions?.signal);
+      const remainingMs =
+        overallDeadline !== undefined
+          ? overallDeadline - Date.now()
+          : undefined;
+      if (
+        remainingMs !== undefined &&
+        remainingMs <= 0 &&
+        lastResult !== undefined
+      ) {
+        return lastResult.timedOut
+          ? lastResult
+          : { ...lastResult, timedOut: true };
+      }
+      const sliceTimeoutMs =
+        remainingMs !== undefined
+          ? Math.max(1, Math.min(maxSliceMs, remainingMs))
+          : maxSliceMs;
+
+      const body = await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.turns.wait.$post(
+            {
+              json: {
+                targets: [...currentTargets],
+                mode,
+                timeoutMs: sliceTimeoutMs,
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        waitResponseSchema,
+      );
+      lastResult = body;
+
+      if (body.turns.length > 0) {
+        // Pin resolved turnIds after the first response so follow-up turns never drift target identity.
+        currentTargets = body.turns.map((turn) => turn.turnId);
+      }
+
+      if (
+        body.satisfied ||
+        body.blockedByUnknown ||
+        body.pendingTurnIds.length === 0
+      ) {
+        return body;
+      }
+
+      if (overallDeadline !== undefined && Date.now() >= overallDeadline) {
+        return body.timedOut ? body : { ...body, timedOut: true };
+      }
+    }
+  };
+
+  const dispatchAndWait = async (
+    input: {
+      readonly timeoutMs?: number | undefined;
+      readonly pollSliceMs?: number | undefined;
+      readonly interruptOnAbort?: boolean | undefined;
+    },
+    dispatch: (acceptOptions?: RequestCallOptions) => Promise<{
+      readonly session: AgentSession;
+      readonly turn: Turn;
+      readonly reused: boolean;
+    }>,
+    callOptions?: DispatchAndWaitCallOptions,
+  ): Promise<{
+    readonly session: AgentSession;
+    readonly turn: Turn;
+    readonly reused: boolean;
+    readonly wait: WaitResponse;
+  }> => {
+    assertNotManagedCaller(resolveEffectiveEnv());
+    assertNotAborted(callOptions?.signal);
+    validateOptionalPositiveSafeInteger(input.timeoutMs, "timeoutMs");
+    validateOptionalPositiveSafeInteger(input.pollSliceMs, "pollSliceMs");
+
+    // When interruptOnAbort is enabled, let acceptance finish first so an aborted caller still knows the accepted turnId.
+    const acceptOptions =
+      input.interruptOnAbort !== true && callOptions?.signal !== undefined
+        ? { signal: callOptions.signal }
+        : undefined;
+    const accepted = await dispatch(acceptOptions);
+
+    let waitResult: WaitResponse;
+    try {
+      assertNotAborted(callOptions?.signal);
+      waitResult = await waitForTurnsFn(
+        {
+          ids: [accepted.turn.turnId],
+          mode: "all",
+          ...(input.timeoutMs !== undefined
+            ? { timeoutMs: input.timeoutMs }
+            : {}),
+          ...(input.pollSliceMs !== undefined
+            ? { pollSliceMs: input.pollSliceMs }
+            : {}),
+        },
+        callOptions?.signal !== undefined
+          ? { signal: callOptions.signal }
+          : undefined,
+      );
+    } catch (error) {
+      if (isStarClientError(error) && error.category === "aborted") {
+        // Only the original foreground initiator (reused === false) with explicit interruptOnAbort interrupts the accepted turn.
+        if (input.interruptOnAbort === true && !accepted.reused) {
+          await interruptFn({ id: accepted.turn.turnId });
+          let settleWait: WaitResponse;
+          try {
+            settleWait = await waitForTurnsFn(
+              {
+                ids: [accepted.turn.turnId],
+                mode: "all",
+                ...(input.timeoutMs !== undefined
+                  ? { timeoutMs: input.timeoutMs }
+                  : {}),
+                pollSliceMs: input.pollSliceMs ?? 15_000,
+              },
+              callOptions?.settleSignal !== undefined
+                ? { signal: callOptions.settleSignal }
+                : undefined,
+            );
+          } catch (settleError) {
+            if (
+              isStarClientError(settleError) &&
+              settleError.category === "aborted"
+            ) {
+              const latestTurn = (
+                await getTurnStatus({ turnId: accepted.turn.turnId })
+              ).turn;
+              const latestSession = (
+                await getSessionStatus({
+                  sessionId: accepted.session.sessionId,
+                })
+              ).session;
+              const isUnknown = latestTurn.status === "unknown";
+              const isPending =
+                latestTurn.status === "running" ||
+                latestTurn.status === "stopping";
+              return {
+                session: latestSession,
+                turn: latestTurn,
+                reused: accepted.reused,
+                wait: {
+                  satisfied: isTerminalTurnStatus(latestTurn.status),
+                  mode: "all",
+                  turns: [latestTurn],
+                  unknownTurnIds: isUnknown ? [latestTurn.turnId] : [],
+                  pendingTurnIds: isPending ? [latestTurn.turnId] : [],
+                  blockedByUnknown: isUnknown,
+                  timedOut: false,
+                },
+              };
+            }
+            throw settleError;
+          }
+
+          const settledTurn = settleWait.turns[0] ?? accepted.turn;
+          const latestSession = (
+            await getSessionStatus({ sessionId: accepted.session.sessionId })
+          ).session;
+          return {
+            session: latestSession,
+            turn: settledTurn,
+            reused: accepted.reused,
+            wait: settleWait,
+          };
+        }
+
+        throw new StarClientError({
+          category: "aborted",
+          code: error.code,
+          message: error.message,
+          details: {
+            existingSessionId: accepted.session.sessionId,
+            existingTurnId: accepted.turn.turnId,
+          },
+          retryable: false,
+          cause: error,
+        });
+      }
+      throw error;
+    }
+
+    const finalTurn = waitResult.turns[0] ?? accepted.turn;
+    const latestSession = (
+      await getSessionStatus(
+        { sessionId: accepted.session.sessionId },
+        input.interruptOnAbort !== true && callOptions?.signal !== undefined
+          ? { signal: callOptions.signal }
+          : undefined,
+      )
+    ).session;
+    return {
+      session: latestSession,
+      turn: finalTurn,
+      reused: accepted.reused,
+      wait: waitResult,
+    };
+  };
+
   return {
     async listSessions(
       input?: ListSessionsInput,
@@ -917,67 +1357,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       }
     },
 
-    async interrupt(
-      input: InterruptInput,
-      callOptions?: RequestCallOptions,
-    ): Promise<InterruptResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
-      assertNotAborted(callOptions?.signal);
-
-      if (input.id !== undefined) {
-        validateUrlSafeIdentifier(input.id, "Target ID");
-      }
-      if (input.sessionId !== undefined) {
-        validateUrlSafeIdentifier(input.sessionId, "Session ID");
-      }
-      if (input.turnId !== undefined) {
-        validateUrlSafeIdentifier(input.turnId, "Turn ID");
-      }
-      if (
-        input.id !== undefined &&
-        input.sessionId !== undefined &&
-        input.id !== input.sessionId
-      ) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "CONFLICTING_OPTIONS",
-          message: "Cannot combine differing 'id' and 'sessionId' values.",
-          retryable: false,
-        });
-      }
-      if (
-        input.id === undefined &&
-        input.sessionId === undefined &&
-        input.turnId === undefined
-      ) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "INVALID_ARGUMENT",
-          message: "Specify 'id', 'sessionId', or 'turnId'.",
-          retryable: false,
-        });
-      }
-
-      return await withRpcTransport(
-        callOptions?.signal,
-        (daemon) =>
-          daemon.v1.interrupt.$post(
-            {
-              json: {
-                ...(input.id !== undefined ? { id: input.id } : {}),
-                ...(input.sessionId !== undefined
-                  ? { sessionId: input.sessionId }
-                  : {}),
-                ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
-              },
-            },
-            callOptions?.signal !== undefined
-              ? { init: { signal: callOptions.signal } }
-              : undefined,
-          ),
-        interruptResponseSchema,
-      );
-    },
+    interrupt: interruptFn,
 
     async closeSession(
       input: CloseSessionInput,
@@ -1086,99 +1466,33 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       };
     },
 
-    async sendTurn(
-      input: SendTurnInput,
-      callOptions?: RequestCallOptions,
-    ): Promise<SendTurnResult> {
-      assertNotManagedCaller(resolveEffectiveEnv());
-      assertNotAborted(callOptions?.signal);
-      const rawExtra = input as Readonly<Record<string, unknown>>;
-      if (
-        rawExtra.harness !== undefined ||
-        rawExtra.model !== undefined ||
-        rawExtra.effort !== undefined ||
-        rawExtra.workspace !== undefined
-      ) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "TARGET_OVERRIDE_FORBIDDEN",
-          message:
-            "Cannot override harness, model, effort, or workspace on an existing session.",
-          retryable: false,
-        });
-      }
-      validateUrlSafeIdentifier(input.sessionId, "Session ID");
-      const prompt = validateNonEmptyPrompt(input.prompt);
-      const requestId = validateOptionalRequestId(input.requestId);
+    sendTurn: sendTurnFn,
 
-      const data = await withRpcTransport(
-        callOptions?.signal,
-        (daemon) =>
-          daemon.v1.sessions[":sessionId"].turns.$post(
-            {
-              param: { sessionId: input.sessionId },
-              json: {
-                prompt,
-                ...(requestId !== undefined ? { requestId } : {}),
-              },
-            },
-            callOptions?.signal !== undefined
-              ? { init: { signal: callOptions.signal } }
-              : undefined,
-          ),
-        sendTurnResponseSchema,
-        [200, 201],
+    async sendTurnAndWait(
+      input: SendTurnAndWaitInput,
+      callOptions?: DispatchAndWaitCallOptions,
+    ): Promise<SendTurnAndWaitResult> {
+      return await dispatchAndWait(
+        input,
+        (acceptOptions) => sendTurnFn(input, acceptOptions),
+        callOptions,
       );
-      return {
-        session: data.session,
-        turn: data.turn,
-        reused: data.reused ?? data.idempotentReplay,
-      };
     },
 
-    async invoke(
-      input: InvokeInput,
-      callOptions?: RequestCallOptions,
-    ): Promise<InvokeResult> {
-      assertNotManagedCaller(resolveEffectiveEnv());
-      assertNotAborted(callOptions?.signal);
-      validateDispatchTargetInput(input);
-      const prompt = validateNonEmptyPrompt(input.prompt);
-      const requestId = validateOptionalRequestId(input.requestId);
-      const resolvedCwd = resolveCallerCwd(
-        options?.cwd,
-        input.cwd,
-        "Current working directory no longer exists; provide an explicit 'cwd'.",
-      );
+    invoke: invokeFn,
 
-      const data = await withRpcTransport(
-        callOptions?.signal,
-        (daemon) =>
-          daemon.v1.sessions.invoke.$post(
-            {
-              json: {
-                harness: input.harness,
-                model: input.model,
-                ...(input.effort !== undefined ? { effort: input.effort } : {}),
-                workspace: input.workspace,
-                cwd: resolvedCwd,
-                prompt,
-                ...(requestId !== undefined ? { requestId } : {}),
-              },
-            },
-            callOptions?.signal !== undefined
-              ? { init: { signal: callOptions.signal } }
-              : undefined,
-          ),
-        invokeResponseSchema,
-        [200, 201],
+    async invokeAndWait(
+      input: InvokeAndWaitInput,
+      callOptions?: DispatchAndWaitCallOptions,
+    ): Promise<InvokeAndWaitResult> {
+      return await dispatchAndWait(
+        input,
+        (acceptOptions) => invokeFn(input, acceptOptions),
+        callOptions,
       );
-      return {
-        session: data.session,
-        turn: data.turn,
-        reused: data.reused ?? data.idempotentReplay,
-      };
     },
+
+    waitForTurns: waitForTurnsFn,
 
     subscribeMilestones(
       input: SubscribeMilestonesInput,

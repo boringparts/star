@@ -25,6 +25,7 @@ import type {
   TurnErrorCode,
   TurnStatus,
   TurnStatusResponse,
+  WaitResponse,
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
@@ -58,6 +59,7 @@ export type {
   TurnErrorCode,
   TurnStatus,
   TurnStatusResponse,
+  WaitResponse,
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
@@ -90,6 +92,12 @@ export type StarClientOptions = {
 /** Per-call options shared across `StarClient` operations. */
 export type RequestCallOptions = {
   readonly signal?: AbortSignal;
+};
+
+/** Per-call options for combined dispatch-and-wait operations (`sendTurnAndWait`, `invokeAndWait`). */
+export type DispatchAndWaitCallOptions = RequestCallOptions & {
+  /** Optional second-stage signal to cancel waiting for interrupt settlement when `interruptOnAbort` is `true`. */
+  readonly settleSignal?: AbortSignal;
 };
 
 /** Filter and pagination inputs for listing local agent sessions. */
@@ -154,6 +162,26 @@ export type SendTurnResult = {
   readonly reused: boolean;
 };
 
+/** Input for dispatching a prompt turn and waiting for its completion or cancellation. */
+export type SendTurnAndWaitInput = SendTurnInput & {
+  readonly timeoutMs?: number;
+  readonly pollSliceMs?: number;
+  /**
+   * When `true` and the turn was newly accepted (`reused === false`), aborting
+   * `options.signal` during wait requests interruption of that exact turn.
+   * Defaults to `false` (abort only stops the local wait).
+   */
+  readonly interruptOnAbort?: boolean;
+};
+
+/** Combined receipt, refreshed session summary, and wait outcome from `StarClient.sendTurnAndWait`. */
+export type SendTurnAndWaitResult = {
+  readonly session: AgentSession;
+  readonly turn: Turn;
+  readonly reused: boolean;
+  readonly wait: WaitResponse;
+};
+
 /** Input for atomically creating a session and dispatching its first turn. */
 export type InvokeInput = {
   readonly harness: HarnessId;
@@ -170,6 +198,26 @@ export type InvokeResult = {
   readonly session: AgentSession;
   readonly turn: Turn;
   readonly reused: boolean;
+};
+
+/** Input for creating a session, dispatching its first turn, and waiting for settlement. */
+export type InvokeAndWaitInput = InvokeInput & {
+  readonly timeoutMs?: number;
+  readonly pollSliceMs?: number;
+  /**
+   * When `true` and the turn was newly accepted (`reused === false`), aborting
+   * `options.signal` during wait requests interruption of that exact turn.
+   * Defaults to `false` (abort only stops the local wait).
+   */
+  readonly interruptOnAbort?: boolean;
+};
+
+/** Combined receipt, refreshed session summary, and wait outcome from `StarClient.invokeAndWait`. */
+export type InvokeAndWaitResult = {
+  readonly session: AgentSession;
+  readonly turn: Turn;
+  readonly reused: boolean;
+  readonly wait: WaitResponse;
 };
 
 /** Target scope for `StarClient.subscribeMilestones`. */
@@ -237,6 +285,18 @@ export type GcInput = {
   readonly idleMs?: number | undefined;
 };
 
+/** Input for waiting until all or any pinned session/turn targets reach a terminal state. */
+export type WaitForTurnsInput = {
+  /** One or more turn IDs (`trn_*`) or session IDs (`ses_*`, pinned to latest turn on acceptance). */
+  readonly ids: readonly TurnId[];
+  /** Completion rule across targets (`"all"` waits for all targets; `"any"` returns when any settles). */
+  readonly mode?: "all" | "any";
+  /** Optional overall wait deadline in milliseconds across multi-slice long polling. */
+  readonly timeoutMs?: number;
+  /** Optional per-request long-poll slice duration in milliseconds (defaults to `30_000`, capped at `300_000`). */
+  readonly pollSliceMs?: number;
+};
+
 /**
  * Typed Node.js client for interacting with the local `star` node daemon
  * over IPC without spawning a shell or bypassing daemon rules.
@@ -284,10 +344,25 @@ export interface StarClient {
     options?: RequestCallOptions,
   ): Promise<SendTurnResult>;
 
+  sendTurnAndWait(
+    input: SendTurnAndWaitInput,
+    options?: DispatchAndWaitCallOptions,
+  ): Promise<SendTurnAndWaitResult>;
+
   invoke(
     input: InvokeInput,
     options?: RequestCallOptions,
   ): Promise<InvokeResult>;
+
+  invokeAndWait(
+    input: InvokeAndWaitInput,
+    options?: DispatchAndWaitCallOptions,
+  ): Promise<InvokeAndWaitResult>;
+
+  waitForTurns(
+    input: WaitForTurnsInput,
+    options?: RequestCallOptions,
+  ): Promise<WaitResponse>;
 
   subscribeMilestones(
     input: SubscribeMilestonesInput,
