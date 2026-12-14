@@ -180,3 +180,123 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 90
+  verify-public:
+    name: Verify public consumer installation and dual-arch deployment
+    needs: [verify, publish-npm, publish-ghcr]
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions: {}
+    outputs:
+      public-verification-receipt-artifact-id: ${{ steps.upload-receipt.outputs.artifact-id }}
+    steps:
+      - name: Check out verified public commit anonymously
+        env:
+          VERIFIED_COMMIT_SHA: ${{ needs.verify.outputs.git-commit-sha }}
+        run: |
+          git init .
+          git fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "${VERIFIED_COMMIT_SHA}"
+          git checkout --detach FETCH_HEAD
+      - name: Set up pnpm and Node.js
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          node-version-file: false
+          install: false
+          cache: true
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Register QEMU arm64 binfmt
+        run: docker run --privileged --rm tonistiigi/binfmt:qemu-v9.2.2 --install arm64
+      - name: Download verified release batch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.release-batch-artifact-id }}
+          path: ${{ runner.temp }}/star-release-batch
+      - name: Verify published artifacts as anonymous public consumer
+        run: |
+          pnpm run release:verify-public -- \
+            --batch-dir "${{ runner.temp }}/star-release-batch" \
+            --expected-batch-id "${{ needs.verify.outputs.batch-id }}" \
+            --expected-commit "${{ needs.verify.outputs.git-commit-sha }}" \
+            --expected-version "${{ needs.verify.outputs.product-version }}" \
+            --platform-mode dual \
+            --compose-url "https://raw.githubusercontent.com/${{ github.repository }}/${{ needs.verify.outputs.git-commit-sha }}/compose.yaml" \
+            --receipt-path "${{ runner.temp }}/public-verification-receipt.json"
+      - name: Upload public verification receipt
+        id: upload-receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-verification-receipt
+          path: ${{ runner.temp }}/public-verification-receipt.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 90
+  release:
+    name: Create product tag and GitHub Release
+    needs: [verify, publish-npm, publish-ghcr, verify-public]
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      product-release-summary-artifact-id: ${{ steps.upload-summary.outputs.artifact-id }}
+    steps:
+      - name: Check out verified source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.git-commit-sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up pnpm and Node.js
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          node-version-file: false
+          install: false
+          cache: true
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Download verified release batch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.release-batch-artifact-id }}
+          path: ${{ runner.temp }}/star-release-batch
+      - name: Download npm publication receipt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.publish-npm.outputs.npm-receipt-artifact-id }}
+          path: ${{ runner.temp }}/npm-receipt
+      - name: Download GHCR publication receipt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.publish-ghcr.outputs.ghcr-receipt-artifact-id }}
+          path: ${{ runner.temp }}/ghcr-receipt
+      - name: Download public verification receipt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify-public.outputs.public-verification-receipt-artifact-id }}
+          path: ${{ runner.temp }}/public-receipt
+      - name: Create product Git tag and GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pnpm run release:github-release -- \
+            --batch-dir "${{ runner.temp }}/star-release-batch" \
+            --npm-receipt "${{ runner.temp }}/npm-receipt/npm-publication-receipt.json" \
+            --ghcr-receipt "${{ runner.temp }}/ghcr-receipt/ghcr-publication-receipt.json" \
+            --public-receipt "${{ runner.temp }}/public-receipt/public-verification-receipt.json" \
+            --workspace-root "${{ github.workspace }}" \
+            --expected-batch-id "${{ needs.verify.outputs.batch-id }}" \
+            --expected-commit-sha "${{ needs.verify.outputs.git-commit-sha }}" \
+            --expected-version "${{ needs.verify.outputs.product-version }}" \
+            --repository "${{ github.repository }}" \
+            --summary-out "${{ runner.temp }}/product-release-summary.json"
+      - name: Upload product release summary
+        id: upload-summary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: product-release-summary
+          path: ${{ runner.temp }}/product-release-summary.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 90
