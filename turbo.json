@@ -127,6 +127,11 @@
           "allow": ["app", "library"]
         }
       },
+      "library": {
+        "dependencies": {
+          "allow": ["library"]
+        }
+      },
       "native": {
         "dependencies": {
           "allow": ["library"]

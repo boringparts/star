@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
@@ -8,76 +7,43 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  assertStandaloneComposeDefaults,
+  inspectComposeConfig,
+  makeStandaloneComposeEnv,
   readVerifiedHubCandidates,
+  runDockerCommand,
   selectHubCandidateForPlatform,
-  type HubNodeArch,
-  type HubPlatform,
+  type ComposeConfigSummary,
+  type ComposePortSummary,
+  type ComposeVolumeSummary,
+  type HubDockerCommandOutput,
+  type HubDockerCommandRunner,
   type HubPlatformCandidate,
+  type HubRuntimeIdentityCheckResult,
   type HubVerifyPlatformMode,
   type VerifiedHubCandidates,
   type VerifiedHubPlatformCandidate,
 } from "@star/tooling-config/hub-candidates";
 
+export {
+  assertStandaloneComposeDefaults,
+  inspectComposeConfig,
+  makeStandaloneComposeEnv,
+  runDockerCommand,
+  type ComposeConfigSummary,
+  type ComposePortSummary,
+  type ComposeVolumeSummary,
+  type HubDockerCommandOutput,
+  type HubDockerCommandRunner,
+  type HubRuntimeIdentityCheckResult,
+};
+
 export type HubRunMode = "e2e" | "live";
-
-export type ComposePortSummary = {
-  readonly hostIp: string;
-  readonly target: number;
-  readonly published: string;
-};
-
-export type ComposeVolumeSummary = {
-  readonly type: string;
-  readonly source: string;
-  readonly target: string;
-};
-
-export type ComposeConfigSummary = {
-  readonly image: string;
-  readonly hasBuild: boolean;
-  readonly ports: readonly ComposePortSummary[];
-  readonly volumes: readonly ComposeVolumeSummary[];
-  readonly declaredVolumes: readonly string[];
-  readonly hasHealthcheck: boolean;
-  readonly healthcheckTest: readonly string[];
-  readonly environmentKeys: readonly string[];
-};
 
 export type IsolatedComposeWorkspace = {
   readonly composeDir: string;
   readonly composePath: string;
   readonly cleanup: () => Promise<void>;
-};
-
-export type HubDockerCommandOutput = {
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-};
-
-export type HubDockerCommandRunner = (
-  args: readonly string[],
-  env?: Readonly<Record<string, string | undefined>>,
-  timeoutMs?: number,
-  cwd?: string,
-) => Promise<HubDockerCommandOutput>;
-
-export type HubRuntimeIdentityCheckResult = {
-  readonly instance: string;
-  readonly containerId: string;
-  readonly expectedImageId: string;
-  readonly observedImageId: string;
-  readonly expectedPlatform: HubPlatform;
-  readonly expectedNodeArch: HubNodeArch;
-  readonly observedPlatform: string;
-  readonly observedNodeArch: string;
-  readonly expectedServiceName: "@star/api";
-  readonly observedServiceName: string;
-  readonly expectedServiceVersion: string;
-  readonly observedServiceVersion: string;
-  readonly platformManifestDigest: string;
-  readonly localTag: string;
-  readonly verifiedAt: string;
 };
 
 export type DualHubInstanceAssignment = {
@@ -155,60 +121,6 @@ function toComposePsEntry(value: unknown): ComposePsEntry {
     ...(typeof value.Health === "string" ? { Health: value.Health } : {}),
     ...(typeof value.Service === "string" ? { Service: value.Service } : {}),
   };
-}
-
-/** Executes a Docker CLI invocation with captured output and timeout protection. */
-export async function runDockerCommand(
-  args: readonly string[],
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  timeoutMs = 180_000,
-  cwd = process.cwd(),
-): Promise<HubDockerCommandOutput> {
-  return await new Promise<HubDockerCommandOutput>((resolve, reject) => {
-    const child = spawn("docker", [...args], {
-      cwd,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let timedOut = false;
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutMs);
-    timer.unref();
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdoutChunks.push(chunk);
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderrChunks.push(chunk);
-    });
-    child.once("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      if (timedOut) {
-        reject(
-          new Error(
-            `docker ${args.join(" ")} timed out after ${String(timeoutMs)}ms\n${stderr}`,
-          ),
-        );
-        return;
-      }
-      resolve({
-        exitCode: code ?? 1,
-        stdout,
-        stderr,
-      });
-    });
-  });
 }
 
 /** Inspects the Docker daemon image ID (`sha256:...`) for a local image tag. */
@@ -541,32 +453,6 @@ export function verifyDualHubInstanceIdentities(options: {
 }
 
 /**
- * Builds a `Record` of environment variables for standalone `compose.yaml` invocations
- * with all `STAR_HUB_*` and `DOCKER_DEFAULT_PLATFORM` overrides cleared unless
- * explicitly specified in `overrides`.
- */
-export function makeStandaloneComposeEnv(
-  overrides: Readonly<Record<string, string | undefined>> = {},
-): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env };
-  delete env.STAR_HUB_IMAGE;
-  delete env.STAR_HUB_BIND_HOST;
-  delete env.STAR_HUB_PORT;
-  delete env.STAR_HUB_DB_PATH;
-  delete env.STAR_HUB_INGEST_TOKEN;
-  delete env.STAR_HUB_READ_TOKEN;
-  delete env.DOCKER_DEFAULT_PLATFORM;
-  for (const [key, value] of Object.entries(overrides)) {
-    if (value === undefined) {
-      delete env[key];
-    } else {
-      env[key] = value;
-    }
-  }
-  return env;
-}
-
-/**
  * Copies the verified candidate `compose/compose.yaml` into a fresh empty
  * temporary directory outside the repository workspace (with no source code,
  * `Dockerfile`, or `node_modules`).
@@ -596,167 +482,6 @@ export async function prepareIsolatedComposeWorkspace(options?: {
       () => undefined,
     );
     throw error;
-  }
-}
-
-/**
- * Runs `docker compose -f <composePath> -p <projectName> config --format json`
- * inside the isolated Compose directory and extracts normalized service facts.
- */
-export async function inspectComposeConfig(options: {
-  readonly composePath: string;
-  readonly projectName: string;
-  readonly env?: Readonly<Record<string, string | undefined>>;
-}): Promise<ComposeConfigSummary> {
-  const composeDir = path.dirname(options.composePath);
-  const configResult = await runDockerCommand(
-    [
-      "compose",
-      "-f",
-      options.composePath,
-      "-p",
-      options.projectName,
-      "config",
-      "--format",
-      "json",
-    ],
-    options.env ?? makeStandaloneComposeEnv(),
-    30_000,
-    composeDir,
-  );
-  if (configResult.exitCode !== 0) {
-    throw new Error(
-      `docker compose config failed:\n${configResult.stdout}\n${configResult.stderr}`,
-    );
-  }
-
-  const parsed: unknown = JSON.parse(configResult.stdout);
-  assert.ok(
-    isRecord(parsed),
-    "Expected JSON object from docker compose config",
-  );
-  const services = isRecord(parsed.services) ? parsed.services : undefined;
-  assert.ok(services !== undefined, "Missing services in compose config");
-  const hub = isRecord(services.hub) ? services.hub : undefined;
-  assert.ok(hub !== undefined, "Missing services.hub in compose config");
-
-  const image = typeof hub.image === "string" ? hub.image : "";
-  const hasBuild =
-    "build" in hub && hub.build !== undefined && hub.build !== null;
-
-  const ports: ComposePortSummary[] = [];
-  if (Array.isArray(hub.ports)) {
-    for (const entry of hub.ports) {
-      if (isRecord(entry)) {
-        ports.push({
-          hostIp: typeof entry.host_ip === "string" ? entry.host_ip : "",
-          target: typeof entry.target === "number" ? entry.target : 0,
-          published:
-            typeof entry.published === "string" ||
-            typeof entry.published === "number"
-              ? String(entry.published)
-              : "",
-        });
-      }
-    }
-  }
-
-  const volumes: ComposeVolumeSummary[] = [];
-  if (Array.isArray(hub.volumes)) {
-    for (const entry of hub.volumes) {
-      if (isRecord(entry)) {
-        volumes.push({
-          type: typeof entry.type === "string" ? entry.type : "",
-          source: typeof entry.source === "string" ? entry.source : "",
-          target: typeof entry.target === "string" ? entry.target : "",
-        });
-      }
-    }
-  }
-
-  const declaredVolumes = isRecord(parsed.volumes)
-    ? Object.keys(parsed.volumes)
-    : [];
-  const healthcheck = isRecord(hub.healthcheck) ? hub.healthcheck : undefined;
-  const healthcheckTest =
-    healthcheck !== undefined && Array.isArray(healthcheck.test)
-      ? healthcheck.test.filter(
-          (item): item is string => typeof item === "string",
-        )
-      : [];
-  const environmentKeys = isRecord(hub.environment)
-    ? Object.keys(hub.environment)
-    : [];
-
-  return {
-    image,
-    hasBuild,
-    ports,
-    volumes,
-    declaredVolumes,
-    hasHealthcheck: healthcheck !== undefined,
-    healthcheckTest,
-    environmentKeys,
-  };
-}
-
-/**
- * Asserts the standalone deployment defaults required of root `compose.yaml`
- * when no `STAR_HUB_*` environment variables are provided.
- */
-export function assertStandaloneComposeDefaults(
-  config: ComposeConfigSummary,
-): void {
-  assert.equal(
-    config.image,
-    "ghcr.io/boringparts/star-hub:latest",
-    `Expected default compose image ghcr.io/boringparts/star-hub:latest, got '${config.image}'`,
-  );
-  assert.equal(
-    config.hasBuild,
-    false,
-    "Standalone compose.yaml must not declare a build block",
-  );
-  assert.ok(
-    config.ports.some(
-      (port) =>
-        port.hostIp === "127.0.0.1" &&
-        port.target === 4310 &&
-        port.published === "4310",
-    ),
-    `Expected default loopback port binding 127.0.0.1:4310->4310, got ${JSON.stringify(config.ports)}`,
-  );
-  assert.ok(
-    config.volumes.some(
-      (volume) =>
-        volume.type === "volume" &&
-        volume.source === "hub_data" &&
-        volume.target === "/data",
-    ),
-    `Expected persistent volume hub_data:/data, got ${JSON.stringify(config.volumes)}`,
-  );
-  assert.ok(
-    config.declaredVolumes.includes("hub_data"),
-    `Expected top-level declared volume hub_data, got ${JSON.stringify(config.declaredVolumes)}`,
-  );
-  assert.equal(
-    config.hasHealthcheck,
-    true,
-    "Expected healthcheck configuration on services.hub",
-  );
-  assert.ok(
-    config.healthcheckTest.join(" ").includes("/healthz"),
-    `Expected /healthz probe in compose healthcheck, got ${JSON.stringify(config.healthcheckTest)}`,
-  );
-  for (const requiredEnv of [
-    "STAR_HUB_INGEST_TOKEN",
-    "STAR_HUB_READ_TOKEN",
-    "STAR_HUB_DB_PATH",
-  ]) {
-    assert.ok(
-      config.environmentKeys.includes(requiredEnv),
-      `Expected ${requiredEnv} in services.hub.environment`,
-    );
   }
 }
 

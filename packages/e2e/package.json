@@ -3,11 +3,6 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "exports": {
-    "./acceptance": {
-      "source": "./test/support/joint-acceptance.ts"
-    }
-  },
   "scripts": {
     "format:check": "oxfmt --list-different .",
     "format:write": "oxfmt --write .",
@@ -15,7 +10,8 @@
     "lint:fix": "oxlint --format=unix . --fix",
     "typecheck": "tsc -p tsconfig.json --noEmit --pretty false",
     "test:e2e": "node --test --test-timeout=600000 --test-reporter=spec 'test/**/*.test.ts'",
-    "test:live": "node --test --test-timeout=900000 --test-reporter=spec 'test/live/**/*.live.ts'"
+    "test:live": "node --test --test-timeout=900000 --test-reporter=spec 'test/live/**/*.live.ts'",
+    "release:joint-acceptance": "node --conditions=source scripts/run-joint-acceptance.ts"
   },
   "devDependencies": {
     "@star/api": "workspace:*",

@@ -9,16 +9,18 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   assertStandaloneComposeDefaults,
   inspectComposeConfig,
-  runJointArtifactAcceptance,
-  type AcceptanceHubSpec,
-  type JointArtifactAcceptanceResult,
-  type VerifiedPublicAcceptanceSource,
-} from "@star/e2e/acceptance";
-import {
+  makeStandaloneComposeEnv,
   platformToExpectedArch,
   sha256Digest,
+  type AcceptanceHubSpec,
+  type HubNodeArch,
   type HubPlatform,
+  type HubRuntimeEvidence,
+  type HubRuntimeIdentityCheckResult,
+  type HubRuntimeInstanceEvidence,
   type HubVerifyPlatformMode,
+  type JointArtifactAcceptanceResult,
+  type VerifiedPublicAcceptanceInput,
 } from "@star/tooling-config/hub-candidates";
 import {
   computeSha256,
@@ -56,6 +58,11 @@ export const PUBLIC_VERIFICATION_RECEIPT_FILENAME =
 const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 const DEFAULT_NPM_INSTALL_TIMEOUT_MS = 180_000;
 const DEFAULT_DOCKER_PULL_TIMEOUT_MS = 300_000;
+const DEFAULT_ACCEPTANCE_TIMEOUT_MS = 600_000;
+const REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../..",
+);
 
 const SAFE_BASELINE_ENV_KEYS = new Set<string>([
   "PATH",
@@ -216,12 +223,28 @@ export type DockerPullPlatformOutput = {
   readonly architecture: string;
 };
 
+export type ChildCommandResult = {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+};
+
+export type ChildCommandExecutor = (
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly cwd: string;
+    readonly env: Readonly<Record<string, string>>;
+    readonly timeoutMs: number;
+  },
+) => Promise<ChildCommandResult>;
+
 export type DockerPullRunner = (
   input: DockerPullPlatformInput,
 ) => Promise<DockerPullPlatformOutput>;
 
 export type PublicAcceptanceRunner = (
-  source: VerifiedPublicAcceptanceSource,
+  input: VerifiedPublicAcceptanceInput,
 ) => Promise<JointArtifactAcceptanceResult>;
 
 export type VerifyPublicReleaseOptions = {
@@ -252,12 +275,6 @@ export type VerifyPublicReleaseResult = {
   readonly acceptanceResult: JointArtifactAcceptanceResult;
 };
 
-type ChildCommandResult = {
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-};
-
 type InstalledConsumerResult = {
   readonly installDir: string;
   readonly binPath: string;
@@ -284,11 +301,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function resolveDefaultTscBinPath(): string {
-  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(
-    scriptDir,
-    "..",
-    "..",
+  return path.join(
+    REPO_ROOT,
     "node_modules",
     ".bin",
     process.platform === "win32" ? "tsc.cmd" : "tsc",
@@ -1564,87 +1578,546 @@ async function verifyOciRegistryPublicState(options: {
   };
 }
 
-/**
- * Default container puller using an isolated zero-credential `DOCKER_CONFIG`.
- * Pulls `--platform <arch>` first (pinned also by manifest digest so later
- * host-platform tag pulls under overlay2 do not orphan non-host images), then
- * pulls the host default platform without `--platform`.
- */
-export async function defaultDockerPullRunner(
-  input: DockerPullPlatformInput,
-): Promise<DockerPullPlatformOutput> {
-  const tagRef = `${input.registryHost}/${input.repository}:${input.tag}`;
-  const digestRef = `${input.registryHost}/${input.repository}@${input.platformManifestDigest}`;
-  const pullArgs = input.usePlatformFlag
-    ? ["pull", "--platform", input.platform, tagRef]
-    : ["pull", tagRef];
-
-  const pullRes = await runChildCommand("docker", pullArgs, {
-    cwd: process.cwd(),
-    env: input.isolatedEnv,
-    timeoutMs: DEFAULT_DOCKER_PULL_TIMEOUT_MS,
-  });
-  if (pullRes.exitCode !== 0) {
-    throw new PublicVerificationError(
-      "PUBLIC_GHCR_QUERY_FAILED",
-      `Anonymous 'docker ${pullArgs.join(" ")}' failed (exit ${String(pullRes.exitCode)}):\nstdout: ${pullRes.stdout}\nstderr: ${pullRes.stderr}`,
-      { subject: tagRef },
-    );
+function classifyDockerPullError(
+  subject: string,
+  args: readonly string[],
+  result: ChildCommandResult,
+): PublicVerificationError {
+  const stderr = result.stderr;
+  let code: PublicVerificationErrorCode = "PUBLIC_GHCR_QUERY_FAILED";
+  if (/(?:unauthorized|denied|authentication required)/iu.test(stderr)) {
+    code = "PUBLIC_GHCR_UNAUTHORIZED";
+  } else if (/(?:manifest unknown|not found)/iu.test(stderr)) {
+    code = "PUBLIC_GHCR_MISSING";
   }
+  return new PublicVerificationError(
+    code,
+    `Anonymous 'docker ${args.join(" ")}' failed (exit ${String(result.exitCode)}):\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    { subject },
+  );
+}
 
-  let inspectTarget = tagRef;
-  if (input.usePlatformFlag) {
-    // Also resolve immutable digest ref so subsequent host-arch pull on :tag
-    // leaves an intact local reference for dual-arch Compose execution.
-    const digestPullArgs = ["pull", "--platform", input.platform, digestRef];
-    const digestPullRes = await runChildCommand("docker", digestPullArgs, {
-      cwd: process.cwd(),
-      env: input.isolatedEnv,
-      timeoutMs: DEFAULT_DOCKER_PULL_TIMEOUT_MS,
-    });
-    if (digestPullRes.exitCode !== 0) {
-      throw new PublicVerificationError(
-        "PUBLIC_GHCR_QUERY_FAILED",
-        `Anonymous 'docker ${digestPullArgs.join(" ")}' failed (exit ${String(digestPullRes.exitCode)}):\nstdout: ${digestPullRes.stdout}\nstderr: ${digestPullRes.stderr}`,
-        { subject: digestRef },
-      );
-    }
-    inspectTarget = digestRef;
-  }
-
-  const inspectRes = await runChildCommand(
+async function inspectAndVerifyPulledImage(options: {
+  readonly imageRef: string;
+  readonly platform: HubPlatform;
+  readonly expectedImageId: string;
+  readonly isolatedEnv: Readonly<Record<string, string>>;
+  readonly execCommand: ChildCommandExecutor;
+}): Promise<DockerPullPlatformOutput> {
+  const inspectRes = await options.execCommand(
     "docker",
     [
       "image",
       "inspect",
       "--format",
       "{{.Id}}|{{.Os}}|{{.Architecture}}",
-      inspectTarget,
+      options.imageRef,
     ],
     {
       cwd: process.cwd(),
-      env: input.isolatedEnv,
+      env: options.isolatedEnv,
       timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
     },
   );
   if (inspectRes.exitCode !== 0) {
     throw new PublicVerificationError(
       "PUBLIC_GHCR_MISSING",
-      `Failed to inspect pulled image '${inspectTarget}': ${inspectRes.stderr}`,
-      { subject: inspectTarget },
+      `Failed to inspect pulled image '${options.imageRef}': ${inspectRes.stderr}`,
+      { subject: options.imageRef },
     );
   }
 
   const [pulledImageId = "", os = "", architecture = ""] = inspectRes.stdout
     .trim()
     .split("|");
+  const expectedArch = platformToExpectedArch(options.platform);
+
+  if (pulledImageId !== options.expectedImageId) {
+    throw new PublicVerificationError(
+      "PUBLIC_GHCR_DIGEST_MISMATCH",
+      `Pulled container image ID mismatch for '${options.imageRef}' (${options.platform}): expected ${options.expectedImageId}, got ${pulledImageId}.`,
+      { subject: options.imageRef },
+    );
+  }
+  if (os !== expectedArch.os || architecture !== expectedArch.architecture) {
+    throw new PublicVerificationError(
+      "PUBLIC_GHCR_DIGEST_MISMATCH",
+      `Pulled container image OS/architecture mismatch for '${options.imageRef}': expected ${expectedArch.os}/${expectedArch.architecture}, got ${os}/${architecture}.`,
+      { subject: options.imageRef },
+    );
+  }
 
   return {
-    imageRef: inspectTarget,
+    imageRef: options.imageRef,
     pulledImageId,
     os,
     architecture,
   };
+}
+
+/**
+ * Default container puller using an isolated zero-credential `DOCKER_CONFIG`.
+ * When `usePlatformFlag` is enabled, pulls `--platform <arch> <tagRef>`,
+ * immediately verifies its image ID and OS/architecture before pulling the
+ * immutable `@<platformManifestDigest>` ref (so subsequent host-arch `:tag`
+ * pulls under overlay2 do not overwrite the local reference), and verifies the
+ * pinned digest ref as well.
+ */
+export async function defaultDockerPullRunner(
+  input: DockerPullPlatformInput,
+  execCommand: ChildCommandExecutor = runChildCommand,
+): Promise<DockerPullPlatformOutput> {
+  const tagRef = `${input.registryHost}/${input.repository}:${input.tag}`;
+  const digestRef = `${input.registryHost}/${input.repository}@${input.platformManifestDigest}`;
+
+  if (input.usePlatformFlag) {
+    const tagPullArgs = ["pull", "--platform", input.platform, tagRef];
+    const tagPullRes = await execCommand("docker", tagPullArgs, {
+      cwd: process.cwd(),
+      env: input.isolatedEnv,
+      timeoutMs: DEFAULT_DOCKER_PULL_TIMEOUT_MS,
+    });
+    if (tagPullRes.exitCode !== 0) {
+      throw classifyDockerPullError(tagRef, tagPullArgs, tagPullRes);
+    }
+
+    await inspectAndVerifyPulledImage({
+      imageRef: tagRef,
+      platform: input.platform,
+      expectedImageId: input.expectedImageId,
+      isolatedEnv: input.isolatedEnv,
+      execCommand,
+    });
+
+    // Pin the immutable digest ref so a subsequent host-arch :tag pull
+    // leaves an intact local reference for dual-arch Compose execution.
+    const digestPullArgs = ["pull", "--platform", input.platform, digestRef];
+    const digestPullRes = await execCommand("docker", digestPullArgs, {
+      cwd: process.cwd(),
+      env: input.isolatedEnv,
+      timeoutMs: DEFAULT_DOCKER_PULL_TIMEOUT_MS,
+    });
+    if (digestPullRes.exitCode !== 0) {
+      throw classifyDockerPullError(digestRef, digestPullArgs, digestPullRes);
+    }
+
+    return await inspectAndVerifyPulledImage({
+      imageRef: digestRef,
+      platform: input.platform,
+      expectedImageId: input.expectedImageId,
+      isolatedEnv: input.isolatedEnv,
+      execCommand,
+    });
+  }
+
+  const pullArgs = ["pull", tagRef];
+  const pullRes = await execCommand("docker", pullArgs, {
+    cwd: process.cwd(),
+    env: input.isolatedEnv,
+    timeoutMs: DEFAULT_DOCKER_PULL_TIMEOUT_MS,
+  });
+  if (pullRes.exitCode !== 0) {
+    throw classifyDockerPullError(tagRef, pullArgs, pullRes);
+  }
+
+  return await inspectAndVerifyPulledImage({
+    imageRef: tagRef,
+    platform: input.platform,
+    expectedImageId: input.expectedImageId,
+    isolatedEnv: input.isolatedEnv,
+    execCommand,
+  });
+}
+
+/**
+ * Builds the child environment for `@star/e2e#release:joint-acceptance` from
+ * the zero-credential environment, preserving non-credential container bind/IPC
+ * hints (`STAR_TEST_HUB_BIND_HOST`, `REMOTE_CONTAINERS_IPC`) alongside
+ * `DOCKER_HOST` / `DOCKER_TLS_VERIFY` / `DOCKER_CERT_PATH`.
+ */
+export function buildAcceptanceSubprocessEnv(
+  isolatedEnv: Readonly<Record<string, string>>,
+  parentEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = { ...isolatedEnv };
+  for (const key of [
+    "STAR_TEST_HUB_BIND_HOST",
+    "REMOTE_CONTAINERS_IPC",
+  ] as const) {
+    const value = parentEnv[key]?.trim();
+    if (
+      value !== undefined &&
+      value.length > 0 &&
+      !shouldStripParentEnvKey(key)
+    ) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+function requireStringField(
+  record: Record<string, unknown>,
+  field: string,
+  subject: string,
+): string {
+  const value = record[field];
+  if (typeof value !== "string") {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result JSON field '${field}' must be a string.`,
+      { subject },
+    );
+  }
+  return value;
+}
+
+function requirePlatformField(
+  record: Record<string, unknown>,
+  field: string,
+  subject: string,
+): HubPlatform {
+  const value = record[field];
+  if (value !== "linux/amd64" && value !== "linux/arm64") {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result JSON field '${field}' must be 'linux/amd64' or 'linux/arm64'.`,
+      { subject },
+    );
+  }
+  return value;
+}
+
+function requireNodeArchField(
+  record: Record<string, unknown>,
+  field: string,
+  subject: string,
+): HubNodeArch {
+  const value = record[field];
+  if (value !== "x64" && value !== "arm64") {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result JSON field '${field}' must be 'x64' or 'arm64'.`,
+      { subject },
+    );
+  }
+  return value;
+}
+
+function requireBooleanField(
+  record: Record<string, unknown>,
+  field: string,
+  subject: string,
+): boolean {
+  const value = record[field];
+  if (typeof value !== "boolean") {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result JSON field '${field}' must be a boolean.`,
+      { subject },
+    );
+  }
+  return value;
+}
+
+function parseHubIdentityCheck(
+  raw: unknown,
+  label: string,
+  subject: string,
+): HubRuntimeIdentityCheckResult {
+  if (!isRecord(raw)) {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result JSON '${label}' must be an object.`,
+      { subject },
+    );
+  }
+  if (raw.expectedServiceName !== "@star/api") {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result JSON '${label}.expectedServiceName' must be '@star/api'.`,
+      { subject },
+    );
+  }
+  return {
+    instance: requireStringField(raw, "instance", subject),
+    containerId: requireStringField(raw, "containerId", subject),
+    expectedImageId: requireStringField(raw, "expectedImageId", subject),
+    observedImageId: requireStringField(raw, "observedImageId", subject),
+    expectedPlatform: requirePlatformField(raw, "expectedPlatform", subject),
+    expectedNodeArch: requireNodeArchField(raw, "expectedNodeArch", subject),
+    observedPlatform: requireStringField(raw, "observedPlatform", subject),
+    observedNodeArch: requireStringField(raw, "observedNodeArch", subject),
+    expectedServiceName: "@star/api",
+    observedServiceName: requireStringField(
+      raw,
+      "observedServiceName",
+      subject,
+    ),
+    expectedServiceVersion: requireStringField(
+      raw,
+      "expectedServiceVersion",
+      subject,
+    ),
+    observedServiceVersion: requireStringField(
+      raw,
+      "observedServiceVersion",
+      subject,
+    ),
+    platformManifestDigest: requireStringField(
+      raw,
+      "platformManifestDigest",
+      subject,
+    ),
+    localTag: requireStringField(raw, "localTag", subject),
+    verifiedAt: requireStringField(raw, "verifiedAt", subject),
+  };
+}
+
+function parseHubRuntimeInstanceEvidence(
+  raw: unknown,
+  index: number,
+  subject: string,
+): HubRuntimeInstanceEvidence {
+  if (!isRecord(raw)) {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result runtimeEvidence.hubRuntimeInstances[${String(index)}] must be an object.`,
+      { subject },
+    );
+  }
+  if (raw.instance !== "hubA" && raw.instance !== "hubB") {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result runtimeEvidence.hubRuntimeInstances[${String(index)}].instance must be 'hubA' or 'hubB'.`,
+      { subject },
+    );
+  }
+  return {
+    instance: raw.instance,
+    platform: requirePlatformField(raw, "platform", subject),
+    expectedNodeArch: requireNodeArchField(raw, "expectedNodeArch", subject),
+    observedPlatform: requireStringField(raw, "observedPlatform", subject),
+    observedNodeArch: requireStringField(raw, "observedNodeArch", subject),
+    observedServiceName: requireStringField(
+      raw,
+      "observedServiceName",
+      subject,
+    ),
+    observedServiceVersion: requireStringField(
+      raw,
+      "observedServiceVersion",
+      subject,
+    ),
+    expectedImageId: requireStringField(raw, "expectedImageId", subject),
+    observedImageId: requireStringField(raw, "observedImageId", subject),
+    platformManifestDigest: requireStringField(
+      raw,
+      "platformManifestDigest",
+      subject,
+    ),
+    localTag: requireStringField(raw, "localTag", subject),
+    verifiedAtStartup: requireBooleanField(raw, "verifiedAtStartup", subject),
+    verifiedAfterRestart: requireBooleanField(
+      raw,
+      "verifiedAfterRestart",
+      subject,
+    ),
+    ingestRestartQueryExportPassed: requireBooleanField(
+      raw,
+      "ingestRestartQueryExportPassed",
+      subject,
+    ),
+  };
+}
+
+function parseHubRuntimeEvidence(
+  raw: unknown,
+  expected: VerifiedPublicAcceptanceInput,
+): HubRuntimeEvidence {
+  const subject = expected.productVersion;
+  if (!isRecord(raw) || raw.schemaVersion !== 1) {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      "Acceptance result runtimeEvidence must be an object with schemaVersion=1.",
+      { subject },
+    );
+  }
+  const platformMode = raw.platformMode;
+  if (platformMode !== "native" && platformMode !== "dual") {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Invalid runtimeEvidence.platformMode '${String(platformMode)}'.`,
+      { subject },
+    );
+  }
+  if (!Array.isArray(raw.hubRuntimeInstances)) {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      "Acceptance result runtimeEvidence.hubRuntimeInstances must be an array.",
+      { subject },
+    );
+  }
+  return {
+    schemaVersion: 1,
+    generatedAt: requireStringField(raw, "generatedAt", subject),
+    platformMode,
+    productVersion: requireStringField(raw, "productVersion", subject),
+    composeSha256: requireStringField(raw, "composeSha256", subject),
+    ...(typeof raw.multiArchIndexDigest === "string"
+      ? { multiArchIndexDigest: raw.multiArchIndexDigest }
+      : {}),
+    ...(typeof raw.multiArchIndexByteLength === "number"
+      ? { multiArchIndexByteLength: raw.multiArchIndexByteLength }
+      : {}),
+    hubRuntimeInstances: raw.hubRuntimeInstances.map((entry, index) =>
+      parseHubRuntimeInstanceEvidence(entry, index, subject),
+    ),
+  };
+}
+
+function parseJointAcceptanceResult(
+  raw: unknown,
+  expected: VerifiedPublicAcceptanceInput,
+): JointArtifactAcceptanceResult {
+  const subject = expected.productVersion;
+  if (!isRecord(raw)) {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      "Acceptance subprocess output JSON root must be an object.",
+      { subject },
+    );
+  }
+  if (raw.sourceKind !== "verified-public") {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Expected verified-public acceptance result, got '${String(raw.sourceKind)}'.`,
+      { subject },
+    );
+  }
+  if (raw.productVersion !== expected.productVersion) {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result productVersion '${String(raw.productVersion)}' does not match '${expected.productVersion}'.`,
+      { subject },
+    );
+  }
+  if (raw.platformMode !== expected.platformMode) {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      `Acceptance result platformMode '${String(raw.platformMode)}' does not match '${expected.platformMode}'.`,
+      { subject },
+    );
+  }
+  const hubA = isRecord(raw.hubA) ? raw.hubA : undefined;
+  const hubB = isRecord(raw.hubB) ? raw.hubB : undefined;
+  if (hubA?.queryExportPassed !== true || hubB?.queryExportPassed !== true) {
+    throw new PublicVerificationError(
+      "PUBLIC_ACCEPTANCE_FAILED",
+      "Acceptance result JSON is missing required Hub queryExportPassed flags.",
+      { subject },
+    );
+  }
+
+  return {
+    sourceKind: "verified-public",
+    productVersion: expected.productVersion,
+    platformMode: expected.platformMode,
+    composeSha256: requireStringField(raw, "composeSha256", subject),
+    runtimeEvidence: parseHubRuntimeEvidence(raw.runtimeEvidence, expected),
+    hubA: {
+      startup: parseHubIdentityCheck(hubA.startup, "hubA.startup", subject),
+      afterRestart: parseHubIdentityCheck(
+        hubA.afterRestart,
+        "hubA.afterRestart",
+        subject,
+      ),
+      queryExportPassed: true,
+    },
+    hubB: {
+      startup: parseHubIdentityCheck(hubB.startup, "hubB.startup", subject),
+      afterRestart: parseHubIdentityCheck(
+        hubB.afterRestart,
+        "hubB.afterRestart",
+        subject,
+      ),
+      queryExportPassed: true,
+    },
+  };
+}
+
+/**
+ * Default public acceptance runner executing `@star/e2e#release:joint-acceptance`
+ * in a zero-credential subprocess using dynamic `os.tmpdir()` JSON IPC files.
+ */
+export async function defaultPublicAcceptanceRunner(
+  input: VerifiedPublicAcceptanceInput,
+  options: {
+    readonly env: Readonly<Record<string, string>>;
+    readonly repoRoot?: string | undefined;
+    readonly timeoutMs?: number | undefined;
+    readonly onDiagnostic?: ((message: string) => void) | undefined;
+    readonly execCommand?: ChildCommandExecutor | undefined;
+  },
+): Promise<JointArtifactAcceptanceResult> {
+  const ipcDir = await mkdtemp(
+    path.join(tmpdir(), "star-public-acceptance-ipc-"),
+  );
+  const inputPath = path.join(ipcDir, "acceptance-input.json");
+  const outputPath = path.join(ipcDir, "acceptance-output.json");
+  const execCommand = options.execCommand ?? runChildCommand;
+
+  try {
+    await writeJsonAtomic(inputPath, input);
+    const cmdRes = await execCommand(
+      "pnpm",
+      [
+        "--filter",
+        "@star/e2e",
+        "--silent",
+        "run",
+        "release:joint-acceptance",
+        "--",
+        "--input",
+        inputPath,
+        "--output",
+        outputPath,
+      ],
+      {
+        cwd: options.repoRoot ?? REPO_ROOT,
+        env: options.env,
+        timeoutMs: options.timeoutMs ?? DEFAULT_ACCEPTANCE_TIMEOUT_MS,
+      },
+    );
+    for (const line of cmdRes.stdout.split(/\r?\n/u)) {
+      const trimmed = line.trim();
+      if (trimmed.length > 0) {
+        options.onDiagnostic?.(trimmed);
+      }
+    }
+    if (cmdRes.exitCode !== 0) {
+      throw new PublicVerificationError(
+        "PUBLIC_ACCEPTANCE_FAILED",
+        `Public consumer joint acceptance subprocess failed (exit ${String(cmdRes.exitCode)}):\nstdout: ${cmdRes.stdout}\nstderr: ${cmdRes.stderr}`,
+        { subject: input.productVersion },
+      );
+    }
+
+    let parsedOutput: unknown;
+    try {
+      const rawOutputText = await readFile(outputPath, "utf8");
+      parsedOutput = JSON.parse(rawOutputText) as unknown;
+    } catch (error) {
+      throw new PublicVerificationError(
+        "PUBLIC_ACCEPTANCE_FAILED",
+        `Failed to read acceptance output JSON from '${outputPath}': ${error instanceof Error ? error.message : String(error)}`,
+        { subject: input.productVersion, cause: error },
+      );
+    }
+    return parseJointAcceptanceResult(parsedOutput, input);
+  } finally {
+    await rm(ipcDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 async function prepareAndValidateStandaloneCompose(options: {
@@ -1700,11 +2173,13 @@ async function prepareAndValidateStandaloneCompose(options: {
 
     await writeFile(composePath, composeBytes);
 
-    const composeEnv: Record<string, string> = {
-      ...options.isolatedEnv,
-      STAR_HUB_INGEST_TOKEN: `compose-probe-ingest-${randomBytes(8).toString("hex")}`,
-      STAR_HUB_READ_TOKEN: `compose-probe-read-${randomBytes(8).toString("hex")}`,
-    };
+    const composeEnv = makeStandaloneComposeEnv(
+      {
+        STAR_HUB_INGEST_TOKEN: `compose-probe-ingest-${randomBytes(8).toString("hex")}`,
+        STAR_HUB_READ_TOKEN: `compose-probe-read-${randomBytes(8).toString("hex")}`,
+      },
+      options.isolatedEnv,
+    );
     const summary = await inspectComposeConfig({
       composePath,
       projectName: `star-public-compose-probe-${randomBytes(4).toString("hex")}`,
@@ -2003,8 +2478,7 @@ export async function verifyPublicRelease(
       readToken: `deployer-hub-b-read-${randomBytes(12).toString("hex")}`,
     };
 
-    const acceptanceSource: VerifiedPublicAcceptanceSource = {
-      kind: "verified-public",
+    const acceptanceInput: VerifiedPublicAcceptanceInput = {
       productVersion: batch.manifest.productVersion,
       platformMode: batch.manifest.verification.platformMode,
       composePath: composeWorkspace.composePath,
@@ -2024,13 +2498,22 @@ export async function verifyPublicRelease(
       hubB: hubBSpec,
       multiArchIndexDigest: ociVerified.indexDigest,
       multiArchIndexByteLength: batch.manifest.hub.multiArchIndexByteLength,
-      onDiagnostic: options.onDiagnostic,
     };
 
+    const acceptanceEnv = buildAcceptanceSubprocessEnv(
+      isolatedEnv.env,
+      options.parentEnv ?? process.env,
+    );
     let acceptanceResult: JointArtifactAcceptanceResult;
     try {
-      const runner = options.acceptanceRunner ?? runJointArtifactAcceptance;
-      acceptanceResult = await runner(acceptanceSource);
+      const runner: PublicAcceptanceRunner =
+        options.acceptanceRunner ??
+        ((input) =>
+          defaultPublicAcceptanceRunner(input, {
+            env: acceptanceEnv,
+            onDiagnostic: options.onDiagnostic,
+          }));
+      acceptanceResult = await runner(acceptanceInput);
     } catch (error) {
       if (error instanceof PublicVerificationError) {
         throw error;

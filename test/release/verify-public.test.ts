@@ -29,6 +29,7 @@ import {
   type HubPlatform,
   type HubPlatformCandidate,
   type HubRuntimeEvidence,
+  type VerifiedPublicAcceptanceInput,
 } from "@star/tooling-config/hub-candidates";
 import {
   computeFileDigests,
@@ -48,7 +49,10 @@ import {
   OCI_MANIFEST_MEDIA_TYPE,
 } from "../../scripts/release/oci-registry-client.ts";
 import {
+  buildAcceptanceSubprocessEnv,
   buildZeroCredentialEnv,
+  defaultDockerPullRunner,
+  defaultPublicAcceptanceRunner,
   PublicVerificationError,
   runVerifyPublicCli,
   verifyPublicRelease,
@@ -1011,6 +1015,422 @@ void describe("Public consumer release verification (controlled offline drills)"
     }
   });
 
+  void it("isolates acceptance subprocess env and executes @star/e2e#release:joint-acceptance via os.tmpdir() JSON IPC without leaking tokens", async () => {
+    const fakeSecret = "super_secret_maintainer_token_98765";
+    const isolated = await buildZeroCredentialEnv({
+      ...process.env,
+      HOME: "/tmp/maintainer-home",
+      DOCKER_CONFIG: "/tmp/maintainer-docker-config",
+      DOCKER_HOST: "unix:///var/run/docker-custom.sock",
+      STAR_TEST_HUB_BIND_HOST: "192.168.65.2",
+      NPM_TOKEN: fakeSecret,
+      NODE_AUTH_TOKEN: fakeSecret,
+      GITHUB_TOKEN: fakeSecret,
+      GH_TOKEN: fakeSecret,
+      DOCKER_AUTH_CONFIG: '{"auths":{"ghcr.io":{"auth":"dGVzdDp0ZXN0"}}}',
+    });
+
+    try {
+      const childEnv = buildAcceptanceSubprocessEnv(isolated.env, {
+        ...process.env,
+        HOME: "/tmp/maintainer-home",
+        DOCKER_CONFIG: "/tmp/maintainer-docker-config",
+        DOCKER_HOST: "unix:///var/run/docker-custom.sock",
+        STAR_TEST_HUB_BIND_HOST: "192.168.65.2",
+        NPM_TOKEN: fakeSecret,
+        NODE_AUTH_TOKEN: fakeSecret,
+        GITHUB_TOKEN: fakeSecret,
+        GH_TOKEN: fakeSecret,
+        DOCKER_AUTH_CONFIG: '{"auths":{"ghcr.io":{"auth":"dGVzdDp0ZXN0"}}}',
+      });
+
+      assert.equal(childEnv.NPM_TOKEN, undefined);
+      assert.equal(childEnv.NODE_AUTH_TOKEN, undefined);
+      assert.equal(childEnv.GITHUB_TOKEN, undefined);
+      assert.equal(childEnv.GH_TOKEN, undefined);
+      assert.equal(childEnv.DOCKER_AUTH_CONFIG, undefined);
+      assert.equal(childEnv.HOME, isolated.homeDir);
+      assert.equal(childEnv.DOCKER_CONFIG, isolated.dockerConfigDir);
+      assert.equal(childEnv.DOCKER_HOST, "unix:///var/run/docker-custom.sock");
+      assert.equal(childEnv.STAR_TEST_HUB_BIND_HOST, "192.168.65.2");
+
+      const sampleInput: VerifiedPublicAcceptanceInput = {
+        productVersion: "0.1.0",
+        platformMode: "dual",
+        composePath: path.join(REPO_ROOT, "compose.yaml"),
+        star: {
+          binPath: "/tmp/star/node_modules/.bin/star",
+          installDir: "/tmp/star",
+          version: "0.1.0",
+          sha512Integrity: "sha512-abc=",
+        },
+        starHub: {
+          binPath: "/tmp/star-hub/node_modules/.bin/star-hub",
+          installDir: "/tmp/star-hub",
+          version: "0.1.0",
+          sha512Integrity: "sha512-def=",
+        },
+        hubA: {
+          imageRef: `ghcr.io/boringparts/star-hub@sha256:${"a".repeat(64)}`,
+          platform: "linux/amd64",
+          expectedNodeArch: "x64",
+          imageId: `sha256:${"1".repeat(64)}`,
+          platformManifestDigest: `sha256:${"2".repeat(64)}`,
+          ingestToken: "ingest-a",
+          readToken: "read-a",
+        },
+        hubB: {
+          imageRef: "ghcr.io/boringparts/star-hub:0.1.0",
+          platform: "linux/arm64",
+          expectedNodeArch: "arm64",
+          imageId: `sha256:${"3".repeat(64)}`,
+          platformManifestDigest: `sha256:${"4".repeat(64)}`,
+          ingestToken: "ingest-b",
+          readToken: "read-b",
+        },
+        multiArchIndexDigest: `sha256:${"5".repeat(64)}`,
+        multiArchIndexByteLength: 420,
+      };
+
+      const expectedResult = await makeFastAcceptanceRunner()(sampleInput);
+      let recordedCommand = "";
+      let recordedArgs: readonly string[] = [];
+      let recordedCwd = "";
+      let recordedEnv: Readonly<Record<string, string>> = {};
+      let capturedInputPath = "";
+      let capturedOutputPath = "";
+      let readBackInput: unknown;
+      const diagnostics: string[] = [];
+
+      const actualResult = await defaultPublicAcceptanceRunner(sampleInput, {
+        env: childEnv,
+        onDiagnostic: (msg) => {
+          diagnostics.push(msg);
+        },
+        execCommand: async (command, args, opts) => {
+          recordedCommand = command;
+          recordedArgs = args;
+          recordedCwd = opts.cwd;
+          recordedEnv = opts.env;
+          const inIdx = args.indexOf("--input");
+          const outIdx = args.indexOf("--output");
+          assert.ok(inIdx >= 0 && outIdx >= 0);
+          capturedInputPath = args[inIdx + 1]!;
+          capturedOutputPath = args[outIdx + 1]!;
+          assert.ok(
+            capturedInputPath.startsWith(os.tmpdir()),
+            `Expected input JSON path in os.tmpdir(), got ${capturedInputPath}`,
+          );
+          assert.ok(
+            capturedOutputPath.startsWith(os.tmpdir()),
+            `Expected output JSON path in os.tmpdir(), got ${capturedOutputPath}`,
+          );
+          readBackInput = JSON.parse(
+            await readFile(capturedInputPath, "utf8"),
+          ) as unknown;
+          await writeJsonAtomic(capturedOutputPath, expectedResult);
+          return {
+            exitCode: 0,
+            stdout: "=== HUB PUBLIC RUNTIME VERIFICATION (dual) ===\n",
+            stderr: "",
+          };
+        },
+      });
+
+      assert.equal(recordedCommand, "pnpm");
+      assert.deepStrictEqual(recordedArgs.slice(0, 6), [
+        "--filter",
+        "@star/e2e",
+        "--silent",
+        "run",
+        "release:joint-acceptance",
+        "--",
+      ]);
+      assert.equal(recordedCwd, REPO_ROOT);
+      assert.equal(recordedEnv.NPM_TOKEN, undefined);
+      assert.equal(recordedEnv.GITHUB_TOKEN, undefined);
+      assert.equal(recordedEnv.DOCKER_CONFIG, isolated.dockerConfigDir);
+      assert.equal(recordedEnv.HOME, isolated.homeDir);
+      assert.deepStrictEqual(readBackInput, sampleInput);
+      assert.deepStrictEqual(actualResult, expectedResult);
+      assert.ok(
+        diagnostics.some((line) =>
+          line.includes("HUB PUBLIC RUNTIME VERIFICATION"),
+        ),
+      );
+      assert.equal(existsSync(path.dirname(capturedInputPath)), false);
+
+      let failedInputDir = "";
+      await expectPublicError(
+        () =>
+          defaultPublicAcceptanceRunner(sampleInput, {
+            env: childEnv,
+            execCommand: async (_command, args) => {
+              const inIdx = args.indexOf("--input");
+              failedInputDir = path.dirname(args[inIdx + 1]!);
+              return {
+                exitCode: 1,
+                stdout: "",
+                stderr: "simulated acceptance subprocess failure",
+              };
+            },
+          }),
+        "PUBLIC_ACCEPTANCE_FAILED",
+      );
+      assert.ok(failedInputDir.length > 0);
+      assert.equal(existsSync(failedInputDir), false);
+    } finally {
+      await isolated.cleanup();
+    }
+  });
+
+  void it("defaultDockerPullRunner verifies --platform tag Id before digest pin, checks host pulls, and classifies pull failures", async () => {
+    const isolatedEnv = {
+      HOME: "/tmp/iso-home",
+      DOCKER_CONFIG: "/tmp/iso-docker-config",
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    };
+    const amd64ImageId = `sha256:${"1".repeat(64)}`;
+    const amd64ManifestDigest = `sha256:${"2".repeat(64)}`;
+    const arm64ImageId = `sha256:${"3".repeat(64)}`;
+    const arm64ManifestDigest = `sha256:${"4".repeat(64)}`;
+
+    // 1. usePlatformFlag=true executes exact sequence:
+    //    pull --platform <p> <tagRef> -> inspect <tagRef> -> pull --platform <p> <digestRef> -> inspect <digestRef>
+    {
+      const calls: Array<{
+        readonly command: string;
+        readonly args: readonly string[];
+        readonly env: Readonly<Record<string, string>>;
+      }> = [];
+      const output = await defaultDockerPullRunner(
+        {
+          registryHost: "ghcr.io",
+          repository: "boringparts/star-hub",
+          tag: "0.1.0",
+          platform: "linux/arm64",
+          platformManifestDigest: arm64ManifestDigest,
+          expectedImageId: arm64ImageId,
+          usePlatformFlag: true,
+          isolatedEnv,
+        },
+        async (command, args, opts) => {
+          calls.push({ command, args, env: opts.env });
+          if (args[0] === "image" && args[1] === "inspect") {
+            return {
+              exitCode: 0,
+              stdout: `${arm64ImageId}|linux|arm64\n`,
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "Pulled\n", stderr: "" };
+        },
+      );
+
+      assert.deepStrictEqual(
+        calls.map((c) => `${c.command} ${c.args.join(" ")}`),
+        [
+          "docker pull --platform linux/arm64 ghcr.io/boringparts/star-hub:0.1.0",
+          "docker image inspect --format {{.Id}}|{{.Os}}|{{.Architecture}} ghcr.io/boringparts/star-hub:0.1.0",
+          `docker pull --platform linux/arm64 ghcr.io/boringparts/star-hub@${arm64ManifestDigest}`,
+          `docker image inspect --format {{.Id}}|{{.Os}}|{{.Architecture}} ghcr.io/boringparts/star-hub@${arm64ManifestDigest}`,
+        ],
+      );
+      for (const call of calls) {
+        assert.equal(call.env.DOCKER_CONFIG, isolatedEnv.DOCKER_CONFIG);
+      }
+      assert.deepStrictEqual(output, {
+        imageRef: `ghcr.io/boringparts/star-hub@${arm64ManifestDigest}`,
+        pulledImageId: arm64ImageId,
+        os: "linux",
+        architecture: "arm64",
+      });
+    }
+
+    // 2. Host default pull (usePlatformFlag=false) executes: pull <tagRef> -> inspect <tagRef>
+    {
+      const calls: string[] = [];
+      const output = await defaultDockerPullRunner(
+        {
+          registryHost: "ghcr.io",
+          repository: "boringparts/star-hub",
+          tag: "0.1.0",
+          platform: "linux/amd64",
+          platformManifestDigest: amd64ManifestDigest,
+          expectedImageId: amd64ImageId,
+          usePlatformFlag: false,
+          isolatedEnv,
+        },
+        async (command, args) => {
+          calls.push(`${command} ${args.join(" ")}`);
+          if (args[0] === "image" && args[1] === "inspect") {
+            return {
+              exitCode: 0,
+              stdout: `${amd64ImageId}|linux|amd64\n`,
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      );
+      assert.deepStrictEqual(calls, [
+        "docker pull ghcr.io/boringparts/star-hub:0.1.0",
+        "docker image inspect --format {{.Id}}|{{.Os}}|{{.Architecture}} ghcr.io/boringparts/star-hub:0.1.0",
+      ]);
+      assert.deepStrictEqual(output, {
+        imageRef: "ghcr.io/boringparts/star-hub:0.1.0",
+        pulledImageId: amd64ImageId,
+        os: "linux",
+        architecture: "amd64",
+      });
+    }
+
+    // 3. tagRef Id drift under usePlatformFlag=true aborts before digestRef pull with PUBLIC_GHCR_DIGEST_MISMATCH.
+    {
+      const calls: string[] = [];
+      const driftedId = `sha256:${"e".repeat(64)}`;
+      await expectPublicError(
+        () =>
+          defaultDockerPullRunner(
+            {
+              registryHost: "ghcr.io",
+              repository: "boringparts/star-hub",
+              tag: "0.1.0",
+              platform: "linux/arm64",
+              platformManifestDigest: arm64ManifestDigest,
+              expectedImageId: arm64ImageId,
+              usePlatformFlag: true,
+              isolatedEnv,
+            },
+            async (command, args) => {
+              calls.push(`${command} ${args.join(" ")}`);
+              if (args[0] === "image" && args[1] === "inspect") {
+                return {
+                  exitCode: 0,
+                  stdout: `${driftedId}|linux|arm64\n`,
+                  stderr: "",
+                };
+              }
+              return { exitCode: 0, stdout: "", stderr: "" };
+            },
+          ),
+        "PUBLIC_GHCR_DIGEST_MISMATCH",
+      );
+      assert.equal(calls.length, 2);
+    }
+
+    // 4. digestRef Id drift under usePlatformFlag=true throws PUBLIC_GHCR_DIGEST_MISMATCH.
+    {
+      let inspectCount = 0;
+      const driftedDigestId = `sha256:${"f".repeat(64)}`;
+      await expectPublicError(
+        () =>
+          defaultDockerPullRunner(
+            {
+              registryHost: "ghcr.io",
+              repository: "boringparts/star-hub",
+              tag: "0.1.0",
+              platform: "linux/arm64",
+              platformManifestDigest: arm64ManifestDigest,
+              expectedImageId: arm64ImageId,
+              usePlatformFlag: true,
+              isolatedEnv,
+            },
+            async (_command, args) => {
+              if (args[0] === "image" && args[1] === "inspect") {
+                inspectCount += 1;
+                return {
+                  exitCode: 0,
+                  stdout:
+                    inspectCount === 1
+                      ? `${arm64ImageId}|linux|arm64\n`
+                      : `${driftedDigestId}|linux|arm64\n`,
+                  stderr: "",
+                };
+              }
+              return { exitCode: 0, stdout: "", stderr: "" };
+            },
+          ),
+        "PUBLIC_GHCR_DIGEST_MISMATCH",
+      );
+      assert.equal(inspectCount, 2);
+
+      // 4b. tagRef Os/Architecture mismatch aborts with PUBLIC_GHCR_DIGEST_MISMATCH before digestRef pull.
+      const wrongArchCalls: string[] = [];
+      await expectPublicError(
+        () =>
+          defaultDockerPullRunner(
+            {
+              registryHost: "ghcr.io",
+              repository: "boringparts/star-hub",
+              tag: "0.1.0",
+              platform: "linux/arm64",
+              platformManifestDigest: arm64ManifestDigest,
+              expectedImageId: arm64ImageId,
+              usePlatformFlag: true,
+              isolatedEnv,
+            },
+            async (command, args) => {
+              wrongArchCalls.push(`${command} ${args.join(" ")}`);
+              if (args[0] === "image" && args[1] === "inspect") {
+                return {
+                  exitCode: 0,
+                  stdout: `${arm64ImageId}|linux|amd64\n`,
+                  stderr: "",
+                };
+              }
+              return { exitCode: 0, stdout: "", stderr: "" };
+            },
+          ),
+        "PUBLIC_GHCR_DIGEST_MISMATCH",
+      );
+      assert.equal(wrongArchCalls.length, 2);
+    }
+
+    // 5. stderr error mapping: unauthorized/denied -> PUBLIC_GHCR_UNAUTHORIZED,
+    //    manifest unknown/not found -> PUBLIC_GHCR_MISSING, others -> PUBLIC_GHCR_QUERY_FAILED.
+    for (const [stderrMsg, expectedCode] of [
+      [
+        "Error response from daemon: unauthorized: authentication required",
+        "PUBLIC_GHCR_UNAUTHORIZED",
+      ],
+      [
+        "Error response from daemon: denied: requested access to the resource is denied",
+        "PUBLIC_GHCR_UNAUTHORIZED",
+      ],
+      [
+        "Error response from daemon: manifest for ghcr.io/boringparts/star-hub:0.1.0 not found: manifest unknown",
+        "PUBLIC_GHCR_MISSING",
+      ],
+      [
+        'Error response from daemon: Get "https://ghcr.io/v2/": dial tcp: connection refused',
+        "PUBLIC_GHCR_QUERY_FAILED",
+      ],
+    ] as const) {
+      await expectPublicError(
+        () =>
+          defaultDockerPullRunner(
+            {
+              registryHost: "ghcr.io",
+              repository: "boringparts/star-hub",
+              tag: "0.1.0",
+              platform: "linux/amd64",
+              platformManifestDigest: amd64ManifestDigest,
+              expectedImageId: amd64ImageId,
+              usePlatformFlag: false,
+              isolatedEnv,
+            },
+            async () => ({
+              exitCode: 1,
+              stdout: "",
+              stderr: stderrMsg,
+            }),
+          ),
+        expectedCode,
+      );
+    }
+  });
+
   void it("Positive full E2E drill: real packed tarballs + real runtime deps + real dual-Hub Compose containers under zero-credential isolation", async (t) => {
     const preparedDir = resolveReleaseBatchDir();
     const isolatedBatchRoot = await mkdtemp(
@@ -1147,10 +1567,37 @@ void describe("Public consumer release verification (controlled offline drills)"
       await execFileAsync("docker", ["tag", hostCandidate.localTag, taggedRef]);
 
       const fakeSecret = "super_secret_maintainer_token_12345";
+      const poisonedHomeDir = path.join(isolatedBatchRoot, "poisoned-home");
+      const poisonedDockerConfigDir = path.join(
+        isolatedBatchRoot,
+        "poisoned-docker-config",
+      );
+      await Promise.all([
+        mkdir(path.join(poisonedHomeDir, ".docker"), { recursive: true }),
+        mkdir(poisonedDockerConfigDir, { recursive: true }),
+      ]);
+      await Promise.all([
+        writeFile(
+          path.join(poisonedHomeDir, ".npmrc"),
+          `//127.0.0.1/:_authToken=${fakeSecret}\n`,
+          "utf8",
+        ),
+        writeFile(
+          path.join(poisonedHomeDir, ".docker", "config.json"),
+          "{invalid-json",
+          "utf8",
+        ),
+        writeFile(
+          path.join(poisonedDockerConfigDir, "config.json"),
+          "{invalid-json",
+          "utf8",
+        ),
+      ]);
       const receiptPath = path.join(
         isolatedBatchRoot,
         "public-verification-receipt.json",
       );
+      const diagnostics: string[] = [];
 
       try {
         const result = await verifyPublicRelease({
@@ -1164,14 +1611,22 @@ void describe("Public consumer release verification (controlled offline drills)"
           composeUrl,
           parentEnv: {
             ...process.env,
+            HOME: poisonedHomeDir,
+            DOCKER_CONFIG: poisonedDockerConfigDir,
             NPM_TOKEN: fakeSecret,
             NODE_AUTH_TOKEN: fakeSecret,
             GITHUB_TOKEN: fakeSecret,
             GH_TOKEN: fakeSecret,
+            DOCKER_AUTH_CONFIG: `{"auths":{"ghcr.io":{"auth":"${fakeSecret}"}}}`,
           },
           dockerPullRunner: async (pullInput) => {
             assert.equal(pullInput.isolatedEnv.NPM_TOKEN, undefined);
             assert.equal(pullInput.isolatedEnv.GITHUB_TOKEN, undefined);
+            assert.notEqual(pullInput.isolatedEnv.HOME, poisonedHomeDir);
+            assert.notEqual(
+              pullInput.isolatedEnv.DOCKER_CONFIG,
+              poisonedDockerConfigDir,
+            );
             assert.equal(pullInput.usePlatformFlag, false);
             return {
               imageRef: taggedRef,
@@ -1181,6 +1636,7 @@ void describe("Public consumer release verification (controlled offline drills)"
             };
           },
           onDiagnostic: (msg) => {
+            diagnostics.push(msg);
             t.diagnostic(msg);
           },
         });
@@ -1188,8 +1644,15 @@ void describe("Public consumer release verification (controlled offline drills)"
         assert.equal(result.acceptanceResult.sourceKind, "verified-public");
         assert.equal(result.acceptanceResult.hubA.queryExportPassed, true);
         assert.equal(result.acceptanceResult.hubB.queryExportPassed, true);
+        assert.ok(
+          diagnostics.some((line) =>
+            line.includes("HUB PUBLIC RUNTIME VERIFICATION"),
+          ),
+          "Expected default @star/e2e subprocess acceptance runner to execute and emit runtime verification banner",
+        );
 
         const rawReceipt = await readFile(receiptPath, "utf8");
+        assert.equal(rawReceipt.includes(fakeSecret), false);
         const parsedReceipt = JSON.parse(rawReceipt) as {
           readonly batchId: string;
           readonly productVersion: string;

@@ -24,7 +24,6 @@
   "devDependencies": {
     "@boringparts/verule": "catalog:",
     "@changesets/cli": "catalog:",
-    "@star/e2e": "workspace:*",
     "@star/tooling-config": "workspace:*",
     "@types/node": "catalog:",
     "oxfmt": "catalog:",

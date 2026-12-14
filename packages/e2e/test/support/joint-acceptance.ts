@@ -26,17 +26,25 @@ import {
   transcriptRecordSchema,
 } from "@star/protocol";
 import {
+  assertStandaloneComposeDefaults,
   HUB_RUNTIME_EVIDENCE_FILENAME,
+  inspectComposeConfig,
+  makeStandaloneComposeEnv,
   platformToExpectedArch,
   readVerifiedHubCandidates,
   resolveVerifyPlatformMode,
+  runDockerCommand,
   sha256Digest,
   writeJsonAtomic,
-  type HubNodeArch,
-  type HubPlatform,
+  type AcceptanceHubSpec,
+  type AcceptanceInstalledPackageSpec,
+  type ComposeConfigSummary,
+  type HubDockerCommandOutput,
   type HubPlatformCandidate,
   type HubRuntimeEvidence,
   type HubVerifyPlatformMode,
+  type JointArtifactAcceptanceResult,
+  type VerifiedPublicAcceptanceInput,
 } from "@star/tooling-config/hub-candidates";
 import {
   computeSha256,
@@ -79,7 +87,6 @@ import {
   inspectDockerImageId,
   startIsolatedHubCompose,
   verifyDualHubInstanceIdentities,
-  type HubRuntimeIdentityCheckResult,
   type RunningHub,
 } from "./hub-compose.ts";
 import { moveAndVerifyOfflineExport } from "./verify-export.ts";
@@ -90,25 +97,12 @@ export {
   inspectDockerImageId,
   makeStandaloneComposeEnv,
   runDockerCommand,
+  type AcceptanceHubSpec,
+  type AcceptanceInstalledPackageSpec,
   type ComposeConfigSummary,
   type HubDockerCommandOutput,
-} from "./hub-compose.ts";
-
-export type AcceptanceHubSpec = {
-  readonly imageRef: string;
-  readonly platform: HubPlatform;
-  readonly expectedNodeArch: HubNodeArch;
-  readonly imageId: string;
-  readonly platformManifestDigest: string;
-  readonly ingestToken?: string | undefined;
-  readonly readToken?: string | undefined;
-};
-
-export type AcceptanceInstalledPackageSpec = {
-  readonly binPath: string;
-  readonly installDir: string;
-  readonly version: string;
-  readonly sha512Integrity?: string | undefined;
+  type JointArtifactAcceptanceResult,
+  type VerifiedPublicAcceptanceInput,
 };
 
 export type CandidateBatchAcceptanceSource = {
@@ -122,17 +116,8 @@ export type CandidateBatchAcceptanceSource = {
   readonly stdout?: Pick<NodeJS.WritableStream, "write"> | undefined;
 };
 
-export type VerifiedPublicAcceptanceSource = {
+export type VerifiedPublicAcceptanceSource = VerifiedPublicAcceptanceInput & {
   readonly kind: "verified-public";
-  readonly productVersion: string;
-  readonly platformMode: HubVerifyPlatformMode;
-  readonly composePath: string;
-  readonly star: AcceptanceInstalledPackageSpec;
-  readonly starHub: AcceptanceInstalledPackageSpec;
-  readonly hubA: AcceptanceHubSpec;
-  readonly hubB: AcceptanceHubSpec;
-  readonly multiArchIndexDigest?: string | undefined;
-  readonly multiArchIndexByteLength?: number | undefined;
   readonly onDiagnostic?: ((message: string) => void) | undefined;
   readonly stdout?: Pick<NodeJS.WritableStream, "write"> | undefined;
 };
@@ -140,24 +125,6 @@ export type VerifiedPublicAcceptanceSource = {
 export type JointArtifactAcceptanceOptions =
   | CandidateBatchAcceptanceSource
   | VerifiedPublicAcceptanceSource;
-
-export type JointArtifactAcceptanceResult = {
-  readonly sourceKind: "candidate-batch" | "verified-public";
-  readonly productVersion: string;
-  readonly platformMode: HubVerifyPlatformMode;
-  readonly composeSha256: string;
-  readonly runtimeEvidence: HubRuntimeEvidence;
-  readonly hubA: {
-    readonly startup: HubRuntimeIdentityCheckResult;
-    readonly afterRestart: HubRuntimeIdentityCheckResult;
-    readonly queryExportPassed: true;
-  };
-  readonly hubB: {
-    readonly startup: HubRuntimeIdentityCheckResult;
-    readonly afterRestart: HubRuntimeIdentityCheckResult;
-    readonly queryExportPassed: true;
-  };
-};
 
 type InstalledStarClient = {
   getDaemonStatus(): Promise<{

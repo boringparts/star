@@ -234,9 +234,6 @@ importers:
       '@changesets/cli':
         specifier: 'catalog:'
         version: 3.1.0
-      '@star/e2e':
-        specifier: workspace:*
-        version: link:packages/e2e
       '@star/tooling-config':
         specifier: workspace:*
         version: link:packages/tooling-config
