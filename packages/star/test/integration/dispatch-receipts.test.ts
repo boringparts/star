@@ -46,14 +46,14 @@ function listManagedRepoBuckets(worktreesDir: string): readonly string[] {
   );
 }
 
-void describe("S1 dispatch receipts, target verification, and requestId recovery across SDK and CLI", () => {
+void describe("Dispatch receipts, target verification, and requestId recovery across SDK and CLI", () => {
   void it(
     "exposes createSession, sendTurn, and invoke on SDK with STAR_MANAGED protection, immediate receipts, and CLI parity",
     { timeout: 60_000 },
     async (t) => {
       // 1. STAR_MANAGED blocks createSession, sendTurn, and invoke with zero side effects.
-      const guardRoot = mkdtempSync(path.join(tmpdir(), "star-08-guard-"));
-      const sockDir = mkdtempSync(path.join(tmpdir(), "s08g-"));
+      const guardRoot = mkdtempSync(path.join(tmpdir(), "star-guard-"));
+      const sockDir = mkdtempSync(path.join(tmpdir(), "star-g-"));
       t.after(() => {
         rmSync(guardRoot, { recursive: true, force: true });
         rmSync(sockDir, { recursive: true, force: true });
@@ -158,7 +158,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
           harness: "mcode",
           model: "acme/shared-model",
           workspace: "worktree",
-          requestId: "req-slice1-create",
+          requestId: "req-receipt-create",
         });
         assert.equal(created.reused, false);
         assert.equal(created.session.summaryStatus, "created");
@@ -178,7 +178,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
             "--workspace",
             "worktree",
             "--request-id",
-            "req-slice1-create",
+            "req-receipt-create",
           ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
@@ -197,7 +197,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
         const sent1 = await sdk.sendTurn({
           sessionId: created.session.sessionId,
           prompt: "sdk-gated-turn",
-          requestId: "req-slice1-send-1",
+          requestId: "req-receipt-send-1",
         });
         assert.equal(sent1.reused, false);
         assert.equal(sent1.session.sessionId, created.session.sessionId);
@@ -212,7 +212,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
             "-p",
             "sdk-gated-turn",
             "--request-id",
-            "req-slice1-send-1",
+            "req-receipt-send-1",
           ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
@@ -240,7 +240,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
           effort: "high",
           workspace: "inherit",
           prompt: "cli-gated-turn",
-          requestId: "req-slice1-invoke",
+          requestId: "req-receipt-invoke",
         });
         assert.equal(invoked.reused, false);
         assert.equal(invoked.session.effortSelection, "explicit");
@@ -262,7 +262,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
             "-p",
             "cli-gated-turn",
             "--request-id",
-            "req-slice1-invoke",
+            "req-receipt-invoke",
             "--detach",
           ],
           cwd: envCtx.repoDir,
@@ -298,7 +298,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
             "-p",
             "cli-gated-turn",
             "--request-id",
-            "req-slice1-invoke",
+            "req-receipt-invoke",
           ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
@@ -766,8 +766,8 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
           ...envCtx.env,
           STAR_WORKTREES_DIR: worktreesDir,
         };
-        const turnExecLogPath = path.join(envCtx.rootDir, "slice3-exec.jsonl");
-        const slowGate = path.join(envCtx.rootDir, "slice3-slow.gate");
+        const turnExecLogPath = path.join(envCtx.rootDir, "turn-exec.jsonl");
+        const slowGate = path.join(envCtx.rootDir, "slow-turn.gate");
 
         // Place an untracked model marker ONLY in repoDir (never committed, so clean worktrees lack it).
         writeFileSync(
@@ -1131,8 +1131,8 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
     { timeout: 60_000 },
     async (t) => {
       // 1. Pre-connect SDK invalid_argument validation with zero filesystem side effects.
-      const argRoot = mkdtempSync(path.join(tmpdir(), "star-08-args-"));
-      const argSockDir = mkdtempSync(path.join(tmpdir(), "s08a-"));
+      const argRoot = mkdtempSync(path.join(tmpdir(), "star-args-"));
+      const argSockDir = mkdtempSync(path.join(tmpdir(), "star-a-"));
       t.after(() => {
         rmSync(argRoot, { recursive: true, force: true });
         rmSync(argSockDir, { recursive: true, force: true });
@@ -1210,12 +1210,18 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
         {
           extraEnv: {
             STAR_HUB_URL: "http://127.0.0.1:4310",
-            STAR_HUB_INGEST_TOKEN: "tok-s3-hub",
+            STAR_HUB_INGEST_TOKEN: "tok-dispatch-hub",
           },
         },
         async (envCtx) => {
-          const sessionsFile = path.join(envCtx.rootDir, "sessions-s3.json");
-          const turnExecLogPath = path.join(envCtx.rootDir, "exec-s3.jsonl");
+          const sessionsFile = path.join(
+            envCtx.rootDir,
+            "sessions-dispatch.json",
+          );
+          const turnExecLogPath = path.join(
+            envCtx.rootDir,
+            "exec-dispatch.jsonl",
+          );
           const concurrentGate = path.join(envCtx.rootDir, "conc.gate");
 
           envCtx.writeFakeConfig({

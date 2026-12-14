@@ -29,7 +29,7 @@ export type InstalledCliPackage = {
   readonly binPath: string;
 };
 
-export type InstalledS4Clis = {
+export type InstalledClis = {
   readonly rootTempDir: string;
   readonly packDir: string;
   readonly star: InstalledCliPackage;
@@ -217,7 +217,7 @@ async function installTarballStandalone(
     path.join(installDir, "package.json"),
     `${JSON.stringify(
       {
-        name: `s4-isolated-${binName}-consumer`,
+        name: `isolated-${binName}-consumer`,
         version: "0.0.0",
         private: true,
       },
@@ -287,9 +287,9 @@ async function installTarballStandalone(
  * verifies zero workspace links or internal `@star/*` dependencies, and
  * installs each package into an isolated empty directory outside the repo.
  */
-export async function prepareInstalledS4Clis(
-  prefix = "star-s4-clis-",
-): Promise<InstalledS4Clis> {
+export async function installCliPackages(
+  prefix = "star-clis-",
+): Promise<InstalledClis> {
   const rootTempDir = await mkdtemp(path.join(tmpdir(), prefix));
   const packDir = path.join(rootTempDir, "packs");
   const starInstallDir = path.join(rootTempDir, "consumer-star");

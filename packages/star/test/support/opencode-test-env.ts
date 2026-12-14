@@ -158,7 +158,7 @@ export function assertPinnedOpenCodeBinary(pathEnvOverride?: string): {
 
 export function initIsolatedGitRepo(
   repoDir: string,
-  label = "opencode-s2",
+  label = "opencode-harness",
 ): void {
   mkdirSync(repoDir, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: repoDir });
@@ -210,7 +210,7 @@ export type IsolatedOpenCodeTestEnv = {
 
 /**
  * Provisions a completely isolated OpenCode XDG + HOME + DB environment inside
- * `packages/star/test-results/` for real `opencode v2.4.5` S2/S3 tests.
+ * `packages/star/test-results/` for real `opencode v2.4.5` harness tests.
  */
 export async function withIsolatedOpenCodeTestEnv(
   t: TestContext,
@@ -226,7 +226,7 @@ export async function withIsolatedOpenCodeTestEnv(
 ): Promise<void> {
   const binary = assertPinnedOpenCodeBinary();
   const base = ensurePackageTestResultsDir();
-  const rootDir = mkdtempSync(path.join(base, "opencode-s2-"));
+  const rootDir = mkdtempSync(path.join(base, "opencode-harness-"));
   const homeDir = path.join(rootDir, "home");
   const xdgRoot = path.join(rootDir, "xdg");
   const xdgData = path.join(xdgRoot, "data");
@@ -236,7 +236,7 @@ export async function withIsolatedOpenCodeTestEnv(
   const repoDir = path.join(rootDir, "repo-main");
   const stateDir = path.join(rootDir, "star-state");
   const dbPath = options.dbFilePath ?? path.join(rootDir, "opencode.db");
-  const sockDir = mkdtempSync(path.join(tmpdir(), "so2-"));
+  const sockDir = mkdtempSync(path.join(tmpdir(), "oc-"));
   const socketPath = path.join(sockDir, "d.sock");
 
   mkdirSync(homeDir, { recursive: true });
@@ -269,7 +269,7 @@ export async function withIsolatedOpenCodeTestEnv(
       : {}),
     STAR_STATE_DIR: stateDir,
     STAR_SOCKET_PATH: socketPath,
-    STAR_NODE_NAME: "opencode-s2-node",
+    STAR_NODE_NAME: "opencode-harness-node",
     ...options.extraEnv,
   });
 
@@ -354,7 +354,7 @@ export async function withIsolatedOpenCodeTestEnv(
         ),
         "utf8",
       );
-      t.diagnostic(`Preserved failed OpenCode S2 artifacts at ${rootDir}`);
+      t.diagnostic(`Preserved failed OpenCode harness artifacts at ${rootDir}`);
     }
     await stopDaemonGracefully();
     rmSync(sockDir, { recursive: true, force: true });

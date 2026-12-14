@@ -33,7 +33,7 @@ import {
   type Workspace,
 } from "@star/protocol";
 
-import type { StartedS4HubCompose } from "./s4-hub-compose.ts";
+import type { RunningHub } from "./hub-compose.ts";
 
 export type CliExecResult = {
   readonly exitCode: number;
@@ -680,11 +680,11 @@ async function seedIsolatedGitRepo(repoDir: string): Promise<string> {
   };
 
   await runGit(["init", "--initial-branch=main"]);
-  await runGit(["config", "user.name", "Star S4 Acceptance"]);
-  await runGit(["config", "user.email", "s4-acceptance@example.invalid"]);
+  await runGit(["config", "user.name", "Star E2E Acceptance"]);
+  await runGit(["config", "user.email", "e2e-acceptance@example.invalid"]);
   await writeFile(
     path.join(repoDir, "README.md"),
-    "# S4 Isolated Acceptance Repo\n",
+    "# Isolated Acceptance Repo\n",
     "utf8",
   );
   await runGit(["add", "README.md"]);
@@ -699,19 +699,19 @@ async function seedIsolatedGitRepo(repoDir: string): Promise<string> {
  */
 export async function createIsolatedNodeContext(options: {
   readonly mode: "fake" | "live";
-  readonly hub: StartedS4HubCompose;
+  readonly hub: RunningHub;
   readonly fakeBinDir?: string;
   readonly syncIntervalMs?: number;
   readonly initialHubMode?: "env" | "unconfigured";
 }): Promise<IsolatedNodeContext> {
   // Keep root prefix short so Unix domain socket paths always remain under 96 UTF-8 bytes.
-  const rootDir = await mkdtemp(path.join(tmpdir(), "s4n-"));
+  const rootDir = await mkdtemp(path.join(tmpdir(), "stn-"));
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
   const worktreesDir = path.join(rootDir, "wt");
   const socketPath = path.join(rootDir, "d.sock");
   const hubHomeDir = path.join(rootDir, "hub-home");
-  const nodeId = `node-s4-${options.mode}-${randomBytes(3).toString("hex")}`;
+  const nodeId = `node-e2e-${options.mode}-${randomBytes(3).toString("hex")}`;
   let preserveOnCleanup = false;
 
   try {

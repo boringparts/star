@@ -14,9 +14,9 @@ import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
 import { withIsolatedMcodeTestEnv } from "../support/acp-test-env.ts";
 import { runSharedAdapterContractSuite } from "../support/adapter-behavior-suite.ts";
 
-void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Completions server", () => {
+void describe("Real mcode 0.8.8 ACP adapter against local Fake OpenAI Completions server", () => {
   void it(
-    "passes shared S1/S2 adapter contract suite (tool write, HTTP 503 retry, streaming cancel, cold resume)",
+    "passes shared adapter contract suite (tool write, HTTP 503 retry, streaming cancel, cold resume)",
     { timeout: 120_000 },
     async () => {
       await withIsolatedMcodeTestEnv(async (ctx) => {
@@ -42,7 +42,7 @@ void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Complet
           shellWriteCheck: {
             prompt: "contract-shell-write",
             relativePath: "shared-contract/file.txt",
-            expectedContent: "shared-s1-s2\n",
+            expectedContent: "shared-contract\n",
           },
           willRetryPrompt: "contract-will-retry",
           interruptPrompt: "contract-hang-interrupt",
@@ -220,7 +220,7 @@ void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Complet
             {
               protocolVersion: 1,
               clientCapabilities: {},
-              clientInfo: { name: "star-s2-prealloc", version: "1.0.0" },
+              clientInfo: { name: "star-prealloc", version: "1.0.0" },
             },
             15_000,
           );
@@ -350,7 +350,7 @@ void describe("S2 real mcode 0.8.8 ACP adapter against local Fake OpenAI Complet
                 {
                   protocolVersion: 1,
                   clientCapabilities: {},
-                  clientInfo: { name: "star-s2-load-probe", version: "1.0.0" },
+                  clientInfo: { name: "star-load-probe", version: "1.0.0" },
                 },
                 15_000,
               );

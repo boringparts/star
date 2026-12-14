@@ -29,7 +29,7 @@ import {
 } from "../support/acp-test-env.ts";
 import { testResultsRoot } from "../support/codex-test-env.ts";
 
-void describe("S3 real ACP handshake and version checks for mcode and unauthenticated agy", () => {
+void describe("Real ACP handshake and version checks for mcode and unauthenticated agy", () => {
   void it(
     "verifies pinned agy initialize capabilities and clean unauthenticated auth_failed status without --cloud_code_endpoint",
     { timeout: 30_000 },
@@ -58,7 +58,7 @@ void describe("S3 real ACP handshake and version checks for mcode and unauthenti
             {
               protocolVersion: 1,
               clientCapabilities: {},
-              clientInfo: { name: "star-s3-probe", version: "1.0.0" },
+              clientInfo: { name: "star-acp-probe", version: "1.0.0" },
             },
             15_000,
           );
@@ -99,7 +99,9 @@ void describe("S3 real ACP handshake and version checks for mcode and unauthenti
     async () => {
       const mcode = await assertPinnedMcodeBinary(process.env.PATH);
       mkdirSync(testResultsRoot, { recursive: true });
-      const rootDir = mkdtempSync(path.join(testResultsRoot, "mcode-s3-"));
+      const rootDir = mkdtempSync(
+        path.join(testResultsRoot, "mcode-handshake-"),
+      );
       const homeDir = path.join(rootDir, "home");
       const dataDir = path.join(rootDir, "minimax-data");
       const workDir = path.join(rootDir, "work");
@@ -125,7 +127,7 @@ void describe("S3 real ACP handshake and version checks for mcode and unauthenti
           {
             protocolVersion: 1,
             clientCapabilities: {},
-            clientInfo: { name: "star-s3-probe", version: "1.0.0" },
+            clientInfo: { name: "star-acp-probe", version: "1.0.0" },
           },
           15_000,
         );

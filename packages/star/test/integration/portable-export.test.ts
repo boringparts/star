@@ -36,8 +36,8 @@ import {
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
 
-const TEST_HUB_INGEST_TOKEN = "s1-portable-export-ingest-token";
-const TEST_HUB_READ_TOKEN = "s1-portable-export-read-token";
+const TEST_HUB_INGEST_TOKEN = "portable-export-ingest-token";
+const TEST_HUB_READ_TOKEN = "portable-export-read-token";
 
 type StructuredEnvelope<T> = {
   readonly kind: string;
@@ -70,7 +70,7 @@ async function startTempHubServer(t: {
   readonly baseUrl: string;
   readonly stop: () => Promise<void>;
 }> {
-  const hubDir = mkdtempSync(path.join(tmpdir(), "star-s1-export-hub-"));
+  const hubDir = mkdtempSync(path.join(tmpdir(), "star-export-hub-"));
   const hubEntry = fileURLToPath(import.meta.resolve("@star/api/server"));
   const proc = spawn(
     process.execPath,
@@ -273,7 +273,7 @@ async function createMockSocketDaemon(options: {
   };
 }
 
-void describe("S1 unified portable offline export across local daemon and Hub", () => {
+void describe("Unified portable offline export across local daemon and Hub", () => {
   void it(
     "matches local SDK/CLI exports and Hub exports line-by-line & byte-for-byte, isolates local_only/empty/unarchived sessions, handles --strict & notFound, and survives offline relocation",
     { timeout: 90_000 },
@@ -292,7 +292,7 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
         },
         async (envCtx) => {
           const paths = resolveStarPaths(envCtx.env, envCtx.repoDir);
-          const nodeId = envCtx.env.STAR_NODE_NAME ?? "node-s1-export";
+          const nodeId = envCtx.env.STAR_NODE_NAME ?? "node-export";
           const storage = new StarStorage({
             dbPath: paths.dbPath,
             stateDir: paths.stateDir,
@@ -759,7 +759,7 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
           });
 
           const exportWorkRoot = mkdtempSync(
-            path.join(tmpdir(), "star-s1-export-bundles-"),
+            path.join(tmpdir(), "star-export-bundles-"),
           );
           t.after(() => {
             rmSync(exportWorkRoot, { recursive: true, force: true });
@@ -1185,9 +1185,7 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
     "rejects missing/unsafe/conflicting attachment metadata, size/hash mismatch, NDJSON truncation, and interrupted attachment stream without modifying pre-existing exports or unrelated files",
     { timeout: 30_000 },
     async (t) => {
-      const workDir = mkdtempSync(
-        path.join(tmpdir(), "star-s1-export-neg-mock-"),
-      );
+      const workDir = mkdtempSync(path.join(tmpdir(), "star-export-neg-mock-"));
       t.after(() => {
         rmSync(workDir, { recursive: true, force: true });
       });
@@ -1853,7 +1851,7 @@ void describe("S1 unified portable offline export across local daemon and Hub", 
           });
 
           const bundleRoot = mkdtempSync(
-            path.join(tmpdir(), "star-s1-hash-parity-"),
+            path.join(tmpdir(), "star-hash-parity-"),
           );
           t.after(() => {
             rmSync(bundleRoot, { recursive: true, force: true });

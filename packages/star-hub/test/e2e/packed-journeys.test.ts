@@ -48,7 +48,7 @@ function packToDir(pkgDir: string, packDir: string): string {
 }
 
 void test(
-  "installs single packed star-hub tarball in an empty consumer directory under Node 24.0.0 and runs S4 Hub journeys",
+  "installs single packed star-hub tarball in an empty consumer directory under Node 24.0.0 and runs Hub query and export journeys",
   { timeout: 180_000 },
   async () => {
     assert.equal(process.versions.node, "24.0.0");

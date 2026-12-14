@@ -473,12 +473,12 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
       });
 
       try {
-        // Step 1: S1 turn 1 on worker_1
+        // Step 1: Session A turn 1 on worker_1
         let w1Id = "";
         const s1t1 = await adapter.runTurn(
           {
-            sessionId: "ses_s1",
-            turnId: "trn_s1_1",
+            sessionId: "ses_a",
+            turnId: "trn_a_1",
             target: { harness: "codex", model: "mock-model" },
             prompt: "TURN1_CTX",
             cwd: dir,
@@ -493,15 +493,15 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         const s1NativeId = s1t1.observedTarget?.nativeSessionId;
         assert.ok(s1NativeId !== undefined);
 
-        // Step 2: S2 occupies worker_1 while S1 runs turn 2 on worker_2 (must thread/resume)
-        const s2Gate = path.join(dir, "release-s2.flag");
+        // Step 2: Session B occupies worker_1 while Session A runs turn 2 on worker_2 (must thread/resume)
+        const sesBGate = path.join(dir, "release-b.flag");
         let s2WorkerId = "";
         const s2Promise = adapter.runTurn(
           {
-            sessionId: "ses_s2",
-            turnId: "trn_s2_1",
+            sessionId: "ses_b",
+            turnId: "trn_b_1",
             target: { harness: "codex", model: "mock-model" },
-            prompt: `wait-file:${s2Gate}`,
+            prompt: `wait-file:${sesBGate}`,
             cwd: dir,
             tracingEnabled: false,
           },
@@ -516,8 +516,8 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         let w2Id = "";
         const s1t2 = await adapter.runTurn(
           {
-            sessionId: "ses_s1",
-            turnId: "trn_s1_2",
+            sessionId: "ses_a",
+            turnId: "trn_a_2",
             nativeSessionId: s1NativeId,
             target: { harness: "codex", model: "mock-model" },
             prompt: "TURN2_CTX",
@@ -534,8 +534,8 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         assert.ok(s1t2.resultText?.includes("RESUMED@"));
         assert.ok(s1t2.resultText?.includes("TURN2_CTX"));
 
-        // Release S2 so both worker_1 and worker_2 are idle
-        writeFileSync(s2Gate, "go", "utf8");
+        // Release Session B so both worker_1 and worker_2 are idle
+        writeFileSync(sesBGate, "go", "utf8");
         const s2Out = await s2Promise;
         assert.equal(s2Out.status, "completed");
 
@@ -543,8 +543,8 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         let w3Id = "";
         const s1t3 = await adapter.runTurn(
           {
-            sessionId: "ses_s1",
-            turnId: "trn_s1_3",
+            sessionId: "ses_a",
+            turnId: "trn_a_3",
             nativeSessionId: s1NativeId,
             target: { harness: "codex", model: "mock-model" },
             prompt: "TURN3_CTX",
@@ -562,17 +562,17 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         assert.ok(s1t3.resultText?.includes("TURN2_CTX"));
         assert.ok(s1t3.resultText?.includes("TURN3_CTX"));
 
-        // Step 3b: Now occupy worker_1 with S2, occupy worker_2 with S3, release S2 so worker_1 is idle while worker_2 is busy ->
-        // S1 turn 4 MUST fall back to worker_1 AND execute thread/resume (never skip!)
-        const s2Gate2 = path.join(dir, "release-s2-2.flag");
+        // Step 3b: Now occupy worker_1 with Session B, occupy worker_2 with Session C, release Session B so worker_1 is idle while worker_2 is busy ->
+        // Session A turn 4 MUST fall back to worker_1 AND execute thread/resume (never skip!)
+        const sesBGate2 = path.join(dir, "release-b-2.flag");
         let s2bWorkerId = "";
         const s2bPromise = adapter.runTurn(
           {
-            sessionId: "ses_s2",
-            turnId: "trn_s2_2",
+            sessionId: "ses_b",
+            turnId: "trn_b_2",
             nativeSessionId: s2Out.observedTarget?.nativeSessionId,
             target: { harness: "codex", model: "mock-model" },
-            prompt: `wait-file:${s2Gate2}`,
+            prompt: `wait-file:${sesBGate2}`,
             cwd: dir,
             tracingEnabled: false,
           },
@@ -584,14 +584,14 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         await new Promise((r) => setTimeout(r, 80));
         assert.equal(s2bWorkerId, w1Id);
 
-        const s3Gate = path.join(dir, "release-s3.flag");
+        const sesCGate = path.join(dir, "release-c.flag");
         let s3WorkerId = "";
         const s3Promise = adapter.runTurn(
           {
-            sessionId: "ses_s3",
-            turnId: "trn_s3_1",
+            sessionId: "ses_c",
+            turnId: "trn_c_1",
             target: { harness: "codex", model: "mock-model" },
-            prompt: `wait-file:${s3Gate}`,
+            prompt: `wait-file:${sesCGate}`,
             cwd: dir,
             tracingEnabled: false,
           },
@@ -603,14 +603,14 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         await new Promise((r) => setTimeout(r, 80));
         assert.equal(s3WorkerId, w2Id);
 
-        writeFileSync(s2Gate2, "go", "utf8");
+        writeFileSync(sesBGate2, "go", "utf8");
         await s2bPromise;
 
         let w4Id = "";
         const s1t4 = await adapter.runTurn(
           {
-            sessionId: "ses_s1",
-            turnId: "trn_s1_4",
+            sessionId: "ses_a",
+            turnId: "trn_a_4",
             nativeSessionId: s1NativeId,
             target: { harness: "codex", model: "mock-model" },
             prompt: "TURN4_CTX",
@@ -622,7 +622,7 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
             w4Id = w.workerId;
           },
         );
-        writeFileSync(s3Gate, "go", "utf8");
+        writeFileSync(sesCGate, "go", "utf8");
         await s3Promise;
 
         assert.equal(s1t4.status, "completed");
@@ -662,7 +662,7 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         PWD: path.join(dir, "deleted-nonexistent-cwd"),
       });
 
-      // Optional 1: probeQuota succeeds even when PWD does not exist
+      // probeQuota succeeds even when PWD does not exist
       const quotaPool = new StdioWorkerPool();
       const quotaAdapter = new CodexAdapter({
         daemonEnv: env,
@@ -817,7 +817,7 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         assert.ok(tx2.items.some((i) => i.nativeItemId === "rs_nl"));
         assert.ok(tx2.items.some((i) => i.nativeItemId === "msg_nl"));
 
-        // 3. Optional 3: shutdown() while a turn is inflight drains settleTurn before closing SQLite
+        // 3. shutdown() while a turn is inflight drains settleTurn before closing SQLite
         const invHang = await coordinator.invoke({
           harness: "codex",
           model: "mock-model",
@@ -1142,7 +1142,11 @@ rl.on("line", (line) => {
         execFileSync("git", ["config", "user.name", "Star Test"], {
           cwd: repoDir,
         });
-        writeFileSync(path.join(repoDir, "README.md"), "# codex 06\n", "utf8");
+        writeFileSync(
+          path.join(repoDir, "README.md"),
+          "# codex repo\n",
+          "utf8",
+        );
         execFileSync("git", ["add", "README.md"], { cwd: repoDir });
         execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 
@@ -1211,7 +1215,7 @@ rl.on("line", (line) => {
   }
   if (msg.method === "thread/start") {
     threadSeq += 1;
-    const tid = "thr_06_" + String(process.pid) + "_" + String(threadSeq);
+    const tid = "thr_uc_" + String(process.pid) + "_" + String(threadSeq);
     reply(msg.id, {
       thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
       model: msg.params.model,
@@ -1236,7 +1240,7 @@ rl.on("line", (line) => {
     }
 
     turnSeq += 1;
-    const turnId = "trn_06_" + String(process.pid) + "_" + String(turnSeq);
+    const turnId = "trn_uc_" + String(process.pid) + "_" + String(turnSeq);
 
     if (prompt === "crash-with-live-tool") {
       const toolTarget = path.join(cwd, "tool-bg-output.txt");
@@ -1308,7 +1312,7 @@ rl.on("line", (line) => {
         const storage = new StarStorage({
           dbPath: path.join(stateDir, "star.sqlite"),
           stateDir,
-          nodeId: "node-codex-06",
+          nodeId: "node-codex-contract",
         });
         const coordinator = new DaemonCoordinator({
           storage,

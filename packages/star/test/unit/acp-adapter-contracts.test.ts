@@ -1531,8 +1531,8 @@ void describe("acp-adapter contracts", () => {
     }
   });
 
-  void it("MF-1: reports pgid on workerHandle and lets close --force / kill terminate unknown ACP turn process groups", async () => {
-    const dir = createTempDir("acp-mf1-pgid-");
+  void it("reports pgid on workerHandle and lets close --force / kill terminate unknown ACP turn process groups", async () => {
+    const dir = createTempDir("acp-pgid-");
     const binDir = path.join(dir, "bin");
     const repoDir = path.join(dir, "repo");
     const stateDir = path.join(dir, "state");
@@ -1544,7 +1544,7 @@ void describe("acp-adapter contracts", () => {
       cwd: repoDir,
     });
     execFileSync("git", ["config", "user.name", "Star Test"], { cwd: repoDir });
-    writeFileSync(path.join(repoDir, "README.md"), "# mf1\n", "utf8");
+    writeFileSync(path.join(repoDir, "README.md"), "# acp pgid\n", "utf8");
     execFileSync("git", ["add", "README.md"], { cwd: repoDir });
     execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 
@@ -1611,7 +1611,7 @@ void describe("acp-adapter contracts", () => {
       rpcLogPath: path.join(dir, "daemon-rpc.log"),
       argvLogPath: daemonArgvLogPath,
     });
-    const sockDir = mkdtempSync(path.join(os.tmpdir(), "acp-mf1-sock-"));
+    const sockDir = mkdtempSync(path.join(os.tmpdir(), "acp-sock-"));
     tempDirs.push(sockDir);
     const socketPath = path.join(sockDir, "d.sock");
     const daemonEnv = sanitizeIsolatedBaseEnv(process.env, {
@@ -1714,8 +1714,8 @@ void describe("acp-adapter contracts", () => {
     }
   });
 
-  void it("MF-3: persists placeholder rawInput updates, in_progress input completeness=complete, no-rawInput/Output frames, native_other, and link-only ptc.child_calls in SQLite", async () => {
-    const dir = createTempDir("acp-mf3-coord-");
+  void it("persists placeholder rawInput updates, in_progress input completeness=complete, no-rawInput/Output frames, native_other, and link-only ptc.child_calls in SQLite", async () => {
+    const dir = createTempDir("acp-coord-");
     const binDir = path.join(dir, "bin");
     const repoDir = path.join(dir, "repo");
     const stateDir = path.join(dir, "state");
@@ -1727,7 +1727,7 @@ void describe("acp-adapter contracts", () => {
       cwd: repoDir,
     });
     execFileSync("git", ["config", "user.name", "Star Test"], { cwd: repoDir });
-    writeFileSync(path.join(repoDir, "README.md"), "# mf3\n", "utf8");
+    writeFileSync(path.join(repoDir, "README.md"), "# acp coord\n", "utf8");
     execFileSync("git", ["add", "README.md"], { cwd: repoDir });
     execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 
@@ -1741,7 +1741,7 @@ void describe("acp-adapter contracts", () => {
     const storage = new StarStorage({
       dbPath: path.join(stateDir, "star.sqlite"),
       stateDir,
-      nodeId: "node-mf3",
+      nodeId: "node-acp-coord",
       minFreeDiskBytes: 0,
     });
     const coordinator = new DaemonCoordinator({
@@ -1861,8 +1861,8 @@ void describe("acp-adapter contracts", () => {
     }
   });
 
-  void it("MF-5 & Optional #2: records pre-prompt 401/429 quota_snapshot, aborts agy usage on shutdown without 20s tail, and falls back to stdout on error", async () => {
-    const dir = createTempDir("acp-mf5-");
+  void it("records pre-prompt 401/429 quota_snapshot, aborts agy usage on shutdown without 20s tail, and falls back to stdout on error", async () => {
+    const dir = createTempDir("acp-quota-");
     const binDir = path.join(dir, "bin");
     mkdirSync(binDir, { recursive: true });
     const rpcLogPath = path.join(dir, "rpc.log");
@@ -1966,7 +1966,7 @@ void describe("acp-adapter contracts", () => {
       "agy usage --json child process leaked after shutdown()",
     );
 
-    // 3. Optional #2: empty stderr + 429 on stdout falls back to stdout in probeQuota().
+    // 3. Empty stderr + 429 on stdout falls back to stdout in probeQuota().
     installFakeAcpBinary(binDir, "agy", {
       versionString: "agy 1.5.30",
       scenario: "usage_stdout_429",
@@ -1986,7 +1986,7 @@ void describe("acp-adapter contracts", () => {
     }
   });
 
-  void it("Evidence 3: settles cancel-vs-end_turn as completed and cancel-vs-natural-error as failed", async () => {
+  void it("settles cancel-vs-end_turn as completed and cancel-vs-natural-error as failed", async () => {
     const dir = createTempDir("acp-cancel-race-");
     const binDir = path.join(dir, "bin");
     mkdirSync(binDir, { recursive: true });
@@ -2099,7 +2099,11 @@ void describe("acp-adapter contracts", () => {
       execFileSync("git", ["config", "user.name", "Star Test"], {
         cwd: repoDir,
       });
-      writeFileSync(path.join(repoDir, "README.md"), "# acp 06\n", "utf8");
+      writeFileSync(
+        path.join(repoDir, "README.md"),
+        "# acp dispatch\n",
+        "utf8",
+      );
       execFileSync("git", ["add", "README.md"], { cwd: repoDir });
       execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 
@@ -2270,7 +2274,7 @@ rl.on("line", (line) => {
       const storage = new StarStorage({
         dbPath: path.join(stateDir, "star.sqlite"),
         stateDir,
-        nodeId: "node-acp-06",
+        nodeId: "node-acp-dispatch",
       });
       const coordinator = new DaemonCoordinator({
         storage,
@@ -3029,7 +3033,11 @@ rl.on("line", (line) => {
       execFileSync("git", ["config", "user.name", "Star Test"], {
         cwd: repoDir,
       });
-      writeFileSync(path.join(repoDir, "README.md"), "# cross 06 07\n", "utf8");
+      writeFileSync(
+        path.join(repoDir, "README.md"),
+        "# acp cross-session\n",
+        "utf8",
+      );
       execFileSync("git", ["add", "README.md"], { cwd: repoDir });
       execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 

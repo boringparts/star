@@ -126,7 +126,7 @@ function assertPathOperation(
   return asSchema(pathEntry[method], `${method.toUpperCase()} ${apiPath}`);
 }
 
-void describe("S3 OpenCode OpenAPI schema drift check", () => {
+void describe("OpenCode OpenAPI schema compatibility", () => {
   void it(
     "fails explicitly when the pinned opencode binary is missing or version-mismatched",
     { timeout: 60_000 },
@@ -158,7 +158,7 @@ void describe("S3 OpenCode OpenAPI schema drift check", () => {
     async () => {
       const { executable, version } = assertPinnedOpenCodeBinary();
 
-      await withPackageTempDir("opencode-s3-", async (tempDir) => {
+      await withPackageTempDir("opencode-schema-", async (tempDir) => {
         const homeDir = path.join(tempDir, "home");
         const xdgData = path.join(tempDir, "xdg-data");
         const xdgConfig = path.join(tempDir, "xdg-config");
@@ -168,7 +168,7 @@ void describe("S3 OpenCode OpenAPI schema drift check", () => {
           mkdirSync(dir, { recursive: true });
         }
 
-        const password = "s3-contract-password-entropy";
+        const password = "opencode-contract-password-entropy";
         const child = spawn(executable, ["serve", "--stdio", "--port", "0"], {
           cwd: tempDir,
           stdio: ["pipe", "pipe", "pipe"],

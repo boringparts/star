@@ -144,7 +144,7 @@ function spawnDaemonEntryDirect(options: {
   });
 }
 
-void describe("S1 daemon lifetime owner lock, IPC v2 handshake payloads, and stable node identity", () => {
+void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable node identity", () => {
   void it(
     "holds a state-dir lifetime owner lock across STAR_SOCKET_PATH and symlink aliases so a second daemon cannot corrupt inflight turns or hijack another node's socket",
     { timeout: 60_000 },

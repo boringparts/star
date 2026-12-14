@@ -46,10 +46,10 @@ import {
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
 
-const INGEST_TOKEN_A = "t07-ingest-token-a";
-const INGEST_TOKEN_B = "t07-ingest-token-b";
-const READ_TOKEN_A = "t07-read-token-a";
-const READ_TOKEN_B = "t07-read-token-b";
+const INGEST_TOKEN_A = "sync-ingest-token-a";
+const INGEST_TOKEN_B = "sync-ingest-token-b";
+const READ_TOKEN_A = "sync-read-token-a";
+const READ_TOKEN_B = "sync-read-token-b";
 
 function sha256Bytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -870,7 +870,7 @@ if (${JSON.stringify(name)} === "agy" && args[0] === "usage" && args.includes("-
   installAcpMock("mcode", "0.8.8");
 }
 
-void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection", () => {
+void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", () => {
   void it(
     "syncs four-harness protocols with offline faults, dropped ACKs, URL switching, local_only freeze, and survives local DB wipe",
     { timeout: 120_000 },
@@ -905,7 +905,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
           {
             extraEnv: {
               PATH: `${binDir}:${process.env.PATH ?? ""}`,
-              STAR_NODE_NAME: "node-s1-sync",
+              STAR_NODE_NAME: "node-sync",
               STAR_HUB_SYNC_INTERVAL_MS: "150",
               STAR_DISABLE_AGY_QUOTA: "0",
             },
@@ -1175,7 +1175,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
             await waitFor(
               async () => {
                 const res = await hubARead.api.v1.nodes[":nodeId"].$get({
-                  param: { nodeId: "node-s1-sync" },
+                  param: { nodeId: "node-sync" },
                 });
                 if (res.status !== 200) return undefined;
                 const nodeData = (await res.json()) as HubNodeDetailResponse;
@@ -1256,7 +1256,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
             const nodeA = await waitFor(
               async () => {
                 const nodeARes = await hubARead.api.v1.nodes[":nodeId"].$get({
-                  param: { nodeId: "node-s1-sync" },
+                  param: { nodeId: "node-sync" },
                 });
                 if (nodeARes.status !== 200) return undefined;
                 const payload =
@@ -1940,7 +1940,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
             const hubBNodeAfterRetire = await waitFor(
               async () => {
                 const res = await hubBRead.api.v1.nodes[":nodeId"].$get({
-                  param: { nodeId: "node-s1-sync" },
+                  param: { nodeId: "node-sync" },
                 });
                 if (res.status !== 200) return undefined;
                 const payload = (await res.json()) as HubNodeDetailResponse;
@@ -1985,7 +1985,7 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               parseStructuredData<{
                 readonly diagnostics: { readonly nodeId: string };
               }>(rebuiltDoc.stdout).data.diagnostics.nodeId,
-              "node-s1-sync",
+              "node-sync",
             );
 
             const hubAAfterWipe = await getHubSession(sidMcode);
@@ -2834,14 +2834,14 @@ rl.on("line", (line) => {
                 updates: [
                   {
                     sessionUpdate: "tool_call",
-                    toolCallId: "tc_cap_s1",
+                    toolCallId: "tc_cap_1",
                     title: "shell",
                     status: "completed",
                     rawOutput: { output: "X".repeat(6000) },
                   },
                   {
                     sessionUpdate: "agent_message_chunk",
-                    messageId: "msg_cap_s1",
+                    messageId: "msg_cap_1",
                     content: { type: "text", text: "Y".repeat(6000) },
                   },
                 ],

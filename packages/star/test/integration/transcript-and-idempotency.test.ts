@@ -26,7 +26,7 @@ async function waitForFile(filePath: string, timeoutMs = 2000): Promise<void> {
   assert.equal(existsSync(filePath), true, `Timed out waiting for ${filePath}`);
 }
 
-void describe("S1 transcript completeness, folding, and invoke requestId idempotency", () => {
+void describe("Transcript completeness, folding, and invoke requestId idempotency", () => {
   void it(
     "preserves full transcripts, attachments, parent-child tools, unknown fields, and completeness distinctions while keeping large text out of logs",
     { timeout: 60_000 },

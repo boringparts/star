@@ -71,9 +71,9 @@ async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<void> {
   }
 }
 
-void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => {
+void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
   void it(
-    "passes the 01 reusable minimal adapter behavior suite against real codex app-server",
+    "passes the reusable minimal adapter behavior suite against real codex app-server",
     { timeout: 30_000 },
     async (t) => {
       const hostHome = os.homedir();
@@ -131,7 +131,7 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
                       callId: "call_suite_write",
                       name: "exec_command",
                       arguments: {
-                        cmd: "mkdir -p generated && printf 'codex-s2-suite\\n' > generated/codex-output.txt",
+                        cmd: "mkdir -p generated && printf 'codex-suite\\n' > generated/codex-output.txt",
                       },
                     },
                   ],
@@ -162,7 +162,7 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
                 unsupportedEffort: "ultra-nonexistent-effort",
                 workspaceWriteFile: {
                   relativePath: "generated/codex-output.txt",
-                  expectedContent: "codex-s2-suite\n",
+                  expectedContent: "codex-suite\n",
                   prompt: "write-codex-file",
                 },
                 hangPrompt: "hang-codex-turn",
@@ -1479,7 +1479,7 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
               const storage = new StarStorage({
                 dbPath: paths.dbPath,
                 stateDir: paths.stateDir,
-                nodeId: "codex-s2-node",
+                nodeId: "codex-harness-node",
               });
               try {
                 const accepted = storage.acceptInvoke({
@@ -1668,7 +1668,7 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
             const crashInspectStorage = new StarStorage({
               dbPath: crashPaths.dbPath,
               stateDir: crashPaths.stateDir,
-              nodeId: "codex-s2-node",
+              nodeId: "codex-harness-node",
             });
             let crashNativeThreadId: string | undefined;
             try {

@@ -127,9 +127,9 @@ async function waitForTurnTerminal(
   throw new Error(`Timed out waiting for turn ${turnId} to finish`);
 }
 
-void describe("S1 archive intent adjudication and local-only isolation", () => {
+void describe("Archive intent adjudication and local-only isolation", () => {
   void it("adjudicates kernel archive-intent conflicts at HTTP IPC before session creation, preserves requestId idempotency first, and never leaks tokens", async () => {
-    const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-intent-kern-"));
+    const rootDir = mkdtempSync(path.join(tmpdir(), "star-intent-kern-"));
     let coord: DaemonCoordinator | undefined;
     try {
       const stateDirRaw = path.join(rootDir, "state");
@@ -175,7 +175,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
         const storage = new StarStorage({
           dbPath: path.join(stateDir, "star.db"),
           stateDir,
-          nodeId: "node-s1-kernel",
+          nodeId: "node-intent-kernel",
         });
         const coordinator = new DaemonCoordinator({
           storage,
@@ -357,7 +357,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
       // Unapplied disk edit to config.json -> 409 UNAPPLIED_NODE_CONFIG, while Step 0 requestId replay still succeeds!
       writeNodeConfigAtomic(stateDir, {
         schemaVersion: 1,
-        nodeId: "node-s1-kernel",
+        nodeId: "node-intent-kernel",
         defaultHubUrl: hubA,
         hubs: {
           [hubA]: {
@@ -784,7 +784,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
   });
 
   void it("marks 429 rate-limit quota snapshots from local-only turns as local_only_turn and excludes them from outbox and node sync telemetry", async () => {
-    const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-quota-kern-"));
+    const rootDir = mkdtempSync(path.join(tmpdir(), "star-quota-kern-"));
     let coord: DaemonCoordinator | undefined;
     try {
       const stateDirRaw = path.join(rootDir, "state");
@@ -799,7 +799,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
 
       writeNodeConfigAtomic(stateDir, {
         schemaVersion: 1,
-        nodeId: "node-s1-quota-kern",
+        nodeId: "node-quota-kern",
         defaultHubUrl: hubA,
         hubs: {
           [hubA]: {
@@ -853,7 +853,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
       const storage = new StarStorage({
         dbPath: path.join(stateDir, "star.db"),
         stateDir,
-        nodeId: "node-s1-quota-kern",
+        nodeId: "node-quota-kern",
       });
       coord = new DaemonCoordinator({
         storage,
@@ -1008,9 +1008,9 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
       async (ctx) => {
         const hubA = "http://127.0.0.1:4395";
         const hubB = "http://127.0.0.1:4396";
-        const tokenA = "tok_s1_alpha_secret";
-        const tokenB = "tok_s1_bravo_secret";
-        const readTok = "tok_s1_read_secret";
+        const tokenA = "tok_alpha_secret";
+        const tokenB = "tok_bravo_secret";
+        const readTok = "tok_read_secret";
 
         // Reserve guaranteed closed loopback port & mock 401 server for offline/auth tests.
         const closedServer = createServer();
@@ -1049,12 +1049,12 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
             harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
-            requestId: "req-s1-existing",
+            requestId: "req-existing",
           });
           const existingTurn = await sdkClean.sendTurnAndWait({
             sessionId: existingCreated.session.sessionId,
             prompt: "initial-existing-turn",
-            requestId: "req-s1-existing-turn",
+            requestId: "req-existing-turn",
           });
           assert.equal(existingTurn.turn.status, "completed");
 
@@ -1065,7 +1065,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
                 harness: "mcode",
                 model: "acme/shared-model",
                 workspace: "inherit",
-                requestId: "req-s1-existing",
+                requestId: "req-existing",
                 localOnly: true,
               }),
             (err: unknown) =>
@@ -1085,7 +1085,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
               "--workspace",
               "inherit",
               "--request-id",
-              "req-s1-existing",
+              "req-existing",
               "--local-only",
             ],
           });
@@ -1271,7 +1271,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
               harness: "mcode",
               model: "acme/shared-model",
               workspace: "inherit",
-              requestId: "req-s1-existing",
+              requestId: "req-existing",
             });
             assert.equal(replayFromBadEnv.reused, true);
             assert.equal(
@@ -1743,7 +1743,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
     } as const;
 
     const startProxiedBuiltHub = async (label: string) => {
-      const hubRoot = mkdtempSync(path.join(tmpdir(), `star-s1-${label}-`));
+      const hubRoot = mkdtempSync(path.join(tmpdir(), `star-proxy-${label}-`));
       const dbPath = path.join(hubRoot, "hub.sqlite");
       const ingestToken = `ingest_${label}_token`;
       const readToken = `read_${label}_token`;
@@ -2316,7 +2316,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
   });
 
   void it("suspends background outbox sync and preserves hub_sync_state during corrupt-config startup across ephemeral and clean terminals until setup repairs config", async (t) => {
-    const hubToken = "tok_s1_corrupt_resume";
+    const hubToken = "tok_corrupt_resume";
     let rejectWith503 = false;
     let ingestBatchCount = 0;
     const ackedSessionIds = new Set<string>();

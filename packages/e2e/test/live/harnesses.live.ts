@@ -21,9 +21,9 @@ import {
 import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
 
 import {
-  prepareInstalledS4Clis,
-  type InstalledS4Clis,
-} from "../support/s4-cli-packages.ts";
+  installCliPackages,
+  type InstalledClis,
+} from "../support/cli-install.ts";
 import {
   assertGitRepoUnmodified,
   createIsolatedNodeContext,
@@ -47,12 +47,12 @@ import {
   type CliExecResult,
   type IsolatedNodeContext,
   type PreCleanupCheckResult,
-} from "../support/s4-cli-runner.ts";
-import { moveAndVerifyOfflineExport } from "../support/s4-export-verify.ts";
+} from "../support/cli-runner.ts";
 import {
   startIsolatedHubCompose,
-  type StartedS4HubCompose,
-} from "../support/s4-hub-compose.ts";
+  type RunningHub,
+} from "../support/hub-compose.ts";
+import { moveAndVerifyOfflineExport } from "../support/verify-export.ts";
 
 type LivePathKey =
   | "codex"
@@ -159,7 +159,7 @@ const COMMON_CREDENTIAL_ENV_KEYS = [
   "STAR_HUB_READ_TOKEN",
 ] as const;
 
-function collectLiveRedactionSecrets(hub: StartedS4HubCompose): string[] {
+function collectLiveRedactionSecrets(hub: RunningHub): string[] {
   const secretSet = new Set<string>([hub.ingestToken, hub.readToken]);
   for (const key of COMMON_CREDENTIAL_ENV_KEYS) {
     const val = process.env[key]?.trim();
@@ -527,7 +527,7 @@ async function waitForTurnWithInterruptGuard(options: {
   );
 }
 
-void test("S4 live four-harness five-path release acceptance: Docker Hub + standalone CLIs + persistence", async () => {
+void test("Live four-harness five-path release acceptance: Docker Hub + standalone CLIs + persistence", async () => {
   const reportByPath = new Map<LivePathKey, LivePathReport>(
     LIVE_PATH_ORDER.map((pathKey) => [
       pathKey,
@@ -542,8 +542,8 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
     ]),
   );
 
-  let clis: InstalledS4Clis | undefined;
-  let hub: StartedS4HubCompose | undefined;
+  let clis: InstalledClis | undefined;
+  let hub: RunningHub | undefined;
   let nodeCtx: IsolatedNodeContext | undefined;
   let daemonPid: number | undefined;
   let secrets: string[] = [];
@@ -566,7 +566,7 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
   let fatalErrorMessage: string | undefined;
 
   try {
-    clis = await prepareInstalledS4Clis("star-s4-live-clis-");
+    clis = await installCliPackages("star-live-clis-");
     hub = await startIsolatedHubCompose({ mode: "live" });
     nodeCtx = await createIsolatedNodeContext({ mode: "live", hub });
     secrets = collectLiveRedactionSecrets(hub);
@@ -704,8 +704,8 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
       let targetUnconfirmedStop = false;
 
       try {
-        const secretA = `S4A-${target.slug}-${randomBytes(6).toString("hex")}`;
-        const secretB = `S4B-${target.slug}-${randomBytes(6).toString("hex")}`;
+        const secretA = `LIVEA-${target.slug}-${randomBytes(6).toString("hex")}`;
+        const secretB = `LIVEB-${target.slug}-${randomBytes(6).toString("hex")}`;
 
         const createArgs = [
           "create",
@@ -1553,7 +1553,7 @@ void test("S4 live four-harness five-path release acceptance: Docker Hub + stand
     await mkdir(path.dirname(LIVE_REPORT_PATH), { recursive: true });
     await writeFile(LIVE_REPORT_PATH, serializedReport, "utf8");
     process.stdout.write(
-      `=== S4 LIVE HARNESS ACCEPTANCE REPORT ===\n${serializedReport}=== END S4 LIVE REPORT ===\n`,
+      `=== LIVE HARNESS ACCEPTANCE REPORT ===\n${serializedReport}=== END LIVE REPORT ===\n`,
     );
 
     if (!preserved && daemonPid !== undefined && isPidAlive(daemonPid)) {

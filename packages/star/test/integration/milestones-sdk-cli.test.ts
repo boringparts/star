@@ -96,7 +96,7 @@ const jsonlEventSchema = z.object({
     .optional(),
 });
 
-void describe("S1 ordered milestones SDK and CLI journeys", () => {
+void describe("Ordered milestones SDK and CLI journeys", () => {
   void it(
     "rejects STAR_MANAGED and invalid inputs synchronously before any daemon side effect, and propagates server errors and mid-stream drops",
     { timeout: 30_000 },

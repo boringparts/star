@@ -262,7 +262,7 @@ async function startBuiltHubWithToggleProxy(options: {
   };
 }
 
-void describe("S1 safe daemon shutdown and restart integration", () => {
+void describe("Safe daemon shutdown and restart integration", () => {
   void it(
     "handles stopped stop/restart without side effects, forbids --force and managed recursion, reloads valid config edits on restart, refuses corrupt config before stopping running daemon, and enforces protocol/ownership checks",
     { timeout: 60_000 },
@@ -1607,8 +1607,8 @@ rl.on("line", (line) => {
           envCtx.rootDir,
           "fake-acp-sessions.json",
         );
-        const ingestToken = "tok_ingest_s14";
-        const readToken = "tok_read_s14";
+        const ingestToken = "tok_ingest_restart";
+        const readToken = "tok_read_restart";
 
         const hubProxy = await startBuiltHubWithToggleProxy({
           dbPath: hubDbPath,

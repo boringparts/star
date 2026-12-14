@@ -225,7 +225,7 @@ export type SeededHubDataset = {
 };
 
 /**
- * Populates Hub A via the public `06` `POST /api/v1/ingest/batch` contract with
+ * Populates Hub A via the public `POST /api/v1/ingest/batch` contract with
  * multi-node catalogs, dual-provider same-name models, single-provider & account
  * quota isolation, unknown/lost turns, thought variants, unknown native types,
  * parent/child tool calls, inline & external attachments, and >100 cross-page
@@ -261,7 +261,7 @@ export async function seedPrimaryHubDataset(options: {
   ]);
   const attachmentSha256 = sha256Hex(attachmentBytes);
   const attachmentRelPath = buildSafeAttachmentExportPath(
-    "att_s4_bin",
+    "att_hub_bin",
     "report/v1.bin",
   );
 
@@ -388,7 +388,7 @@ export async function seedPrimaryHubDataset(options: {
     ],
     attachments: [
       {
-        attachmentId: "att_s4_bin",
+        attachmentId: "att_hub_bin",
         sessionId: "ses_alpha_multi",
         turnId: "trn_alpha_1",
         delivery: "inline_bytes",
@@ -400,7 +400,7 @@ export async function seedPrimaryHubDataset(options: {
         relativeExportPath: attachmentRelPath,
       },
       {
-        attachmentId: "att_s4_ext",
+        attachmentId: "att_hub_ext",
         sessionId: "ses_alpha_multi",
         turnId: "trn_alpha_2",
         delivery: "external_reference",
@@ -712,7 +712,7 @@ export async function seedPrimaryHubDataset(options: {
           byteLength: attachmentBytes.byteLength,
           completeness: "complete",
           attachment: {
-            attachmentId: "att_s4_bin",
+            attachmentId: "att_hub_bin",
             delivery: "inline_bytes",
             mediaType: "application/octet-stream",
             originalName: "report/v1.bin",
@@ -753,7 +753,7 @@ export async function seedPrimaryHubDataset(options: {
           byteLength: 0,
           completeness: "complete",
           attachment: {
-            attachmentId: "att_s4_ext",
+            attachmentId: "att_hub_ext",
             delivery: "external_reference",
             mediaType: "text/plain",
             originalName: "remote-artifact.log",

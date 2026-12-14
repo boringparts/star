@@ -517,7 +517,7 @@ async function startTempHubProxy(options: {
   };
 }
 
-void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts", () => {
+void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", () => {
   void it("keeps daemon status and doctor --no-refresh strictly passive across cold stopped, cold running, warm cached, and persisted stopped states", async (t) => {
     await withIsolatedTestEnv(
       t,

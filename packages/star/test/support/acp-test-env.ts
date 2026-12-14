@@ -369,7 +369,7 @@ export async function startFakeMcodeCompletionsServer(): Promise<FakeMcodeServer
               function: {
                 name: "run_code",
                 arguments: JSON.stringify({
-                  code: 'await tools.write({ path: "shared-contract/file.txt", content: "shared-s1-s2\\n" }); return "wrote";',
+                  code: 'await tools.write({ path: "shared-contract/file.txt", content: "shared-contract\\n" }); return "wrote";',
                 }),
               },
             },
@@ -471,8 +471,8 @@ export async function withIsolatedMcodeTestEnv<T>(
 ): Promise<T> {
   const mcode = await assertPinnedMcodeBinary(process.env.PATH);
   mkdirSync(testResultsRoot, { recursive: true });
-  const rootDir = mkdtempSync(path.join(testResultsRoot, "mcode-s2-"));
-  const sockDir = mkdtempSync(path.join(tmpdir(), "ms2-"));
+  const rootDir = mkdtempSync(path.join(testResultsRoot, "mcode-harness-"));
+  const sockDir = mkdtempSync(path.join(tmpdir(), "mc-"));
   const homeDir = path.join(rootDir, "home");
   const dataDir = path.join(rootDir, "minimax-data");
   const repoDir = path.join(rootDir, "repo");
@@ -604,7 +604,7 @@ export async function withIsolatedAgyUnauthTestEnv<T>(
 ): Promise<T> {
   const agy = await assertPinnedAgyBinary(process.env.PATH);
   mkdirSync(testResultsRoot, { recursive: true });
-  const rootDir = mkdtempSync(path.join(testResultsRoot, "agy-s3-"));
+  const rootDir = mkdtempSync(path.join(testResultsRoot, "agy-handshake-"));
   const homeDir = path.join(rootDir, "home");
   const repoDir = path.join(rootDir, "repo");
   const xdgDir = path.join(rootDir, "xdg");

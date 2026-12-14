@@ -21,7 +21,7 @@ import {
 } from "../support/codex-test-env.ts";
 import { startFakeResponsesServer } from "../support/fake-responses-server.ts";
 
-void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage, and rateLimits", () => {
+void describe("CodexAdapter probe, lifecycle, tools, interrupt, resume, usage, and rateLimits", () => {
   void it("probes not_found, spawn_failed, auth_failed, and dynamic model/list catalog cleanly", async (t) => {
     // 1. not_found when PATH lacks codex
     const notFoundAdapter = new CodexAdapter({
@@ -251,8 +251,8 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             let observedDuringTurn = false;
             const outcome1 = await adapter.runTurn(
               {
-                sessionId: "sess_s2_slice2",
-                turnId: "turn_s2_slice2_1",
+                sessionId: "sess_effort_probe",
+                turnId: "turn_effort_probe_1",
                 target: {
                   harness: "codex",
                   model: chosenModel.model,
@@ -349,8 +349,8 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             const turn2Observed: (string | undefined)[] = [];
             const outcome2 = await adapter.runTurn(
               {
-                sessionId: "sess_s2_slice2",
-                turnId: "turn_s2_slice2_2",
+                sessionId: "sess_effort_probe",
+                turnId: "turn_effort_probe_2",
                 nativeSessionId: nativeThreadId,
                 target: {
                   harness: "codex",
@@ -393,8 +393,8 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             const failedTurnEvents: (string | undefined)[] = [];
             const failedOutcome = await adapter.runTurn(
               {
-                sessionId: "sess_s2_slice2_fail",
-                turnId: "turn_s2_slice2_fail",
+                sessionId: "sess_effort_fail",
+                turnId: "turn_effort_fail",
                 target: {
                   harness: "codex",
                   model: chosenModel.model,
@@ -563,8 +563,8 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             const turn1Events: HarnessStreamEvent[] = [];
             const outcome1 = await adapter.runTurn(
               {
-                sessionId: "sess_s2_slice3",
-                turnId: "turn_s2_slice3_1",
+                sessionId: "sess_tools_usage",
+                turnId: "turn_tools_usage_1",
                 target: { harness: "codex", model: chosenModel.model },
                 prompt: "Read small.txt.",
                 cwd: envCtx.repoDir,
@@ -649,8 +649,8 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             const turn2Events: HarnessStreamEvent[] = [];
             const outcome2 = await adapter.runTurn(
               {
-                sessionId: "sess_s2_slice3",
-                turnId: "turn_s2_slice3_2",
+                sessionId: "sess_tools_usage",
+                turnId: "turn_tools_usage_2",
                 nativeSessionId: outcome1.observedTarget?.nativeSessionId,
                 target: { harness: "codex", model: chosenModel.model },
                 prompt: "Read big.txt.",
@@ -716,7 +716,7 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
     }
   });
 
-  void it("supports turn/interrupt non-terminal receipt, early interrupt race, cold thread/resume, and shared S1/S2 adapter contract", async (t) => {
+  void it("supports turn/interrupt non-terminal receipt, early interrupt race, cold thread/resume, and shared adapter contract", async (t) => {
     const fakeServer = await startFakeResponsesServer();
     try {
       await withIsolatedCodexTestEnv(
@@ -737,7 +737,7 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
           assert.ok(chosenModel !== undefined);
           await probePool.shutdownAll();
 
-          // A. Shared S1/S2 adapter contract on real Codex (shell write, willRetry, interrupt, cold thread/resume, 5-dim tokens)
+          // A. Shared adapter contract on real Codex (shell write, willRetry, interrupt, cold thread/resume, 5-dim tokens)
           let retryPhase = 0;
           fakeServer.setHandler((ctx) => {
             const lastItem = ctx.request.input.at(-1);
@@ -775,7 +775,7 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
                     callId: "call_write_contract",
                     name: "exec_command",
                     arguments: {
-                      cmd: "mkdir -p shared-contract && printf 'shared-s1-s2\\n' > shared-contract/file.txt",
+                      cmd: "mkdir -p shared-contract && printf 'shared-contract\\n' > shared-contract/file.txt",
                     },
                   },
                 ],
@@ -892,7 +892,7 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             shellWriteCheck: {
               prompt: "contract-shell-write",
               relativePath: "shared-contract/file.txt",
-              expectedContent: "shared-s1-s2\n",
+              expectedContent: "shared-contract\n",
             },
             willRetryPrompt: "contract-will-retry",
             interruptPrompt: "contract-hang-interrupt",
@@ -1028,39 +1028,39 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
               pool: concurrentPool,
             });
             fakeServer.setHandler((ctx) => {
-              if (ctx.latestUserText === "conc-s2-slow") {
+              if (ctx.latestUserText === "conc-b-slow") {
                 return {
                   delayMs: 600,
                   items: [
                     {
                       kind: "message",
-                      id: `m_s2_${String(ctx.seq)}`,
+                      id: `m_b_${String(ctx.seq)}`,
                       phase: "final_answer",
-                      text: "S2 slow finished",
+                      text: "Session B slow finished",
                     },
                   ],
                 };
               }
-              if (ctx.latestUserText === "conc-s1-t1") {
+              if (ctx.latestUserText === "conc-a-t1") {
                 return {
                   items: [
                     {
                       kind: "message",
-                      id: "m_s1_t1",
+                      id: "m_a_t1",
                       phase: "final_answer",
-                      text: "S1_TURN1_SECRET",
+                      text: "SESSION_A_TURN1_SECRET",
                     },
                   ],
                 };
               }
-              if (ctx.latestUserText === "conc-s1-t2") {
+              if (ctx.latestUserText === "conc-a-t2") {
                 return {
                   items: [
                     {
                       kind: "message",
-                      id: "m_s1_t2",
+                      id: "m_a_t2",
                       phase: "final_answer",
-                      text: "S1_TURN2_SECRET",
+                      text: "SESSION_A_TURN2_SECRET",
                     },
                   ],
                 };
@@ -1070,35 +1070,35 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
                 items: [
                   {
                     kind: "message",
-                    id: "m_s1_t3",
+                    id: "m_a_t3",
                     phase: "final_answer",
-                    text: `has_t1=${String(serialized.includes("S1_TURN1_SECRET"))} has_t2=${String(serialized.includes("S1_TURN2_SECRET"))}`,
+                    text: `has_t1=${String(serialized.includes("SESSION_A_TURN1_SECRET"))} has_t2=${String(serialized.includes("SESSION_A_TURN2_SECRET"))}`,
                   },
                 ],
               };
             });
 
-            const s1t1 = await concurrentAdapter.runTurn(
+            const sesATurn1 = await concurrentAdapter.runTurn(
               {
-                sessionId: "ses_conc_s1",
-                turnId: "trn_conc_s1_1",
+                sessionId: "ses_conc_a",
+                turnId: "trn_conc_a_1",
                 target: { harness: "codex", model: chosenModel.model },
-                prompt: "conc-s1-t1",
+                prompt: "conc-a-t1",
                 cwd: envCtx.repoDir,
                 tracingEnabled: false,
               },
               () => {},
             );
-            assert.equal(s1t1.status, "completed");
-            const s1NativeId = s1t1.observedTarget?.nativeSessionId;
-            assert.ok(s1NativeId !== undefined);
+            assert.equal(sesATurn1.status, "completed");
+            const sesANativeId = sesATurn1.observedTarget?.nativeSessionId;
+            assert.ok(sesANativeId !== undefined);
 
-            const s2Promise = concurrentAdapter.runTurn(
+            const sesBPromise = concurrentAdapter.runTurn(
               {
-                sessionId: "ses_conc_s2",
-                turnId: "trn_conc_s2_1",
+                sessionId: "ses_conc_b",
+                turnId: "trn_conc_b_1",
                 target: { harness: "codex", model: chosenModel.model },
-                prompt: "conc-s2-slow",
+                prompt: "conc-b-slow",
                 cwd: envCtx.repoDir,
                 tracingEnabled: false,
               },
@@ -1106,40 +1106,40 @@ void describe("S2 CodexAdapter probe, lifecycle, tools, interrupt, resume, usage
             );
             await new Promise((r) => setTimeout(r, 100));
 
-            const s1t2 = await concurrentAdapter.runTurn(
+            const sesATurn2 = await concurrentAdapter.runTurn(
               {
-                sessionId: "ses_conc_s1",
-                turnId: "trn_conc_s1_2",
-                nativeSessionId: s1NativeId,
+                sessionId: "ses_conc_a",
+                turnId: "trn_conc_a_2",
+                nativeSessionId: sesANativeId,
                 target: { harness: "codex", model: chosenModel.model },
-                prompt: "conc-s1-t2",
+                prompt: "conc-a-t2",
                 cwd: envCtx.repoDir,
                 tracingEnabled: false,
               },
               () => {},
             );
             assert.equal(
-              s1t2.status,
+              sesATurn2.status,
               "completed",
-              `Expected concurrent S1 turn 2 to succeed, got ${JSON.stringify(s1t2)}`,
+              `Expected concurrent Session A turn 2 to succeed, got ${JSON.stringify(sesATurn2)}`,
             );
-            const s2Out = await s2Promise;
-            assert.equal(s2Out.status, "completed");
+            const sesBOut = await sesBPromise;
+            assert.equal(sesBOut.status, "completed");
 
-            const s1t3 = await concurrentAdapter.runTurn(
+            const sesATurn3 = await concurrentAdapter.runTurn(
               {
-                sessionId: "ses_conc_s1",
-                turnId: "trn_conc_s1_3",
-                nativeSessionId: s1NativeId,
+                sessionId: "ses_conc_a",
+                turnId: "trn_conc_a_3",
+                nativeSessionId: sesANativeId,
                 target: { harness: "codex", model: chosenModel.model },
-                prompt: "conc-s1-t3",
+                prompt: "conc-a-t3",
                 cwd: envCtx.repoDir,
                 tracingEnabled: false,
               },
               () => {},
             );
-            assert.equal(s1t3.status, "completed");
-            assert.equal(s1t3.resultText, "has_t1=true has_t2=true");
+            assert.equal(sesATurn3.status, "completed");
+            assert.equal(sesATurn3.resultText, "has_t1=true has_t2=true");
           } finally {
             await concurrentPool.shutdownAll();
           }

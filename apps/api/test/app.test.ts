@@ -24,8 +24,8 @@ import { hc } from "hono/client";
 import { createHubApp } from "../src/runtime.ts";
 import { HubStorage } from "../src/storage.ts";
 
-const INGEST_TOKEN = "ingest-secret-token-06";
-const READ_TOKEN = "read-secret-token-06";
+const INGEST_TOKEN = "ingest-secret-token";
+const READ_TOKEN = "read-secret-token";
 
 function sha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
@@ -84,7 +84,7 @@ async function startTempHubServer(): Promise<{
   readonly storage: HubStorage;
   readonly close: () => Promise<void>;
 }> {
-  const dir = mkdtempSync(path.join(tmpdir(), "star-api-s1-"));
+  const dir = mkdtempSync(path.join(tmpdir(), "star-api-"));
   const dbPath = path.join(dir, "data", "hub.sqlite");
   const storage = new HubStorage({ dbPath });
   const app = createHubApp({
@@ -285,7 +285,7 @@ export async function verifyHubRpcCompileContracts(
   await client.api.v1.diagnostics.$post();
 }
 
-void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order & readback", () => {
+void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order & readback", () => {
   void it(
     "enforces /healthz, dual-token isolation (401/403), and raw 400 validation with zero DB writes",
     { timeout: 30_000 },
@@ -451,7 +451,7 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
   );
 
   void it(
-    "archives multi-turn 02 & multi-provider 05 samples, enforces blob-first ack, conflict 409, delta immutability, unknown fields, and compressed attachments",
+    "archives multi-turn & multi-provider samples, enforces blob-first ack, conflict 409, delta immutability, unknown fields, and compressed attachments",
     { timeout: 30_000 },
     async (t) => {
       const hub = await startTempHubServer();
@@ -624,7 +624,7 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
         true,
       );
 
-      // 2. Deliver complete batch with blobs, attachments, 02 multi-turn states, 05 catalog & scoped quotas.
+      // 2. Deliver complete batch with blobs, attachments, multi-turn states, catalog & scoped quotas.
       const sessionBase = {
         sessionId: "ses_multi_1",
         nodeId: "node-prod-1",
@@ -880,9 +880,9 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
             },
           },
           {
-            factHash: sha256Hex("ent_s1"),
+            factHash: sha256Hex("ent_delta_1"),
             entry: {
-              entryId: "ent_s1",
+              entryId: "ent_delta_1",
               sessionId: "ses_multi_1",
               sequence: 5,
               turnId: "trn_m1",
@@ -1120,7 +1120,7 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
                   kind: "assistant_message",
                   role: "final",
                   contentBlobHash: singleDeltaHash,
-                  replacesEquivalentEntryIds: ["ent_s1"],
+                  replacesEquivalentEntryIds: ["ent_delta_1"],
                   byteLength: singleDeltaBuf.byteLength,
                   completeness: "complete",
                 },
@@ -1166,7 +1166,7 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
           (entry) => entry.entryId === "ent_s_final",
         );
         assert.deepStrictEqual(finalIndex?.replacesEquivalentEntryIds, [
-          "ent_s1",
+          "ent_delta_1",
         ]);
       }
 
@@ -1292,7 +1292,7 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
         assert.equal("vendorExtension" in plain, false);
       }
 
-      // Late final record still returns full text while ent_s1 stays intact.
+      // Late final record still returns full text while ent_delta_1 stays intact.
       const lateFinalRead = await client.api.v1["transcript-entries"][
         ":entryId"
       ].$get(
@@ -1303,7 +1303,7 @@ void describe("S1 Hub HTTP API, dual-token auth, idempotency/conflict, out-of-or
       if (lateFinalRead.status === 200) {
         const rec = await lateFinalRead.json();
         assert.equal(rec.contentText, singleDeltaText);
-        assert.deepStrictEqual(rec.replacesEquivalentEntryIds, ["ent_s1"]);
+        assert.deepStrictEqual(rec.replacesEquivalentEntryIds, ["ent_delta_1"]);
       }
 
       // Binary attachment exact byte + X-Content-Sha256 verification; external_reference returns 422.

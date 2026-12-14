@@ -19,9 +19,9 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-void describe("S2 OpenCodeAdapter driving real opencode v2.4.5", () => {
+void describe("OpenCodeAdapter driving real opencode v2.4.5", () => {
   void it(
-    "passes shared S1/S2 adapter contract suite and exits cleanly on stdin close",
+    "passes shared adapter contract suite and exits cleanly on stdin close",
     { timeout: 60_000 },
     async (t) => {
       const fakeServer = await startFakeChatCompletionsServer();
@@ -78,7 +78,7 @@ void describe("S2 OpenCodeAdapter driving real opencode v2.4.5", () => {
                       name: "write",
                       arguments: {
                         path: "shared-contract/file.txt",
-                        content: "shared-s1-s2\n",
+                        content: "shared-contract\n",
                       },
                     },
                   ],
@@ -168,7 +168,7 @@ void describe("S2 OpenCodeAdapter driving real opencode v2.4.5", () => {
               shellWriteCheck: {
                 prompt: "contract-shell-write",
                 relativePath: "shared-contract/file.txt",
-                expectedContent: "shared-s1-s2\n",
+                expectedContent: "shared-contract\n",
               },
               willRetryPrompt: "contract-will-retry",
               interruptPrompt: "contract-hang-interrupt",
@@ -276,8 +276,8 @@ void describe("S2 OpenCodeAdapter driving real opencode v2.4.5", () => {
               // Must NEVER borrow `high` from star-one onto star-two!
               const borrowed = await adapter.runTurn(
                 {
-                  sessionId: "sess_borrow_s2",
-                  turnId: "turn_borrow_s2",
+                  sessionId: "sess_borrow_variant",
+                  turnId: "turn_borrow_variant",
                   target: {
                     harness: "opencode",
                     model: "star-two/same/id",

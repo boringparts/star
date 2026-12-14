@@ -63,8 +63,8 @@ const journey: CliJourney = {
     const trap = await startExternalTrapServer();
     const hubA = await startBuiltHubServer();
     const hubB = await startBuiltHubServer({
-      ingestToken: "hub-b-s4-ingest-token",
-      readToken: "hub-b-s4-read-token",
+      ingestToken: "hub-b-ingest-token",
+      readToken: "hub-b-read-token",
     });
 
     try {
@@ -107,7 +107,7 @@ const journey: CliJourney = {
   commands(context: CliJourneyContext) {
     const state = states.get(context.workDir);
     if (state === undefined) {
-      throw new Error("Missing S4 journey setup state.");
+      throw new Error("Missing Hub journey setup state.");
     }
     const envHubA = {
       STAR_HUB_URL: state.hubA.baseUrl,
@@ -214,7 +214,7 @@ const journey: CliJourney = {
   async assertions({ context, results }) {
     const state = states.get(context.workDir);
     if (state === undefined) {
-      throw new Error("Missing S4 journey setup state.");
+      throw new Error("Missing Hub journey setup state.");
     }
 
     // 0: missing URL fails cleanly.
