@@ -1909,4 +1909,61 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
       assert.equal(p2.nextCursor, undefined);
     },
   );
+
+  void it(
+    "rejects all star-hub commands and discovery flags under STAR_MANAGED without network or filesystem side effects",
+    { timeout: 30_000 },
+    async (t) => {
+      const trap = await startExternalTrapServer();
+      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-managed-"));
+      t.after(async () => {
+        try {
+          await trap.close();
+        } finally {
+          rmSync(workDir, { recursive: true, force: true });
+        }
+      });
+
+      const exportTargetDir = path.join(workDir, "must-not-be-created");
+      const managedEnv = {
+        STAR_MANAGED: "1",
+        STAR_HUB_URL: trap.url,
+        STAR_HUB_READ_TOKEN: TEST_READ_TOKEN,
+      };
+
+      for (const args of [
+        ["--help"],
+        ["-h"],
+        ["--version"],
+        ["-V"],
+        ["--schema"],
+        ["nodes"],
+        ["sessions"],
+        ["session", "ses_1"],
+        ["export", "--out", exportTargetDir],
+      ]) {
+        const res = testRuntime({ args, env: managedEnv });
+        assert.equal(
+          await runCli(res.runtime),
+          1,
+          `Expected exitCode=1 for star-hub managed args=${JSON.stringify(args)}`,
+        );
+        assert.equal(res.stdout(), "");
+        const err = parseStructuredFailure(res.stderr());
+        assert.equal(err.variant, "managedForbidden");
+        assert.equal(err.data.code, "MANAGED_RECURSION_FORBIDDEN");
+      }
+
+      const textRes = testRuntime({
+        args: ["nodes", "--output", "text"],
+        env: { ...managedEnv, STAR_MANAGED: "true" },
+      });
+      assert.equal(await runCli(textRes.runtime), 1);
+      assert.equal(textRes.stdout(), "");
+      assert.match(textRes.stderr(), /STAR_MANAGED/u);
+
+      assert.equal(trap.requestCount(), 0);
+      assert.equal(existsSync(exportTargetDir), false);
+    },
+  );
 });

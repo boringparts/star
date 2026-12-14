@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -15,6 +16,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
+import { buildIsolatedPathWithoutHarnesses } from "../support/codex-test-env.ts";
+import { installFakeAcpBinaries } from "../support/fake-acp-harness.ts";
 import { runJourneys } from "./run-journeys.ts";
 
 const packageRoot = path.resolve(
@@ -27,12 +30,27 @@ function runExec(
   command: string,
   args: readonly string[],
   cwd: string,
+  env?: Readonly<Record<string, string | undefined>>,
 ): string {
   return execFileSync(command, [...args], {
     cwd,
+    ...(env !== undefined ? { env } : {}),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
+}
+
+function collectDtsFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectDtsFiles(fullPath));
+    } else if (entry.name.endsWith(".d.ts")) {
+      results.push(fullPath);
+    }
+  }
+  return results;
 }
 
 function packToDir(pkgDir: string, packDir: string): string {
@@ -77,7 +95,10 @@ void test(
       assert.ok(entries.includes("package/dist/cli.js"));
       assert.ok(entries.includes("package/dist/main.js"));
       assert.ok(entries.includes("package/dist/daemon/entry.js"));
+      assert.ok(entries.includes("package/dist/client/index.js"));
+      assert.ok(entries.includes("package/dist/client/index.d.ts"));
       assert.ok(entries.includes("package/dist/_protocol/index.js"));
+      assert.ok(entries.includes("package/dist/_protocol/index.d.ts"));
       assert.ok(entries.includes("package/package.json"));
 
       for (const entry of entries) {
@@ -103,13 +124,58 @@ void test(
         readFileSync(path.join(unpackDir, "package/package.json"), "utf8"),
       ) as {
         readonly bin?: Readonly<Record<string, string>>;
+        readonly types?: string;
+        readonly exports?: Readonly<
+          Record<
+            string,
+            {
+              readonly types?: string;
+              readonly default?: string;
+            }
+          >
+        >;
         readonly engines?: { readonly node?: string };
         readonly dependencies?: Readonly<Record<string, string>>;
       };
       assert.deepStrictEqual(packedManifest.bin, {
         [identity.commandName]: "./dist/cli.js",
       });
+      assert.equal(packedManifest.types, "./dist/client/index.d.ts");
+      assert.equal(
+        packedManifest.exports?.["."]?.default,
+        "./dist/client/index.js",
+      );
+      assert.equal(
+        packedManifest.exports?.["."]?.types,
+        "./dist/client/index.d.ts",
+      );
+      assert.equal(
+        packedManifest.exports?.["./client"]?.default,
+        "./dist/client/index.js",
+      );
+      assert.equal(
+        packedManifest.exports?.["./client"]?.types,
+        "./dist/client/index.d.ts",
+      );
       assert.deepStrictEqual(packedManifest.engines, { node: ">=24.0.0" });
+
+      const forbiddenDtsReferencePattern =
+        /\/\/\/\s*<reference\s+[^>]*types=["']node["']/u;
+      const forbiddenDtsCodePattern =
+        /\bNodeJS\b|\bBuffer\b|\bDaemonApi\b|\bDaemonClient\b|["']node:|@star\/api|@star\/protocol/u;
+      for (const dtsFile of [
+        ...collectDtsFiles(path.join(unpackDir, "package/dist/client")),
+        ...collectDtsFiles(path.join(unpackDir, "package/dist/_protocol")),
+      ]) {
+        const dtsContent = readFileSync(dtsFile, "utf8");
+        const dtsCode = dtsContent.replace(/\/\*[\s\S]*?\*\//gu, "");
+        assert.equal(
+          forbiddenDtsReferencePattern.test(dtsContent) ||
+            forbiddenDtsCodePattern.test(dtsCode),
+          false,
+          `Forbidden type leakage found in ${dtsFile}:\n${dtsContent}`,
+        );
+      }
       for (const depName of Object.keys(packedManifest.dependencies ?? {})) {
         assert.equal(
           depName.startsWith("@star/"),
@@ -166,6 +232,297 @@ void test(
           0,
           "Installed CLI binary must preserve executable bit",
         );
+      }
+
+      // 1. Verify standalone TypeScript consumer (no @types/node, no @star/api, no @star/protocol, skipLibCheck: false).
+      writeFileSync(
+        path.join(consumerDir, "tsconfig.json"),
+        JSON.stringify(
+          {
+            compilerOptions: {
+              target: "es2024",
+              module: "nodenext",
+              moduleResolution: "nodenext",
+              strict: true,
+              skipLibCheck: false,
+              noEmit: true,
+              types: [],
+            },
+            include: ["verify-consumer.ts"],
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(consumerDir, "verify-consumer.ts"),
+        `import {
+  createStarClient as createFromRoot,
+  isStarClientError,
+  StarClientError,
+  type ListSessionsResponse,
+  type SessionStatusResponse,
+  type StarClient,
+  type TurnStatusResponse,
+} from "@star/star";
+import { createStarClient } from "@star/star/client";
+
+const client: StarClient = createStarClient({ cwd: "/tmp" });
+const rootClient: StarClient = createFromRoot({ cwd: "/tmp" });
+
+async function exerciseTypes(): Promise<void> {
+  const controller = new AbortController();
+  const list: ListSessionsResponse = await client.listSessions(
+    { allRepos: true, includeClosed: true, limit: 20 },
+    { signal: controller.signal },
+  );
+  const first = list.items[0];
+  if (first !== undefined) {
+    const ss: SessionStatusResponse = await rootClient.getSessionStatus({
+      sessionId: first.sessionId,
+    });
+    if (ss.latestTurn !== undefined) {
+      const ts: TurnStatusResponse = await client.getTurnStatus({
+        turnId: ss.latestTurn.turnId,
+      });
+      void ts.turn.status;
+    }
+  }
+  try {
+    await client.getStatus({ id: "ses_check" });
+  } catch (error) {
+    if (isStarClientError(error) || error instanceof StarClientError) {
+      void error.category;
+      void error.code;
+    }
+  }
+}
+
+void exerciseTypes;
+
+// @ts-expect-error limit must be a number, not a string
+void client.listSessions({ allRepos: true, limit: "10" });
+`,
+        "utf8",
+      );
+      const workspaceTscBin = path.resolve(
+        packageRoot,
+        "..",
+        "..",
+        "node_modules",
+        ".bin",
+        "tsc",
+      );
+      runExec(
+        workspaceTscBin,
+        ["-p", "tsconfig.json", "--noEmit", "--pretty", "false"],
+        consumerDir,
+      );
+
+      // 2. Verify standalone JS consumer (ESM @star/star & @star/star/client + installed CLI coexistence + STAR_MANAGED guard).
+      const runtimeWorkDir = path.join(tempRoot, "runtime-work");
+      const repoDir = path.join(runtimeWorkDir, "repo");
+      const stateDir = path.join(runtimeWorkDir, "state");
+      const worktreesDir = path.join(runtimeWorkDir, "worktrees");
+      const binDir = path.join(runtimeWorkDir, "bin");
+      const sockDir = mkdtempSync(path.join(tmpdir(), "spkd-"));
+      const socketPath = path.join(sockDir, "d.sock");
+      const fakeConfigPath = path.join(runtimeWorkDir, "fake-config.json");
+      mkdirSync(repoDir, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      mkdirSync(worktreesDir, { recursive: true });
+
+      try {
+        runExec("git", ["init", "-q"], repoDir);
+        runExec("git", ["config", "user.email", "packed@star.local"], repoDir);
+        runExec("git", ["config", "user.name", "Star Packed"], repoDir);
+        writeFileSync(path.join(repoDir, "README.md"), "# packed\n", "utf8");
+        runExec("git", ["add", "README.md"], repoDir);
+        runExec("git", ["commit", "-q", "-m", "init"], repoDir);
+
+        installFakeAcpBinaries({
+          binDir,
+          configPath: fakeConfigPath,
+          installMcode: true,
+        });
+        writeFileSync(
+          fakeConfigPath,
+          JSON.stringify({
+            harnessVersion: "0.8.8",
+            authenticated: true,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["low"],
+                defaultEffort: "low",
+                enabled: true,
+              },
+            ],
+            turns: [
+              {
+                matchPrompt: "packed-sdk-turn",
+                resultText: "PACKED_SDK_RESULT",
+              },
+            ],
+          }),
+          "utf8",
+        );
+
+        const sanitizedPath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          runtimeWorkDir,
+        );
+        const isolatedEnv: Record<string, string> = {
+          PATH: [binDir, ...(sanitizedPath ? [sanitizedPath] : [])].join(
+            path.delimiter,
+          ),
+          HOME: path.join(runtimeWorkDir, "home"),
+          STAR_STATE_DIR: stateDir,
+          STAR_WORKTREES_DIR: worktreesDir,
+          STAR_SOCKET_PATH: socketPath,
+          STAR_NODE_NAME: "packed-consumer-node",
+          STAR_FAKE_ACP_CONFIG: fakeConfigPath,
+        };
+        mkdirSync(isolatedEnv.HOME!, { recursive: true });
+
+        writeFileSync(
+          path.join(consumerDir, "verify-runtime.mjs"),
+          `import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+
+import { createStarClient as createRootClient, isStarClientError } from "@star/star";
+import { createStarClient } from "@star/star/client";
+
+const packedBin = process.env.PACKED_BIN;
+const repoDir = process.env.TEST_REPO_DIR;
+const untouchedStateDir = process.env.UNTOUCHED_STATE_DIR;
+const untouchedSocketPath = process.env.UNTOUCHED_SOCKET_PATH;
+
+assert.equal(createRootClient, createStarClient);
+
+// A. STAR_MANAGED=1 must reject both SDK and CLI with zero side effects.
+assert.throws(
+  () =>
+    createStarClient({
+      env: { ...process.env, STAR_MANAGED: "1" },
+      stateDir: untouchedStateDir,
+      socketPath: untouchedSocketPath,
+      cwd: repoDir,
+    }),
+  (err) =>
+    isStarClientError(err) &&
+    err.category === "managed_forbidden" &&
+    err.code === "MANAGED_RECURSION_FORBIDDEN",
+);
+
+for (const args of [["--help"], ["--version"], ["--schema"], ["list"], ["status", "ses_x"]]) {
+  const res = spawnSync(packedBin, args, {
+    cwd: repoDir,
+    env: {
+      ...process.env,
+      STAR_MANAGED: "1",
+      STAR_STATE_DIR: untouchedStateDir,
+      STAR_SOCKET_PATH: untouchedSocketPath,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 1, "Expected managed exit=1 for " + args.join(" "));
+  assert.equal(res.stdout, "");
+  assert.equal(JSON.parse(res.stderr).data.code, "MANAGED_RECURSION_FORBIDDEN");
+}
+assert.equal(existsSync(untouchedStateDir), false);
+assert.equal(existsSync(untouchedSocketPath), false);
+
+// B. Coexistence: CLI creates & runs session, SDK queries same daemon node over IPC.
+const sdk = createStarClient({ cwd: repoDir });
+assert.deepStrictEqual((await sdk.listSessions()).items, []);
+
+const createdJson = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["create", "--harness", "mcode", "--model", "acme/shared-model", "--workspace", "inherit"],
+    { cwd: repoDir, encoding: "utf8" },
+  ),
+);
+const sessionId = createdJson.data.sessionId;
+const createdStatus = await sdk.getSessionStatus({ sessionId });
+assert.equal(createdStatus.session.summaryStatus, "created");
+
+const sentJson = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["send", sessionId, "-p", "packed-sdk-turn"],
+    { cwd: repoDir, encoding: "utf8" },
+  ),
+);
+const turnId = sentJson.data.turnId;
+const idleStatus = await sdk.getStatus({ id: sessionId });
+assert.equal(idleStatus.kind, "session");
+assert.equal(idleStatus.session.summaryStatus, "idle");
+
+execFileSync(packedBin, ["close", sessionId], { cwd: repoDir, encoding: "utf8" });
+
+const closedTurn = await sdk.getStatus({ id: turnId });
+assert.equal(closedTurn.kind, "turn");
+assert.equal(closedTurn.session.summaryStatus, "closed");
+assert.equal(closedTurn.turn.status, "completed");
+assert.equal(closedTurn.turn.resultText, "PACKED_SDK_RESULT");
+
+await assert.rejects(
+  () => sdk.listSessions({ cwd: path.join(repoDir, "nonexistent-sub") }),
+  (err) => isStarClientError(err) && err.category === "invalid_argument" && err.code === "INVALID_CWD",
+);
+await assert.rejects(
+  () => sdk.getStatus({ id: "ses_nonexistent" }),
+  (err) => isStarClientError(err) && err.category === "not_found",
+);
+
+const diagRes = JSON.parse(
+  execFileSync(packedBin, ["doctor", "--json"], { cwd: repoDir, encoding: "utf8" }),
+);
+process.stdout.write(JSON.stringify({ daemonPid: diagRes.data.diagnostics.pid }) + "\\n");
+`,
+          "utf8",
+        );
+
+        const untouchedStateDir = path.join(runtimeWorkDir, "untouched-state");
+        const untouchedSocketPath = path.join(sockDir, "u.sock");
+        const runtimeStdout = runExec(
+          process.execPath,
+          [path.join(consumerDir, "verify-runtime.mjs")],
+          consumerDir,
+          {
+            ...isolatedEnv,
+            PACKED_BIN: packedBin,
+            TEST_REPO_DIR: repoDir,
+            UNTOUCHED_STATE_DIR: untouchedStateDir,
+            UNTOUCHED_SOCKET_PATH: untouchedSocketPath,
+          },
+        );
+        const { daemonPid } = JSON.parse(runtimeStdout.trim()) as {
+          readonly daemonPid: number;
+        };
+        try {
+          process.kill(daemonPid, "SIGTERM");
+          const stopDeadline = Date.now() + 4000;
+          while (Date.now() < stopDeadline) {
+            try {
+              process.kill(daemonPid, 0);
+              await new Promise((r) => setTimeout(r, 25));
+            } catch {
+              break;
+            }
+          }
+        } catch {
+          // Daemon already exited.
+        }
+      } finally {
+        rmSync(sockDir, { recursive: true, force: true });
       }
 
       const passed = await runJourneys({ mode: "packed", packedBin });
