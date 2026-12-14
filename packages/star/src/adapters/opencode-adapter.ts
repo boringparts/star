@@ -1512,12 +1512,26 @@ export class OpenCodeAdapter implements HarnessAdapter {
           (error.status === 401 || error.status === 403)
         ) {
           return {
-            status: "updated",
+            status: "probe_failed",
             observedAt,
+            error: message,
             snapshot: {
               harness: this.harness,
               observedAt,
               authError: message,
+              windows: [],
+            },
+          };
+        }
+        if (error instanceof OpenCodeHttpError && error.status === 429) {
+          return {
+            status: "probe_failed",
+            observedAt,
+            error: message,
+            snapshot: {
+              harness: this.harness,
+              observedAt,
+              rateLimitError: message,
               windows: [],
             },
           };
@@ -1548,7 +1562,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
     readonly signal?: AbortSignal | undefined;
   }): Promise<Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined> {
     const detailed = await this.probeQuotaDetailed(options);
-    return detailed.status === "updated" ? detailed.snapshot : undefined;
+    if (detailed.status === "updated") {
+      return detailed.snapshot;
+    }
+    if (detailed.status === "probe_failed") {
+      return detailed.snapshot;
+    }
+    return undefined;
   }
 
   async #awaitPendingInterrupts(

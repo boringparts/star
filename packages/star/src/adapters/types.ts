@@ -58,6 +58,9 @@ export type HarnessQuotaProbeOutcome =
       readonly status: "probe_failed";
       readonly observedAt: string;
       readonly error: string;
+      readonly snapshot?:
+        | Omit<QuotaSnapshot, "snapshotId" | "nodeId">
+        | undefined;
     };
 
 export type HarnessTurnRequest = {

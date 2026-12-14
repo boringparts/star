@@ -219,9 +219,6 @@ export class AcpAdapter implements HarnessAdapter {
   readonly #activeQuotaPromises = new Set<Promise<unknown>>();
   #lastQuotaRefreshMs = 0;
   #quotaRefreshPromise: Promise<void> | undefined;
-  #latestQuotaSnapshot:
-    | Omit<QuotaSnapshot, "snapshotId" | "nodeId">
-    | undefined;
   #shuttingDown = false;
 
   constructor(options: AcpAdapterOptions) {
@@ -497,7 +494,6 @@ export class AcpAdapter implements HarnessAdapter {
           observedAt,
         };
       }
-      this.#latestQuotaSnapshot = parsed;
       return {
         status: "updated",
         observedAt,
@@ -530,8 +526,9 @@ export class AcpAdapter implements HarnessAdapter {
       const kind = classifyAcpRpcAuthOrRecoverableError({ message });
       if (kind === "auth_failed" || kind === "rate_limited") {
         return {
-          status: "updated",
+          status: "probe_failed",
           observedAt,
+          error: message,
           snapshot: {
             harness: this.harness,
             observedAt,
@@ -583,7 +580,7 @@ export class AcpAdapter implements HarnessAdapter {
         ...(errCode === "auth_failed"
           ? { authError: message }
           : { rateLimitError: message }),
-        windows: this.#latestQuotaSnapshot?.windows ?? [],
+        windows: [],
       },
     });
   }
@@ -843,7 +840,13 @@ export class AcpAdapter implements HarnessAdapter {
     readonly signal?: AbortSignal | undefined;
   }): Promise<Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined> {
     const detailed = await this.probeQuotaDetailed(options);
-    return detailed.status === "updated" ? detailed.snapshot : undefined;
+    if (detailed.status === "updated") {
+      return detailed.snapshot;
+    }
+    if (detailed.status === "probe_failed") {
+      return detailed.snapshot;
+    }
+    return undefined;
   }
 
   async runTurn(

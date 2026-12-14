@@ -354,6 +354,7 @@ function validateDirectoryCwd(
   baseCwdOption: string | undefined,
   inputCwd: string | undefined,
   missingCwdHint: string,
+  canonicalize = true,
 ): string {
   const candidateCwd = resolveCallerCwd(
     baseCwdOption,
@@ -370,7 +371,7 @@ function validateDirectoryCwd(
       retryable: false,
     });
   }
-  return canonicalizePath(existing);
+  return canonicalize ? canonicalizePath(existing) : existing;
 }
 
 function validateOptionalBoolean(
@@ -1849,13 +1850,21 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     );
     const persistedSnapshot = readPersistedDiagnosticsSnapshot(
       paths.stateDirRealpath,
+      observedCwd,
     );
     const hasCompatiblePersisted =
       persistedSnapshot.kind === "ok" &&
       (expectedNodeId === undefined ||
-        persistedSnapshot.diagnostics.nodeId === expectedNodeId);
-    const persistedDiag = hasCompatiblePersisted
-      ? persistedSnapshot.diagnostics
+        persistedSnapshot.nodeId === expectedNodeId);
+    const persistedEntry = hasCompatiblePersisted
+      ? persistedSnapshot.entry
+      : undefined;
+    const persistedDiag = persistedEntry?.diagnostics;
+    const persistedNodeReportedCwd = hasCompatiblePersisted
+      ? persistedSnapshot.nodeReportedCwd
+      : undefined;
+    const persistedNodeReportedAt = hasCompatiblePersisted
+      ? persistedSnapshot.nodeReportedAt
       : undefined;
 
     const dbPath = path.join(paths.stateDirRealpath, "star.sqlite");
@@ -1925,7 +1934,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       ? "Daemon is not running; showing persisted read-only snapshot from disk (no live probes executed)."
       : persistedSnapshot.kind === "corrupt"
         ? `Daemon is not running and persisted diagnostics snapshot is corrupt (${persistedSnapshot.error}); start daemon or run 'star doctor'.`
-        : "Daemon is not running and no persisted diagnostics snapshot exists; start daemon or run 'star doctor' to probe harnesses.";
+        : "Daemon is not running and no persisted diagnostics snapshot exists for this directory; start daemon or run 'star doctor' to probe harnesses.";
 
     const harnesses =
       persistedDiag !== undefined ? [...persistedDiag.harnesses] : [];
@@ -2000,7 +2009,13 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       snapshotStatus,
       snapshotMessage,
       observedCwd,
-      observedAt: persistedDiag?.observedAt ?? new Date().toISOString(),
+      observedAt: persistedEntry?.observedAt ?? new Date().toISOString(),
+      ...(persistedNodeReportedCwd !== undefined
+        ? { nodeReportedCwd: persistedNodeReportedCwd }
+        : {}),
+      ...(persistedNodeReportedAt !== undefined
+        ? { nodeReportedAt: persistedNodeReportedAt }
+        : {}),
       node: {
         ...(expectedNodeId !== undefined ? { nodeId: expectedNodeId } : {}),
         daemonRunning: false,
@@ -2255,10 +2270,11 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       const allRepos = input?.allRepos === true;
       const includeClosed = input?.includeClosed === true;
       const resolvedCwd = !allRepos
-        ? resolveCallerCwd(
+        ? validateDirectoryCwd(
             options?.cwd,
             input?.cwd,
             "Current working directory no longer exists; provide an explicit 'cwd' or set 'allRepos: true'.",
+            false,
           )
         : undefined;
 

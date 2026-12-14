@@ -554,6 +554,11 @@ export function presentDoctorText(payload: DoctorResponse) {
       `OutboxHub: url=${hub.hubUrl}${rolePart} auth=${hub.authState} pendingCount=${String(hub.pendingCount)} pendingBytes=${String(hub.pendingBytes)} ackedCount=${String(hub.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
     );
   }
+  if (hubs.length > 0 && payload.archiveSummary?.scopeNote !== undefined) {
+    lines.push(
+      `ArchiveScope: ${toSingleSafeLine(payload.archiveSummary.scopeNote, payload.archiveSummary.scopeNote)}`,
+    );
+  }
   for (const proc of diagnostics?.workerPool.managedProcesses ?? []) {
     lines.push(
       `WorkerProcess: harness=${proc.harness} pid=${String(proc.pid)} activeSessions=${String(proc.activeSessions)}${proc.idleSince !== undefined ? ` idleSince=${proc.idleSince}` : ""}`,

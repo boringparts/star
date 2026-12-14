@@ -185,7 +185,7 @@ rl.on("line", (line) => {
     return;
   }
   if (req.method === "account/read") {
-    send({ jsonrpc: "2.0", id: req.id, result: { account: { email: "t15@example.com" }, requiresOpenaiAuth: true } });
+    send({ jsonrpc: "2.0", id: req.id, result: { account: { email: "user@example.com" }, requiresOpenaiAuth: true } });
     return;
   }
   if (req.method === "config/read") {
@@ -207,6 +207,14 @@ rl.on("line", (line) => {
   }
   if (req.method === "account/rateLimits/read") {
     const mode = readMode();
+    if (mode === "auth_failed") {
+      send({ jsonrpc: "2.0", id: req.id, error: { code: 401, message: "401 Unauthorized from codex quota RPC" } });
+      return;
+    }
+    if (mode === "rate_limited") {
+      send({ jsonrpc: "2.0", id: req.id, error: { code: 429, message: "429 Too Many Requests from codex quota RPC" } });
+      return;
+    }
     if (mode === "probe_failed") {
       send({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message: "Internal codex quota RPC crash" } });
       return;
@@ -309,9 +317,15 @@ rl.on("line", (line) => {
   writeExecutableScript(path.join(binDir, "agy"), script);
 }
 
-function installFakeOpenCodeGoScript(binDir: string): void {
+function installFakeOpenCodeGoScript(
+  binDir: string,
+  options: { readonly modeFilePath?: string } = {},
+): void {
   const script = `#!/usr/bin/env node
+const fs = require("node:fs");
 const http = require("node:http");
+const modeFilePath = ${JSON.stringify(options.modeFilePath ?? null)};
+const readMode = () => (modeFilePath && fs.existsSync(modeFilePath) ? fs.readFileSync(modeFilePath, "utf8").trim() : "ok");
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
   process.stdout.write("2.4.5\\n");
@@ -319,7 +333,7 @@ if (args.includes("--version")) {
 }
 const portFlagIdx = args.indexOf("--port");
 const requestedPort = portFlagIdx >= 0 ? Number(args[portFlagIdx + 1]) : 0;
-const password = process.env.OPENCODE_SERVER_PASSWORD || "";
+const password = process.env.OPENCODE_PASSWORD || "";
 const authExpected = "Basic " + Buffer.from("opencode:" + password).toString("base64");
 
 const server = http.createServer((req, res) => {
@@ -335,7 +349,8 @@ const server = http.createServer((req, res) => {
   }
   if (url.pathname === "/api/event") {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-    res.write("data: " + JSON.stringify({ type: "server.connected" }) + "\\n\\n");
+    res.flushHeaders?.();
+    res.write("data: " + JSON.stringify({ id: "oc_conn", type: "server.connected", data: { stream: "s1" } }) + "\\n\\n");
     return;
   }
   if (url.pathname === "/api/plugin") {
@@ -357,13 +372,22 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
       data: [
-        { id: "opencode-go/glm-5", modelID: "glm-5", providerID: "opencode-go", name: "GLM-5", capabilities: { reasoning: true }, status: "active" },
-        { id: "minimax-cn-coding-plan/MiniMax-M1", modelID: "MiniMax-M1", providerID: "minimax-cn-coding-plan", name: "MiniMax-M1", capabilities: { reasoning: true }, status: "active" },
+        { id: "glm-5", modelID: "glm-5", providerID: "opencode-go", name: "GLM-5", enabled: true, capabilities: { reasoning: true }, status: "active" },
+        { id: "MiniMax-M1", modelID: "MiniMax-M1", providerID: "minimax-cn-coding-plan", name: "MiniMax-M1", enabled: true, capabilities: { reasoning: true }, status: "active" },
       ],
     }));
     return;
   }
   if (url.pathname === "/api/experimental/usage/limits") {
+    const mode = readMode();
+    if (mode === "401") {
+      res.writeHead(401).end("unauthorized");
+      return;
+    }
+    if (mode === "429") {
+      res.writeHead(429).end("rate limited");
+      return;
+    }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
       data: {
@@ -380,7 +404,10 @@ server.listen(Number.isFinite(requestedPort) ? requestedPort : 0, "127.0.0.1", (
   const addr = server.address();
   process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + String(addr.port) }) + "\\n");
 });
-process.on("SIGTERM", () => server.close(() => process.exit(0)));
+process.on("SIGTERM", () => {
+  server.closeAllConnections?.();
+  server.close(() => process.exit(0));
+});
 `;
   writeExecutableScript(path.join(binDir, "opencode"), script);
 }
@@ -559,6 +586,39 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
         );
         assert.equal(existsSync(probeLogPath), false);
 
+        // Cold node: invalid explicit cwd on list / listSessions must reject BEFORE connecting or starting daemon.
+        const coldRegularFile = path.join(envCtx.rootDir, "cold-file.txt");
+        writeFileSync(coldRegularFile, "plain file", "utf8");
+        for (const badColdCwd of [
+          path.join(envCtx.rootDir, "no-such-cold-dir"),
+          coldRegularFile,
+        ]) {
+          await assert.rejects(
+            () => sdk.listSessions({ cwd: badColdCwd }),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "invalid_argument" &&
+              err.code === "INVALID_CWD" &&
+              err.status === 422,
+          );
+          const badListCli = await runSourceCliCommand({
+            args: ["list", "--cwd", badColdCwd],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(badListCli.exitCode, 1);
+          assert.equal(
+            parseJson<{ readonly code: string }>(badListCli.stderr).data.code,
+            "INVALID_CWD",
+          );
+          const statusAfterBadList = await sdk.getDaemonStatus();
+          assert.equal(statusAfterBadList.running, false);
+          assert.equal(
+            existsSync(path.join(envCtx.stateDir, "star.sqlite")),
+            false,
+          );
+        }
+
         // STAR_MANAGED=1 guard across SDK and CLI commands with zero side effects.
         assert.throws(
           () =>
@@ -610,8 +670,30 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
         assert.equal(stoppedPersisted.daemonRunning, false);
         assert.equal(stoppedPersisted.snapshotAvailable, true);
         assert.equal(stoppedPersisted.snapshotStatus, "persisted_stale");
+        assert.equal(
+          stoppedPersisted.observedCwd,
+          realpathSync(envCtx.repoDir),
+        );
+        assert.equal(stoppedPersisted.observedAt, liveDoctor.observedAt);
         assert.ok(stoppedPersisted.diagnostics !== undefined);
         assert.equal(readFileSync(probeLogPath, "utf8"), "");
+
+        // Stopped daemon queried for an unprobed directory MUST report missing_daemon_stopped, never borrow repoDir's snapshot.
+        const unprobedDir = path.join(envCtx.rootDir, "project-b-unprobed");
+        mkdirSync(unprobedDir, { recursive: true });
+        const stoppedUnprobed = await sdk.doctor({
+          cwd: unprobedDir,
+          refresh: false,
+        });
+        assert.equal(stoppedUnprobed.ok, false);
+        assert.equal(stoppedUnprobed.daemonRunning, false);
+        assert.equal(stoppedUnprobed.snapshotAvailable, false);
+        assert.equal(stoppedUnprobed.snapshotStatus, "missing_daemon_stopped");
+        assert.equal(stoppedUnprobed.observedCwd, realpathSync(unprobedDir));
+        assert.equal(stoppedUnprobed.harnessesSummary?.harnesses.length, 0);
+        assert.equal(stoppedUnprobed.diagnostics, undefined);
+        assert.equal(readFileSync(probeLogPath, "utf8"), "");
+
         const afterStopStatus = await sdk.getDaemonStatus();
         assert.equal(afterStopStatus.running, false);
       },
@@ -795,6 +877,62 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
               `Expected usage failure exit=2 for ${badArgs.join(" ")}, got ${String(res.exitCode)} stderr=${res.stderr}`,
             );
           }
+
+          // Probe doctor actively for both projectA and projectB, then stop daemon and verify per-dir persisted isolation.
+          const liveDocA = await sdk.doctor({ cwd: projectA, refresh: true });
+          const liveDocB = await sdk.doctor({ cwd: projectB, refresh: true });
+          assert.equal(liveDocA.snapshotAvailable, true);
+          assert.equal(liveDocA.observedCwd, realpathSync(projectA));
+          assert.equal(liveDocB.snapshotAvailable, true);
+          assert.equal(liveDocB.observedCwd, realpathSync(projectB));
+
+          await envCtx.stopDaemonGracefully();
+
+          const stoppedDocA = await sdk.doctor({
+            cwd: projectA,
+            refresh: false,
+          });
+          assert.equal(stoppedDocA.daemonRunning, false);
+          assert.equal(stoppedDocA.snapshotAvailable, true);
+          assert.equal(stoppedDocA.snapshotStatus, "persisted_stale");
+          assert.equal(stoppedDocA.observedCwd, realpathSync(projectA));
+          assert.equal(stoppedDocA.observedAt, liveDocA.observedAt);
+          assert.equal(
+            stoppedDocA.nodeReportedCwd,
+            realpathSync(envCtx.repoDir),
+          );
+          assert.ok((stoppedDocA.harnessesSummary?.harnesses.length ?? 0) > 0);
+
+          const stoppedDocB = await sdk.doctor({
+            cwd: projectB,
+            refresh: false,
+          });
+          assert.equal(stoppedDocB.daemonRunning, false);
+          assert.equal(stoppedDocB.snapshotAvailable, true);
+          assert.equal(stoppedDocB.snapshotStatus, "persisted_stale");
+          assert.equal(stoppedDocB.observedCwd, realpathSync(projectB));
+          assert.equal(stoppedDocB.observedAt, liveDocB.observedAt);
+          assert.equal(
+            stoppedDocB.nodeReportedCwd,
+            realpathSync(envCtx.repoDir),
+          );
+          assert.ok((stoppedDocB.harnessesSummary?.harnesses.length ?? 0) > 0);
+
+          const stoppedDocC = await sdk.doctor({
+            cwd: projectC,
+            refresh: false,
+          });
+          assert.equal(stoppedDocC.daemonRunning, false);
+          assert.equal(stoppedDocC.snapshotAvailable, false);
+          assert.equal(stoppedDocC.snapshotStatus, "missing_daemon_stopped");
+          assert.equal(stoppedDocC.observedCwd, realpathSync(projectC));
+          assert.equal(
+            stoppedDocC.nodeReportedCwd,
+            realpathSync(envCtx.repoDir),
+          );
+          assert.ok(stoppedDocC.nodeReportedAt !== undefined);
+          assert.equal(stoppedDocC.harnessesSummary?.harnesses.length, 0);
+          assert.equal(stoppedDocC.diagnostics, undefined);
         } finally {
           await envCtx.stopDaemonGracefully();
           await hub.stop();
@@ -1129,10 +1267,72 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
           assert.ok(docTextRes.stdout.includes("ConfigCallerEnv:"));
           assert.ok(docTextRes.stdout.includes("ConfigEffective:"));
           assert.ok(docTextRes.stdout.includes("OutboxHub:"));
+          assert.ok(docTextRes.stdout.includes("ArchiveScope:"));
 
           await sdk.closeSession({ sessionId: sidA1 });
           await sdk.closeSession({ sessionId: sidA2 });
           await sdk.gc({ idleMs: 0 });
+
+          // Corrupt config.json (bare-token JSON syntax error & embedded credentials in hubs key) must never leak secrets.
+          const bareSyntaxSecret = "TOP_SECRET_SYNTAX_9911";
+          writeFileSync(
+            configPath,
+            `{"schemaVersion":1,"defaultHubUrl":null,"hubs":{"http://127.0.0.1:4310":{"ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"}},"updatedAt":"2026-01-01T00:00:00.000Z"}`,
+            "utf8",
+          );
+          for (const args of [
+            ["daemon", "status", "--json"],
+            ["doctor", "--no-refresh", "--json"],
+            ["doctor", "--no-refresh", "--output", "text"],
+          ]) {
+            const res = await runSourceCliCommand({
+              args,
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(res.exitCode, 0, res.stderr);
+            assert.equal(res.stdout.includes(bareSyntaxSecret), false);
+            assert.equal(res.stdout.includes("TOP_SECRET"), false);
+            assert.equal(res.stdout.includes('"estToken"'), false);
+          }
+
+          const embeddedSecret = "EMBEDDED_SECRET_7766";
+          const badHubUrlKey = `http://admin:${embeddedSecret}@127.0.0.1:4310`;
+          writeFileSync(
+            configPath,
+            JSON.stringify(
+              {
+                schemaVersion: 1,
+                defaultHubUrl: null,
+                hubs: {
+                  [badHubUrlKey]: {
+                    ingestToken: "tok_hidden_embedded",
+                    updatedAt: "2026-01-01T00:00:00.000Z",
+                  },
+                },
+                updatedAt: "2026-01-01T00:00:00.000Z",
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+          for (const args of [
+            ["daemon", "status", "--json"],
+            ["doctor", "--no-refresh", "--json"],
+            ["doctor", "--no-refresh", "--output", "text"],
+          ]) {
+            const res = await runSourceCliCommand({
+              args,
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(res.exitCode, 0, res.stderr);
+            assert.equal(res.stdout.includes(embeddedSecret), false);
+            assert.equal(res.stdout.includes(badHubUrlKey), false);
+            assert.equal(res.stdout.includes("tok_hidden_embedded"), false);
+            assert.ok(res.stdout.includes("hubs[<invalid-url>]"));
+          }
         } finally {
           await envCtx.stopDaemonGracefully();
           await Promise.all([hubA.stop(), hubB.stop()]);
@@ -1155,14 +1355,21 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
       async (envCtx) => {
         const rateLimitGatePath = path.join(envCtx.rootDir, "hit-429.gate");
         const codexModePath = path.join(envCtx.rootDir, "codex-quota.mode");
+        const opencodeModePath = path.join(
+          envCtx.rootDir,
+          "opencode-quota.mode",
+        );
         writeFileSync(rateLimitGatePath, "1\n", "utf8");
         writeFileSync(codexModePath, "ok\n", "utf8");
+        writeFileSync(opencodeModePath, "ok\n", "utf8");
 
         installDirAwareMcodeScript(envCtx.binDir, {
           gateFilePath: rateLimitGatePath,
         });
         installQuotaCodexScript(envCtx.binDir, { modeFilePath: codexModePath });
-        installFakeOpenCodeGoScript(envCtx.binDir);
+        installFakeOpenCodeGoScript(envCtx.binDir, {
+          modeFilePath: opencodeModePath,
+        });
 
         // 1. Trigger a real 429 rate-limit on mcode turn.
         const rateLimitedTurn = await runSourceCliCommand({
@@ -1225,16 +1432,78 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
           (s) => s.harness === "opencode",
         );
         assert.ok(ocSnap !== undefined);
-        assert.equal(
-          ocSnap.windows.every((w) => w.provider === "opencode-go"),
-          true,
-        );
+        assert.equal(ocSnap.authError, undefined);
+        assert.equal(ocSnap.windows.length, 1);
+        assert.equal(ocSnap.windows[0]?.provider, "opencode-go");
+        assert.equal(ocSnap.windows[0]?.usedPercent, 18);
         assert.equal(
           ocSnap.windows.some((w) => w.provider === "minimax-cn-coding-plan"),
           false,
         );
+        const ocState1 = refreshed1.harnessStates.find(
+          (s) => s.harness === "opencode",
+        );
+        assert.equal(ocState1?.lastRefreshOutcome, "updated");
 
-        // 3. Cause codex quota probe to fail -> lastRefreshOutcome="probe_failed" while preserving prior valid snapshot!
+        // 2b. Subsequent 401 on opencode -> lastRefreshOutcome="probe_failed" while preserving prior valid 18% watermark & observedAt in both snapshots and harnessStates!
+        writeFileSync(opencodeModePath, "401\n", "utf8");
+        const refreshedOc401 = await sdk.getQuota({
+          refresh: true,
+          harness: "opencode",
+        });
+        const ocSnapAfter401 = refreshedOc401.snapshots.find(
+          (s) => s.harness === "opencode",
+        );
+        assert.ok(ocSnapAfter401 !== undefined);
+        assert.equal(ocSnapAfter401.windows.length, 1);
+        assert.equal(ocSnapAfter401.windows[0]?.provider, "opencode-go");
+        assert.equal(ocSnapAfter401.windows[0]?.usedPercent, 18);
+        assert.equal(ocSnapAfter401.observedAt, ocSnap.observedAt);
+        assert.match(ocSnapAfter401.authError ?? "", /401/);
+
+        const ocStateAfter401 = refreshedOc401.harnessStates.find(
+          (s) => s.harness === "opencode",
+        );
+        assert.equal(ocStateAfter401?.lastRefreshOutcome, "probe_failed");
+        assert.match(ocStateAfter401?.lastRefreshError ?? "", /401/);
+        assert.match(ocStateAfter401?.authError ?? "", /401/);
+        assert.ok(ocStateAfter401?.authErrorObservedAt !== undefined);
+        assert.equal(ocStateAfter401?.lastValidObservedAt, ocSnap.observedAt);
+        assert.equal(ocStateAfter401?.lastValidWindows?.length, 1);
+        assert.equal(ocStateAfter401?.lastValidWindows?.[0]?.usedPercent, 18);
+
+        // 2c. Subsequent 429 on codex -> lastRefreshOutcome="probe_failed" while preserving prior valid 25% watermark & observedAt in both snapshots and harnessStates!
+        writeFileSync(codexModePath, "rate_limited\n", "utf8");
+        const refreshedCodex429 = await sdk.getQuota({
+          refresh: true,
+          harness: "codex",
+        });
+        const codexSnapAfter429 = refreshedCodex429.snapshots.find(
+          (s) => s.harness === "codex",
+        );
+        assert.ok(codexSnapAfter429 !== undefined);
+        assert.equal(codexSnapAfter429.windows.length, 1);
+        assert.equal(codexSnapAfter429.windows[0]?.usedPercent, 25);
+        assert.equal(codexSnapAfter429.observedAt, codexSnap1.observedAt);
+        assert.match(codexSnapAfter429.rateLimitError ?? "", /429/);
+
+        const codexStateAfter429 = refreshedCodex429.harnessStates.find(
+          (s) => s.harness === "codex",
+        );
+        assert.equal(codexStateAfter429?.lastRefreshOutcome, "probe_failed");
+        assert.match(codexStateAfter429?.lastRefreshError ?? "", /429/);
+        assert.match(codexStateAfter429?.rateLimitError ?? "", /429/);
+        assert.ok(codexStateAfter429?.rateLimitObservedAt !== undefined);
+        assert.equal(
+          codexStateAfter429?.lastValidObservedAt,
+          codexSnap1.observedAt,
+        );
+        assert.equal(
+          codexStateAfter429?.lastValidWindows?.[0]?.usedPercent,
+          25,
+        );
+
+        // 3. Cause codex quota probe to crash -> lastRefreshOutcome="probe_failed" while preserving prior valid snapshot & 429!
         writeFileSync(codexModePath, "probe_failed\n", "utf8");
         const refreshed2 = await sdk.getQuota({
           refresh: true,
@@ -1243,9 +1512,10 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
         const codexSnap2 = refreshed2.snapshots.find(
           (s) => s.harness === "codex",
         );
-        assert.equal(codexSnap2?.snapshotId, codexSnap1.snapshotId);
+        assert.equal(codexSnap2?.snapshotId, codexSnapAfter429.snapshotId);
         assert.equal(codexSnap2?.observedAt, codexSnap1.observedAt);
         assert.equal(codexSnap2?.windows[0]?.usedPercent, 25);
+        assert.match(codexSnap2?.rateLimitError ?? "", /429/);
 
         const codexState2 = refreshed2.harnessStates.find(
           (s) => s.harness === "codex",

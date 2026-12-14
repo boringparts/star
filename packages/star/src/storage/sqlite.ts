@@ -5840,24 +5840,15 @@ export class StarStorage {
     };
   }
 
-  getLatestQuotaSnapshotForHarness(harness: string): QuotaSnapshot | undefined {
-    const raw = this.#db
-      .prepare(
-        `SELECT * FROM quota_snapshots
-         WHERE harness = ?
-         ORDER BY observed_at DESC, rowid DESC
-         LIMIT 1`,
-      )
-      .get(harness);
-    return raw === undefined
-      ? undefined
-      : this.#projectQuotaSnapshotRow(asPlainRow(raw));
-  }
-
-  getLatestQuotaSnapshots(options?: {
+  #collectQuotaProjectionByHarness(options?: {
     readonly harness?: string;
     readonly excludeLocalOnlyTurns?: boolean;
-  }): readonly QuotaSnapshot[] {
+  }): {
+    readonly newestByHarness: Map<string, QuotaSnapshot>;
+    readonly validByHarness: Map<string, QuotaSnapshot>;
+    readonly rateLimitByHarness: Map<string, QuotaSnapshot>;
+    readonly authErrByHarness: Map<string, QuotaSnapshot>;
+  } {
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
     if (options?.harness !== undefined) {
@@ -5868,7 +5859,7 @@ export class StarStorage {
       clauses.push("origin_scope != 'local_only_turn'");
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = this.#db
+    const snapshotRows = this.#db
       .prepare(
         `SELECT * FROM quota_snapshots
          ${whereSql}
@@ -5877,15 +5868,84 @@ export class StarStorage {
       .all(...params)
       .map(asPlainRow);
 
-    const latestByHarness = new Map<string, QuotaSnapshot>();
-    for (const row of rows) {
-      const harness = reqStr(row, "harness");
-      if (latestByHarness.has(harness)) {
-        continue;
+    const newestByHarness = new Map<string, QuotaSnapshot>();
+    const validByHarness = new Map<string, QuotaSnapshot>();
+    const rateLimitByHarness = new Map<string, QuotaSnapshot>();
+    const rateLimitSettled = new Set<string>();
+    const authErrByHarness = new Map<string, QuotaSnapshot>();
+    const authErrSettled = new Set<string>();
+
+    for (const row of snapshotRows) {
+      const snap = this.#projectQuotaSnapshotRow(row);
+      if (!newestByHarness.has(snap.harness)) {
+        newestByHarness.set(snap.harness, snap);
       }
-      latestByHarness.set(harness, this.#projectQuotaSnapshotRow(row));
+      if (snap.windows.length > 0 && !validByHarness.has(snap.harness)) {
+        validByHarness.set(snap.harness, snap);
+      }
+      const isHealthyUpdatedSnapshot =
+        snap.windows.length > 0 &&
+        snap.rateLimitError === undefined &&
+        snap.authError === undefined;
+      if (!rateLimitSettled.has(snap.harness)) {
+        if (snap.rateLimitError !== undefined) {
+          rateLimitByHarness.set(snap.harness, snap);
+          rateLimitSettled.add(snap.harness);
+        } else if (isHealthyUpdatedSnapshot) {
+          rateLimitSettled.add(snap.harness);
+        }
+      }
+      if (!authErrSettled.has(snap.harness)) {
+        if (snap.authError !== undefined) {
+          authErrByHarness.set(snap.harness, snap);
+          authErrSettled.add(snap.harness);
+        } else if (isHealthyUpdatedSnapshot) {
+          authErrSettled.add(snap.harness);
+        }
+      }
     }
-    return [...latestByHarness.values()];
+
+    return {
+      newestByHarness,
+      validByHarness,
+      rateLimitByHarness,
+      authErrByHarness,
+    };
+  }
+
+  getLatestQuotaSnapshotForHarness(harness: string): QuotaSnapshot | undefined {
+    return this.getLatestQuotaSnapshots({ harness })[0];
+  }
+
+  getLatestQuotaSnapshots(options?: {
+    readonly harness?: string;
+    readonly excludeLocalOnlyTurns?: boolean;
+  }): readonly QuotaSnapshot[] {
+    const {
+      newestByHarness,
+      validByHarness,
+      rateLimitByHarness,
+      authErrByHarness,
+    } = this.#collectQuotaProjectionByHarness(options);
+
+    const projected: QuotaSnapshot[] = [];
+    for (const [harness, newest] of newestByHarness.entries()) {
+      const valid = validByHarness.get(harness);
+      const rateLimit = rateLimitByHarness.get(harness);
+      const auth = authErrByHarness.get(harness);
+      projected.push({
+        snapshotId: newest.snapshotId,
+        nodeId: newest.nodeId,
+        harness,
+        observedAt: valid !== undefined ? valid.observedAt : newest.observedAt,
+        ...(auth?.authError !== undefined ? { authError: auth.authError } : {}),
+        ...(rateLimit?.rateLimitError !== undefined
+          ? { rateLimitError: rateLimit.rateLimitError }
+          : {}),
+        windows: valid !== undefined ? valid.windows : newest.windows,
+      });
+    }
+    return projected;
   }
 
   listHarnessQuotaStates(options?: {
@@ -5925,61 +5985,23 @@ export class StarStorage {
       });
     }
 
-    const snapshotRows = (
-      options?.harness !== undefined
-        ? this.#db
-            .prepare(
-              `SELECT * FROM quota_snapshots
-               WHERE harness = ?
-               ORDER BY observed_at DESC, rowid DESC`,
-            )
-            .all(options.harness)
-        : this.#db
-            .prepare(
-              `SELECT * FROM quota_snapshots
-               ORDER BY observed_at DESC, rowid DESC`,
-            )
-            .all()
-    ).map(asPlainRow);
+    const {
+      newestByHarness,
+      validByHarness,
+      rateLimitByHarness,
+      authErrByHarness,
+    } = this.#collectQuotaProjectionByHarness(
+      options?.harness !== undefined ? { harness: options.harness } : undefined,
+    );
 
-    const validByHarness = new Map<string, QuotaSnapshot>();
-    const rateLimitByHarness = new Map<string, QuotaSnapshot>();
-    const rateLimitSettled = new Set<string>();
-    const authErrByHarness = new Map<string, QuotaSnapshot>();
-    const authErrSettled = new Set<string>();
-    const harnesses = new Set<string>(stateByHarness.keys());
+    const harnesses = new Set<string>([
+      ...stateByHarness.keys(),
+      ...newestByHarness.keys(),
+    ]);
     if (options?.knownHarnesses !== undefined) {
       for (const harness of options.knownHarnesses) {
         if (options.harness === undefined || options.harness === harness) {
           harnesses.add(harness);
-        }
-      }
-    }
-
-    for (const row of snapshotRows) {
-      const snap = this.#projectQuotaSnapshotRow(row);
-      harnesses.add(snap.harness);
-      if (snap.windows.length > 0 && !validByHarness.has(snap.harness)) {
-        validByHarness.set(snap.harness, snap);
-      }
-      const isHealthyUpdatedSnapshot =
-        snap.windows.length > 0 &&
-        snap.rateLimitError === undefined &&
-        snap.authError === undefined;
-      if (!rateLimitSettled.has(snap.harness)) {
-        if (snap.rateLimitError !== undefined) {
-          rateLimitByHarness.set(snap.harness, snap);
-          rateLimitSettled.add(snap.harness);
-        } else if (isHealthyUpdatedSnapshot) {
-          rateLimitSettled.add(snap.harness);
-        }
-      }
-      if (!authErrSettled.has(snap.harness)) {
-        if (snap.authError !== undefined) {
-          authErrByHarness.set(snap.harness, snap);
-          authErrSettled.add(snap.harness);
-        } else if (isHealthyUpdatedSnapshot) {
-          authErrSettled.add(snap.harness);
         }
       }
     }

@@ -152,6 +152,7 @@ export const daemonDiagnosticsSchema = z.object({
   pid: z.number().int().positive(),
   startedAt: isoTimestampSchema,
   observedAt: isoTimestampSchema,
+  observedCwd: z.string().min(1).optional(),
   tracingEnabled: z.boolean(),
   traceEventCount: z.number().int().nonnegative().optional(),
   activeLogSubscribers: z.number().int().nonnegative().optional(),

@@ -620,11 +620,36 @@ export class DaemonCoordinator {
               originScope: "node_probe",
             });
             if (saved !== undefined) {
-              this.#recordHarnessQuotaStateSafely({
-                harness: snapshot.harness,
-                lastRefreshAt: snapshot.observedAt,
-                lastRefreshOutcome: "updated",
-              });
+              if (
+                snapshot.windows.length > 0 &&
+                snapshot.rateLimitError === undefined &&
+                snapshot.authError === undefined
+              ) {
+                this.#recordHarnessQuotaStateSafely({
+                  harness: snapshot.harness,
+                  lastRefreshAt: snapshot.observedAt,
+                  lastRefreshOutcome: "updated",
+                });
+              } else if (
+                snapshot.rateLimitError !== undefined ||
+                snapshot.authError !== undefined
+              ) {
+                this.#recordHarnessQuotaStateSafely({
+                  harness: snapshot.harness,
+                  lastRefreshAt: snapshot.observedAt,
+                  lastRefreshOutcome: "probe_failed",
+                  lastRefreshError:
+                    snapshot.rateLimitError ??
+                    snapshot.authError ??
+                    "Quota probe failed.",
+                });
+              } else {
+                this.#recordHarnessQuotaStateSafely({
+                  harness: snapshot.harness,
+                  lastRefreshAt: snapshot.observedAt,
+                  lastRefreshOutcome: "updated",
+                });
+              }
             }
           }
         },
@@ -837,10 +862,23 @@ export class DaemonCoordinator {
               };
             }
             if (
-              snapshot.windows.length === 0 &&
-              snapshot.rateLimitError === undefined &&
-              snapshot.authError === undefined
+              snapshot.rateLimitError !== undefined ||
+              snapshot.authError !== undefined
             ) {
+              return {
+                harness,
+                outcome: {
+                  status: "probe_failed",
+                  observedAt: snapshot.observedAt,
+                  error:
+                    snapshot.rateLimitError ??
+                    snapshot.authError ??
+                    "Quota probe failed.",
+                  snapshot,
+                },
+              };
+            }
+            if (snapshot.windows.length === 0) {
               return {
                 harness,
                 outcome: { status: "no_data", observedAt },
@@ -879,7 +917,10 @@ export class DaemonCoordinator {
       if (entry.outcome === undefined || this.#shuttingDown) {
         continue;
       }
-      if (entry.outcome.status === "updated") {
+      if (
+        entry.outcome.status === "updated" &&
+        entry.outcome.snapshot.windows.length > 0
+      ) {
         const saved = this.#saveQuotaSnapshotSafely(entry.outcome.snapshot, {
           originScope: "node_probe",
         });
@@ -891,20 +932,28 @@ export class DaemonCoordinator {
             lastRefreshOutcome: "updated",
           });
         }
-      } else if (entry.outcome.status === "no_data") {
-        // Presence-only harnesses return no quota windows: record refresh state
-        // without overwriting preserved rate-limit errors or watermarks.
-        this.#recordHarnessQuotaStateSafely({
-          harness: entry.harness,
-          lastRefreshAt: entry.outcome.observedAt,
-          lastRefreshOutcome: "no_data",
-        });
-      } else {
+      } else if (entry.outcome.status === "probe_failed") {
+        if (entry.outcome.snapshot !== undefined) {
+          const saved = this.#saveQuotaSnapshotSafely(entry.outcome.snapshot, {
+            originScope: "node_probe",
+          });
+          if (saved !== undefined) {
+            savedAny = true;
+          }
+        }
         this.#recordHarnessQuotaStateSafely({
           harness: entry.harness,
           lastRefreshAt: entry.outcome.observedAt,
           lastRefreshOutcome: "probe_failed",
           lastRefreshError: entry.outcome.error,
+        });
+      } else {
+        // Presence-only harnesses (or empty snapshots without errors) record
+        // no_data without overwriting preserved rate-limit errors or watermarks.
+        this.#recordHarnessQuotaStateSafely({
+          harness: entry.harness,
+          lastRefreshAt: entry.outcome.observedAt,
+          lastRefreshOutcome: "no_data",
         });
       }
     }
@@ -1238,6 +1287,9 @@ export class DaemonCoordinator {
       pid: process.pid,
       startedAt: this.#startedAt,
       observedAt: new Date().toISOString(),
+      ...(catalog.observedCwd !== undefined
+        ? { observedCwd: catalog.observedCwd }
+        : {}),
       tracingEnabled: this.#tracingEnabled,
       traceEventCount: this.#traceEvents.length,
       activeLogSubscribers: this.activeLogSubscribersCount,
@@ -2001,16 +2053,9 @@ export class DaemonCoordinator {
     }
 
     const existingDirCache = this.#cachedCatalogByCwd.get(options.resolvedCwd);
-    const targetEntries =
-      existingDirCache?.entries ??
-      new Map<
-        string,
-        {
-          readonly outcome: HarnessProbeOutcome;
-          readonly revision: number;
-          readonly monitored: boolean;
-        }
-      >();
+    // Stage concurrent probe updates on a copy so an aborted call never leaves
+    // a partially mutated cache entry behind.
+    const targetEntries = new Map(existingDirCache?.entries);
 
     let anyReprobed = false;
     const outcomes = await Promise.all(
@@ -2071,15 +2116,22 @@ export class DaemonCoordinator {
           observedAt,
         });
       } else {
-        concurrentCache.observedAt = observedAt;
+        const mergedEntries = new Map(concurrentCache.entries);
         for (const [harness, entry] of targetEntries.entries()) {
-          if (!concurrentCache.entries.has(harness)) {
-            concurrentCache.entries.set(harness, entry);
+          if (!mergedEntries.has(harness)) {
+            mergedEntries.set(harness, entry);
           }
         }
+        this.#cachedCatalogByCwd.set(options.resolvedCwd, {
+          entries: mergedEntries,
+          observedAt,
+        });
       }
     } else if (anyReprobed) {
-      existingDirCache.observedAt = observedAt;
+      this.#cachedCatalogByCwd.set(options.resolvedCwd, {
+        entries: targetEntries,
+        observedAt,
+      });
     }
 
     const harnesses: HarnessHealth[] = [];
@@ -2267,10 +2319,17 @@ export class DaemonCoordinator {
     const diagnostics = this.#buildDiagnostics(catalog);
     if (refresh && existsSync(this.#stateDirRealpath)) {
       try {
-        writePersistedDiagnosticsSnapshotAtomic(
-          this.#stateDirRealpath,
+        writePersistedDiagnosticsSnapshotAtomic(this.#stateDirRealpath, {
           diagnostics,
-        );
+          observedCwd,
+          observedAt: catalog.observedAt,
+          ...(this.#nodeReportedCwd !== undefined
+            ? { nodeReportedCwd: this.#nodeReportedCwd }
+            : {}),
+          ...(this.#nodeReportedAt !== undefined
+            ? { nodeReportedAt: this.#nodeReportedAt }
+            : {}),
+        });
       } catch (error) {
         if (!isDiskFullError(error)) {
           // Best-effort offline cache persist should not break live doctor response.

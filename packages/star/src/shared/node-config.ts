@@ -19,6 +19,7 @@ import path from "node:path";
 
 import {
   daemonDiagnosticsSchema,
+  isoTimestampSchema,
   nodeIdSchema,
   type DaemonConfigSummary,
   type DaemonDiagnostics,
@@ -34,6 +35,7 @@ import {
   resolveArchiveConfig,
   type NormalizeHubUrlResult,
 } from "./env.ts";
+import { canonicalizePath } from "./paths.ts";
 
 export { normalizeHubUrl, type NormalizeHubUrlResult };
 
@@ -138,7 +140,7 @@ export const persistedNodeConfigSchema = z
       if (!normalized.ok) {
         ctx.addIssue({
           code: "custom",
-          path: ["hubs", url],
+          path: ["hubs", "<invalid-url>"],
           message: normalized.message,
         });
       } else if (normalized.hubUrl !== url) {
@@ -361,6 +363,24 @@ function assertRegularOrMissingTarget(filePath: string, label: string): void {
   }
 }
 
+function formatValidationIssuePath(issuePath: readonly PropertyKey[]): string {
+  if (issuePath.length === 0) {
+    return "";
+  }
+  const parts: string[] = [];
+  for (let i = 0; i < issuePath.length; i += 1) {
+    const segment = String(issuePath[i]);
+    if (i === 1 && issuePath[0] === "hubs") {
+      if (segment === "<invalid-url>" || !normalizeHubUrl(segment).ok) {
+        parts[0] = "hubs[<invalid-url>]";
+        continue;
+      }
+    }
+    parts.push(segment);
+  }
+  return `${parts.join(".")}: `;
+}
+
 function readStrictJsonFile<TSchema extends z.ZodType>(options: {
   readonly filePath: string;
   readonly label: string;
@@ -472,12 +492,12 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(rawText);
-  } catch (error) {
+  } catch {
     return {
       kind: "corrupt",
       filePath: options.filePath,
       corruptReason: "invalid_json",
-      error: `Invalid JSON in '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
+      error: `Invalid JSON syntax in '${options.filePath}'.`,
     };
   }
 
@@ -485,9 +505,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     const where =
-      issue !== undefined && issue.path.length > 0
-        ? `${issue.path.join(".")}: `
-        : "";
+      issue !== undefined ? formatValidationIssuePath(issue.path) : "";
     return {
       kind: "corrupt",
       filePath: options.filePath,
@@ -806,20 +824,105 @@ export function summarizeDaemonConfig(options: {
 
 const persistedDiagnosticsFileName = "last-diagnostics.json";
 
+export const persistedDirectoryDiagnosticsEntrySchema = z.object({
+  observedCwd: z.string().min(1),
+  observedAt: isoTimestampSchema,
+  diagnostics: daemonDiagnosticsSchema,
+});
+export type PersistedDirectoryDiagnosticsEntry = z.output<
+  typeof persistedDirectoryDiagnosticsEntrySchema
+>;
+
+export const persistedDiagnosticsStoreSchema = z.object({
+  schemaVersion: z.literal(2),
+  nodeId: nodeIdSchema,
+  nodeReportedCwd: z.string().min(1).optional(),
+  nodeReportedAt: isoTimestampSchema.optional(),
+  byCwd: z.record(z.string(), persistedDirectoryDiagnosticsEntrySchema),
+});
+export type PersistedDiagnosticsStore = z.output<
+  typeof persistedDiagnosticsStoreSchema
+>;
+
+const persistedDiagnosticsFileSchema = z.union([
+  persistedDiagnosticsStoreSchema,
+  daemonDiagnosticsSchema,
+]);
+
+function normalizePersistedDiagnosticsStore(
+  parsed: z.output<typeof persistedDiagnosticsFileSchema>,
+): PersistedDiagnosticsStore {
+  if ("byCwd" in parsed) {
+    return parsed;
+  }
+  const legacyObservedCwd =
+    parsed.observedCwd !== undefined
+      ? canonicalizePath(parsed.observedCwd)
+      : undefined;
+  return {
+    schemaVersion: 2,
+    nodeId: parsed.nodeId,
+    ...(legacyObservedCwd !== undefined
+      ? {
+          nodeReportedCwd: legacyObservedCwd,
+          nodeReportedAt: parsed.observedAt,
+          byCwd: {
+            [legacyObservedCwd]: {
+              observedCwd: legacyObservedCwd,
+              observedAt: parsed.observedAt,
+              diagnostics: { ...parsed, observedCwd: legacyObservedCwd },
+            },
+          },
+        }
+      : {
+          nodeReportedAt: parsed.observedAt,
+          byCwd: {},
+        }),
+  };
+}
+
+function findDirectoryDiagnosticsEntry(
+  store: PersistedDiagnosticsStore,
+  canonicalCwd: string,
+): PersistedDirectoryDiagnosticsEntry | undefined {
+  const direct = store.byCwd[canonicalCwd];
+  if (direct !== undefined) {
+    return direct;
+  }
+  for (const [key, entry] of Object.entries(store.byCwd)) {
+    if (
+      canonicalizePath(key) === canonicalCwd ||
+      canonicalizePath(entry.observedCwd) === canonicalCwd
+    ) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Passively reads the cached sanitized diagnostics snapshot persisted by the
- * daemon, without creating directories, files, or SQLite state.
+ * Passively reads the directory-scoped sanitized diagnostics snapshot persisted
+ * by the daemon, without creating directories, files, or SQLite state.
+ * Compatible with legacy single-snapshot files while never attributing an unknown
+ * or different directory's snapshot to the requested directory.
  */
 export function readPersistedDiagnosticsSnapshot(
   stateDirRealpath: string,
+  observedCwd: string,
 ):
   | { readonly kind: "missing" }
-  | { readonly kind: "ok"; readonly diagnostics: DaemonDiagnostics }
+  | {
+      readonly kind: "ok";
+      readonly nodeId: string;
+      readonly entry?: PersistedDirectoryDiagnosticsEntry;
+      readonly nodeReportedCwd?: string;
+      readonly nodeReportedAt?: string;
+    }
   | { readonly kind: "corrupt"; readonly error: string } {
   const result = readStrictJsonFile({
     filePath: path.join(stateDirRealpath, persistedDiagnosticsFileName),
     label: "persisted diagnostics snapshot",
-    schema: daemonDiagnosticsSchema,
+    schema: persistedDiagnosticsFileSchema,
   });
   if (result.kind === "missing") {
     return { kind: "missing" };
@@ -827,23 +930,86 @@ export function readPersistedDiagnosticsSnapshot(
   if (result.kind === "corrupt") {
     return { kind: "corrupt", error: result.error };
   }
-  return { kind: "ok", diagnostics: result.value };
+  const store = normalizePersistedDiagnosticsStore(result.value);
+  const canonicalCwd = canonicalizePath(observedCwd);
+  const entry = findDirectoryDiagnosticsEntry(store, canonicalCwd);
+  return {
+    kind: "ok",
+    nodeId: store.nodeId,
+    ...(entry !== undefined ? { entry } : {}),
+    ...(store.nodeReportedCwd !== undefined
+      ? { nodeReportedCwd: store.nodeReportedCwd }
+      : {}),
+    ...(store.nodeReportedAt !== undefined
+      ? { nodeReportedAt: store.nodeReportedAt }
+      : {}),
+  };
 }
 
 /**
- * Atomically persists a sanitized diagnostics snapshot (`0o600`) for
- * read-only offline `doctor --no-refresh` inspection.
+ * Atomically persists a directory-scoped sanitized diagnostics snapshot (`0o600`)
+ * for read-only offline `doctor --no-refresh` inspection, preserving snapshots for
+ * other previously probed directories of the same node.
  */
 export function writePersistedDiagnosticsSnapshotAtomic(
   stateDirRealpath: string,
-  diagnostics: DaemonDiagnostics,
+  options: {
+    readonly diagnostics: DaemonDiagnostics;
+    readonly observedCwd: string;
+    readonly observedAt: string;
+    readonly nodeReportedCwd?: string;
+    readonly nodeReportedAt?: string;
+  },
 ): void {
-  const validated = daemonDiagnosticsSchema.parse(diagnostics);
-  writeJsonFile0600Atomic(
-    path.join(stateDirRealpath, persistedDiagnosticsFileName),
-    validated,
-    "persisted diagnostics snapshot",
-  );
+  const canonicalCwd = canonicalizePath(options.observedCwd);
+  const validatedDiagnostics = daemonDiagnosticsSchema.parse({
+    ...options.diagnostics,
+    observedCwd: canonicalCwd,
+  });
+  const filePath = path.join(stateDirRealpath, persistedDiagnosticsFileName);
+  const existing = readStrictJsonFile({
+    filePath,
+    label: "persisted diagnostics snapshot",
+    schema: persistedDiagnosticsFileSchema,
+  });
+  const existingStore =
+    existing.kind === "ok"
+      ? normalizePersistedDiagnosticsStore(existing.value)
+      : undefined;
+  const sameNodeStore =
+    existingStore !== undefined &&
+    existingStore.nodeId === validatedDiagnostics.nodeId
+      ? existingStore
+      : undefined;
+
+  const byCwd: Record<string, PersistedDirectoryDiagnosticsEntry> = {
+    ...sameNodeStore?.byCwd,
+    [canonicalCwd]: {
+      observedCwd: canonicalCwd,
+      observedAt: options.observedAt,
+      diagnostics: validatedDiagnostics,
+    },
+  };
+  const nextReportedCwd =
+    options.nodeReportedCwd !== undefined
+      ? canonicalizePath(options.nodeReportedCwd)
+      : sameNodeStore?.nodeReportedCwd;
+  const nextReportedAt =
+    options.nodeReportedAt ??
+    (options.nodeReportedCwd === undefined
+      ? sameNodeStore?.nodeReportedAt
+      : undefined);
+
+  const store = persistedDiagnosticsStoreSchema.parse({
+    schemaVersion: 2,
+    nodeId: validatedDiagnostics.nodeId,
+    ...(nextReportedCwd !== undefined
+      ? { nodeReportedCwd: nextReportedCwd }
+      : {}),
+    ...(nextReportedAt !== undefined ? { nodeReportedAt: nextReportedAt } : {}),
+    byCwd,
+  });
+  writeJsonFile0600Atomic(filePath, store, "persisted diagnostics snapshot");
 }
 
 /**

@@ -593,8 +593,9 @@ export class CodexAdapter implements HarnessAdapter {
           /auth|unauthorized|sign in|login/iu.test(message);
         if (isAuth) {
           return {
-            status: "updated",
+            status: "probe_failed",
             observedAt,
+            error: appendStderrContext(message, client.stderrTail),
             snapshot: {
               harness: this.harness,
               observedAt,
@@ -610,8 +611,9 @@ export class CodexAdapter implements HarnessAdapter {
           );
         if (isRateLimit) {
           return {
-            status: "updated",
+            status: "probe_failed",
             observedAt,
+            error: appendStderrContext(message, client.stderrTail),
             snapshot: {
               harness: this.harness,
               observedAt,
@@ -645,7 +647,13 @@ export class CodexAdapter implements HarnessAdapter {
     readonly signal?: AbortSignal | undefined;
   }): Promise<Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined> {
     const detailed = await this.probeQuotaDetailed(options);
-    return detailed.status === "updated" ? detailed.snapshot : undefined;
+    if (detailed.status === "updated") {
+      return detailed.snapshot;
+    }
+    if (detailed.status === "probe_failed") {
+      return detailed.snapshot;
+    }
+    return undefined;
   }
 
   async recoverTurnOutcome(
