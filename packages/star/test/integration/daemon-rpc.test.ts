@@ -1855,16 +1855,9 @@ rl.on("line", (line) => {
 
   void it(
     "protects dispatch-uncertain turns end-to-end across CLI invoke/wait/status/send/close/kill/gc/logs and legacy missing worker_pid",
-    { timeout: 30_000 },
+    { timeout: 60_000 },
     async (t) => {
-      await withIsolatedTestEnv(
-        t,
-        {
-          extraEnv: {
-            STAR_DISPATCH_ACK_TIMEOUT_MS: "250",
-          },
-        },
-        async (envCtx) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
           const releaseGatePath = path.join(envCtx.rootDir, "cli-release.gate");
           const promptLogPath = path.join(envCtx.rootDir, "cli-turn-start.log");
           const mockCodexBin = path.join(envCtx.binDir, "codex");
@@ -1934,6 +1927,11 @@ rl.on("line", (line) => {
     const cwd = msg.params.cwd;
     const text = msg.params.input?.[0]?.text ?? "";
     appendFileSync(promptLogPath, text + "\\n", "utf8");
+    if (text === "kill-unknown" || text === "legacy-missing-pid") {
+      // Trigger immediate adapter_stream_disconnected (unknown) without waiting 15s while keeping worker alive.
+      process.stdout.write("<<<CORRUPT_CLI_LINE>>>\\n");
+      return;
+    }
     const file = path.join(cwd, "cli-progress.txt");
     let count = 0;
     const iv = setInterval(() => {
@@ -1953,7 +1951,7 @@ rl.on("line", (line) => {
           turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
         });
       }
-    }, 25);
+    }, 100);
   }
 });
 `,

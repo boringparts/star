@@ -9,7 +9,6 @@ import type {
   TurnUnknownReason,
 } from "@star/protocol";
 
-import { parsePositiveIntEnv } from "../shared/env.ts";
 import { resolveExistingDirectory } from "../shared/paths.ts";
 import { isProcessGroupAlive } from "../shared/process.ts";
 import {
@@ -257,10 +256,7 @@ export class CodexAdapter implements HarnessAdapter {
       Number.isSafeInteger(options.dispatchAckTimeoutMs) &&
       options.dispatchAckTimeoutMs > 0
         ? options.dispatchAckTimeoutMs
-        : parsePositiveIntEnv(
-            options.daemonEnv.STAR_DISPATCH_ACK_TIMEOUT_MS,
-            15_000,
-          );
+        : 15_000;
   }
 
   /**
@@ -830,6 +826,18 @@ export class CodexAdapter implements HarnessAdapter {
         observedTarget: buildObservedTarget(),
       });
 
+      if (!worker.client.isAlive) {
+        return {
+          status: "failed",
+          observedTarget: buildObservedTarget(),
+          error: {
+            code: "harness_error",
+            message: "Managed Codex app-server exited before turn/start dispatch.",
+          },
+          nativeContextRecoverable: true,
+        };
+      }
+
       return await new Promise<HarnessTurnOutcome>((resolve) => {
         let settled = false;
         let hasStreamedTranscript = false;
@@ -837,6 +845,7 @@ export class CodexAdapter implements HarnessAdapter {
         let unknownReason: TurnUnknownReason | undefined;
         let unknownDetail: string | undefined;
         let dispatchReported = false;
+        let streamingConfirmed = false;
         let lastNonRetryError: TurnError | undefined;
         let lastReroutedModel: string | undefined;
         let lastReportedDivergenceKey: string | undefined;
@@ -1023,12 +1032,15 @@ export class CodexAdapter implements HarnessAdapter {
           });
         };
 
-        const reportDispatched = (nativeTurnId: string) => {
+        const reportDispatched = (nativeTurnId?: string) => {
           if (dispatchReported) {
             return;
           }
           dispatchReported = true;
-          onTurnDispatched?.(workerHandle, { nativeTurnId });
+          onTurnDispatched?.(
+            workerHandle,
+            nativeTurnId !== undefined ? { nativeTurnId } : undefined,
+          );
         };
 
         const finish = (outcome: HarnessTurnOutcome) => {
@@ -1605,17 +1617,22 @@ export class CodexAdapter implements HarnessAdapter {
           }
           if (activeTurnState.codexTurnId === undefined) {
             const scope = extractNotificationScope(notif.params);
+            const isStreamingOrTurnSignal =
+              notif.method === "turn/started" ||
+              notif.method === "turn/completed" ||
+              notif.method.startsWith("item/");
             const canRecoverTurnId =
               scope.threadId === turnNativeSessionId &&
               ((scope.turnId !== undefined &&
-                (notif.method === "turn/started" ||
-                  notif.method === "turn/completed" ||
-                  dispatchUncertain)) ||
+                (isStreamingOrTurnSignal || dispatchUncertain)) ||
                 notif.method === "turn/completed");
             if (canRecoverTurnId) {
               const recoveredTurnId = scope.turnId ?? "turn-unacked";
               activeTurnState.codexTurnId = recoveredTurnId;
-              reportDispatched(recoveredTurnId);
+              if (notif.method !== "turn/completed") {
+                streamingConfirmed = true;
+              }
+              reportDispatched(scope.turnId);
               for (const queued of earlyQueue.splice(0, earlyQueue.length)) {
                 if (settled) {
                   break;
@@ -1629,6 +1646,12 @@ export class CodexAdapter implements HarnessAdapter {
                 routeNotification(notif.method, notif.params);
               }
               return;
+            }
+            if (
+              scope.threadId === turnNativeSessionId &&
+              isStreamingOrTurnSignal
+            ) {
+              streamingConfirmed = true;
             }
             earlyQueue.push({ method: notif.method, params: notif.params });
             return;
@@ -1656,10 +1679,8 @@ export class CodexAdapter implements HarnessAdapter {
           const message = liveChildGroup
             ? "Managed Codex app-server exited unexpectedly while worker process group child processes remain active."
             : "Managed Codex app-server exited unexpectedly before reporting turn completion.";
-          if (liveChildGroup || dispatchUncertain) {
-            if (liveChildGroup) {
-              markDispatchUncertain("adapter_stream_disconnected", message);
-            }
+          if (liveChildGroup) {
+            markDispatchUncertain("adapter_stream_disconnected", message);
             void worker.client.terminate().then(() => {
               finish({
                 status: "unknown",
@@ -1707,6 +1728,16 @@ export class CodexAdapter implements HarnessAdapter {
             timeoutMs: this.#dispatchAckTimeoutMs,
             keepPendingOnTimeout: true,
             onTimeout: (timeoutError) => {
+              if (
+                settled ||
+                dispatchReported ||
+                streamingConfirmed ||
+                activeTurnState.codexTurnId !== undefined ||
+                activeTurnState.turnStarted ||
+                hasStreamedTranscript
+              ) {
+                return;
+              }
               markDispatchUncertain(
                 "dispatch_ack_timeout",
                 timeoutError.message,
@@ -1773,6 +1804,16 @@ export class CodexAdapter implements HarnessAdapter {
             const isTimeout =
               error instanceof JsonRpcProtocolError &&
               error.code === "REQUEST_TIMEOUT";
+            if (
+              isTimeout &&
+              (dispatchReported ||
+                streamingConfirmed ||
+                activeTurnState.codexTurnId !== undefined ||
+                activeTurnState.turnStarted ||
+                hasStreamedTranscript)
+            ) {
+              return;
+            }
             if (
               isTimeout ||
               (error instanceof JsonRpcProtocolError &&

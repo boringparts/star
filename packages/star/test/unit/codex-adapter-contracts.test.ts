@@ -1276,7 +1276,6 @@ rl.on("line", (line) => {
           MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
           STAR_STATE_DIR: stateDir,
           STAR_WORKTREES_DIR: worktreesDir,
-          STAR_DISPATCH_ACK_TIMEOUT_MS: "250",
           PATH: buildIsolatedPathWithoutHarnesses(
             `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
             new Set(["agy", "mcode", "opencode"]),
@@ -1294,6 +1293,7 @@ rl.on("line", (line) => {
           storage,
           daemonEnv: env,
           dbInitMs: 1,
+          dispatchAckTimeoutMs: 250,
         });
 
         try {
@@ -1516,6 +1516,310 @@ rl.on("line", (line) => {
           writeFileSync(releaseGatePath, "release\n", "utf8");
           writeFileSync(grandchildGatePath, "stop\n", "utf8");
           await coordinator.shutdown();
+        }
+      });
+    },
+  );
+
+  void it(
+    "does not misclassify Codex turns streaming turn/started or item/* before delayed turn/start response as dispatch_ack_timeout",
+    { timeout: 15_000 },
+    async () => {
+      await withPackageTempDir("codex-stream-before-ack-", async (dir) => {
+        const binDir = path.join(dir, "bin");
+        const homeDir = path.join(dir, "home");
+        const codexHome = path.join(dir, "codex-home");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        mkdirSync(codexHome, { recursive: true });
+
+        writeMockCodexBinary(
+          binDir,
+          `
+import { createInterface } from "node:readline";
+let thr = 0;
+let trn = 0;
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    return reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome: process.env.CODEX_HOME });
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/start") {
+    thr += 1;
+    return reply(msg.id, {
+      thread: { id: "thr_sba_" + thr, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: "low",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+  }
+  if (msg.method === "turn/start") {
+    trn += 1;
+    const turnId = "trn_sba_" + trn;
+    const tid = msg.params.threadId;
+    const text = msg.params.input?.[0]?.text ?? "";
+    if (text === "stream-turn-started-before-ack") {
+      notify("turn/started", {
+        threadId: tid,
+        turn: { id: turnId, items: [], status: "inProgress" },
+      });
+      setTimeout(() => {
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "msg_1", type: "agentMessage", text: "Streamed via turn/started", phase: "final_answer" },
+        });
+        notify("turn/completed", {
+          threadId: tid,
+          turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+        });
+        reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+      }, 320);
+      return;
+    }
+    if (text === "stream-item-delta-before-ack") {
+      notify("item/agentMessage/delta", {
+        threadId: tid,
+        turnId,
+        itemId: "msg_2",
+        delta: "First delta ",
+      });
+      setTimeout(() => {
+        reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "msg_2", type: "agentMessage", text: "First delta completed", phase: "final_answer" },
+        });
+        notify("turn/completed", {
+          threadId: tid,
+          turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+        });
+      }, 320);
+      return;
+    }
+  }
+});
+`,
+        );
+
+        const pool = new StdioWorkerPool();
+        const adapter = new CodexAdapter({
+          pool,
+          dispatchAckTimeoutMs: 120,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: homeDir,
+            CODEX_HOME: codexHome,
+            PATH: buildIsolatedPathWithoutHarnesses(
+              `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+              new Set(["agy", "mcode", "opencode"]),
+              dir,
+            ),
+          }),
+        });
+
+        try {
+          for (const [idx, prompt] of [
+            "stream-turn-started-before-ack",
+            "stream-item-delta-before-ack",
+          ].entries()) {
+            const events: HarnessStreamEvent[] = [];
+            let dispatchedCount = 0;
+            const out = await adapter.runTurn(
+              {
+                sessionId: `ses_sba_${String(idx)}`,
+                turnId: `trn_sba_${String(idx)}`,
+                target: { harness: "codex", model: "mock-model" },
+                prompt,
+                cwd: dir,
+                tracingEnabled: false,
+              },
+              (e) => events.push(e),
+              undefined,
+              () => {
+                dispatchedCount += 1;
+              },
+            );
+            assert.equal(out.status, "completed");
+            assert.equal(dispatchedCount, 1);
+            assert.equal(
+              events.some((e) => e.kind === "dispatch_uncertain"),
+              false,
+              `Prompt '${prompt}' must NOT emit dispatch_uncertain after streaming started`,
+            );
+            assert.equal(
+              out.hasTranscriptGap,
+              undefined,
+              `Prompt '${prompt}' must NOT mark hasTranscriptGap after healthy streaming`,
+            );
+          }
+        } finally {
+          await adapter.shutdown();
+        }
+      });
+    },
+  );
+
+  void it(
+    "treats stdin.write EPIPE and ultra-fast post-write crash as requestWritten=true and settles Turn 1 as lost with gap, while keeping pre-write exited child as failed",
+    { timeout: 15_000 },
+    async () => {
+      await withPackageTempDir("codex-epipe-lost-", async (dir) => {
+        const binDir = path.join(dir, "bin");
+        const homeDir = path.join(dir, "home");
+        const codexHome = path.join(dir, "codex-home");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        mkdirSync(codexHome, { recursive: true });
+
+        // 1. Direct JsonRpcStdioClient check: pre-write dead child -> requestWritten=false;
+        //    chunked EPIPE during stdin.write -> requestWritten=true!
+        const { JsonRpcStdioClient } = await import(
+          "../../src/adapters/jsonrpc-stdio.ts"
+        );
+        const fastExitClient = new JsonRpcStdioClient({
+          command: process.execPath,
+          args: [
+            "-e",
+            "const rl = require('readline').createInterface({ input: process.stdin }); rl.on('line', (l) => { const m = JSON.parse(l); if (m.method === 'initialize') { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { ok: true } }) + '\\n'); process.stdin.once('data', () => process.exit(1)); } });",
+          ],
+          cwd: dir,
+          env: { PATH: process.env.PATH ?? "" },
+        });
+        try {
+          await fastExitClient.request("initialize", {});
+          await assert.rejects(
+            () =>
+              fastExitClient.request("turn/start", {
+                largePayload: "x".repeat(512 * 1024),
+              }),
+            (err: unknown) => {
+              assert.equal(
+                (err as { readonly requestWritten?: unknown }).requestWritten,
+                true,
+              );
+              return true;
+            },
+          );
+          await assert.rejects(
+            () => fastExitClient.request("turn/start", { afterExit: true }),
+            (err: unknown) => {
+              assert.equal(
+                (err as { readonly requestWritten?: unknown }).requestWritten,
+                false,
+              );
+              return true;
+            },
+          );
+        } finally {
+          await fastExitClient.terminate();
+        }
+
+        // 2. CodexAdapter Turn 1 where child exits immediately on first chunk of turn/start -> EPIPE -> MUST settle as lost (not failed)!
+        writeMockCodexBinary(
+          binDir,
+          `
+let buf = "";
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (true) {
+    const idx = buf.indexOf("\\n");
+    if (idx === -1) break;
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome: process.env.CODEX_HOME });
+      continue;
+    }
+    if (msg.method === "thread/start") {
+      reply(msg.id, {
+        thread: { id: "thr_epipe_1", cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+        model: msg.params.model,
+        modelProvider: "mock",
+        reasoningEffort: "low",
+        approvalPolicy: "never",
+        approvalsReviewer: "user",
+        cwd: msg.params.cwd,
+        sandbox: { type: "dangerFullAccess" },
+      });
+      // Immediately exit on first byte of turn/start (before large stdin.write completes -> EPIPE).
+      process.stdin.once("data", () => {
+        process.exit(1);
+      });
+      return;
+    }
+  }
+});
+`,
+        );
+
+        const pool = new StdioWorkerPool();
+        const adapter = new CodexAdapter({
+          pool,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: homeDir,
+            CODEX_HOME: codexHome,
+            PATH: buildIsolatedPathWithoutHarnesses(
+              `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+              new Set(["agy", "mcode", "opencode"]),
+              dir,
+            ),
+          }),
+        });
+
+        try {
+          const out = await adapter.runTurn(
+            {
+              sessionId: "ses_epipe_codex",
+              turnId: "trn_epipe_codex",
+              target: { harness: "codex", model: "mock-model" },
+              prompt: "x".repeat(512 * 1024),
+              cwd: dir,
+              tracingEnabled: false,
+            },
+            () => {},
+          );
+          assert.equal(out.status, "lost");
+          assert.equal(out.hasTranscriptGap, true);
+          assert.equal(out.nativeContextRecoverable, false);
+
+          // 3. Small prompt ultra-fast crash right after stdin.write -> also settles as lost (NOT failed).
+          const outSmall = await adapter.runTurn(
+            {
+              sessionId: "ses_epipe_codex_small",
+              turnId: "trn_epipe_codex_small",
+              target: { harness: "codex", model: "mock-model" },
+              prompt: "fast-crash-small",
+              cwd: dir,
+              tracingEnabled: false,
+            },
+            () => {},
+          );
+          assert.equal(outSmall.status, "lost");
+          assert.equal(outSmall.hasTranscriptGap, true);
+          assert.equal(outSmall.nativeContextRecoverable, false);
+        } finally {
+          await adapter.shutdown();
         }
       });
     },

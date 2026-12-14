@@ -10,7 +10,6 @@ import type {
   TurnUnknownReason,
 } from "@star/protocol";
 
-import { parsePositiveIntEnv } from "../shared/env.ts";
 import { isProcessGroupAlive } from "../shared/process.ts";
 import {
   ACP_PROTOCOL_VERSION,
@@ -60,6 +59,7 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const ACP_CONTROL_RPC_TIMEOUT_MS = 20_000;
+const ACP_DISPATCH_ACK_TIMEOUT_MS = 15_000;
 const ACP_PROMPT_RPC_TIMEOUT_MS = 60 * 60 * 1000;
 const AGY_USAGE_TIMEOUT_MS = 20_000;
 const DEFAULT_QUOTA_REFRESH_INTERVAL_MS = 180_000;
@@ -76,6 +76,7 @@ export type AcpAdapterOptions = {
     | undefined;
   readonly quotaRefreshIntervalMs?: number | undefined;
   readonly sessionRestoreMethod?: "resume" | "load" | undefined;
+  readonly dispatchAckTimeoutMs?: number | undefined;
   readonly promptTimeoutMs?: number | undefined;
 };
 
@@ -205,6 +206,7 @@ export class AcpAdapter implements HarnessAdapter {
     | undefined;
   readonly #quotaRefreshIntervalMs: number;
   readonly #sessionRestoreMethod: "resume" | "load";
+  readonly #dispatchAckTimeoutMs: number;
   readonly #promptTimeoutMs: number;
   readonly #workerMeta = new WeakMap<PooledWorker, WorkerMetadata>();
   readonly #initByClient = new WeakMap<JsonRpcStdioClient, AcpInitializeInfo>();
@@ -230,15 +232,18 @@ export class AcpAdapter implements HarnessAdapter {
     this.#quotaRefreshIntervalMs =
       options.quotaRefreshIntervalMs ?? DEFAULT_QUOTA_REFRESH_INTERVAL_MS;
     this.#sessionRestoreMethod = options.sessionRestoreMethod ?? "resume";
+    this.#dispatchAckTimeoutMs =
+      options.dispatchAckTimeoutMs !== undefined &&
+      Number.isSafeInteger(options.dispatchAckTimeoutMs) &&
+      options.dispatchAckTimeoutMs > 0
+        ? options.dispatchAckTimeoutMs
+        : ACP_DISPATCH_ACK_TIMEOUT_MS;
     this.#promptTimeoutMs =
       options.promptTimeoutMs !== undefined &&
       Number.isSafeInteger(options.promptTimeoutMs) &&
       options.promptTimeoutMs > 0
         ? options.promptTimeoutMs
-        : parsePositiveIntEnv(
-            options.daemonEnv.STAR_ACP_PROMPT_TIMEOUT_MS,
-            ACP_PROMPT_RPC_TIMEOUT_MS,
-          );
+        : ACP_PROMPT_RPC_TIMEOUT_MS;
 
     if (this.#flavor === "agy") {
       this.#appDataDir = validateRelativeSubdirName(
@@ -906,8 +911,20 @@ export class AcpAdapter implements HarnessAdapter {
       let dispatchUncertain = false;
       let unknownReason: TurnUnknownReason | undefined;
       let unknownDetail: string | undefined;
+      let ackTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const clearAckTimer = () => {
+        if (ackTimer !== undefined) {
+          clearTimeout(ackTimer);
+          ackTimer = undefined;
+        }
+      };
 
       const reportDispatched = () => {
+        clearAckTimer();
+        if (sessionState !== undefined) {
+          sessionState.promptEverDispatched = true;
+        }
         if (dispatchReported) {
           return;
         }
@@ -1226,10 +1243,22 @@ export class AcpAdapter implements HarnessAdapter {
         });
 
         // 3. Dispatch `session/prompt` and settle via prompt response or worker crash.
+        if (!worker.client.isAlive) {
+          return {
+            status: "failed",
+            observedTarget: preObserved.observedTarget,
+            error: {
+              code: "harness_error",
+              message: `Managed ${this.#commandName} ACP worker exited before session/prompt dispatch.`,
+            },
+            nativeContextRecoverable:
+              request.nativeSessionId !== undefined ||
+              sessionState.promptEverDispatched,
+          };
+        }
         allowTurnUpdates = true;
         updatedConfigOptions = undefined;
         activeTurnState.promptDispatched = true;
-        sessionState.promptEverDispatched = true;
 
         const outcome = await new Promise<HarnessTurnOutcome>((resolve) => {
           let innerSettled = false;
@@ -1325,6 +1354,7 @@ export class AcpAdapter implements HarnessAdapter {
             }
             innerSettled = true;
             activeTurnState.settled = true;
+            clearAckTimer();
             offProtocolError();
             offExit();
             resolve(res);
@@ -1357,10 +1387,8 @@ export class AcpAdapter implements HarnessAdapter {
             const message = liveChildGroup
               ? `Managed ${this.#commandName} ACP process exited unexpectedly while worker process group child processes remain active.`
               : `Managed ${this.#commandName} ACP process exited unexpectedly before settling turn.`;
-            if (liveChildGroup || dispatchUncertain) {
-              if (liveChildGroup) {
-                markDispatchUncertain("adapter_stream_disconnected", message);
-              }
+            if (liveChildGroup) {
+              markDispatchUncertain("adapter_stream_disconnected", message);
               void worker.client.terminate().then(() => {
                 settleOnce({
                   status: "unknown",
@@ -1392,6 +1420,23 @@ export class AcpAdapter implements HarnessAdapter {
             });
           });
 
+          ackTimer = setTimeout(() => {
+            ackTimer = undefined;
+            if (
+              innerSettled ||
+              dispatchReported ||
+              hasStreamedTranscript ||
+              dispatchUncertain
+            ) {
+              return;
+            }
+            markDispatchUncertain(
+              "dispatch_ack_timeout",
+              `ACP session/prompt dispatch acknowledgement timed out after ${String(this.#dispatchAckTimeoutMs)}ms`,
+            );
+          }, this.#dispatchAckTimeoutMs);
+          ackTimer.unref();
+
           const promptPromise = worker.client.request(
             "session/prompt",
             {
@@ -1402,8 +1447,13 @@ export class AcpAdapter implements HarnessAdapter {
               timeoutMs: this.#promptTimeoutMs,
               keepPendingOnTimeout: true,
               onTimeout: (timeoutError) => {
+                if (innerSettled || dispatchUncertain) {
+                  return;
+                }
                 markDispatchUncertain(
-                  "dispatch_ack_timeout",
+                  dispatchReported
+                    ? "adapter_stream_disconnected"
+                    : "dispatch_ack_timeout",
                   timeoutError.message,
                 );
               },
@@ -1416,6 +1466,7 @@ export class AcpAdapter implements HarnessAdapter {
 
           void promptPromise
             .then((rawResult) => {
+              clearAckTimer();
               if (innerSettled) {
                 return;
               }
@@ -1478,6 +1529,7 @@ export class AcpAdapter implements HarnessAdapter {
               });
             })
             .catch((error: unknown) => {
+              clearAckTimer();
               if (innerSettled) {
                 return;
               }

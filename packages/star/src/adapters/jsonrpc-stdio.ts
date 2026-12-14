@@ -31,7 +31,7 @@ type PendingRequest = {
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout> | undefined;
-  writeDelivered: boolean;
+  requestWritten: boolean;
 };
 
 export type JsonRpcRequestOptions = {
@@ -326,7 +326,8 @@ export class JsonRpcStdioClient {
       this.#child.exitCode !== null ||
       this.#child.signalCode !== null ||
       this.#child.stdin.destroyed ||
-      this.#child.stdin.writableEnded
+      this.#child.stdin.writableEnded ||
+      !this.#child.stdin.writable
     ) {
       throw new JsonRpcProtocolError(
         "PROCESS_EXITED",
@@ -376,7 +377,7 @@ export class JsonRpcStdioClient {
           "REQUEST_TIMEOUT",
           `JSON-RPC request ${method} timed out after ${String(timeoutMs)}ms`,
           undefined,
-          pending.writeDelivered,
+          pending.requestWritten,
         );
         if (keepPendingOnTimeout) {
           options.onTimeout?.(timeoutError);
@@ -390,22 +391,20 @@ export class JsonRpcStdioClient {
         resolve,
         reject,
         timer,
-        writeDelivered: false,
+        requestWritten: true,
       };
       this.#pending.set(id, pendingEntry);
 
       try {
         this.#child.stdin.write(payload, (error) => {
           if (error !== undefined && error !== null) {
-            rejectWriteFailure(error.message, pendingEntry.writeDelivered);
-          } else {
-            pendingEntry.writeDelivered = true;
+            rejectWriteFailure(error.message, true);
           }
         });
       } catch (error) {
         rejectWriteFailure(
           error instanceof Error ? error.message : String(error),
-          false,
+          true,
         );
       }
     });
@@ -629,7 +628,7 @@ export class JsonRpcStdioClient {
             "RPC_ERROR",
             msg,
             codeNum,
-            pending.writeDelivered,
+            pending.requestWritten,
           ),
         );
       } else {
@@ -662,7 +661,7 @@ export class JsonRpcStdioClient {
               error.code,
               error.message,
               error.rpcCode,
-              pending.writeDelivered,
+              pending.requestWritten,
             )
           : error;
       pending.reject(contextualError);

@@ -1546,9 +1546,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     },
   );
 
-  // MF-3: crash -> lost + pgid isolation + accurate nativeContextRecoverable across :memory:/persistent/404/catalog-rejection.
+  // MF-3: crash -> keep live -pgid tool child alive as unknown, settle lost only when group exits, and compute accurate nativeContextRecoverable.
   void it(
-    "MF-3: reports pgid, kills process group and settles as lost on crash, and computes accurate nativeContextRecoverable",
+    "MF-3: reports pgid, preserves live -pgid tool child as unknown on unexpected crash, settles as lost when group exits, and computes accurate nativeContextRecoverable",
     { timeout: 30_000 },
     async () => {
       await withPackageTempDir("oc-s1-mf3-", async (tmpDir) => {
@@ -1605,6 +1605,9 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(${JSON.stringify(childPidFile)}, String(sleeper.pid));
       emitSse({ id: "3", type: "session.text.delta", data: { sessionID: "ses_mf3", assistantMessageID: "m1", ordinal: 0, delta: "partial " } });
       setTimeout(() => process.exit(1), 40);
+    } else if (body.text === "stream-then-crash-no-child") {
+      emitSse({ id: "3", type: "session.text.delta", data: { sessionID: "ses_mf3", assistantMessageID: "m1", ordinal: 0, delta: "partial " } });
+      setTimeout(() => process.exit(1), 40);
     } else if (body.text === "crash-before-stream") {
       setTimeout(() => process.exit(1), 30);
     }
@@ -1621,8 +1624,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
 `,
         );
 
-        // 1. :memory: mode crash after streaming delta -> status="lost", code="process_crashed", hasTranscriptGap=true,
-        //    nativeContextRecoverable=false, pgid reported & grandchild process group killed!
+        // 1. :memory: mode unexpected crash with live grandchild in -pgid ->
+        //    grandchild MUST stay alive, turn becomes `unknown` (NOT `lost`!),
+        //    and :memory: crash with no live process group settles as `lost` with nativeContextRecoverable=false!
         const memAdapter = new OpenCodeAdapter({
           daemonEnv: {
             PATH: `${binDir}:${process.env.PATH ?? ""}`,
@@ -1630,8 +1634,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           },
           catalogSettleTimeoutMs: 5000,
         });
+        let attachedPgid: number | undefined;
+        let grandchildPid: number | undefined;
         try {
-          let attachedPgid: number | undefined;
           const outMem = await memAdapter.runTurn(
             {
               sessionId: "sess_mf3_mem",
@@ -1646,23 +1651,65 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
               attachedPgid = w.pgid;
             },
           );
+          grandchildPid = Number(readFileSync(childPidFile, "utf8").trim());
           if (process.platform !== "win32") {
             assert.ok(attachedPgid !== undefined && attachedPgid > 0);
-            assert.equal(isProcessGroupAlive(attachedPgid), false);
+            assert.equal(isProcessGroupAlive(attachedPgid), true);
+            assert.equal(
+              isPidAlive(grandchildPid),
+              true,
+              "Live tool grandchild in -pgid must NOT be killed on unexpected server crash",
+            );
+            assert.equal(outMem.status, "unknown");
+            if (outMem.status === "unknown") {
+              assert.equal(
+                outMem.unknownReason,
+                "adapter_stream_disconnected",
+              );
+            }
+          } else {
+            assert.equal(outMem.status, "lost");
           }
-          const grandchildPid = Number(
-            readFileSync(childPidFile, "utf8").trim(),
-          );
-          assert.equal(
-            isPidAlive(grandchildPid),
-            false,
-            "Background shell grandchild must not outlive crashed server process group",
-          );
-          assert.equal(outMem.status, "lost");
           assert.equal(outMem.error?.code, "process_crashed");
           assert.equal(outMem.hasTranscriptGap, true);
           assert.equal(outMem.nativeContextRecoverable, false);
+
+          // Clean crash without live grandchild settles directly as `lost` with nativeContextRecoverable=false.
+          const outMemNoChild = await memAdapter.runTurn(
+            {
+              sessionId: "sess_mf3_mem_clean",
+              turnId: "turn_mf3_mem_clean",
+              target: { harness: "opencode", model: "star-one/same/id" },
+              prompt: "stream-then-crash-no-child",
+              cwd: tmpDir,
+              tracingEnabled: false,
+            },
+            () => {},
+          );
+          assert.equal(outMemNoChild.status, "lost");
+          assert.equal(outMemNoChild.error?.code, "process_crashed");
+          assert.equal(outMemNoChild.hasTranscriptGap, true);
+          assert.equal(outMemNoChild.nativeContextRecoverable, false);
         } finally {
+          if (
+            process.platform !== "win32" &&
+            attachedPgid !== undefined &&
+            attachedPgid > 1 &&
+            attachedPgid !== process.pid
+          ) {
+            try {
+              process.kill(-attachedPgid, "SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          }
+          if (grandchildPid !== undefined && isPidAlive(grandchildPid)) {
+            try {
+              process.kill(grandchildPid, "SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          }
           await memAdapter.shutdown();
         }
 
@@ -2388,13 +2435,19 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         const promptLogPath = path.join(tmpDir, "oc-prompts.log");
         const releasePromptGate = path.join(tmpDir, "release-prompt.gate");
         const dropSseGate = path.join(tmpDir, "block-sse.gate");
+        const crashToolPidPath = path.join(tmpDir, "oc-crash-tool.pid");
+        const crashToolGatePath = path.join(tmpDir, "oc-crash-tool.gate");
 
         writeMockOpenCodeBinary(
           binDir,
           `${mockOpenCodeServerPreamble}
+import { spawn } from "node:child_process";
+import path from "node:path";
 const promptLogPath = ${JSON.stringify(promptLogPath)};
 const releasePromptGate = ${JSON.stringify(releasePromptGate)};
 const dropSseGate = ${JSON.stringify(dropSseGate)};
+const crashToolPidPath = ${JSON.stringify(crashToolPidPath)};
+const crashToolGatePath = ${JSON.stringify(crashToolGatePath)};
 
 let sesSeq = 0;
 let sseConn = 0;
@@ -2547,7 +2600,29 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (body.text === "sse-disconnect-write") {
+      if (body.text === "crash-with-live-tool") {
+        s.outcome = "running";
+        const toolFile = path.join(s.dir, "oc-tool-bg.txt");
+        const toolChild = spawn(
+          process.execPath,
+          [
+            "-e",
+            "const fs = require('fs'); let i = 0; const iv = setInterval(() => { i += 1; fs.appendFileSync(process.argv[1], 'tick-' + i + ';'); if (fs.existsSync(process.argv[2])) { clearInterval(iv); process.exit(0); } }, 25);",
+            toolFile,
+            crashToolGatePath,
+          ],
+          { stdio: "ignore" },
+        );
+        fs.writeFileSync(crashToolPidPath, String(toolChild.pid), "utf8");
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ data: { id: "inb_crash_tool", sessionID: sid } }));
+        emitSse({ id: "e_crash_start", type: "session.execution.started", data: { sessionID: sid } });
+        emitSse({ id: "e_crash_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_crash_tool" } });
+        setTimeout(() => process.exit(1), 60);
+        return;
+      }
+
+      if (body.text === "sse-disconnect-write") {
       s.outcome = "running";
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ data: { id: "inb_sse_1", sessionID: sid } }));
@@ -2616,8 +2691,6 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           HOME: tmpDir,
           STAR_STATE_DIR: stateDir,
           STAR_WORKTREES_DIR: worktreesDir,
-          STAR_DISPATCH_ACK_TIMEOUT_MS: "250",
-          STAR_SSE_DISCONNECT_GRACE_MS: "250",
         });
 
         const storage = new StarStorage({
@@ -2629,6 +2702,8 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           storage,
           daemonEnv,
           dbInitMs: 1,
+          dispatchAckTimeoutMs: 250,
+          sseDisconnectGraceMs: 250,
         });
 
         try {
@@ -2845,8 +2920,154 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
               .filter((p) => p === "503-ambiguous").length,
             1,
           );
+
+          // 5. opencode serve crashes unexpectedly while same -pgid tool child writes workspace file ->
+          //    tool child stays alive, turn stays `unknown`, blocks wait/send/close/gc,
+          //    and auto-reverifies cleanly to `lost` only after tool child exits!
+          const crashInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "crash-with-live-tool",
+          });
+          assert.equal(crashInv.ok, true);
+          if (!crashInv.ok) return;
+          const crashSessionId = crashInv.body.session.sessionId;
+          const crashTurnId = crashInv.body.turn.turnId;
+          const crashWtPath = crashInv.body.session.workspace.worktreePath!;
+
+          const waitCrashUnknown = await coordinator.waitForTurns({
+            targets: [crashTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitCrashUnknown.ok, true);
+          if (!waitCrashUnknown.ok) return;
+          assert.equal(waitCrashUnknown.body.satisfied, false);
+          assert.deepStrictEqual(waitCrashUnknown.body.unknownTurnIds, [
+            crashTurnId,
+          ]);
+          assert.equal(waitCrashUnknown.body.turns[0]?.status, "unknown");
+
+          const crashToolPid = Number(
+            readFileSync(crashToolPidPath, "utf8").trim(),
+          );
+          assert.equal(
+            isPidAlive(crashToolPid),
+            true,
+            "Tool child in -pgid must stay alive while opencode serve leader crashed",
+          );
+          const crashToolFile = path.join(crashWtPath, "oc-tool-bg.txt");
+          while (!existsSync(crashToolFile)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const ct1 = readFileSync(crashToolFile, "utf8");
+          let ct2 = ct1;
+          const ctDl = Date.now() + 1000;
+          while (ct2 === ct1 && Date.now() < ctDl) {
+            await new Promise((r) => setTimeout(r, 25));
+            ct2 = readFileSync(crashToolFile, "utf8");
+          }
+          assert.notEqual(
+            ct2,
+            ct1,
+            "Tool child must continue writing workspace file after opencode serve crash",
+          );
+
+          const sendBlockedCrash = await coordinator.sendTurn(crashSessionId, {
+            prompt: "must-block-while-tool-writes",
+          });
+          assert.equal(sendBlockedCrash.ok, false);
+          if (!sendBlockedCrash.ok) {
+            assert.equal(sendBlockedCrash.error.status, 409);
+          }
+          const closeBlockedCrash =
+            await coordinator.closeSession(crashSessionId);
+          assert.equal(closeBlockedCrash.ok, false);
+          if (!closeBlockedCrash.ok) {
+            assert.equal(closeBlockedCrash.error.status, 409);
+          }
+          const gcHoldCrash = await coordinator.runGc();
+          assert.equal(
+            gcHoldCrash.removedWorktreePaths.includes(crashWtPath),
+            false,
+          );
+          assert.equal(existsSync(crashWtPath), true);
+
+          // Once the tool child exits, auto-reverify converges cleanly to `lost`.
+          writeFileSync(crashToolGatePath, "stop\n", "utf8");
+          const toolExitDl = Date.now() + 5000;
+          while (Date.now() < toolExitDl && isPidAlive(crashToolPid)) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          assert.equal(isPidAlive(crashToolPid), false);
+
+          const waitAfterCrashToolExit = await coordinator.waitForTurns({
+            targets: [crashTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitAfterCrashToolExit.ok, true);
+          if (!waitAfterCrashToolExit.ok) return;
+          assert.equal(waitAfterCrashToolExit.body.satisfied, true);
+          assert.deepStrictEqual(
+            waitAfterCrashToolExit.body.unknownTurnIds,
+            [],
+          );
+          assert.equal(waitAfterCrashToolExit.body.turns[0]?.status, "lost");
+          assert.equal(
+            waitAfterCrashToolExit.body.turns[0]?.hasTranscriptGap,
+            true,
+          );
+          await coordinator.closeSession(crashSessionId, {
+            keepWorktree: true,
+          });
+
+          // 6. When opencode serve crashes with live -pgid tool child, user explicit `close --force`
+          //    kills the tool child process group and settles session to `aborted`.
+          const { rmSync } = await import("node:fs");
+          rmSync(crashToolGatePath, { force: true });
+          const forceCrashInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "crash-with-live-tool",
+          });
+          assert.equal(forceCrashInv.ok, true);
+          if (!forceCrashInv.ok) return;
+          const forceCrashSid = forceCrashInv.body.session.sessionId;
+          const forceCrashTid = forceCrashInv.body.turn.turnId;
+
+          const waitForceUnk = await coordinator.waitForTurns({
+            targets: [forceCrashTid],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitForceUnk.ok, true);
+          if (!waitForceUnk.ok) return;
+          assert.equal(waitForceUnk.body.satisfied, false);
+          assert.deepStrictEqual(waitForceUnk.body.unknownTurnIds, [
+            forceCrashTid,
+          ]);
+          const forceToolPid = Number(
+            readFileSync(crashToolPidPath, "utf8").trim(),
+          );
+          assert.equal(isPidAlive(forceToolPid), true);
+
+          const forceClosed = await coordinator.closeSession(forceCrashSid, {
+            force: true,
+            keepWorktree: true,
+          });
+          assert.equal(forceClosed.ok, true);
+          if (forceClosed.ok) {
+            assert.equal(forceClosed.body.session.lifecycle, "aborted");
+          }
+          assert.equal(isPidAlive(forceToolPid), false);
         } finally {
           writeFileSync(releasePromptGate, "go\n", "utf8");
+          writeFileSync(crashToolGatePath, "stop\n", "utf8");
           await coordinator.shutdown();
         }
       });

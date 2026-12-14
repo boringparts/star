@@ -409,6 +409,9 @@ export class DaemonCoordinator {
     readonly daemonInstanceId?: string | undefined;
     readonly enableBackgroundTelemetry?: boolean | undefined;
     readonly resolvePersistedHubAuth?: HubAuthResolver | undefined;
+    readonly dispatchAckTimeoutMs?: number | undefined;
+    readonly sseDisconnectGraceMs?: number | undefined;
+    readonly acpPromptTimeoutMs?: number | undefined;
   }) {
     this.#storage = options.storage;
     this.#daemonInstanceId =
@@ -448,6 +451,9 @@ export class DaemonCoordinator {
       new CodexAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+        ...(options.dispatchAckTimeoutMs !== undefined
+          ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
+          : {}),
       }),
     );
 
@@ -455,6 +461,12 @@ export class DaemonCoordinator {
       "opencode",
       new OpenCodeAdapter({
         daemonEnv: options.daemonEnv,
+        ...(options.dispatchAckTimeoutMs !== undefined
+          ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
+          : {}),
+        ...(options.sseDisconnectGraceMs !== undefined
+          ? { sseDisconnectGraceMs: options.sseDisconnectGraceMs }
+          : {}),
       }),
     );
 
@@ -463,6 +475,12 @@ export class DaemonCoordinator {
       createAgyAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+        ...(options.dispatchAckTimeoutMs !== undefined
+          ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
+          : {}),
+        ...(options.acpPromptTimeoutMs !== undefined
+          ? { promptTimeoutMs: options.acpPromptTimeoutMs }
+          : {}),
         onBackgroundQuotaSnapshot: (snapshot) => {
           if (!this.#shuttingDown) {
             this.#saveQuotaSnapshotSafely(snapshot);
@@ -476,6 +494,12 @@ export class DaemonCoordinator {
       createMcodeAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+        ...(options.dispatchAckTimeoutMs !== undefined
+          ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
+          : {}),
+        ...(options.acpPromptTimeoutMs !== undefined
+          ? { promptTimeoutMs: options.acpPromptTimeoutMs }
+          : {}),
       }),
     );
 
@@ -4181,6 +4205,17 @@ export class DaemonCoordinator {
     if (before.status === "unknown") {
       await this.reverifyUnknownTurns([turnId]);
       before = this.#storage.getTurn(turnId) ?? before;
+      if (
+        before.status === "unknown" &&
+        this.#inflightTurnPromiseByTurnId.has(turnId)
+      ) {
+        this.#pendingInterruptTurnIds.add(turnId);
+        const adapter = this.#adapters.get(before.requestedTarget.harness);
+        if (adapter !== undefined) {
+          await adapter.interruptTurn(turnId);
+        }
+        before = this.#storage.getTurn(turnId) ?? before;
+      }
       return {
         ok: true,
         body: {

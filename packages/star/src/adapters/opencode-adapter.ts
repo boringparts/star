@@ -16,7 +16,6 @@ import type {
 } from "@star/protocol";
 import { z } from "zod";
 
-import { parsePositiveIntEnv } from "../shared/env.ts";
 import { isProcessGroupAlive } from "../shared/process.ts";
 import {
   buildManagedHarnessEnv,
@@ -939,19 +938,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
       Number.isSafeInteger(options.dispatchAckTimeoutMs) &&
       options.dispatchAckTimeoutMs > 0
         ? options.dispatchAckTimeoutMs
-        : parsePositiveIntEnv(
-            options.daemonEnv.STAR_DISPATCH_ACK_TIMEOUT_MS,
-            DEFAULT_DISPATCH_ACK_TIMEOUT_MS,
-          );
+        : DEFAULT_DISPATCH_ACK_TIMEOUT_MS;
     this.#sseDisconnectGraceMs =
       options.sseDisconnectGraceMs !== undefined &&
       Number.isSafeInteger(options.sseDisconnectGraceMs) &&
       options.sseDisconnectGraceMs > 0
         ? options.sseDisconnectGraceMs
-        : parsePositiveIntEnv(
-            options.daemonEnv.STAR_SSE_DISCONNECT_GRACE_MS,
-            DEFAULT_SSE_DISCONNECT_GRACE_MS,
-          );
+        : DEFAULT_SSE_DISCONNECT_GRACE_MS;
   }
 
   getCatalogRevision(): number {
@@ -1175,14 +1168,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
       lease.stderrTail.trim().length > 0
         ? ` (${lease.stderrTail.trim().slice(-400)})`
         : "";
-    void lease.ensureProcessGroupStopped().then(() => {
+    const settleActiveTurns = (groupStillAlive: boolean) => {
       if (lease.exitInfo !== undefined) {
         this.#lastLeaseTermination = lease.exitInfo;
       }
-      const groupStillAlive =
-        !this.#shuttingDown &&
-        process.platform !== "win32" &&
-        isProcessGroupAlive(lease.pgid);
       for (const turn of active) {
         this.#closeDanglingTools(turn, "failed", "unknown");
         const recoverable = lease.isMemoryDb
@@ -1194,8 +1183,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
           turn.markDispatchUncertain("adapter_stream_disconnected", msg);
           turn.finish({
             status: "unknown",
-            unknownReason: "adapter_stream_disconnected",
-            unknownDetail: msg,
+            unknownReason: turn.unknownReason ?? "adapter_stream_disconnected",
+            unknownDetail: turn.unknownDetail ?? msg,
             observedTarget: turn.observedTarget,
             error: {
               code: "process_crashed",
@@ -1217,7 +1206,18 @@ export class OpenCodeAdapter implements HarnessAdapter {
           hasTranscriptGap: true,
         });
       }
-    });
+    };
+
+    if (this.#shuttingDown || lease.terminating) {
+      void lease.ensureProcessGroupStopped().then(() => {
+        settleActiveTurns(false);
+      });
+      return;
+    }
+
+    const groupStillAlive =
+      process.platform !== "win32" && isProcessGroupAlive(lease.pgid);
+    settleActiveTurns(groupStillAlive);
   }
 
   async #fetchWorkspaceCatalogReady(
@@ -1595,6 +1595,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
             );
           }
         }, this.#sseDisconnectGraceMs);
+        turn.sseDisconnectTimer.unref();
       }
     }
   }
@@ -2898,6 +2899,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
             );
           }
         }, this.#dispatchAckTimeoutMs);
+        turnState.ackTimer.unref();
 
         void lease
           .postJson(
