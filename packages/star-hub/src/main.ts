@@ -189,10 +189,10 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         description:
           "Standalone read-only CLI to query archived node catalogs, quotas, sessions, transcripts, diagnostics, and export offline bundles from a star Hub.",
         helpSupplement: text.lines([
-          "Standalone read-only query client: requires no local star daemon, node config.json, or coding harnesses.",
+          "Standalone read-only query client: requires no local star daemon, local node configuration, or coding harnesses.",
           "Connection and token scope: --hub-url <url> overrides STAR_HUB_URL (http:// or https:// base URL without credentials, query string, or fragment) and --token <token> overrides STAR_HUB_READ_TOKEN; explicit overrides never fall back to environment variables on invalid or unreachable values. Use a read-only token, not a node ingest token (STAR_HUB_INGEST_TOKEN returns HTTP 403 FORBIDDEN); active bearer tokens are redacted ([REDACTED]) in failure diagnostics.",
           "Managed sub-agent guard: when STAR_MANAGED=1 or true, every invocation (including --help, --version, and --schema) fails immediately with exit code 1 (MANAGED_RECURSION_FORBIDDEN) before any network or disk operation.",
-          "Snapshot freshness & shorthand: queries return each node's last acknowledged archive/heartbeat snapshot rather than live daemon state (local_only sessions and unsynced node outbox records are absent). Pass --json before -- as shorthand for --output=json (default --output=structured).",
+          "Snapshot freshness & shorthand: queries return each node's last acknowledged archive/heartbeat snapshot rather than live daemon state (local_only sessions and pending archive uploads not yet acknowledged by this Hub are absent). Pass --json before -- as shorthand for --output=json (default --output=structured).",
         ]),
       },
 
@@ -432,8 +432,8 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         description:
           "List archived session summaries with server-side filtering and opaque cursor pagination.",
         helpSupplement: text.lines([
-          "Lists only sessions archived to this Hub (local_only sessions and unsynced node outbox items do not appear). Summaries omit turns, tool calls, and transcript bodies.",
-          "Filter semantics: --harness matches executionTarget.harness; --model matches executionTarget.model or session observedTarget.model; --provider matches observedTarget.provider on the session or its archived turns (sessions with no reported observed provider do not match --provider).",
+          "Lists only sessions archived to this Hub (local_only sessions and pending archive uploads not yet acknowledged by this Hub do not appear). Summaries omit turns, tool calls, and transcript bodies.",
+          "Filter semantics: --harness matches executionTarget.harness; --model matches executionTarget.model or session observedTarget.model; --provider matches session observedTarget.provider when reported, falling back to archived turns' observedTarget.provider only when the session has no observedTarget.provider (sessions with no reported observed provider do not match --provider).",
           "Pagination uses opaque nextCursor strings sorted by createdAt descending then sessionId ascending (server default limit=50, max 1000), distinct from integer sequence cursors used by session and turn.",
         ]),
         examples: [
@@ -469,7 +469,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             longOption: "--provider",
             placeholder: "provider",
             description:
-              "Filter by observedTarget.provider on the session or any archived turn.",
+              "Filter by session observedTarget.provider when reported; falls back to archived turns' observedTarget.provider only when the session reports none.",
           },
           model: {
             kind: "valueOption",
@@ -869,7 +869,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         description:
           "Inspect Hub archive storage metrics alongside each node's last acknowledged diagnostics snapshot.",
         helpSupplement: text.lines([
-          "Two freshness scopes: top-level observedAt and storage (dbBytes, blobBytes, compressedBlobBytes, attachmentBytes, and record counts) reflect the Hub's current database state at query time; nodes[] (lastHeartbeatAt, diagnosticsObservedAt, catalogObservedAt, workerPool, node storage, outbox, and harnesses) reflect each node's last acknowledged report snapshot, not live daemon state.",
+          "Two freshness scopes: top-level observedAt and Hub archive storage metrics (see --schema=success:structured) reflect this Hub's current state at query time; nodes[] (lastHeartbeatAt, diagnosticsObservedAt, catalogObservedAt, and each node's last reported diagnostics and harness health snapshot) reflect each node's last acknowledged report, not live daemon state.",
         ]),
         fields: {
           ...connectionFields,
@@ -924,7 +924,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each transcript entry's observedAt (inclusive closed range) rather than session createdAt or turn startedAt.",
           "Stages transcript.jsonl and verified inline attachments before committing. On success, replaces transcript.jsonl and attachments/ under --out while keeping unrelated sibling files; rejects symlinks anywhere in --out or its ancestors, and leaves existing files untouched on failure or abort.",
           "Matching zero records is valid and succeeds with exit 0 (recordsCount: 0, empty transcript.jsonl, clearing any prior exported attachments/). external_reference attachments stay reference-only in transcript.jsonl and are never fetched.",
-          "--strict inspects only records actually exported from this Hub under active filters for gaps, truncation, interruption, or lost/unknown state; passing --strict (including 0 records) does not prove nodes have no local_only sessions, unsynced outbox items, or excluded entries.",
+          "--strict inspects only records actually exported from this Hub under active filters (and their associated turns, tool calls, and sessions) for gaps, truncation, interruption, or lost/unknown state; passing --strict (including 0 records) does not prove nodes have no local_only sessions, pending archive uploads not yet acknowledged by this Hub, or excluded entries.",
         ]),
         examples: [
           {
@@ -981,7 +981,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--strict",
             description:
-              "Fail (EXPORT_INCOMPLETE) if any exported record or turn indicates a transcript gap, interruption, or lost/unknown state.",
+              "Fail (EXPORT_INCOMPLETE) if any exported record (or associated turn, tool call, or session) indicates a transcript gap, truncation, interruption, or lost/unknown state.",
           },
           ...connectionFields,
         },

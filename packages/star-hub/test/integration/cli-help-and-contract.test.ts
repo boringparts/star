@@ -142,6 +142,15 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.match(helpText, /MANAGED_RECURSION_FORBIDDEN/u);
       assert.match(helpText, /last acknowledged/iu);
       assert.match(helpText, /local_only/u);
+      assert.match(helpText, /local node configuration/u);
+      assert.match(
+        helpText,
+        /pending archive uploads not yet acknowledged by this Hub/u,
+      );
+      assert.doesNotMatch(
+        helpText,
+        /\b(?:outbox|workerPool|config\.json|compressedBlobBytes)\b/iu,
+      );
       assert.match(helpText, /--json/u);
       assert.match(helpText, /--output=json/u);
 
@@ -717,7 +726,15 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.match(sessionsHelp, /executionTarget\.model/u);
       assert.match(sessionsHelp, /observedTarget\.model/u);
       assert.match(sessionsHelp, /observedTarget\.provider/u);
+      assert.match(
+        sessionsHelp,
+        /when reported, falling back to archived turns' observedTarget\.provider only when the session has no observedTarget\.provider/u,
+      );
       assert.match(sessionsHelp, /local_only/u);
+      assert.doesNotMatch(
+        sessionsHelp,
+        /\b(?:outbox|workerPool|config\.json|compressedBlobBytes)\b/iu,
+      );
 
       const sessionsInputRun = testRuntime({
         args: ["sessions", "--schema=input"],
@@ -740,7 +757,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.match(modelField?.description ?? "", /observedTarget\.model/u);
       assert.match(
         providerField?.description ?? "",
-        /observedTarget\.provider/u,
+        /session observedTarget\.provider when reported; falls back to archived turns' observedTarget\.provider only when the session reports none/u,
       );
 
       const nodeHelpRun = testRuntime({ args: ["node", "--help"] });
@@ -759,9 +776,14 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(await runCli(diagHelpRun.runtime), 0);
       const diagHelp = diagHelpRun.stdout();
       assert.match(diagHelp, /storage/u);
+      assert.match(diagHelp, /--schema=success:structured/u);
       assert.match(diagHelp, /observedAt/u);
       assert.match(diagHelp, /diagnosticsObservedAt/u);
       assert.match(diagHelp, /last acknowledged/iu);
+      assert.doesNotMatch(
+        diagHelp,
+        /\b(?:outbox|workerPool|config\.json|compressedBlobBytes|dbBytes|blobBytes|attachmentBytes)\b/iu,
+      );
 
       const hub = await startBuiltHubServer();
       t.after(async () => {
@@ -975,6 +997,214 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
   );
 
   void it(
+    "matches session observedTarget.provider without falling back to turns when session provider is set, and falls back only when session provider is absent",
+    { timeout: 60_000 },
+    async (t) => {
+      const sessionsHelpRun = testRuntime({ args: ["sessions", "--help"] });
+      assert.equal(await runCli(sessionsHelpRun.runtime), 0);
+      const sessionsHelp = sessionsHelpRun.stdout();
+      assert.match(
+        sessionsHelp,
+        /session observedTarget\.provider when reported, falling back to archived turns' observedTarget\.provider only when the session has no observedTarget\.provider/u,
+      );
+
+      const sessionsInputRun = testRuntime({
+        args: ["sessions", "--schema=input"],
+      });
+      assert.equal(await runCli(sessionsInputRun.runtime), 0);
+      const sessionsInput = schemaInputDocSchema.parse(
+        parseJsonUnknown(sessionsInputRun.stdout()),
+      );
+      const providerDesc =
+        sessionsInput.fields.find((f) => f.key === "provider")?.description ??
+        "";
+      assert.match(
+        providerDesc,
+        /session observedTarget\.provider when reported; falls back to archived turns' observedTarget\.provider only when the session reports none/u,
+      );
+      assert.match(sessionsHelp, /--provider[\s\S]*only when the session/u);
+
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        await hub.stop();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const ingestHeaders = { authorization: `Bearer ${hub.ingestToken}` };
+      const ack = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-provider-precedence",
+            sentAt: "2026-12-14T10:00:00.000Z",
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_precedence_both"),
+                session: {
+                  sessionId: "ses_precedence_both",
+                  nodeId: "node-provider-precedence",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: { harness: "codex", model: "req-m" },
+                  effortSelection: "harness_default",
+                  observedTarget: {
+                    provider: "prov-session",
+                    model: "obs-sess",
+                  },
+                  workspace: {
+                    mode: "inherit",
+                    requestedCwd: "/repo",
+                    effectiveCwd: "/repo",
+                    keepWorktree: false,
+                    worktreeRetained: false,
+                  },
+                  archiveMode: "hub",
+                  archiveHubUrl: hub.baseUrl,
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_precedence_both_1",
+                  latestTurnStatus: "completed",
+                  createdAt: "2026-12-14T10:00:00.000Z",
+                  updatedAt: "2026-12-14T10:00:10.000Z",
+                },
+              },
+              {
+                factHash: sha256Hex("ses_precedence_turn_only"),
+                session: {
+                  sessionId: "ses_precedence_turn_only",
+                  nodeId: "node-provider-precedence",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: { harness: "codex", model: "req-m" },
+                  effortSelection: "harness_default",
+                  workspace: {
+                    mode: "inherit",
+                    requestedCwd: "/repo",
+                    effectiveCwd: "/repo",
+                    keepWorktree: false,
+                    worktreeRetained: false,
+                  },
+                  archiveMode: "hub",
+                  archiveHubUrl: hub.baseUrl,
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_precedence_fallback_1",
+                  latestTurnStatus: "completed",
+                  createdAt: "2026-12-14T10:01:00.000Z",
+                  updatedAt: "2026-12-14T10:01:10.000Z",
+                },
+              },
+              {
+                factHash: sha256Hex("ses_precedence_none"),
+                session: {
+                  sessionId: "ses_precedence_none",
+                  nodeId: "node-provider-precedence",
+                  lifecycle: "open",
+                  summaryStatus: "created",
+                  executionTarget: { harness: "codex", model: "req-m" },
+                  effortSelection: "harness_default",
+                  workspace: {
+                    mode: "inherit",
+                    requestedCwd: "/repo",
+                    effectiveCwd: "/repo",
+                    keepWorktree: false,
+                    worktreeRetained: false,
+                  },
+                  archiveMode: "hub",
+                  archiveHubUrl: hub.baseUrl,
+                  nativeContextRecoverable: true,
+                  turnCount: 0,
+                  createdAt: "2026-12-14T10:02:00.000Z",
+                  updatedAt: "2026-12-14T10:02:00.000Z",
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex("trn_precedence_both_1"),
+                turn: {
+                  turnId: "trn_precedence_both_1",
+                  sessionId: "ses_precedence_both",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: { harness: "codex", model: "req-m" },
+                  effortSelection: "harness_default",
+                  observedTarget: {
+                    provider: "prov-turn",
+                    model: "obs-turn",
+                  },
+                  hasTranscriptGap: false,
+                  startedAt: "2026-12-14T10:00:00.000Z",
+                  endedAt: "2026-12-14T10:00:10.000Z",
+                },
+                observedTarget: { provider: "prov-turn", model: "obs-turn" },
+              },
+              {
+                factHash: sha256Hex("trn_precedence_fallback_1"),
+                turn: {
+                  turnId: "trn_precedence_fallback_1",
+                  sessionId: "ses_precedence_turn_only",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: { harness: "codex", model: "req-m" },
+                  effortSelection: "harness_default",
+                  observedTarget: {
+                    provider: "prov-turn",
+                    model: "obs-turn",
+                  },
+                  hasTranscriptGap: false,
+                  startedAt: "2026-12-14T10:01:00.000Z",
+                  endedAt: "2026-12-14T10:01:10.000Z",
+                },
+                observedTarget: { provider: "prov-turn", model: "obs-turn" },
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: ingestHeaders },
+      );
+      assert.equal(ack.status, 200);
+
+      const env = {
+        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_TOKEN: hub.readToken,
+      };
+
+      const sessionLevelRun = testRuntime({
+        args: ["sessions", "--provider", "prov-session"],
+        env,
+      });
+      assert.equal(await runCli(sessionLevelRun.runtime), 0);
+      assert.deepStrictEqual(
+        parseStructuredData(
+          sessionLevelRun.stdout(),
+          hubSessionsResponseSchema,
+        ).items.map((s) => s.sessionId),
+        ["ses_precedence_both"],
+      );
+
+      const turnFallbackRun = testRuntime({
+        args: ["sessions", "--provider", "prov-turn"],
+        env,
+      });
+      assert.equal(await runCli(turnFallbackRun.runtime), 0);
+      assert.deepStrictEqual(
+        parseStructuredData(
+          turnFallbackRun.stdout(),
+          hubSessionsResponseSchema,
+        ).items.map((s) => s.sessionId),
+        ["ses_precedence_turn_only"],
+      );
+    },
+  );
+
+  void it(
     "aligns attachment and export contracts (observedAt window, directory replacement, 0-record success, external_reference, --strict scope) with Hub behavior",
     { timeout: 60_000 },
     async (t) => {
@@ -1006,6 +1236,16 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.match(exportHelp, /recordsCount: 0/u);
       assert.match(exportHelp, /external_reference/u);
       assert.match(exportHelp, /local_only/u);
+      assert.match(
+        exportHelp,
+        /pending archive uploads not yet acknowledged by this Hub/u,
+      );
+      assert.match(exportHelp, /truncation/u);
+      assert.match(exportHelp, /tool call/iu);
+      assert.doesNotMatch(
+        exportHelp,
+        /\b(?:outbox|workerPool|config\.json|compressedBlobBytes)\b/iu,
+      );
 
       const exportInputRun = testRuntime({
         args: ["export", "--schema=input"],
@@ -1016,6 +1256,10 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       );
       const strictField = exportInput.fields.find((f) => f.key === "strict");
       assert.equal(strictField?.default, false);
+      assert.match(strictField?.description ?? "", /EXPORT_INCOMPLETE/u);
+      assert.match(strictField?.description ?? "", /truncation/u);
+      assert.match(strictField?.description ?? "", /tool call/iu);
+      assert.match(strictField?.description ?? "", /session/iu);
       assert.equal(
         exportInput.input.inputSchema.properties.strict?.default,
         false,
