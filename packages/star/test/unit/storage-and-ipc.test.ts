@@ -472,7 +472,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       );
       assert.equal(existsSync(realTarget), false);
 
-      // MF-1 regression: symlinked intermediate parent + relative dangling leaf symlink
+      // Regression: symlinked intermediate parent + relative dangling leaf symlink
       const realParent = path.join(dir, "a", "b", "real-parent");
       mkdirSync(realParent, { recursive: true });
       const aliasParent = path.join(dir, "alias-parent");

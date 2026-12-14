@@ -185,7 +185,7 @@ export async function verifyDaemonRpcCompileContracts(
   });
 }
 
-void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
+void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
   void it(
     "rejects invalid raw HTTP requests with zero writes and runs concurrent auto-start & crash recovery",
     { timeout: 60_000 },
@@ -518,7 +518,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
   );
 
   void it(
-    "passes the shared S1/S2 adapter contract suite on ACP mcode fixture",
+    "passes the shared adapter contract suite on ACP mcode fixture",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
@@ -541,7 +541,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
               matchPrompt: "contract-shell-write",
               writeFile: {
                 relativePath: "shared-contract/file.txt",
-                content: "shared-s1-s2\n",
+                content: "shared-contract\n",
               },
               updates: [
                 {
@@ -667,7 +667,7 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           shellWriteCheck: {
             prompt: "contract-shell-write",
             relativePath: "shared-contract/file.txt",
-            expectedContent: "shared-s1-s2\n",
+            expectedContent: "shared-contract\n",
           },
           willRetryPrompt: "contract-will-retry",
           interruptPrompt: "contract-hang-interrupt",
@@ -1709,7 +1709,7 @@ rl.on("line", (line) => {
         });
         assert.equal(badCursorRes.status, 400);
 
-        // 2. Create session S1 (0 turns -> created) and S2 (turn1 completed -> idle -> turn2 failed -> closed).
+        // 2. Create Session A (0 turns -> created) and Session B (turn1 completed -> idle -> turn2 failed -> closed).
         const s1Res = await client.v1.sessions.$post({
           json: {
             harness: "mcode",

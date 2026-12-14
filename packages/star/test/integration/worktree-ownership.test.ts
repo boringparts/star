@@ -61,12 +61,12 @@ async function waitForFile(filePath: string, timeoutMs = 5000): Promise<void> {
   );
 }
 
-void describe("S1 worktree ownership, shared inherit protection, and live Git evidence", () => {
+void describe("Worktree ownership, shared inherit protection, and live Git evidence", () => {
   void it(
     "enforces node exclusivity on worktreesDir across distinct stateDirs and symlink aliases without deleting another node's clean worktrees",
     { timeout: 60_000 },
     async (t) => {
-      const sharedRoot = mkdtempSync(path.join(tmpdir(), "star-s1-shared-wt-"));
+      const sharedRoot = mkdtempSync(path.join(tmpdir(), "star-shared-wt-"));
       try {
         const sharedWorktreesDir = path.join(sharedRoot, "real-worktrees");
         const aliasWorktreesDir = path.join(sharedRoot, "alias-worktrees");
@@ -729,9 +729,7 @@ exec ${JSON.stringify(realGit)} "$@"
         assert.equal(gcAfterRollback.exitCode, 0);
 
         //    (b) Via Coordinator `acceptCreate` rollback (`insufficient_disk` after `prepareWorkspace` succeeds):
-        const failRoot = mkdtempSync(
-          path.join(tmpdir(), "star-s1-failcreate-"),
-        );
+        const failRoot = mkdtempSync(path.join(tmpdir(), "star-failcreate-"));
         const originalPath = process.env.PATH;
         try {
           const failStateDir = path.join(failRoot, "state");
@@ -2514,7 +2512,7 @@ exec ${JSON.stringify(realGit)} "$@"
     "resolves dangling symlink STAR_WORKTREES_DIR on create and gc, merges distinct aliases to the same uncreated target, and rejects symlink loops or uncreatable paths with HTTP 409 / exit code 1",
     { timeout: 60_000 },
     async (t) => {
-      const root = mkdtempSync(path.join(tmpdir(), "star-s1-wt-alias-"));
+      const root = mkdtempSync(path.join(tmpdir(), "star-wt-alias-"));
       try {
         // 1. Dangling symlink on `star gc` creates the target directory instead of crashing with exit code 70.
         const gcTarget = path.join(root, "gc-target-wt");

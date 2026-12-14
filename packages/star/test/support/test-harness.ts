@@ -87,7 +87,7 @@ export async function withIsolatedTestEnv(
   fn: (ctx: IsolatedTestEnv) => Promise<void>,
 ): Promise<void> {
   const seed = process.env.STAR_TEST_SEED ?? String(Date.now());
-  const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-"));
+  const rootDir = mkdtempSync(path.join(tmpdir(), "star-test-"));
   const homeDir = path.join(rootDir, "home");
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
@@ -290,7 +290,7 @@ export async function withIsolatedTestEnv(
         "utf8",
       );
       t.diagnostic(
-        `Preserved failed S1 test artifacts at ${rootDir} (seed=${seed})`,
+        `Preserved failed test artifacts at ${rootDir} (seed=${seed})`,
       );
     }
 

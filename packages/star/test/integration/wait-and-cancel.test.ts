@@ -41,7 +41,7 @@ async function waitForCondition<T>(
   );
 }
 
-void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs interrupt isolation", () => {
+void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs interrupt isolation", () => {
   void it(
     "validates waitForTurns arguments, distinguishes empty sessions (409 NO_TURNS_IN_SESSION) from missing targets (404), pins session targets across multi-slice polls and follow-up turns, deduplicates mixed IDs, and handles terminal/unknown modes",
     { timeout: 60_000 },
@@ -1585,8 +1585,8 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
     "aborts before dispatch POST during /healthz handshake and converges immediately on settleSignal when dispatch POST, interrupt, or settle status readbacks hang",
     { timeout: 15_000 },
     async (t) => {
-      const rootDir = mkdtempSync(path.join(tmpdir(), "star-mf2-stub-"));
-      const sockDir = mkdtempSync(path.join(tmpdir(), "smf2-"));
+      const rootDir = mkdtempSync(path.join(tmpdir(), "star-stub-"));
+      const sockDir = mkdtempSync(path.join(tmpdir(), "sws-"));
       const stateDir = path.join(rootDir, "state");
       const socketPath = path.join(sockDir, "d.sock");
       mkdirSync(stateDir, { recursive: true });
@@ -1596,7 +1596,7 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
       ).stateDirRealpathHash;
 
       const stubSession = {
-        sessionId: "ses_stub_mf2",
+        sessionId: "ses_stub_abort",
         nodeId: "stub-node",
         lifecycle: "open" as const,
         summaryStatus: "running" as const,
@@ -1612,14 +1612,14 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
         archiveMode: "local_only" as const,
         nativeContextRecoverable: false,
         turnCount: 1,
-        latestTurnId: "trn_stub_mf2",
+        latestTurnId: "trn_stub_abort",
         latestTurnStatus: "running" as const,
         createdAt: "2026-12-14T00:00:00.000Z",
         updatedAt: "2026-12-14T00:00:00.000Z",
       };
       const stubTurn = {
-        turnId: "trn_stub_mf2",
-        sessionId: "ses_stub_mf2",
+        turnId: "trn_stub_abort",
+        sessionId: "ses_stub_abort",
         turnSeq: 1,
         status: "running" as const,
         requestedTarget: { harness: "mcode", model: "acme/shared-model" },
@@ -1646,7 +1646,7 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
         protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
         pid: process.pid,
         nodeId: "stub-node",
-        daemonInstanceId: "dmn_stub_mf2",
+        daemonInstanceId: "dmn_stub_abort",
         stateDirRealpathHash: stateHash,
       });
 

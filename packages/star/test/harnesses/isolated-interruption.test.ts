@@ -40,7 +40,7 @@ async function waitFor<T>(
   );
 }
 
-void describe("S2 real harness isolation: opencode, mcode, and codex cancel/recovery", () => {
+void describe("Real harness isolation: opencode, mcode, and codex cancel/recovery", () => {
   void it(
     "isolates interrupt on real opencode serve with concurrent session B and preserves follow-up turn recovery",
     { timeout: 120_000 },
@@ -54,15 +54,15 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
         if (!ctx.request.hasTools) {
           return { text: "Test Title" };
         }
-        if (ctx.latestUserText.includes("s2-oc-hang-a")) {
+        if (ctx.latestUserText.includes("oc-hang-a")) {
           return { hangUntilAborted: true };
         }
-        if (ctx.latestUserText.includes("s2-oc-gated-b")) {
+        if (ctx.latestUserText.includes("oc-gated-b")) {
           await bGatePromise;
-          return { text: "S2-OpenCode-B-Completed" };
+          return { text: "OpenCode-B-Completed" };
         }
-        if (ctx.latestUserText.includes("s2-oc-recover-a2")) {
-          return { text: "S2-OpenCode-A2-Recovered" };
+        if (ctx.latestUserText.includes("oc-recover-a2")) {
+          return { text: "OpenCode-A2-Recovered" };
         }
         return { text: "OK" };
       });
@@ -74,12 +74,12 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
             configContent: buildOpenCodeConfigContent({
               providers: [
                 {
-                  id: "star-s2",
-                  baseUrl: `${fakeServer.urlForPrefix("/s2")}/v1`,
+                  id: "star-local",
+                  baseUrl: `${fakeServer.urlForPrefix("/local")}/v1`,
                   models: [
                     {
-                      id: "fast-s2",
-                      name: "Fast S2",
+                      id: "fast-local",
+                      name: "Fast Local",
                       reasoning: false,
                       toolCall: true,
                     },
@@ -102,11 +102,11 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
                 "--harness",
                 "opencode",
                 "--model",
-                "star-s2/fast-s2",
+                "star-local/fast-local",
                 "--workspace",
                 "worktree",
                 "-p",
-                "s2-oc-hang-a",
+                "oc-hang-a",
               ],
               cwd: envCtx.repoDir,
               env: envCtx.env,
@@ -124,11 +124,11 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
                 "--harness",
                 "opencode",
                 "--model",
-                "star-s2/fast-s2",
+                "star-local/fast-local",
                 "--workspace",
                 "worktree",
                 "-p",
-                "s2-oc-gated-b",
+                "oc-gated-b",
               ],
               cwd: envCtx.repoDir,
               env: envCtx.env,
@@ -148,10 +148,10 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
                 (p) => p.harness === "opencode" && p.activeSessions === 2,
               );
               const sawA = fakeServer.recordedRequests.some((r) =>
-                r.latestUserText.includes("s2-oc-hang-a"),
+                r.latestUserText.includes("oc-hang-a"),
               );
               const sawB = fakeServer.recordedRequests.some((r) =>
-                r.latestUserText.includes("s2-oc-gated-b"),
+                r.latestUserText.includes("oc-gated-b"),
               );
               return ocProcs.length === 1 && sawA && sawB ? true : undefined;
             }, 30_000);
@@ -198,7 +198,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
 
             // Follow-up recovery turn on session A succeeds cleanly with zero late-interrupt collateral.
             const recoverA = await runSourceCliCommand({
-              args: ["send", dataA.sessionId, "-p", "s2-oc-recover-a2"],
+              args: ["send", dataA.sessionId, "-p", "oc-recover-a2"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -206,7 +206,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
             assert.equal(
               parseJsonStdout<{ readonly resultText?: string }>(recoverA.stdout)
                 .data.resultText,
-              "S2-OpenCode-A2-Recovered",
+              "OpenCode-A2-Recovered",
             );
 
             // Session B must still be running until its gate releases.
@@ -232,7 +232,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
             assert.equal(waitBData.turns[0]?.status, "completed");
             assert.equal(
               waitBData.turns[0]?.resultText,
-              "S2-OpenCode-B-Completed",
+              "OpenCode-B-Completed",
             );
 
             await client.closeSession({ sessionId: dataA.sessionId });
@@ -387,7 +387,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
     async (t) => {
       const fakeServer = await startFakeResponsesServer();
       fakeServer.setHandler((ctx) => {
-        if (ctx.latestUserText.includes("s2-codex-hang")) {
+        if (ctx.latestUserText.includes("codex-hang")) {
           return { hangUntilAborted: true };
         }
         return {
@@ -396,7 +396,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
               kind: "message",
               id: `msg_${String(ctx.seq)}`,
               phase: "final_answer",
-              text: "S2-Codex-Recovered",
+              text: "Codex-Recovered",
             },
           ],
         };
@@ -447,7 +447,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
                 "--workspace",
                 "worktree",
                 "-p",
-                "s2-codex-hang",
+                "codex-hang",
               ],
               cwd: envCtx.repoDir,
               env: envCtx.env,
@@ -461,7 +461,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
             await waitFor(
               () =>
                 fakeServer.recordedRequests.some((r) =>
-                  JSON.stringify(r.input).includes("s2-codex-hang"),
+                  JSON.stringify(r.input).includes("codex-hang"),
                 )
                   ? true
                   : undefined,
@@ -501,7 +501,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
 
             // Recovery turn resumes the same codex session cleanly.
             const send2 = await runSourceCliCommand({
-              args: ["send", data1.sessionId, "-p", "s2-codex-recover"],
+              args: ["send", data1.sessionId, "-p", "codex-recover"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -511,7 +511,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
               readonly resultText?: string;
             }>(send2.stdout).data;
             assert.equal(data2.status, "completed");
-            assert.equal(data2.resultText, "S2-Codex-Recovered");
+            assert.equal(data2.resultText, "Codex-Recovered");
 
             const closed = await client.closeSession({
               sessionId: data1.sessionId,

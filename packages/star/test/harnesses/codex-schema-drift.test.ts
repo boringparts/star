@@ -137,7 +137,7 @@ function assertHasRequired(
   }
 }
 
-void describe("S3 Codex static JSON schema drift check", () => {
+void describe("Codex JSON schema compatibility", () => {
   void it("fails explicitly when the pinned codex binary is missing or version-mismatched", async () => {
     assert.throws(
       () => assertPinnedCodexBinary("/tmp/star-nonexistent-codex-bin"),

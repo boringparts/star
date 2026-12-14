@@ -137,7 +137,7 @@ async function assertAbortedCliRun(options: {
   }
 }
 
-void describe("S1 star-hub CLI contract, queries, auth, error handling, and streaming export", () => {
+void describe("star-hub CLI contract, queries, auth, error handling, and streaming export", () => {
   void it(
     "exposes --help, --version, and native v6 --schema discovery without network access",
     { timeout: 30_000 },
@@ -220,7 +220,7 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
         ingestToken: "hub-b-ingest-token",
         readToken: "hub-b-read-token",
       });
-      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-s1-work-"));
+      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-work-"));
 
       t.after(async () => {
         try {
@@ -552,7 +552,7 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
 
       const singleAttPath = path.join(workDir, "downloaded-single.bin");
       const singleAttCmd = testRuntime({
-        args: ["attachment", "att_s4_bin", "--out", singleAttPath],
+        args: ["attachment", "att_hub_bin", "--out", singleAttPath],
         env: envA,
       });
       assert.equal(await runCli(singleAttCmd.runtime), 0);
@@ -583,7 +583,7 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
       const extAttCmd = testRuntime({
         args: [
           "attachment",
-          "att_s4_ext",
+          "att_hub_ext",
           "--out",
           path.join(workDir, "should-not-exist.log"),
         ],
@@ -2610,7 +2610,7 @@ void describe("S1 star-hub CLI contract, queries, auth, error handling, and stre
     "preserves field-level validation reasons (nodes --limit 1001), reuses protocol export date validation, and separates errors, invalid bodies, and valid empty results",
     { timeout: 30_000 },
     async (t) => {
-      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-s1-err-"));
+      const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-err-"));
       const emptyHub = await startBuiltHubServer();
       const backupHub = await startBuiltHubServer({
         ingestToken: "backup-ingest-token",

@@ -45,7 +45,7 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, and GC", () => {
+void describe("Full session lifecycle, worktree isolation, interrupt/wait, and GC", () => {
   void it(
     "covers create->prep->drift/recovery->send, monorepo worktrees, invoke equivalence, managed 403, and cold-resume replay filtering",
     { timeout: 90_000 },
@@ -510,7 +510,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         });
         assert.equal(closeInvWt.exitCode, 0);
 
-        // 9. ME-1 (AC 2): Catalog drift keeps native model present but removes explicit --effort -> EFFORT_UNSUPPORTED pre-acceptance!
+        // 9. Catalog drift keeps native model present but removes explicit --effort -> EFFORT_UNSUPPORTED pre-acceptance!
         const cEffort = await runSourceCliCommand({
           args: [
             "create",
@@ -1129,7 +1129,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           "running",
         );
 
-        // ME-2: `star wait --any <otherSid> <anySid>` returns immediately as soon as `anySid` completes while `otherTurn2` stays blocked!
+        // `star wait --any <otherSid> <anySid>` returns immediately as soon as `anySid` completes while `otherTurn2` stays blocked!
         const invAny = await runSourceCliCommand({
           args: [
             "invoke",
@@ -1535,7 +1535,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           env: ctx.env,
         });
 
-        // ME-2: `star wait` on a `lost` turn (worker exited before daemon restart) counts as terminal (`satisfied: true`, exitCode 0).
+        // `star wait` on a `lost` turn (worker exited before daemon restart) counts as terminal (`satisfied: true`, exitCode 0).
         const lostCreated = await runSourceCliCommand({
           args: [
             "invoke",
@@ -1597,7 +1597,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           env: ctx.env,
         });
 
-        // ME-3 (AC 7): `kill` and `close --force` during an active turn on a worktree with protected dirty edits -> `aborted` + `worktreeRetained: true`.
+        // `kill` and `close --force` during an active turn on a worktree with protected dirty edits -> `aborted` + `worktreeRetained: true`.
         for (const forceMethod of ["kill", "close-force"] as const) {
           const dirtyActive = await runSourceCliCommand({
             args: [
@@ -1694,7 +1694,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         });
         assert.equal(initGc.exitCode, 0, initGc.stderr);
 
-        // 1. ME-4: Orphan worktrees (not recorded in SQLite) -> clean orphan removed + ref preserved; dirty orphan retained.
+        // 1. Orphan worktrees (not recorded in SQLite) -> clean orphan removed + ref preserved; dirty orphan retained.
         const orphanGroupDir = path.join(
           ctx.stateDir,
           "worktrees",
@@ -1773,7 +1773,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         assert.equal(existsSync(orphanDirtyPath), true);
         git(ctx.repoDir, "worktree", "remove", "--force", orphanDirtyPath);
 
-        // 2. Optional Hardening #1: live `status` on open `inherit` session refreshes headCommit & dirty state.
+        // 2. Live `status` on open `inherit` session refreshes headCommit & dirty state.
         const cInherit = await runSourceCliCommand({
           args: [
             "create",
@@ -1832,7 +1832,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         assert.equal(inheritLive.workspace.headCommit, newMainHead);
         assert.equal(inheritLive.workspace.dirty?.untrackedProtected, true);
 
-        // 3. MF-5: `STAR_HUB_URL` validation and creation-time archive destination fixation across daemon restarts.
+        // 3. `STAR_HUB_URL` validation and creation-time archive destination fixation across daemon restarts.
         const invLocal = await runSourceCliCommand({
           args: [
             "invoke",

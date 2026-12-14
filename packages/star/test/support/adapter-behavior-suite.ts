@@ -25,8 +25,8 @@ export type AdapterBehaviorTarget = {
 };
 
 /**
- * Reusable minimal adapter behavior contract suite shared across S1 ACP fixtures
- * and S2 real harnesses (`codex`, `opencode`, `mcode`). Exercises health/catalog probe,
+ * Reusable minimal adapter behavior contract suite shared across fake ACP fixtures
+ * and real harnesses (`codex`, `opencode`, `mcode`). Exercises health/catalog probe,
  * explicit target + default effort dispatch, workspace write + transcript + usage,
  * turn interruption, pool reuse, and clean process teardown.
  */
@@ -195,7 +195,7 @@ export type SharedAdapterContractOptions = {
 };
 
 /**
- * Shared S1/S2 adapter contract suite driving `HarnessAdapter` directly.
+ * Shared adapter contract suite driving `HarnessAdapter` directly.
  * Verifies session creation, real shell/tool execution, `turn/interrupt` receipt
  * non-terminality (settling only via `turn/completed`), `willRetry` non-redispatch,
  * cold `thread/resume` in a new worker pool, and 5-dimensional native token usage.

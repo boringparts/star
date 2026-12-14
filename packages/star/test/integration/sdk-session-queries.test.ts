@@ -67,7 +67,7 @@ function parseStructuredFailure(stderr: string): {
   };
 }
 
-void describe("S1 @star/star/client SDK session queries and CLI parity", () => {
+void describe("@star/star/client SDK session queries and CLI parity", () => {
   void it(
     "blocks STAR_MANAGED callers synchronously at SDK construction and on every method call without side effects",
     { timeout: 30_000 },

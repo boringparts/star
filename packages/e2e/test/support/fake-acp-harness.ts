@@ -5,15 +5,15 @@ import path from "node:path";
  * Deterministic binary payload emitted by the ACP mock harness so Hub ingestion
  * and standalone `star-hub export` can be verified byte-for-byte.
  */
-export const FAKE_S4_ATTACHMENT_BYTES = Buffer.from([
-  0x00, 0x53, 0x34, 0x2d, 0x48, 0x55, 0x42, 0x00, 0x89, 0x50, 0x4e, 0x47, 0x0d,
-  0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x7f, 0x80, 0x42, 0xaa, 0x55, 0x99,
+export const FAKE_ACP_ATTACHMENT_BYTES = Buffer.from([
+  0x00, 0x53, 0x54, 0x41, 0x52, 0x2d, 0x48, 0x55, 0x42, 0x00, 0x89, 0x50, 0x4e,
+  0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x7f, 0x80, 0x42, 0xaa, 0x55, 0x99,
 ]);
 
-export const FAKE_S4_ATTACHMENT_NAME = "s4-known-bytes.bin";
-export const FAKE_S4_HARNESS_VERSION = "0.9.9";
-export const FAKE_S4_PROVIDER = "minimax";
-export const FAKE_S4_MODEL = "minimax/MiniMax-M4";
+export const FAKE_ACP_ATTACHMENT_NAME = "known-bytes.bin";
+export const FAKE_ACP_HARNESS_VERSION = "0.9.9";
+export const FAKE_ACP_PROVIDER = "minimax";
+export const FAKE_ACP_MODEL = "minimax/MiniMax-M4";
 
 function buildFakeMcodeAcpScript(): string {
   return `#!${process.execPath}
@@ -22,11 +22,11 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
-const HARNESS_VERSION = ${JSON.stringify(FAKE_S4_HARNESS_VERSION)};
-const MODEL_ID = ${JSON.stringify(FAKE_S4_MODEL)};
-const PROVIDER_ID = ${JSON.stringify(FAKE_S4_PROVIDER)};
-const ATT_NAME = ${JSON.stringify(FAKE_S4_ATTACHMENT_NAME)};
-const ATT_B64 = ${JSON.stringify(FAKE_S4_ATTACHMENT_BYTES.toString("base64"))};
+const HARNESS_VERSION = ${JSON.stringify(FAKE_ACP_HARNESS_VERSION)};
+const MODEL_ID = ${JSON.stringify(FAKE_ACP_MODEL)};
+const PROVIDER_ID = ${JSON.stringify(FAKE_ACP_PROVIDER)};
+const ATT_NAME = ${JSON.stringify(FAKE_ACP_ATTACHMENT_NAME)};
+const ATT_B64 = ${JSON.stringify(FAKE_ACP_ATTACHMENT_BYTES.toString("base64"))};
 
 if (process.argv.slice(2).includes("--version")) {
   process.stdout.write("mcode " + HARNESS_VERSION + "\\n");
@@ -40,7 +40,7 @@ if (!process.argv.slice(2).includes("acp")) {
 
 const sessionStoreDir = path.join(
   process.env.STAR_STATE_DIR || os.tmpdir(),
-  "s4-acp-sessions",
+  "fake-acp-sessions",
 );
 let writeSeq = 0;
 
@@ -155,7 +155,7 @@ rl.on("line", (line) => {
 
   if (method === "session/new") {
     sessionSeq += 1;
-    const sid = "native-s4-" + String(process.pid) + "-" + String(sessionSeq);
+    const sid = "native-acp-" + String(process.pid) + "-" + String(sessionSeq);
     const state = {
       cwd: params.cwd || process.cwd(),
       effort: "medium",
@@ -226,7 +226,7 @@ rl.on("line", (line) => {
     writeSession(sid, state);
 
     appendFileSync(
-      path.join(state.cwd, "s4-fake-worktree.log"),
+      path.join(state.cwd, "fake-worktree.log"),
       sid + ":" + turnTag + ":" + prompt + "\\n",
       "utf8",
     );
@@ -239,7 +239,7 @@ rl.on("line", (line) => {
         title: "workspace_append",
         kind: "execute",
         status: "pending",
-        rawInput: { file: "s4-fake-worktree.log", turnTag },
+        rawInput: { file: "fake-worktree.log", turnTag },
       },
     });
     notify("session/update", {
@@ -258,7 +258,7 @@ rl.on("line", (line) => {
         messageId: "msg-" + sid + "-" + turnTag,
         content: {
           type: "text",
-          text: "S4 ACP response (" + turnTag + "): " + prompt + resumeMarker,
+          text: "Fake ACP response (" + turnTag + "): " + prompt + resumeMarker,
         },
       },
     });
@@ -289,7 +289,7 @@ rl.on("line", (line) => {
           omittedBytes: 128,
           _meta: {
             transcriptGap: true,
-            gapSummary: "Controlled transcript gap sample for S4 verification",
+            gapSummary: "Controlled transcript gap sample for acceptance verification",
           },
           content: { type: "text", text: "" },
         },
@@ -376,7 +376,7 @@ rl.on("line", (line) => {
  * Installs standalone ACP v1 fake harness executables (`mcode` and `agy`)
  * into `binDir` so the packed `star` CLI discovers and drives them via `PATH`.
  */
-export async function installFakeS4AcpBinaries(binDir: string): Promise<void> {
+export async function installFakeAcpBinaries(binDir: string): Promise<void> {
   await mkdir(binDir, { recursive: true });
   const mcodePath = path.join(binDir, "mcode");
   const agyPath = path.join(binDir, "agy");

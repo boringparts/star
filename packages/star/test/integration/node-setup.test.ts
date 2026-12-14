@@ -935,7 +935,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     "handles live Hub A -> B switching mid-turn while A is offline, keeps active turn and child env leak-free, isolates records across Hubs, and reclaims old credentials post-drain",
     { timeout: 60_000 },
     async () => {
-      const sb = createSetupSandbox("s1-hub-switch");
+      const sb = createSetupSandbox("hub-switch");
       const repo1 = initTempGitRepo(path.join(sb.rootDir, "repo1"));
       const repo2 = initTempGitRepo(path.join(sb.rootDir, "repo2"));
       const envDumpDir = path.join(sb.rootDir, "child-env-dumps");
@@ -983,7 +983,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       const originalPid = started.pid;
       const originalInstanceId = started.daemonInstanceId;
 
-      // Start Session S1 on repo1 archived to Hub A, with Turn 1 paused in flight.
+      // Start Session A on repo1 archived to Hub A, with Turn 1 paused in flight.
       const s1Created = await client1.createSession({
         harness: "opencode",
         model: "acme/shared-model",
@@ -1002,7 +1002,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         "Turn 1 mock execution start",
       );
 
-      // Take Hub A offline BEFORE switching default Hub A -> B while S1 is open and mid-turn!
+      // Take Hub A offline BEFORE switching default Hub A -> B while Session A is open and mid-turn!
       await hubA.stop();
 
       const switchRes = await runSourceCliCommand({
@@ -1028,7 +1028,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
           switchEnv.data.configuredHubUrls.includes(hubB.baseUrl),
       );
 
-      // Create Session S2 on repo2 -> archives to Hub B immediately while Turn 1 on S1 still runs.
+      // Create Session B on repo2 -> archives to Hub B immediately while Turn 1 on Session A still runs.
       const client2 = createStarClient({ cwd: repo2, env: sb.env });
       const s2Invoke = await client2.invoke({
         harness: "opencode",
@@ -1045,7 +1045,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
           return st.turn.status === "completed" ? st : undefined;
         },
         10_000,
-        "S2 turn completion",
+        "Session B turn completion",
       );
       await client2.closeSession({ sessionId: s2Invoke.session.sessionId });
 
@@ -1055,10 +1055,10 @@ void describe("Node setup SDK and configuration lifecycle", () => {
           return ids.includes(s2Invoke.session.sessionId) ? ids : undefined;
         },
         10_000,
-        "S2 delivery to Hub B",
+        "Session B delivery to Hub B",
       );
 
-      // Release Turn 1 -> completes cleanly without interruption; follow-up Turn 2 on S1 still targets Hub A!
+      // Release Turn 1 -> completes cleanly without interruption; follow-up Turn 2 on Session A still targets Hub A!
       writeFileSync(releaseGate, "go\n", "utf8");
       await waitFor(
         async () => {
@@ -1083,7 +1083,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       );
       await client1.closeSession({ sessionId: s1Created.session.sessionId });
 
-      // Restart Hub A on the same port/DB -> buffered S1 turns + close flush to Hub A automatically!
+      // Restart Hub A on the same port/DB -> buffered Session A turns + close flush to Hub A automatically!
       hubA = await startBuiltHubServer({
         dbPath: hubADb,
         ingestToken: tokA,
@@ -1097,7 +1097,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
           return idsA.includes(s1Created.session.sessionId) ? idsA : undefined;
         },
         10_000,
-        "S1 backlog recovery to Hub A",
+        "Session A backlog recovery to Hub A",
       );
 
       // Verify strict cross-Hub isolation & post-drain pruning of Hub A credential.
@@ -1148,7 +1148,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     "recovers paused ephemeral backlog via --auth-only without changing default Hub and supports --no-hub without breaking existing Hub sessions",
     { timeout: 60_000 },
     async () => {
-      const sb = createSetupSandbox("s1-auth-nohub");
+      const sb = createSetupSandbox("auth-nohub");
       const repo1 = initTempGitRepo(path.join(sb.rootDir, "repo1"));
       installMockOpencodeForSetupTests({
         binDir: sb.binDir,
@@ -1769,7 +1769,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         "Hub A close sync with retained worktree",
       );
 
-      // Switch default Hub A -> B while S1 is closed and outbox is empty, but worktree_retained = 1!
+      // Switch default Hub A -> B while Session A is closed and outbox is empty, but worktree_retained = 1!
       const switched = await client.configureNode({
         hubUrl: hubB.baseUrl,
         ingestToken: tokB,

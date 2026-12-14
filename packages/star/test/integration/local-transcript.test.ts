@@ -30,7 +30,7 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-void describe("S1 local transcript, entry, attachment, and ledger routes", () => {
+void describe("Local transcript, entry, attachment, and ledger routes", () => {
   void it(
     "validates turn ownership, child tool relations, external-ref 422 metadata, attachment headers, and linked ledger quota snapshots",
     { timeout: 60_000 },
@@ -79,7 +79,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
           ],
           turns: [
             {
-              matchPrompt: "slice1-turn-1",
+              matchPrompt: "tx-turn-1",
               emitResultAsDelta: false,
               updates: [
                 {
@@ -125,7 +125,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
               resultText: "Turn 1 complete",
             },
             {
-              matchPrompt: "slice1-turn-2",
+              matchPrompt: "tx-turn-2",
               emitResultAsDelta: false,
               updates: [
                 {
@@ -203,14 +203,14 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
         const emptyLedger = await emptyLedgerRes.json();
         assert.deepStrictEqual(emptyLedger.items, []);
 
-        // Create two-turn session S1 and another session S2.
+        // Create two-turn Session A and another Session B.
         const inv1Res = await client.v1.sessions.invoke.$post({
           json: {
             harness: "agy",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
-            prompt: "slice1-turn-1",
+            prompt: "tx-turn-1",
           },
         });
         assert.equal(inv1Res.status, 201);
@@ -223,7 +223,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
 
         const send2Res = await client.v1.sessions[":sessionId"].turns.$post({
           param: { sessionId: s1Id },
-          json: { prompt: "slice1-turn-2" },
+          json: { prompt: "tx-turn-2" },
         });
         assert.equal(send2Res.status, 201);
         const t2Id = (await send2Res.json()).turn.turnId;
@@ -246,7 +246,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
-            prompt: "slice1-turn-1",
+            prompt: "tx-turn-1",
           },
         });
         assert.equal(invOtherRes.status, 201);
@@ -457,7 +457,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
     async (t) => {
       // 1. STAR_MANAGED blocks every new SDK method with zero filesystem or IPC side effects.
       const untouchedRoot = mkdtempSync(
-        path.join(tmpdir(), "star-t16-managed-"),
+        path.join(tmpdir(), "star-tx-managed-"),
       );
       const untouchedSockDir = mkdtempSync(path.join(tmpdir(), "stm-"));
       t.after(() => {
@@ -541,7 +541,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
       assert.equal(existsSync(untouchedSocket), false);
 
       // 3. Mock IPC error / abort / corruption checks for getAttachment & query methods.
-      const mockDir = mkdtempSync(path.join(tmpdir(), "star-t16-mock-"));
+      const mockDir = mkdtempSync(path.join(tmpdir(), "star-tx-mock-"));
       const mockSockDir = mkdtempSync(path.join(tmpdir(), "smk-"));
       const mockSocket = path.join(mockSockDir, "m.sock");
       const mockStateDir = path.join(mockDir, "state");
@@ -574,8 +574,8 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
               status: "ok",
               protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
               pid: process.pid,
-              nodeId: "mock-t16",
-              daemonInstanceId: "dmn_mock_t16",
+              nodeId: "mock-node",
+              daemonInstanceId: "dmn_mock_node",
               stateDirRealpathHash: mockStateHash,
             }),
           );
@@ -670,7 +670,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
               items: [
                 {
                   ledgerId: "ldg_cost_1",
-                  nodeId: "mock-t16",
+                  nodeId: "mock-node",
                   sessionId: "ses_cost",
                   turnId: "trn_cost_1",
                   harness: "opencode",
@@ -691,7 +691,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
               quotaSnapshots: [
                 {
                   snapshotId: "qta_cost_1",
-                  nodeId: "mock-t16",
+                  nodeId: "mock-node",
                   harness: "opencode",
                   observedAt: "2026-12-14T00:00:00.000Z",
                   windows: [
@@ -1058,7 +1058,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
         }
         assert.equal(existsSync(managedOut), false);
 
-        // Install both fake mcode (ACP) and fake codex binaries for full S1 matrix.
+        // Install both fake mcode (ACP) and fake codex binaries for full matrix.
         const largeText = "Z".repeat(12_288);
         const binaryAttachmentBytes = Buffer.from([
           0x89, 0x50, 0x4e, 0x47, 0x00, 0xfe, 0xff, 0x42,
@@ -1105,7 +1105,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
           ],
           turns: [
             {
-              matchPrompt: "s1-acp-turn-1",
+              matchPrompt: "acp-turn-1",
               emitResultAsDelta: false,
               updates: [
                 {
@@ -1164,7 +1164,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
               resultText: "ACP turn 1 done",
             },
             {
-              matchPrompt: "s1-acp-turn-2",
+              matchPrompt: "acp-turn-2",
               emitResultAsDelta: false,
               updates: [
                 {
@@ -1262,7 +1262,7 @@ rl.on("line", (line) => {
     });
   } else if (msg.method === "thread/start") {
     threadSeq += 1;
-    const tid = "thr_s1_" + String(process.pid) + "_" + String(threadSeq);
+    const tid = "thr_codex_" + String(process.pid) + "_" + String(threadSeq);
     reply(msg.id, {
       thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
       model: msg.params.model,
@@ -1578,7 +1578,7 @@ process.stdin.resume();
             "--workspace",
             "inherit",
             "-p",
-            "s1-acp-turn-1",
+            "acp-turn-1",
           ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
@@ -1588,7 +1588,7 @@ process.stdin.resume();
         const acpT1 = JSON.parse(acp1.stdout).data.turnId as string;
 
         const acp2 = await runSourceCliCommand({
-          args: ["send", acpSid, "-p", "s1-acp-turn-2"],
+          args: ["send", acpSid, "-p", "acp-turn-2"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });

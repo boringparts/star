@@ -308,7 +308,7 @@ function directoryContainsAnyCommand(
 
 /**
  * Mirrors only PATH entries that contain `agy` or `mcode`, stripping those
- * executables so Codex S2 tests (which retain host `$HOME` for `fnm`) never
+ * executables so Codex harness tests (which retain host `$HOME` for `fnm`) never
  * probe or create state under host `~/.agy-gem` or `~/.minimax`.
  */
 export function buildIsolatedPathWithoutHarnesses(
@@ -369,7 +369,7 @@ export async function withIsolatedCodexTestEnv(
   const opencodeXdg = path.join(rootDir, "opencode-xdg");
   const repoDir = path.join(rootDir, "repo");
   const stateDir = path.join(rootDir, "state");
-  const sockDir = mkdtempSync(path.join(tmpdir(), "sc2-"));
+  const sockDir = mkdtempSync(path.join(tmpdir(), "cx-"));
   const socketPath = path.join(sockDir, "d.sock");
 
   mkdirSync(codexHome, { recursive: true });
@@ -381,13 +381,17 @@ export async function withIsolatedCodexTestEnv(
   mkdirSync(stateDir, { recursive: true });
 
   execFileSync("git", ["init", "-q"], { cwd: repoDir });
-  execFileSync("git", ["config", "user.email", "codex-s2@star.local"], {
+  execFileSync("git", ["config", "user.email", "codex-harness@star.local"], {
     cwd: repoDir,
   });
-  execFileSync("git", ["config", "user.name", "Star Codex S2"], {
+  execFileSync("git", ["config", "user.name", "Star Codex Harness"], {
     cwd: repoDir,
   });
-  writeFileSync(path.join(repoDir, "README.md"), "# codex s2 repo\n", "utf8");
+  writeFileSync(
+    path.join(repoDir, "README.md"),
+    "# codex harness repo\n",
+    "utf8",
+  );
   execFileSync("git", ["add", "README.md"], { cwd: repoDir });
   execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir });
 
@@ -409,7 +413,7 @@ export async function withIsolatedCodexTestEnv(
     OPENCODE_CONFIG_CONTENT: JSON.stringify({}),
     STAR_STATE_DIR: stateDir,
     STAR_SOCKET_PATH: socketPath,
-    STAR_NODE_NAME: "codex-s2-node",
+    STAR_NODE_NAME: "codex-harness-node",
     STAR_CODEX_DISABLE_FEATURES: JSON.stringify(codexIsolationDisableFlags),
     ...(options.configOverrides !== undefined
       ? {
@@ -499,7 +503,7 @@ export async function withIsolatedCodexTestEnv(
         ),
         "utf8",
       );
-      t.diagnostic(`Preserved failed Codex S2 artifacts at ${rootDir}`);
+      t.diagnostic(`Preserved failed Codex harness artifacts at ${rootDir}`);
     }
     await stopDaemonGracefully();
     rmSync(sockDir, { recursive: true, force: true });

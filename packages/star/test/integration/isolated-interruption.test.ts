@@ -233,13 +233,13 @@ function parseJsonStderr<
   };
 }
 
-void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", () => {
+void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () => {
   void it(
     "enforces STAR_MANAGED guard and validates inputs before touching daemon on SDK and CLI",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
-        const freshRoot = mkdtempSync(path.join(tmpdir(), "star-t07-managed-"));
+        const freshRoot = mkdtempSync(path.join(tmpdir(), "star-managed-"));
         try {
           const untouchedStateDir = path.join(freshRoot, "state");
           const untouchedSocket = path.join(freshRoot, "daemon.sock");
@@ -343,7 +343,7 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
 
         // Validation and pre-aborted AbortSignal checks on an isolated client.
         const freshClientRoot = mkdtempSync(
-          path.join(tmpdir(), "star-t07-invalid-"),
+          path.join(tmpdir(), "star-invalid-"),
         );
         try {
           const untouchedStateDir = path.join(freshClientRoot, "state");
@@ -659,8 +659,8 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
-        const gate1File = path.join(envCtx.rootDir, "slice2-gate1.flag");
-        const gate2File = path.join(envCtx.rootDir, "slice2-gate2.flag");
+        const gate1File = path.join(envCtx.rootDir, "interruption-gate1.flag");
+        const gate2File = path.join(envCtx.rootDir, "interruption-gate2.flag");
         envCtx.writeFakeConfig({
           harnessVersion: "0.8.8",
           authenticated: true,
@@ -1113,7 +1113,7 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
-        const gateBFile = path.join(envCtx.rootDir, "slice3-acp-gateB.flag");
+        const gateBFile = path.join(envCtx.rootDir, "acp-shared-gateB.flag");
         envCtx.writeFakeConfig({
           harnessVersion: "0.8.8",
           authenticated: true,
@@ -1302,7 +1302,7 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
     "refuses force-close on shared OpenCode server while B runs, limits gentle cancel to A, and exclusively force-stops A after B completes",
     { timeout: 60_000 },
     async (t) => {
-      const ocRoot = mkdtempSync(path.join(tmpdir(), "star-t07-oc-mock-"));
+      const ocRoot = mkdtempSync(path.join(tmpdir(), "star-oc-mock-"));
       try {
         const binDir = path.join(ocRoot, "bin");
         mkdirSync(binDir, { recursive: true });

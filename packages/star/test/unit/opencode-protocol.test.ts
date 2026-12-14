@@ -15,7 +15,7 @@ import {
   sanitizeOpenCodeToolPayload,
 } from "../../src/adapters/opencode-protocol.ts";
 
-void describe("OpenCode protocol helpers S1 contracts", () => {
+void describe("OpenCode protocol helper contracts", () => {
   void it("validates V2 major version compatibility and rejects incompatible versions", () => {
     assert.deepStrictEqual(
       assertOpenCodeV2CompatibleVersion("opencode v2.4.5\n"),
@@ -328,7 +328,7 @@ void describe("OpenCode protocol helpers S1 contracts", () => {
     assert.equal(text.includes("SECRET_SHOULD_VANISH"), false);
     assert.equal(text.includes("Bearer SECRET"), false);
 
-    // Optional #2: Tool payload sanitization keeps legitimate settings/headers/body tool parameters
+    // Tool payload sanitization keeps legitimate settings/headers/body tool parameters
     // while stripping credential keys (`apiKey`, `authorization`, `token`, `secret`, `password`, etc.).
     const sanitizedToolInput = sanitizeOpenCodeToolPayload({
       url: "https://example.test/hook",

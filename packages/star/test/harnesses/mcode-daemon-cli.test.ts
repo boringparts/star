@@ -17,7 +17,7 @@ function parseStructuredData<S extends z.ZodType>(
   return schema.parse(envelope.data);
 }
 
-void describe("S2 real star CLI + daemon driving real mcode 0.8.8", () => {
+void describe("Real star CLI + daemon driving real mcode 0.8.8", () => {
   void it(
     "passes reusable minimal adapter behavior suite through real daemon RPC on mcode",
     { timeout: 120_000 },
@@ -34,7 +34,7 @@ void describe("S2 real star CLI + daemon driving real mcode 0.8.8", () => {
             workspaceWriteFile: {
               prompt: "contract-shell-write",
               relativePath: "shared-contract/file.txt",
-              expectedContent: "shared-s1-s2\n",
+              expectedContent: "shared-contract\n",
             },
             hangPrompt: "contract-hang-interrupt",
             simplePrompt: "marker:MINIMAL_OK",

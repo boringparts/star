@@ -12,8 +12,8 @@ import type { HubApi } from "@star/api/rpc";
 import type { HubIngestBatchRequest, RawCatalog } from "@star/protocol";
 import { hc } from "hono/client";
 
-const INGEST_TOKEN = "e2e-ingest-token-06";
-const READ_TOKEN = "e2e-read-token-06";
+const INGEST_TOKEN = "e2e-ingest-token";
+const READ_TOKEN = "e2e-read-token";
 
 function sha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
@@ -232,7 +232,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
       });
       assert.equal(wrongRoleDiag.status, 403);
 
-      // Prepare rich sample with 02 multi-turn, 05 multi-provider catalog, unknown fields, and binary attachment.
+      // Prepare rich sample with multi-turn, multi-provider catalog, unknown fields, and binary attachment.
       const t0 = "2026-12-13T06:00:00.000Z";
       const t1 = "2026-12-13T06:00:10.000Z";
       const t2 = "2026-12-13T06:00:20.000Z";

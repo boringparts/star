@@ -93,7 +93,7 @@ function assertContainsNoCostOrQuota(serialized: string): void {
   );
 }
 
-void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", () => {
+void describe("star CLI commands, managed guard, diagnostics, and tracing", () => {
   void it(
     "exposes contract discovery, --json normalization, and keeps internal jargon out of --help",
     { timeout: 60_000 },

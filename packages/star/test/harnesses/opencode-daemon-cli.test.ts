@@ -23,9 +23,9 @@ function parseStructuredData<S extends z.ZodType>(
   return dataSchema.parse(envelope.data);
 }
 
-void describe("S2 real star CLI + daemon driving real opencode v2.4.5", () => {
+void describe("Real star CLI + daemon driving real opencode v2.4.5", () => {
   void it(
-    "passes the 01 reusable minimal adapter behavior suite against real opencode serve",
+    "passes the reusable minimal adapter behavior suite against real opencode serve",
     { timeout: 60_000 },
     async (t) => {
       const fakeServer = await startFakeChatCompletionsServer();
@@ -65,7 +65,7 @@ void describe("S2 real star CLI + daemon driving real opencode v2.4.5", () => {
                       name: "write",
                       arguments: {
                         path: "generated/opencode-output.txt",
-                        content: "opencode-s2-wrote-file\n",
+                        content: "opencode-wrote-file\n",
                       },
                     },
                   ],
@@ -89,7 +89,7 @@ void describe("S2 real star CLI + daemon driving real opencode v2.4.5", () => {
                 workspaceWriteFile: {
                   prompt: "write-opencode-file",
                   relativePath: "generated/opencode-output.txt",
-                  expectedContent: "opencode-s2-wrote-file\n",
+                  expectedContent: "opencode-wrote-file\n",
                 },
                 hangPrompt: "hang-opencode",
                 simplePrompt: "ping-opencode",

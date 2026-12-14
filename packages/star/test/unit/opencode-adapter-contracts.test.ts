@@ -99,12 +99,12 @@ function readJson(req) {
 }
 `;
 
-void describe("OpenCodeAdapter S1 unit & contract invariants", () => {
+void describe("OpenCodeAdapter unit & contract invariants", () => {
   void it(
     "waits for real active/failed plugins, keeps activation=auto & id!==modelID, sends catalog id on POST /api/session, and detects unready catalog",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-catalog-", async (tmpDir) => {
+      await withPackageTempDir("oc-catalog-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         const workDir = path.join(tmpDir, "repo");
         mkdirSync(binDir, { recursive: true });
@@ -295,7 +295,7 @@ process.stdin.on("end", () => {
             false,
           );
 
-          // Missing Evidence #2: S1 dispatch verifies POST /api/session sends catalog `id` (not `modelID`).
+          // Dispatch verifies POST /api/session sends catalog `id` (not `modelID`).
           const aliasOutcome = await adapter.runTurn(
             {
               sessionId: "sess_alias_dispatch",
@@ -370,7 +370,7 @@ process.stdin.on("end", () => {
     "marks unready catalog distinct from empty ready catalog and rejects incompatible version",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-unready-", async (tmpDir) => {
+      await withPackageTempDir("oc-unready-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         mkdirSync(binDir, { recursive: true });
         writeMockOpenCodeBinary(
@@ -426,7 +426,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     "marks missing_gap on SSE disconnect without clearing on reconnect, dedups exact replays only, and preserves divergence",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-sse-gap-", async (tmpDir) => {
+      await withPackageTempDir("oc-sse-gap-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         const workDir = path.join(tmpDir, "repo");
         mkdirSync(binDir, { recursive: true });
@@ -623,7 +623,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     "withdraws undelivered inbox items, cascades interrupt to descendant jobs, and never treats retry as terminal",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-interrupt-", async (tmpDir) => {
+      await withPackageTempDir("oc-interrupt-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         mkdirSync(binDir, { recursive: true });
         const traceLog = path.join(tmpDir, "interrupt-actions.json");
@@ -763,8 +763,8 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           const retryEvents: HarnessStreamEvent[] = [];
           const retryOutcome = await adapter.runTurn(
             {
-              sessionId: "sess_s1_retry",
-              turnId: "turn_s1_retry",
+              sessionId: "sess_oc_retry",
+              turnId: "turn_oc_retry",
               target: { harness: "opencode", model: "star-one/same/id" },
               prompt: "retry-then-ok",
               cwd: tmpDir,
@@ -789,8 +789,8 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           });
           const intPromise = adapter.runTurn(
             {
-              sessionId: "sess_s1_retry",
-              turnId: "turn_s1_cascade",
+              sessionId: "sess_oc_retry",
+              turnId: "turn_oc_cascade",
               nativeSessionId: "ses_parent",
               target: { harness: "opencode", model: "star-one/same/id" },
               prompt: "spawn-and-hang",
@@ -804,7 +804,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             },
           );
           await toolCalled;
-          await adapter.interruptTurn("turn_s1_cascade");
+          await adapter.interruptTurn("turn_oc_cascade");
           const intOutcome = await intPromise;
           assert.equal(intOutcome.status, "interrupted");
 
@@ -839,7 +839,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     "records per-request 429 rate limits without blocking future turns and flags resume provider divergence",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-ratelimit-div-", async (tmpDir) => {
+      await withPackageTempDir("oc-ratelimit-div-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         mkdirSync(binDir, { recursive: true });
 
@@ -1026,12 +1026,12 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     },
   );
 
-  // MF-1 + Missing Evidence #1: active plugin state partial catalog refresh, lease-exit cache invalidation, symlink normalization, and concurrent borrow safety.
+  // Active plugin state partial catalog refresh, lease-exit cache invalidation, symlink normalization, and concurrent borrow safety.
   void it(
-    "MF-1: invalidates catalog cache on lease termination, refreshes active-plugin partial catalogs, normalizes symlinks, and prevents concurrent ephemeral kills",
+    "invalidates catalog cache on lease termination, refreshes active-plugin partial catalogs, normalizes symlinks, and prevents concurrent ephemeral kills",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-mf1-", async (tmpDir) => {
+      await withPackageTempDir("oc-lease-cache-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         const realRepo = path.join(tmpDir, "real-repo");
         const linkRepo = path.join(tmpDir, "link-repo");
@@ -1039,7 +1039,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         mkdirSync(realRepo, { recursive: true });
         symlinkSync(realRepo, linkRepo);
 
-        const stateFile = path.join(tmpDir, "mf1-state.json");
+        const stateFile = path.join(tmpDir, "lease-state.json");
         writeFileSync(
           stateFile,
           JSON.stringify({ spawnCount: 0, includeGo: false }),
@@ -1049,7 +1049,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         writeMockOpenCodeBinary(
           binDir,
           `${mockOpenCodeServerPreamble}
-const mf1StateFile = ${JSON.stringify(stateFile)};
+const leaseStateFile = ${JSON.stringify(stateFile)};
 let pluginHits = 0;
 const server = http.createServer(async (req, res) => {
   if (req.headers.authorization !== expectedAuth) { res.statusCode = 401; return res.end(); }
@@ -1073,7 +1073,7 @@ const server = http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ data: [{ id: "builtin", state: { status: "active" } }] }));
   }
   if (u.pathname === "/api/provider") {
-    const st = JSON.parse(fs.readFileSync(mf1StateFile, "utf8"));
+    const st = JSON.parse(fs.readFileSync(leaseStateFile, "utf8"));
     return res.end(JSON.stringify({
       data: st.includeGo
         ? [{ id: "minimax-cn-coding-plan", activation: "auto" }, { id: "opencode-go", activation: "enabled" }]
@@ -1081,7 +1081,7 @@ const server = http.createServer(async (req, res) => {
     }));
   }
   if (u.pathname === "/api/model") {
-    const st = JSON.parse(fs.readFileSync(mf1StateFile, "utf8"));
+    const st = JSON.parse(fs.readFileSync(leaseStateFile, "utf8"));
     const models = [
       { id: "alias-id", modelID: "alias-id", providerID: "minimax-cn-coding-plan", type: "chat", enabled: true, status: "active", variants: [], cost: [] },
       ...(st.includeGo
@@ -1096,20 +1096,20 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === "POST" && u.pathname === "/api/session") {
     const body = await readJson(req);
-    return res.end(JSON.stringify({ data: { id: "ses_mf1", model: body.model, location: body.location } }));
+    return res.end(JSON.stringify({ data: { id: "ses_lease", model: body.model, location: body.location } }));
   }
-  if (req.method === "POST" && u.pathname === "/api/session/ses_mf1/prompt") {
-    res.end(JSON.stringify({ data: { id: "inb_mf1", sessionID: "ses_mf1" } }));
-    emitSse({ id: "m1", type: "session.execution.started", data: { sessionID: "ses_mf1" } });
-    emitSse({ id: "m2", type: "session.inbox.delivered", data: { sessionID: "ses_mf1", inboxID: "inb_mf1" } });
-    emitSse({ id: "m3", type: "session.text.ended", data: { sessionID: "ses_mf1", assistantMessageID: "msg_1", ordinal: 0, text: "done" } });
-    emitSse({ id: "m4", type: "session.execution.succeeded", data: { sessionID: "ses_mf1" } });
+  if (req.method === "POST" && u.pathname === "/api/session/ses_lease/prompt") {
+    res.end(JSON.stringify({ data: { id: "inb_lease", sessionID: "ses_lease" } }));
+    emitSse({ id: "m1", type: "session.execution.started", data: { sessionID: "ses_lease" } });
+    emitSse({ id: "m2", type: "session.inbox.delivered", data: { sessionID: "ses_lease", inboxID: "inb_lease" } });
+    emitSse({ id: "m3", type: "session.text.ended", data: { sessionID: "ses_lease", assistantMessageID: "msg_1", ordinal: 0, text: "done" } });
+    emitSse({ id: "m4", type: "session.execution.succeeded", data: { sessionID: "ses_lease" } });
     return;
   }
   if (req.method === "POST" && u.pathname === "/__trigger_go") {
-    const st = JSON.parse(fs.readFileSync(mf1StateFile, "utf8"));
+    const st = JSON.parse(fs.readFileSync(leaseStateFile, "utf8"));
     st.includeGo = true;
-    fs.writeFileSync(mf1StateFile, JSON.stringify(st));
+    fs.writeFileSync(leaseStateFile, JSON.stringify(st));
     emitSse({ id: "upd1", type: "provider.updated", location: { directory: ${JSON.stringify(realRepo)} }, data: {} });
     emitSse({ id: "upd2", type: "model.updated", location: { directory: ${JSON.stringify(realRepo)} }, data: {} });
     return res.end(JSON.stringify({ ok: true }));
@@ -1117,9 +1117,9 @@ const server = http.createServer(async (req, res) => {
   res.statusCode = 404;
   res.end();
 });
-const st = JSON.parse(fs.readFileSync(mf1StateFile, "utf8"));
+const st = JSON.parse(fs.readFileSync(leaseStateFile, "utf8"));
 st.spawnCount += 1;
-fs.writeFileSync(mf1StateFile, JSON.stringify(st));
+fs.writeFileSync(leaseStateFile, JSON.stringify(st));
 server.listen(0, "127.0.0.1", () => {
   process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + server.address().port }) + "\\n");
 });
@@ -1133,7 +1133,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         const storage = new StarStorage({
           dbPath: path.join(stateDir, "star.sqlite"),
           stateDir,
-          nodeId: "node-mf1",
+          nodeId: "node-lease-cache",
         });
         const daemonEnv = {
           PATH: `${binDir}:${process.env.PATH ?? ""}`,
@@ -1217,8 +1217,8 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           );
           const turn1 = await adapter.runTurn(
             {
-              sessionId: "sess_mf1_keepalive",
-              turnId: "turn_mf1_1",
+              sessionId: "sess_lease_keepalive",
+              turnId: "turn_lease_1",
               target: {
                 harness: "opencode",
                 model: "minimax-cn-coding-plan/alias-id",
@@ -1248,7 +1248,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           // Find the server port via private or trigger? Better: trigger via a dedicated control session prompt or internal event?
           // Actually, we don't have port directly, so we can run a quick second turn or wait for a server-side 50ms timer!
           // Let's test live SSE refresh cleanly in an isolated sub-adapter where server emits provider.updated after 1st prompt completes.
-          await adapter.closeSession("sess_mf1_keepalive");
+          await adapter.closeSession("sess_lease_keepalive");
         } finally {
           await adapter.shutdown();
           await coordinator.shutdown();
@@ -1258,10 +1258,10 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
   );
 
   void it(
-    "MF-1b: live resident lease with Plugin.State=active refreshes partial catalog on delayed SSE provider.updated event",
+    "live resident lease with Plugin.State=active refreshes partial catalog on delayed SSE provider.updated event",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-mf1b-", async (tmpDir) => {
+      await withPackageTempDir("oc-live-catalog-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         const realRepo = path.join(tmpDir, "real-repo");
         const linkRepo = path.join(tmpDir, "link-repo");
@@ -1387,12 +1387,12 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     },
   );
 
-  // MF-2: never echo requested target into observedTarget or usage; never let late interrupt overwrite succeeded/failed.
+  // Never echo requested target into observedTarget or usage; never let late interrupt overwrite succeeded/failed.
   void it(
-    "MF-2: leaves unreported observedTarget/usage model fields undefined and preserves natural completed/failed outcomes on late interrupt races",
+    "leaves unreported observedTarget/usage model fields undefined and preserves natural completed/failed outcomes on late interrupt races",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-mf2-", async (tmpDir) => {
+      await withPackageTempDir("oc-target-echo-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         mkdirSync(binDir, { recursive: true });
 
@@ -1421,34 +1421,34 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === "POST" && u.pathname === "/api/session") {
     // Deliberately omit model on Session.Info!
-    return res.end(JSON.stringify({ data: { id: "ses_mf2" } }));
+    return res.end(JSON.stringify({ data: { id: "ses_target_echo" } }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf2") {
-    return res.end(JSON.stringify({ data: { id: "ses_mf2" } }));
+  if (req.method === "GET" && u.pathname === "/api/session/ses_target_echo") {
+    return res.end(JSON.stringify({ data: { id: "ses_target_echo" } }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf2/message") {
+  if (req.method === "GET" && u.pathname === "/api/session/ses_target_echo/message") {
     return res.end(JSON.stringify({ data: [] }));
   }
-  if (req.method === "POST" && u.pathname === "/api/session/ses_mf2/interrupt") {
+  if (req.method === "POST" && u.pathname === "/api/session/ses_target_echo/interrupt") {
     return res.end(JSON.stringify({ interrupted: true }));
   }
   if (req.method === "GET" && u.pathname === "/api/experimental/job") {
     return res.end(JSON.stringify({ data: [] }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf2/inbox") {
+  if (req.method === "GET" && u.pathname === "/api/session/ses_target_echo/inbox") {
     return res.end(JSON.stringify({ data: [] }));
   }
-  if (req.method === "POST" && u.pathname === "/api/session/ses_mf2/prompt") {
+  if (req.method === "POST" && u.pathname === "/api/session/ses_target_echo/prompt") {
     const body = await readJson(req);
-    res.end(JSON.stringify({ data: { id: "inb_" + body.text, sessionID: "ses_mf2" } }));
-    emitSse({ id: "1_" + body.text, type: "session.execution.started", data: { sessionID: "ses_mf2" } });
-    emitSse({ id: "2_" + body.text, type: "session.inbox.delivered", data: { sessionID: "ses_mf2", inboxID: "inb_" + body.text } });
+    res.end(JSON.stringify({ data: { id: "inb_" + body.text, sessionID: "ses_target_echo" } }));
+    emitSse({ id: "1_" + body.text, type: "session.execution.started", data: { sessionID: "ses_target_echo" } });
+    emitSse({ id: "2_" + body.text, type: "session.inbox.delivered", data: { sessionID: "ses_target_echo", inboxID: "inb_" + body.text } });
     if (body.text === "race-complete") {
       emitSse({
         id: "3_step_fail_nomodel",
         type: "session.step.failed",
         data: {
-          sessionID: "ses_mf2",
+          sessionID: "ses_target_echo",
           assistantMessageID: "msg_nomodel",
           error: { type: "api_error", message: "transient", status: 503 },
           cost: 0,
@@ -1456,8 +1456,8 @@ const server = http.createServer(async (req, res) => {
         },
       });
       setTimeout(() => {
-        emitSse({ id: "4_done", type: "session.text.ended", data: { sessionID: "ses_mf2", assistantMessageID: "msg_done", ordinal: 0, text: "Naturally finished" } });
-        emitSse({ id: "5_ok", type: "session.execution.succeeded", data: { sessionID: "ses_mf2" } });
+        emitSse({ id: "4_done", type: "session.text.ended", data: { sessionID: "ses_target_echo", assistantMessageID: "msg_done", ordinal: 0, text: "Naturally finished" } });
+        emitSse({ id: "5_ok", type: "session.execution.succeeded", data: { sessionID: "ses_target_echo" } });
       }, 60);
     } else if (body.text === "race-fail") {
       setTimeout(() => {
@@ -1465,7 +1465,7 @@ const server = http.createServer(async (req, res) => {
           id: "4_fail",
           type: "session.execution.failed",
           data: {
-            sessionID: "ses_mf2",
+            sessionID: "ses_target_echo",
             error: { type: "api_error", message: "Provider exploded", status: 500 },
           },
         });
@@ -1497,8 +1497,8 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           });
           const turn1Promise = adapter.runTurn(
             {
-              sessionId: "sess_mf2",
-              turnId: "turn_mf2_race_complete",
+              sessionId: "sess_target_echo",
+              turnId: "turn_race_complete",
               target: {
                 harness: "opencode",
                 model: "star-one/same/id",
@@ -1513,7 +1513,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             () => dispatched1?.(),
           );
           await dispatchedP1;
-          await adapter.interruptTurn("turn_mf2_race_complete");
+          await adapter.interruptTurn("turn_race_complete");
           const out1 = await turn1Promise;
           assert.equal(out1.status, "completed");
           assert.equal(out1.resultText, "Naturally finished");
@@ -1535,9 +1535,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           });
           const turn2Promise = adapter.runTurn(
             {
-              sessionId: "sess_mf2",
-              turnId: "turn_mf2_race_fail",
-              nativeSessionId: "ses_mf2",
+              sessionId: "sess_target_echo",
+              turnId: "turn_race_fail",
+              nativeSessionId: "ses_target_echo",
               target: { harness: "opencode", model: "star-one/same/id" },
               prompt: "race-fail",
               cwd: tmpDir,
@@ -1548,7 +1548,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             () => dispatched2?.(),
           );
           await dispatchedP2;
-          await adapter.interruptTurn("turn_mf2_race_fail");
+          await adapter.interruptTurn("turn_race_fail");
           const out2 = await turn2Promise;
           assert.equal(out2.status, "failed");
           assert.match(out2.error?.message ?? "", /Provider exploded/u);
@@ -1559,12 +1559,12 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     },
   );
 
-  // MF-3: crash -> keep live -pgid tool child alive as unknown, settle lost only when group exits, and compute accurate nativeContextRecoverable.
+  // Crash -> keep live -pgid tool child alive as unknown, settle lost only when group exits, and compute accurate nativeContextRecoverable.
   void it(
-    "MF-3: reports pgid, preserves live -pgid tool child as unknown on unexpected crash, settles as lost when group exits, and computes accurate nativeContextRecoverable",
+    "reports pgid, preserves live -pgid tool child as unknown on unexpected crash, settles as lost when group exits, and computes accurate nativeContextRecoverable",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-mf3-", async (tmpDir) => {
+      await withPackageTempDir("oc-pgid-crash-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         mkdirSync(binDir, { recursive: true });
         const childPidFile = path.join(tmpDir, "grandchild-pid.txt");
@@ -1574,7 +1574,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           binDir,
           `${mockOpenCodeServerPreamble}
 import { spawn } from "node:child_process";
-const mode = process.env.STAR_MF3_MODE || "crash-with-child";
+const mode = process.env.STAR_OC_CRASH_MODE || "crash-with-child";
 const server = http.createServer(async (req, res) => {
   if (req.headers.authorization !== expectedAuth) { res.statusCode = 401; return res.end(); }
   const u = new URL(req.url, "http://127.0.0.1");
@@ -1596,30 +1596,30 @@ const server = http.createServer(async (req, res) => {
     }));
   }
   if (req.method === "POST" && u.pathname === "/api/session") {
-    return res.end(JSON.stringify({ data: { id: "ses_mf3", model: { providerID: "star-one", id: "same/id" } } }));
+    return res.end(JSON.stringify({ data: { id: "ses_crash", model: { providerID: "star-one", id: "same/id" } } }));
   }
   if (req.method === "GET" && u.pathname === "/api/session/ses_missing_404") {
     res.statusCode = 404;
     return res.end(JSON.stringify({ error: "Not found" }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf3") {
-    return res.end(JSON.stringify({ data: { id: "ses_mf3", model: { providerID: "star-one", id: "same/id" } } }));
+  if (req.method === "GET" && u.pathname === "/api/session/ses_crash") {
+    return res.end(JSON.stringify({ data: { id: "ses_crash", model: { providerID: "star-one", id: "same/id" } } }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf3/message") {
+  if (req.method === "GET" && u.pathname === "/api/session/ses_crash/message") {
     return res.end(JSON.stringify({ data: [] }));
   }
-  if (req.method === "POST" && u.pathname === "/api/session/ses_mf3/prompt") {
+  if (req.method === "POST" && u.pathname === "/api/session/ses_crash/prompt") {
     const body = await readJson(req);
-    res.end(JSON.stringify({ data: { id: "inb_mf3", sessionID: "ses_mf3" } }));
-    emitSse({ id: "1", type: "session.execution.started", data: { sessionID: "ses_mf3" } });
-    emitSse({ id: "2", type: "session.inbox.delivered", data: { sessionID: "ses_mf3", inboxID: "inb_mf3" } });
+    res.end(JSON.stringify({ data: { id: "inb_crash", sessionID: "ses_crash" } }));
+    emitSse({ id: "1", type: "session.execution.started", data: { sessionID: "ses_crash" } });
+    emitSse({ id: "2", type: "session.inbox.delivered", data: { sessionID: "ses_crash", inboxID: "inb_crash" } });
     if (body.text === "stream-then-crash") {
       const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
       fs.writeFileSync(${JSON.stringify(childPidFile)}, String(sleeper.pid));
-      emitSse({ id: "3", type: "session.text.delta", data: { sessionID: "ses_mf3", assistantMessageID: "m1", ordinal: 0, delta: "partial " } });
+      emitSse({ id: "3", type: "session.text.delta", data: { sessionID: "ses_crash", assistantMessageID: "m1", ordinal: 0, delta: "partial " } });
       setTimeout(() => process.exit(1), 40);
     } else if (body.text === "stream-then-crash-no-child") {
-      emitSse({ id: "3", type: "session.text.delta", data: { sessionID: "ses_mf3", assistantMessageID: "m1", ordinal: 0, delta: "partial " } });
+      emitSse({ id: "3", type: "session.text.delta", data: { sessionID: "ses_crash", assistantMessageID: "m1", ordinal: 0, delta: "partial " } });
       setTimeout(() => process.exit(1), 40);
     } else if (body.text === "crash-before-stream") {
       setTimeout(() => process.exit(1), 30);
@@ -1652,8 +1652,8 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         try {
           const outMem = await memAdapter.runTurn(
             {
-              sessionId: "sess_mf3_mem",
-              turnId: "turn_mf3_mem",
+              sessionId: "sess_crash_mem",
+              turnId: "turn_crash_mem",
               target: { harness: "opencode", model: "star-one/same/id" },
               prompt: "stream-then-crash",
               cwd: tmpDir,
@@ -1687,8 +1687,8 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           // Clean crash without live grandchild settles directly as `lost` with nativeContextRecoverable=false.
           const outMemNoChild = await memAdapter.runTurn(
             {
-              sessionId: "sess_mf3_mem_clean",
-              turnId: "turn_mf3_mem_clean",
+              sessionId: "sess_crash_mem_clean",
+              turnId: "turn_crash_mem_clean",
               target: { harness: "opencode", model: "star-one/same/id" },
               prompt: "stream-then-crash-no-child",
               cwd: tmpDir,
@@ -1737,9 +1737,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         try {
           const outFileCrash = await fileAdapter.runTurn(
             {
-              sessionId: "sess_mf3_file",
-              turnId: "turn_mf3_file_2",
-              nativeSessionId: "ses_mf3",
+              sessionId: "sess_crash_file",
+              turnId: "turn_crash_file_2",
+              nativeSessionId: "ses_crash",
               target: { harness: "opencode", model: "star-one/same/id" },
               prompt: "crash-before-stream",
               cwd: tmpDir,
@@ -1752,8 +1752,8 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
 
           const out404 = await fileAdapter.runTurn(
             {
-              sessionId: "sess_mf3_404",
-              turnId: "turn_mf3_404",
+              sessionId: "sess_crash_404",
+              turnId: "turn_crash_404",
               nativeSessionId: "ses_missing_404",
               target: { harness: "opencode", model: "star-one/same/id" },
               prompt: "hello",
@@ -1767,9 +1767,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
 
           const outCatalogReject = await fileAdapter.runTurn(
             {
-              sessionId: "sess_mf3_file",
-              turnId: "turn_mf3_catalog_reject",
-              nativeSessionId: "ses_mf3",
+              sessionId: "sess_crash_file",
+              turnId: "turn_crash_catalog_reject",
+              nativeSessionId: "ses_crash",
               target: {
                 harness: "opencode",
                 model: "star-one/nonexistent",
@@ -1789,16 +1789,16 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     },
   );
 
-  // MF-4: early interrupt during in-flight POST /prompt + query failures in #performInterruptCascade.
+  // Early interrupt during in-flight POST /prompt + query failures in #performInterruptCascade.
   void it(
-    "MF-4: defers withdrawal until POST /prompt resolves without premature finish, avoids interruptDispatched lockout, and never treats inbox/job query errors as empty",
+    "defers withdrawal until POST /prompt resolves without premature finish, avoids interruptDispatched lockout, and never treats inbox/job query errors as empty",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-mf4-", async (tmpDir) => {
+      await withPackageTempDir("oc-early-int-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         mkdirSync(binDir, { recursive: true });
-        const tracePath = path.join(tmpDir, "mf4-trace.json");
-        const promptStartedPath = path.join(tmpDir, "mf4-prompt-started");
+        const tracePath = path.join(tmpDir, "early-int-trace.json");
+        const promptStartedPath = path.join(tmpDir, "early-int-prompt-started");
 
         writeMockOpenCodeBinary(
           binDir,
@@ -1826,15 +1826,15 @@ const server = http.createServer(async (req, res) => {
     }));
   }
   if (req.method === "POST" && u.pathname === "/api/session") {
-    return res.end(JSON.stringify({ data: { id: "ses_mf4", model: { providerID: "star-one", id: "same/id" } } }));
+    return res.end(JSON.stringify({ data: { id: "ses_early_int", model: { providerID: "star-one", id: "same/id" } } }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf4") {
-    return res.end(JSON.stringify({ data: { id: "ses_mf4", model: { providerID: "star-one", id: "same/id" } } }));
+  if (req.method === "GET" && u.pathname === "/api/session/ses_early_int") {
+    return res.end(JSON.stringify({ data: { id: "ses_early_int", model: { providerID: "star-one", id: "same/id" } } }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf4/message") {
+  if (req.method === "GET" && u.pathname === "/api/session/ses_early_int/message") {
     return res.end(JSON.stringify({ data: [] }));
   }
-  if (req.method === "POST" && u.pathname === "/api/session/ses_mf4/prompt") {
+  if (req.method === "POST" && u.pathname === "/api/session/ses_early_int/prompt") {
     const body = await readJson(req);
     trace.promptCount += 1;
     if (body.text === "early-interrupt-inflight-prompt") {
@@ -1842,20 +1842,20 @@ const server = http.createServer(async (req, res) => {
       // Delay POST /prompt response for 90ms while caller calls interruptTurn!
       await new Promise((r) => setTimeout(r, 90));
       trace.failQueries = false;
-      res.end(JSON.stringify({ data: { id: "inb_delayed_1", sessionID: "ses_mf4" } }));
+      res.end(JSON.stringify({ data: { id: "inb_delayed_1", sessionID: "ses_early_int" } }));
       return;
     }
     trace.failQueries = true;
-    res.end(JSON.stringify({ data: { id: "inb_err_query", sessionID: "ses_mf4" } }));
+    res.end(JSON.stringify({ data: { id: "inb_err_query", sessionID: "ses_early_int" } }));
     // Server will finish with execution.succeeded 80ms later; if adapter swallows 500 on /inbox or /job it would wrongly finish early as interrupted!
     setTimeout(() => {
-      emitSse({ id: "e_start", type: "session.execution.started", data: { sessionID: "ses_mf4" } });
-      emitSse({ id: "e_txt", type: "session.text.ended", data: { sessionID: "ses_mf4", assistantMessageID: "m_qerr", ordinal: 0, text: "Finished after query err" } });
-      emitSse({ id: "e_ok", type: "session.execution.succeeded", data: { sessionID: "ses_mf4" } });
+      emitSse({ id: "e_start", type: "session.execution.started", data: { sessionID: "ses_early_int" } });
+      emitSse({ id: "e_txt", type: "session.text.ended", data: { sessionID: "ses_early_int", assistantMessageID: "m_qerr", ordinal: 0, text: "Finished after query err" } });
+      emitSse({ id: "e_ok", type: "session.execution.succeeded", data: { sessionID: "ses_early_int" } });
     }, 80);
     return;
   }
-  if (req.method === "DELETE" && u.pathname.startsWith("/api/session/ses_mf4/inbox/")) {
+  if (req.method === "DELETE" && u.pathname.startsWith("/api/session/ses_early_int/inbox/")) {
     const id = u.pathname.split("/").pop();
     trace.withdrawn.push(id);
     fs.writeFileSync(${JSON.stringify(tracePath)}, JSON.stringify(trace));
@@ -1869,14 +1869,14 @@ const server = http.createServer(async (req, res) => {
     }
     return res.end(JSON.stringify({ data: [] }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf4/inbox") {
+  if (req.method === "GET" && u.pathname === "/api/session/ses_early_int/inbox") {
     if (trace.failQueries) {
       res.statusCode = 500;
       return res.end(JSON.stringify({ error: "inbox query error" }));
     }
     return res.end(JSON.stringify({ data: [] }));
   }
-  if (req.method === "POST" && u.pathname === "/api/session/ses_mf4/interrupt") {
+  if (req.method === "POST" && u.pathname === "/api/session/ses_early_int/interrupt") {
     return res.end(JSON.stringify({ interrupted: false }));
   }
   res.statusCode = 404;
@@ -1901,8 +1901,8 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           const p1 = adapter
             .runTurn(
               {
-                sessionId: "sess_mf4",
-                turnId: "turn_mf4_early",
+                sessionId: "sess_early_int",
+                turnId: "turn_early_int",
                 target: { harness: "opencode", model: "star-one/same/id" },
                 prompt: "early-interrupt-inflight-prompt",
                 cwd: tmpDir,
@@ -1930,7 +1930,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             }
             await new Promise((r) => setTimeout(r, 5));
           }
-          await adapter.interruptTurn("turn_mf4_early");
+          await adapter.interruptTurn("turn_early_int");
           const out1 = await p1;
           assert.equal(
             settledBeforePrompt,
@@ -1949,9 +1949,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           // 2. Query errors (500 on /experimental/job and /inbox) with interrupted=false must NOT settle early as interrupted!
           const p2 = adapter.runTurn(
             {
-              sessionId: "sess_mf4",
-              turnId: "turn_mf4_query_err",
-              nativeSessionId: "ses_mf4",
+              sessionId: "sess_early_int",
+              turnId: "turn_query_err",
+              nativeSessionId: "ses_early_int",
               target: { harness: "opencode", model: "star-one/same/id" },
               prompt: "query-error-wait-terminal",
               cwd: tmpDir,
@@ -1960,7 +1960,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             () => {},
           );
           await new Promise((r) => setTimeout(r, 20));
-          await adapter.interruptTurn("turn_mf4_query_err");
+          await adapter.interruptTurn("turn_query_err");
           const out2 = await p2;
           assert.equal(
             out2.status,
@@ -1974,12 +1974,12 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     },
   );
 
-  // MF-5: delta completeness="unknown" + nativePayload, tool.input.delta/ended, reconnect tool/unfinished-msg/mutual-exclusion.
+  // Delta completeness="unknown" + nativePayload, tool.input.delta/ended, reconnect tool/unfinished-msg/mutual-exclusion.
   void it(
-    "MF-5: marks deltas completeness=unknown with nativePayload, handles tool.input.delta/ended, reconciles tool parts on reconnect, and avoids unfinished final or post-terminal writes",
+    "marks deltas completeness=unknown with nativePayload, handles tool.input.delta/ended, reconciles tool parts on reconnect, and avoids unfinished final or post-terminal writes",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-mf5-", async (tmpDir) => {
+      await withPackageTempDir("oc-reconnect-delta-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         mkdirSync(binDir, { recursive: true });
 
@@ -2011,17 +2011,17 @@ const server = http.createServer(async (req, res) => {
     }));
   }
   if (req.method === "POST" && u.pathname === "/api/session") {
-    return res.end(JSON.stringify({ data: { id: "ses_mf5", model: { providerID: "star-one", id: "same/id" } } }));
+    return res.end(JSON.stringify({ data: { id: "ses_recon", model: { providerID: "star-one", id: "same/id" } } }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf5") {
-    return res.end(JSON.stringify({ data: { id: "ses_mf5", model: { providerID: "star-one", id: "same/id" } } }));
+  if (req.method === "GET" && u.pathname === "/api/session/ses_recon") {
+    return res.end(JSON.stringify({ data: { id: "ses_recon", model: { providerID: "star-one", id: "same/id" } } }));
   }
-  if (req.method === "GET" && u.pathname === "/api/session/ses_mf5/message") {
+  if (req.method === "GET" && u.pathname === "/api/session/ses_recon/message") {
     // Message has NO finish (still streaming!), and tool call_recon completed during the SSE disconnect!
     return res.end(JSON.stringify({
       data: [
         {
-          id: "msg_mf5",
+          id: "msg_recon",
           type: "assistant",
           model: { providerID: "star-one", id: "same/id" },
           content: [
@@ -2044,24 +2044,24 @@ const server = http.createServer(async (req, res) => {
       ],
     }));
   }
-  if (req.method === "POST" && u.pathname === "/api/session/ses_mf5/prompt") {
-    res.end(JSON.stringify({ data: { id: "inb_mf5", sessionID: "ses_mf5" } }));
-    emitSse({ id: "1", type: "session.execution.started", data: { sessionID: "ses_mf5" } });
-    emitSse({ id: "2", type: "session.inbox.delivered", data: { sessionID: "ses_mf5", inboxID: "inb_mf5" } });
-    emitSse({ id: "3", type: "session.step.started", data: { sessionID: "ses_mf5", assistantMessageID: "msg_mf5", agent: "build", model: { providerID: "star-one", id: "same/id" }, started: Date.now() } });
-    emitSse({ id: "4", type: "session.reasoning.delta", data: { sessionID: "ses_mf5", assistantMessageID: "msg_mf5", ordinal: 0, delta: "still " } });
-    emitSse({ id: "5", type: "session.text.delta", data: { sessionID: "ses_mf5", assistantMessageID: "msg_mf5", ordinal: 0, delta: "still " } });
-    emitSse({ id: "6", type: "session.tool.input.started", data: { sessionID: "ses_mf5", assistantMessageID: "msg_mf5", id: "call_recon", name: "write" } });
-    emitSse({ id: "7", type: "session.tool.input.delta", data: { sessionID: "ses_mf5", assistantMessageID: "msg_mf5", id: "call_recon", delta: "{\\"path\\":\\"a.txt\\"" } });
-    emitSse({ id: "8", type: "session.tool.input.ended", data: { sessionID: "ses_mf5", assistantMessageID: "msg_mf5", id: "call_recon", text: "{\\"path\\":\\"a.txt\\",\\"content\\":\\"hi\\"}" } });
-    emitSse({ id: "9", type: "session.tool.called", data: { sessionID: "ses_mf5", assistantMessageID: "msg_mf5", id: "call_recon", input: { path: "a.txt", content: "hi" }, executed: false } });
+  if (req.method === "POST" && u.pathname === "/api/session/ses_recon/prompt") {
+    res.end(JSON.stringify({ data: { id: "inb_recon", sessionID: "ses_recon" } }));
+    emitSse({ id: "1", type: "session.execution.started", data: { sessionID: "ses_recon" } });
+    emitSse({ id: "2", type: "session.inbox.delivered", data: { sessionID: "ses_recon", inboxID: "inb_recon" } });
+    emitSse({ id: "3", type: "session.step.started", data: { sessionID: "ses_recon", assistantMessageID: "msg_recon", agent: "build", model: { providerID: "star-one", id: "same/id" }, started: Date.now() } });
+    emitSse({ id: "4", type: "session.reasoning.delta", data: { sessionID: "ses_recon", assistantMessageID: "msg_recon", ordinal: 0, delta: "still " } });
+    emitSse({ id: "5", type: "session.text.delta", data: { sessionID: "ses_recon", assistantMessageID: "msg_recon", ordinal: 0, delta: "still " } });
+    emitSse({ id: "6", type: "session.tool.input.started", data: { sessionID: "ses_recon", assistantMessageID: "msg_recon", id: "call_recon", name: "write" } });
+    emitSse({ id: "7", type: "session.tool.input.delta", data: { sessionID: "ses_recon", assistantMessageID: "msg_recon", id: "call_recon", delta: "{\\"path\\":\\"a.txt\\"" } });
+    emitSse({ id: "8", type: "session.tool.input.ended", data: { sessionID: "ses_recon", assistantMessageID: "msg_recon", id: "call_recon", text: "{\\"path\\":\\"a.txt\\",\\"content\\":\\"hi\\"}" } });
+    emitSse({ id: "9", type: "session.tool.called", data: { sessionID: "ses_recon", assistantMessageID: "msg_recon", id: "call_recon", input: { path: "a.txt", content: "hi" }, executed: false } });
     setTimeout(() => {
       if (currentSse) currentSse.destroy(new Error("drop stream"));
     }, 25);
     setTimeout(() => {
-      emitSse({ id: "10", type: "session.text.ended", data: { sessionID: "ses_mf5", assistantMessageID: "msg_mf5", ordinal: 0, text: "still streaming final" } });
-      emitSse({ id: "11", type: "session.step.ended", data: { sessionID: "ses_mf5", assistantMessageID: "msg_mf5", finish: "stop", cost: 0, tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 0, write: 0 } } } });
-      emitSse({ id: "12", type: "session.execution.succeeded", data: { sessionID: "ses_mf5" } });
+      emitSse({ id: "10", type: "session.text.ended", data: { sessionID: "ses_recon", assistantMessageID: "msg_recon", ordinal: 0, text: "still streaming final" } });
+      emitSse({ id: "11", type: "session.step.ended", data: { sessionID: "ses_recon", assistantMessageID: "msg_recon", finish: "stop", cost: 0, tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 0, write: 0 } } } });
+      emitSse({ id: "12", type: "session.execution.succeeded", data: { sessionID: "ses_recon" } });
     }, 150);
     return;
   }
@@ -2081,7 +2081,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         const storage = new StarStorage({
           dbPath: path.join(stateDir, "star.sqlite"),
           stateDir,
-          nodeId: "node-mf5",
+          nodeId: "node-recon",
         });
         const coordinator = new DaemonCoordinator({
           storage,
@@ -2099,7 +2099,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             model: "star-one/same/id",
             workspace: "inherit",
             cwd: tmpDir,
-            prompt: "mf5",
+            prompt: "reconnect-delta",
           });
           assert.equal(invoked.ok, true);
           if (!invoked.ok) return;
@@ -2145,7 +2145,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
             (e) =>
               e.kind === "assistant_message" &&
               e.role === "final" &&
-              e.nativeItemId === "msg_mf5:text:0",
+              e.nativeItemId === "msg_recon:text:0",
           );
           assert.equal(textFinals.length, 1);
           const finalTextOutcome = coordinator.getTranscriptRecordChecked(
@@ -2191,12 +2191,12 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     },
   );
 
-  // MF-6: spawnNew handshake failure cleans up child process + JsonRpcStdioClient terminates cleanly on listener error.
+  // Handshake failure cleans up child process + JsonRpcStdioClient terminates cleanly on listener error.
   void it(
-    "MF-6: terminates spawned opencode serve process when /api/event or /api/info handshake fails and avoids JsonRpcStdioClient terminate deadlock",
+    "terminates spawned opencode serve process when /api/event or /api/info handshake fails and avoids JsonRpcStdioClient terminate deadlock",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-mf6-", async (tmpDir) => {
+      await withPackageTempDir("oc-handshake-cleanup-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         mkdirSync(binDir, { recursive: true });
         const pidFile = path.join(tmpDir, "leaked-pid.txt");
@@ -2263,7 +2263,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     "spawns OpenCode server in durable cwd (not transient worktree) and evicts idle persistent-DB lease via coordinator.runGcOutcome(maxIdleMs)",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-gc-cwd-", async (tmpDir) => {
+      await withPackageTempDir("oc-gc-cwd-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         const repoDir = path.join(tmpDir, "repo");
         const stateDir = path.join(tmpDir, "star-state");
@@ -2444,7 +2444,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     "protects workspace during OpenCode delayed /prompt ACK, 503 ambiguity, and persistent SSE disconnect while settling explicit 400 as failed",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-06-dispatch-uncertain-", async (tmpDir) => {
+      await withPackageTempDir("oc-dispatch-uncertain-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         const repoDir = path.join(tmpDir, "repo");
         const stateDir = path.join(tmpDir, "star-state");
@@ -2461,7 +2461,11 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         execFileSync("git", ["config", "user.name", "Star Test"], {
           cwd: repoDir,
         });
-        writeFileSync(path.join(repoDir, "README.md"), "# oc 06\n", "utf8");
+        writeFileSync(
+          path.join(repoDir, "README.md"),
+          "# oc dispatch\n",
+          "utf8",
+        );
         execFileSync("git", ["add", "README.md"], { cwd: repoDir });
         execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 
@@ -2532,7 +2536,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === "POST" && u.pathname === "/api/session") {
     const body = await readJson(req);
-    const sid = "ses_oc06_" + (++sesSeq);
+    const sid = "ses_oc_uc_" + (++sesSeq);
     const dir = body.location?.directory || ${JSON.stringify(repoDir)};
     sessions.set(sid, { id: sid, dir, model: body.model, outcome: null, messages: [] });
     res.setHeader("content-type", "application/json");
@@ -2729,7 +2733,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         const storage = new StarStorage({
           dbPath: path.join(stateDir, "star.sqlite"),
           stateDir,
-          nodeId: "node-oc-06",
+          nodeId: "node-oc-dispatch",
         });
         const coordinator = new DaemonCoordinator({
           storage,
@@ -3118,7 +3122,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     "serializes delayed session interrupt cascade against follow-up turn start and aborts stale cascade steps once turn settles",
     { timeout: 30_000 },
     async () => {
-      await withPackageTempDir("oc-s1-cascade-race-", async (tmpDir) => {
+      await withPackageTempDir("oc-cascade-race-", async (tmpDir) => {
         const binDir = path.join(tmpDir, "bin");
         const workDir = path.join(tmpDir, "repo");
         mkdirSync(binDir, { recursive: true });
@@ -3437,7 +3441,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         });
         writeFileSync(
           path.join(repoDir, "README.md"),
-          "# oc cross 06 07\n",
+          "# oc cross-session\n",
           "utf8",
         );
         execFileSync("git", ["add", "README.md"], { cwd: repoDir });

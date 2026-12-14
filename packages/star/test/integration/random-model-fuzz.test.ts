@@ -78,7 +78,7 @@ const seedsToRun =
     ? [configuredSeed]
     : ["star-s1-seed-20261213", "seed-3"];
 
-void describe("S1 seeded concurrent reference-model differential fuzzing", () => {
+void describe("Seeded concurrent reference-model differential fuzzing", () => {
   for (const seed of seedsToRun) {
     void it(
       `preserves session lifecycle, concurrency, idempotency, cold-resume, and worktree invariants under randomized out-of-order execution (seed=${seed})`,
@@ -91,7 +91,7 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
         const pickOne = <T>(items: readonly T[]): T =>
           items[pickInt(items.length)]!;
 
-        const rootDir = mkdtempSync(path.join(tmpdir(), "star-s1-fuzz-"));
+        const rootDir = mkdtempSync(path.join(tmpdir(), "star-fuzz-"));
         const repoDir = path.join(rootDir, "repo");
         const stateDir = path.join(rootDir, "state");
         const binDir = path.join(rootDir, "bin");
@@ -947,7 +947,7 @@ void describe("S1 seeded concurrent reference-model differential fuzzing", () =>
           verifyAllInvariants(999);
         } catch (error) {
           t.diagnostic(
-            `S1 fuzz failure with STAR_TEST_SEED=${seed}\nTrace:\n${JSON.stringify(trace, null, 2)}`,
+            `Seeded fuzz failure with STAR_TEST_SEED=${seed}\nTrace:\n${JSON.stringify(trace, null, 2)}`,
           );
           throw error;
         } finally {

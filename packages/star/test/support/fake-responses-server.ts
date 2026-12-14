@@ -180,7 +180,7 @@ function formatWhamWindow(win: FakeRateLimitWindowInput | null | undefined) {
 
 /**
  * Starts a deterministic local `127.0.0.1` HTTP server implementing OpenAI Responses SSE
- * (`/v1/responses`) and optional local ChatGPT `/backend-api/wham/usage` for S2 Codex tests.
+ * (`/v1/responses`) and optional local ChatGPT `/backend-api/wham/usage` for Codex harness tests.
  */
 export async function startFakeResponsesServer(options?: {
   readonly handler?: (

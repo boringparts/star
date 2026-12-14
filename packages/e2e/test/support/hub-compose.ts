@@ -5,9 +5,9 @@ import { existsSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 
-export type S4HubMode = "e2e" | "live";
+export type HubRunMode = "e2e" | "live";
 
-export type S4ContainerRuntimeEvidence = {
+export type ContainerRuntimeEvidence = {
   readonly containerId: string;
   readonly idOutput: string;
   readonly pid1CommandLine: string;
@@ -17,7 +17,7 @@ export type S4ContainerRuntimeEvidence = {
   readonly healthStatus: string;
 };
 
-export type StartedS4HubCompose = {
+export type RunningHub = {
   readonly projectName: string;
   readonly imageTag: string;
   readonly hubImageId: string;
@@ -27,7 +27,7 @@ export type StartedS4HubCompose = {
   readonly ingestToken: string;
   readonly readToken: string;
   readonly getContainerId: () => string;
-  readonly inspectRuntimeEvidence: () => Promise<S4ContainerRuntimeEvidence>;
+  readonly inspectRuntimeEvidence: () => Promise<ContainerRuntimeEvidence>;
   readonly stopGracefully: (timeoutSeconds?: number) => Promise<{
     readonly status: string;
     readonly exitCode: number;
@@ -215,15 +215,15 @@ function parseComposePsJson(rawOutput: string): ComposePsEntry[] {
  * named `/data` volume, and distinct ingest/read tokens.
  */
 export async function startIsolatedHubCompose(options: {
-  readonly mode: S4HubMode;
+  readonly mode: HubRunMode;
   readonly readyTimeoutMs?: number;
   readonly buildTimeoutMs?: number;
-}): Promise<StartedS4HubCompose> {
+}): Promise<RunningHub> {
   const suffix = `${String(process.pid)}-${randomBytes(3).toString("hex")}`;
-  const projectName = `star-s4-${options.mode}-${suffix}`;
+  const projectName = `star-hub-${options.mode}-${suffix}`;
   const imageTag = `star-hub:${projectName}`;
-  const ingestToken = `s4-ingest-${randomBytes(18).toString("hex")}`;
-  const readToken = `s4-read-${randomBytes(18).toString("hex")}`;
+  const ingestToken = `hub-ingest-${randomBytes(18).toString("hex")}`;
+  const readToken = `hub-read-${randomBytes(18).toString("hex")}`;
   const secrets = [ingestToken, readToken];
   const bindHost = await resolveComposeBindHost();
   const buildTimeoutMs = options.buildTimeoutMs ?? 300_000;
