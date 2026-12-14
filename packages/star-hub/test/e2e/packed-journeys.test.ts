@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -24,16 +26,67 @@ const packageRoot = path.resolve(
   "..",
 );
 
+const expectedPackageName = "@boringparts/star-hub";
+const expectedRepository = {
+  type: "git",
+  url: "git+https://github.com/boringparts/star.git",
+  directory: "packages/star-hub",
+};
+
 function runExec(
   command: string,
   args: readonly string[],
   cwd: string,
+  env?: Readonly<Record<string, string | undefined>>,
 ): string {
   return execFileSync(command, [...args], {
     cwd,
+    ...(env !== undefined ? { env } : {}),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
+}
+
+function collectFilesRecursive(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectFilesRecursive(fullPath));
+    } else {
+      results.push(fullPath);
+    }
+  }
+  return results.toSorted();
+}
+
+function snapshotTree(rootDir: string): ReadonlyMap<string, string> {
+  const snapshot = new Map<string, string>();
+  for (const filePath of collectFilesRecursive(rootDir)) {
+    snapshot.set(
+      path.relative(rootDir, filePath),
+      readFileSync(filePath, "utf8"),
+    );
+  }
+  return snapshot;
+}
+
+function seedConsumerAgentConfigs(
+  homeDir: string,
+): ReadonlyMap<string, string> {
+  const files: readonly [string, string][] = [
+    [".codex/config.toml", 'model = "gpt-5-codex"\n'],
+    [".claude/settings.json", '{"theme":"dark"}\n'],
+    [".gemini/settings.json", '{"selectedAuthType":"oauth"}\n'],
+    [".agents/skills/sentinel/SKILL.md", "# Sentinel Skill\n"],
+    [".config/opencode/opencode.json", '{"provider":{}}\n'],
+  ];
+  for (const [relPath, content] of files) {
+    const absPath = path.join(homeDir, relPath);
+    mkdirSync(path.dirname(absPath), { recursive: true });
+    writeFileSync(absPath, content, "utf8");
+  }
+  return snapshotTree(homeDir);
 }
 
 function packToDir(pkgDir: string, packDir: string): string {
@@ -48,7 +101,7 @@ function packToDir(pkgDir: string, packDir: string): string {
 }
 
 void test(
-  "installs single packed star-hub tarball in an empty consumer directory under Node 24.0.0 and runs Hub query and export journeys",
+  "installs single packed @boringparts/star-hub tarball in an empty consumer directory under Node 24.0.0 and runs Hub query and export journeys",
   { timeout: 180_000 },
   async () => {
     assert.equal(process.versions.node, "24.0.0");
@@ -56,9 +109,13 @@ void test(
     const sourceManifest = JSON.parse(
       readFileSync(path.join(packageRoot, "package.json"), "utf8"),
     ) as {
+      readonly name?: string;
+      readonly private?: boolean;
       readonly bin: Readonly<Record<string, string>>;
       readonly version?: string;
     };
+    assert.equal(sourceManifest.name, expectedPackageName);
+    assert.equal(sourceManifest.private, undefined);
     const identity = cliCommandIdentity(sourceManifest);
 
     const tempRoot = mkdtempSync(path.join(tmpdir(), "star-hub-dist-test-"));
@@ -66,11 +123,21 @@ void test(
       const packDir = path.join(tempRoot, "packed");
       const unpackDir = path.join(tempRoot, "unpacked");
       const consumerDir = path.join(tempRoot, "consumer");
+      const consumerHome = path.join(tempRoot, "consumer-home");
+      const npmCacheDir = path.join(tempRoot, "npm-cache");
       mkdirSync(packDir, { recursive: true });
       mkdirSync(unpackDir, { recursive: true });
       mkdirSync(consumerDir, { recursive: true });
+      mkdirSync(consumerHome, { recursive: true });
+      mkdirSync(npmCacheDir, { recursive: true });
+
+      const initialHomeSnapshot = seedConsumerAgentConfigs(consumerHome);
 
       const tarballPath = packToDir(packageRoot, packDir);
+      assert.match(
+        path.basename(tarballPath),
+        /^boringparts-star-hub-.*\.tgz$/u,
+      );
 
       const entries = runExec("tar", ["-tzf", tarballPath], tempRoot)
         .split(/\r?\n/u)
@@ -96,25 +163,86 @@ void test(
           false,
           `Unexpected node_modules entry in tarball: ${entry}`,
         );
+        assert.equal(
+          entry.endsWith(".d.ts") || entry.endsWith(".d.ts.map"),
+          false,
+          `Pure CLI tarball must not ship declaration files: ${entry}`,
+        );
       }
 
       runExec("tar", ["-xzf", tarballPath, "-C", unpackDir], tempRoot);
       const packedManifest = JSON.parse(
         readFileSync(path.join(unpackDir, "package/package.json"), "utf8"),
       ) as {
+        readonly name?: string;
+        readonly version?: string;
+        readonly private?: boolean;
+        readonly license?: string;
+        readonly repository?: unknown;
+        readonly publishConfig?: unknown;
+        readonly exports?: unknown;
+        readonly types?: unknown;
         readonly bin?: Readonly<Record<string, string>>;
         readonly engines?: { readonly node?: string };
         readonly dependencies?: Readonly<Record<string, string>>;
+        readonly optionalDependencies?: Readonly<Record<string, string>>;
+        readonly peerDependencies?: Readonly<Record<string, string>>;
       };
+      assert.equal(packedManifest.name, expectedPackageName);
+      assert.equal(packedManifest.version, identity.version);
+      assert.equal(packedManifest.private, undefined);
+      assert.equal(packedManifest.license, "MIT");
+      assert.deepStrictEqual(packedManifest.repository, expectedRepository);
+      assert.deepStrictEqual(packedManifest.publishConfig, {
+        access: "public",
+      });
+      assert.equal(packedManifest.exports, undefined);
+      assert.equal(packedManifest.types, undefined);
       assert.deepStrictEqual(packedManifest.bin, {
         [identity.commandName]: "./dist/cli.js",
       });
       assert.deepStrictEqual(packedManifest.engines, { node: ">=24.0.0" });
-      for (const depName of Object.keys(packedManifest.dependencies ?? {})) {
+      for (const field of [
+        "dependencies",
+        "optionalDependencies",
+        "peerDependencies",
+      ] as const) {
+        for (const [depName, specifier] of Object.entries(
+          packedManifest[field] ?? {},
+        )) {
+          assert.equal(
+            depName.startsWith("@star/"),
+            false,
+            `Packed ${field} must not contain internal workspace package ${depName}`,
+          );
+          assert.equal(
+            depName === "star" || depName === "@boringparts/star",
+            false,
+            `Packed ${field} must not depend on node package ${depName}`,
+          );
+          assert.equal(
+            specifier.startsWith("workspace:"),
+            false,
+            `Packed ${field}.${depName} must not use workspace protocol`,
+          );
+        }
+      }
+
+      // Ensure shipped JavaScript contains no internal @star/* module specifiers.
+      for (const distFile of collectFilesRecursive(
+        path.join(unpackDir, "package/dist"),
+      )) {
+        if (!distFile.endsWith(".js")) {
+          continue;
+        }
+        const jsWithoutBlockComments = readFileSync(distFile, "utf8").replace(
+          /\/\*[\s\S]*?\*\//gu,
+          "",
+        );
         assert.equal(
-          depName.startsWith("@star/"),
+          /@star\/(?:api|protocol|star)/u.test(jsWithoutBlockComments),
           false,
-          `Packed runtime dependencies must not contain workspace package ${depName}`,
+          `Unexpected internal @star/* reference in ${distFile}`,
         );
       }
 
@@ -148,6 +276,46 @@ void test(
           tarballPath,
         ],
         consumerDir,
+        {
+          ...process.env,
+          HOME: consumerHome,
+          npm_config_cache: npmCacheDir,
+        },
+      );
+
+      assert.equal(
+        existsSync(path.join(consumerDir, "node_modules/@star")),
+        false,
+        "Standalone @boringparts/star-hub install must not create node_modules/@star",
+      );
+      assert.equal(
+        existsSync(path.join(consumerDir, "node_modules/star")),
+        false,
+        "Standalone @boringparts/star-hub install must not install star",
+      );
+      const installedBoringparts = readdirSync(
+        path.join(consumerDir, "node_modules/@boringparts"),
+      );
+      assert.ok(
+        installedBoringparts.includes("star-hub"),
+        `Expected star-hub in node_modules/@boringparts, got ${installedBoringparts.join(", ")}`,
+      );
+      assert.equal(
+        installedBoringparts.includes("star"),
+        false,
+        "Standalone @boringparts/star-hub install must not install @boringparts/star",
+      );
+      assert.equal(
+        lstatSync(
+          path.join(consumerDir, "node_modules/@boringparts/star-hub"),
+        ).isSymbolicLink(),
+        false,
+        "@boringparts/star-hub must be installed from tarball rather than symlinked",
+      );
+      assert.deepStrictEqual(
+        snapshotTree(consumerHome),
+        initialHomeSnapshot,
+        "Installing @boringparts/star-hub must not modify caller Agent configuration",
       );
 
       const packedBin = path.join(
@@ -168,7 +336,96 @@ void test(
         );
       }
 
-      const passed = await runJourneys({ mode: "packed", packedBin });
+      // Isolated runtime environment without star daemon, node config, or harnesses.
+      const isolatedEnv: Record<string, string> = {
+        PATH: `${path.dirname(process.execPath)}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+        HOME: consumerHome,
+        XDG_CONFIG_HOME: path.join(consumerHome, ".config"),
+        XDG_DATA_HOME: path.join(consumerHome, ".local", "share"),
+      };
+
+      const versionRes = spawnSync(packedBin, ["--version"], {
+        cwd: consumerDir,
+        encoding: "utf8",
+        env: isolatedEnv,
+      });
+      assert.equal(versionRes.status, 0, versionRes.stderr);
+      assert.equal(
+        versionRes.stdout,
+        `${identity.commandName} ${identity.version}\n`,
+      );
+      assert.equal(versionRes.stderr, "");
+
+      const helpRes = spawnSync(packedBin, ["--help"], {
+        cwd: consumerDir,
+        encoding: "utf8",
+        env: isolatedEnv,
+      });
+      assert.equal(helpRes.status, 0, helpRes.stderr);
+      assert.equal(helpRes.stderr, "");
+      for (const cmd of [
+        "nodes",
+        "node",
+        "models",
+        "sessions",
+        "session",
+        "turn",
+        "entry",
+        "attachment",
+        "diagnostics",
+        "export",
+      ]) {
+        assert.ok(
+          helpRes.stdout.includes(cmd),
+          `Missing ${cmd} in packed --help`,
+        );
+      }
+
+      const schemaRes = spawnSync(packedBin, ["--schema"], {
+        cwd: consumerDir,
+        encoding: "utf8",
+        env: isolatedEnv,
+      });
+      assert.equal(schemaRes.status, 0, schemaRes.stderr);
+      assert.equal(schemaRes.stderr, "");
+      const schemaDoc: unknown = JSON.parse(schemaRes.stdout);
+      if (
+        typeof schemaDoc !== "object" ||
+        schemaDoc === null ||
+        Array.isArray(schemaDoc) ||
+        !("schemaVersion" in schemaDoc) ||
+        !("kind" in schemaDoc) ||
+        !("children" in schemaDoc)
+      ) {
+        assert.fail("Expected JSON object from --schema");
+      }
+      assert.equal(schemaDoc.schemaVersion, "6");
+      assert.equal(schemaDoc.kind, "directory");
+      assert.ok(Array.isArray(schemaDoc.children));
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "sessions",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "export",
+        ),
+      );
+
+      const passed = await runJourneys({
+        mode: "packed",
+        packedBin,
+        baseEnv: isolatedEnv,
+      });
       assert.deepStrictEqual(passed, ["packed:hub-queries-and-export:passed"]);
 
       // Artifact-level STAR_MANAGED=1 guard on packed `star-hub`: zero network hits, zero file writes.
@@ -197,7 +454,7 @@ void test(
             cwd: consumerDir,
             encoding: "utf8",
             env: {
-              ...process.env,
+              ...isolatedEnv,
               STAR_MANAGED: "1",
               STAR_HUB_URL: trapUrl,
               STAR_HUB_READ_TOKEN: "tok_packed_managed",
@@ -221,6 +478,12 @@ void test(
       } finally {
         await new Promise<void>((resolve) => trapServer.close(() => resolve()));
       }
+
+      assert.deepStrictEqual(
+        snapshotTree(consumerHome),
+        initialHomeSnapshot,
+        "Running packed @boringparts/star-hub must not modify caller Agent configuration or create ~/.star",
+      );
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

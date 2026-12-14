@@ -71,6 +71,7 @@ async function runCommand(options: {
   readonly packedBin: string | undefined;
   readonly command: CliJourneyCommand;
   readonly cwd: string;
+  readonly baseEnv?: Readonly<Record<string, string | undefined>> | undefined;
 }): Promise<CliJourneyResult> {
   const target = invocation(options.mode, options.packedBin);
   return await new Promise((resolve, reject) => {
@@ -79,7 +80,7 @@ async function runCommand(options: {
       [...target.prefix, ...options.command.args],
       {
         cwd: options.cwd,
-        env: { ...process.env, ...options.command.env },
+        env: { ...(options.baseEnv ?? process.env), ...options.command.env },
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -109,6 +110,7 @@ async function runCommand(options: {
 export async function runJourneys(options: {
   readonly mode: CliJourneyMode;
   readonly packedBin?: string;
+  readonly baseEnv?: Readonly<Record<string, string | undefined>>;
 }): Promise<readonly string[]> {
   const passed: string[] = [];
   for (const journey of await discoverJourneys()) {
@@ -127,6 +129,7 @@ export async function runJourneys(options: {
             packedBin: options.packedBin,
             command,
             cwd: workDir,
+            baseEnv: options.baseEnv,
           }),
         );
       }

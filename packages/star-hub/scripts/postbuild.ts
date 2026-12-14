@@ -1,3 +1,4 @@
+import { readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -13,3 +14,17 @@ vendorProtocolIntoDist({
   resolveDistFilePath: (relPath) =>
     fileURLToPath(import.meta.resolve(`@star/protocol/dist/${relPath}`)),
 });
+
+// Pure CLI package has no library exports; strip vendored protocol declarations so no .d.ts files ship.
+const vendoredProtocolDir = path.join(pkgDir, "dist", "_protocol");
+for (const entry of readdirSync(vendoredProtocolDir, {
+  recursive: true,
+  withFileTypes: true,
+})) {
+  if (
+    entry.isFile() &&
+    (entry.name.endsWith(".d.ts") || entry.name.endsWith(".d.ts.map"))
+  ) {
+    rmSync(path.join(entry.parentPath, entry.name), { force: true });
+  }
+}

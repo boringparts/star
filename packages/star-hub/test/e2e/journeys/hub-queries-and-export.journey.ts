@@ -55,6 +55,51 @@ function parseEnvelopeData<T>(stdout: string): T {
   return parsed.data;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function assertForbiddenTokenFailure(options: {
+  readonly result: {
+    readonly exitCode: number;
+    readonly stdout: string;
+    readonly stderr: string;
+  };
+  readonly ingestToken: string;
+  readonly readToken: string;
+}): void {
+  assert.equal(options.result.exitCode, 1);
+  assert.equal(options.result.stdout, "");
+  assert.equal(
+    options.result.stderr.includes(options.ingestToken),
+    false,
+    "HTTP 403 diagnostic must not leak ingest token plaintext",
+  );
+  assert.equal(
+    options.result.stderr.includes(options.readToken),
+    false,
+    "HTTP 403 diagnostic must not leak read token plaintext",
+  );
+  const parsed: unknown = JSON.parse(options.result.stderr);
+  if (!isRecord(parsed)) {
+    assert.fail("Expected JSON failure object");
+  }
+  assert.equal(parsed.schemaVersion, "3");
+  assert.equal(parsed.kind, "failure");
+  assert.equal(parsed.variant, "requestFailed");
+  const data = parsed.data;
+  if (!isRecord(data)) {
+    assert.fail("Expected failure data object");
+  }
+  assert.equal(data.code, "FORBIDDEN");
+  assert.equal(data.statusCode, 403);
+  if (typeof data.message !== "string") {
+    assert.fail("Expected failure message string");
+  }
+  assert.match(data.message, /403/u);
+  assert.match(data.message, /read-only/iu);
+}
+
 const journey: CliJourney = {
   name: "hub-queries-and-export",
   modes: ["source", "packed"],
@@ -208,6 +253,14 @@ const journey: CliJourney = {
         ],
         env: envHubA,
       },
+      {
+        name: "13: ingest token via STAR_HUB_READ_TOKEN rejected with 403",
+        args: ["sessions", "--hub-url", state.hubA.baseUrl],
+        env: {
+          STAR_HUB_URL: "",
+          STAR_HUB_READ_TOKEN: state.hubA.ingestToken,
+        },
+      },
     ];
   },
 
@@ -232,9 +285,12 @@ const journey: CliJourney = {
       ["node-hub-b"],
     );
 
-    // 2: ingest token rejected with 403.
-    assert.equal(results[2]?.exitCode, 1);
-    assert.match(results[2]?.stderr ?? "", /403/u);
+    // 2: ingest token rejected with 403 without leaking token plaintext.
+    assertForbiddenTokenFailure({
+      result: results[2]!,
+      ingestToken: state.hubA.ingestToken,
+      readToken: state.hubA.readToken,
+    });
 
     // 3: nodes query on Hub A (account quota isolated, single-provider quota isolated).
     assert.equal(results[3]?.exitCode, 0);
@@ -316,6 +372,13 @@ const journey: CliJourney = {
       readFileSync(path.join(state.exportStrictDir, "unrelated.txt"), "utf8"),
       "keep-hub-unrelated",
     );
+
+    // 13: ingest token passed via STAR_HUB_READ_TOKEN rejected with 403 and redacted.
+    assertForbiddenTokenFailure({
+      result: results[13]!,
+      ingestToken: state.hubA.ingestToken,
+      readToken: state.hubA.readToken,
+    });
 
     // STOP BOTH HUBS completely before moving and verifying exported directories offline!
     await state.hubA.stop();

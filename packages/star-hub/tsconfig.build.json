@@ -2,7 +2,7 @@
   "extends": "./tsconfig.node.json",
   "compilerOptions": {
     "customConditions": [],
-    "declaration": true,
+    "declaration": false,
     "declarationMap": false,
     "outDir": "dist",
     "rootDir": "src",

@@ -1,7 +1,12 @@
 {
-  "name": "@star/star-hub",
+  "name": "@boringparts/star-hub",
   "version": "0.0.0",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/boringparts/star.git",
+    "directory": "packages/star-hub"
+  },
   "bin": {
     "star-hub": "./dist/cli.js"
   },
@@ -9,6 +14,9 @@
     "dist"
   ],
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json --pretty false",
     "format:check": "oxfmt --list-different .",
