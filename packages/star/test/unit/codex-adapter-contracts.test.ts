@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
@@ -1088,4 +1095,732 @@ rl.on("line", (line) => {
       }
     });
   });
+
+  void it(
+    "protects workspace during codex dispatch_ack_timeout, keeps ownership before write, blocks send/close/gc, settles once on late result, and blocks lost while pgid tool writes",
+    { timeout: 30_000 },
+    async () => {
+      await withPackageTempDir("codex-dispatch-uncertain-", async (dir) => {
+        const binDir = path.join(dir, "bin");
+        const homeDir = path.join(dir, "home");
+        const codexHome = path.join(dir, "codex-home");
+        const stateDir = path.join(dir, "state");
+        const worktreesDir = path.join(dir, "worktrees");
+        const repoDir = path.join(dir, "repo");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        mkdirSync(codexHome, { recursive: true });
+        mkdirSync(stateDir, { recursive: true });
+        mkdirSync(worktreesDir, { recursive: true });
+        mkdirSync(repoDir, { recursive: true });
+
+        execFileSync("git", ["init", "-q"], { cwd: repoDir });
+        execFileSync("git", ["config", "user.email", "t@star.local"], {
+          cwd: repoDir,
+        });
+        execFileSync("git", ["config", "user.name", "Star Test"], {
+          cwd: repoDir,
+        });
+        writeFileSync(path.join(repoDir, "README.md"), "# codex 06\n", "utf8");
+        execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+        execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+        const turnStartLogPath = path.join(dir, "turn-start-count.log");
+        const releaseGatePath = path.join(dir, "release-late-ack.gate");
+        const grandchildPidPath = path.join(dir, "grandchild-tool.pid");
+        const grandchildGatePath = path.join(dir, "grandchild-tool.gate");
+
+        writeMockCodexBinary(
+          binDir,
+          `
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { createInterface } from "node:readline";
+
+const turnStartLogPath = ${JSON.stringify(turnStartLogPath)};
+const releaseGatePath = ${JSON.stringify(releaseGatePath)};
+const grandchildPidPath = ${JSON.stringify(grandchildPidPath)};
+const grandchildGatePath = ${JSON.stringify(grandchildGatePath)};
+
+let threadSeq = 0;
+let turnSeq = 0;
+
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function rpcError(id, code, message) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome: process.env.CODEX_HOME });
+    return;
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "account/read") {
+    reply(msg.id, { account: null, requiresOpenaiAuth: false });
+    return;
+  }
+  if (msg.method === "config/read") {
+    reply(msg.id, { config: { model_provider: "mock" }, origins: {} });
+    return;
+  }
+  if (msg.method === "model/list") {
+    reply(msg.id, {
+      data: [{
+        id: "m1",
+        model: "mock-model",
+        displayName: "Mock Model",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+        defaultReasoningEffort: "low",
+      }],
+      nextCursor: null,
+    });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    threadSeq += 1;
+    const tid = "thr_06_" + String(process.pid) + "_" + String(threadSeq);
+    reply(msg.id, {
+      thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: "low",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const tid = msg.params.threadId;
+    const cwd = msg.params.cwd;
+    const prompt = msg.params.input?.[0]?.text ?? "";
+    appendFileSync(turnStartLogPath, prompt + "\\n", "utf8");
+
+    if (prompt === "explicit-reject") {
+      rpcError(msg.id, -32602, "Explicit invalid turn/start rejection");
+      return;
+    }
+
+    turnSeq += 1;
+    const turnId = "trn_06_" + String(process.pid) + "_" + String(turnSeq);
+
+    if (prompt === "crash-with-live-tool") {
+      const toolTarget = path.join(cwd, "tool-bg-output.txt");
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          "const fs = require('fs'); let i = 0; const iv = setInterval(() => { i += 1; fs.appendFileSync(process.argv[1], 'tick:' + i + ';'); if (fs.existsSync(process.argv[2])) { clearInterval(iv); process.exit(0); } }, 25);",
+          toolTarget,
+          grandchildGatePath,
+        ],
+        { stdio: "ignore" },
+      );
+      writeFileSync(grandchildPidPath, String(child.pid), "utf8");
+      setTimeout(() => process.exit(1), 80);
+      return;
+    }
+
+    // Delayed ACK scenario: omit turn/start reply until gate file exists, continuously write workspace file.
+    const progressFile = path.join(cwd, "codex-progress.txt");
+    let count = 0;
+    const writer = setInterval(() => {
+      count += 1;
+      appendFileSync(progressFile, "write-" + String(count) + "\\n", "utf8");
+      if (existsSync(releaseGatePath)) {
+        clearInterval(writer);
+        reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+        notify("turn/started", {
+          threadId: tid,
+          turn: { id: turnId, items: [], status: "inProgress" },
+        });
+        notify("model/rerouted", {
+          threadId: tid,
+          turnId,
+          fromModel: "mock-model",
+          toModel: "mock-model-v2",
+          reason: "highRiskCyberActivity",
+        });
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "msg_late", type: "agentMessage", text: "Late ACK settled cleanly", phase: "final_answer" },
+        });
+        notify("turn/completed", {
+          threadId: tid,
+          turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+        });
+      }
+    }, 30);
+    return;
+  }
+});
+`,
+        );
+
+        const env = sanitizeIsolatedBaseEnv(process.env, {
+          HOME: homeDir,
+          MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+          STAR_STATE_DIR: stateDir,
+          STAR_WORKTREES_DIR: worktreesDir,
+          PATH: buildIsolatedPathWithoutHarnesses(
+            `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+            new Set(["agy", "mcode", "opencode"]),
+            dir,
+          ),
+          CODEX_HOME: codexHome,
+        });
+
+        const storage = new StarStorage({
+          dbPath: path.join(stateDir, "star.sqlite"),
+          stateDir,
+          nodeId: "node-codex-06",
+        });
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv: env,
+          dbInitMs: 1,
+          dispatchAckTimeoutMs: 250,
+        });
+
+        try {
+          // 1. Explicit pre-execution rejection settles normally as `failed` (NOT unknown).
+          const rejected = await coordinator.invoke({
+            harness: "codex",
+            model: "mock-model",
+            effort: "high",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "explicit-reject",
+          });
+          assert.equal(rejected.ok, true);
+          if (!rejected.ok) return;
+          const waitRejected = await coordinator.waitForTurns({
+            targets: [rejected.body.turn.turnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitRejected.ok, true);
+          if (!waitRejected.ok) return;
+          assert.equal(waitRejected.body.satisfied, true);
+          assert.equal(waitRejected.body.turns[0]?.status, "failed");
+          assert.deepStrictEqual(waitRejected.body.unknownTurnIds, []);
+
+          // 2. Delayed turn/start ACK in isolated worktree: becomes `unknown`, blocks send/close/gc while writing file, then settles ONCE on late result!
+          const delayedInv = await coordinator.invoke({
+            harness: "codex",
+            model: "mock-model",
+            effort: "high",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "delay-ack-and-write",
+          });
+          assert.equal(delayedInv.ok, true);
+          if (!delayedInv.ok) return;
+          const delayedSessionId = delayedInv.body.session.sessionId;
+          const delayedTurnId = delayedInv.body.turn.turnId;
+          const wtPath = delayedInv.body.session.workspace.worktreePath!;
+
+          // Wait should return IMMEDIATELY with satisfied=false, unknownTurnIds=[delayedTurnId]!
+          const waitUnknown = await coordinator.waitForTurns({
+            targets: [delayedTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitUnknown.ok, true);
+          if (!waitUnknown.ok) return;
+          assert.equal(waitUnknown.body.satisfied, false);
+          assert.deepStrictEqual(waitUnknown.body.unknownTurnIds, [
+            delayedTurnId,
+          ]);
+          assert.equal(waitUnknown.body.turns[0]?.status, "unknown");
+          assert.ok(
+            waitUnknown.body.unknownReasons?.[delayedTurnId] !== undefined,
+          );
+
+          // Ownership evidence (workerPid, workerPgid, workerStartTicks, nativeSessionId) & dispatchState='uncertain' must be persisted!
+          const ownership = storage.getTurnOwnership(delayedTurnId);
+          assert.ok(
+            ownership?.workerPid !== undefined && ownership.workerPid > 0,
+          );
+          if (process.platform !== "win32") {
+            assert.ok(
+              ownership?.workerPgid !== undefined && ownership.workerPgid > 0,
+            );
+          }
+          if (process.platform === "linux") {
+            assert.ok(ownership?.workerStartTicks !== undefined);
+          }
+          assert.ok(ownership?.nativeSessionId !== undefined);
+          assert.equal(ownership?.dispatchState, "uncertain");
+          assert.equal(ownership?.unknownReason, "dispatch_ack_timeout");
+
+          // Verify workspace file is actually still changing while status is unknown!
+          const progressPath = path.join(wtPath, "codex-progress.txt");
+          while (!existsSync(progressPath)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const snap1 = readFileSync(progressPath, "utf8");
+          let snap2 = snap1;
+          const writeDeadline = Date.now() + 1000;
+          while (snap2 === snap1 && Date.now() < writeDeadline) {
+            await new Promise((r) => setTimeout(r, 25));
+            snap2 = readFileSync(progressPath, "utf8");
+          }
+          assert.notEqual(
+            snap2,
+            snap1,
+            "Workspace file must still be actively updated while protected as unknown",
+          );
+
+          // Follow-up send, normal close, and gc MUST ALL block/retain while unknown!
+          const sendBlocked = await coordinator.sendTurn(delayedSessionId, {
+            prompt: "concurrent-turn-must-block",
+          });
+          assert.equal(sendBlocked.ok, false);
+          if (!sendBlocked.ok) {
+            assert.equal(sendBlocked.error.status, 409);
+          }
+
+          const closeBlocked = await coordinator.closeSession(delayedSessionId);
+          assert.equal(closeBlocked.ok, false);
+          if (!closeBlocked.ok) {
+            assert.equal(closeBlocked.error.status, 409);
+          }
+
+          const gcRetained = await coordinator.runGc();
+          assert.equal(gcRetained.removedWorktreePaths.includes(wtPath), false);
+          assert.equal(existsSync(wtPath), true);
+
+          // Release delayed turn/start ACK + completion -> settles ONCE cleanly!
+          writeFileSync(releaseGatePath, "release\n", "utf8");
+          const lateDeadline = Date.now() + 3000;
+          while (Date.now() < lateDeadline) {
+            const detail = await coordinator.getTurnStatusLive(delayedTurnId);
+            if (detail?.turn.status === "completed") {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const waitSettled = await coordinator.waitForTurns({
+            targets: [delayedTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitSettled.ok, true);
+          if (!waitSettled.ok) return;
+          assert.equal(waitSettled.body.satisfied, true);
+          assert.deepStrictEqual(waitSettled.body.unknownTurnIds, []);
+          const finalTurn = waitSettled.body.turns[0]!;
+          assert.equal(finalTurn.status, "completed");
+          assert.equal(finalTurn.resultText, "Late ACK settled cleanly");
+          assert.equal(finalTurn.hasTranscriptGap, true);
+          assert.equal(finalTurn.observedTarget?.model, "mock-model-v2");
+          assert.equal(
+            finalTurn.targetDivergence?.reason,
+            "model_and_effort_changed",
+          );
+
+          // Verify single settlement & single dispatch (no auto-retry).
+          const milestones = storage.getMilestones(delayedSessionId, {});
+          const terminalMilestones = milestones.filter(
+            (m) =>
+              m.turnId === delayedTurnId &&
+              m.kind === "turn.status_changed" &&
+              m.turnStatus === "completed",
+          );
+          assert.equal(terminalMilestones.length, 1);
+          assert.equal(terminalMilestones[0]?.completeness, "missing_gap");
+          const sentPrompts = readFileSync(turnStartLogPath, "utf8")
+            .trim()
+            .split("\n");
+          assert.equal(
+            sentPrompts.filter((p) => p === "delay-ack-and-write").length,
+            1,
+            "Must never implicitly retry turn/start",
+          );
+
+          // Clean close now succeeds (worktree retained safely due to dirty file).
+          const closeFinal = await coordinator.closeSession(delayedSessionId, {
+            keepWorktree: true,
+          });
+          assert.equal(closeFinal.ok, true);
+
+          // 3. Worker exits while grandchild tool in -pgid is still alive writing workspace -> stays `unknown` until tool exits!
+          const liveToolInv = await coordinator.invoke({
+            harness: "codex",
+            model: "mock-model",
+            effort: "high",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "crash-with-live-tool",
+          });
+          assert.equal(liveToolInv.ok, true);
+          if (!liveToolInv.ok) return;
+          const liveToolTurnId = liveToolInv.body.turn.turnId;
+
+          const waitWhileToolWrites = await coordinator.waitForTurns({
+            targets: [liveToolTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitWhileToolWrites.ok, true);
+          if (!waitWhileToolWrites.ok) return;
+          assert.equal(waitWhileToolWrites.body.satisfied, false);
+          assert.deepStrictEqual(waitWhileToolWrites.body.unknownTurnIds, [
+            liveToolTurnId,
+          ]);
+
+          // Even after worker leader PID exited, grandchild tool in -pgid is still writing -> status MUST remain unknown!
+          await new Promise((r) => setTimeout(r, 150));
+          const liveStatus =
+            await coordinator.getTurnStatusLive(liveToolTurnId);
+          assert.equal(liveStatus?.turn.status, "unknown");
+          const gcPid = Number(readFileSync(grandchildPidPath, "utf8").trim());
+          assert.doesNotThrow(() => process.kill(gcPid, 0));
+
+          // Release grandchild tool -> exits -> auto-reverifies cleanly to `lost`!
+          writeFileSync(grandchildGatePath, "stop\n", "utf8");
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            try {
+              process.kill(gcPid, 0);
+              await new Promise((r) => setTimeout(r, 25));
+            } catch {
+              break;
+            }
+          }
+          const waitAfterToolExit = await coordinator.waitForTurns({
+            targets: [liveToolTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitAfterToolExit.ok, true);
+          if (!waitAfterToolExit.ok) return;
+          assert.equal(waitAfterToolExit.body.satisfied, true);
+          assert.equal(waitAfterToolExit.body.turns[0]?.status, "lost");
+        } finally {
+          writeFileSync(releaseGatePath, "release\n", "utf8");
+          writeFileSync(grandchildGatePath, "stop\n", "utf8");
+          await coordinator.shutdown();
+        }
+      });
+    },
+  );
+
+  void it(
+    "does not misclassify Codex turns streaming turn/started or item/* before delayed turn/start response as dispatch_ack_timeout",
+    { timeout: 15_000 },
+    async () => {
+      await withPackageTempDir("codex-stream-before-ack-", async (dir) => {
+        const binDir = path.join(dir, "bin");
+        const homeDir = path.join(dir, "home");
+        const codexHome = path.join(dir, "codex-home");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        mkdirSync(codexHome, { recursive: true });
+
+        writeMockCodexBinary(
+          binDir,
+          `
+import { createInterface } from "node:readline";
+let thr = 0;
+let trn = 0;
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    return reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome: process.env.CODEX_HOME });
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/start") {
+    thr += 1;
+    return reply(msg.id, {
+      thread: { id: "thr_sba_" + thr, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: "low",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+  }
+  if (msg.method === "turn/start") {
+    trn += 1;
+    const turnId = "trn_sba_" + trn;
+    const tid = msg.params.threadId;
+    const text = msg.params.input?.[0]?.text ?? "";
+    if (text === "stream-turn-started-before-ack") {
+      notify("turn/started", {
+        threadId: tid,
+        turn: { id: turnId, items: [], status: "inProgress" },
+      });
+      setTimeout(() => {
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "msg_1", type: "agentMessage", text: "Streamed via turn/started", phase: "final_answer" },
+        });
+        notify("turn/completed", {
+          threadId: tid,
+          turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+        });
+        reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+      }, 320);
+      return;
+    }
+    if (text === "stream-item-delta-before-ack") {
+      notify("item/agentMessage/delta", {
+        threadId: tid,
+        turnId,
+        itemId: "msg_2",
+        delta: "First delta ",
+      });
+      setTimeout(() => {
+        reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "msg_2", type: "agentMessage", text: "First delta completed", phase: "final_answer" },
+        });
+        notify("turn/completed", {
+          threadId: tid,
+          turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+        });
+      }, 320);
+      return;
+    }
+  }
+});
+`,
+        );
+
+        const pool = new StdioWorkerPool();
+        const adapter = new CodexAdapter({
+          pool,
+          dispatchAckTimeoutMs: 120,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: homeDir,
+            CODEX_HOME: codexHome,
+            PATH: buildIsolatedPathWithoutHarnesses(
+              `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+              new Set(["agy", "mcode", "opencode"]),
+              dir,
+            ),
+          }),
+        });
+
+        try {
+          for (const [idx, prompt] of [
+            "stream-turn-started-before-ack",
+            "stream-item-delta-before-ack",
+          ].entries()) {
+            const events: HarnessStreamEvent[] = [];
+            let dispatchedCount = 0;
+            const out = await adapter.runTurn(
+              {
+                sessionId: `ses_sba_${String(idx)}`,
+                turnId: `trn_sba_${String(idx)}`,
+                target: { harness: "codex", model: "mock-model" },
+                prompt,
+                cwd: dir,
+                tracingEnabled: false,
+              },
+              (e) => events.push(e),
+              undefined,
+              () => {
+                dispatchedCount += 1;
+              },
+            );
+            assert.equal(out.status, "completed");
+            assert.equal(dispatchedCount, 1);
+            assert.equal(
+              events.some((e) => e.kind === "dispatch_uncertain"),
+              false,
+              `Prompt '${prompt}' must NOT emit dispatch_uncertain after streaming started`,
+            );
+            assert.equal(
+              out.hasTranscriptGap,
+              undefined,
+              `Prompt '${prompt}' must NOT mark hasTranscriptGap after healthy streaming`,
+            );
+          }
+        } finally {
+          await adapter.shutdown();
+        }
+      });
+    },
+  );
+
+  void it(
+    "treats stdin.write EPIPE and ultra-fast post-write crash as requestWritten=true and settles Turn 1 as lost with gap, while keeping pre-write exited child as failed",
+    { timeout: 15_000 },
+    async () => {
+      await withPackageTempDir("codex-epipe-lost-", async (dir) => {
+        const binDir = path.join(dir, "bin");
+        const homeDir = path.join(dir, "home");
+        const codexHome = path.join(dir, "codex-home");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        mkdirSync(codexHome, { recursive: true });
+
+        // 1. Direct JsonRpcStdioClient check: pre-write dead child -> requestWritten=false;
+        //    chunked EPIPE during stdin.write -> requestWritten=true!
+        const { JsonRpcStdioClient } =
+          await import("../../src/adapters/jsonrpc-stdio.ts");
+        const fastExitClient = new JsonRpcStdioClient({
+          command: process.execPath,
+          args: [
+            "-e",
+            "const rl = require('readline').createInterface({ input: process.stdin }); rl.on('line', (l) => { const m = JSON.parse(l); if (m.method === 'initialize') { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { ok: true } }) + '\\n'); process.stdin.once('data', () => process.exit(1)); } });",
+          ],
+          cwd: dir,
+          env: { PATH: process.env.PATH ?? "" },
+        });
+        try {
+          await fastExitClient.request("initialize", {});
+          await assert.rejects(
+            () =>
+              fastExitClient.request("turn/start", {
+                largePayload: "x".repeat(512 * 1024),
+              }),
+            (err: unknown) => {
+              assert.equal(
+                (err as { readonly requestWritten?: unknown }).requestWritten,
+                true,
+              );
+              return true;
+            },
+          );
+          await assert.rejects(
+            () => fastExitClient.request("turn/start", { afterExit: true }),
+            (err: unknown) => {
+              assert.equal(
+                (err as { readonly requestWritten?: unknown }).requestWritten,
+                false,
+              );
+              return true;
+            },
+          );
+        } finally {
+          await fastExitClient.terminate();
+        }
+
+        // 2. CodexAdapter Turn 1 where child exits immediately on first chunk of turn/start -> EPIPE -> MUST settle as lost (not failed)!
+        writeMockCodexBinary(
+          binDir,
+          `
+let buf = "";
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (true) {
+    const idx = buf.indexOf("\\n");
+    if (idx === -1) break;
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome: process.env.CODEX_HOME });
+      continue;
+    }
+    if (msg.method === "thread/start") {
+      reply(msg.id, {
+        thread: { id: "thr_epipe_1", cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+        model: msg.params.model,
+        modelProvider: "mock",
+        reasoningEffort: "low",
+        approvalPolicy: "never",
+        approvalsReviewer: "user",
+        cwd: msg.params.cwd,
+        sandbox: { type: "dangerFullAccess" },
+      });
+      // Immediately exit on first byte of turn/start (before large stdin.write completes -> EPIPE).
+      process.stdin.once("data", () => {
+        process.exit(1);
+      });
+      return;
+    }
+  }
+});
+`,
+        );
+
+        const pool = new StdioWorkerPool();
+        const adapter = new CodexAdapter({
+          pool,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: homeDir,
+            CODEX_HOME: codexHome,
+            PATH: buildIsolatedPathWithoutHarnesses(
+              `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+              new Set(["agy", "mcode", "opencode"]),
+              dir,
+            ),
+          }),
+        });
+
+        try {
+          const out = await adapter.runTurn(
+            {
+              sessionId: "ses_epipe_codex",
+              turnId: "trn_epipe_codex",
+              target: { harness: "codex", model: "mock-model" },
+              prompt: "x".repeat(512 * 1024),
+              cwd: dir,
+              tracingEnabled: false,
+            },
+            () => {},
+          );
+          assert.equal(out.status, "lost");
+          assert.equal(out.hasTranscriptGap, true);
+          assert.equal(out.nativeContextRecoverable, false);
+
+          // 3. Small prompt ultra-fast crash right after stdin.write -> also settles as lost (NOT failed).
+          const outSmall = await adapter.runTurn(
+            {
+              sessionId: "ses_epipe_codex_small",
+              turnId: "trn_epipe_codex_small",
+              target: { harness: "codex", model: "mock-model" },
+              prompt: "fast-crash-small",
+              cwd: dir,
+              tracingEnabled: false,
+            },
+            () => {},
+          );
+          assert.equal(outSmall.status, "lost");
+          assert.equal(outSmall.hasTranscriptGap, true);
+          assert.equal(outSmall.nativeContextRecoverable, false);
+        } finally {
+          await adapter.shutdown();
+        }
+      });
+    },
+  );
 });

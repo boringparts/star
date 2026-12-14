@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -27,7 +28,10 @@ import type {
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { ensureDaemonClient } from "../../src/rpc/ensure-daemon.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
-import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
+import {
+  buildIsolatedPathWithoutHarnesses,
+  sanitizeIsolatedBaseEnv,
+} from "../support/codex-test-env.ts";
 
 const tempDirs: string[] = [];
 
@@ -2061,4 +2065,1283 @@ void describe("acp-adapter contracts", () => {
       await adapterErr.shutdown();
     }
   });
+
+  void it(
+    "protects workspace during ACP session/prompt timeout, corrupt stdout, and live -pgid tool exit",
+    {
+      timeout: 30_000,
+    },
+    async () => {
+      const dir = createTempDir("acp-dispatch-uncertain-");
+      const binDir = path.join(dir, "bin");
+      const stateDir = path.join(dir, "state");
+      const worktreesDir = path.join(dir, "worktrees");
+      const repoDir = path.join(dir, "repo");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      mkdirSync(worktreesDir, { recursive: true });
+      mkdirSync(repoDir, { recursive: true });
+
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "t@star.local"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["config", "user.name", "Star Test"], {
+        cwd: repoDir,
+      });
+      writeFileSync(path.join(repoDir, "README.md"), "# acp 06\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+      const promptLogPath = path.join(dir, "acp-prompt.log");
+      const releaseGatePath = path.join(dir, "release-acp.gate");
+      const corruptStopPath = path.join(dir, "stop-corrupt.gate");
+      const grandchildPidPath = path.join(dir, "acp-gc.pid");
+      const grandchildGatePath = path.join(dir, "acp-gc.gate");
+
+      writeExecutableScript(
+        path.join(binDir, "mcode"),
+        `#!${process.execPath}
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("mcode 0.8.8\\n");
+  process.exit(0);
+}
+
+const promptLogPath = ${JSON.stringify(promptLogPath)};
+const releaseGatePath = ${JSON.stringify(releaseGatePath)};
+const corruptStopPath = ${JSON.stringify(corruptStopPath)};
+const grandchildPidPath = ${JSON.stringify(grandchildPidPath)};
+const grandchildGatePath = ${JSON.stringify(grandchildGatePath)};
+
+let seq = 0;
+const cwds = new Map();
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mcode", version: "0.8.8" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    const sid = "mcode_sess_" + String(++seq);
+    cwds.set(sid, msg.params.cwd);
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        configOptions: [{
+          id: "model",
+          category: "model",
+          type: "select",
+          currentValue: "custom_provider:star-local/star-local",
+          options: [{ value: "custom_provider:star-local/star-local", name: "star-local" }],
+        }],
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+    return;
+  }
+  if (msg.method === "session/close") {
+    cwds.delete(msg.params.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const cwd = cwds.get(sid);
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    appendFileSync(promptLogPath, text + "\\n", "utf8");
+
+    if (text === "explicit-reject") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Explicit ACP rejection" } });
+      return;
+    }
+
+    if (text === "corrupt-stdout") {
+      const f = path.join(cwd, "acp-corrupt.txt");
+      let i = 0;
+      const iv = setInterval(() => {
+        i += 1;
+        appendFileSync(f, "corrupt-" + i + "\\n", "utf8");
+        if (existsSync(corruptStopPath)) {
+          clearInterval(iv);
+        }
+      }, 25);
+      process.stdout.write("<<<NOT_JSON_RPC_LINE>>>\\n");
+      return;
+    }
+
+    if (text === "crash-with-live-tool") {
+      const toolTarget = path.join(cwd, "acp-tool.txt");
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          "const fs = require('fs'); let i = 0; const iv = setInterval(() => { i += 1; fs.appendFileSync(process.argv[1], 'tick:' + i + ';'); if (fs.existsSync(process.argv[2])) { clearInterval(iv); process.exit(0); } }, 25);",
+          toolTarget,
+          grandchildGatePath,
+        ],
+        { stdio: "ignore" },
+      );
+      writeFileSync(grandchildPidPath, String(child.pid), "utf8");
+      setTimeout(() => process.exit(1), 80);
+      return;
+    }
+
+    const progressFile = path.join(cwd, "acp-progress.txt");
+    let count = 0;
+    const writer = setInterval(() => {
+      count += 1;
+      appendFileSync(progressFile, "write-" + count + "\\n", "utf8");
+      if (existsSync(releaseGatePath)) {
+        clearInterval(writer);
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "msg_acp_late",
+              content: { type: "text", text: "ACP late completion settled cleanly" },
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { stopReason: "end_turn" },
+        });
+      }
+    }, 25);
+  }
+});
+`,
+      );
+
+      const env = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: dir,
+        MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+        CODEX_HOME: path.join(dir, "codex-home"),
+        STAR_STATE_DIR: stateDir,
+        STAR_WORKTREES_DIR: worktreesDir,
+        PATH: buildIsolatedPathWithoutHarnesses(
+          `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          new Set(["agy", "codex", "opencode"]),
+          dir,
+        ),
+      });
+
+      const storage = new StarStorage({
+        dbPath: path.join(stateDir, "star.sqlite"),
+        stateDir,
+        nodeId: "node-acp-06",
+      });
+      const coordinator = new DaemonCoordinator({
+        storage,
+        daemonEnv: env,
+        dbInitMs: 1,
+        dispatchAckTimeoutMs: 250,
+      });
+
+      try {
+        // 1. Explicit pre-execution RPC error -> settles as `failed`.
+        const rejected = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "explicit-reject",
+        });
+        assert.equal(rejected.ok, true);
+        if (!rejected.ok) return;
+        const waitRej = await coordinator.waitForTurns({
+          targets: [rejected.body.turn.turnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitRej.ok, true);
+        if (!waitRej.ok) return;
+        assert.equal(waitRej.body.satisfied, true);
+        assert.equal(waitRej.body.turns[0]?.status, "failed");
+        assert.deepStrictEqual(waitRej.body.unknownTurnIds, []);
+
+        // 2. Delayed session/prompt response beyond dispatchAckTimeoutMs while writing file:
+        // enters `unknown`, keeps worktree protected, settles ONCE on late reply without retry.
+        const delayedInv = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "worktree",
+          cwd: repoDir,
+          prompt: "delay-prompt-and-write",
+        });
+        assert.equal(delayedInv.ok, true);
+        if (!delayedInv.ok) return;
+        const delayedSessionId = delayedInv.body.session.sessionId;
+        const delayedTurnId = delayedInv.body.turn.turnId;
+        const wtPath = delayedInv.body.session.workspace.worktreePath!;
+
+        const waitUnk = await coordinator.waitForTurns({
+          targets: [delayedTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitUnk.ok, true);
+        if (!waitUnk.ok) return;
+        assert.equal(waitUnk.body.satisfied, false);
+        assert.deepStrictEqual(waitUnk.body.unknownTurnIds, [delayedTurnId]);
+        assert.equal(waitUnk.body.turns[0]?.status, "unknown");
+
+        const ownership = storage.getTurnOwnership(delayedTurnId);
+        assert.ok(
+          ownership?.workerPid !== undefined && ownership.workerPid > 0,
+        );
+        assert.equal(ownership?.dispatchState, "uncertain");
+        assert.equal(ownership?.unknownReason, "dispatch_ack_timeout");
+
+        const progressPath = path.join(wtPath, "acp-progress.txt");
+        while (!existsSync(progressPath)) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const snap1 = readFileSync(progressPath, "utf8");
+        let snap2 = snap1;
+        const writeDeadline = Date.now() + 1000;
+        while (snap2 === snap1 && Date.now() < writeDeadline) {
+          await new Promise((r) => setTimeout(r, 25));
+          snap2 = readFileSync(progressPath, "utf8");
+        }
+        assert.notEqual(snap2, snap1);
+
+        const sendBlocked = await coordinator.sendTurn(delayedSessionId, {
+          prompt: "blocked-while-unknown",
+        });
+        assert.equal(sendBlocked.ok, false);
+        if (!sendBlocked.ok) {
+          assert.equal(sendBlocked.error.status, 409);
+        }
+
+        const closeBlocked = await coordinator.closeSession(delayedSessionId);
+        assert.equal(closeBlocked.ok, false);
+        if (!closeBlocked.ok) {
+          assert.equal(closeBlocked.error.status, 409);
+        }
+
+        const gcRetained = await coordinator.runGc();
+        assert.equal(gcRetained.removedWorktreePaths.includes(wtPath), false);
+        assert.equal(existsSync(wtPath), true);
+
+        writeFileSync(releaseGatePath, "release\n", "utf8");
+        const lateDeadline = Date.now() + 3000;
+        while (Date.now() < lateDeadline) {
+          const d = await coordinator.getTurnStatusLive(delayedTurnId);
+          if (d?.turn.status === "completed") {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const waitSettled = await coordinator.waitForTurns({
+          targets: [delayedTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitSettled.ok, true);
+        if (!waitSettled.ok) return;
+        assert.equal(waitSettled.body.satisfied, true);
+        assert.equal(
+          waitSettled.body.turns[0]?.resultText,
+          "ACP late completion settled cleanly",
+        );
+        assert.equal(waitSettled.body.turns[0]?.hasTranscriptGap, true);
+        assert.equal(
+          storage
+            .getMilestones(delayedSessionId, {})
+            .filter(
+              (m) =>
+                m.turnId === delayedTurnId &&
+                m.kind === "turn.status_changed" &&
+                m.turnStatus === "completed",
+            ).length,
+          1,
+        );
+        const sentPrompts = readFileSync(promptLogPath, "utf8")
+          .trim()
+          .split("\n");
+        assert.equal(
+          sentPrompts.filter((p) => p === "delay-prompt-and-write").length,
+          1,
+        );
+        await coordinator.closeSession(delayedSessionId, {
+          keepWorktree: true,
+        });
+
+        // 3. Corrupt stdout while worker remains alive -> enters `unknown` (`adapter_stream_disconnected`).
+        const corruptInv = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "corrupt-stdout",
+        });
+        assert.equal(corruptInv.ok, true);
+        if (!corruptInv.ok) return;
+        const corruptTurnId = corruptInv.body.turn.turnId;
+        const waitCorrupt = await coordinator.waitForTurns({
+          targets: [corruptTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitCorrupt.ok, true);
+        if (!waitCorrupt.ok) return;
+        assert.equal(waitCorrupt.body.satisfied, false);
+        assert.deepStrictEqual(waitCorrupt.body.unknownTurnIds, [
+          corruptTurnId,
+        ]);
+        assert.equal(
+          storage.getTurnOwnership(corruptTurnId)?.unknownReason,
+          "adapter_stream_disconnected",
+        );
+        writeFileSync(corruptStopPath, "stop\n", "utf8");
+        const forceClosedCorrupt = await coordinator.closeSession(
+          corruptInv.body.session.sessionId,
+          { force: true },
+        );
+        assert.equal(forceClosedCorrupt.ok, true);
+
+        // 4. Worker crash with live grandchild in -pgid -> stays `unknown` until grandchild exits, then `lost`.
+        const gcInv = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "crash-with-live-tool",
+        });
+        assert.equal(gcInv.ok, true);
+        if (!gcInv.ok) return;
+        const gcTurnId = gcInv.body.turn.turnId;
+        const waitGc = await coordinator.waitForTurns({
+          targets: [gcTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitGc.ok, true);
+        if (!waitGc.ok) return;
+        assert.equal(waitGc.body.satisfied, false);
+        assert.deepStrictEqual(waitGc.body.unknownTurnIds, [gcTurnId]);
+
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(
+          (await coordinator.getTurnStatusLive(gcTurnId))?.turn.status,
+          "unknown",
+        );
+        const gcPid = Number(readFileSync(grandchildPidPath, "utf8").trim());
+        assert.doesNotThrow(() => process.kill(gcPid, 0));
+
+        writeFileSync(grandchildGatePath, "stop\n", "utf8");
+        const gcDeadline = Date.now() + 5000;
+        while (Date.now() < gcDeadline && isPidAlive(gcPid)) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const waitAfterGc = await coordinator.waitForTurns({
+          targets: [gcTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitAfterGc.ok, true);
+        if (!waitAfterGc.ok) return;
+        assert.equal(waitAfterGc.body.satisfied, true);
+        assert.equal(waitAfterGc.body.turns[0]?.status, "lost");
+      } finally {
+        writeFileSync(releaseGatePath, "release\n", "utf8");
+        writeFileSync(corruptStopPath, "stop\n", "utf8");
+        writeFileSync(grandchildGatePath, "stop\n", "utf8");
+        await coordinator.shutdown();
+      }
+    },
+  );
+
+  void it(
+    "distinguishes silent ACP dispatch_ack_timeout from healthy streaming past dispatchAckTimeoutMs under default 60m promptTimeoutMs",
+    { timeout: 15_000 },
+    async () => {
+      const dir = createTempDir("acp-ack-vs-stream-");
+      const binDir = path.join(dir, "bin");
+      mkdirSync(binDir, { recursive: true });
+      const silentReleasePath = path.join(dir, "silent-release.gate");
+
+      writeExecutableScript(
+        path.join(binDir, "mcode"),
+        `#!${process.execPath}
+import { existsSync } from "node:fs";
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("mcode 0.8.8\\n");
+  process.exit(0);
+}
+const silentReleasePath = ${JSON.stringify(silentReleasePath)};
+let seq = 0;
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    return send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mcode", version: "0.8.8" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+      },
+    });
+  }
+  if (msg.method === "session/new") {
+    const sid = "mcode_ack_" + String(++seq);
+    return send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        configOptions: [{
+          id: "model",
+          category: "model",
+          type: "select",
+          currentValue: "custom_provider:star-local/star-local",
+          options: [{ value: "custom_provider:star-local/star-local", name: "star-local" }],
+        }],
+      },
+    });
+  }
+  if (msg.method === "session/set_config_option") {
+    return send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (text === "silent-hang") {
+      const iv = setInterval(() => {
+        if (existsSync(silentReleasePath)) {
+          clearInterval(iv);
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "msg_silent_late",
+                content: { type: "text", text: "Late release after ack timeout" },
+              },
+            },
+          });
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        }
+      }, 20);
+      return;
+    }
+    if (text === "stream-early-then-slow") {
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "msg_stream_1",
+              content: { type: "text", text: "Early chunk " },
+            },
+          },
+        });
+      }, 30);
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "msg_stream_1",
+              content: { type: "text", text: "and final chunk" },
+            },
+          },
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 350);
+    }
+  }
+});
+`,
+      );
+
+      const pool = new StdioWorkerPool();
+      const adapter = createMcodeAdapter({
+        pool,
+        dispatchAckTimeoutMs: 140,
+        daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+          HOME: dir,
+          MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+          PATH: buildIsolatedPathWithoutHarnesses(
+            `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+            new Set(["agy", "codex", "opencode"]),
+            dir,
+          ),
+        }),
+      });
+
+      try {
+        // 1. Silent hang -> dispatch_ack_timeout fires at ~140ms (well before 60m promptTimeoutMs).
+        const silentEvents: HarnessStreamEvent[] = [];
+        let sawUncertainResolve!: () => void;
+        const sawUncertain = new Promise<void>((r) => {
+          sawUncertainResolve = r;
+        });
+        const silentPromise = adapter.runTurn(
+          {
+            sessionId: "s_silent",
+            turnId: "t_silent",
+            target: {
+              harness: "mcode",
+              model: "custom_provider:star-local/star-local",
+            },
+            prompt: "silent-hang",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          (e) => {
+            silentEvents.push(e);
+            if (e.kind === "dispatch_uncertain") {
+              sawUncertainResolve();
+            }
+          },
+        );
+
+        const gotTimeout = await Promise.race([
+          sawUncertain.then(() => true),
+          new Promise<boolean>((r) => setTimeout(() => r(false), 1000)),
+        ]);
+        assert.equal(
+          gotTimeout,
+          true,
+          "Silent ACP session/prompt must emit dispatch_uncertain within dispatchAckTimeoutMs instead of waiting 60m",
+        );
+        assert.equal(
+          silentEvents.find((e) => e.kind === "dispatch_uncertain")?.reason,
+          "dispatch_ack_timeout",
+        );
+        writeFileSync(silentReleasePath, "go\n", "utf8");
+        const silentOut = await silentPromise;
+        assert.equal(silentOut.status, "completed");
+
+        // 2. Early session/update before 140ms cancels ack timer -> completing at 350ms produces ZERO dispatch_uncertain or gap!
+        const streamEvents: HarnessStreamEvent[] = [];
+        let dispatchedCount = 0;
+        const streamOut = await adapter.runTurn(
+          {
+            sessionId: "s_stream",
+            turnId: "t_stream",
+            target: {
+              harness: "mcode",
+              model: "custom_provider:star-local/star-local",
+            },
+            prompt: "stream-early-then-slow",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          (e) => streamEvents.push(e),
+          undefined,
+          () => {
+            dispatchedCount += 1;
+          },
+        );
+        assert.equal(streamOut.status, "completed");
+        assert.equal(streamOut.resultText, "Early chunk and final chunk");
+        assert.equal(dispatchedCount, 1);
+        assert.equal(
+          streamEvents.some((e) => e.kind === "dispatch_uncertain"),
+          false,
+          "Healthy streaming ACP turn must NOT emit dispatch_uncertain after session/update arrives",
+        );
+        assert.equal(
+          streamOut.hasTranscriptGap,
+          undefined,
+          "Healthy streaming ACP turn must NOT record hasTranscriptGap",
+        );
+      } finally {
+        writeFileSync(silentReleasePath, "go\n", "utf8");
+        await adapter.shutdown();
+      }
+    },
+  );
+
+  void it(
+    "settles Turn 1 as lost with gap and nativeContextRecoverable=false when ACP child crashes / EPIPEs after stdin.write starts",
+    { timeout: 15_000 },
+    async () => {
+      const dir = createTempDir("acp-epipe-lost-");
+      const binDir = path.join(dir, "bin");
+      mkdirSync(binDir, { recursive: true });
+
+      writeExecutableScript(
+        path.join(binDir, "mcode"),
+        `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("mcode 0.8.8\\n");
+  process.exit(0);
+}
+let buf = "";
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (true) {
+    const idx = buf.indexOf("\\n");
+    if (idx === -1) break;
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: "mcode", version: "0.8.8" },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+        },
+      });
+      continue;
+    }
+    if (msg.method === "session/new") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          sessionId: "mcode_epipe_1",
+          configOptions: [{
+            id: "model",
+            category: "model",
+            type: "select",
+            currentValue: "custom_provider:star-local/star-local",
+            options: [{ value: "custom_provider:star-local/star-local", name: "star-local" }],
+          }],
+        },
+      });
+      // Immediately exit as soon as session/prompt starts streaming into stdin (EPIPE / fast crash).
+      process.stdin.once("data", () => {
+        process.exit(1);
+      });
+      return;
+    }
+  }
+});
+`,
+      );
+
+      const pool = new StdioWorkerPool();
+      const adapter = createMcodeAdapter({
+        pool,
+        daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+          HOME: dir,
+          MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+          PATH: buildIsolatedPathWithoutHarnesses(
+            `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+            new Set(["agy", "codex", "opencode"]),
+            dir,
+          ),
+        }),
+      });
+
+      try {
+        const out = await adapter.runTurn(
+          {
+            sessionId: "s_epipe_acp",
+            turnId: "t_epipe_acp",
+            target: {
+              harness: "mcode",
+              model: "custom_provider:star-local/star-local",
+            },
+            prompt: "x".repeat(512 * 1024),
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+        );
+        assert.equal(out.status, "lost");
+        assert.equal(out.hasTranscriptGap, true);
+        assert.equal(out.nativeContextRecoverable, false);
+      } finally {
+        await adapter.shutdown();
+      }
+    },
+  );
+
+  void it(
+    "forwards interruptTurn to adapter and keeps status unknown until real terminal outcome when interrupting an in-flight unknown turn",
+    { timeout: 15_000 },
+    async () => {
+      const dir = createTempDir("acp-interrupt-unknown-");
+      const binDir = path.join(dir, "bin");
+      const stateDir = path.join(dir, "state");
+      const worktreesDir = path.join(dir, "worktrees");
+      const repoDir = path.join(dir, "repo");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      mkdirSync(worktreesDir, { recursive: true });
+      mkdirSync(repoDir, { recursive: true });
+
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "t@star.local"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["config", "user.name", "Star Test"], {
+        cwd: repoDir,
+      });
+      writeFileSync(path.join(repoDir, "README.md"), "# int unknown\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+      const cancelObservedPath = path.join(dir, "cancel-observed.log");
+
+      writeExecutableScript(
+        path.join(binDir, "mcode"),
+        `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("mcode 0.8.8\\n");
+  process.exit(0);
+}
+const cancelObservedPath = ${JSON.stringify(cancelObservedPath)};
+let seq = 0;
+const pendingPrompts = new Map();
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    return send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mcode", version: "0.8.8" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+      },
+    });
+  }
+  if (msg.method === "session/new") {
+    const sid = "mcode_unk_int_" + String(++seq);
+    return send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        configOptions: [{
+          id: "model",
+          category: "model",
+          type: "select",
+          currentValue: "custom_provider:star-local/star-local",
+          options: [{ value: "custom_provider:star-local/star-local", name: "star-local" }],
+        }],
+      },
+    });
+  }
+  if (msg.method === "session/set_config_option") {
+    return send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+  }
+  if (msg.method === "session/close") {
+    return send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+  if (msg.method === "session/prompt") {
+    pendingPrompts.set(msg.params.sessionId, msg.id);
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    const sid = msg.params.sessionId;
+    appendFileSync(cancelObservedPath, sid + "\\n", "utf8");
+    const reqId = pendingPrompts.get(sid);
+    if (reqId !== undefined) {
+      pendingPrompts.delete(sid);
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "cancelled" } });
+      }, 60);
+    }
+  }
+});
+`,
+      );
+
+      const env = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: dir,
+        MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+        STAR_STATE_DIR: stateDir,
+        STAR_WORKTREES_DIR: worktreesDir,
+        PATH: buildIsolatedPathWithoutHarnesses(
+          `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          new Set(["agy", "codex", "opencode"]),
+          dir,
+        ),
+      });
+
+      const storage = new StarStorage({
+        dbPath: path.join(stateDir, "star.sqlite"),
+        stateDir,
+        nodeId: "node-acp-unk-int",
+      });
+      const coordinator = new DaemonCoordinator({
+        storage,
+        daemonEnv: env,
+        dbInitMs: 1,
+        dispatchAckTimeoutMs: 140,
+      });
+
+      try {
+        const inv = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "hang-until-cancel",
+        });
+        assert.equal(inv.ok, true);
+        if (!inv.ok) return;
+        const turnId = inv.body.turn.turnId;
+
+        const waitUnk = await coordinator.waitForTurns({
+          targets: [turnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitUnk.ok, true);
+        if (!waitUnk.ok) return;
+        assert.equal(waitUnk.body.satisfied, false);
+        assert.deepStrictEqual(waitUnk.body.unknownTurnIds, [turnId]);
+
+        const intRes = await coordinator.interruptTurn(turnId);
+        assert.equal(intRes.ok, true);
+        if (!intRes.ok) return;
+        assert.equal(
+          intRes.body.status,
+          "unknown",
+          "SQLite status must remain unknown until terminal cancelled response arrives",
+        );
+
+        const cancelDl = Date.now() + 3000;
+        while (Date.now() < cancelDl) {
+          const detail = await coordinator.getTurnStatusLive(turnId);
+          if (detail?.turn.status === "interrupted") {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+
+        const waitDone = await coordinator.waitForTurns({
+          targets: [turnId],
+          mode: "all",
+          timeoutMs: 3000,
+        });
+        assert.equal(waitDone.ok, true);
+        if (!waitDone.ok) return;
+        assert.equal(waitDone.body.satisfied, true);
+        assert.equal(waitDone.body.turns[0]?.status, "interrupted");
+        assert.equal(existsSync(cancelObservedPath), true);
+      } finally {
+        await coordinator.shutdown();
+      }
+    },
+  );
+
+  void it(
+    "handles closeSession force on in-flight unknown ACP turns via gentle session/cancel on shared worker and draining pool removal before force-kill",
+    { timeout: 30_000 },
+    async () => {
+      const dir = createTempDir("acp-unk-close-cross-");
+      const binDir = path.join(dir, "bin");
+      const stateDir = path.join(dir, "state");
+      const worktreesDir = path.join(dir, "worktrees");
+      const repoDir = path.join(dir, "repo");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      mkdirSync(worktreesDir, { recursive: true });
+      mkdirSync(repoDir, { recursive: true });
+
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "t@star.local"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["config", "user.name", "Star Test"], {
+        cwd: repoDir,
+      });
+      writeFileSync(path.join(repoDir, "README.md"), "# cross 06 07\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+      const gateBPath = path.join(dir, "gate-b.flag");
+      const sigtermSeenPath = path.join(dir, "sigterm-seen.flag");
+      const cancelLogPath = path.join(dir, "cancel.log");
+
+      writeExecutableScript(
+        path.join(binDir, "mcode"),
+        `#!${process.execPath}
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("mcode 0.8.8\\n");
+  process.exit(0);
+}
+const gateBPath = ${JSON.stringify(gateBPath)};
+const sigtermSeenPath = ${JSON.stringify(sigtermSeenPath)};
+const cancelLogPath = ${JSON.stringify(cancelLogPath)};
+
+let seq = 0;
+const sessions = new Map();
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+process.on("SIGTERM", () => {
+  writeFileSync(sigtermSeenPath, String(process.pid), "utf8");
+  // Delay exit on SIGTERM until SIGKILL arrives so concurrent draining checks can race deterministically.
+});
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    return send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mcode", version: "0.8.8" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+      },
+    });
+  }
+  if (msg.method === "session/new") {
+    const sid = "mcode_cross_" + String(process.pid) + "_" + String(++seq);
+    sessions.set(sid, { prompt: "", reqId: undefined });
+    return send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        configOptions: [{
+          id: "model",
+          category: "model",
+          type: "select",
+          currentValue: "custom_provider:star-local/star-local",
+          options: [{ value: "custom_provider:star-local/star-local", name: "star-local" }],
+        }],
+      },
+    });
+  }
+  if (msg.method === "session/set_config_option") {
+    return send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+  }
+  if (msg.method === "session/close") {
+    return send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    const entry = sessions.get(sid) || { prompt: text, reqId: msg.id };
+    entry.prompt = text;
+    entry.reqId = msg.id;
+    sessions.set(sid, entry);
+    if (text === "unknown-cancelable") {
+      return;
+    }
+    if (text === "unknown-ignore-cancel") {
+      // Keep event loop alive past stdin.end so JsonRpcStdioClient.terminate() escalates to SIGTERM/SIGKILL.
+      setInterval(() => {}, 1000);
+      return;
+    }
+    if (text === "gated-running-b") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "b-working" } },
+        },
+      });
+      const iv = setInterval(() => {
+        if (existsSync(gateBPath)) {
+          clearInterval(iv);
+          send({ jsonrpc: "2.0", id: entry.reqId, result: { stopReason: "end_turn" } });
+        }
+      }, 20);
+      iv.unref();
+      return;
+    }
+    if (text === "clean-b-after-drain") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "B-completed-fresh" } },
+        },
+      });
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", id: entry.reqId, result: { stopReason: "end_turn" } });
+      }, 30);
+    }
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    const sid = msg.params.sessionId;
+    const entry = sessions.get(sid);
+    appendFileSync(cancelLogPath, sid + ":" + (entry ? entry.prompt : "") + "\\n", "utf8");
+    if (entry && entry.prompt === "unknown-cancelable" && entry.reqId !== undefined) {
+      const reqId = entry.reqId;
+      entry.reqId = undefined;
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "cancelled" } });
+      }, 40);
+    }
+  }
+});
+`,
+      );
+
+      const env = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: dir,
+        MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+        STAR_STATE_DIR: stateDir,
+        STAR_WORKTREES_DIR: worktreesDir,
+        PATH: buildIsolatedPathWithoutHarnesses(
+          `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          new Set(["agy", "codex", "opencode"]),
+          dir,
+        ),
+      });
+
+      const storage = new StarStorage({
+        dbPath: path.join(stateDir, "star.sqlite"),
+        stateDir,
+        nodeId: "node-acp-unk-close",
+      });
+      const coordinator = new DaemonCoordinator({
+        storage,
+        daemonEnv: env,
+        dbInitMs: 1,
+        dispatchAckTimeoutMs: 140,
+      });
+
+      try {
+        // Counter-example B: A enters `unknown` (`dispatch_ack_timeout`) on shared mcode worker while B runs;
+        // `closeSession(A, { force: true })` must try gentle `session/cancel` first and succeed cleanly instead of 409!
+        const invA = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "worktree",
+          cwd: repoDir,
+          prompt: "unknown-cancelable",
+        });
+        assert.equal(invA.ok, true);
+        if (!invA.ok) return;
+        const sesA = invA.body.session.sessionId;
+        const turnA = invA.body.turn.turnId;
+
+        const waitAUnk = await coordinator.waitForTurns({
+          targets: [turnA],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitAUnk.ok, true);
+        if (!waitAUnk.ok) return;
+        assert.equal(waitAUnk.body.unknownTurnIds?.[0], turnA);
+
+        const invB = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "worktree",
+          cwd: repoDir,
+          prompt: "gated-running-b",
+        });
+        assert.equal(invB.ok, true);
+        if (!invB.ok) return;
+        const sesB = invB.body.session.sessionId;
+        const turnB = invB.body.turn.turnId;
+
+        // Wait until B confirms running on the same shared mcode worker PID as A.
+        let sharedPid: number | undefined;
+        const shareDeadline = Date.now() + 5000;
+        while (Date.now() < shareDeadline) {
+          const detailB = await coordinator.getTurnDetailLive(turnB);
+          const diag = await coordinator.getDiagnostics();
+          const mcodeProcs = diag.workerPool.managedProcesses.filter(
+            (p) => p.harness === "mcode" && p.activeSessions === 2,
+          );
+          if (detailB?.turn.status === "running" && mcodeProcs.length === 1) {
+            sharedPid = mcodeProcs[0]?.pid;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.ok(sharedPid !== undefined && isPidAlive(sharedPid));
+
+        const closeA = await coordinator.closeSession(sesA, { force: true });
+        assert.equal(
+          closeA.ok,
+          true,
+          `Counter-example B failed: expected gentle cancel to close shared unknown session A, got ${JSON.stringify(closeA)}`,
+        );
+        if (!closeA.ok) return;
+        assert.equal(closeA.body.session.lifecycle, "aborted");
+        assert.equal(closeA.body.worktreeRetained, false);
+        assert.equal(
+          (await coordinator.getTurnDetailLive(turnA))?.turn.status,
+          "interrupted",
+        );
+        assert.equal(isPidAlive(sharedPid), true);
+        assert.equal(
+          (await coordinator.getTurnDetailLive(turnB))?.turn.status,
+          "running",
+        );
+
+        writeFileSync(gateBPath, "go\n", "utf8");
+        const waitB = await coordinator.waitForTurns({
+          targets: [turnB],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitB.ok, true);
+        if (!waitB.ok) return;
+        assert.equal(waitB.body.turns[0]?.status, "completed");
+        await coordinator.closeSession(sesB);
+
+        // Counter-example A: worker catches/delays SIGTERM; `forceStopTurnWorker` must mark `draining = true`
+        // and remove the worker from pool BEFORE sending SIGTERM/SIGKILL so concurrent invoke D never borrows pidC!
+        const invC = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "worktree",
+          cwd: repoDir,
+          prompt: "unknown-ignore-cancel",
+        });
+        assert.equal(invC.ok, true);
+        if (!invC.ok) return;
+        const sesC = invC.body.session.sessionId;
+        const turnC = invC.body.turn.turnId;
+
+        const waitCUnk = await coordinator.waitForTurns({
+          targets: [turnC],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitCUnk.ok, true);
+        const diagC = await coordinator.getDiagnostics();
+        const pidC = diagC.workerPool.managedProcesses.find(
+          (p) => p.harness === "mcode",
+        )?.pid;
+        assert.ok(pidC !== undefined && isPidAlive(pidC));
+
+        const closeCPromise = coordinator.closeSession(sesC, { force: true });
+        const sigDeadline = Date.now() + 5000;
+        while (Date.now() < sigDeadline && !existsSync(sigtermSeenPath)) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        assert.equal(
+          existsSync(sigtermSeenPath),
+          true,
+          "Expected SIGTERM to hit mcode worker C",
+        );
+
+        // Launch concurrent turn D while worker C is mid-termination catching SIGTERM.
+        const invD = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "worktree",
+          cwd: repoDir,
+          prompt: "clean-b-after-drain",
+        });
+        assert.equal(invD.ok, true);
+        if (!invD.ok) return;
+        const sesD = invD.body.session.sessionId;
+        const turnD = invD.body.turn.turnId;
+
+        const [closeC, waitD] = await Promise.all([
+          closeCPromise,
+          coordinator.waitForTurns({
+            targets: [turnD],
+            mode: "all",
+            timeoutMs: 8000,
+          }),
+        ]);
+        assert.equal(closeC.ok, true);
+        if (!closeC.ok) return;
+        assert.equal(closeC.body.session.lifecycle, "aborted");
+        assert.equal(
+          (await coordinator.getTurnDetailLive(turnC))?.turn.status,
+          "lost",
+        );
+        assert.equal(isPidAlive(pidC), false);
+
+        assert.equal(waitD.ok, true);
+        if (!waitD.ok) return;
+        assert.equal(
+          waitD.body.turns[0]?.status,
+          "completed",
+          `Counter-example A failed: concurrent invoke D reused draining worker ${String(pidC)} and died (${JSON.stringify(waitD.body.turns[0])})`,
+        );
+        const pidD = storage.getTurnOwnership(turnD)?.workerPid;
+        assert.ok(pidD !== undefined && pidD !== pidC);
+        assert.equal(
+          readFileSync(cancelLogPath, "utf8").includes("unknown-cancelable"),
+          true,
+        );
+        await coordinator.closeSession(sesD);
+      } finally {
+        await coordinator.shutdown();
+      }
+    },
+  );
 });
