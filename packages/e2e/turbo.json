@@ -35,7 +35,8 @@
         "@star/api#build",
         "@star/protocol#build",
         "@boringparts/star#build",
-        "@boringparts/star-hub#build"
+        "@boringparts/star-hub#build",
+        "//#prepare:npm-tarballs"
       ],
       "outputs": [],
       "passThroughEnv": [
@@ -43,7 +44,8 @@
         "DOCKER_CONFIG",
         "DOCKER_CONTEXT",
         "REMOTE_CONTAINERS_IPC",
-        "STAR_TEST_HUB_BIND_HOST"
+        "STAR_TEST_HUB_BIND_HOST",
+        "STAR_RELEASE_BATCH_DIR"
       ],
       "tags": ["quality:heavy"]
     },
@@ -53,7 +55,8 @@
         "@star/api#build",
         "@star/protocol#build",
         "@boringparts/star#build",
-        "@boringparts/star-hub#build"
+        "@boringparts/star-hub#build",
+        "//#prepare:npm-tarballs"
       ],
       "outputs": [],
       "passThroughEnv": [
@@ -62,6 +65,7 @@
         "DOCKER_CONTEXT",
         "REMOTE_CONTAINERS_IPC",
         "STAR_TEST_HUB_BIND_HOST",
+        "STAR_RELEASE_BATCH_DIR",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",

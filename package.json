@@ -16,7 +16,7 @@
     "verule": "verule check",
     "test:release": "node --conditions=source --test --test-timeout=180000 --test-reporter=spec 'test/release/**/*.test.ts'",
     "dev": "turbo run dev",
-    "publication:pack": "turbo run build && changeset pack --out-dir .changeset/packed",
+    "prepare:npm-tarballs": "node --conditions=source scripts/release/prepare-npm-tarballs.ts",
     "publication:publish": "changeset publish --from-pack-dir .changeset/packed"
   },
   "devDependencies": {

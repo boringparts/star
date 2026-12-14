@@ -15,6 +15,11 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import {
+  readVerifiedNpmCandidate,
+  resolveReleaseBatchDir,
+} from "@star/tooling-config/npm-candidates";
+
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { buildIsolatedPathWithoutHarnesses } from "../support/codex-test-env.ts";
 import { installFakeAcpBinaries } from "../support/fake-acp-harness.ts";
@@ -53,17 +58,6 @@ function collectDtsFiles(dir: string): string[] {
   return results;
 }
 
-function packToDir(pkgDir: string, packDir: string): string {
-  const packStdout = runExec(
-    "pnpm",
-    ["pack", "--pack-destination", packDir],
-    pkgDir,
-  ).trim();
-  const tarballPath = packStdout.split(/\r?\n/u).at(-1)!;
-  assert.ok(existsSync(tarballPath), `Packed tarball missing: ${tarballPath}`);
-  return tarballPath;
-}
-
 void test(
   "installs single packed star tarball in an empty consumer directory under Node 24.0.0 and completes session loop",
   { timeout: 180_000 },
@@ -80,14 +74,22 @@ void test(
 
     const tempRoot = mkdtempSync(path.join(tmpdir(), "star-dist-test-"));
     try {
-      const packDir = path.join(tempRoot, "packed");
       const unpackDir = path.join(tempRoot, "unpacked");
       const consumerDir = path.join(tempRoot, "consumer");
-      mkdirSync(packDir, { recursive: true });
+      const consumerHome = path.join(tempRoot, "consumer-home");
+      const npmCacheDir = path.join(tempRoot, "npm-cache");
       mkdirSync(unpackDir, { recursive: true });
       mkdirSync(consumerDir, { recursive: true });
+      mkdirSync(consumerHome, { recursive: true });
+      mkdirSync(npmCacheDir, { recursive: true });
 
-      const tarballPath = packToDir(packageRoot, packDir);
+      const batchDir = resolveReleaseBatchDir({ cwd: packageRoot });
+      const candidate = await readVerifiedNpmCandidate(
+        batchDir,
+        "@boringparts/star",
+        sourceManifest.version,
+      );
+      const tarballPath = candidate.tarballPath;
 
       const entries = runExec("tar", ["-tzf", tarballPath], tempRoot)
         .split(/\r?\n/u)
@@ -124,6 +126,7 @@ void test(
         readFileSync(path.join(unpackDir, "package/package.json"), "utf8"),
       ) as {
         readonly name?: string;
+        readonly version?: string;
         readonly private?: boolean;
         readonly license?: string;
         readonly repository?: {
@@ -153,6 +156,7 @@ void test(
         readonly peerDependencies?: Readonly<Record<string, string>>;
       };
       assert.equal(packedManifest.name, "@boringparts/star");
+      assert.equal(packedManifest.version, candidate.package.version);
       assert.equal(packedManifest.private, undefined);
       assert.equal(packedManifest.license, "MIT");
       assert.deepStrictEqual(packedManifest.repository, {
@@ -271,6 +275,8 @@ void test(
         "npm",
         [
           "install",
+          "--no-save",
+          "--no-package-lock",
           "--ignore-scripts=false",
           "--no-audit",
           "--no-fund",
@@ -278,6 +284,11 @@ void test(
           tarballPath,
         ],
         consumerDir,
+        {
+          ...process.env,
+          HOME: consumerHome,
+          npm_config_cache: npmCacheDir,
+        },
       );
 
       const packedBin = path.join(

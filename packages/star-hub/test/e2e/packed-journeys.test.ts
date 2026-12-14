@@ -17,6 +17,10 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import {
+  readVerifiedNpmCandidate,
+  resolveReleaseBatchDir,
+} from "@star/tooling-config/npm-candidates";
 import { z } from "zod";
 
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
@@ -91,17 +95,6 @@ function seedConsumerAgentConfigs(
   return snapshotTree(homeDir);
 }
 
-function packToDir(pkgDir: string, packDir: string): string {
-  const packStdout = runExec(
-    "pnpm",
-    ["pack", "--pack-destination", packDir],
-    pkgDir,
-  ).trim();
-  const tarballPath = packStdout.split(/\r?\n/u).at(-1)!;
-  assert.ok(existsSync(tarballPath), `Packed tarball missing: ${tarballPath}`);
-  return tarballPath;
-}
-
 void test(
   "installs single packed @boringparts/star-hub tarball in an empty consumer directory under Node 24.0.0 and runs Hub query and export journeys",
   { timeout: 180_000 },
@@ -122,12 +115,10 @@ void test(
 
     const tempRoot = mkdtempSync(path.join(tmpdir(), "star-hub-dist-test-"));
     try {
-      const packDir = path.join(tempRoot, "packed");
       const unpackDir = path.join(tempRoot, "unpacked");
       const consumerDir = path.join(tempRoot, "consumer");
       const consumerHome = path.join(tempRoot, "consumer-home");
       const npmCacheDir = path.join(tempRoot, "npm-cache");
-      mkdirSync(packDir, { recursive: true });
       mkdirSync(unpackDir, { recursive: true });
       mkdirSync(consumerDir, { recursive: true });
       mkdirSync(consumerHome, { recursive: true });
@@ -135,7 +126,13 @@ void test(
 
       const initialHomeSnapshot = seedConsumerAgentConfigs(consumerHome);
 
-      const tarballPath = packToDir(packageRoot, packDir);
+      const batchDir = resolveReleaseBatchDir({ cwd: packageRoot });
+      const candidate = await readVerifiedNpmCandidate(
+        batchDir,
+        expectedPackageName,
+        sourceManifest.version,
+      );
+      const tarballPath = candidate.tarballPath;
       assert.match(
         path.basename(tarballPath),
         /^boringparts-star-hub-.*\.tgz$/u,

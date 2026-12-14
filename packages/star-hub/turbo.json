@@ -45,9 +45,10 @@
       "tags": ["quality:light"]
     },
     "test:dist": {
-      "dependsOn": ["^build", "build"],
+      "dependsOn": ["^build", "build", "//#prepare:npm-tarballs"],
       "inputs": [],
       "outputs": [],
+      "passThroughEnv": ["STAR_RELEASE_BATCH_DIR"],
       "cache": false,
       "tags": ["quality:heavy"]
     },

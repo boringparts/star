@@ -28,6 +28,11 @@ import {
   transcriptRecordSchema,
   type HubIngestBatchRequest,
 } from "@star/protocol";
+import {
+  computeSha256,
+  computeSha512Sri,
+  readNpmCandidatesManifest,
+} from "@star/tooling-config/npm-candidates";
 
 import {
   installCliPackages,
@@ -639,7 +644,7 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
     }
   });
 
-  void it("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lifecycle + export", async () => {
+  void it("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lifecycle + export", async (t) => {
     assert.ok(candidateImage !== undefined);
     let clis: InstalledClis | undefined;
     let hubA: RunningHub | undefined;
@@ -651,6 +656,52 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
 
     try {
       clis = await installCliPackages("star-e2e-clis-");
+      const candidateManifest = await readNpmCandidatesManifest(clis.batchDir);
+      assert.equal(
+        candidateManifest.productVersion,
+        clis.star.artifact.version,
+      );
+      assert.equal(
+        candidateManifest.productVersion,
+        clis.starHub.artifact.version,
+      );
+      for (const installed of [clis.star, clis.starHub] as const) {
+        const expectedEntry = candidateManifest.packages.find(
+          (entry) => entry.name === installed.artifact.packageName,
+        );
+        assert.ok(
+          expectedEntry !== undefined,
+          `Missing ${installed.artifact.packageName} in candidate manifest ${clis.manifestPath}`,
+        );
+        assert.equal(installed.artifact.filename, expectedEntry.filename);
+        assert.equal(installed.artifact.version, expectedEntry.version);
+        assert.equal(
+          installed.artifact.tarballPath,
+          path.resolve(clis.batchDir, expectedEntry.relativePath),
+        );
+        assert.equal(installed.artifact.integrity, expectedEntry.integrity);
+        assert.equal(installed.artifact.sha256, expectedEntry.sha256);
+        assert.equal(installed.artifact.byteLength, expectedEntry.byteLength);
+
+        const tarballBytes = await readFile(installed.artifact.tarballPath);
+        assert.equal(tarballBytes.byteLength, expectedEntry.byteLength);
+        assert.equal(computeSha512Sri(tarballBytes), expectedEntry.integrity);
+        assert.equal(computeSha256(tarballBytes), expectedEntry.sha256);
+
+        const installedPkgDir = path.join(
+          installed.installDir,
+          "node_modules",
+          ...installed.artifact.packageName.split("/"),
+        );
+        const installedManifest = JSON.parse(
+          await readFile(path.join(installedPkgDir, "package.json"), "utf8"),
+        ) as { readonly name?: string; readonly version?: string };
+        assert.equal(installedManifest.name, expectedEntry.name);
+        assert.equal(installedManifest.version, expectedEntry.version);
+        t.diagnostic(
+          `Verified candidate ${expectedEntry.name}@${expectedEntry.version} (${expectedEntry.filename}, integrity=${expectedEntry.integrity}, sha256=${expectedEntry.sha256})`,
+        );
+      }
       hubA = await startIsolatedHubCompose({
         mode: "e2e",
         candidateImage,

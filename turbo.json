@@ -58,7 +58,19 @@
       "outputs": [],
       "tags": ["quality:light"]
     },
+    "//#prepare:npm-tarballs": {
+      "tags": ["work:preparation"],
+      "dependsOn": [
+        "@boringparts/star#build",
+        "@boringparts/star-hub#build",
+        "@star/api#build"
+      ],
+      "cache": false,
+      "passThroughEnv": ["STAR_RELEASE_BATCH_DIR"]
+    },
     "//#test:release": {
+      "dependsOn": ["//#prepare:npm-tarballs"],
+      "passThroughEnv": ["STAR_RELEASE_BATCH_DIR"],
       "tags": ["quality:heavy"],
       "cache": false
     },
@@ -66,10 +78,6 @@
       "cache": false,
       "persistent": true,
       "tags": ["work:development"]
-    },
-    "//#publication:pack": {
-      "tags": ["work:release"],
-      "cache": false
     },
     "//#publication:publish": {
       "tags": ["work:release"],
