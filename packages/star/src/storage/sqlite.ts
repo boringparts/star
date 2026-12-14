@@ -5805,24 +5805,28 @@ export class StarStorage {
 
   /**
    * Returns whether `targetHubUrl` still has any open Hub-archived session,
-   * queued outbox item, or deferred write requiring its credentials.
+   * closed session retaining a managed worktree, queued outbox item, or
+   * deferred write requiring its credentials.
    */
   isHubReferencedByOpenSessionOrOutbox(targetHubUrl: string): boolean {
     const canonical = canonicalizeRequiredHubUrl(targetHubUrl);
     if (this.#getDeferredHubUrls().has(canonical)) {
       return true;
     }
-    const openSession = this.#db
+    const activeSession = this.#db
       .prepare(
         `SELECT 1 AS present
          FROM sessions
          WHERE archive_mode = 'hub'
            AND archive_hub_url = ?
-           AND lifecycle = 'open'
+           AND (
+             lifecycle = 'open'
+             OR (workspace_mode = 'worktree' AND worktree_retained = 1)
+           )
          LIMIT 1`,
       )
       .get(canonical);
-    if (openSession !== undefined) {
+    if (activeSession !== undefined) {
       return true;
     }
     const pendingOutbox = this.#db

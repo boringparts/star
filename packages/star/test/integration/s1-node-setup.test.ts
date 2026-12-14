@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -11,9 +12,11 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, it } from "node:test";
@@ -24,10 +27,13 @@ import {
   isStarClientError,
   type StarClientErrorCategory,
 } from "../../src/client/index.ts";
+import { executeSetupCommand } from "../../src/cli/handlers.ts";
 import {
+  ensureNodeIdentityAnchor,
   readNodeConfig,
   writeNodeConfigAtomic,
 } from "../../src/shared/node-config.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
 import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
 import {
   packageRoot,
@@ -35,10 +41,11 @@ import {
   spawnCliProcess,
 } from "../support/test-harness.ts";
 
-const T12_TMP_ROOT = "/tmp/star-node-client-tmp/t12";
+const MAX_UNIX_SOCKET_BYTES = 96;
 
 interface IsolatedSetupSandbox {
   readonly rootDir: string;
+  readonly sockDir: string;
   readonly binDir: string;
   readonly stateDir: string;
   readonly worktreesDir: string;
@@ -52,26 +59,31 @@ const activeCleanups: (() => Promise<void>)[] = [];
 function initTempGitRepo(repoDir: string): string {
   mkdirSync(repoDir, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: repoDir });
-  execFileSync("git", ["config", "user.email", "t12@example.test"], {
+  execFileSync("git", ["config", "user.email", "setup-test@example.test"], {
     cwd: repoDir,
   });
-  execFileSync("git", ["config", "user.name", "T12 Test"], { cwd: repoDir });
-  writeFileSync(path.join(repoDir, "README.md"), "# t12\n", "utf8");
+  execFileSync("git", ["config", "user.name", "Setup Test"], { cwd: repoDir });
+  writeFileSync(path.join(repoDir, "README.md"), "# setup test\n", "utf8");
   execFileSync("git", ["add", "README.md"], { cwd: repoDir });
   execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
   return realpathSync(repoDir);
 }
 
 function createSetupSandbox(prefix: string): IsolatedSetupSandbox {
-  mkdirSync(T12_TMP_ROOT, { recursive: true });
+  const baseTmp = tmpdir();
   const rootDir = realpathSync(
-    mkdtempSync(path.join(T12_TMP_ROOT, `${prefix}-`)),
+    mkdtempSync(path.join(baseTmp, `star-${prefix}-`)),
   );
   const binDir = path.join(rootDir, "bin");
   const stateDir = path.join(rootDir, "state");
   const worktreesDir = path.join(rootDir, "worktrees");
-  const sockTag = randomBytes(4).toString("hex");
-  const socketPath = path.join(T12_TMP_ROOT, `s-${sockTag}.sock`);
+  let sockDir = mkdtempSync(path.join(baseTmp, "ss-"));
+  let socketPath = path.join(sockDir, "d.sock");
+  if (Buffer.byteLength(socketPath, "utf8") >= MAX_UNIX_SOCKET_BYTES) {
+    rmSync(sockDir, { recursive: true, force: true });
+    sockDir = mkdtempSync(path.join("/tmp", "ss-"));
+    socketPath = path.join(sockDir, "d.sock");
+  }
   mkdirSync(binDir, { recursive: true });
 
   const base = sanitizeIsolatedBaseEnv(process.env);
@@ -100,6 +112,7 @@ function createSetupSandbox(prefix: string): IsolatedSetupSandbox {
 
   const sandbox: IsolatedSetupSandbox = {
     rootDir,
+    sockDir,
     binDir,
     stateDir,
     worktreesDir,
@@ -150,7 +163,7 @@ async function cleanupSandbox(sandbox: IsolatedSetupSandbox): Promise<void> {
   } catch {
     // Best-effort daemon shutdown on teardown.
   }
-  rmSync(sandbox.socketPath, { force: true });
+  rmSync(sandbox.sockDir, { recursive: true, force: true });
   rmSync(sandbox.rootDir, { recursive: true, force: true });
 }
 
@@ -1359,4 +1372,809 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       assert.equal(finalHubBIds.includes(sLocal.session.sessionId), false);
     },
   );
+
+  void it("blocks symlinks and directory/filesystem write failures in config.json, node-identity.json, and daemon.endpoint with controlled StarClientError and exit code 1", async () => {
+    const sb = createSetupSandbox("symlink-io");
+    mkdirSync(sb.stateDir, { recursive: true, mode: 0o700 });
+    const stateReal = realpathSync(sb.stateDir);
+    const client = createStarClient({ env: sb.env });
+
+    // 1. config.json as symlink pointing to external file -> read and write refused, target untouched.
+    const externalTarget = path.join(sb.rootDir, "external-target.json");
+    const externalBody = JSON.stringify({
+      schemaVersion: 1,
+      defaultHubUrl: "http://127.0.0.1:4399",
+      hubs: {
+        "http://127.0.0.1:4399": {
+          ingestToken: "tok_external_untouched",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    writeFileSync(externalTarget, externalBody, "utf8");
+    const configPath = path.join(stateReal, "config.json");
+    symlinkSync(externalTarget, configPath);
+
+    await expectStarError(
+      client.configureNode({
+        hubUrl: "http://127.0.0.1:4310",
+        ingestToken: "tok_new_attempt",
+      }),
+      {
+        category: "config_conflict",
+        notContaining: ["tok_new_attempt", "tok_external_untouched"],
+      },
+    );
+    const cliSymlinkRes = await runSourceCliCommand({
+      args: ["setup", "--hub-url", "http://127.0.0.1:4310", "--token-stdin"],
+      cwd: sb.rootDir,
+      env: sb.env,
+      stdin: "tok_new_attempt\n",
+    });
+    assert.equal(cliSymlinkRes.exitCode, 1);
+    assert.equal(lstatSync(configPath).isSymbolicLink(), true);
+    assert.equal(readFileSync(externalTarget, "utf8"), externalBody);
+
+    // 2. config.json as dangling symlink -> treated as corrupt (never missing), write refused, target not created.
+    rmSync(configPath);
+    const danglingTarget = path.join(sb.rootDir, "dangling-target.json");
+    symlinkSync(danglingTarget, configPath);
+    await expectStarError(client.configureNode({ noHub: true }), {
+      category: "config_conflict",
+    });
+    assert.equal(existsSync(danglingTarget), false);
+    assert.equal(lstatSync(configPath).isSymbolicLink(), true);
+
+    // 3. config.json as a directory -> EISDIR / non-regular write blocked with StarClientError and exit code 1.
+    rmSync(configPath);
+    mkdirSync(configPath);
+    await expectStarError(client.configureNode({ noHub: true }), {
+      category: "config_conflict",
+    });
+    const cliDirRes = await runSourceCliCommand({
+      args: ["setup", "--no-hub"],
+      cwd: sb.rootDir,
+      env: sb.env,
+    });
+    assert.equal(cliDirRes.exitCode, 1);
+    assert.equal(lstatSync(configPath).isDirectory(), true);
+    rmSync(configPath, { recursive: true, force: true });
+
+    // 4. Parent of STAR_STATE_DIR is a regular file -> writeNodeConfigAtomic fails on mkdir/write and wraps as StarClientError (exit code 1, not 70).
+    const blockingFile = path.join(sb.rootDir, "not-a-dir");
+    writeFileSync(blockingFile, "blocker\n", "utf8");
+    const blockedEnv = {
+      ...sb.env,
+      STAR_STATE_DIR: path.join(blockingFile, "nested-state"),
+    };
+    const blockedClient = createStarClient({ env: blockedEnv });
+    await expectStarError(blockedClient.configureNode({ noHub: true }), {
+      category: "config_conflict",
+    });
+    const blockedCliRes = await runSourceCliCommand({
+      args: ["setup", "--no-hub"],
+      cwd: sb.rootDir,
+      env: blockedEnv,
+    });
+    assert.equal(blockedCliRes.exitCode, 1);
+
+    // 5. node-identity.json as symlink (pointing externally and dangling) -> blocked cleanly with exit code 1.
+    const anchorPath = path.join(stateReal, "node-identity.json");
+    const externalAnchor = path.join(sb.rootDir, "external-anchor.json");
+    writeFileSync(
+      externalAnchor,
+      JSON.stringify({
+        schemaVersion: 1,
+        nodeId: "spoofed-node",
+        initializedAt: "2026-01-01T00:00:00.000Z",
+      }),
+      "utf8",
+    );
+    symlinkSync(externalAnchor, anchorPath);
+    await expectStarError(client.configureNode({ noHub: true }), {
+      category: "node_conflict",
+      code: "NODE_IDENTITY_CONFLICT",
+    });
+    const cliAnchorSym = await runSourceCliCommand({
+      args: ["setup", "--no-hub"],
+      cwd: sb.rootDir,
+      env: sb.env,
+    });
+    assert.equal(cliAnchorSym.exitCode, 1);
+    rmSync(anchorPath);
+
+    // 6. daemon.endpoint as symlink -> daemon refuses to follow or overwrite external file.
+    const victimEndpointFile = path.join(sb.rootDir, "victim-endpoint.txt");
+    writeFileSync(victimEndpointFile, "keep-me\n", "utf8");
+    const endpointPath = path.join(stateReal, "daemon.endpoint");
+    symlinkSync(victimEndpointFile, endpointPath);
+    await expectStarError(client.startDaemon(), {
+      category: "transport_failed",
+    });
+    assert.equal(readFileSync(victimEndpointFile, "utf8"), "keep-me\n");
+    assert.equal(lstatSync(endpointPath).isSymbolicLink(), true);
+  });
+
+  void it("recovers corrupt regular-file config.json on explicit setup in cold and live states while preserving initialized nodeId, referenced in-memory credentials, and --apply protection", async () => {
+    const sb = createSetupSandbox("corrupt-recover");
+    const repo = initTempGitRepo(path.join(sb.rootDir, "repo"));
+    installMockOpencodeForSetupTests({
+      binDir: sb.binDir,
+      envDumpDir: path.join(sb.rootDir, "child-env"),
+    });
+    const client = createStarClient({ cwd: repo, env: sb.env });
+    mkdirSync(sb.stateDir, { recursive: true, mode: 0o700 });
+    const stateReal = realpathSync(sb.stateDir);
+    const configPath = path.join(stateReal, "config.json");
+
+    // 1. Cold uninitialized: --apply fails with NODE_CONFIG_CORRUPT, explicit setup repairs config.json.
+    writeFileSync(configPath, "{ broken cold json", "utf8");
+    await expectStarError(client.configureNode({ applyOnly: true }), {
+      category: "config_conflict",
+      code: "NODE_CONFIG_CORRUPT",
+    });
+    assert.equal(readFileSync(configPath, "utf8"), "{ broken cold json");
+
+    const hubA = "http://127.0.0.1:4331";
+    const tokA = "tok_cold_recover_a";
+    const coldFixed = await client.configureNode({
+      nodeName: "recover-node-1",
+      hubUrl: hubA,
+      ingestToken: tokA,
+    });
+    assert.equal(coldFixed.saved, true);
+    assert.equal(coldFixed.preConfiguredNodeId, "recover-node-1");
+    assert.equal(coldFixed.archiveHubUrl, hubA);
+    assert.equal(statSync(configPath).mode & 0o777, 0o600);
+
+    // 2. Start daemon to anchor node-identity.json, stop, corrupt config schema, recover cold preserving nodeId.
+    const started1 = await client.startDaemon();
+    assert.equal(started1.nodeId, "recover-node-1");
+    await stopPidIfAlive(started1.pid);
+
+    writeFileSync(
+      configPath,
+      JSON.stringify({ schemaVersion: 999, wrong: true }),
+      "utf8",
+    );
+    const coldNoHubFixed = await client.configureNode({ noHub: true });
+    assert.equal(coldNoHubFixed.saved, true);
+    assert.equal(coldNoHubFixed.nodeId, "recover-node-1");
+    assert.equal(coldNoHubFixed.archiveMode, "local_only");
+    const diskAfterColdNoHub = readNodeConfig(stateReal, {
+      expectedNodeId: "recover-node-1",
+    });
+    assert.equal(diskAfterColdNoHub.kind, "ok");
+    if (diskAfterColdNoHub.kind === "ok") {
+      assert.equal(diskAfterColdNoHub.config.nodeId, "recover-node-1");
+    }
+
+    // 3. Start daemon WITH corrupt config.json (restricted configState = "corrupt"), then recover live.
+    writeFileSync(configPath, "{ corrupt on boot", "utf8");
+    const startedCorrupt = await client.startDaemon();
+    assert.equal(startedCorrupt.running, true);
+    assert.equal(startedCorrupt.config.configState, "corrupt");
+    const originalPid = startedCorrupt.pid;
+
+    await expectStarError(client.configureNode({ applyOnly: true }), {
+      category: "config_conflict",
+      code: "NODE_CONFIG_CORRUPT",
+    });
+    assert.equal(readFileSync(configPath, "utf8"), "{ corrupt on boot");
+
+    const liveBootRecover = await client.configureNode({
+      hubUrl: hubA,
+      ingestToken: tokA,
+    });
+    assert.equal(liveBootRecover.saved, true);
+    assert.equal(liveBootRecover.appliedToDaemon, true);
+    assert.equal(liveBootRecover.pid, originalPid);
+    assert.equal(liveBootRecover.archiveHubUrl, hubA);
+    const statusRecovered = await client.getDaemonStatus();
+    assert.equal(statusRecovered.config.configState, "ok");
+    assert.equal(statusRecovered.config.archiveHubUrl, hubA);
+    assert.equal(statusRecovered.config.hasPendingConfigChanges, false);
+
+    // 4. Create an open session archived to Hub A so Hub A credentials are actively referenced,
+    //    then corrupt config.json on disk while daemon is running with Hub A in memory.
+    const openSes = await client.createSession({
+      harness: "opencode",
+      model: "acme/shared-model",
+      workspace: "inherit",
+    });
+    assert.equal(openSes.session.archiveHubUrl, hubA);
+
+    writeFileSync(configPath, "{ broken while running", "utf8");
+    await expectStarError(client.configureNode({ applyOnly: true }), {
+      category: "config_conflict",
+      code: "NODE_CONFIG_CORRUPT",
+    });
+    assert.equal(readFileSync(configPath, "utf8"), "{ broken while running");
+
+    // 4a. --auth-only repair preserves in-memory defaultHubUrl (Hub A) and Hub A token while adding Hub C.
+    const hubC = "http://127.0.0.1:4333";
+    const tokC = "tok_recover_auth_only_c";
+    const authOnlyRecover = await client.configureNode({
+      authOnly: true,
+      hubUrl: hubC,
+      ingestToken: tokC,
+    });
+    assert.equal(authOnlyRecover.appliedToDaemon, true);
+    assert.equal(authOnlyRecover.archiveHubUrl, hubA);
+    assert.equal(authOnlyRecover.configuredHubUrls.includes(hubA), true);
+    assert.equal(authOnlyRecover.configuredHubUrls.includes(hubC), true);
+    const diskAfterAuthOnly = readNodeConfig(stateReal, {
+      expectedNodeId: "recover-node-1",
+    });
+    assert.equal(diskAfterAuthOnly.kind, "ok");
+    if (diskAfterAuthOnly.kind === "ok") {
+      assert.equal(diskAfterAuthOnly.config.defaultHubUrl, hubA);
+      assert.equal(diskAfterAuthOnly.config.hubs[hubA]?.ingestToken, tokA);
+      assert.equal(diskAfterAuthOnly.config.hubs[hubC]?.ingestToken, tokC);
+    }
+
+    // 4b. Corrupt again and switch to Hub B via CLI -> repairs config and retains referenced Hub A token on disk.
+    writeFileSync(configPath, "{ broken before switch", "utf8");
+    const hubB = "http://127.0.0.1:4332";
+    const tokB = "tok_recover_switch_b";
+    const switchRecover = await runSourceCliCommand({
+      args: ["setup", "--hub-url", hubB, "--token-stdin"],
+      cwd: repo,
+      env: sb.env,
+      stdin: `${tokB}\n`,
+    });
+    assert.equal(switchRecover.exitCode, 0, switchRecover.stderr);
+    const switchPayload = parseSetupCliEnvelope(switchRecover.stdout);
+    assert.equal(switchPayload.data.archiveHubUrl, hubB);
+    assert.ok(
+      Array.isArray(switchPayload.data.configuredHubUrls) &&
+        switchPayload.data.configuredHubUrls.includes(hubA) &&
+        switchPayload.data.configuredHubUrls.includes(hubB),
+    );
+    const diskAfterSwitch = readNodeConfig(stateReal, {
+      expectedNodeId: "recover-node-1",
+    });
+    assert.equal(diskAfterSwitch.kind, "ok");
+    if (diskAfterSwitch.kind === "ok") {
+      assert.equal(diskAfterSwitch.config.defaultHubUrl, hubB);
+      assert.equal(diskAfterSwitch.config.hubs[hubA]?.ingestToken, tokA);
+      assert.equal(diskAfterSwitch.config.hubs[hubB]?.ingestToken, tokB);
+    }
+
+    // 4c. Corrupt again and run --no-hub while Hub A still has open session -> preserves Hub A, clears default.
+    writeFileSync(configPath, "{ broken before no-hub", "utf8");
+    const noHubRecover = await client.configureNode({ noHub: true });
+    assert.equal(noHubRecover.archiveMode, "local_only");
+    assert.equal(noHubRecover.configuredHubUrls.includes(hubA), true);
+    const diskAfterNoHub = readNodeConfig(stateReal, {
+      expectedNodeId: "recover-node-1",
+    });
+    assert.equal(diskAfterNoHub.kind, "ok");
+    if (diskAfterNoHub.kind === "ok") {
+      assert.equal(diskAfterNoHub.config.defaultHubUrl, null);
+      assert.equal(diskAfterNoHub.config.hubs[hubA]?.ingestToken, tokA);
+    }
+  });
+
+  void it(
+    "keeps retired hub credentials while closed sessions retain worktrees until gc reclaims them and Hub confirms updateSessionWorkspace, and prunes unreferenced retired hubs at startup",
+    { timeout: 60_000 },
+    async () => {
+      const sb = createSetupSandbox("wt-retain-hub");
+      const repo = initTempGitRepo(path.join(sb.rootDir, "repo"));
+      installMockOpencodeForSetupTests({
+        binDir: sb.binDir,
+        envDumpDir: path.join(sb.rootDir, "child-env"),
+      });
+
+      const tokA = "tok_wt_hub_a";
+      const readA = "read_wt_hub_a";
+      const tokB = "tok_wt_hub_b";
+      const readB = "read_wt_hub_b";
+
+      const hubA = await startBuiltHubServer({
+        dbPath: path.join(sb.rootDir, "hub-a.sqlite"),
+        ingestToken: tokA,
+        readToken: readA,
+      });
+      activeCleanups.push(() => hubA.stop());
+      const hubB = await startBuiltHubServer({
+        dbPath: path.join(sb.rootDir, "hub-b.sqlite"),
+        ingestToken: tokB,
+        readToken: readB,
+      });
+      activeCleanups.push(() => hubB.stop());
+
+      const client = createStarClient({ cwd: repo, env: sb.env });
+      await client.configureNode({
+        nodeName: "wt-prune-node",
+        hubUrl: hubA.baseUrl,
+        ingestToken: tokA,
+      });
+      const started = await client.startDaemon();
+      assert.equal(started.running, true);
+
+      // Create worktree session archived to Hub A, dirty the worktree so close retains it.
+      const inv = await client.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "worktree",
+        prompt: "create-worktree-session",
+      });
+      const wtPath = inv.session.workspace.worktreePath;
+      assert.ok(wtPath !== undefined);
+      await waitFor(
+        async () => {
+          const st = await client.getTurnStatus({ turnId: inv.turn.turnId });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "worktree turn completion",
+      );
+
+      const dirtyFile = path.join(wtPath, "keep-me-dirty.txt");
+      writeFileSync(dirtyFile, "uncommitted work\n", "utf8");
+      const closed = await client.closeSession({
+        sessionId: inv.session.sessionId,
+      });
+      assert.equal(closed.session.lifecycle, "closed");
+      assert.equal(closed.worktreeRetained, true);
+
+      const fetchHubSession = async (baseUrl: string, readToken: string) => {
+        const res = await fetch(
+          `${baseUrl}/api/v1/sessions/${inv.session.sessionId}`,
+          { headers: { authorization: `Bearer ${readToken}` } },
+        );
+        if (res.status !== 200) {
+          return undefined;
+        }
+        return (await res.json()) as {
+          readonly session: {
+            readonly lifecycle: string;
+            readonly workspace: { readonly worktreeRetained: boolean };
+          };
+        };
+      };
+
+      // Wait for Hub A to receive the closed session with worktreeRetained: true (outbox drained).
+      await waitFor(
+        async () => {
+          const detail = await fetchHubSession(hubA.baseUrl, readA);
+          return detail?.session.lifecycle === "closed" &&
+            detail.session.workspace.worktreeRetained === true
+            ? detail
+            : undefined;
+        },
+        10_000,
+        "Hub A close sync with retained worktree",
+      );
+
+      // Switch default Hub A -> B while S1 is closed and outbox is empty, but worktree_retained = 1!
+      const switched = await client.configureNode({
+        hubUrl: hubB.baseUrl,
+        ingestToken: tokB,
+      });
+      assert.equal(switched.archiveHubUrl, hubB.baseUrl);
+      assert.equal(
+        switched.configuredHubUrls.includes(hubA.baseUrl),
+        true,
+        "Retired Hub A credential must be retained while closed session still retains worktree",
+      );
+
+      // Restart daemon with an additional unreferenced stale hub in config.json:
+      // startup prune must remove the stale unreferenced hub while preserving Hub A (worktree_retained = 1).
+      await stopPidIfAlive(started.pid);
+      const stateReal = realpathSync(sb.stateDir);
+      const currentDisk = readNodeConfig(stateReal, {
+        expectedNodeId: "wt-prune-node",
+      });
+      assert.equal(currentDisk.kind, "ok");
+      const staleUnreferencedHub = "http://127.0.0.1:4998";
+      if (currentDisk.kind === "ok") {
+        writeNodeConfigAtomic(stateReal, {
+          ...currentDisk.config,
+          hubs: {
+            ...currentDisk.config.hubs,
+            [staleUnreferencedHub]: {
+              ingestToken: "tok_stale_unreferenced",
+              updatedAt: new Date().toISOString(),
+            },
+          },
+        });
+      }
+      const restarted = await client.startDaemon();
+      assert.equal(restarted.running, true);
+      const diskAfterRestart = readNodeConfig(stateReal, {
+        expectedNodeId: "wt-prune-node",
+      });
+      assert.equal(diskAfterRestart.kind, "ok");
+      if (diskAfterRestart.kind === "ok") {
+        assert.equal(
+          diskAfterRestart.config.hubs[staleUnreferencedHub],
+          undefined,
+          "Unreferenced retired hub should be pruned on daemon startup",
+        );
+        assert.ok(
+          diskAfterRestart.config.hubs[hubA.baseUrl] !== undefined,
+          "Hub A credential must survive startup prune while worktree_retained = 1",
+        );
+      }
+
+      // Now remove the dirty file and run gc -> updates session workspace (worktreeRetained=false)
+      // and syncs to Hub A using retained hubs[A], then prunes hubs[A] only after Hub A acks!
+      rmSync(dirtyFile, { force: true });
+      const gcRes = await client.gc();
+      assert.equal(gcRes.removedWorktreePaths.includes(wtPath), true);
+
+      await waitFor(
+        async () => {
+          const detail = await fetchHubSession(hubA.baseUrl, readA);
+          return detail?.session.workspace.worktreeRetained === false
+            ? detail
+            : undefined;
+        },
+        10_000,
+        "Hub A sync of worktreeRetained=false after gc",
+      );
+
+      await waitFor(
+        async () => {
+          const disk = readNodeConfig(stateReal, {
+            expectedNodeId: "wt-prune-node",
+          });
+          return disk.kind === "ok" &&
+            disk.config.hubs[hubA.baseUrl] === undefined
+            ? true
+            : undefined;
+        },
+        10_000,
+        "post-gc post-ack pruning of retired Hub A credential",
+      );
+    },
+  );
+
+  void it(
+    "suppresses startup ephemeral STAR_HUB_URL on star setup --apply when config.json sets defaultHubUrl to null while retaining ephemeral token for existing backlog",
+    { timeout: 60_000 },
+    async () => {
+      const sb = createSetupSandbox("ephem-apply");
+      const repo = initTempGitRepo(path.join(sb.rootDir, "repo"));
+      installMockOpencodeForSetupTests({
+        binDir: sb.binDir,
+        envDumpDir: path.join(sb.rootDir, "child-env"),
+      });
+
+      const tokA = "tok_ephem_apply_a";
+      const readA = "read_ephem_apply_a";
+      const hubADb = path.join(sb.rootDir, "hub-a.sqlite");
+      let hubA = await startBuiltHubServer({
+        dbPath: hubADb,
+        ingestToken: tokA,
+        readToken: readA,
+      });
+      activeCleanups.push(() => hubA.stop());
+
+      const ephemEnv = {
+        ...sb.env,
+        STAR_HUB_URL: hubA.baseUrl,
+        STAR_HUB_INGEST_TOKEN: tokA,
+      };
+      const ephemClient = createStarClient({ cwd: repo, env: ephemEnv });
+      const started = await ephemClient.startDaemon();
+      assert.equal(started.running, true);
+      assert.equal(started.config.archiveMode, "hub");
+      assert.equal(started.config.archiveHubUrl, hubA.baseUrl);
+      assert.equal(started.config.effectiveSource, "ephemeral_env");
+
+      // Take Hub A offline, create & close S_ephem so Hub A backlog sits in outbox.
+      await hubA.stop();
+      const sEphem = await ephemClient.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        prompt: "ephem-before-apply-null",
+      });
+      await waitFor(
+        async () => {
+          const st = await ephemClient.getTurnStatus({
+            turnId: sEphem.turn.turnId,
+          });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "ephemeral turn completion",
+      );
+      await ephemClient.closeSession({
+        sessionId: sEphem.session.sessionId,
+      });
+
+      // --auth-only must keep clearEphemeralDefault: false (preserving ephemeral_env default).
+      const authOnlyRes = await runSourceCliCommand({
+        args: [
+          "setup",
+          "--auth-only",
+          "--hub-url",
+          "http://127.0.0.1:4391",
+          "--token-stdin",
+        ],
+        cwd: repo,
+        env: ephemEnv,
+        stdin: "tok_other_hub_4391\n",
+      });
+      assert.equal(authOnlyRes.exitCode, 0, authOnlyRes.stderr);
+      const authOnlyPayload = parseSetupCliEnvelope(authOnlyRes.stdout);
+      assert.equal(authOnlyPayload.data.effectiveSource, "ephemeral_env");
+      assert.equal(authOnlyPayload.data.archiveHubUrl, hubA.baseUrl);
+
+      // Manually edit config.json with defaultHubUrl: null and run star setup --apply -> must clear ephemeral default.
+      const stateReal = realpathSync(sb.stateDir);
+      writeNodeConfigAtomic(stateReal, {
+        schemaVersion: 1,
+        nodeId: started.nodeId,
+        defaultHubUrl: null,
+        hubs: {},
+        updatedAt: new Date().toISOString(),
+      });
+      const applyRes = await runSourceCliCommand({
+        args: ["setup", "--apply"],
+        cwd: repo,
+        env: ephemEnv,
+      });
+      assert.equal(applyRes.exitCode, 0, applyRes.stderr);
+      const applyPayload = parseSetupCliEnvelope(applyRes.stdout);
+      assert.equal(applyPayload.data.archiveMode, "local_only");
+      assert.equal(applyPayload.data.effectiveSource, "none");
+      assert.equal(applyPayload.data.archiveHubUrl, undefined);
+
+      const statusAfterApply = await ephemClient.getDaemonStatus();
+      assert.equal(statusAfterApply.config.archiveMode, "local_only");
+      assert.equal(statusAfterApply.config.effectiveSource, "none");
+      assert.equal(statusAfterApply.config.archiveHubUrl, undefined);
+
+      // New sessions must remain local_only, while Hub A backlog still syncs using retained #ephemeralHubTokens.
+      const sLocal = await ephemClient.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        prompt: "local-after-apply-null",
+      });
+      assert.equal(sLocal.session.archiveMode, "local_only");
+      await waitFor(
+        async () => {
+          const st = await ephemClient.getTurnStatus({
+            turnId: sLocal.turn.turnId,
+          });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "local turn completion after --apply",
+      );
+      await ephemClient.closeSession({ sessionId: sLocal.session.sessionId });
+
+      hubA = await startBuiltHubServer({
+        dbPath: hubADb,
+        ingestToken: tokA,
+        readToken: readA,
+        port: hubA.port,
+      });
+      await waitFor(
+        async () => {
+          const idsA = await listHubSessionIds(hubA.baseUrl, readA);
+          return idsA.includes(sEphem.session.sessionId) ? idsA : undefined;
+        },
+        10_000,
+        "ephemeral backlog sync after --apply cleared ephemeral default",
+      );
+      const finalHubAIds = await listHubSessionIds(hubA.baseUrl, readA);
+      assert.deepStrictEqual(finalHubAIds, [sEphem.session.sessionId]);
+    },
+  );
+
+  void it("refuses --node-name rename in cold state when only node-identity.json or only star.sqlite exists without altering config.json", async () => {
+    // 1. Cold state with only node-identity.json + config.json (no star.sqlite).
+    const sbAnchor = createSetupSandbox("cold-anchor-rename");
+    const stateAnchor = realpathSync(
+      (() => {
+        mkdirSync(sbAnchor.stateDir, { recursive: true, mode: 0o700 });
+        return sbAnchor.stateDir;
+      })(),
+    );
+    ensureNodeIdentityAnchor(stateAnchor, "anchored-cold-node");
+    const savedAnchorCfg = writeNodeConfigAtomic(stateAnchor, {
+      schemaVersion: 1,
+      nodeId: "anchored-cold-node",
+      defaultHubUrl: "http://127.0.0.1:4351",
+      hubs: {
+        "http://127.0.0.1:4351": {
+          ingestToken: "tok_anchor_keep",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const rawAnchorCfgBefore = readFileSync(savedAnchorCfg.configPath, "utf8");
+
+    const cliAnchorRename = await runSourceCliCommand({
+      args: ["setup", "--node-name", "different-cold-node"],
+      cwd: sbAnchor.rootDir,
+      env: sbAnchor.env,
+    });
+    assert.equal(cliAnchorRename.exitCode, 1);
+    assert.equal(
+      parseSetupCliEnvelope(cliAnchorRename.stderr).data.code,
+      "NODE_ALREADY_INITIALIZED",
+    );
+    assert.equal(
+      readFileSync(savedAnchorCfg.configPath, "utf8"),
+      rawAnchorCfgBefore,
+    );
+    assert.equal(existsSync(path.join(stateAnchor, "star.sqlite")), false);
+
+    // 2. Cold state with only star.sqlite + config.json (no node-identity.json).
+    const sbSqlite = createSetupSandbox("cold-sqlite-rename");
+    mkdirSync(sbSqlite.stateDir, { recursive: true, mode: 0o700 });
+    const stateSqlite = realpathSync(sbSqlite.stateDir);
+    const storage = new StarStorage({
+      dbPath: path.join(stateSqlite, "star.sqlite"),
+      stateDir: stateSqlite,
+      nodeId: "sqlite-cold-node",
+    });
+    storage.close();
+    const savedSqliteCfg = writeNodeConfigAtomic(stateSqlite, {
+      schemaVersion: 1,
+      defaultHubUrl: "http://127.0.0.1:4352",
+      hubs: {
+        "http://127.0.0.1:4352": {
+          ingestToken: "tok_sqlite_keep",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const rawSqliteCfgBefore = readFileSync(savedSqliteCfg.configPath, "utf8");
+
+    const clientSqlite = createStarClient({ env: sbSqlite.env });
+    await expectStarError(
+      clientSqlite.configureNode({
+        nodeName: "different-sqlite-node",
+        hubUrl: "http://127.0.0.1:4353",
+        ingestToken: "tok_should_not_save",
+      }),
+      {
+        category: "node_conflict",
+        code: "NODE_ALREADY_INITIALIZED",
+        notContaining: ["tok_should_not_save"],
+      },
+    );
+    const cliSqliteRename = await runSourceCliCommand({
+      args: ["setup", "--node-name", "different-sqlite-node"],
+      cwd: sbSqlite.rootDir,
+      env: sbSqlite.env,
+    });
+    assert.equal(cliSqliteRename.exitCode, 1);
+    assert.equal(
+      parseSetupCliEnvelope(cliSqliteRename.stderr).data.code,
+      "NODE_ALREADY_INITIALIZED",
+    );
+    assert.equal(
+      readFileSync(savedSqliteCfg.configPath, "utf8"),
+      rawSqliteCfgBefore,
+    );
+    assert.equal(
+      existsSync(path.join(stateSqlite, "node-identity.json")),
+      false,
+    );
+  });
+
+  void it("aborts pending --token-stdin read immediately on signal (SIGINT/SIGTERM) with controlled cancellation failure", async () => {
+    const sb = createSetupSandbox("stdin-abort");
+
+    // 1. Handler-level AbortSignal cancels a hanging async stdin iterator immediately.
+    const ac = new AbortController();
+    let iteratorReturned = false;
+    const hangingStdin: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        let count = 0;
+        let cancelPending: (() => void) | undefined;
+        return {
+          async next() {
+            count += 1;
+            if (count === 1) {
+              return { value: "partial_secret_prefix", done: false };
+            }
+            return await new Promise<IteratorResult<string>>((resolve) => {
+              cancelPending = () => resolve({ value: undefined, done: true });
+            });
+          },
+          async return() {
+            iteratorReturned = true;
+            cancelPending?.();
+            return { value: undefined, done: true };
+          },
+        };
+      },
+    };
+    const setupPromise = executeSetupCommand(
+      {
+        cwd: sb.rootDir,
+        env: sb.env,
+        stdin: hangingStdin,
+        signal: ac.signal,
+      },
+      {
+        hubUrl: "http://127.0.0.1:4360",
+        tokenStdin: true,
+        noHub: false,
+        authOnly: false,
+        apply: false,
+      },
+    );
+    setTimeout(() => ac.abort("SIGTERM"), 30);
+    const abortRes = await setupPromise;
+    assert.equal(abortRes.kind, "failure");
+    if (abortRes.kind === "failure") {
+      assert.equal(abortRes.category, "aborted");
+      assert.equal(abortRes.code, "OPERATION_ABORTED");
+      assert.equal(abortRes.message.includes("partial_secret_prefix"), false);
+    }
+    assert.equal(iteratorReturned, true);
+    assert.equal(existsSync(sb.stateDir), false);
+
+    // 2. Real CLI subprocess with open stdin pipe exits cleanly with exitCode 1 on SIGTERM (not hanging or 70).
+    const cliEntry = path.join(packageRoot, "src", "cli.ts");
+    const child = spawn(
+      process.execPath,
+      [
+        "--disable-warning=ExperimentalWarning",
+        "--conditions=source",
+        cliEntry,
+        "setup",
+        "--hub-url",
+        "http://127.0.0.1:4360",
+        "--token-stdin",
+      ],
+      {
+        cwd: sb.rootDir,
+        env: sb.env,
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+
+    const exitResult = await new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolve, reject) => {
+      const killer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("CLI subprocess hung on stdin read after SIGTERM"));
+      }, 5000);
+      setTimeout(() => {
+        child.kill("SIGTERM");
+      }, 150);
+      child.once("error", (err) => {
+        clearTimeout(killer);
+        reject(err);
+      });
+      child.once("close", (code, sig) => {
+        clearTimeout(killer);
+        resolve({ code, signal: sig });
+      });
+    });
+    assert.equal(exitResult.signal, null);
+    assert.equal(exitResult.code, 1, `stdout=${stdout} stderr=${stderr}`);
+    const errEnv = parseSetupCliEnvelope(stderr);
+    assert.equal(errEnv.data.code, "OPERATION_ABORTED");
+    assert.equal(existsSync(sb.stateDir), false);
+  });
 });

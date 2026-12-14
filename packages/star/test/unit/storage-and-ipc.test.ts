@@ -3,8 +3,10 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1627,6 +1629,66 @@ void describe("IPC endpoint and SQLite storage", () => {
       });
       assert.equal(statSync(stateDir).mode & 0o077, 0);
       assert.equal(statSync(saved.configPath).mode & 0o777, 0o600);
+
+      // Symlinked or non-regular config.json and node-identity.json must fail reads as corrupt
+      // (even when dangling) and refuse writes without modifying symlink targets.
+      const symDir = mkdtempSync(path.join(dir, "sym-"));
+      const extConfig = path.join(dir, "ext-config.json");
+      const extBody = JSON.stringify({
+        schemaVersion: 1,
+        defaultHubUrl: null,
+        hubs: {},
+        updatedAt: new Date().toISOString(),
+      });
+      writeFileSync(extConfig, extBody, "utf8");
+      const cfgLink = path.join(symDir, "config.json");
+      symlinkSync(extConfig, cfgLink);
+      assert.equal(readNodeConfig(symDir).kind, "corrupt");
+      assert.throws(() =>
+        writeNodeConfigAtomic(symDir, {
+          schemaVersion: 1,
+          defaultHubUrl: null,
+          hubs: {},
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+      assert.equal(lstatSync(cfgLink).isSymbolicLink(), true);
+      assert.equal(readFileSync(extConfig, "utf8"), extBody);
+
+      rmSync(cfgLink);
+      const danglingCfgTarget = path.join(dir, "dangling-cfg.json");
+      symlinkSync(danglingCfgTarget, cfgLink);
+      assert.equal(readNodeConfig(symDir).kind, "corrupt");
+      assert.throws(() =>
+        writeNodeConfigAtomic(symDir, {
+          schemaVersion: 1,
+          defaultHubUrl: null,
+          hubs: {},
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+      assert.equal(existsSync(danglingCfgTarget), false);
+
+      const anchorLink = path.join(symDir, "node-identity.json");
+      symlinkSync(path.join(dir, "dangling-anchor.json"), anchorLink);
+      assert.equal(readNodeIdentityAnchor(symDir).kind, "corrupt");
+      assert.equal(ensureNodeIdentityAnchor(symDir, "node-sym").kind, "corrupt");
+      assert.equal(existsSync(path.join(dir, "dangling-anchor.json")), false);
+
+      // Read-only owner directory (0o500) must not have write permissions restored by writeNodeConfigAtomic.
+      if (process.getuid?.() !== 0) {
+        const roDir = mkdtempSync(path.join(dir, "ro-"));
+        chmodSync(roDir, 0o500);
+        assert.throws(() =>
+          writeNodeConfigAtomic(roDir, {
+            schemaVersion: 1,
+            defaultHubUrl: null,
+            hubs: {},
+            updatedAt: new Date().toISOString(),
+          }),
+        );
+        assert.equal(statSync(roDir).mode & 0o777, 0o500);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

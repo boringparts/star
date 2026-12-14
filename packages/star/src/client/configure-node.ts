@@ -235,7 +235,9 @@ export async function executeConfigureNode(options: {
     const applied = await applyRunningDaemonConfig({
       env: options.env,
       status,
-      request: {},
+      request: {
+        clearEphemeralDefault: true,
+      },
       ...(signal !== undefined ? { signal } : {}),
     }).catch((error: unknown) => {
       throw options.mapRpcError(error, signal);
@@ -309,11 +311,21 @@ export async function executeConfigureNode(options: {
       ? { expectedNodeId: initializedNodeId }
       : undefined,
   );
-  if (existingDisk.kind === "corrupt") {
+  const isRecoverableCorruptDisk =
+    existingDisk.kind === "corrupt" &&
+    (existingDisk.corruptReason === "invalid_json" ||
+      existingDisk.corruptReason === "invalid_schema" ||
+      existingDisk.corruptReason === "node_id_conflict");
+  if (existingDisk.kind === "corrupt" && !isRecoverableCorruptDisk) {
     throw new StarClientError({
       category: "config_conflict",
       code: "NODE_CONFIG_CORRUPT",
-      message: `${existingDisk.error} Repair '${existingDisk.configPath}' before updating configuration so existing credentials are not lost.`,
+      message: existingDisk.error,
+      details: {
+        saved: false,
+        appliedToDaemon: false,
+        configPath: existingDisk.configPath,
+      },
       retryable: false,
     });
   }
@@ -355,7 +367,26 @@ export async function executeConfigureNode(options: {
     updatedAt: nowIso,
   };
 
-  const saved = writeNodeConfigAtomic(status.stateDirRealpath, nextConfig);
+  let saved: ReturnType<typeof writeNodeConfigAtomic>;
+  try {
+    saved = writeNodeConfigAtomic(status.stateDirRealpath, nextConfig);
+  } catch (error) {
+    if (isStarClientError(error)) {
+      throw error;
+    }
+    throw new StarClientError({
+      category: "config_conflict",
+      code: "CONFIG_WRITE_FAILED",
+      message: `Failed writing node configuration to '${existingDisk.configPath}': ${error instanceof Error ? error.message : String(error)}`,
+      details: {
+        saved: false,
+        appliedToDaemon: false,
+        configPath: existingDisk.configPath,
+      },
+      retryable: false,
+      cause: error,
+    });
+  }
 
   if (!status.running) {
     const summary = summarizeDaemonConfig({
@@ -389,6 +420,9 @@ export async function executeConfigureNode(options: {
 
   try {
     const shouldPrune = !op.authOnly && (op.noHub || op.hubUrl !== undefined);
+    const diskLostPriorState = existingDisk.kind !== "ok";
+    const preserveInMemoryDefaultHub =
+      diskLostPriorState && (op.authOnly || (!op.noHub && op.hubUrl === undefined));
     const applied = await applyRunningDaemonConfig({
       env: options.env,
       status,
@@ -398,6 +432,10 @@ export async function executeConfigureNode(options: {
           ? { preserveHubUrls: [op.hubUrl] }
           : {}),
         clearEphemeralDefault: op.noHub,
+        ...(diskLostPriorState ? { mergeReferencedInMemoryHubs: true } : {}),
+        ...(preserveInMemoryDefaultHub
+          ? { preserveInMemoryDefaultHub: true }
+          : {}),
       },
       ...(signal !== undefined ? { signal } : {}),
     });

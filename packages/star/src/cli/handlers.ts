@@ -1006,19 +1006,46 @@ export async function executeDaemonStartCommand(
 
 const MAX_STDIN_TOKEN_BYTES = 16 * 1024;
 
+function stopStdinStream(
+  stdin: AsyncIterable<string | Uint8Array>,
+  iterator: AsyncIterator<string | Uint8Array>,
+): void {
+  if ("pause" in stdin && typeof stdin.pause === "function") {
+    (stdin as { readonly pause: () => void }).pause();
+  }
+  if ("destroy" in stdin && typeof stdin.destroy === "function") {
+    (stdin as { readonly destroy: () => void }).destroy();
+  }
+  if ("unref" in stdin && typeof stdin.unref === "function") {
+    (stdin as { readonly unref: () => void }).unref();
+  }
+  void iterator.return?.().catch(() => {});
+}
+
 export async function readTokenFromStdin(
   stdin: string | AsyncIterable<string | Uint8Array> | undefined,
+  signal?: AbortSignal,
 ): Promise<
   | { readonly ok: true; readonly token: string }
   | {
       readonly ok: false;
-      readonly code: "INVALID_INGEST_TOKEN";
+      readonly category?: "invalid_argument" | "aborted";
+      readonly code: "INVALID_INGEST_TOKEN" | "OPERATION_ABORTED";
       readonly message: string;
     }
 > {
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      category: "aborted",
+      code: "OPERATION_ABORTED",
+      message: "Reading ingest token from stdin was aborted.",
+    };
+  }
   if (stdin === undefined) {
     return {
       ok: false,
+      category: "invalid_argument",
       code: "INVALID_INGEST_TOKEN",
       message: "No stdin stream available to read ingest token.",
     };
@@ -1027,6 +1054,7 @@ export async function readTokenFromStdin(
     if (Buffer.byteLength(stdin, "utf8") > MAX_STDIN_TOKEN_BYTES) {
       return {
         ok: false,
+        category: "invalid_argument",
         code: "INVALID_INGEST_TOKEN",
         message: "Ingest token read from stdin exceeds maximum length.",
       };
@@ -1039,6 +1067,7 @@ export async function readTokenFromStdin(
   ) {
     return {
       ok: false,
+      category: "invalid_argument",
       code: "INVALID_INGEST_TOKEN",
       message:
         "Ingest token must be piped via stdin when --token-stdin is specified; interactive prompting is not supported.",
@@ -1048,12 +1077,65 @@ export async function readTokenFromStdin(
   const decoder = new TextDecoder();
   let totalBytes = 0;
   let raw = "";
-  for await (const chunk of stdin) {
+  const iterator = stdin[Symbol.asyncIterator]();
+  const nextOrAbort = async (): Promise<
+    | { readonly aborted: true }
+    | {
+        readonly aborted: false;
+        readonly result: IteratorResult<string | Uint8Array>;
+      }
+  > => {
+    if (signal === undefined) {
+      return { aborted: false, result: await iterator.next() };
+    }
+    if (signal.aborted) {
+      return { aborted: true };
+    }
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<{ readonly aborted: true }>((resolve) => {
+      onAbort = () => resolve({ aborted: true });
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const nextPromise = iterator.next().then(
+      (result) => ({ aborted: false as const, result }),
+      (error: unknown) => {
+        if (signal.aborted) {
+          return { aborted: true as const };
+        }
+        throw error;
+      },
+    );
+    try {
+      return await Promise.race([nextPromise, abortPromise]);
+    } finally {
+      if (onAbort !== undefined) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+  };
+
+  while (true) {
+    const step = await nextOrAbort();
+    if (step.aborted) {
+      stopStdinStream(stdin, iterator);
+      return {
+        ok: false,
+        category: "aborted",
+        code: "OPERATION_ABORTED",
+        message: "Reading ingest token from stdin was aborted.",
+      };
+    }
+    if (step.result.done) {
+      break;
+    }
+    const chunk = step.result.value;
     if (typeof chunk === "string") {
       totalBytes += Buffer.byteLength(chunk, "utf8");
       if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+        stopStdinStream(stdin, iterator);
         return {
           ok: false,
+          category: "invalid_argument",
           code: "INVALID_INGEST_TOKEN",
           message: "Ingest token read from stdin exceeds maximum length.",
         };
@@ -1062,8 +1144,10 @@ export async function readTokenFromStdin(
     } else {
       totalBytes += chunk.byteLength;
       if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+        stopStdinStream(stdin, iterator);
         return {
           ok: false,
+          category: "invalid_argument",
           code: "INVALID_INGEST_TOKEN",
           message: "Ingest token read from stdin exceeds maximum length.",
         };
@@ -1100,11 +1184,11 @@ export async function executeSetupCommand(
     const client = createStarClient({ cwd: deps.cwd, env: deps.env });
     let ingestToken: string | undefined;
     if (input.tokenStdin) {
-      const tokenRes = await readTokenFromStdin(deps.stdin);
+      const tokenRes = await readTokenFromStdin(deps.stdin, deps.signal);
       if (!tokenRes.ok) {
         return {
           kind: "failure",
-          category: "invalid_argument",
+          category: tokenRes.category ?? "invalid_argument",
           code: tokenRes.code,
           message: tokenRes.message,
         };

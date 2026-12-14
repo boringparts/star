@@ -6,7 +6,6 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -31,6 +30,8 @@ import {
   readNodeConfig,
   readNodeIdentityAnchor,
   validateNodeNameEnv,
+  writeJsonFile0600Atomic,
+  writeTextFile0600Atomic,
 } from "../shared/node-config.ts";
 import { probeOwnerSocket } from "../shared/owner-probe.ts";
 import { ensureCanonicalDirectory, resolveStarPaths } from "../shared/paths.ts";
@@ -300,35 +301,17 @@ function reportFatalStartupError(
   const errorFilePath = env.STAR_STARTUP_ERROR_PATH;
   if (errorFilePath !== undefined && errorFilePath.length > 0) {
     try {
-      const tmp = `${errorFilePath}.tmp-${String(process.pid)}`;
-      writeFileSync(tmp, JSON.stringify(payload), {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      renameSync(tmp, errorFilePath);
+      writeTextFile0600Atomic(
+        errorFilePath,
+        JSON.stringify(payload),
+        "startup error file",
+      );
     } catch {
       // Best-effort diagnostic handoff to spawning client.
     }
   }
   process.stderr.write(`[${payload.code}] ${payload.message}\n`);
   process.exitCode = 1;
-}
-
-function writeJsonFileAtomic0600(filePath: string, value: unknown): void {
-  const tmpPath = `${filePath}.tmp-${String(process.pid)}-${randomBytes(4).toString("hex")}`;
-  try {
-    writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    if (process.platform !== "win32") {
-      chmodSync(tmpPath, 0o600);
-    }
-    renameSync(tmpPath, filePath);
-  } catch (error) {
-    rmSync(tmpPath, { force: true });
-    throw error;
-  }
 }
 
 async function runDaemon(): Promise<void> {
@@ -847,9 +830,17 @@ async function runDaemon(): Promise<void> {
       return;
     }
 
-    writeJsonFileAtomic0600(paths.ownerRecordPath, ownerRecord);
+    writeJsonFile0600Atomic(
+      paths.ownerRecordPath,
+      ownerRecord,
+      "daemon owner record",
+    );
     ownerRecordWritten = true;
-    writeFileSync(paths.endpointRecordPath, `${paths.ipcEndpoint}\n`, "utf8");
+    writeTextFile0600Atomic(
+      paths.endpointRecordPath,
+      `${paths.ipcEndpoint}\n`,
+      "daemon endpoint record",
+    );
     readyResolve();
   } catch (error) {
     reportFatalStartupError(daemonEnv, {

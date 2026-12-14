@@ -645,6 +645,12 @@ export class DaemonCoordinator {
       }
     });
     this.#reconcileStaleMissingTokenStates(initialArchive);
+    const retiredStartupHubs = Object.keys(this.#persistedHubTokens).filter(
+      (url) => url !== this.#persistedDefaultHubUrl,
+    );
+    if (retiredStartupHubs.length > 0) {
+      this.#pruneRetiredHubsIfUnreferenced(retiredStartupHubs);
+    }
     this.#syncer.start();
     if (options.enableBackgroundTelemetry === true) {
       this.startBackgroundTelemetry();
@@ -1235,39 +1241,69 @@ export class DaemonCoordinator {
     return this.#storage.isHubReferencedByOpenSessionOrOutbox(hubUrl);
   }
 
-  #pruneRetiredHubIfUnreferenced(targetHubUrl: string): void {
-    if (this.#shuttingDown || this.#configState !== "ok") {
+  #pruneRetiredHubsIfUnreferenced(targetHubUrls: readonly string[]): void {
+    if (
+      this.#shuttingDown ||
+      this.#configState !== "ok" ||
+      targetHubUrls.length === 0
+    ) {
       return;
     }
-    const normalized = normalizeHubUrl(targetHubUrl);
-    if (!normalized.ok) {
-      return;
+    const candidates = new Set<string>();
+    for (const rawUrl of targetHubUrls) {
+      const normalized = normalizeHubUrl(rawUrl);
+      if (!normalized.ok) {
+        continue;
+      }
+      if (
+        !this.#isHubReferencedForPrune(
+          normalized.hubUrl,
+          this.#persistedDefaultHubUrl,
+        )
+      ) {
+        candidates.add(normalized.hubUrl);
+      }
     }
-    const hubUrl = normalized.hubUrl;
-    if (this.#isHubReferencedForPrune(hubUrl, this.#persistedDefaultHubUrl)) {
+    if (candidates.size === 0) {
       return;
     }
     const disk = readNodeConfig(this.#stateDirRealpath, {
       expectedNodeId: this.#storage.nodeId,
     });
-    if (
-      disk.kind !== "ok" ||
-      disk.digest !== this.#loadedConfigDigest ||
-      disk.config.defaultHubUrl === hubUrl ||
-      disk.config.hubs[hubUrl] === undefined
-    ) {
+    if (disk.kind !== "ok" || disk.digest !== this.#loadedConfigDigest) {
+      return;
+    }
+    const toRemove = new Set<string>();
+    for (const hubUrl of candidates) {
+      if (
+        disk.config.defaultHubUrl !== hubUrl &&
+        disk.config.hubs[hubUrl] !== undefined &&
+        !this.#isHubReferencedForPrune(hubUrl, disk.config.defaultHubUrl)
+      ) {
+        toRemove.add(hubUrl);
+      }
+    }
+    if (toRemove.size === 0) {
       return;
     }
     const remainingHubs = Object.fromEntries(
-      Object.entries(disk.config.hubs).filter(([url]) => url !== hubUrl),
+      Object.entries(disk.config.hubs).filter(([url]) => !toRemove.has(url)),
     );
     const updatedConfig = {
       ...disk.config,
       hubs: remainingHubs,
       updatedAt: new Date().toISOString(),
     };
-    const saved = writeNodeConfigAtomic(this.#stateDirRealpath, updatedConfig);
-    this.#loadedConfigDigest = saved.digest;
+    try {
+      const saved = writeNodeConfigAtomic(
+        this.#stateDirRealpath,
+        updatedConfig,
+      );
+      this.#loadedConfigDigest = saved.digest;
+    } catch {
+      // Best-effort retired credential cleanup; ignore read-only or concurrent write failures.
+      return;
+    }
     const nextTokens: Record<string, string> = {};
     for (const [url, cred] of Object.entries(updatedConfig.hubs)) {
       nextTokens[url] = cred.ingestToken;
@@ -1275,6 +1311,10 @@ export class DaemonCoordinator {
     this.#persistedHubTokens = nextTokens;
     const effectiveArchive = this.getArchiveConfig();
     this.#reconcileStaleMissingTokenStates(effectiveArchive);
+  }
+
+  #pruneRetiredHubIfUnreferenced(targetHubUrl: string): void {
+    this.#pruneRetiredHubsIfUnreferenced([targetHubUrl]);
   }
 
   /**
@@ -1325,14 +1365,80 @@ export class DaemonCoordinator {
 
     let persistedConfig = diskConfig.config;
     let persistedDigest = diskConfig.digest;
+    let diskNeedsWrite = false;
+    const nowIso = new Date().toISOString();
+
+    if (
+      request?.preserveInMemoryDefaultHub === true &&
+      persistedConfig.defaultHubUrl === null &&
+      this.#persistedDefaultHubUrl !== null
+    ) {
+      const priorDefaultUrl = this.#persistedDefaultHubUrl;
+      const hasDiskToken = persistedConfig.hubs[priorDefaultUrl] !== undefined;
+      const priorToken = this.#persistedHubTokens[priorDefaultUrl];
+      if (
+        hasDiskToken ||
+        (priorToken !== undefined && priorToken.trim().length > 0)
+      ) {
+        const mergedHubs = { ...persistedConfig.hubs };
+        if (!hasDiskToken && priorToken !== undefined) {
+          mergedHubs[priorDefaultUrl] = {
+            ingestToken: priorToken,
+            updatedAt: nowIso,
+          };
+        }
+        persistedConfig = {
+          ...persistedConfig,
+          defaultHubUrl: priorDefaultUrl,
+          hubs: mergedHubs,
+          updatedAt: nowIso,
+        };
+        diskNeedsWrite = true;
+      }
+    }
+
+    if (request?.mergeReferencedInMemoryHubs === true) {
+      const mergedHubs = { ...persistedConfig.hubs };
+      let addedAny = false;
+      for (const [rawUrl, rawToken] of Object.entries(
+        this.#persistedHubTokens,
+      )) {
+        const normalized = normalizeHubUrl(rawUrl);
+        const url = normalized.ok ? normalized.hubUrl : rawUrl.trim();
+        const token = rawToken.trim();
+        if (token.length === 0 || mergedHubs[url] !== undefined) {
+          continue;
+        }
+        if (
+          url === persistedConfig.defaultHubUrl ||
+          this.#isHubReferencedForPrune(url, persistedConfig.defaultHubUrl)
+        ) {
+          mergedHubs[url] = {
+            ingestToken: token,
+            updatedAt: nowIso,
+          };
+          addedAny = true;
+        }
+      }
+      if (addedAny) {
+        persistedConfig = {
+          ...persistedConfig,
+          hubs: mergedHubs,
+          updatedAt: nowIso,
+        };
+        diskNeedsWrite = true;
+      }
+    }
+
+    const preserveSet = new Set<string>();
+    for (const rawUrl of request?.preserveHubUrls ?? []) {
+      const normalized = normalizeHubUrl(rawUrl);
+      preserveSet.add(normalized.ok ? normalized.hubUrl : rawUrl.trim());
+    }
+
     const prunedHubUrls: string[] = [];
 
     if (request?.pruneUnreferencedHubs === true) {
-      const preserveSet = new Set<string>();
-      for (const rawUrl of request.preserveHubUrls ?? []) {
-        const normalized = normalizeHubUrl(rawUrl);
-        preserveSet.add(normalized.ok ? normalized.hubUrl : rawUrl.trim());
-      }
       const retainedHubs: Record<
         string,
         (typeof persistedConfig.hubs)[string]
@@ -1352,14 +1458,18 @@ export class DaemonCoordinator {
         persistedConfig = {
           ...persistedConfig,
           hubs: retainedHubs,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
         };
-        const saved = writeNodeConfigAtomic(
-          this.#stateDirRealpath,
-          persistedConfig,
-        );
-        persistedDigest = saved.digest;
+        diskNeedsWrite = true;
       }
+    }
+
+    if (diskNeedsWrite) {
+      const saved = writeNodeConfigAtomic(
+        this.#stateDirRealpath,
+        persistedConfig,
+      );
+      persistedDigest = saved.digest;
     }
 
     const previousTokens = this.#persistedHubTokens;
@@ -1382,10 +1492,22 @@ export class DaemonCoordinator {
     const effectiveArchive = this.getArchiveConfig();
     this.#reconcileStaleMissingTokenStates(effectiveArchive);
 
+    const urlsToNotify = new Set<string>();
     for (const [url, token] of Object.entries(nextTokens)) {
       if (previousTokens[url] !== token) {
-        this.#syncer.notifyAuthUpdated(url);
+        urlsToNotify.add(url);
       }
+    }
+    for (const url of preserveSet) {
+      if (
+        nextTokens[url] !== undefined ||
+        this.resolveHubAuth(url).token !== null
+      ) {
+        urlsToNotify.add(url);
+      }
+    }
+    for (const url of urlsToNotify) {
+      this.#syncer.notifyAuthUpdated(url);
     }
     this.#syncer.kick({
       telemetryDirty:
@@ -1449,6 +1571,12 @@ export class DaemonCoordinator {
           ? "ephemeral_env"
           : "none";
 
+    const {
+      archiveHubUrl: _ignoredBaseHubUrl,
+      archiveConfigError: _ignoredBaseConfigError,
+      ...baseSummaryWithoutArchive
+    } = baseSummary;
+
     return {
       status: "running",
       running: true,
@@ -1464,7 +1592,7 @@ export class DaemonCoordinator {
       ipcEndpoint: this.#ipcEndpoint,
       ownerSocketPath: this.#ownerSocketPath,
       config: {
-        ...baseSummary,
+        ...baseSummaryWithoutArchive,
         ...(this.#configState === "corrupt"
           ? {
               configState: "corrupt" as const,

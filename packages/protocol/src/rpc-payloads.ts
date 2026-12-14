@@ -718,6 +718,8 @@ export const configApplyRequestSchema = z.strictObject({
   preserveHubUrls: z.array(z.string().min(1)).optional(),
   pruneUnreferencedHubs: z.boolean().optional(),
   clearEphemeralDefault: z.boolean().optional(),
+  mergeReferencedInMemoryHubs: z.boolean().optional(),
+  preserveInMemoryDefaultHub: z.boolean().optional(),
 });
 export type ConfigApplyRequest = z.output<typeof configApplyRequestSchema>;
 

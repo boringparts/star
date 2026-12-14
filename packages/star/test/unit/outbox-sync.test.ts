@@ -3037,9 +3037,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
   });
 
   void it("hot-applies persisted config via POST /v1/config/apply, preserves in-memory config on 409 corrupt, and prunes retired hubs post-drain", async () => {
-    const baseTmp = "/tmp/star-node-client-tmp/t12";
-    mkdirSync(baseTmp, { recursive: true });
-    const dir = realpathSync(mkdtempSync(path.join(baseTmp, "coord-apply-")));
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "star-coord-apply-")));
     const dbPath = path.join(dir, "star.sqlite");
 
     let srvA: ReturnType<typeof createServer> | undefined;
@@ -3286,9 +3284,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
   });
 
   void it("clears ephemeral env default on clearEphemeralDefault while retaining ephemeral token for existing backlog", async () => {
-    const baseTmp = "/tmp/star-node-client-tmp/t12";
-    mkdirSync(baseTmp, { recursive: true });
-    const dir = realpathSync(mkdtempSync(path.join(baseTmp, "coord-ephem-")));
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "star-coord-ephem-")));
     const dbPath = path.join(dir, "star.sqlite");
     const hubA = "http://hub-ephemeral.test:4310";
     let coord: DaemonCoordinator | undefined;
@@ -3422,6 +3418,153 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage.close();
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("clears exponential backoff immediately on --auth-only apply even when the persisted token is unchanged", async () => {
+    const dir = realpathSync(
+      mkdtempSync(path.join(tmpdir(), "star-coord-backoff-")),
+    );
+    const dbPath = path.join(dir, "star.sqlite");
+    let rejectWithError = true;
+    let attemptCount = 0;
+    let ackedSession = false;
+    let srv: ReturnType<typeof createServer> | undefined;
+    let coord: DaemonCoordinator | undefined;
+    try {
+      const server = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
+            attemptCount += 1;
+            if (rejectWithError) {
+              res.writeHead(503, { "content-type": "text/plain" });
+              res.end("temporarily unavailable");
+              return;
+            }
+            const body = hubIngestBatchRequestSchema.parse(
+              JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            );
+            if (body.sessions.length > 0) {
+              ackedSession = true;
+            }
+            const ack = hubIngestBatchAckSchema.parse({
+              acked: [
+                ...body.sessions.map((s) => ({
+                  factKind: "session" as const,
+                  factId: s.session.sessionId,
+                  factHash: s.factHash,
+                })),
+                ...body.quotaSnapshots.map((q) => ({
+                  factKind: "quota_snapshot" as const,
+                  factId: q.snapshotId,
+                  factHash: q.snapshotId,
+                })),
+              ],
+              unconfirmed: [],
+              conflicts: [],
+            });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(ack));
+            return;
+          }
+          res.writeHead(404).end();
+        });
+      });
+      srv = server;
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const addr = server.address();
+      if (addr === null || typeof addr === "string") {
+        throw new Error("Expected numeric port");
+      }
+      const hubA = `http://127.0.0.1:${String(addr.port)}`;
+
+      writeNodeConfigAtomic(dir, {
+        schemaVersion: 1,
+        nodeId: "node-backoff-unit",
+        defaultHubUrl: hubA,
+        hubs: {
+          [hubA]: {
+            ingestToken: "tok_same",
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-backoff-unit",
+      });
+      coord = new DaemonCoordinator({
+        storage,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+
+      storage.acceptCreate({
+        sessionId: "ses_backoff_1",
+        requestHash: "req_backoff_1",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        archiveMode: "hub",
+        archiveHubUrl: hubA,
+      });
+
+      const waitDeadline = Date.now() + 8000;
+      while (attemptCount < 5 && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(
+        attemptCount >= 5,
+        `Expected >= 5 failed attempts, got ${String(attemptCount)}`,
+      );
+
+      rejectWithError = false;
+      const app = createDaemonApp(coord);
+      const applyRes = await app.request("/v1/config/apply", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          pruneUnreferencedHubs: false,
+          preserveHubUrls: [hubA],
+          clearEphemeralDefault: false,
+        }),
+      });
+      assert.equal(applyRes.status, 200);
+
+      const syncDeadline = Date.now() + 600;
+      while (!ackedSession && Date.now() < syncDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(
+        ackedSession,
+        true,
+        "Expected same-token --auth-only apply to clear backoff and deliver immediately",
+      );
+    } finally {
+      if (coord !== undefined) {
+        await coord.shutdown();
+      }
+      await new Promise<void>((resolve) => {
+        if (srv !== undefined) {
+          srv.close(() => resolve());
+        } else {
+          resolve();
+        }
+      });
       rmSync(dir, { recursive: true, force: true });
     }
   });
