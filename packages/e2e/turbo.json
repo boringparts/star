@@ -36,8 +36,7 @@
         "@star/protocol#build",
         "@boringparts/star#build",
         "@boringparts/star-hub#build",
-        "//#prepare:npm-tarballs",
-        "//#prepare:hub-images"
+        "//#prepare:release-batch"
       ],
       "outputs": [],
       "passThroughEnv": [
@@ -58,8 +57,7 @@
         "@star/protocol#build",
         "@boringparts/star#build",
         "@boringparts/star-hub#build",
-        "//#prepare:npm-tarballs",
-        "//#prepare:hub-images"
+        "//#prepare:release-batch"
       ],
       "outputs": [],
       "passThroughEnv": [

@@ -82,8 +82,22 @@
         "REMOTE_CONTAINERS_IPC"
       ]
     },
+    "//#prepare:release-batch": {
+      "tags": ["work:preparation"],
+      "dependsOn": ["//#prepare:npm-tarballs", "//#prepare:hub-images"],
+      "cache": false,
+      "outputs": [],
+      "passThroughEnv": [
+        "STAR_RELEASE_BATCH_DIR",
+        "STAR_VERIFY_PLATFORMS",
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
+        "REMOTE_CONTAINERS_IPC"
+      ]
+    },
     "//#test:release": {
-      "dependsOn": ["//#prepare:npm-tarballs"],
+      "dependsOn": ["//#prepare:release-batch"],
       "tags": ["quality:heavy"],
       "cache": false,
       "outputs": [],
@@ -100,10 +114,6 @@
       "cache": false,
       "persistent": true,
       "tags": ["work:development"]
-    },
-    "//#publication:publish": {
-      "tags": ["work:release"],
-      "cache": false
     }
   },
   "boundaries": {

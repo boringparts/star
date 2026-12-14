@@ -1,5 +1,6 @@
 import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 /** Execution mode controlling zero-version and pending-changeset enforcement. */
 export type ReleasePlanMode = "candidate" | "release";
@@ -678,4 +679,134 @@ export async function resolveProductReleasePlan(options: {
       ],
     },
   };
+}
+
+const DEFAULT_WORKSPACE_ROOT = path.resolve(import.meta.dirname, "../..");
+
+function parseReleasePlanCliArgs(argv: readonly string[]):
+  | {
+      readonly ok: true;
+      readonly mode: ReleasePlanMode;
+      readonly workspaceRoot: string;
+      readonly json: boolean;
+    }
+  | { readonly ok: false; readonly message: string } {
+  let mode: ReleasePlanMode = "release";
+  let workspaceRoot = DEFAULT_WORKSPACE_ROOT;
+  let json = false;
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]!;
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
+    if (arg === "--mode") {
+      const next = argv[index + 1];
+      if (next !== "candidate" && next !== "release") {
+        return {
+          ok: false,
+          message: `--mode must be 'candidate' or 'release', got '${String(next)}'.`,
+        };
+      }
+      mode = next;
+      index += 1;
+      continue;
+    }
+    if (arg === "--workspace-root") {
+      const next = argv[index + 1];
+      if (
+        next === undefined ||
+        next.trim().length === 0 ||
+        next.startsWith("-")
+      ) {
+        return {
+          ok: false,
+          message: "Missing directory value for --workspace-root.",
+        };
+      }
+      workspaceRoot = path.resolve(next);
+      index += 1;
+      continue;
+    }
+    return { ok: false, message: `Unknown argument: ${arg}` };
+  }
+
+  return { ok: true, mode, workspaceRoot, json };
+}
+
+/**
+ * CLI entry point for validating the product release plan (supporting `--mode release`
+ * preflight checks in release workflows without touching remote registries).
+ */
+export async function runReleasePlanCli(
+  argv: readonly string[] = process.argv.slice(2),
+  streams: {
+    readonly stdout: Pick<NodeJS.WritableStream, "write">;
+    readonly stderr: Pick<NodeJS.WritableStream, "write">;
+  } = { stdout: process.stdout, stderr: process.stderr },
+): Promise<number> {
+  const parsed = parseReleasePlanCliArgs(argv);
+  if (!parsed.ok) {
+    streams.stderr.write(
+      `${parsed.message}\nUsage: node --conditions=source scripts/release/release-plan.ts [--mode candidate|release] [--workspace-root <dir>] [--json]\n`,
+    );
+    return 2;
+  }
+
+  try {
+    const plan = await resolveProductReleasePlan({
+      workspaceRoot: parsed.workspaceRoot,
+      mode: parsed.mode,
+    });
+    if (parsed.json) {
+      streams.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+    } else {
+      const npmSummary = plan.npmTargets
+        .map((target) => `${target.name}@${target.version}`)
+        .join(", ");
+      streams.stdout.write(
+        `Release plan (${parsed.mode}) verified: productVersion=${plan.productVersion}, npm=[${npmSummary}], hub=${plan.hubTarget.imageRepository}:${plan.hubTarget.version}\n`,
+      );
+    }
+    return 0;
+  } catch (error) {
+    if (error instanceof ReleasePlanError) {
+      if (parsed.json) {
+        streams.stderr.write(
+          `${JSON.stringify(
+            {
+              ok: false,
+              code: error.code,
+              message: error.message,
+              ...(error.details !== undefined
+                ? { details: error.details }
+                : {}),
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        streams.stderr.write(
+          `Release plan (${parsed.mode}) failed [${error.code}]: ${error.message}\n`,
+        );
+      }
+      return 1;
+    }
+    streams.stderr.write(
+      `Release plan (${parsed.mode}) failed: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    return 1;
+  }
+}
+
+const mainFile = process.argv[1];
+if (
+  mainFile !== undefined &&
+  pathToFileURL(path.resolve(mainFile)).href === import.meta.url
+) {
+  void runReleasePlanCli().then((code) => {
+    process.exitCode = code;
+  });
 }

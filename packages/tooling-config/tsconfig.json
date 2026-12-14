@@ -11,6 +11,7 @@
     "harness-versions.ts",
     "hub-candidates.ts",
     "npm-candidates.ts",
+    "release-batch.ts",
     "scripts/**/*.ts",
     "rules/**/*.ts"
   ]

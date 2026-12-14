@@ -17,8 +17,8 @@
     "dev": "turbo run dev",
     "prepare:npm-tarballs": "node --conditions=source scripts/release/prepare-npm-tarballs.ts",
     "prepare:hub-images": "node --conditions=source scripts/release/prepare-hub-images.ts",
-    "test:release": "node --conditions=source --test --test-timeout=180000 --test-reporter=spec 'test/release/**/*.test.ts'",
-    "publication:publish": "changeset publish --from-pack-dir .changeset/packed"
+    "prepare:release-batch": "node --conditions=source scripts/release/prepare-release-batch.ts",
+    "test:release": "node --conditions=source --test --test-timeout=180000 --test-reporter=spec 'test/release/**/*.test.ts'"
   },
   "devDependencies": {
     "@boringparts/verule": "catalog:",
