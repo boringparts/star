@@ -268,9 +268,12 @@ void test(
   type InterruptResponse,
   type InvokeResult,
   type ListSessionsResponse,
+  type MilestoneControlEvent,
+  type MilestoneStreamFrame,
   type SendTurnResult,
   type SessionStatusResponse,
   type StarClient,
+  type SubscribeMilestonesInput,
   type TurnStatusResponse,
   type WorktreeRetentionReason,
 } from "@star/star";
@@ -336,6 +339,26 @@ async function exerciseTypes(): Promise<void> {
     const retainedReason: WorktreeRetentionReason | undefined =
       receipt.worktreeRetainedReason;
     void retainedReason;
+    const subOpts: SubscribeMilestonesInput = {
+      sessionId: first.sessionId,
+      afterSeq: 0,
+      tail: 10,
+      follow: false,
+    };
+    for await (const frame of client.subscribeMilestones(subOpts, {
+      signal: controller.signal,
+    })) {
+      const typedFrame: MilestoneStreamFrame = frame;
+      if (typedFrame.kind === "control") {
+        const ctrl: MilestoneControlEvent = typedFrame.control;
+        void ctrl.lastSeq;
+      } else {
+        void typedFrame.event.sequence;
+      }
+    }
+  }
+  for await (const frame of rootClient.subscribeMilestones({ turnId: "trn_1" })) {
+    void frame.kind;
   }
   const gcSummary: GcResponse = await client.gc({ idleMs: 0 });
   void gcSummary.evictedWorkerCount;
@@ -359,6 +382,8 @@ void client.gc({ idleMs: "0" });
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
 // @ts-expect-error createSession requires valid workspace mode
 void client.createSession({ harness: "mcode", model: "m", workspace: "invalid" });
+// @ts-expect-error subscribeMilestones requires sessionId, turnId, or id
+void client.subscribeMilestones({});
 `,
         "utf8",
       );
@@ -534,6 +559,22 @@ assert.equal(closedTurn.kind, "turn");
 assert.equal(closedTurn.session.summaryStatus, "closed");
 assert.equal(closedTurn.turn.status, "completed");
 assert.equal(closedTurn.turn.resultText, "PACKED_SDK_RESULT");
+
+const turnMilestones = [];
+for await (const frame of sdk.subscribeMilestones({ turnId, follow: true })) {
+  assert.equal(frame.kind, "milestone");
+  assert.equal(frame.event.turnId, turnId);
+  turnMilestones.push(frame.event);
+}
+assert.ok(turnMilestones.length >= 2);
+assert.equal(turnMilestones.at(-1)?.kind, "turn.status_changed");
+
+const resumedViaCli = execFileSync(
+  packedBin,
+  ["logs", sessionId, "--after-seq", String(turnMilestones.at(-1).sequence)],
+  { cwd: repoDir, encoding: "utf8" },
+).trim().split(/\\r?\\n/u).map((l) => JSON.parse(l));
+assert.ok(resumedViaCli.some((item) => item.kind === "record" && item.data.kind === "session.closed"));
 
 // C. Packed SDK createSession / sendTurn / invoke receipts & CLI replay parity.
 const sdkCreated = await sdk.createSession({

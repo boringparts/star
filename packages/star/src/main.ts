@@ -63,6 +63,7 @@ import {
   listInputSchema,
   listOutputSchema,
   logsInputSchema,
+  milestoneControlRecordSchema,
   milestoneRecordSchema,
   modelsInputSchema,
   modelsOutputSchema,
@@ -1680,7 +1681,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "logs",
         description:
-          "Read structured milestone summaries for a session or stream live milestones.",
+          "Read structured milestone summaries for a session or turn, or stream live milestones.",
         fields: {
           id: {
             kind: "positional",
@@ -1691,13 +1692,22 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "valueOption",
             longOption: "--tail",
             placeholder: "n",
-            description: "Number of most recent milestones to replay.",
+            description:
+              "Number of most recent milestones to replay (defaults to 50 unless --after-seq is set).",
+          },
+          afterSeq: {
+            kind: "valueOption",
+            longOption: "--after-seq",
+            placeholder: "seq",
+            description:
+              "Replay or follow milestones strictly after this sequence number.",
           },
           follow: {
             kind: "flag",
             longOption: "--follow",
             shortAlias: "-f",
-            description: "Stream live session milestone updates.",
+            description:
+              "Stream live milestone updates until the target session or turn ends.",
           },
         },
         input: logsInputSchema,
@@ -1708,6 +1718,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Structured session milestone summary",
                 schema: milestoneRecordSchema,
               },
+              control: {
+                description:
+                  "Controlled stream termination notice with resume sequence",
+                schema: milestoneControlRecordSchema,
+              },
             },
             failures: {
               notFound: {
@@ -1715,18 +1730,81 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 exitCode: 1,
                 schema: notFoundFailurePayloadSchema,
               },
+              managedForbidden: {
+                description:
+                  "Nested log access from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid log filter or conflicting subscription target rejected",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              aborted: {
+                description: "Log subscription cancelled by caller signal",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Log subscription failed due to transport or stream error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
             },
             handler: async function* ({ input, dependencies, outcome }) {
               for await (const item of streamSessionMilestones(dependencies, {
                 id: input.id,
-                tail: input.tail !== undefined ? Number(input.tail) : 50,
+                ...(input.tail !== undefined
+                  ? { tail: Number(input.tail) }
+                  : input.afterSeq === undefined
+                    ? { tail: 50 }
+                    : {}),
+                ...(input.afterSeq !== undefined
+                  ? { afterSeq: Number(input.afterSeq) }
+                  : {}),
                 follow: input.follow,
               })) {
                 if (item.kind === "not_found") {
                   return outcome.failure.notFound({
                     id: input.id,
-                    message: `No session or turn found for '${input.id}'.`,
+                    message: item.message,
                   });
+                }
+                if (item.kind === "failure") {
+                  if (item.category === "managed_forbidden") {
+                    return outcome.failure.managedForbidden({
+                      code: item.code,
+                      message: item.message,
+                    });
+                  }
+                  if (item.category === "aborted") {
+                    return outcome.failure.aborted({
+                      code: item.code,
+                      message: item.message,
+                    });
+                  }
+                  if (
+                    item.category === "invalid_argument" ||
+                    item.category === "config_conflict" ||
+                    item.category === "node_conflict" ||
+                    item.category === "state_conflict"
+                  ) {
+                    return outcome.failure.rejected({
+                      code: item.code,
+                      message: item.message,
+                    });
+                  }
+                  return outcome.failure.requestFailed({
+                    code: item.code,
+                    message: item.message,
+                  });
+                }
+                if (item.kind === "control") {
+                  yield outcome.record.control(item.control);
+                  continue;
                 }
                 yield outcome.record.milestone(item.event);
               }
@@ -1753,10 +1831,21 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         `[#${String(event.sequence)}] ${event.kind}`,
                       ),
                     ),
+                  control: (control) =>
+                    text.line(
+                      toSingleSafeLine(
+                        `[control] ${control.type} lastSeq=${String(control.lastSeq)}: ${control.reason}`,
+                        `[control] ${control.type} lastSeq=${String(control.lastSeq)}`,
+                      ),
+                    ),
                 },
                 failures: {
                   notFound: (payload) =>
                     text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  managedForbidden: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                  aborted: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
                 },
                 terminal: () => text.silent,
               }),

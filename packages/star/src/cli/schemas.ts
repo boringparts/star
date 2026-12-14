@@ -11,6 +11,9 @@ import {
   harnessHealthSchema,
   harnessSchema,
   isoTimestampSchema,
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
+  milestoneControlEventSchema,
   milestoneEventSchema,
   modelSchema,
   nodeIdSchema,
@@ -172,11 +175,35 @@ export const logsInputSchema = z.object({
   tail: z
     .string()
     .regex(/^[1-9]\d*$/u, "Must be a positive integer.")
+    .refine(
+      (value) => {
+        const parsed = Number(value);
+        return (
+          Number.isSafeInteger(parsed) &&
+          parsed >= 1 &&
+          parsed <= MAX_MILESTONES_TAIL
+        );
+      },
+      `Must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+    )
+    .optional(),
+  afterSeq: z
+    .string()
+    .regex(/^\d+$/u, "Must be a non-negative integer.")
+    .refine((value) => {
+      const parsed = Number(value);
+      return (
+        Number.isSafeInteger(parsed) &&
+        parsed >= 0 &&
+        parsed <= MAX_MILESTONE_AFTER_SEQ
+      );
+    }, "Must be a non-negative safe integer.")
     .optional(),
   follow: z.boolean().default(false),
 });
 
 export const milestoneRecordSchema = milestoneEventSchema;
+export const milestoneControlRecordSchema = milestoneControlEventSchema;
 
 export const closeInputSchema = z.object({
   id: urlSafeIdSchema,
