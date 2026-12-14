@@ -261,7 +261,12 @@ void test(
   createStarClient as createFromRoot,
   isStarClientError,
   StarClientError,
+  type CloseReceipt,
+  type CloseSessionResponse,
   type CreateSessionResult,
+  type DaemonStatusResult,
+  type GcResponse,
+  type InterruptResponse,
   type InvokeResult,
   type ListSessionsResponse,
   type MilestoneControlEvent,
@@ -271,6 +276,7 @@ void test(
   type StarClient,
   type SubscribeMilestonesInput,
   type TurnStatusResponse,
+  type WorktreeRetentionReason,
 } from "@star/star";
 import { createStarClient } from "@star/star/client";
 
@@ -279,6 +285,14 @@ const rootClient: StarClient = createFromRoot({ cwd: "/tmp" });
 
 async function exerciseTypes(): Promise<void> {
   const controller = new AbortController();
+  const initialDaemon: DaemonStatusResult = await client.getDaemonStatus({
+    signal: controller.signal,
+  });
+  void initialDaemon.running;
+  const startedDaemon: DaemonStatusResult = await rootClient.startDaemon({
+    signal: controller.signal,
+  });
+  void startedDaemon.nodeId;
   const created: CreateSessionResult = await client.createSession(
     {
       harness: "mcode",
@@ -318,8 +332,22 @@ async function exerciseTypes(): Promise<void> {
       const ts: TurnStatusResponse = await client.getTurnStatus({
         turnId: ss.latestTurn.turnId,
       });
+      const ir: InterruptResponse = await client.interrupt({
+        sessionId: first.sessionId,
+        turnId: ss.latestTurn.turnId,
+      });
       void ts.turn.status;
+      void ir.status;
     }
+    const closed: CloseSessionResponse = await client.closeSession({
+      sessionId: first.sessionId,
+      force: false,
+      keepWorktree: true,
+    });
+    const receipt: CloseReceipt = closed;
+    const retainedReason: WorktreeRetentionReason | undefined =
+      receipt.worktreeRetainedReason;
+    void retainedReason;
     const subOpts: SubscribeMilestonesInput = {
       sessionId: first.sessionId,
       afterSeq: 0,
@@ -341,6 +369,8 @@ async function exerciseTypes(): Promise<void> {
   for await (const frame of rootClient.subscribeMilestones({ turnId: "trn_1" })) {
     void frame.kind;
   }
+  const gcSummary: GcResponse = await client.gc({ idleMs: 0 });
+  void gcSummary.evictedWorkerCount;
   try {
     await client.getStatus({ id: "ses_check" });
   } catch (error) {
@@ -355,6 +385,8 @@ void exerciseTypes;
 
 // @ts-expect-error limit must be a number, not a string
 void client.listSessions({ allRepos: true, limit: "10" });
+// @ts-expect-error idleMs must be a number, not a string
+void client.gc({ idleMs: "0" });
 // @ts-expect-error sendTurn forbids overriding target model or harness
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
 // @ts-expect-error createSession requires valid workspace mode
@@ -496,8 +528,25 @@ for (const args of [["--help"], ["--version"], ["--schema"], ["list"], ["status"
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 
-// B. Coexistence: CLI creates & runs session, SDK creates/dispatches/replays & queries same daemon node over IPC.
+// B. Coexistence: CLI daemon status/start + SDK startDaemon/getDaemonStatus + create/dispatch/replay over IPC.
 const sdk = createStarClient({ cwd: repoDir });
+const stoppedCliStatus = JSON.parse(
+  execFileSync(packedBin, ["daemon", "status"], { cwd: repoDir, encoding: "utf8" }),
+);
+assert.equal(stoppedCliStatus.variant, "notRunning");
+assert.equal(stoppedCliStatus.data.running, false);
+
+const startedSdkDaemon = await sdk.startDaemon();
+assert.equal(startedSdkDaemon.running, true);
+assert.equal(startedSdkDaemon.nodeId, "packed-consumer-node");
+
+const runningCliStatus = JSON.parse(
+  execFileSync(packedBin, ["daemon", "status"], { cwd: repoDir, encoding: "utf8" }),
+);
+assert.equal(runningCliStatus.variant, "running");
+assert.equal(runningCliStatus.data.pid, startedSdkDaemon.pid);
+assert.equal(runningCliStatus.data.daemonInstanceId, startedSdkDaemon.daemonInstanceId);
+
 assert.deepStrictEqual((await sdk.listSessions()).items, []);
 
 const createdJson = JSON.parse(
@@ -523,7 +572,13 @@ const idleStatus = await sdk.getStatus({ id: sessionId });
 assert.equal(idleStatus.kind, "session");
 assert.equal(idleStatus.session.summaryStatus, "idle");
 
-execFileSync(packedBin, ["close", sessionId], { cwd: repoDir, encoding: "utf8" });
+const closedReceipt = await sdk.closeSession({ sessionId });
+assert.equal(closedReceipt.session.lifecycle, "closed");
+assert.equal(closedReceipt.worktreeRetained, false);
+assert.equal(closedReceipt.worktreeRetainedReason, undefined);
+
+const gcReceipt = await sdk.gc({ idleMs: 0 });
+assert.equal(typeof gcReceipt.evictedWorkerCount, "number");
 
 const closedTurn = await sdk.getStatus({ id: turnId });
 assert.equal(closedTurn.kind, "turn");
@@ -618,6 +673,14 @@ await assert.rejects(
 await assert.rejects(
   () => sdk.getStatus({ id: "ses_nonexistent" }),
   (err) => isStarClientError(err) && err.category === "not_found",
+);
+await assert.rejects(
+  () => sdk.interrupt({ id: "nosuchsession", turnId }),
+  (err) => isStarClientError(err) && err.category === "not_found" && err.code === "TURN_OR_SESSION_NOT_FOUND",
+);
+await assert.rejects(
+  () => sdk.interrupt({ sessionId: "nosuchsession", turnId }),
+  (err) => isStarClientError(err) && err.category === "not_found" && err.code === "SESSION_NOT_FOUND",
 );
 
 const diagRes = JSON.parse(

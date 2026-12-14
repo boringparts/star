@@ -5,6 +5,7 @@ import {
   archiveModeSchema,
   catalogModelSchema,
   daemonDiagnosticsSchema,
+  daemonStatusResultSchema,
   effortSchema,
   effortSelectionSchema,
   executionTargetSchema,
@@ -229,6 +230,10 @@ export const gcInputSchema = z.object({
   idleMs: z
     .string()
     .regex(/^\d+$/u, "Must be a non-negative integer.")
+    .refine((value) => {
+      const parsed = Number(value);
+      return Number.isSafeInteger(parsed) && parsed >= 0;
+    }, "Must be a non-negative safe integer.")
     .optional(),
 });
 
@@ -273,4 +278,21 @@ export const cliFailurePayloadSchema = z.object({
 export const notFoundFailurePayloadSchema = z.object({
   id: z.string().min(1),
   message: z.string().min(1),
+});
+
+export const daemonStatusInputSchema = z.object({});
+
+export const daemonStartInputSchema = z.object({});
+
+export const daemonStatusOutputSchema = daemonStatusResultSchema;
+
+export const daemonFailurePayloadSchema = cliFailurePayloadSchema.extend({
+  pid: z.number().int().positive().optional(),
+  nodeId: nodeIdSchema.optional(),
+  daemonInstanceId: z.string().min(1).optional(),
+  protocolVersion: z.number().int().optional(),
+  expectedProtocolVersion: z.number().int().optional(),
+  ipcEndpoint: z.string().min(1).optional(),
+  ownerIpcEndpoint: z.string().min(1).optional(),
+  recommendedAction: z.string().min(1).optional(),
 });

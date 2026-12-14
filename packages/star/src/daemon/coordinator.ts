@@ -2,51 +2,55 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
 
-import type {
-  AgentSession,
-  CatalogModel,
-  CloseReceipt,
-  CloseRequest,
-  CreateSessionRequest,
-  CreateSessionResponse,
-  DaemonDiagnostics,
-  DoctorResponse,
-  ExecutionTarget,
-  GcRequest,
-  GcResponse,
-  HarnessHealth,
-  HubOutboxSyncStatus,
-  InterruptResponse,
-  InvokeRequest,
-  InvokeResponse,
-  MilestoneEvent,
-  ObservedTarget,
-  QuotaResponse,
-  QuotaSnapshot,
-  RawCatalog,
-  RetainedWorktreeEntry,
-  SendTurnRequest,
-  SendTurnResponse,
-  SessionDetailResponse,
-  SessionLedgerResponse,
-  SessionListQuery,
-  SessionListResponse,
-  SessionStatusResponse,
-  SessionTranscriptResponse,
-  TargetDivergence,
-  TranscriptAttachmentRef,
-  TranscriptRecord,
-  Turn,
-  TurnDetailResponse,
-  TurnStatusResponse,
-  TurnUnknownReason,
-  WaitRequest,
-  WaitResponse,
-  Workspace,
-  WorkspaceMode,
-  WorktreeRetentionReason,
+import {
+  isTerminalTurnStatus,
+  knownHarnessValues,
+  LOCAL_IPC_PROTOCOL_VERSION,
+  type AgentSession,
+  type CatalogModel,
+  type CloseReceipt,
+  type CloseRequest,
+  type CreateSessionRequest,
+  type CreateSessionResponse,
+  type DaemonDiagnostics,
+  type DaemonStatusResult,
+  type DoctorResponse,
+  type ExecutionTarget,
+  type GcRequest,
+  type GcResponse,
+  type HarnessHealth,
+  type HubOutboxSyncStatus,
+  type InterruptRequest,
+  type InterruptResponse,
+  type InvokeRequest,
+  type InvokeResponse,
+  type MilestoneEvent,
+  type ObservedTarget,
+  type QuotaResponse,
+  type QuotaSnapshot,
+  type RawCatalog,
+  type RetainedWorktreeEntry,
+  type SendTurnRequest,
+  type SendTurnResponse,
+  type SessionDetailResponse,
+  type SessionLedgerResponse,
+  type SessionListQuery,
+  type SessionListResponse,
+  type SessionStatusResponse,
+  type SessionTranscriptResponse,
+  type TargetDivergence,
+  type TranscriptAttachmentRef,
+  type TranscriptRecord,
+  type Turn,
+  type TurnDetailResponse,
+  type TurnStatusResponse,
+  type TurnUnknownReason,
+  type WaitRequest,
+  type WaitResponse,
+  type Workspace,
+  type WorkspaceMode,
+  type WorktreeRetentionReason,
 } from "@star/protocol";
-import { isTerminalTurnStatus, knownHarnessValues } from "@star/protocol";
 
 import {
   createAgyAdapter,
@@ -69,11 +73,16 @@ import {
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
 import {
+  readNodeConfig,
+  summarizeDaemonConfig,
+} from "../shared/node-config.ts";
+import {
   canonicalizePath,
   findManagedWorktreeRoot,
+  resolveCanonicalPathWithoutCreate,
   resolveStarPaths,
+  sha256Hex,
 } from "../shared/paths.ts";
-import { readLinuxProcessStartTicks } from "../storage/process-liveness.ts";
 import {
   inspectWorkerProcessExecution,
   isDiskFullError,
@@ -170,12 +179,6 @@ async function terminateProcessGroupWithConfirmation(options: {
   if (pid === undefined || pid <= 0 || pid === process.pid) {
     return false;
   }
-  if (
-    process.platform !== "win32" &&
-    (pgid === undefined || pgid <= 0 || pgid === process.pid)
-  ) {
-    return false;
-  }
 
   const initialAssessment = inspectWorkerProcessExecution({
     pid,
@@ -193,8 +196,7 @@ async function terminateProcessGroupWithConfirmation(options: {
     return false;
   }
 
-  const signalMainPid = initialAssessment.reason === "worker_process_alive";
-  const sendSignal = (sig: NodeJS.Signals) => {
+  const sendSignal = (sig: NodeJS.Signals, signalMainPid: boolean) => {
     if (process.platform !== "win32" && pgid !== undefined && pgid > 0) {
       try {
         process.kill(-pgid, sig);
@@ -226,12 +228,27 @@ async function terminateProcessGroupWithConfirmation(options: {
     return isConfirmedStopped();
   };
 
-  sendSignal("SIGTERM");
+  sendSignal("SIGTERM", initialAssessment.reason === "worker_process_alive");
   if (await waitUntilExited(600)) {
     return true;
   }
-  sendSignal("SIGKILL");
-  return waitUntilExited(800);
+  // Re-verify process identity right before SIGKILL so OS PID reuse mid-exit is never signaled.
+  const preKillAssessment = inspectWorkerProcessExecution({
+    pid,
+    pgid,
+    startTicks,
+  });
+  if (preKillAssessment.state === "stopped") {
+    return true;
+  }
+  if (
+    preKillAssessment.reason !== "worker_process_alive" &&
+    preKillAssessment.reason !== "worker_group_alive"
+  ) {
+    return false;
+  }
+  sendSignal("SIGKILL", preKillAssessment.reason === "worker_process_alive");
+  return await waitUntilExited(800);
 }
 
 function buildWaitBody(
@@ -353,7 +370,18 @@ function formatTargetDivergenceSummary(divergence: TargetDivergence): string {
 export class DaemonCoordinator {
   readonly #storage: StarStorage;
   readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
+  readonly #daemonInstanceId: string;
+  readonly #stateDir: string;
+  readonly #stateDirRealpath: string;
+  readonly #stateDirRealpathHash: string;
   readonly #worktreesDir: string;
+  readonly #ipcEndpoint: string;
+  readonly #ownerSocketPath: string;
+  readonly #configState: "ok" | "corrupt";
+  readonly #configError: string | undefined;
+  readonly #loadedConfigDigest: string | undefined;
+  readonly #persistedDefaultHubUrl: string | null;
+  readonly #persistedHubTokens: Readonly<Record<string, string>>;
   readonly #defaultIdleWorkerMaxAgeMs: number;
   readonly #pool: StdioWorkerPool;
   readonly #adapters = new Map<string, HarnessAdapter>();
@@ -379,7 +407,6 @@ export class DaemonCoordinator {
   readonly #worktreePathLocks = new Map<string, Promise<void>>();
   readonly #inFlightWorktreeRefs = new Map<string, number>();
   readonly #reverifyLocksByTurnId = new Map<string, Promise<void>>();
-  readonly #daemonInstanceId: string;
   readonly #closingSessionIds = new Set<string>();
   readonly #creatingSessionIds = new Set<string>();
   readonly #ephemeralHubTokens = new Map<string, string>();
@@ -408,15 +435,65 @@ export class DaemonCoordinator {
     readonly dbInitMs: number;
     readonly daemonInstanceId?: string | undefined;
     readonly enableBackgroundTelemetry?: boolean | undefined;
+    readonly configState?: "ok" | "corrupt" | undefined;
+    readonly configError?: string | undefined;
+    readonly loadedConfigDigest?: string | undefined;
+    readonly persistedDefaultHubUrl?: string | null | undefined;
+    readonly persistedHubTokens?: Readonly<Record<string, string>> | undefined;
     readonly resolvePersistedHubAuth?: HubAuthResolver | undefined;
     readonly dispatchAckTimeoutMs?: number | undefined;
     readonly sseDisconnectGraceMs?: number | undefined;
     readonly acpPromptTimeoutMs?: number | undefined;
   }) {
     this.#storage = options.storage;
+    this.#daemonEnv = options.daemonEnv;
     this.#daemonInstanceId =
       options.daemonInstanceId ?? options.storage.daemonInstanceId;
-    this.#daemonEnv = options.daemonEnv;
+    const paths = resolveStarPaths(options.daemonEnv, homedir());
+    this.#stateDir = paths.stateDir;
+    this.#stateDirRealpath = resolveCanonicalPathWithoutCreate(
+      options.storage.stateDir,
+    );
+    this.#stateDirRealpathHash = sha256Hex(this.#stateDirRealpath);
+    this.#worktreesDir = paths.worktreesDir;
+    this.#ipcEndpoint = paths.ipcEndpoint;
+    this.#ownerSocketPath = paths.ownerSocketPath;
+
+    if (options.configState !== undefined) {
+      this.#configState = options.configState;
+      this.#configError = options.configError;
+      this.#loadedConfigDigest = options.loadedConfigDigest;
+      this.#persistedDefaultHubUrl = options.persistedDefaultHubUrl ?? null;
+      this.#persistedHubTokens = options.persistedHubTokens ?? {};
+    } else {
+      const diskConfig = readNodeConfig(this.#stateDirRealpath, {
+        expectedNodeId: options.storage.nodeId,
+      });
+      if (diskConfig.kind === "corrupt") {
+        this.#configState = "corrupt";
+        this.#configError = diskConfig.error;
+        this.#loadedConfigDigest = undefined;
+        this.#persistedDefaultHubUrl = null;
+        this.#persistedHubTokens = {};
+      } else if (diskConfig.kind === "ok") {
+        this.#configState = "ok";
+        this.#configError = undefined;
+        this.#loadedConfigDigest = diskConfig.digest;
+        this.#persistedDefaultHubUrl = diskConfig.config.defaultHubUrl;
+        const tokens: Record<string, string> = {};
+        for (const [url, cred] of Object.entries(diskConfig.config.hubs)) {
+          tokens[url] = cred.ingestToken;
+        }
+        this.#persistedHubTokens = tokens;
+      } else {
+        this.#configState = "ok";
+        this.#configError = undefined;
+        this.#loadedConfigDigest = undefined;
+        this.#persistedDefaultHubUrl = null;
+        this.#persistedHubTokens = {};
+      }
+    }
+
     this.#resolvePersistedHubAuth = options.resolvePersistedHubAuth;
     const initialArchive = resolveArchiveConfig(options.daemonEnv);
     const initialToken = options.daemonEnv.STAR_HUB_INGEST_TOKEN?.trim();
@@ -429,10 +506,6 @@ export class DaemonCoordinator {
       // Keep startup env tokens strictly in process memory; never persist them.
       this.#ephemeralHubTokens.set(initialArchive.archiveHubUrl, initialToken);
     }
-    this.#worktreesDir = resolveStarPaths(
-      options.daemonEnv,
-      homedir(),
-    ).worktreesDir;
     const rawTtl = Number.parseInt(
       options.daemonEnv.STAR_IDLE_WORKER_TTL_MS ?? "",
       10,
@@ -982,6 +1055,27 @@ export class DaemonCoordinator {
     return this.#storage.nodeId;
   }
 
+  get daemonInstanceId(): string {
+    return this.#daemonInstanceId;
+  }
+
+  get stateDirRealpathHash(): string {
+    return this.#stateDirRealpathHash;
+  }
+
+  get configState(): "ok" | "corrupt" {
+    return this.#configState;
+  }
+
+  get isShuttingDown(): boolean {
+    return this.#shuttingDown;
+  }
+
+  /** Immediately rejects new mutations and marks `/healthz` as shutting down. */
+  markShuttingDown(): void {
+    this.#shuttingDown = true;
+  }
+
   #worktreesOwnership(): WorktreesDirOwnershipContext {
     return {
       stateDir: this.#storage.stateDir,
@@ -1033,7 +1127,100 @@ export class DaemonCoordinator {
   }
 
   getArchiveConfig(): ResolvedArchiveConfig {
+    if (this.#configState === "corrupt") {
+      return {
+        ok: false,
+        code: "NODE_CONFIG_CORRUPT",
+        message:
+          this.#configError ??
+          "Node configuration file is corrupt; repair it with `star setup`.",
+      };
+    }
+    if (this.#persistedDefaultHubUrl !== null) {
+      return {
+        ok: true,
+        archiveMode: "hub",
+        archiveHubUrl: this.#persistedDefaultHubUrl,
+      };
+    }
     return resolveArchiveConfig(this.#daemonEnv);
+  }
+
+  /**
+   * Passively returns daemon identity, effective configuration summary, and
+   * active/unknown runtime counts without probing harnesses or mutating state.
+   */
+  getDaemonStatus(): DaemonStatusResult {
+    const counts = this.#storage.getDaemonRuntimeCounts();
+    let managedWorkersCount = 0;
+    for (const adapter of this.#adapters.values()) {
+      const stats = adapter.getWorkerPoolStats?.();
+      if (stats !== undefined) {
+        managedWorkersCount += stats.managedProcesses.length;
+      }
+    }
+    const baseSummary = summarizeDaemonConfig({
+      stateDirRealpath: this.#stateDirRealpath,
+      env: this.#daemonEnv,
+      expectedNodeId: this.#storage.nodeId,
+      ...(this.#loadedConfigDigest !== undefined
+        ? { loadedDigest: this.#loadedConfigDigest }
+        : {}),
+    });
+    const effectiveArchive = this.getArchiveConfig();
+    const effectiveSource: "persisted" | "ephemeral_env" | "none" =
+      this.#persistedDefaultHubUrl !== null
+        ? "persisted"
+        : effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
+          ? "ephemeral_env"
+          : "none";
+
+    return {
+      status: "running",
+      running: true,
+      protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
+      pid: process.pid,
+      daemonInstanceId: this.#daemonInstanceId,
+      nodeId: this.#storage.nodeId,
+      shuttingDown: this.#shuttingDown,
+      stateDir: this.#stateDir,
+      stateDirRealpath: this.#stateDirRealpath,
+      stateDirRealpathHash: this.#stateDirRealpathHash,
+      worktreesDir: this.#worktreesDir,
+      ipcEndpoint: this.#ipcEndpoint,
+      ownerSocketPath: this.#ownerSocketPath,
+      config: {
+        ...baseSummary,
+        ...(this.#configState === "corrupt"
+          ? {
+              configState: "corrupt" as const,
+              ...(this.#configError !== undefined
+                ? { configError: this.#configError }
+                : {}),
+            }
+          : {}),
+        archiveMode:
+          effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
+            ? "hub"
+            : "local_only",
+        ...(effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
+          ? { archiveHubUrl: effectiveArchive.archiveHubUrl }
+          : {}),
+        ...(!effectiveArchive.ok
+          ? { archiveConfigError: effectiveArchive.message }
+          : {}),
+        effectiveSource,
+      },
+      runtime: {
+        startedAt: this.#startedAt,
+        openSessionsCount: counts.openSessionsCount,
+        activeTurnsCount: counts.activeTurnsCount,
+        unknownTurnsCount: counts.unknownTurnsCount,
+        activeLogSubscribers: this.activeLogSubscribersCount,
+        managedWorkersCount,
+        stopBlockers: [...counts.stopBlockers],
+      },
+    };
   }
 
   /**
@@ -1043,13 +1230,17 @@ export class DaemonCoordinator {
   resolveHubAuth(hubUrl: string): ResolvedHubAuth {
     const normalized = normalizeHubUrl(hubUrl);
     const key = normalized.ok ? normalized.hubUrl : hubUrl.trim();
-    const persisted = this.#resolvePersistedHubAuth?.(key);
+    const injected = this.#resolvePersistedHubAuth?.(key);
     if (
-      persisted !== undefined &&
-      persisted.token !== null &&
-      persisted.token.trim().length > 0
+      injected !== undefined &&
+      injected.token !== null &&
+      injected.token.trim().length > 0
     ) {
-      return { token: persisted.token.trim(), source: persisted.source };
+      return { token: injected.token.trim(), source: injected.source };
+    }
+    const persisted = this.#persistedHubTokens[key];
+    if (persisted !== undefined && persisted.trim().length > 0) {
+      return { token: persisted.trim(), source: "persisted" };
     }
     const ephemeral = this.#ephemeralHubTokens.get(key);
     if (ephemeral !== undefined && ephemeral.length > 0) {
@@ -1081,15 +1272,6 @@ export class DaemonCoordinator {
       count += wakeups.size;
     }
     return count;
-  }
-
-  get isShuttingDown(): boolean {
-    return this.#shuttingDown;
-  }
-
-  /** Immediately rejects new mutations and marks `/healthz` as shutting down. */
-  markShuttingDown(): void {
-    this.#shuttingDown = true;
   }
 
   #recordTrace(phase: string, detail?: string): void {
@@ -1346,11 +1528,6 @@ export class DaemonCoordinator {
     }
     return this.#withKeyedLock(this.#requestIdLocks, requestId, fn);
   }
-
-  get daemonInstanceId(): string {
-    return this.#daemonInstanceId;
-  }
-
   async #withWorktreePathLock<T>(
     worktreePath: string,
     fn: () => Promise<T>,
@@ -1783,6 +1960,53 @@ export class DaemonCoordinator {
       }
     }
     return updated;
+  }
+
+  async #refuseIfSharedWorker(options: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly pid: number | undefined;
+    readonly pgid: number | undefined;
+    readonly messagePrefix: string;
+  }): Promise<
+    { readonly ok: false; readonly error: CoordinatorHttpError } | undefined
+  > {
+    if (options.pid === undefined && options.pgid === undefined) {
+      return undefined;
+    }
+    let sharedDbTurns = this.#storage.listOtherNonTerminalTurnsForWorkerProcess(
+      options.turnId,
+      options.pid,
+      options.pgid,
+    );
+    const unknownTurnIds = sharedDbTurns
+      .filter((item) => item.status === "unknown")
+      .map((item) => item.turnId);
+    if (unknownTurnIds.length > 0) {
+      // Re-verify associated unknown rows before refusing force-close so dead
+      // predecessors whose numeric PID was reused by the OS do not block.
+      await this.reverifyUnknownTurns(unknownTurnIds);
+      sharedDbTurns = this.#storage.listOtherNonTerminalTurnsForWorkerProcess(
+        options.turnId,
+        options.pid,
+        options.pgid,
+      );
+    }
+    if (sharedDbTurns.length === 0) {
+      return undefined;
+    }
+    return {
+      ok: false,
+      error: {
+        status: 409,
+        body: {
+          code: "SHARED_WORKER_FORCE_CLOSE_REFUSED",
+          message: `${options.messagePrefix} ${sharedDbTurns.map((item) => item.turnId).join(", ")}; retaining session and worktree.`,
+          existingSessionId: options.sessionId,
+          existingTurnId: options.turnId,
+        },
+      },
+    };
   }
 
   /**
@@ -4140,6 +4364,181 @@ export class DaemonCoordinator {
     };
   }
 
+  async interrupt(request: InterruptRequest): Promise<
+    | { readonly ok: true; readonly body: InterruptResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 400 | CoordinatorHttpError["status"];
+          readonly body: CoordinatorHttpError["body"];
+        };
+      }
+  > {
+    if (
+      request.id !== undefined &&
+      request.sessionId !== undefined &&
+      request.id !== request.sessionId
+    ) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: "INVALID_ARGUMENT",
+            message: "Cannot combine differing 'id' and 'sessionId' values.",
+          },
+        },
+      };
+    }
+
+    if (
+      request.id === undefined &&
+      request.sessionId === undefined &&
+      request.turnId === undefined
+    ) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: "INVALID_ARGUMENT",
+            message: "Specify 'id', 'sessionId', or 'turnId'.",
+          },
+        },
+      };
+    }
+
+    // When turnId is paired with sessionId or generic id, verify both exist and match in the kernel.
+    if (request.turnId !== undefined) {
+      let matchedSession: AgentSession | undefined;
+      let matchedTurn: Turn | undefined;
+
+      if (request.sessionId !== undefined) {
+        matchedSession = this.#storage.getSession(request.sessionId);
+        if (matchedSession === undefined) {
+          return {
+            ok: false,
+            error: {
+              status: 404,
+              body: {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${request.sessionId}' not found.`,
+              },
+            },
+          };
+        }
+      } else if (request.id !== undefined) {
+        matchedSession = this.#storage.getSession(request.id);
+        matchedTurn =
+          matchedSession === undefined
+            ? this.#storage.getTurn(request.id)
+            : undefined;
+        if (matchedSession === undefined && matchedTurn === undefined) {
+          return {
+            ok: false,
+            error: {
+              status: 404,
+              body: {
+                code: "TURN_OR_SESSION_NOT_FOUND",
+                message: `No turn or session found for '${request.id}'.`,
+              },
+            },
+          };
+        }
+      }
+
+      if (matchedSession !== undefined || matchedTurn !== undefined) {
+        const turn = this.#storage.getTurn(request.turnId);
+        if (turn === undefined) {
+          return {
+            ok: false,
+            error: {
+              status: 404,
+              body: {
+                code: "TURN_NOT_FOUND",
+                message: `Turn '${request.turnId}' not found.`,
+              },
+            },
+          };
+        }
+        if (
+          matchedSession !== undefined &&
+          turn.sessionId !== matchedSession.sessionId
+        ) {
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              body: {
+                code: "TURN_SESSION_MISMATCH",
+                message: `Turn '${turn.turnId}' belongs to session '${turn.sessionId}', not '${matchedSession.sessionId}'.`,
+                existingSessionId: matchedSession.sessionId,
+              },
+            },
+          };
+        }
+        if (matchedTurn !== undefined && matchedTurn.turnId !== turn.turnId) {
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              body: {
+                code: "TARGET_MISMATCH",
+                message: `Target turn '${matchedTurn.turnId}' does not match turn '${turn.turnId}'.`,
+                existingTurnId: turn.turnId,
+              },
+            },
+          };
+        }
+      }
+      return this.interruptTurn(request.turnId);
+    }
+
+    if (request.sessionId !== undefined) {
+      return this.interruptSession(request.sessionId);
+    }
+
+    return this.interruptByTarget(request.id ?? "");
+  }
+
+  async interruptSession(
+    sessionId: string,
+  ): Promise<
+    | { readonly ok: true; readonly body: InterruptResponse }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    const session = this.#storage.getSession(sessionId);
+    if (session === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
+    }
+    const activeTurn = this.#storage.getActiveTurnForSession(session.sessionId);
+    const pinnedTurn =
+      activeTurn ?? this.#storage.getLatestTurnForSession(session.sessionId);
+    if (pinnedTurn === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          body: {
+            code: "NO_ACTIVE_TURN",
+            message: `Session '${session.sessionId}' has no turns to interrupt.`,
+            existingSessionId: session.sessionId,
+          },
+        },
+      };
+    }
+    return this.interruptTurn(pinnedTurn.turnId);
+  }
+
   async interruptByTarget(
     targetId: string,
   ): Promise<
@@ -4163,23 +4562,7 @@ export class DaemonCoordinator {
         },
       };
     }
-    const activeTurn = this.#storage.getActiveTurnForSession(session.sessionId);
-    const pinnedTurn =
-      activeTurn ?? this.#storage.getLatestTurnForSession(session.sessionId);
-    if (pinnedTurn === undefined) {
-      return {
-        ok: false,
-        error: {
-          status: 409,
-          body: {
-            code: "NO_ACTIVE_TURN",
-            message: `Session '${session.sessionId}' has no turns to interrupt.`,
-            existingSessionId: session.sessionId,
-          },
-        },
-      };
-    }
-    return this.interruptTurn(pinnedTurn.turnId);
+    return this.interruptSession(session.sessionId);
   }
 
   async interruptTurn(
@@ -4237,8 +4620,19 @@ export class DaemonCoordinator {
       };
     }
 
-    this.#pendingInterruptTurnIds.add(turnId);
     const updated = this.#storage.markTurnStopping(turnId) ?? before;
+    if (isTerminalTurnStatus(updated.status) || updated.status === "unknown") {
+      return {
+        ok: true,
+        body: {
+          turnId: updated.turnId,
+          sessionId: updated.sessionId,
+          status: updated.status,
+        },
+      };
+    }
+
+    this.#pendingInterruptTurnIds.add(turnId);
     if (before.status === "running" && updated.status === "stopping") {
       this.#notifySessionMilestones(updated.sessionId);
     }
@@ -4455,6 +4849,19 @@ export class DaemonCoordinator {
                 const ownership = this.#storage.getTurnOwnership(
                   activeTurn.turnId,
                 );
+                const sharedRefusal =
+                  ownership !== undefined
+                    ? await this.#refuseIfSharedWorker({
+                        sessionId,
+                        turnId: activeTurn.turnId,
+                        pid: ownership.workerPid,
+                        pgid: ownership.workerPgid,
+                        messagePrefix: `Cannot force-close session '${sessionId}' because unconfirmed turn '${activeTurn.turnId}' shares worker process PID ${String(ownership.workerPid ?? "unknown")} with turn(s):`,
+                      })
+                    : undefined;
+                if (sharedRefusal !== undefined) {
+                  return sharedRefusal;
+                }
                 const stopped = await terminateProcessGroupWithConfirmation({
                   pid: ownership?.workerPid,
                   pgid: ownership?.workerPgid,
@@ -4505,27 +4912,97 @@ export class DaemonCoordinator {
                   afterGentle !== undefined &&
                   !isTerminalTurnStatus(afterGentle.status)
                 ) {
-                  const worker = this.#pool.findWorkerForActiveTurn(
-                    activeTurn.turnId,
-                  );
                   const proc = this.#storage.getTurnWorkerProcess(
                     activeTurn.turnId,
                   );
-                  if (worker !== undefined) {
-                    await worker.client.terminate();
+                  const sharedRefusal =
+                    proc !== undefined
+                      ? await this.#refuseIfSharedWorker({
+                          sessionId,
+                          turnId: activeTurn.turnId,
+                          pid: proc.pid,
+                          pgid: proc.pgid,
+                          messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
+                        })
+                      : undefined;
+                  if (sharedRefusal !== undefined) {
+                    return sharedRefusal;
                   }
-                  const pid = worker?.client.pid ?? proc?.pid;
-                  const pgid = worker?.client.pgid ?? proc?.pgid;
-                  const startTicks =
-                    proc?.startTicks ??
-                    (worker !== undefined && pid !== undefined
-                      ? readLinuxProcessStartTicks(pid)
-                      : undefined);
-                  const stopped = await terminateProcessGroupWithConfirmation({
-                    pid,
-                    pgid,
-                    startTicks,
-                  });
+
+                  const adapter = this.#adapters.get(
+                    activeTurn.requestedTarget.harness,
+                  );
+                  let stopped = false;
+                  if (adapter?.forceStopTurnWorker !== undefined) {
+                    const stopOutcome = await adapter.forceStopTurnWorker(
+                      activeTurn.turnId,
+                    );
+                    if (stopOutcome.kind === "shared_refused") {
+                      const blockingSummary =
+                        stopOutcome.blockingTurnIds.length > 0
+                          ? `turn(s) ${stopOutcome.blockingTurnIds.join(", ")}`
+                          : "a concurrent worker borrow";
+                      return {
+                        ok: false,
+                        error: {
+                          status: 409,
+                          body: {
+                            code: "SHARED_WORKER_FORCE_CLOSE_REFUSED",
+                            message: `Cannot force-close session '${sessionId}' because the worker hosting turn '${activeTurn.turnId}' is shared with ${blockingSummary}; retaining session and worktree.`,
+                            existingSessionId: sessionId,
+                            existingTurnId: activeTurn.turnId,
+                          },
+                        },
+                      };
+                    }
+                    if (stopOutcome.kind === "stopped") {
+                      stopped = stopOutcome.confirmed;
+                      const latestProc =
+                        this.#storage.getTurnWorkerProcess(activeTurn.turnId) ??
+                        proc;
+                      if (!stopped && latestProc !== undefined) {
+                        const fallbackRefusal =
+                          await this.#refuseIfSharedWorker({
+                            sessionId,
+                            turnId: activeTurn.turnId,
+                            pid: latestProc.pid,
+                            pgid: latestProc.pgid,
+                            messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
+                          });
+                        if (fallbackRefusal !== undefined) {
+                          return fallbackRefusal;
+                        }
+                        stopped = await terminateProcessGroupWithConfirmation({
+                          pid: latestProc.pid,
+                          pgid: latestProc.pgid,
+                          startTicks: latestProc.startTicks,
+                        });
+                      }
+                    }
+                  } else {
+                    const poolStop =
+                      await this.#pool.tryClaimAndTerminateForTurn(
+                        activeTurn.turnId,
+                      );
+                    if (poolStop.kind === "shared_refused") {
+                      return {
+                        ok: false,
+                        error: {
+                          status: 409,
+                          body: {
+                            code: "SHARED_WORKER_FORCE_CLOSE_REFUSED",
+                            message: `Cannot force-close session '${sessionId}' because the worker hosting turn '${activeTurn.turnId}' is shared with turn(s) ${poolStop.blockingTurnIds.join(", ")}; retaining session and worktree.`,
+                            existingSessionId: sessionId,
+                            existingTurnId: activeTurn.turnId,
+                          },
+                        },
+                      };
+                    }
+                    if (poolStop.kind === "stopped") {
+                      stopped = poolStop.confirmed;
+                    }
+                  }
+
                   const postKillInflight =
                     this.#inflightTurnPromiseByTurnId.get(activeTurn.turnId);
                   if (postKillInflight !== undefined) {
@@ -4535,13 +5012,35 @@ export class DaemonCoordinator {
                     ]);
                   }
                   afterGentle = this.#storage.getTurn(activeTurn.turnId);
+                  const latestProc =
+                    this.#storage.getTurnWorkerProcess(activeTurn.turnId) ??
+                    proc;
                   if (
-                    (!stopped &&
-                      afterGentle !== undefined &&
-                      !isTerminalTurnStatus(afterGentle.status)) ||
-                    (afterGentle !== undefined &&
-                      !isTerminalTurnStatus(afterGentle.status) &&
-                      !stopped)
+                    afterGentle !== undefined &&
+                    !isTerminalTurnStatus(afterGentle.status) &&
+                    !stopped &&
+                    latestProc !== undefined
+                  ) {
+                    const fallbackRefusal = await this.#refuseIfSharedWorker({
+                      sessionId,
+                      turnId: activeTurn.turnId,
+                      pid: latestProc.pid,
+                      pgid: latestProc.pgid,
+                      messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
+                    });
+                    if (fallbackRefusal !== undefined) {
+                      return fallbackRefusal;
+                    }
+                    stopped = await terminateProcessGroupWithConfirmation({
+                      pid: latestProc.pid,
+                      pgid: latestProc.pgid,
+                      startTicks: latestProc.startTicks,
+                    });
+                  }
+                  if (
+                    afterGentle !== undefined &&
+                    !isTerminalTurnStatus(afterGentle.status) &&
+                    !stopped
                   ) {
                     return {
                       ok: false,

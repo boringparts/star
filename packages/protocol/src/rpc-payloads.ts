@@ -17,6 +17,7 @@ import {
   requestIdSchema,
   sessionIdSchema,
   turnIdSchema,
+  urlSafeIdSchema,
 } from "./identifiers.ts";
 import {
   MAX_MILESTONE_AFTER_SEQ,
@@ -187,6 +188,13 @@ export const waitResponseSchema = z.object({
   pendingTurnIds: z.array(turnIdSchema),
 });
 export type WaitResponse = z.output<typeof waitResponseSchema>;
+
+export const interruptRequestSchema = z.strictObject({
+  id: urlSafeIdSchema.optional(),
+  sessionId: sessionIdSchema.optional(),
+  turnId: turnIdSchema.optional(),
+});
+export type InterruptRequest = z.output<typeof interruptRequestSchema>;
 
 export const interruptResponseSchema = z.object({
   turnId: turnIdSchema,

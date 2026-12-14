@@ -4,6 +4,7 @@ import {
   type AgentSession,
   type ArchiveMode,
   type DaemonDiagnostics,
+  type DaemonStatusResult,
   type GcResponse,
   type InterruptResponse,
   type QuotaResponse,
@@ -464,6 +465,7 @@ export type StatusCommandResult =
       readonly category: StarClientErrorCategory;
       readonly code: string;
       readonly message: string;
+      readonly details?: Readonly<Record<string, unknown>>;
     };
 
 export async function executeStatusCommand(
@@ -489,6 +491,7 @@ export async function executeStatusCommand(
         category: error.category,
         code: error.code,
         message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
       };
     }
     throw error;
@@ -506,6 +509,7 @@ export type ListCommandResult =
       readonly category: StarClientErrorCategory;
       readonly code: string;
       readonly message: string;
+      readonly details?: Readonly<Record<string, unknown>>;
     };
 
 export async function executeListCommand(
@@ -539,6 +543,7 @@ export async function executeListCommand(
         category: error.category,
         code: error.code,
         message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
       };
     }
     throw error;
@@ -600,90 +605,79 @@ export async function* streamSessionMilestones(
   }
 }
 
+export type InterruptCommandResult =
+  | { readonly kind: "interrupted"; readonly result: InterruptResponse }
+  | {
+      readonly kind: "not_found";
+      readonly id: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly code: string;
+      readonly message: string;
+      readonly sessionId?: string;
+      readonly turnId?: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
 export async function executeInterruptCommand(
   deps: StarCliDependencies,
   input: {
     readonly id: string;
     readonly turn?: string | undefined;
   },
-): Promise<
-  | { readonly kind: "interrupted"; readonly result: InterruptResponse }
-  | { readonly kind: "not_found"; readonly message: string }
-  | {
-      readonly kind: "conflict";
-      readonly code: string;
-      readonly message: string;
-      readonly sessionId?: string;
-    }
-> {
-  const client = await connectDaemon(deps);
-
-  if (input.turn !== undefined) {
-    if (input.id.startsWith("trn_") && input.id !== input.turn) {
-      return {
-        kind: "conflict",
-        code: "TARGET_MISMATCH",
-        message: `Positional turn '${input.id}' does not match --turn '${input.turn}'.`,
-      };
-    }
-    if (input.id.startsWith("ses_")) {
-      const turnDetailRes = await client.v1.turns[":turnId"].$get({
-        param: { turnId: input.turn },
-      });
-      if (turnDetailRes.status === 404) {
-        const err = await turnDetailRes.json();
-        return { kind: "not_found", message: err.message };
-      }
-      const turnDetail = await turnDetailRes.json();
-      if (turnDetail.session.sessionId !== input.id) {
+): Promise<InterruptCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const result = await client.interrupt(
+      input.turn !== undefined
+        ? { id: input.id, turnId: input.turn }
+        : { id: input.id },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "interrupted", result };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
         return {
-          kind: "conflict",
-          code: "TARGET_MISMATCH",
-          message: `Turn '${input.turn}' belongs to session '${turnDetail.session.sessionId}', not '${input.id}'.`,
-          sessionId: input.id,
+          kind: "not_found",
+          id:
+            error.code === "TURN_NOT_FOUND"
+              ? (input.turn ?? input.id)
+              : input.id,
+          message: error.message,
         };
       }
+      if (error.category === "state_conflict") {
+        const existingSessionId = error.details?.["existingSessionId"];
+        const existingTurnId = error.details?.["existingTurnId"];
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+          ...(typeof existingSessionId === "string"
+            ? { sessionId: existingSessionId }
+            : {}),
+          ...(typeof existingTurnId === "string"
+            ? { turnId: existingTurnId }
+            : {}),
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
     }
-    const res = await client.v1.turns[":turnId"].interrupt.$post({
-      param: { turnId: input.turn },
-    });
-    if (res.status === 404) {
-      const err = await res.json();
-      return { kind: "not_found", message: err.message };
-    }
-    return { kind: "interrupted", result: await res.json() };
+    throw error;
   }
-
-  if (input.id.startsWith("trn_")) {
-    const res = await client.v1.turns[":turnId"].interrupt.$post({
-      param: { turnId: input.id },
-    });
-    if (res.status === 404) {
-      const err = await res.json();
-      return { kind: "not_found", message: err.message };
-    }
-    return { kind: "interrupted", result: await res.json() };
-  }
-
-  const res = await client.v1.sessions[":sessionId"].interrupt.$post({
-    param: { sessionId: input.id },
-  });
-  if (res.status === 404) {
-    const err = await res.json();
-    return { kind: "not_found", message: err.message };
-  }
-  if (res.status === 409) {
-    const err = await res.json();
-    return {
-      kind: "conflict",
-      code: err.code,
-      message: err.message,
-      ...(err.existingSessionId !== undefined
-        ? { sessionId: err.existingSessionId }
-        : {}),
-    };
-  }
-  return { kind: "interrupted", result: await res.json() };
 }
 
 export async function executeWaitCommand(
@@ -782,14 +776,7 @@ export async function executeWaitCommand(
   }
 }
 
-export async function executeCloseCommand(
-  deps: StarCliDependencies,
-  input: {
-    readonly id: string;
-    readonly force?: boolean | undefined;
-    readonly keepWorktree?: boolean | undefined;
-  },
-): Promise<
+export type CloseCommandResult =
   | {
       readonly kind: "closed";
       readonly session: AgentSession;
@@ -806,73 +793,122 @@ export async function executeCloseCommand(
       readonly message: string;
       readonly turnId?: string;
     }
-> {
-  const client = await connectDaemon(deps);
-  const res = await client.v1.sessions[":sessionId"].close.$post({
-    param: { sessionId: input.id },
-    json: {
-      ...(input.force === true ? { force: true } : {}),
-      ...(input.keepWorktree === true ? { keepWorktree: true } : {}),
-    },
-  });
-  if (res.status === 404) {
-    const err = await res.json();
-    return { kind: "not_found", message: err.message };
-  }
-  if (res.status === 409) {
-    const err = await res.json();
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeCloseCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly id: string;
+    readonly force?: boolean | undefined;
+    readonly keepWorktree?: boolean | undefined;
+  },
+): Promise<CloseCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const receipt = await client.closeSession(
+      {
+        sessionId: input.id,
+        ...(input.force !== undefined ? { force: input.force } : {}),
+        ...(input.keepWorktree !== undefined
+          ? { keepWorktree: input.keepWorktree }
+          : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
     return {
-      kind: "conflict",
-      code: err.code,
-      message: err.message,
-      ...(err.existingTurnId !== undefined
-        ? { turnId: err.existingTurnId }
+      kind: "closed",
+      session: receipt.session,
+      worktreeRetained: receipt.worktreeRetained,
+      ...(receipt.worktreePath !== undefined
+        ? { worktreePath: receipt.worktreePath }
+        : {}),
+      ...(receipt.worktreeRetainedReason !== undefined
+        ? { worktreeRetainedReason: receipt.worktreeRetainedReason }
+        : {}),
+      ...(receipt.worktreeRetainedDetail !== undefined
+        ? { worktreeRetainedDetail: receipt.worktreeRetainedDetail }
+        : {}),
+      ...(receipt.preservedGitRef !== undefined
+        ? { preservedGitRef: receipt.preservedGitRef }
         : {}),
     };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", message: error.message };
+      }
+      if (error.category === "state_conflict") {
+        const existingTurnId = error.details?.["existingTurnId"];
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+          ...(typeof existingTurnId === "string"
+            ? { turnId: existingTurnId }
+            : {}),
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
   }
-  const receipt = await res.json();
-  return {
-    kind: "closed",
-    session: receipt.session,
-    worktreeRetained: receipt.worktreeRetained,
-    ...(receipt.worktreePath !== undefined
-      ? { worktreePath: receipt.worktreePath }
-      : {}),
-    ...(receipt.worktreeRetainedReason !== undefined
-      ? { worktreeRetainedReason: receipt.worktreeRetainedReason }
-      : {}),
-    ...(receipt.worktreeRetainedDetail !== undefined
-      ? { worktreeRetainedDetail: receipt.worktreeRetainedDetail }
-      : {}),
-    ...(receipt.preservedGitRef !== undefined
-      ? { preservedGitRef: receipt.preservedGitRef }
-      : {}),
-  };
 }
 
-export async function executeGcCommand(
-  deps: StarCliDependencies,
-  input: { readonly idleMs?: string | undefined },
-): Promise<
+export type GcCommandResult =
   | ({ readonly kind: "cleaned" } & GcResponse)
   | {
       readonly kind: "conflict";
       readonly code: string;
       readonly message: string;
     }
-> {
-  const client = await connectDaemon(deps);
-  const idleWorkerMaxAgeMs =
-    input.idleMs !== undefined ? Number.parseInt(input.idleMs, 10) : undefined;
-  const res = await client.v1.gc.$post({
-    json: idleWorkerMaxAgeMs !== undefined ? { idleWorkerMaxAgeMs } : {},
-  });
-  if (res.status === 409) {
-    const err = await res.json();
-    return { kind: "conflict", code: err.code, message: err.message };
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeGcCommand(
+  deps: StarCliDependencies,
+  input: { readonly idleMs?: string | undefined },
+): Promise<GcCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const idleMs =
+      input.idleMs !== undefined ? Number(input.idleMs) : undefined;
+    const result = await client.gc(
+      idleMs !== undefined ? { idleMs } : undefined,
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "cleaned", ...result };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "state_conflict") {
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
   }
-  const body = await res.json();
-  return { kind: "cleaned", ...body };
 }
 
 export async function executeDoctorCommand(
@@ -904,4 +940,58 @@ export async function executeQuotaCommand(
     },
   });
   return await res.json();
+}
+
+export type DaemonCommandResult =
+  | { readonly kind: "ok"; readonly status: DaemonStatusResult }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+      readonly details?: Readonly<Record<string, unknown>>;
+    };
+
+async function runDaemonLifecycleSdkCall(
+  deps: StarCliDependencies,
+  fn: (
+    client: ReturnType<typeof createStarClient>,
+  ) => Promise<DaemonStatusResult>,
+): Promise<DaemonCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const status = await fn(client);
+    return { kind: "ok", status };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    throw error;
+  }
+}
+
+export async function executeDaemonStatusCommand(
+  deps: StarCliDependencies,
+): Promise<DaemonCommandResult> {
+  return await runDaemonLifecycleSdkCall(deps, (client) =>
+    client.getDaemonStatus(
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    ),
+  );
+}
+
+export async function executeDaemonStartCommand(
+  deps: StarCliDependencies,
+): Promise<DaemonCommandResult> {
+  return await runDaemonLifecycleSdkCall(deps, (client) =>
+    client.startDaemon(
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    ),
+  );
 }

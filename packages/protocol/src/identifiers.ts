@@ -15,7 +15,14 @@ export const milestoneIdSchema = urlSafeIdSchema;
 export const attachmentIdSchema = urlSafeIdSchema;
 export const ledgerIdSchema = urlSafeIdSchema;
 export const snapshotIdSchema = urlSafeIdSchema;
-export const nodeIdSchema = z.string().trim().min(1);
+export const nodeIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(
+    /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\.[A-Za-z0-9_-][A-Za-z0-9._-]*|\.\.[A-Za-z0-9._-]+)$/u,
+    "Node ID must be 1-128 characters containing only [A-Za-z0-9._-] and must not be '.' or '..'.",
+  );
 export const requestIdSchema = z.string().trim().min(1).max(256);
 
 export const isoTimestampSchema = z.iso.datetime({ offset: true });

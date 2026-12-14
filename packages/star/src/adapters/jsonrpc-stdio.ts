@@ -669,6 +669,27 @@ export class JsonRpcStdioClient {
   }
 }
 
+export type ForceStopPoolWorkerResult =
+  | { readonly kind: "not_found" }
+  | {
+      readonly kind: "shared_refused";
+      readonly blockingTurnIds: readonly string[];
+    }
+  | { readonly kind: "stopped"; readonly confirmed: boolean };
+
+function isSignalTargetAlive(target: number): boolean {
+  try {
+    process.kill(target, 0);
+    return true;
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { readonly code?: unknown }).code
+        : undefined;
+    return code !== "ESRCH";
+  }
+}
+
 export type PooledWorker = {
   readonly workerId: string;
   readonly harness: string;
@@ -677,6 +698,7 @@ export type PooledWorker = {
   readonly openSessionIds: Set<string>;
   readonly nativeSessionIds: Map<string, string>;
   readonly activeTurnIds: Set<string>;
+  draining: boolean;
   idleSince: string | undefined;
 };
 
@@ -734,7 +756,11 @@ export class StdioWorkerPool {
   get stats(): HarnessWorkerPoolStats {
     const managedProcesses: ManagedWorkerProcess[] = [];
     for (const worker of this.#workers) {
-      if (!worker.client.isAlive || worker.client.pid === undefined) {
+      if (
+        worker.draining ||
+        !worker.client.isAlive ||
+        worker.client.pid === undefined
+      ) {
         continue;
       }
       managedProcesses.push({
@@ -791,6 +817,7 @@ export class StdioWorkerPool {
               (candidate) =>
                 candidate.workerId === preferredWorkerId &&
                 candidate.harness === options.harness &&
+                !candidate.draining &&
                 candidate.client.isAlive &&
                 (candidate.activeTurnIds.size === 0 ||
                   options.allowConcurrentSessions === true ||
@@ -803,6 +830,7 @@ export class StdioWorkerPool {
         this.#workers.find(
           (candidate) =>
             candidate.harness === options.harness &&
+            !candidate.draining &&
             candidate.client.isAlive &&
             (candidate.activeTurnIds.size === 0 ||
               options.allowConcurrentSessions === true),
@@ -836,7 +864,11 @@ export class StdioWorkerPool {
       if (inflight !== undefined) {
         try {
           const spawned = await inflight;
-          if (!this.#shuttingDown && spawned.client.isAlive) {
+          if (
+            !this.#shuttingDown &&
+            !spawned.draining &&
+            spawned.client.isAlive
+          ) {
             return attachReuse(spawned);
           }
         } catch {
@@ -873,6 +905,7 @@ export class StdioWorkerPool {
         openSessionIds: new Set([options.sessionId]),
         nativeSessionIds: new Map(),
         activeTurnIds: new Set([options.turnId]),
+        draining: false,
         idleSince: undefined,
       };
       this.#workers.push(worker);
@@ -923,8 +956,67 @@ export class StdioWorkerPool {
 
   findWorkerForActiveTurn(turnId: string): PooledWorker | undefined {
     return this.#workers.find(
-      (worker) => worker.activeTurnIds.has(turnId) && worker.client.isAlive,
+      (worker) =>
+        worker.activeTurnIds.has(turnId) &&
+        !worker.draining &&
+        worker.client.isAlive,
     );
+  }
+
+  /**
+   * Atomically checks that `turnId` owns its pooled worker exclusively (no other
+   * active turns share it), removes the worker from the borrowable pool before
+   * yielding, and waits for confirmed process/process-group exit.
+   */
+  async tryClaimAndTerminateForTurn(
+    turnId: string,
+  ): Promise<ForceStopPoolWorkerResult> {
+    const worker = this.#workers.find((entry) =>
+      entry.activeTurnIds.has(turnId),
+    );
+    if (worker === undefined) {
+      return { kind: "not_found" };
+    }
+    const blockingTurnIds = [...worker.activeTurnIds].filter(
+      (id) => id !== turnId,
+    );
+    if (blockingTurnIds.length > 0) {
+      return { kind: "shared_refused", blockingTurnIds };
+    }
+
+    worker.draining = true;
+    this.#clearLatestWorkerReferences(worker.workerId);
+    const idx = this.#workers.indexOf(worker);
+    if (idx !== -1) {
+      this.#workers.splice(idx, 1);
+    }
+
+    const pid = worker.client.pid;
+    const pgid = worker.client.pgid;
+    await worker.client.terminate();
+
+    const deadline = Date.now() + 400;
+    if (process.platform !== "win32" && pgid !== undefined && pgid > 0) {
+      while (Date.now() < deadline && isSignalTargetAlive(-pgid)) {
+        try {
+          process.kill(-pgid, "SIGKILL");
+        } catch {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+
+    const pidDead = pid === undefined || pid <= 0 || !isSignalTargetAlive(pid);
+    const pgidDead =
+      process.platform === "win32" ||
+      pgid === undefined ||
+      pgid <= 0 ||
+      !isSignalTargetAlive(-pgid);
+    return {
+      kind: "stopped",
+      confirmed: !worker.client.isAlive && pidDead && pgidDead,
+    };
   }
 
   async releaseSession(sessionId: string, harness?: string): Promise<void> {
@@ -947,22 +1039,56 @@ export class StdioWorkerPool {
       if (worker.openSessionIds.delete(sessionId)) {
         worker.nativeSessionIds.delete(sessionId);
         if (
+          !worker.draining &&
           worker.openSessionIds.size === 0 &&
           worker.activeTurnIds.size === 0
         ) {
+          worker.draining = true;
+          this.#clearLatestWorkerReferences(worker.workerId);
           toTerminate.push(worker);
         }
       }
     }
 
     for (const worker of toTerminate) {
-      this.#clearLatestWorkerReferences(worker.workerId);
       const idx = this.#workers.indexOf(worker);
       if (idx !== -1) {
         this.#workers.splice(idx, 1);
       }
+    }
+    for (const worker of toTerminate) {
       await worker.client.terminate();
     }
+  }
+
+  #isWorkerEvictionEligible(
+    worker: PooledWorker,
+    harness: string | undefined,
+    maxIdleMs: number | undefined,
+    now: number,
+  ): boolean {
+    if (worker.draining) {
+      return false;
+    }
+    if (harness !== undefined && worker.harness !== harness) {
+      return false;
+    }
+    if (worker.activeTurnIds.size > 0) {
+      return false;
+    }
+    if (worker.openSessionIds.size === 0) {
+      if (maxIdleMs === undefined) {
+        return true;
+      }
+      const idleSinceMs =
+        worker.idleSince !== undefined ? Date.parse(worker.idleSince) : now;
+      return Number.isNaN(idleSinceMs) || now - idleSinceMs >= maxIdleMs;
+    }
+    if (maxIdleMs === undefined || worker.idleSince === undefined) {
+      return false;
+    }
+    const idleSinceMs = Date.parse(worker.idleSince);
+    return !Number.isNaN(idleSinceMs) && now - idleSinceMs >= maxIdleMs;
   }
 
   async evictIdleWorkers(options?: {
@@ -971,30 +1097,20 @@ export class StdioWorkerPool {
   }): Promise<HarnessWorkerEvictionResult> {
     const harness = options?.harness;
     const maxIdleMs = options?.maxIdleMs;
-    const now = Date.now();
-    const idle = this.#workers.filter((worker) => {
-      if (harness !== undefined && worker.harness !== harness) {
-        return false;
-      }
-      if (worker.activeTurnIds.size > 0) {
-        return false;
-      }
-      if (worker.openSessionIds.size === 0) {
-        if (maxIdleMs === undefined) {
-          return true;
-        }
-        const idleSinceMs =
-          worker.idleSince !== undefined ? Date.parse(worker.idleSince) : now;
-        return Number.isNaN(idleSinceMs) || now - idleSinceMs >= maxIdleMs;
-      }
-      if (maxIdleMs === undefined || worker.idleSince === undefined) {
-        return false;
-      }
-      const idleSinceMs = Date.parse(worker.idleSince);
-      return !Number.isNaN(idleSinceMs) && now - idleSinceMs >= maxIdleMs;
-    });
     const evictedPids: number[] = [];
-    for (const worker of idle) {
+    let evictedCount = 0;
+    const candidates = [...this.#workers];
+    for (const worker of candidates) {
+      // Re-verify zero occupancy and idle threshold after each await so workers reused mid-GC are never killed.
+      if (!this.#workers.includes(worker)) {
+        continue;
+      }
+      if (
+        !this.#isWorkerEvictionEligible(worker, harness, maxIdleMs, Date.now())
+      ) {
+        continue;
+      }
+      worker.draining = true;
       const pid = worker.client.pid;
       if (pid !== undefined) {
         evictedPids.push(pid);
@@ -1009,10 +1125,11 @@ export class StdioWorkerPool {
         worker.harness,
         (this.#evictionsByHarness.get(worker.harness) ?? 0) + 1,
       );
+      evictedCount += 1;
       await worker.client.terminate();
     }
     return {
-      evictedCount: idle.length,
+      evictedCount,
       evictedPids,
     };
   }
@@ -1022,6 +1139,7 @@ export class StdioWorkerPool {
     const target: PooledWorker[] = [];
     for (const worker of this.#workers) {
       if (worker.harness === harness) {
+        worker.draining = true;
         this.#clearLatestWorkerReferences(worker.workerId);
         target.push(worker);
       } else {

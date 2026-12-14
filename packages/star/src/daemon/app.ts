@@ -5,8 +5,10 @@ import {
   doctorRequestSchema,
   entryIdParamSchema,
   gcRequestSchema,
+  interruptRequestSchema,
   invokeRequestSchema,
   isTerminalTurnStatus,
+  LOCAL_IPC_PROTOCOL_VERSION,
   milestonesQuerySchema,
   modelsQuerySchema,
   quotaQuerySchema,
@@ -260,26 +262,22 @@ function streamMilestonesSse(
  */
 export function createDaemonApp(coordinator: DaemonCoordinator) {
   return new Hono()
-    .get("/healthz", (c) => {
-      if (coordinator.isShuttingDown) {
-        return c.json(
-          {
-            status: "shutting_down" as const,
-            pid: process.pid,
-            nodeId: coordinator.nodeId,
-          },
-          503,
-        );
-      }
-      return c.json(
+    .get("/healthz", (c) =>
+      c.json(
         {
           status: "ok" as const,
+          protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
           pid: process.pid,
           nodeId: coordinator.nodeId,
+          daemonInstanceId: coordinator.daemonInstanceId,
+          stateDirRealpathHash: coordinator.stateDirRealpathHash,
+          shuttingDown: coordinator.isShuttingDown,
+          configState: coordinator.configState,
         },
         200,
-      );
-    })
+      ),
+    )
+    .get("/v1/daemon/status", (c) => c.json(coordinator.getDaemonStatus(), 200))
     .get("/diagnostics", async (c) => {
       const diagnostics = await coordinator.getDiagnostics();
       return c.json(diagnostics, 200);
@@ -530,6 +528,29 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       },
     )
     .post(
+      "/v1/interrupt",
+      zValidator("json", interruptRequestSchema),
+      async (c) => {
+        const body = c.req.valid("json");
+        const outcome = await coordinator.interrupt(body);
+        if (!outcome.ok) {
+          switch (outcome.error.status) {
+            case 400:
+              return c.json(outcome.error.body, 400);
+            case 409:
+              return c.json(outcome.error.body, 409);
+            case 422:
+              return c.json(outcome.error.body, 422);
+            case 507:
+              return c.json(outcome.error.body, 507);
+            default:
+              return c.json(outcome.error.body, 404);
+          }
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
+    .post(
       "/v1/turns/:turnId/interrupt",
       zValidator("param", turnIdParamSchema),
       async (c) => {
@@ -546,7 +567,7 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       zValidator("param", sessionIdParamSchema),
       async (c) => {
         const { sessionId } = c.req.valid("param");
-        const outcome = await coordinator.interruptByTarget(sessionId);
+        const outcome = await coordinator.interruptSession(sessionId);
         if (!outcome.ok) {
           return outcome.error.status === 409
             ? c.json(outcome.error.body, 409)

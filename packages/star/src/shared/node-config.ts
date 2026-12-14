@@ -1,0 +1,526 @@
+import { createHash, randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { hostname as getOsHostname } from "node:os";
+import path from "node:path";
+
+import { nodeIdSchema, type DaemonConfigSummary } from "@star/protocol";
+import { z } from "zod";
+
+import {
+  normalizeHubUrl,
+  resolveArchiveConfig,
+  type NormalizeHubUrlResult,
+} from "./env.ts";
+
+export { normalizeHubUrl, type NormalizeHubUrlResult };
+
+export const nodeIdentityAnchorSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  nodeId: nodeIdSchema,
+  initializedAt: z.string().min(1),
+});
+export type NodeIdentityAnchor = z.output<typeof nodeIdentityAnchorSchema>;
+
+export const persistedHubCredentialSchema = z.strictObject({
+  ingestToken: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type PersistedHubCredential = z.output<
+  typeof persistedHubCredentialSchema
+>;
+
+export const persistedNodeConfigSchema = z
+  .strictObject({
+    schemaVersion: z.literal(1),
+    nodeId: nodeIdSchema.optional(),
+    defaultHubUrl: z.string().min(1).nullable(),
+    hubs: z.record(z.string(), persistedHubCredentialSchema),
+    updatedAt: z.string().min(1),
+  })
+  .superRefine((cfg, ctx) => {
+    for (const url of Object.keys(cfg.hubs)) {
+      const normalized = normalizeHubUrl(url);
+      if (!normalized.ok) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["hubs", url],
+          message: normalized.message,
+        });
+      } else if (normalized.hubUrl !== url) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["hubs", url],
+          message: `Hub key '${url}' must be canonicalized as '${normalized.hubUrl}'.`,
+        });
+      }
+    }
+    if (cfg.defaultHubUrl !== null) {
+      const normalized = normalizeHubUrl(cfg.defaultHubUrl);
+      if (!normalized.ok) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["defaultHubUrl"],
+          message: normalized.message,
+        });
+      } else {
+        if (normalized.hubUrl !== cfg.defaultHubUrl) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["defaultHubUrl"],
+            message: `defaultHubUrl '${cfg.defaultHubUrl}' must be canonicalized as '${normalized.hubUrl}'.`,
+          });
+        }
+        const cred = cfg.hubs[cfg.defaultHubUrl];
+        if (cred === undefined || cred.ingestToken.trim().length === 0) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["defaultHubUrl"],
+            message: `defaultHubUrl '${cfg.defaultHubUrl}' requires a non-empty ingestToken in hubs.`,
+          });
+        }
+      }
+    }
+  });
+export type PersistedNodeConfig = z.output<typeof persistedNodeConfigSchema>;
+
+export type NodeNameEnvValidation =
+  | { readonly ok: true; readonly nodeName: string | undefined }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_NODE_NAME";
+      readonly message: string;
+    };
+
+/**
+ * Validates optional `STAR_NODE_NAME` from caller/daemon environment.
+ * Unset or empty `""` means unspecified; any non-empty value must satisfy `nodeIdSchema`.
+ */
+export function validateNodeNameEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): NodeNameEnvValidation {
+  const raw = env.STAR_NODE_NAME;
+  if (raw === undefined || raw === "") {
+    return { ok: true, nodeName: undefined };
+  }
+  const parsed = nodeIdSchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      code: "INVALID_NODE_NAME",
+      message: `Invalid STAR_NODE_NAME '${raw}': ${parsed.error.issues[0]?.message ?? "invalid node identifier."}`,
+    };
+  }
+  return { ok: true, nodeName: parsed.data };
+}
+
+/**
+ * Sanitizes a host name into a safe URL-safe node prefix (`[A-Za-z0-9._-]`,
+ * falling back to `"node"` if empty).
+ */
+export function sanitizeHostnameForNodeId(hostname: string): string {
+  const cleaned = hostname
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/gu, "-")
+    .replace(/^[._-]+|[._-]+$/gu, "");
+  return cleaned.length > 0 ? cleaned : "node";
+}
+
+/**
+ * Generates an initial stable-format node identifier from the sanitized host name
+ * plus 6 random hex characters, independent of any working directory.
+ */
+export function generateDefaultNodeId(hostname = getOsHostname()): string {
+  const suffix = randomBytes(3).toString("hex");
+  const maxPrefixLen = 128 - 1 - suffix.length;
+  let prefix = sanitizeHostnameForNodeId(hostname).slice(0, maxPrefixLen);
+  prefix = prefix.replace(/[._-]+$/gu, "");
+  if (prefix.length === 0) {
+    prefix = "node";
+  }
+  return `${prefix}-${suffix}`;
+}
+
+export function fingerprintToken(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex").slice(0, 16);
+}
+
+/**
+ * Computes a secret-free digest over persisted config identity and archive settings
+ * so pending manual edits can be detected without exposing tokens.
+ */
+export function computePersistedConfigDigest(
+  config: PersistedNodeConfig,
+): string {
+  const hubFingerprints: Record<string, string> = {};
+  for (const url of Object.keys(config.hubs).toSorted()) {
+    const entry = config.hubs[url];
+    if (entry !== undefined) {
+      hubFingerprints[url] = fingerprintToken(entry.ingestToken);
+    }
+  }
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        schemaVersion: config.schemaVersion,
+        nodeId: config.nodeId ?? null,
+        defaultHubUrl: config.defaultHubUrl,
+        hubs: hubFingerprints,
+      }),
+      "utf8",
+    )
+    .digest("hex");
+}
+
+export type ReadNodeIdentityAnchorResult =
+  | { readonly kind: "missing"; readonly anchorPath: string }
+  | {
+      readonly kind: "ok";
+      readonly anchorPath: string;
+      readonly identity: NodeIdentityAnchor;
+      readonly permissionsTooBroad: boolean;
+    }
+  | {
+      readonly kind: "corrupt";
+      readonly anchorPath: string;
+      readonly error: string;
+    };
+
+export type ReadNodeConfigResult =
+  | { readonly kind: "missing"; readonly configPath: string }
+  | {
+      readonly kind: "ok";
+      readonly configPath: string;
+      readonly config: PersistedNodeConfig;
+      readonly digest: string;
+      readonly permissionsTooBroad: boolean;
+    }
+  | {
+      readonly kind: "corrupt";
+      readonly configPath: string;
+      readonly error: string;
+    };
+
+function readStrictJsonFile<TSchema extends z.ZodType>(options: {
+  readonly filePath: string;
+  readonly label: string;
+  readonly schema: TSchema;
+}):
+  | { readonly kind: "missing"; readonly filePath: string }
+  | {
+      readonly kind: "ok";
+      readonly filePath: string;
+      readonly value: z.output<TSchema>;
+      readonly permissionsTooBroad: boolean;
+    }
+  | {
+      readonly kind: "corrupt";
+      readonly filePath: string;
+      readonly error: string;
+    } {
+  let rawText: string;
+  try {
+    rawText = readFileSync(options.filePath, "utf8");
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? error.code
+        : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { kind: "missing", filePath: options.filePath };
+    }
+    return {
+      kind: "corrupt",
+      filePath: options.filePath,
+      error: `Failed reading ${options.label} '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+
+  let permissionsTooBroad = false;
+  if (process.platform !== "win32") {
+    try {
+      const mode = statSync(options.filePath).mode;
+      permissionsTooBroad = (mode & 0o077) !== 0;
+    } catch {
+      // Ignore stat race.
+    }
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch (error) {
+    return {
+      kind: "corrupt",
+      filePath: options.filePath,
+      error: `Invalid JSON in '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+
+  const parsed = options.schema.safeParse(parsedJson);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where =
+      issue !== undefined && issue.path.length > 0
+        ? `${issue.path.join(".")}: `
+        : "";
+    return {
+      kind: "corrupt",
+      filePath: options.filePath,
+      error: `Invalid ${options.label} in '${options.filePath}': ${where}${issue?.message ?? "schema validation failed."}`,
+    };
+  }
+
+  return {
+    kind: "ok",
+    filePath: options.filePath,
+    value: parsed.data,
+    permissionsTooBroad,
+  };
+}
+
+function writeJsonFile0600Atomic(filePath: string, value: unknown): void {
+  const dir = path.dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const base = path.basename(filePath);
+  const tempPath = path.join(
+    dir,
+    `.${base}.tmp-${String(process.pid)}-${randomBytes(4).toString("hex")}`,
+  );
+  const body = `${JSON.stringify(value, null, 2)}\n`;
+  try {
+    writeFileSync(tempPath, body, { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") {
+      chmodSync(tempPath, 0o600);
+    }
+    renameSync(tempPath, filePath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Passively reads and validates `${stateDirRealpath}/node-identity.json` without
+ * creating directories or files.
+ */
+export function readNodeIdentityAnchor(
+  stateDirRealpath: string,
+): ReadNodeIdentityAnchorResult {
+  const anchorPath = path.join(stateDirRealpath, "node-identity.json");
+  const result = readStrictJsonFile({
+    filePath: anchorPath,
+    label: "node identity anchor",
+    schema: nodeIdentityAnchorSchema,
+  });
+  if (result.kind === "missing") {
+    return { kind: "missing", anchorPath };
+  }
+  if (result.kind === "corrupt") {
+    return { kind: "corrupt", anchorPath, error: result.error };
+  }
+  return {
+    kind: "ok",
+    anchorPath,
+    identity: result.value,
+    permissionsTooBroad: result.permissionsTooBroad,
+  };
+}
+
+/**
+ * Writes the immutable internal node identity anchor (`0o600`) when missing,
+ * never overwriting an existing anchor or a corrupt anchor file.
+ */
+export function ensureNodeIdentityAnchor(
+  stateDirRealpath: string,
+  nodeId: string,
+): ReadNodeIdentityAnchorResult {
+  const existing = readNodeIdentityAnchor(stateDirRealpath);
+  if (existing.kind === "corrupt") {
+    return existing;
+  }
+  if (existing.kind === "ok") {
+    if (existing.identity.nodeId === nodeId) {
+      return existing;
+    }
+    return {
+      kind: "corrupt",
+      anchorPath: existing.anchorPath,
+      error: `Node identity anchor conflict in '${existing.anchorPath}': initialized nodeId is '${existing.identity.nodeId}', refusing conflicting nodeId '${nodeId}'.`,
+    };
+  }
+  const initial: NodeIdentityAnchor = nodeIdentityAnchorSchema.parse({
+    schemaVersion: 1,
+    nodeId,
+    initializedAt: new Date().toISOString(),
+  });
+  writeJsonFile0600Atomic(existing.anchorPath, initial);
+  return readNodeIdentityAnchor(stateDirRealpath);
+}
+
+export function formatNodeConfigIdentityConflictError(options: {
+  readonly configPath: string;
+  readonly configuredNodeId: string;
+  readonly expectedNodeId: string;
+}): string {
+  return `Node identity conflict in '${options.configPath}': config.json specifies nodeId '${options.configuredNodeId}', which conflicts with initialized nodeId '${options.expectedNodeId}'; node renaming is not permitted.`;
+}
+
+/**
+ * Passively reads and validates `${stateDirRealpath}/config.json` without creating
+ * directories or files. When `options.expectedNodeId` is provided, an explicit
+ * mismatched `config.nodeId` is reported as a corrupt/conflicting config.
+ */
+export function readNodeConfig(
+  stateDirRealpath: string,
+  options?: { readonly expectedNodeId?: string },
+): ReadNodeConfigResult {
+  const configPath = path.join(stateDirRealpath, "config.json");
+  const result = readStrictJsonFile({
+    filePath: configPath,
+    label: "node config",
+    schema: persistedNodeConfigSchema,
+  });
+  if (result.kind === "missing") {
+    return { kind: "missing", configPath };
+  }
+  if (result.kind === "corrupt") {
+    return { kind: "corrupt", configPath, error: result.error };
+  }
+  if (
+    options?.expectedNodeId !== undefined &&
+    result.value.nodeId !== undefined &&
+    result.value.nodeId !== options.expectedNodeId
+  ) {
+    return {
+      kind: "corrupt",
+      configPath,
+      error: formatNodeConfigIdentityConflictError({
+        configPath,
+        configuredNodeId: result.value.nodeId,
+        expectedNodeId: options.expectedNodeId,
+      }),
+    };
+  }
+
+  return {
+    kind: "ok",
+    configPath,
+    config: result.value,
+    digest: computePersistedConfigDigest(result.value),
+    permissionsTooBroad: result.permissionsTooBroad,
+  };
+}
+
+/**
+ * Atomically writes `${stateDirRealpath}/config.json` with `0o600` permissions.
+ */
+export function writeNodeConfigAtomic(
+  stateDirRealpath: string,
+  config: PersistedNodeConfig,
+): { readonly configPath: string; readonly digest: string } {
+  const configPath = path.join(stateDirRealpath, "config.json");
+  const validated = persistedNodeConfigSchema.parse(config);
+  writeJsonFile0600Atomic(configPath, validated);
+  return {
+    configPath,
+    digest: computePersistedConfigDigest(validated),
+  };
+}
+
+/**
+ * Mirrors the initialized `nodeId` into `${stateDirRealpath}/config.json` if missing
+ * or unset, reporting a conflict (`corrupt`) if `config.json` specifies a different
+ * `nodeId` and never silently overwriting user edits or corrupt files.
+ */
+export function ensurePersistedNodeId(
+  stateDirRealpath: string,
+  nodeId: string,
+): ReadNodeConfigResult {
+  const existing = readNodeConfig(stateDirRealpath, { expectedNodeId: nodeId });
+  if (existing.kind === "corrupt") {
+    return existing;
+  }
+  if (existing.kind === "ok") {
+    if (existing.config.nodeId !== undefined) {
+      return existing;
+    }
+    const updated: PersistedNodeConfig = {
+      ...existing.config,
+      nodeId,
+      updatedAt: new Date().toISOString(),
+    };
+    writeNodeConfigAtomic(stateDirRealpath, updated);
+    return readNodeConfig(stateDirRealpath, { expectedNodeId: nodeId });
+  }
+
+  const initial: PersistedNodeConfig = {
+    schemaVersion: 1,
+    nodeId,
+    defaultHubUrl: null,
+    hubs: {},
+    updatedAt: new Date().toISOString(),
+  };
+  writeNodeConfigAtomic(stateDirRealpath, initial);
+  return readNodeConfig(stateDirRealpath, { expectedNodeId: nodeId });
+}
+
+/**
+ * Builds a secret-free summary of persisted + environment archive configuration
+ * for `daemon status`.
+ */
+export function summarizeDaemonConfig(options: {
+  readonly stateDirRealpath: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly loadedDigest?: string;
+  readonly expectedNodeId?: string;
+}): DaemonConfigSummary {
+  const disk = readNodeConfig(
+    options.stateDirRealpath,
+    options.expectedNodeId !== undefined
+      ? { expectedNodeId: options.expectedNodeId }
+      : undefined,
+  );
+  const envArchive = resolveArchiveConfig(options.env);
+
+  let archiveMode: "local_only" | "hub" = "local_only";
+  let archiveHubUrl: string | undefined;
+  let archiveConfigError: string | undefined;
+  let effectiveSource: "persisted" | "ephemeral_env" | "none" = "none";
+
+  if (disk.kind === "ok" && disk.config.defaultHubUrl !== null) {
+    archiveMode = "hub";
+    archiveHubUrl = disk.config.defaultHubUrl;
+    effectiveSource = "persisted";
+  } else if (!envArchive.ok) {
+    archiveConfigError = envArchive.message;
+  } else if (envArchive.archiveMode === "hub") {
+    archiveMode = "hub";
+    archiveHubUrl = envArchive.archiveHubUrl;
+    effectiveSource = "ephemeral_env";
+  }
+
+  const hasPendingConfigChanges =
+    options.loadedDigest !== undefined &&
+    (disk.kind === "ok"
+      ? disk.digest !== options.loadedDigest
+      : disk.kind === "corrupt");
+
+  return {
+    configPath: disk.configPath,
+    configState: disk.kind,
+    ...(disk.kind === "corrupt" ? { configError: disk.error } : {}),
+    archiveMode,
+    ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+    ...(archiveConfigError !== undefined ? { archiveConfigError } : {}),
+    effectiveSource,
+    hasPendingConfigChanges,
+  };
+}

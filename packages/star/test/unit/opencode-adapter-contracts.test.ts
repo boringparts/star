@@ -2600,29 +2600,29 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-      if (body.text === "crash-with-live-tool") {
-        s.outcome = "running";
-        const toolFile = path.join(s.dir, "oc-tool-bg.txt");
-        const toolChild = spawn(
-          process.execPath,
-          [
-            "-e",
-            "const fs = require('fs'); let i = 0; const iv = setInterval(() => { i += 1; fs.appendFileSync(process.argv[1], 'tick-' + i + ';'); if (fs.existsSync(process.argv[2])) { clearInterval(iv); process.exit(0); } }, 25);",
-            toolFile,
-            crashToolGatePath,
-          ],
-          { stdio: "ignore" },
-        );
-        fs.writeFileSync(crashToolPidPath, String(toolChild.pid), "utf8");
-        res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({ data: { id: "inb_crash_tool", sessionID: sid } }));
-        emitSse({ id: "e_crash_start", type: "session.execution.started", data: { sessionID: sid } });
-        emitSse({ id: "e_crash_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_crash_tool" } });
-        setTimeout(() => process.exit(1), 60);
-        return;
-      }
+    if (body.text === "crash-with-live-tool") {
+      s.outcome = "running";
+      const toolFile = path.join(s.dir, "oc-tool-bg.txt");
+      const toolChild = spawn(
+        process.execPath,
+        [
+          "-e",
+          "const fs = require('fs'); let i = 0; const iv = setInterval(() => { i += 1; fs.appendFileSync(process.argv[1], 'tick-' + i + ';'); if (fs.existsSync(process.argv[2])) { clearInterval(iv); process.exit(0); } }, 25);",
+          toolFile,
+          crashToolGatePath,
+        ],
+        { stdio: "ignore" },
+      );
+      fs.writeFileSync(crashToolPidPath, String(toolChild.pid), "utf8");
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_crash_tool", sessionID: sid } }));
+      emitSse({ id: "e_crash_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_crash_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_crash_tool" } });
+      setTimeout(() => process.exit(1), 60);
+      return;
+    }
 
-      if (body.text === "sse-disconnect-write") {
+    if (body.text === "sse-disconnect-write") {
       s.outcome = "running";
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ data: { id: "inb_sse_1", sessionID: sid } }));
@@ -3069,6 +3069,306 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           writeFileSync(releasePromptGate, "go\n", "utf8");
           writeFileSync(crashToolGatePath, "stop\n", "utf8");
           await coordinator.shutdown();
+        }
+      });
+    },
+  );
+
+  void it(
+    "serializes delayed session interrupt cascade against follow-up turn start and aborts stale cascade steps once turn settles",
+    { timeout: 30_000 },
+    async () => {
+      await withPackageTempDir("oc-s1-cascade-race-", async (tmpDir) => {
+        const binDir = path.join(tmpDir, "bin");
+        const workDir = path.join(tmpDir, "repo");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(workDir, { recursive: true });
+
+        const prompt1PostedFile = path.join(tmpDir, "prompt1.flag");
+        const jobPausedFile = path.join(tmpDir, "job-paused.flag");
+        const finishTurn1File = path.join(tmpDir, "finish-turn1.flag");
+        const jobReleaseFile = path.join(tmpDir, "job-release.flag");
+        const interruptPausedFile = path.join(tmpDir, "int-paused.flag");
+        const interruptReleaseFile = path.join(tmpDir, "int-release.flag");
+        const traceLogFile = path.join(tmpDir, "http-trace.json");
+
+        writeMockOpenCodeBinary(
+          binDir,
+          `${mockOpenCodeServerPreamble}
+const trace = { events: [] };
+function pushEvent(kind, detail) {
+  trace.events.push({ kind, detail, ts: Date.now() });
+  fs.writeFileSync(${JSON.stringify(traceLogFile)}, JSON.stringify(trace));
+}
+let phase = "A"; // Phase A pauses at /job; Phase B pauses at /interrupt.
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) {
+    res.statusCode = 401;
+    res.end("Unauthorized");
+    return;
+  }
+  const u = new URL(req.url, "http://127.0.0.1");
+  res.setHeader("content-type", "application/json");
+  if (u.pathname === "/api/info") return res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+  if (u.pathname === "/api/event") {
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "e0", type: "server.connected", data: { stream: "s" } }) + "\\n\\n");
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") return res.end(JSON.stringify({ data: [{ id: "builtin", state: { status: "active" } }] }));
+  if (u.pathname === "/api/provider") return res.end(JSON.stringify({ data: [{ id: "acme", activation: "auto" }] }));
+  if (u.pathname === "/api/model") {
+    return res.end(JSON.stringify({
+      data: [{ id: "shared-model", modelID: "shared-model", providerID: "acme", type: "chat", enabled: true, status: "active", variants: [], cost: [] }],
+    }));
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    return res.end(JSON.stringify({ data: { id: "ses_race_1", model: { providerID: "acme", id: "shared-model" }, location: { directory: ${JSON.stringify(workDir)} } } }));
+  }
+  if (req.method === "GET" && u.pathname === "/api/session/ses_race_1") {
+    return res.end(JSON.stringify({ data: { id: "ses_race_1", model: { providerID: "acme", id: "shared-model" }, location: { directory: ${JSON.stringify(workDir)} } } }));
+  }
+  if (req.method === "GET" && u.pathname === "/api/session/ses_race_1/message") {
+    return res.end(JSON.stringify({ data: [] }));
+  }
+  if (req.method === "GET" && u.pathname === "/api/experimental/job") {
+    pushEvent("job_query", phase);
+    if (phase === "A") {
+      fs.writeFileSync(${JSON.stringify(jobPausedFile)}, "1");
+      const timer = setInterval(() => {
+        if (fs.existsSync(${JSON.stringify(jobReleaseFile)})) {
+          clearInterval(timer);
+          res.end(JSON.stringify({ data: [] }));
+        }
+      }, 10);
+      timer.unref();
+      return;
+    }
+    return res.end(JSON.stringify({ data: [] }));
+  }
+  if (req.method === "GET" && u.pathname === "/api/session/ses_race_1/inbox") {
+    pushEvent("inbox_list", phase);
+    return res.end(JSON.stringify({ data: [{ id: "inb_pending", sessionID: "ses_race_1" }] }));
+  }
+  if (req.method === "DELETE" && /^\\/api\\/session\\/ses_race_1\\/inbox\\//.test(u.pathname)) {
+    pushEvent("inbox_delete", u.pathname);
+    return res.end(JSON.stringify({ data: { deleted: true } }));
+  }
+  if (req.method === "POST" && u.pathname === "/api/session/ses_race_1/interrupt") {
+    pushEvent("interrupt_start", phase);
+    if (phase === "B") {
+      fs.writeFileSync(${JSON.stringify(interruptPausedFile)}, "1");
+      const timer = setInterval(() => {
+        if (fs.existsSync(${JSON.stringify(interruptReleaseFile)})) {
+          clearInterval(timer);
+          pushEvent("interrupt_end", phase);
+          res.end(JSON.stringify({ data: { interrupted: true } }));
+        }
+      }, 10);
+      timer.unref();
+      return;
+    }
+    pushEvent("interrupt_end", phase);
+    return res.end(JSON.stringify({ data: { interrupted: true } }));
+  }
+  if (req.method === "POST" && u.pathname === "/api/session/ses_race_1/prompt") {
+    const body = await readJson(req);
+    pushEvent("prompt", body.text);
+    const inb = "inb_" + body.text;
+    res.end(JSON.stringify({ data: { id: inb, sessionID: "ses_race_1" } }));
+    emitSse({ id: "s1_" + body.text, type: "session.execution.started", data: { sessionID: "ses_race_1" } });
+    emitSse({ id: "s2_" + body.text, type: "session.inbox.delivered", data: { sessionID: "ses_race_1", inboxID: inb } });
+    if (body.text === "turn1-pause-job") {
+      fs.writeFileSync(${JSON.stringify(prompt1PostedFile)}, "1");
+      const poll = setInterval(() => {
+        if (fs.existsSync(${JSON.stringify(finishTurn1File)})) {
+          clearInterval(poll);
+          emitSse({ id: "s3_1", type: "session.text.ended", data: { sessionID: "ses_race_1", assistantMessageID: "m1", ordinal: 0, text: "turn1-ok" } });
+          emitSse({ id: "s4_1", type: "session.execution.succeeded", data: { sessionID: "ses_race_1" } });
+        }
+      }, 10);
+      poll.unref();
+    } else if (body.text === "turn2-after-job") {
+      setTimeout(() => {
+        emitSse({ id: "s3_2", type: "session.text.ended", data: { sessionID: "ses_race_1", assistantMessageID: "m2", ordinal: 0, text: "turn2-ok" } });
+        emitSse({ id: "s4_2", type: "session.execution.succeeded", data: { sessionID: "ses_race_1" } });
+      }, 40);
+    } else if (body.text === "turn3-pause-int") {
+      phase = "B";
+      fs.writeFileSync(${JSON.stringify(prompt1PostedFile + ".b")}, "1");
+      const poll = setInterval(() => {
+        if (fs.existsSync(${JSON.stringify(finishTurn1File + ".b")})) {
+          clearInterval(poll);
+          emitSse({ id: "s3_3", type: "session.text.ended", data: { sessionID: "ses_race_1", assistantMessageID: "m3", ordinal: 0, text: "turn3-ok" } });
+          emitSse({ id: "s4_3", type: "session.execution.succeeded", data: { sessionID: "ses_race_1" } });
+        }
+      }, 10);
+      poll.unref();
+    } else if (body.text === "turn4-after-int") {
+      setTimeout(() => {
+        emitSse({ id: "s3_4", type: "session.text.ended", data: { sessionID: "ses_race_1", assistantMessageID: "m4", ordinal: 0, text: "turn4-ok" } });
+        emitSse({ id: "s4_4", type: "session.execution.succeeded", data: { sessionID: "ses_race_1" } });
+      }, 40);
+    }
+    return;
+  }
+  res.statusCode = 404;
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + server.address().port }) + "\\n");
+});
+process.stdin.resume();
+process.stdin.on("end", () => { server.closeAllConnections(); server.close(() => process.exit(0)); });
+`,
+        );
+
+        const waitUntil = async (flagPath: string) => {
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            if (existsSync(flagPath)) return;
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          throw new Error(`Timed out waiting for ${flagPath}`);
+        };
+
+        const adapter = new OpenCodeAdapter({
+          daemonEnv: { PATH: `${binDir}:${process.env.PATH ?? ""}` },
+          catalogSettleTimeoutMs: 5000,
+        });
+        try {
+          // Case A: Turn 1's cascade is paused at GET /experimental/job when Turn 1 completes.
+          const t1Promise = adapter.runTurn(
+            {
+              sessionId: "ses_star_cascade",
+              turnId: "trn_cascade_1",
+              target: { harness: "opencode", model: "acme/shared-model" },
+              prompt: "turn1-pause-job",
+              cwd: workDir,
+              tracingEnabled: false,
+            },
+            () => {},
+          );
+          await waitUntil(prompt1PostedFile);
+          const int1Promise = adapter.interruptTurn("trn_cascade_1");
+          await waitUntil(jobPausedFile);
+
+          writeFileSync(finishTurn1File, "done\n", "utf8");
+          const t1 = await t1Promise;
+          assert.equal(t1.status, "completed");
+
+          setTimeout(() => writeFileSync(jobReleaseFile, "go\n", "utf8"), 25);
+          const [t2] = await Promise.all([
+            adapter.runTurn(
+              {
+                sessionId: "ses_star_cascade",
+                turnId: "trn_cascade_2",
+                nativeSessionId: "ses_race_1",
+                target: { harness: "opencode", model: "acme/shared-model" },
+                prompt: "turn2-after-job",
+                cwd: workDir,
+                tracingEnabled: false,
+              },
+              () => {},
+            ),
+            int1Promise,
+          ]);
+          assert.equal(t2.status, "completed");
+          assert.equal(t2.resultText, "turn2-ok");
+
+          const traceA = (
+            JSON.parse(readFileSync(traceLogFile, "utf8")) as {
+              readonly events: readonly {
+                readonly kind: string;
+                readonly detail: string;
+              }[];
+            }
+          ).events;
+          const jobIdx = traceA.findIndex((e) => e.kind === "job_query");
+          const prompt2Idx = traceA.findIndex(
+            (e) => e.kind === "prompt" && e.detail === "turn2-after-job",
+          );
+          assert.ok(jobIdx >= 0 && prompt2Idx > jobIdx);
+          // After GET /job unblocked post-completion, interrupt and inbox sweeps must NOT touch ses_race_1.
+          assert.equal(
+            traceA
+              .slice(jobIdx + 1)
+              .some(
+                (e) =>
+                  e.kind === "interrupt_start" ||
+                  (e.kind === "inbox_delete" &&
+                    e.detail.includes("inb_pending")),
+              ),
+            false,
+            `Stale interrupt cascade ran post-job calls: ${JSON.stringify(traceA.slice(jobIdx))}`,
+          );
+
+          // Case B: Turn 3 already sent POST /interrupt on the wire before completing -> Turn 4 must wait until cascade finishes.
+          const t3Promise = adapter.runTurn(
+            {
+              sessionId: "ses_star_cascade",
+              turnId: "trn_cascade_3",
+              nativeSessionId: "ses_race_1",
+              target: { harness: "opencode", model: "acme/shared-model" },
+              prompt: "turn3-pause-int",
+              cwd: workDir,
+              tracingEnabled: false,
+            },
+            () => {},
+          );
+          await waitUntil(`${prompt1PostedFile}.b`);
+          const int3Promise = adapter.interruptTurn("trn_cascade_3");
+          await waitUntil(interruptPausedFile);
+
+          writeFileSync(`${finishTurn1File}.b`, "done\n", "utf8");
+          const t3 = await t3Promise;
+          assert.equal(t3.status, "completed");
+
+          setTimeout(
+            () => writeFileSync(interruptReleaseFile, "go\n", "utf8"),
+            35,
+          );
+          const [t4] = await Promise.all([
+            adapter.runTurn(
+              {
+                sessionId: "ses_star_cascade",
+                turnId: "trn_cascade_4",
+                nativeSessionId: "ses_race_1",
+                target: { harness: "opencode", model: "acme/shared-model" },
+                prompt: "turn4-after-int",
+                cwd: workDir,
+                tracingEnabled: false,
+              },
+              () => {},
+            ),
+            int3Promise,
+          ]);
+          assert.equal(t4.status, "completed");
+          assert.equal(t4.resultText, "turn4-ok");
+
+          const traceB = (
+            JSON.parse(readFileSync(traceLogFile, "utf8")) as {
+              readonly events: readonly {
+                readonly kind: string;
+                readonly detail: string;
+              }[];
+            }
+          ).events;
+          const intEndBIdx = traceB.findIndex(
+            (e) => e.kind === "interrupt_end" && e.detail === "B",
+          );
+          const prompt4Idx = traceB.findIndex(
+            (e) => e.kind === "prompt" && e.detail === "turn4-after-int",
+          );
+          assert.ok(
+            intEndBIdx >= 0 && prompt4Idx > intEndBIdx,
+            `Turn 4 POST /prompt started before Case B interrupt cascade settled: ${JSON.stringify(traceB)}`,
+          );
+        } finally {
+          await adapter.shutdown();
         }
       });
     },

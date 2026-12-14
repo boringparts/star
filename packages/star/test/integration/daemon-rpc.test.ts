@@ -17,6 +17,7 @@ import { describe, it } from "node:test";
 
 import {
   daemonErrorBodySchema,
+  LOCAL_IPC_PROTOCOL_VERSION,
   milestoneEventSchema,
   milestonesListResponseSchema,
 } from "@star/protocol";
@@ -29,6 +30,7 @@ import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { ensureDaemonClient } from "../../src/rpc/ensure-daemon.ts";
 import { createIpcFetch } from "../../src/rpc/ipc-fetch.ts";
 import { parseSseStream } from "../../src/rpc/sse.ts";
+import { resolveStarPaths } from "../../src/shared/paths.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
   runMinimalAdapterBehaviorSuite,
@@ -870,6 +872,10 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         // Listen on the target Unix socket, stall the first two /healthz probes past 850ms (> lockedProbe 800ms),
         // and verify ensureDaemonClient retries safely without deleting the socket or spawning a daemon.
+        const expectedStateHash = resolveStarPaths(
+          envCtx.env,
+          envCtx.env.HOME ?? envCtx.rootDir,
+        ).stateDirRealpathHash;
         let probeAttempts = 0;
         const activeSockets = new Set<net.Socket>();
         const fakeBusyServer = http.createServer((req, res) => {
@@ -883,8 +889,11 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
             res.end(
               JSON.stringify({
                 status: "ok",
+                protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
                 pid: process.pid,
-                nodeId: "busy",
+                nodeId: envCtx.env.STAR_NODE_NAME ?? "test-node",
+                daemonInstanceId: "dmn_busy",
+                stateDirRealpathHash: expectedStateHash,
               }),
             );
             return;
