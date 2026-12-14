@@ -100,6 +100,8 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
           "close",
           "gc",
           "quota",
+          "ledger",
+          "export",
           "doctor",
           "daemon",
         ] as const;

@@ -4,7 +4,9 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 import {
+  KNOWN_TRANSCRIPT_RECORD_KEYS,
   agentSessionSchema,
+  assembleExportRecord,
   buildSafeAttachmentExportPath,
   canonicalSha256,
   canonicalizeValue,
@@ -20,6 +22,7 @@ import {
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   quotaWindowSchema,
+  sanitizeExtraRecordFields,
   targetDivergenceSchema,
   tokenUsageSchema,
   toolCallSchema,
@@ -52,6 +55,7 @@ import {
   type MilestoneEvent,
   type MilestoneKind,
   type ObservedTarget,
+  type PortableExportRecord,
   type QuotaSnapshot,
   type SessionArchiveSyncStatus,
   type TargetDivergence,
@@ -483,6 +487,7 @@ function parseJsonUnknown(raw: string | undefined): unknown {
   return JSON.parse(raw);
 }
 
+const EXPORT_BATCH_SIZE = 100;
 const extraRecordSchema = z.record(z.string(), z.unknown());
 const stringArraySchema = z.array(z.string());
 const outboxBlobRefSchema = z.strictObject({
@@ -5336,14 +5341,126 @@ export class StarStorage {
     if (raw === undefined) {
       return undefined;
     }
-    const row = asPlainRow(raw);
+    return this.#hydrateTranscriptRecord(asPlainRow(raw));
+  }
+
+  /**
+   * Streams portable export records for a single local session in ascending
+   * transcript `sequence` order using keyset pagination so memory stays bounded.
+   */
+  *iterateSessionExportRecords(
+    sessionId: string,
+  ): Generator<PortableExportRecord, void, void> {
+    this.flushDeferredGapsIfSpaceAvailable();
+    const session = this.getSession(sessionId);
+    if (session === undefined) {
+      return;
+    }
+
+    const turnsById = new Map<string, Turn>();
+    const turnRows = this.#db
+      .prepare("SELECT * FROM turns WHERE session_id = ? ORDER BY turn_seq ASC")
+      .all(sessionId)
+      .map(asPlainRow);
+    for (const row of turnRows) {
+      const turn = this.#projectTurn(row);
+      turnsById.set(turn.turnId, turn);
+    }
+
+    const toolCallsById = new Map<string, ToolCall>();
+    const toolCallRows = this.#db
+      .prepare("SELECT * FROM tool_calls WHERE session_id = ?")
+      .all(sessionId)
+      .map(asPlainRow);
+    for (const row of toolCallRows) {
+      const tc = this.#projectToolCall(row);
+      toolCallsById.set(tc.toolCallId, tc);
+    }
+
+    const usageByTurnId = new Map<string, UsageLedgerEntry[]>();
+    const usageEntries = [...this.getSessionUsageLedger(sessionId)].toSorted(
+      (left, right) => {
+        const leftMs = Date.parse(left.observedAt);
+        const rightMs = Date.parse(right.observedAt);
+        if (Number.isFinite(leftMs) && Number.isFinite(rightMs)) {
+          const diff = leftMs - rightMs;
+          if (diff !== 0) {
+            return diff;
+          }
+        }
+        return left.ledgerId < right.ledgerId
+          ? -1
+          : left.ledgerId > right.ledgerId
+            ? 1
+            : 0;
+      },
+    );
+    for (const usageEntry of usageEntries) {
+      const list = usageByTurnId.get(usageEntry.turnId);
+      if (list !== undefined) {
+        list.push(usageEntry);
+      } else {
+        usageByTurnId.set(usageEntry.turnId, [usageEntry]);
+      }
+    }
+
+    let afterSequence = 0;
+    while (true) {
+      const batchRows = this.#db
+        .prepare(
+          `SELECT * FROM transcript_entries
+           WHERE session_id = ? AND sequence > ?
+           ORDER BY sequence ASC
+           LIMIT ?`,
+        )
+        .all(sessionId, afterSequence, EXPORT_BATCH_SIZE)
+        .map(asPlainRow);
+
+      if (batchRows.length === 0) {
+        break;
+      }
+
+      for (const row of batchRows) {
+        afterSequence = reqNum(row, "sequence");
+        const entry = this.#hydrateTranscriptRecord(row);
+        const turn =
+          entry.turnId !== undefined ? turnsById.get(entry.turnId) : undefined;
+        const toolCall =
+          entry.toolCallId !== undefined
+            ? toolCallsById.get(entry.toolCallId)
+            : undefined;
+        const usageLedger =
+          entry.turnId !== undefined
+            ? usageByTurnId.get(entry.turnId)
+            : undefined;
+
+        yield assembleExportRecord({
+          entry,
+          session,
+          turn,
+          toolCall,
+          usageLedger,
+        });
+      }
+
+      if (batchRows.length < EXPORT_BATCH_SIZE) {
+        break;
+      }
+    }
+  }
+
+  #hydrateTranscriptRecord(row: SqlRow): TranscriptRecord {
     const index = this.#projectTranscriptEntryIndex(row);
     const contentText = this.#readBlobText(index.contentBlobHash);
     const nativePayload = parseJsonUnknown(optStr(row, "native_payload_json"));
-    const extra = parseJsonWithSchema(
+    const rawExtra = parseJsonWithSchema(
       optStr(row, "extra_json"),
       extraRecordSchema,
     );
+    const extra =
+      rawExtra !== undefined
+        ? sanitizeExtraRecordFields(rawExtra, KNOWN_TRANSCRIPT_RECORD_KEYS)
+        : undefined;
 
     return {
       ...extra,

@@ -36,6 +36,7 @@ import {
   executeDaemonStatusCommand,
   executeDoctorCommand,
   executeEntryCommand,
+  executeExportCommand,
   executeGcCommand,
   executeInterruptCommand,
   executeInvokeCommand,
@@ -57,6 +58,7 @@ import {
   presentLocalAttachmentFailureText,
   presentLocalAttachmentText,
   presentLocalEntryText,
+  presentLocalExportText,
   presentLocalLedgerText,
   presentLocalTranscriptText,
 } from "./cli/presenters.ts";
@@ -77,6 +79,8 @@ import {
   doctorOutputSchema,
   entryInputSchema,
   entryOutputSchema,
+  exportInputSchema,
+  exportOutputSchema,
   gcInputSchema,
   gcOutputSchema,
   interruptInputSchema,
@@ -2586,6 +2590,131 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 failures: {
                   notFound: (payload) =>
                     text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("export")({
+        kind: "command",
+        parent: "star",
+        name: "export",
+        description:
+          "Export a local session's transcript and inline attachments into a portable offline directory.",
+        fields: {
+          session: {
+            kind: "valueOption",
+            longOption: "--session",
+            placeholder: "sessionId",
+            description: "Session ID to export.",
+          },
+          out: {
+            kind: "valueOption",
+            longOption: "--out",
+            placeholder: "dir",
+            description:
+              "Output directory for transcript.jsonl and attachments.",
+          },
+          strict: {
+            kind: "flag",
+            longOption: "--strict",
+            description:
+              "Fail if any exported record or turn indicates a transcript gap or incomplete outcome.",
+          },
+        },
+        input: exportInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                exported: {
+                  description: "Verified offline session export summary",
+                  exitCode: 0,
+                  schema: exportOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "No session matched the given ID",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "Export failed strict completeness checks due to a transcript gap or incomplete outcome",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested export from a managed sub-agent is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Export failed due to invalid input, destination validation failure, stream corruption, or local node error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeExportCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id: input.session,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "conflict") {
+                return outcome.failure.conflict({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              return outcome.data.exported({
+                ...res.data,
+                attachmentPaths: [...res.data.attachmentPaths],
+              });
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  exported: presentLocalExportText,
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
                 },

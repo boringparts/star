@@ -1,6 +1,7 @@
 {
   "extends": "@star/tooling-config/node.json",
   "compilerOptions": {
+    "lib": ["es2024"],
     "types": ["node"],
     "declarationMap": false
   },

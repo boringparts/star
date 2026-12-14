@@ -14,6 +14,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
+import { portableExportRecordSchema } from "@star/protocol";
+
+import { createDaemonApp } from "../../src/daemon/app.ts";
+import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import {
   ensureNodeIdentityAnchor,
   ensurePersistedNodeId,
@@ -1555,6 +1559,209 @@ void describe("IPC endpoint and SQLite storage", () => {
 
       storage.close();
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("iterates portable export records from SQLite and streams /v1/sessions/:sessionId/export/jsonl", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-storage-export-"));
+    let coordinator: DaemonCoordinator | undefined;
+    let storage: StarStorage | undefined;
+    try {
+      storage = new StarStorage({
+        dbPath: path.join(dir, "star.sqlite"),
+        stateDir: dir,
+        nodeId: "node-local-export",
+        minFreeDiskBytes: 0,
+      });
+
+      assert.deepStrictEqual(
+        [...storage.iterateSessionExportRecords("ses_missing")],
+        [],
+      );
+
+      const emptySession = storage.acceptCreate({
+        sessionId: "ses_exp_empty",
+        requestHash: "hash-exp-empty",
+        requestedTarget: { harness: "fake", model: "prov-a/model-1" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        archiveMode: "local_only",
+      });
+      assert.equal(emptySession.kind, "accepted");
+      if (emptySession.kind !== "accepted") return;
+      assert.deepStrictEqual(
+        [
+          ...storage.iterateSessionExportRecords(
+            emptySession.session.sessionId,
+          ),
+        ],
+        [],
+      );
+
+      const created = storage.acceptInvoke({
+        requestHash: "hash-exp-1",
+        requestedTarget: { harness: "fake", model: "prov-a/model-1" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "run export check",
+        archiveMode: "local_only",
+      });
+      assert.equal(created.kind, "accepted");
+      if (created.kind !== "accepted") return;
+
+      const sid = created.session.sessionId;
+      const t1 = created.turn.turnId;
+
+      storage.upsertToolCall({
+        toolCallId: "tc_exp_1",
+        sessionId: sid,
+        turnId: t1,
+        toolName: "shell",
+        status: "completed",
+        completeness: "complete",
+        startedAt: "2026-04-01T00:00:01.000Z",
+        endedAt: "2026-04-01T00:00:02.000Z",
+      });
+      storage.appendUsageLedger({
+        sessionId: sid,
+        turnId: t1,
+        harness: "fake",
+        observedAt: "2026-04-01T02:00:03.000+02:00",
+        tokens: { inputTokens: 10, outputTokens: 5 },
+      });
+      storage.appendUsageLedger({
+        sessionId: sid,
+        turnId: t1,
+        harness: "fake",
+        observedAt: "2026-04-01T00:00:02.500Z",
+        tokens: { inputTokens: 3, outputTokens: 2 },
+      });
+      storage.appendTranscriptEntry({
+        sessionId: sid,
+        turnId: t1,
+        source: "harness",
+        harness: "fake",
+        kind: "tool_call",
+        role: "final",
+        toolCallId: "tc_exp_1",
+        contentText: "tool done",
+        completeness: "complete",
+        extraFields: { customTraceId: "trace-42" },
+      });
+      storage.appendTranscriptEntry({
+        sessionId: sid,
+        turnId: t1,
+        source: "harness",
+        harness: "fake",
+        kind: "attachment",
+        role: "standalone",
+        completeness: "complete",
+        attachment: {
+          attachmentId: "att_exp_inline",
+          delivery: "inline_bytes",
+          originalName: "../escape.txt",
+          mediaType: "text/plain",
+          bytes: new Uint8Array(Buffer.from("hello-export", "utf8")),
+        },
+      });
+      storage.appendTranscriptEntry({
+        sessionId: sid,
+        turnId: t1,
+        source: "harness",
+        harness: "fake",
+        kind: "attachment",
+        role: "standalone",
+        completeness: "complete",
+        attachment: {
+          attachmentId: "att_exp_ext",
+          delivery: "external_reference",
+          externalUri: "https://example.invalid/artifact.bin",
+        },
+      });
+      storage.settleTurn({
+        turnId: t1,
+        status: "completed",
+        resultText: "tool done",
+        observedTarget: { nativeSessionId: "nat-exp-1", provider: "prov-a" },
+        nativeContextRecoverable: true,
+      });
+
+      const records = [...storage.iterateSessionExportRecords(sid)];
+      assert.equal(records.length, 4);
+      for (const rec of records) {
+        assert.doesNotThrow(() => portableExportRecordSchema.parse(rec));
+      }
+      assert.equal(records[0]?.kind, "user_prompt");
+      assert.equal(records[1]?.customTraceId, "trace-42");
+      assert.equal(records[1]?.toolCall?.toolCallId, "tc_exp_1");
+      assert.equal(records[1]?.observedTarget?.nativeSessionId, "nat-exp-1");
+      assert.equal(records[1]?.usageLedger?.length, 2);
+      assert.ok(
+        Date.parse(records[1].usageLedger[0]!.observedAt) <=
+          Date.parse(records[1].usageLedger[1]!.observedAt),
+      );
+      assert.match(
+        records[2]?.attachment?.relativeExportPath ?? "",
+        /^attachments\/att_exp_inline-/u,
+      );
+      assert.equal(records[3]?.attachment?.delivery, "external_reference");
+
+      coordinator = new DaemonCoordinator({
+        storage,
+        daemonEnv: {
+          STAR_STATE_DIR: dir,
+        },
+        dbInitMs: 1,
+      });
+      const app = createDaemonApp(coordinator);
+
+      const missingRes = await app.request(
+        "/v1/sessions/ses_missing/export/jsonl",
+      );
+      assert.equal(missingRes.status, 404);
+      const missingJson = (await missingRes.json()) as {
+        readonly code: string;
+      };
+      assert.equal(missingJson.code, "SESSION_NOT_FOUND");
+
+      const emptyRes = await app.request(
+        `/v1/sessions/${emptySession.session.sessionId}/export/jsonl`,
+      );
+      assert.equal(emptyRes.status, 200);
+      assert.match(
+        emptyRes.headers.get("content-type") ?? "",
+        /^application\/x-ndjson\b/u,
+      );
+      assert.equal(await emptyRes.text(), "");
+
+      const exportRes = await app.request(`/v1/sessions/${sid}/export/jsonl`);
+      assert.equal(exportRes.status, 200);
+      assert.match(
+        exportRes.headers.get("content-type") ?? "",
+        /^application\/x-ndjson\b/u,
+      );
+      const bodyText = await exportRes.text();
+      const lines = bodyText
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.deepStrictEqual(lines, records);
+    } finally {
+      await coordinator?.shutdown();
+      storage?.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

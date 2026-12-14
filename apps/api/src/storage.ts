@@ -5,9 +5,10 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import {
+  KNOWN_TRANSCRIPT_RECORD_KEYS,
   agentSessionLifecycleSchema,
   archiveModeSchema,
-  buildSafeAttachmentExportPath,
+  assembleExportRecord,
   canonicalJsonEqual,
   canonicalSha256,
   daemonDiagnosticsSchema,
@@ -18,9 +19,11 @@ import {
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
   mergeNodeHarnesses,
+  mergeObservedTargetsForExport,
   milestoneKindSchema,
   quotaWindowSchema,
   rawCatalogSchema,
+  sanitizeExtraRecordFields,
   targetDivergenceSchema,
   tokenUsageSchema,
   toolCallStatusRank,
@@ -29,7 +32,6 @@ import {
   transcriptCompletenessSchema,
   transcriptEntryKindSchema,
   transcriptEntryRoleSchema,
-  transcriptRecordSchema,
   turnErrorSchema,
   turnStatusSchema,
   usageCostSchema,
@@ -91,9 +93,6 @@ type SqlRow = Record<string, unknown>;
 
 const GZIP_MIN_BYTES = 64;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/iu;
-const KNOWN_TRANSCRIPT_RECORD_KEYS = new Set<string>(
-  Object.keys(transcriptRecordSchema.shape),
-);
 const FORBIDDEN_EXTRA_KEYS = new Set<string>([
   "__proto__",
   "constructor",
@@ -498,34 +497,7 @@ function normalizeTranscriptRecordForHash(
   return out;
 }
 
-function mergeObservedTarget(
-  existing: ObservedTarget | undefined,
-  incoming: ObservedTarget | undefined,
-): ObservedTarget | undefined {
-  const harnessVersion = incoming?.harnessVersion ?? existing?.harnessVersion;
-  const provider = incoming?.provider ?? existing?.provider;
-  const model = incoming?.model ?? existing?.model;
-  const effort = incoming?.effort ?? existing?.effort;
-  const nativeSessionId =
-    incoming?.nativeSessionId ?? existing?.nativeSessionId;
-
-  if (
-    harnessVersion === undefined &&
-    provider === undefined &&
-    model === undefined &&
-    effort === undefined &&
-    nativeSessionId === undefined
-  ) {
-    return undefined;
-  }
-  return {
-    ...(harnessVersion !== undefined ? { harnessVersion } : {}),
-    ...(provider !== undefined ? { provider } : {}),
-    ...(model !== undefined ? { model } : {}),
-    ...(effort !== undefined ? { effort } : {}),
-    ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
-  };
-}
+const mergeObservedTarget = mergeObservedTargetsForExport;
 
 const TURN_STATUS_RANK: Readonly<Record<TurnStatus, number>> = {
   running: 1,
@@ -544,20 +516,7 @@ function turnStatusRank(status: TurnStatus): number {
 function extractUnknownExtraFields(
   record: TranscriptRecord,
 ): Readonly<Record<string, unknown>> | undefined {
-  const extras: Record<string, unknown> = {};
-  let hasKeys = false;
-  for (const [key, value] of Object.entries(record)) {
-    if (
-      KNOWN_TRANSCRIPT_RECORD_KEYS.has(key) ||
-      FORBIDDEN_EXTRA_KEYS.has(key) ||
-      value === undefined
-    ) {
-      continue;
-    }
-    extras[key] = value;
-    hasKeys = true;
-  }
-  return hasKeys ? extras : undefined;
+  return sanitizeExtraRecordFields(record, KNOWN_TRANSCRIPT_RECORD_KEYS);
 }
 
 function validateBatchNodeOwnership(
@@ -3601,11 +3560,6 @@ export class HubStorage {
           }
 
           const entry = this.#hydrateTranscriptRecord(row);
-
-          const normalizedAttachment =
-            entry.attachment !== undefined
-              ? this.#normalizeExportAttachment(entry.attachment)
-              : undefined;
           const turn =
             entry.turnId !== undefined
               ? turnsById.get(entry.turnId)
@@ -3618,43 +3572,14 @@ export class HubStorage {
             entry.turnId !== undefined
               ? usageByTurnId.get(entry.turnId)
               : undefined;
-          const mergedObserved = mergeObservedTarget(
-            session.observedTarget,
-            turn?.observedTarget,
-          );
 
-          yield {
-            ...entry,
-            ...(normalizedAttachment !== undefined
-              ? { attachment: normalizedAttachment }
-              : {}),
-            nodeId: session.nodeId,
-            sessionLifecycle: session.lifecycle,
-            sessionSummaryStatus: session.summaryStatus,
-            executionTarget: turn?.requestedTarget ?? session.executionTarget,
-            effortSelection: turn?.effortSelection ?? session.effortSelection,
-            ...(mergedObserved !== undefined
-              ? { observedTarget: mergedObserved }
-              : {}),
-            workspace: session.workspace,
-            ...(turn !== undefined
-              ? {
-                  turnSeq: turn.turnSeq,
-                  turnStatus: turn.status,
-                  ...(turn.targetDivergence !== undefined
-                    ? { targetDivergence: turn.targetDivergence }
-                    : {}),
-                  ...(turn.error !== undefined
-                    ? { turnError: turn.error }
-                    : {}),
-                  turnHasTranscriptGap: turn.hasTranscriptGap,
-                }
-              : {}),
-            ...(toolCall !== undefined ? { toolCall } : {}),
-            ...(usageLedger !== undefined && usageLedger.length > 0
-              ? { usageLedger }
-              : {}),
-          };
+          yield assembleExportRecord({
+            entry,
+            session,
+            turn,
+            toolCall,
+            usageLedger,
+          });
         }
 
         if (batchRows.length < EXPORT_BATCH_SIZE) {
@@ -3662,40 +3587,6 @@ export class HubStorage {
         }
       }
     }
-  }
-
-  #normalizeExportAttachment(
-    attachment: TranscriptAttachmentRef,
-  ): TranscriptAttachmentRef {
-    if (attachment.delivery === "external_reference") {
-      return {
-        attachmentId: attachment.attachmentId,
-        delivery: "external_reference",
-        ...(attachment.mediaType !== undefined
-          ? { mediaType: attachment.mediaType }
-          : {}),
-        ...(attachment.originalName !== undefined
-          ? { originalName: attachment.originalName }
-          : {}),
-        ...(attachment.byteLength !== undefined
-          ? { byteLength: attachment.byteLength }
-          : {}),
-        ...(attachment.sha256 !== undefined
-          ? { sha256: attachment.sha256 }
-          : {}),
-        ...(attachment.externalUri !== undefined
-          ? { externalUri: attachment.externalUri }
-          : {}),
-      };
-    }
-
-    return {
-      ...attachment,
-      relativeExportPath: buildSafeAttachmentExportPath(
-        attachment.attachmentId,
-        attachment.originalName,
-      ),
-    };
   }
 
   #hydrateTranscriptRecord(row: SqlRow): TranscriptRecord {
