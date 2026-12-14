@@ -19,6 +19,12 @@ import {
   type Turn,
 } from "@star/protocol";
 import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import {
+  readVerifiedHubCandidates,
+  selectHubCandidateForPlatform,
+  type HubPlatformCandidate,
+  type VerifiedHubCandidates,
+} from "@star/tooling-config/hub-candidates";
 
 import {
   installCliPackages,
@@ -49,9 +55,7 @@ import {
   type PreCleanupCheckResult,
 } from "../support/cli-runner.ts";
 import {
-  buildHubCandidateImage,
   startIsolatedHubCompose,
-  type BuiltHubCandidateImage,
   type RunningHub,
 } from "../support/hub-compose.ts";
 import { moveAndVerifyOfflineExport } from "../support/verify-export.ts";
@@ -545,7 +549,8 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
   );
 
   let clis: InstalledClis | undefined;
-  let candidateImage: BuiltHubCandidateImage | undefined;
+  let candidates: VerifiedHubCandidates | undefined;
+  let nativeCandidate: HubPlatformCandidate | undefined;
   let hub: RunningHub | undefined;
   let nodeCtx: IsolatedNodeContext | undefined;
   let daemonPid: number | undefined;
@@ -570,8 +575,15 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
   try {
     clis = await installCliPackages("star-live-clis-");
-    candidateImage = await buildHubCandidateImage();
-    hub = await startIsolatedHubCompose({ mode: "live", candidateImage });
+    candidates = await readVerifiedHubCandidates();
+    nativeCandidate = selectHubCandidateForPlatform(candidates);
+    hub = await startIsolatedHubCompose({
+      mode: "live",
+      instanceName: "hubLive",
+      candidate: nativeCandidate,
+      productVersion: candidates.productVersion,
+      sourceComposePath: candidates.composePath,
+    });
     nodeCtx = await createIsolatedNodeContext({ mode: "live", hub });
     secrets = collectLiveRedactionSecrets(hub);
 
@@ -1502,8 +1514,16 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
       generatedAt: new Date().toISOString(),
       overallStatus,
       artifacts: {
-        hubImageTag: hub?.imageTag ?? candidateImage?.imageTag ?? null,
-        hubImageId: hub?.hubImageId ?? candidateImage?.hubImageId ?? null,
+        hubImageTag: hub?.imageTag ?? nativeCandidate?.localTag ?? null,
+        hubImageId: hub?.hubImageId ?? nativeCandidate?.imageId ?? null,
+        hubPlatformManifestDigest:
+          hub?.platformManifestDigest ??
+          nativeCandidate?.platformManifestDigest ??
+          null,
+        hubPlatform: nativeCandidate?.platform ?? null,
+        hubObservedNodeArch:
+          hub?.getRuntimeIdentityChecks().startup.observedNodeArch ?? null,
+        hubProductVersion: candidates?.productVersion ?? null,
         starTarball:
           clis !== undefined
             ? {
@@ -1569,7 +1589,6 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
     }
     await nodeCtx?.cleanup().catch(() => undefined);
     await hub?.cleanup().catch(() => undefined);
-    await candidateImage?.cleanup().catch(() => undefined);
     await clis?.cleanup().catch(() => undefined);
   }
 });

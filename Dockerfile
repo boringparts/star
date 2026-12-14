@@ -54,6 +54,9 @@ RUN groupadd --gid 1001 nodejs \
 
 COPY --from=builder --chown=root:root /app/deploy/ ./
 
+LABEL org.opencontainers.image.source="https://github.com/boringparts/star" \
+      org.opencontainers.image.licenses="MIT"
+
 USER 1001:1001
 EXPOSE 4310
 

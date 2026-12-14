@@ -35,10 +35,13 @@
         "@star/api#build",
         "@star/protocol#build",
         "@boringparts/star#build",
-        "@boringparts/star-hub#build"
+        "@boringparts/star-hub#build",
+        "//#prepare:hub-images"
       ],
       "outputs": [],
       "passThroughEnv": [
+        "STAR_RELEASE_BATCH_DIR",
+        "STAR_VERIFY_PLATFORMS",
         "DOCKER_HOST",
         "DOCKER_CONFIG",
         "DOCKER_CONTEXT",
@@ -53,10 +56,13 @@
         "@star/api#build",
         "@star/protocol#build",
         "@boringparts/star#build",
-        "@boringparts/star-hub#build"
+        "@boringparts/star-hub#build",
+        "//#prepare:hub-images"
       ],
       "outputs": [],
       "passThroughEnv": [
+        "STAR_RELEASE_BATCH_DIR",
+        "STAR_VERIFY_PLATFORMS",
         "DOCKER_HOST",
         "DOCKER_CONFIG",
         "DOCKER_CONTEXT",
