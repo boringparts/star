@@ -188,6 +188,8 @@ export const waitResponseSchema = z.object({
   unknownTurnIds: z.array(turnIdSchema),
   unknownReasons: z.record(turnIdSchema, z.string()).optional(),
   pendingTurnIds: z.array(turnIdSchema),
+  blockedByUnknown: z.boolean(),
+  timedOut: z.boolean(),
 });
 export type WaitResponse = z.output<typeof waitResponseSchema>;
 
