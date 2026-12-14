@@ -6,9 +6,11 @@ import type {
   QuotaSnapshot,
   TokenUsage,
   TurnError,
+  TurnUnknownReason,
 } from "@star/protocol";
 
 import { resolveExistingDirectory } from "../shared/paths.ts";
+import { isProcessGroupAlive } from "../shared/process.ts";
 import {
   codexAccountReadResultSchema,
   codexConfigReadResultSchema,
@@ -59,6 +61,7 @@ export type CodexAdapterOptions = {
   readonly disableFeatures?: readonly string[] | undefined;
   readonly configOverrides?: readonly string[] | undefined;
   readonly allowMultiplexIfSessionOwned?: boolean | undefined;
+  readonly dispatchAckTimeoutMs?: number | undefined;
 };
 
 type ActiveCodexTurnState = {
@@ -212,6 +215,7 @@ export class CodexAdapter implements HarnessAdapter {
   readonly #disableFeatures: readonly string[];
   readonly #configOverrides: readonly string[];
   readonly #allowMultiplexIfSessionOwned: boolean;
+  readonly #dispatchAckTimeoutMs: number;
   readonly #activeTurnsByWorker = new WeakMap<
     PooledWorker,
     Map<string, ActiveCodexTurnState>
@@ -247,6 +251,12 @@ export class CodexAdapter implements HarnessAdapter {
           );
     this.#allowMultiplexIfSessionOwned =
       options.allowMultiplexIfSessionOwned ?? true;
+    this.#dispatchAckTimeoutMs =
+      options.dispatchAckTimeoutMs !== undefined &&
+      Number.isSafeInteger(options.dispatchAckTimeoutMs) &&
+      options.dispatchAckTimeoutMs > 0
+        ? options.dispatchAckTimeoutMs
+        : 15_000;
   }
 
   /**
@@ -758,6 +768,7 @@ export class CodexAdapter implements HarnessAdapter {
             if (
               !(error instanceof JsonRpcProtocolError) ||
               (error.code !== "PROCESS_EXITED" &&
+                error.code !== "REQUEST_TIMEOUT" &&
                 !error.message.toLowerCase().includes("timed out"))
             ) {
               resumeRejected = true;
@@ -815,9 +826,27 @@ export class CodexAdapter implements HarnessAdapter {
         observedTarget: buildObservedTarget(),
       });
 
+      if (!worker.client.isAlive) {
+        return {
+          status: "failed",
+          observedTarget: buildObservedTarget(),
+          error: {
+            code: "harness_error",
+            message:
+              "Managed Codex app-server exited before turn/start dispatch.",
+          },
+          nativeContextRecoverable: true,
+        };
+      }
+
       return await new Promise<HarnessTurnOutcome>((resolve) => {
         let settled = false;
         let hasStreamedTranscript = false;
+        let dispatchUncertain = false;
+        let unknownReason: TurnUnknownReason | undefined;
+        let unknownDetail: string | undefined;
+        let dispatchReported = false;
+        let streamingConfirmed = false;
         let lastNonRetryError: TurnError | undefined;
         let lastReroutedModel: string | undefined;
         let lastReportedDivergenceKey: string | undefined;
@@ -982,6 +1011,39 @@ export class CodexAdapter implements HarnessAdapter {
           });
         };
 
+        let offNotif: () => void = () => {};
+        let offProtocolError: () => void = () => {};
+        let offExit: () => void = () => {};
+
+        const markDispatchUncertain = (
+          reason: TurnUnknownReason,
+          detail: string,
+        ) => {
+          if (settled) {
+            return;
+          }
+          dispatchUncertain = true;
+          unknownReason ??= reason;
+          unknownDetail ??= detail;
+          onEvent({
+            kind: "dispatch_uncertain",
+            reason,
+            detail,
+            observedAt: new Date().toISOString(),
+          });
+        };
+
+        const reportDispatched = (nativeTurnId?: string) => {
+          if (dispatchReported) {
+            return;
+          }
+          dispatchReported = true;
+          onTurnDispatched?.(
+            workerHandle,
+            nativeTurnId !== undefined ? { nativeTurnId } : undefined,
+          );
+        };
+
         const finish = (outcome: HarnessTurnOutcome) => {
           if (settled) {
             return;
@@ -993,6 +1055,7 @@ export class CodexAdapter implements HarnessAdapter {
             activeTurnState.retryTimer = undefined;
           }
           offNotif();
+          offProtocolError();
           offExit();
           resolve(outcome);
         };
@@ -1531,7 +1594,7 @@ export class CodexAdapter implements HarnessAdapter {
           processTurnNotification(method, params);
         };
 
-        const offNotif = worker.client.onNotification((notif) => {
+        offNotif = worker.client.onNotification((notif) => {
           if (settled) {
             return;
           }
@@ -1554,23 +1617,94 @@ export class CodexAdapter implements HarnessAdapter {
             return;
           }
           if (activeTurnState.codexTurnId === undefined) {
+            const scope = extractNotificationScope(notif.params);
+            const isStreamingOrTurnSignal =
+              notif.method === "turn/started" ||
+              notif.method === "turn/completed" ||
+              notif.method.startsWith("item/");
+            const canRecoverTurnId =
+              scope.threadId === turnNativeSessionId &&
+              ((scope.turnId !== undefined &&
+                (isStreamingOrTurnSignal || dispatchUncertain)) ||
+                notif.method === "turn/completed");
+            if (canRecoverTurnId) {
+              const recoveredTurnId = scope.turnId ?? "turn-unacked";
+              activeTurnState.codexTurnId = recoveredTurnId;
+              if (notif.method !== "turn/completed") {
+                streamingConfirmed = true;
+              }
+              reportDispatched(scope.turnId);
+              for (const queued of earlyQueue.splice(0, earlyQueue.length)) {
+                if (settled) {
+                  break;
+                }
+                routeNotification(queued.method, queued.params);
+              }
+              if (!settled) {
+                if (activeTurnState.interruptRequested) {
+                  void this.#sendCodexInterrupt(worker, activeTurnState);
+                }
+                routeNotification(notif.method, notif.params);
+              }
+              return;
+            }
+            if (
+              scope.threadId === turnNativeSessionId &&
+              isStreamingOrTurnSignal
+            ) {
+              streamingConfirmed = true;
+            }
             earlyQueue.push({ method: notif.method, params: notif.params });
             return;
           }
           routeNotification(notif.method, notif.params);
         });
 
-        const offExit = worker.client.onExit(() => {
+        offProtocolError = worker.client.onProtocolError((protocolError) => {
+          if (settled) {
+            return;
+          }
+          markDispatchUncertain(
+            "adapter_stream_disconnected",
+            protocolError.message,
+          );
+        });
+
+        offExit = worker.client.onExit(() => {
           closeDanglingTools("failed", "unknown");
           emitAccumulatedUsage(true);
+          const liveChildGroup =
+            !this.#shuttingDown &&
+            process.platform !== "win32" &&
+            isProcessGroupAlive(worker.client.pgid);
+          const message = liveChildGroup
+            ? "Managed Codex app-server exited unexpectedly while worker process group child processes remain active."
+            : "Managed Codex app-server exited unexpectedly before reporting turn completion.";
+          if (liveChildGroup) {
+            markDispatchUncertain("adapter_stream_disconnected", message);
+            void worker.client.terminate().then(() => {
+              finish({
+                status: "unknown",
+                unknownReason: unknownReason ?? "adapter_stream_disconnected",
+                unknownDetail: unknownDetail ?? message,
+                observedTarget: buildObservedTarget(),
+                error: {
+                  code: "process_crashed",
+                  message,
+                },
+                nativeContextRecoverable: request.nativeSessionId !== undefined,
+                hasTranscriptGap: true,
+              });
+            });
+            return;
+          }
           void worker.client.terminate().then(() => {
             finish({
               status: "lost",
               observedTarget: buildObservedTarget(),
               error: {
                 code: "process_crashed",
-                message:
-                  "Managed Codex app-server exited unexpectedly before reporting turn completion.",
+                message,
               },
               nativeContextRecoverable: request.nativeSessionId !== undefined,
               hasTranscriptGap: true,
@@ -1591,7 +1725,26 @@ export class CodexAdapter implements HarnessAdapter {
         }
 
         void worker.client
-          .request("turn/start", turnStartParams)
+          .request("turn/start", turnStartParams, {
+            timeoutMs: this.#dispatchAckTimeoutMs,
+            keepPendingOnTimeout: true,
+            onTimeout: (timeoutError) => {
+              if (
+                settled ||
+                dispatchReported ||
+                streamingConfirmed ||
+                activeTurnState.codexTurnId !== undefined ||
+                activeTurnState.turnStarted ||
+                hasStreamedTranscript
+              ) {
+                return;
+              }
+              markDispatchUncertain(
+                "dispatch_ack_timeout",
+                timeoutError.message,
+              );
+            },
+          })
           .then((rawResult) => {
             if (settled) {
               return;
@@ -1608,19 +1761,75 @@ export class CodexAdapter implements HarnessAdapter {
             if (!settled && activeTurnState.interruptRequested) {
               void this.#sendCodexInterrupt(worker, activeTurnState);
             }
-            onTurnDispatched?.(workerHandle, { nativeTurnId: started.turn.id });
+            reportDispatched(started.turn.id);
           })
           .catch((error: unknown) => {
-            finish({
-              status: "failed",
-              observedTarget: buildObservedTarget(),
-              error: {
-                code: classifyTurnRpcErrorCode(error),
-                message: error instanceof Error ? error.message : String(error),
-              },
-              nativeContextRecoverable: !hasStreamedTranscript,
-              ...(hasStreamedTranscript ? { hasTranscriptGap: true } : {}),
-            });
+            if (settled) {
+              return;
+            }
+            // Explicit JSON-RPC rejection returned before turn execution started -> settle as failed.
+            if (
+              error instanceof JsonRpcProtocolError &&
+              error.code === "RPC_ERROR"
+            ) {
+              finish({
+                status: "failed",
+                observedTarget: buildObservedTarget(),
+                error: {
+                  code: classifyTurnRpcErrorCode(error),
+                  message: error.message,
+                },
+                nativeContextRecoverable: !hasStreamedTranscript,
+                ...(hasStreamedTranscript ? { hasTranscriptGap: true } : {}),
+              });
+              return;
+            }
+            // If turn/start was never written and no process group work is running, failure is definite.
+            if (
+              error instanceof JsonRpcProtocolError &&
+              error.requestWritten === false &&
+              !hasStreamedTranscript &&
+              !isProcessGroupAlive(worker.client.pgid)
+            ) {
+              finish({
+                status: "failed",
+                observedTarget: buildObservedTarget(),
+                error: {
+                  code: classifyTurnRpcErrorCode(error),
+                  message: error.message,
+                },
+                nativeContextRecoverable: true,
+              });
+              return;
+            }
+            const isTimeout =
+              error instanceof JsonRpcProtocolError &&
+              error.code === "REQUEST_TIMEOUT";
+            if (
+              isTimeout &&
+              (dispatchReported ||
+                streamingConfirmed ||
+                activeTurnState.codexTurnId !== undefined ||
+                activeTurnState.turnStarted ||
+                hasStreamedTranscript)
+            ) {
+              return;
+            }
+            if (
+              isTimeout ||
+              (error instanceof JsonRpcProtocolError &&
+                error.code === "PROTOCOL_ERROR") ||
+              worker.client.isAlive
+            ) {
+              markDispatchUncertain(
+                isTimeout
+                  ? "dispatch_ack_timeout"
+                  : "adapter_stream_disconnected",
+                error instanceof Error ? error.message : String(error),
+              );
+              return;
+            }
+            // Worker already dead after turn/start was written: let `offExit` determine `unknown` vs `lost`.
           });
       });
     } catch (error) {

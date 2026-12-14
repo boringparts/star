@@ -442,6 +442,9 @@ export class DaemonCoordinator {
     readonly persistedDefaultHubUrl?: string | null | undefined;
     readonly persistedHubTokens?: Readonly<Record<string, string>> | undefined;
     readonly resolvePersistedHubAuth?: HubAuthResolver | undefined;
+    readonly dispatchAckTimeoutMs?: number | undefined;
+    readonly sseDisconnectGraceMs?: number | undefined;
+    readonly acpPromptTimeoutMs?: number | undefined;
   }) {
     this.#storage = options.storage;
     this.#daemonEnv = options.daemonEnv;
@@ -522,6 +525,9 @@ export class DaemonCoordinator {
       new CodexAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+        ...(options.dispatchAckTimeoutMs !== undefined
+          ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
+          : {}),
       }),
     );
 
@@ -529,6 +535,12 @@ export class DaemonCoordinator {
       "opencode",
       new OpenCodeAdapter({
         daemonEnv: options.daemonEnv,
+        ...(options.dispatchAckTimeoutMs !== undefined
+          ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
+          : {}),
+        ...(options.sseDisconnectGraceMs !== undefined
+          ? { sseDisconnectGraceMs: options.sseDisconnectGraceMs }
+          : {}),
       }),
     );
 
@@ -537,6 +549,12 @@ export class DaemonCoordinator {
       createAgyAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+        ...(options.dispatchAckTimeoutMs !== undefined
+          ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
+          : {}),
+        ...(options.acpPromptTimeoutMs !== undefined
+          ? { promptTimeoutMs: options.acpPromptTimeoutMs }
+          : {}),
         onBackgroundQuotaSnapshot: (snapshot) => {
           if (!this.#shuttingDown) {
             this.#saveQuotaSnapshotSafely(snapshot);
@@ -550,6 +568,12 @@ export class DaemonCoordinator {
       createMcodeAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+        ...(options.dispatchAckTimeoutMs !== undefined
+          ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
+          : {}),
+        ...(options.acpPromptTimeoutMs !== undefined
+          ? { promptTimeoutMs: options.acpPromptTimeoutMs }
+          : {}),
       }),
     );
 
@@ -1283,6 +1307,45 @@ export class DaemonCoordinator {
     }
   }
 
+  #markTurnUncertainSafely(options: {
+    readonly turnId: string;
+    readonly unknownReason: TurnUnknownReason;
+    readonly unknownDetail: string;
+    readonly observedAt?: string | undefined;
+    readonly notifyWaiters?: boolean | undefined;
+  }): void {
+    try {
+      const marked = this.#storage.markTurnDispatchUncertain({
+        turnId: options.turnId,
+        unknownReason: options.unknownReason,
+        unknownDetail: options.unknownDetail,
+        ...(options.observedAt !== undefined
+          ? { observedAt: options.observedAt }
+          : {}),
+      });
+      if (marked?.changed && marked.milestone !== undefined) {
+        this.#notifySessionMilestones(marked.session.sessionId);
+      }
+      if (options.notifyWaiters === true) {
+        this.#notifyTurnWaiters(options.turnId);
+      }
+    } catch (error) {
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+    }
+  }
+
+  async #refreshTurnWorkspaceSafely(session: AgentSession): Promise<void> {
+    if (
+      session.workspace.mode === "worktree" ||
+      (session.workspace.mode === "inherit" &&
+        session.workspace.repoRoot !== undefined)
+    ) {
+      await this.#refreshWorkspaceLive(session);
+    }
+  }
+
   async getModels(options: {
     readonly cwd: string;
     readonly refresh: boolean;
@@ -1809,7 +1872,7 @@ export class DaemonCoordinator {
           : {}),
         cwd: session?.workspace.effectiveCwd ?? ".",
       });
-      if (recovered === undefined) {
+      if (recovered === undefined || recovered.status === "unknown") {
         return undefined;
       }
       return {
@@ -2916,6 +2979,7 @@ export class DaemonCoordinator {
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
       dispatchConfirmed: boolean;
+      dispatchUncertain: boolean;
     } = {
       observedTarget: undefined,
       confirmedDivergence: undefined,
@@ -2924,6 +2988,7 @@ export class DaemonCoordinator {
       latestQuotaSnapshotId: undefined,
       hasTranscriptGap: false,
       dispatchConfirmed: false,
+      dispatchUncertain: false,
     };
 
     const promise = adapter
@@ -3001,6 +3066,11 @@ export class DaemonCoordinator {
             void adapter.interruptTurn(turn.turnId);
           }
         },
+        () => {
+          if (this.#pendingInterruptTurnIds.has(turn.turnId)) {
+            void adapter.interruptTurn(turn.turnId);
+          }
+        },
       )
       .then(async (outcome) => {
         this.#pendingInterruptTurnIds.delete(turn.turnId);
@@ -3024,7 +3094,66 @@ export class DaemonCoordinator {
             turnRuntime,
           );
         }
-        const settled = this.#storage.settleTurn({
+
+        const persistObserved = () => {
+          const target = settledObserved ?? finalDivergence?.observed;
+          if (target === undefined) {
+            return;
+          }
+          try {
+            this.#storage.updateObservedTarget(
+              session.sessionId,
+              turn.turnId,
+              target,
+              finalDivergence,
+            );
+          } catch (error) {
+            if (!isDiskFullError(error)) {
+              throw error;
+            }
+          }
+        };
+
+        if (outcome.status === "unknown") {
+          persistObserved();
+          this.#markTurnUncertainSafely({
+            turnId: turn.turnId,
+            unknownReason:
+              outcome.unknownReason ?? "adapter_stream_disconnected",
+            unknownDetail:
+              outcome.unknownDetail ??
+              outcome.error?.message ??
+              "Harness observation lost before turn completion was confirmed.",
+          });
+          const ownership = this.#storage.getTurnOwnership(turn.turnId);
+          if (!this.#shuttingDown && ownership !== undefined) {
+            const assessment = inspectWorkerProcessExecution({
+              pid: ownership.workerPid,
+              pgid: ownership.workerPgid,
+              startTicks: ownership.workerStartTicks,
+              startedAt: ownership.workerStartedAt,
+            });
+            if (assessment.state === "stopped") {
+              const recoveredOutcome =
+                await this.#recoverTurnOutcomeSafely(ownership);
+              const reverified = this.#storage.reverifyTurn(
+                turn.turnId,
+                recoveredOutcome,
+              );
+              if (reverified?.changed && reverified.milestone !== undefined) {
+                this.#notifySessionMilestones(session.sessionId);
+              }
+            }
+          }
+          await this.#refreshTurnWorkspaceSafely(session);
+          this.#phaseTimingsMs.lastTurnExecutionMs = Number(
+            (performance.now() - turnStart).toFixed(2),
+          );
+          this.#notifyTurnWaiters(turn.turnId);
+          return;
+        }
+
+        let settlementInput: SettleTurnInput = {
           turnId: turn.turnId,
           status: outcome.status,
           ...(settledObserved !== undefined
@@ -3041,25 +3170,70 @@ export class DaemonCoordinator {
           ...(outcome.hasTranscriptGap === true || turnRuntime.hasTranscriptGap
             ? { hasTranscriptGap: true }
             : {}),
-        });
+        };
+
+        if (outcome.status === "lost" && !this.#shuttingDown) {
+          const ownership = this.#storage.getTurnOwnership(turn.turnId);
+          if (ownership !== undefined) {
+            const assessment = inspectWorkerProcessExecution({
+              pid: ownership.workerPid,
+              pgid: ownership.workerPgid,
+              startTicks: ownership.workerStartTicks,
+              startedAt: ownership.workerStartedAt,
+            });
+            if (isLiveManagedWorkerAssessment(assessment)) {
+              persistObserved();
+              this.#markTurnUncertainSafely({
+                turnId: turn.turnId,
+                unknownReason: "adapter_stream_disconnected",
+                unknownDetail: outcome.error?.message ?? assessment.detail,
+              });
+              await this.#refreshTurnWorkspaceSafely(session);
+              this.#phaseTimingsMs.lastTurnExecutionMs = Number(
+                (performance.now() - turnStart).toFixed(2),
+              );
+              this.#notifyTurnWaiters(turn.turnId);
+              return;
+            }
+            if (turnRuntime.dispatchUncertain) {
+              const recoveredOutcome =
+                await this.#recoverTurnOutcomeSafely(ownership);
+              if (recoveredOutcome !== undefined) {
+                const mergedObserved =
+                  recoveredOutcome.observedTarget ?? settledObserved;
+                settlementInput = {
+                  ...recoveredOutcome,
+                  turnId: turn.turnId,
+                  ...(mergedObserved !== undefined
+                    ? { observedTarget: mergedObserved }
+                    : {}),
+                  ...(finalDivergence !== undefined
+                    ? { targetDivergence: finalDivergence }
+                    : {}),
+                  ...(recoveredOutcome.hasTranscriptGap === true ||
+                  outcome.hasTranscriptGap === true ||
+                  turnRuntime.hasTranscriptGap
+                    ? { hasTranscriptGap: true }
+                    : {}),
+                };
+              }
+            }
+          }
+        }
+
+        const settled = this.#storage.settleTurn(settlementInput);
         // Wake milestone followers as soon as the terminal milestone commits in SQLite,
         // before potentially slow live Git workspace inspection runs.
         if (settled.milestone !== undefined) {
           this.#notifySessionMilestones(session.sessionId);
         }
-        if (
-          session.workspace.mode === "worktree" ||
-          (session.workspace.mode === "inherit" &&
-            session.workspace.repoRoot !== undefined)
-        ) {
-          await this.#refreshWorkspaceLive(session);
-        }
+        await this.#refreshTurnWorkspaceSafely(session);
         this.#phaseTimingsMs.lastTurnExecutionMs = Number(
           (performance.now() - turnStart).toFixed(2),
         );
         this.#notifyTurnWaiters(turn.turnId);
       })
-      .catch((error: unknown) => {
+      .catch(async (error: unknown) => {
         this.#pendingInterruptTurnIds.delete(turn.turnId);
         const settledObserved = turnRuntime.observedTarget;
         const finalDivergence =
@@ -3073,6 +3247,45 @@ export class DaemonCoordinator {
             turnRuntime,
           );
         }
+        const message = error instanceof Error ? error.message : String(error);
+        const ownership = this.#storage.getTurnOwnership(turn.turnId);
+        if (!this.#shuttingDown && ownership !== undefined) {
+          const assessment = inspectWorkerProcessExecution({
+            pid: ownership.workerPid,
+            pgid: ownership.workerPgid,
+            startTicks: ownership.workerStartTicks,
+            startedAt: ownership.workerStartedAt,
+          });
+          if (
+            turnRuntime.dispatchUncertain ||
+            isLiveManagedWorkerAssessment(assessment)
+          ) {
+            const target = settledObserved ?? finalDivergence?.observed;
+            if (target !== undefined) {
+              try {
+                this.#storage.updateObservedTarget(
+                  session.sessionId,
+                  turn.turnId,
+                  target,
+                  finalDivergence,
+                );
+              } catch (targetErr) {
+                if (!isDiskFullError(targetErr)) {
+                  throw targetErr;
+                }
+              }
+            }
+            this.#markTurnUncertainSafely({
+              turnId: turn.turnId,
+              unknownReason:
+                ownership.unknownReason ?? "adapter_stream_disconnected",
+              unknownDetail: message,
+              notifyWaiters: true,
+            });
+            await this.#refreshTurnWorkspaceSafely(session);
+            return;
+          }
+        }
         const settled = this.#storage.settleTurn({
           turnId: turn.turnId,
           status: "failed",
@@ -3084,7 +3297,7 @@ export class DaemonCoordinator {
             : {}),
           error: {
             code: "unknown",
-            message: error instanceof Error ? error.message : String(error),
+            message,
           },
           nativeContextRecoverable: false,
           ...(turnRuntime.hasTranscriptGap ? { hasTranscriptGap: true } : {}),
@@ -3116,6 +3329,7 @@ export class DaemonCoordinator {
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
       dispatchConfirmed: boolean;
+      dispatchUncertain: boolean;
     },
   ): void {
     if (event.kind === "trace") {
@@ -3131,15 +3345,17 @@ export class DaemonCoordinator {
       return;
     }
 
-    if (!turnRuntime.dispatchConfirmed) {
-      turnRuntime.dispatchConfirmed = true;
-      try {
-        this.#storage.markTurnDispatchConfirmed(turn.turnId);
-      } catch (error) {
-        if (!isDiskFullError(error)) {
-          throw error;
-        }
-      }
+    if (event.kind === "dispatch_uncertain") {
+      turnRuntime.dispatchUncertain = true;
+      turnRuntime.hasTranscriptGap = true;
+      this.#markTurnUncertainSafely({
+        turnId: turn.turnId,
+        unknownReason: event.reason,
+        unknownDetail: event.detail,
+        observedAt: event.observedAt,
+        notifyWaiters: true,
+      });
+      return;
     }
 
     if (event.kind === "observed_target") {
@@ -3163,6 +3379,20 @@ export class DaemonCoordinator {
         event.observedTarget.model ?? event.observedTarget.harnessVersion,
       );
       return;
+    }
+
+    if (
+      !turnRuntime.dispatchConfirmed &&
+      (event.kind !== "transcript_item" || event.itemKind !== "gap")
+    ) {
+      turnRuntime.dispatchConfirmed = true;
+      try {
+        this.#storage.markTurnDispatchConfirmed(turn.turnId);
+      } catch (error) {
+        if (!isDiskFullError(error)) {
+          throw error;
+        }
+      }
     }
 
     const resolvedHarnessVersion =
@@ -4547,6 +4777,17 @@ export class DaemonCoordinator {
     if (before.status === "unknown") {
       await this.reverifyUnknownTurns([turnId]);
       before = this.#storage.getTurn(turnId) ?? before;
+      if (
+        before.status === "unknown" &&
+        this.#inflightTurnPromiseByTurnId.has(turnId)
+      ) {
+        this.#pendingInterruptTurnIds.add(turnId);
+        const adapter = this.#adapters.get(before.requestedTarget.harness);
+        if (adapter !== undefined) {
+          await adapter.interruptTurn(turnId);
+        }
+        before = this.#storage.getTurn(turnId) ?? before;
+      }
       return {
         ok: true,
         body: {
@@ -4793,7 +5034,14 @@ export class DaemonCoordinator {
                 };
               }
 
-              if (activeTurn.status === "unknown") {
+              // Only orphan unknown turns without a live in-flight execution in this
+              // daemon bypass adapter gentle cancel & pool draining; live in-flight
+              // unknown turns follow the active branch so interruptTurn and
+              // forceStopTurnWorker atomically drain and check active borrows.
+              if (
+                activeTurn.status === "unknown" &&
+                !this.#inflightTurnPromiseByTurnId.has(activeTurn.turnId)
+              ) {
                 const ownership = this.#storage.getTurnOwnership(
                   activeTurn.turnId,
                 );
@@ -4831,6 +5079,15 @@ export class DaemonCoordinator {
                       },
                     },
                   };
+                }
+                const postKillInflight = this.#inflightTurnPromiseByTurnId.get(
+                  activeTurn.turnId,
+                );
+                if (postKillInflight !== undefined) {
+                  await Promise.race([
+                    postKillInflight,
+                    new Promise((resolve) => setTimeout(resolve, 800)),
+                  ]);
                 }
                 settleUnknownTurn = true;
                 terminatedActiveTurn = true;
