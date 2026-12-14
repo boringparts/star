@@ -2833,10 +2833,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       const thoughtBuf = Buffer.from(thoughtText, "utf8");
       const thoughtHash = sha256Hex(thoughtBuf);
 
-      const attBytes = Buffer.from(
-        "ATTACHMENT-BYTES-\u0000\u00ff-08",
-        "binary",
-      );
+      const attBytes = Buffer.from("ATTACHMENT-BYTES-\u0000\u00ff", "binary");
       const attHash = sha256Hex(attBytes);
 
       // Auth check on new endpoints: missing -> 401, ingest token -> 403, invalid query -> 400.

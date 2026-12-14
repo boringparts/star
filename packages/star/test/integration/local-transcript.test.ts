@@ -1262,7 +1262,7 @@ rl.on("line", (line) => {
     });
   } else if (msg.method === "thread/start") {
     threadSeq += 1;
-    const tid = "thr_s1_" + String(process.pid) + "_" + String(threadSeq);
+    const tid = "thr_codex_" + String(process.pid) + "_" + String(threadSeq);
     reply(msg.id, {
       thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
       model: msg.params.model,
