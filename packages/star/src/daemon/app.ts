@@ -26,6 +26,7 @@ import {
   type MilestoneEvent,
   type MilestonesQuery,
 } from "@star/protocol";
+import { createNdjsonExportStream } from "@star/protocol/export-delivery";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 
@@ -922,6 +923,21 @@ export function createDaemonApp(
           );
         }
         return c.json(ledger, 200);
+      },
+    )
+    .get(
+      "/v1/sessions/:sessionId/export/jsonl",
+      zValidator("param", sessionIdParamSchema),
+      async (c) => {
+        const { sessionId } = c.req.valid("param");
+        const outcome = await coordinator.prepareSessionExport(sessionId);
+        if (!outcome.ok) {
+          return c.json(outcome.error.body, outcome.error.status);
+        }
+        return c.body(createNdjsonExportStream(outcome.records), 200, {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "cache-control": "no-store",
+        });
       },
     );
 }

@@ -17,6 +17,11 @@
       "types": "./dist/manifest.d.ts",
       "default": "./dist/manifest.js"
     },
+    "./export-delivery": {
+      "source": "./src/node/export-delivery.ts",
+      "types": "./dist/node/export-delivery.d.ts",
+      "default": "./dist/node/export-delivery.js"
+    },
     "./dist/*": "./dist/*"
   },
   "scripts": {

@@ -9,6 +9,7 @@ vendorProtocolIntoDist({
   pkgDir,
   entryModule: protocolBuildManifest.entry,
   moduleBasenames: protocolBuildManifest.modules,
+  subpaths: protocolBuildManifest.subpaths,
   resolveDistFilePath: (relPath) =>
     fileURLToPath(import.meta.resolve(`@star/protocol/dist/${relPath}`)),
 });

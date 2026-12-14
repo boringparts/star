@@ -27,6 +27,7 @@ import {
   createStarClient,
   isStarClientError,
   StarClientError,
+  type ExportSessionResult,
   type MilestoneStreamFrame,
   type NodeSetupResult,
   type StarClientErrorCategory,
@@ -1431,6 +1432,63 @@ export async function executeLedgerCommand(
     if (isStarClientError(error)) {
       if (error.category === "not_found") {
         return { kind: "not_found", code: error.code, message: error.message };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+export type ExportCommandResult =
+  | { readonly kind: "ok"; readonly data: ExportSessionResult }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeExportCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly session: string;
+    readonly out: string;
+    readonly strict?: boolean | undefined;
+  },
+): Promise<ExportCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const data = await client.exportSession(
+      {
+        sessionId: input.session,
+        outputDir: input.out,
+        ...(input.strict !== undefined ? { strict: input.strict } : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "ok", data };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", code: error.code, message: error.message };
+      }
+      if (error.category === "state_conflict") {
+        return { kind: "conflict", code: error.code, message: error.message };
       }
       return {
         kind: "failure",

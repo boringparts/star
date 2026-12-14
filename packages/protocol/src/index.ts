@@ -8,4 +8,5 @@ export * from "./transcript.ts";
 export * from "./milestone.ts";
 export * from "./usage.ts";
 export * from "./diagnostics.ts";
+export * from "./export.ts";
 export * from "./rpc-payloads.ts";
