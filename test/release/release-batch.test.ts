@@ -1178,6 +1178,54 @@ void describe("Release batch contract, finalization, recovery, and shared regist
         "BATCH_ARTIFACT_MISSING",
       );
 
+      // allowMissingHubArchives: true allows ENOENT .oci.tar and reports presentOnDisk/missingHubPlatforms,
+      // while still enforcing byte/internal integrity on present .oci.tar and presence/integrity on compose.
+      const allowedMissingOci = await verifyDownloadedReleaseBatch({
+        batchDir: missingOciDir,
+        allowMissingHubArchives: true,
+      });
+      assert.deepStrictEqual(allowedMissingOci.missingHubPlatforms, [
+        finalized.manifest.hub.platforms[0]!.platform,
+      ]);
+      assert.deepStrictEqual(
+        allowedMissingOci.hubPlatforms.map((platform) => ({
+          platform: platform.platform,
+          presentOnDisk: platform.presentOnDisk,
+        })),
+        [
+          {
+            platform: finalized.manifest.hub.platforms[0]!.platform,
+            presentOnDisk: false,
+          },
+          {
+            platform: finalized.manifest.hub.platforms[1]!.platform,
+            presentOnDisk: true,
+          },
+        ],
+      );
+
+      const missingPlusTamperedOciDir = path.join(
+        tempRoot,
+        "missing-plus-tampered-oci",
+      );
+      await cp(missingOciDir, missingPlusTamperedOciDir, { recursive: true });
+      const secondOciPath = path.join(
+        missingPlusTamperedOciDir,
+        finalized.manifest.hub.platforms[1]!.relativeArchivePath,
+      );
+      const secondOciBytes = Buffer.from(await readFile(secondOciPath));
+      secondOciBytes[secondOciBytes.byteLength - 1] =
+        (secondOciBytes[secondOciBytes.byteLength - 1]! ^ 0x01) & 0xff;
+      await writeFile(secondOciPath, secondOciBytes);
+      await expectBatchError(
+        () =>
+          verifyDownloadedReleaseBatch({
+            batchDir: missingPlusTamperedOciDir,
+            allowMissingHubArchives: true,
+          }),
+        "BATCH_ARTIFACT_INTEGRITY_MISMATCH",
+      );
+
       const missingComposeDir = path.join(tempRoot, "missing-compose");
       await cp(originalBatchDir, missingComposeDir, { recursive: true });
       await rm(path.join(missingComposeDir, HUB_COMPOSE_RELATIVE_PATH));
@@ -1190,6 +1238,7 @@ void describe("Release batch contract, finalization, recovery, and shared regist
           verifyDownloadedReleaseBatch({
             batchDir: missingComposeDir,
             allowMissingNpmTarballs: true,
+            allowMissingHubArchives: true,
           }),
         "BATCH_ARTIFACT_MISSING",
       );

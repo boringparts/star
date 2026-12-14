@@ -114,6 +114,10 @@
       "tags": ["work:release"],
       "cache": false
     },
+    "//#release:publish-ghcr": {
+      "tags": ["work:release"],
+      "cache": false
+    },
     "//#dev": {
       "cache": false,
       "persistent": true,

@@ -120,6 +120,10 @@ export type VerifiedReleaseBatchNpmPackage = ReleaseBatchNpmPackage & {
   readonly presentOnDisk: boolean;
 };
 
+export type VerifiedReleaseBatchHubPlatform = VerifiedHubPlatformCandidate & {
+  readonly presentOnDisk: boolean;
+};
+
 export type VerifiedReleaseBatch = {
   readonly batchDir: string;
   readonly manifestPath: string;
@@ -127,7 +131,8 @@ export type VerifiedReleaseBatch = {
   readonly manifest: ReleaseBatchManifest;
   readonly npmPackages: readonly VerifiedReleaseBatchNpmPackage[];
   readonly missingNpmPackages: readonly NpmCandidatePackageName[];
-  readonly hubPlatforms: readonly VerifiedHubPlatformCandidate[];
+  readonly hubPlatforms: readonly VerifiedReleaseBatchHubPlatform[];
+  readonly missingHubPlatforms: readonly HubPlatform[];
 };
 
 export type VerifyOciArchiveContentsOptions = {
@@ -156,6 +161,14 @@ export type VerifyDownloadedReleaseBatchOptions = {
    * byte-verified against `sha512Integrity`, `sha256`, and `byteLength`.
    */
   readonly allowMissingNpmTarballs?: boolean | undefined;
+  /**
+   * When true, missing (`ENOENT`) Hub `.oci.tar` archives are recorded in
+   * `missingHubPlatforms` and marked `presentOnDisk: false` instead of throwing
+   * `BATCH_ARTIFACT_MISSING`, while any `.oci.tar` present on disk is still
+   * byte-verified against `archiveSha256`, `archiveByteLength`, and internal
+   * `config.digest` (`imageId`) / `platformManifestDigest`.
+   */
+  readonly allowMissingHubArchives?: boolean | undefined;
   readonly inspectOciArchiveContents?: VerifyOciArchiveContentsFn | undefined;
 };
 
@@ -1607,9 +1620,11 @@ export async function verifyDownloadedReleaseBatch(
     verifiedNpmPackages.push({ ...pkg, tarballPath, presentOnDisk: true });
   }
 
+  const allowMissingHubArchives = options.allowMissingHubArchives === true;
   const inspectOci =
     options.inspectOciArchiveContents ?? verifyOciArchiveInternalIntegrity;
-  const verifiedHubPlatforms: VerifiedHubPlatformCandidate[] = [];
+  const verifiedHubPlatforms: VerifiedReleaseBatchHubPlatform[] = [];
+  const missingHubPlatforms: HubPlatform[] = [];
   for (const platformCandidate of manifest.hub.platforms) {
     const archivePath = resolveSafeBatchRelativePath(
       resolvedBatchDir,
@@ -1620,6 +1635,16 @@ export async function verifyDownloadedReleaseBatch(
     try {
       actualArchive = await computeFileSha256(archivePath);
     } catch (error) {
+      // Only ENOENT may be deferred to remote reconciliation; other errors (EISDIR/ENOTDIR/EACCES) remain fatal here.
+      if (allowMissingHubArchives && isEnoentError(error)) {
+        verifiedHubPlatforms.push({
+          ...platformCandidate,
+          archivePath,
+          presentOnDisk: false,
+        });
+        missingHubPlatforms.push(platformCandidate.platform);
+        continue;
+      }
       if (isMissingFileError(error)) {
         throw new ReleaseBatchError(
           "BATCH_ARTIFACT_MISSING",
@@ -1655,6 +1680,7 @@ export async function verifyDownloadedReleaseBatch(
     verifiedHubPlatforms.push({
       ...platformCandidate,
       archivePath,
+      presentOnDisk: true,
     });
   }
 
@@ -1666,5 +1692,6 @@ export async function verifyDownloadedReleaseBatch(
     npmPackages: verifiedNpmPackages,
     missingNpmPackages,
     hubPlatforms: verifiedHubPlatforms,
+    missingHubPlatforms,
   };
 }
