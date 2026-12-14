@@ -16,6 +16,7 @@ import type {
   GcRequest,
   GcResponse,
   HarnessHealth,
+  HubOutboxSyncStatus,
   InterruptResponse,
   InvokeRequest,
   InvokeResponse,
@@ -62,7 +63,10 @@ import type {
   HarnessStreamEvent,
 } from "../adapters/types.ts";
 import {
+  formatMissingHubTokenError,
+  normalizeHubUrl,
   resolveArchiveConfig,
+  resolveEffectiveHubAuthStatus,
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
 import {
@@ -77,11 +81,14 @@ import {
   isLiveManagedWorkerAssessment,
   type SettleTurnInput,
   StarStorage,
+  type SessionArchiveSyncStatus,
   type TurnOwnershipInfo,
 } from "../storage/sqlite.ts";
 import {
   OutboxSyncer,
+  type HubAuthResolver,
   type OutboxTelemetryPayload,
+  type ResolvedHubAuth,
 } from "../sync/outbox-syncer.ts";
 import {
   ensureWorktreesDirOwnership,
@@ -373,6 +380,8 @@ export class DaemonCoordinator {
   readonly #daemonInstanceId: string;
   readonly #closingSessionIds = new Set<string>();
   readonly #creatingSessionIds = new Set<string>();
+  readonly #ephemeralHubTokens = new Map<string, string>();
+  readonly #resolvePersistedHubAuth: HubAuthResolver | undefined;
   readonly #syncer: OutboxSyncer;
   readonly #quotaRefreshIntervalMs: number;
   #quotaRefreshInFlight: Promise<void> | undefined;
@@ -397,11 +406,24 @@ export class DaemonCoordinator {
     readonly dbInitMs: number;
     readonly daemonInstanceId?: string | undefined;
     readonly enableBackgroundTelemetry?: boolean | undefined;
+    readonly resolvePersistedHubAuth?: HubAuthResolver | undefined;
   }) {
     this.#storage = options.storage;
     this.#daemonInstanceId =
       options.daemonInstanceId ?? options.storage.daemonInstanceId;
     this.#daemonEnv = options.daemonEnv;
+    this.#resolvePersistedHubAuth = options.resolvePersistedHubAuth;
+    const initialArchive = resolveArchiveConfig(options.daemonEnv);
+    const initialToken = options.daemonEnv.STAR_HUB_INGEST_TOKEN?.trim();
+    if (
+      initialArchive.ok &&
+      initialArchive.archiveMode === "hub" &&
+      initialToken !== undefined &&
+      initialToken.length > 0
+    ) {
+      // Keep startup env tokens strictly in process memory; never persist them.
+      this.#ephemeralHubTokens.set(initialArchive.archiveHubUrl, initialToken);
+    }
     this.#worktreesDir = resolveStarPaths(
       options.daemonEnv,
       homedir(),
@@ -481,7 +503,13 @@ export class DaemonCoordinator {
     this.#syncer = new OutboxSyncer({
       storage: this.#storage,
       getArchiveConfig: () => this.getArchiveConfig(),
-      getIngestToken: () => this.#daemonEnv.STAR_HUB_INGEST_TOKEN,
+      getDefaultHubUrl: () => {
+        const archive = this.getArchiveConfig();
+        return archive.ok && archive.archiveMode === "hub"
+          ? archive.archiveHubUrl
+          : undefined;
+      },
+      resolveHubAuth: (hubUrl) => this.resolveHubAuth(hubUrl),
       getTelemetrySnapshot: () => this.#collectCachedSyncTelemetry(),
       warmTelemetry: async () => {
         this.#ensurePeriodicQuotaRefreshTimer();
@@ -508,9 +536,35 @@ export class DaemonCoordinator {
         });
       }
     });
+    this.#reconcileStaleMissingTokenStates(initialArchive);
     this.#syncer.start();
     if (options.enableBackgroundTelemetry === true) {
       this.startBackgroundTelemetry();
+    }
+  }
+
+  #reconcileStaleMissingTokenStates(archive: ResolvedArchiveConfig): void {
+    const defaultHubUrl =
+      archive.ok && archive.archiveMode === "hub"
+        ? archive.archiveHubUrl
+        : undefined;
+    for (const ctx of this.#storage.listHubSyncContexts()) {
+      if (ctx.status.authState !== "missing_token") {
+        continue;
+      }
+      const isDefault =
+        defaultHubUrl !== undefined && ctx.status.hubUrl === defaultHubUrl;
+      const requiresAuth =
+        isDefault ||
+        ctx.status.pendingCount > 0 ||
+        ctx.hasDeferred ||
+        ctx.hasOpenSession;
+      if (
+        this.resolveHubAuth(ctx.status.hubUrl).token !== null ||
+        !requiresAuth
+      ) {
+        this.#storage.clearMissingTokenState(ctx.status.hubUrl);
+      }
     }
   }
 
@@ -749,11 +803,114 @@ export class DaemonCoordinator {
       managedProcesses.push(...adapterStats.managedProcesses);
     }
     const archive = this.getArchiveConfig();
+    const defaultHubUrl =
+      archive.ok && archive.archiveMode === "hub"
+        ? archive.archiveHubUrl
+        : undefined;
+    const hubMap = new Map<string, HubOutboxSyncStatus>();
+    let hasConflictError = false;
+    for (const ctx of this.#storage.listHubSyncContexts()) {
+      const entry = ctx.status;
+      const isDefault =
+        defaultHubUrl !== undefined && entry.hubUrl === defaultHubUrl;
+      const auth = this.resolveHubAuth(entry.hubUrl);
+      const authAvailable = auth.token !== null;
+      const requiresAuth =
+        isDefault ||
+        entry.pendingCount > 0 ||
+        ctx.hasDeferred ||
+        ctx.hasOpenSession;
+      const resolvedAuth = resolveEffectiveHubAuthStatus({
+        hubUrl: entry.hubUrl,
+        storedAuthState: entry.authState,
+        storedHubError: ctx.hubSyncError,
+        authAvailable,
+        requiresAuth,
+      });
+
+      const effectiveError = ctx.conflictError ?? resolvedAuth.hubError;
+      if (ctx.conflictError !== undefined) {
+        hasConflictError = true;
+      }
+      const { lastSyncError: _ignoredLastSyncError, ...entryBase } = entry;
+      hubMap.set(entry.hubUrl, {
+        ...entryBase,
+        isDefault,
+        authState: resolvedAuth.authState,
+        authAvailable,
+        authSource: auth.source,
+        ...(effectiveError !== undefined
+          ? { lastSyncError: effectiveError }
+          : {}),
+      });
+    }
+    if (defaultHubUrl !== undefined && !hubMap.has(defaultHubUrl)) {
+      const auth = this.resolveHubAuth(defaultHubUrl);
+      const authAvailable = auth.token !== null;
+      hubMap.set(defaultHubUrl, {
+        hubUrl: defaultHubUrl,
+        isDefault: true,
+        authState: authAvailable ? "ok" : "missing_token",
+        authAvailable,
+        authSource: auth.source,
+        pendingCount: 0,
+        pendingBytes: 0,
+        ackedCount: 0,
+        ...(!authAvailable
+          ? {
+              lastSyncError: formatMissingHubTokenError(defaultHubUrl),
+            }
+          : {}),
+      });
+    }
+    const hubs = [...hubMap.values()];
+    const defaultHubState =
+      defaultHubUrl !== undefined ? hubMap.get(defaultHubUrl) : undefined;
+    const scopedLastFactAckAt =
+      defaultHubState !== undefined
+        ? defaultHubState.lastFactAckAt
+        : defaultHubUrl === undefined
+          ? storageStats.outbox.lastFactAckAt
+          : undefined;
+    const scopedLastHeartbeatAt =
+      defaultHubState !== undefined
+        ? defaultHubState.lastHeartbeatAt
+        : defaultHubUrl === undefined
+          ? storageStats.outbox.lastHeartbeatAt
+          : undefined;
+    const scopedLastSyncAt =
+      defaultHubState !== undefined
+        ? defaultHubState.lastSyncAt
+        : defaultHubUrl === undefined
+          ? storageStats.outbox.lastSyncAt
+          : undefined;
+    const resolveLocalModeLastSyncError = (): string | undefined => {
+      if (hasConflictError) {
+        return storageStats.outbox.lastSyncError;
+      }
+      let bestError: string | undefined;
+      let bestSyncAt = "";
+      for (const hub of hubs) {
+        if (hub.lastSyncError === undefined) {
+          continue;
+        }
+        const syncAt = hub.lastSyncAt ?? "";
+        if (bestError === undefined || syncAt > bestSyncAt) {
+          bestError = hub.lastSyncError;
+          bestSyncAt = syncAt;
+        }
+      }
+      return bestError;
+    };
+    const scopedLastSyncError =
+      defaultHubState !== undefined
+        ? defaultHubState.lastSyncError
+        : resolveLocalModeLastSyncError();
     const lastSyncError = !archive.ok
-      ? storageStats.outbox.lastSyncError !== undefined
-        ? `${archive.message}; ${storageStats.outbox.lastSyncError}`
+      ? scopedLastSyncError !== undefined
+        ? `${archive.message}; ${scopedLastSyncError}`
         : archive.message
-      : storageStats.outbox.lastSyncError;
+      : scopedLastSyncError;
 
     return {
       nodeId: this.#storage.nodeId,
@@ -772,11 +929,23 @@ export class DaemonCoordinator {
       phaseTimingsMs: { ...this.#phaseTimingsMs },
       storage: storageStats.storage,
       outbox: {
-        ...storageStats.outbox,
-        ...(archive.ok && archive.archiveMode === "hub"
-          ? { configuredHubUrl: archive.archiveHubUrl }
+        pendingCount: storageStats.outbox.pendingCount,
+        pendingBytes: storageStats.outbox.pendingBytes,
+        ackedCount: storageStats.outbox.ackedCount,
+        ...(defaultHubUrl !== undefined
+          ? { configuredHubUrl: defaultHubUrl }
+          : {}),
+        ...(scopedLastFactAckAt !== undefined
+          ? { lastFactAckAt: scopedLastFactAckAt }
+          : {}),
+        ...(scopedLastHeartbeatAt !== undefined
+          ? { lastHeartbeatAt: scopedLastHeartbeatAt }
+          : {}),
+        ...(scopedLastSyncAt !== undefined
+          ? { lastSyncAt: scopedLastSyncAt }
           : {}),
         ...(lastSyncError !== undefined ? { lastSyncError } : {}),
+        hubs,
       },
       harnesses: [...catalog.harnesses],
       transcriptGapsCount: storageStats.transcriptGapsCount,
@@ -818,6 +987,45 @@ export class DaemonCoordinator {
 
   getArchiveConfig(): ResolvedArchiveConfig {
     return resolveArchiveConfig(this.#daemonEnv);
+  }
+
+  /**
+   * Resolves the ingest credential for a destination Hub URL (`persisted` first
+   * when configured, falling back to in-memory `ephemeral` env tokens).
+   */
+  resolveHubAuth(hubUrl: string): ResolvedHubAuth {
+    const normalized = normalizeHubUrl(hubUrl);
+    const key = normalized.ok ? normalized.hubUrl : hubUrl.trim();
+    const persisted = this.#resolvePersistedHubAuth?.(key);
+    if (
+      persisted !== undefined &&
+      persisted.token !== null &&
+      persisted.token.trim().length > 0
+    ) {
+      return { token: persisted.token.trim(), source: persisted.source };
+    }
+    const ephemeral = this.#ephemeralHubTokens.get(key);
+    if (ephemeral !== undefined && ephemeral.length > 0) {
+      return { token: ephemeral, source: "ephemeral" };
+    }
+    return { token: null, source: "none" };
+  }
+
+  /** Registers or updates an in-memory ephemeral ingest token for a Hub URL. */
+  setEphemeralHubToken(hubUrl: string, token: string): void {
+    const normalized = normalizeHubUrl(hubUrl);
+    if (!normalized.ok) {
+      throw new Error(normalized.message);
+    }
+    const trimmed = token.trim();
+    if (trimmed.length === 0) {
+      this.#ephemeralHubTokens.delete(normalized.hubUrl);
+    } else {
+      this.#ephemeralHubTokens.set(normalized.hubUrl, trimmed);
+    }
+    if (!this.#shuttingDown) {
+      this.#syncer.notifyAuthUpdated(normalized.hubUrl);
+    }
   }
 
   get activeLogSubscribersCount(): number {
@@ -3282,7 +3490,7 @@ export class DaemonCoordinator {
       ...this.#buildUnknownMetadata(status.latestTurn),
       toolCallsCount: status.toolCallsCount,
       transcriptGapsCount: status.transcriptGapsCount,
-      archiveSync: this.#storage.getSessionArchiveSyncStatus(sessionId),
+      archiveSync: this.#resolveSessionArchiveSyncStatus(status.session),
     };
   }
 
@@ -3318,10 +3526,20 @@ export class DaemonCoordinator {
       turn: status.turn,
       ...this.#buildUnknownMetadata(status.turn),
       toolCallsCount: status.toolCallsCount,
-      archiveSync: this.#storage.getSessionArchiveSyncStatus(
-        status.session.sessionId,
-      ),
+      archiveSync: this.#resolveSessionArchiveSyncStatus(status.session),
     };
+  }
+
+  #resolveSessionArchiveSyncStatus(
+    session: AgentSession,
+  ): SessionArchiveSyncStatus {
+    if (session.archiveMode !== "hub" || session.archiveHubUrl === undefined) {
+      return this.#storage.getSessionArchiveSyncStatus(session.sessionId);
+    }
+    const auth = this.resolveHubAuth(session.archiveHubUrl);
+    return this.#storage.getSessionArchiveSyncStatus(session.sessionId, {
+      authAvailable: auth.token !== null,
+    });
   }
 
   #buildUnknownMetadata(turn: Turn | undefined): {
@@ -3347,9 +3565,7 @@ export class DaemonCoordinator {
 
   getSessionDetail(sessionId: string):
     | (SessionDetailResponse & {
-        readonly archiveSync: ReturnType<
-          StarStorage["getSessionArchiveSyncStatus"]
-        >;
+        readonly archiveSync: SessionArchiveSyncStatus;
       })
     | undefined {
     const detail = this.#storage.getSessionDetail(sessionId);
@@ -3366,15 +3582,13 @@ export class DaemonCoordinator {
       toolCalls: [...detail.toolCalls],
       transcriptEntries: [...detail.transcriptEntries],
       transcriptGapsCount: detail.transcriptGapsCount,
-      archiveSync: this.#storage.getSessionArchiveSyncStatus(sessionId),
+      archiveSync: this.#resolveSessionArchiveSyncStatus(detail.session),
     };
   }
 
   getTurnDetail(turnId: string):
     | (TurnDetailResponse & {
-        readonly archiveSync: ReturnType<
-          StarStorage["getSessionArchiveSyncStatus"]
-        >;
+        readonly archiveSync: SessionArchiveSyncStatus;
       })
     | undefined {
     const detail = this.#storage.getTurnDetail(turnId);
@@ -3387,9 +3601,7 @@ export class DaemonCoordinator {
       ...this.#buildUnknownMetadata(detail.turn),
       toolCalls: [...detail.toolCalls],
       transcriptEntries: [...detail.transcriptEntries],
-      archiveSync: this.#storage.getSessionArchiveSyncStatus(
-        detail.session.sessionId,
-      ),
+      archiveSync: this.#resolveSessionArchiveSyncStatus(detail.session),
     };
   }
 
