@@ -1110,6 +1110,53 @@ void describe("Release batch contract, finalization, recovery, and shared regist
         "BATCH_ARTIFACT_MISSING",
       );
 
+      // allowMissingNpmTarballs: true allows ENOENT .tgz and reports presentOnDisk/missingNpmPackages,
+      // while still enforcing byte integrity on present .tgz and presence/integrity on compose + .oci.tar.
+      const allowedMissing = await verifyDownloadedReleaseBatch({
+        batchDir: missingTgzDir,
+        allowMissingNpmTarballs: true,
+      });
+      assert.deepStrictEqual(allowedMissing.missingNpmPackages, [
+        finalized.manifest.npmPackages[0]!.name,
+      ]);
+      assert.deepStrictEqual(
+        allowedMissing.npmPackages.map((pkg) => ({
+          name: pkg.name,
+          presentOnDisk: pkg.presentOnDisk,
+        })),
+        [
+          {
+            name: finalized.manifest.npmPackages[0]!.name,
+            presentOnDisk: false,
+          },
+          {
+            name: finalized.manifest.npmPackages[1]!.name,
+            presentOnDisk: true,
+          },
+        ],
+      );
+
+      const missingPlusTamperedTgzDir = path.join(
+        tempRoot,
+        "missing-plus-tampered-tgz",
+      );
+      await cp(missingTgzDir, missingPlusTamperedTgzDir, { recursive: true });
+      const secondTgzPath = path.join(
+        missingPlusTamperedTgzDir,
+        finalized.manifest.npmPackages[1]!.relativePath,
+      );
+      const secondTgzBytes = Buffer.from(await readFile(secondTgzPath));
+      secondTgzBytes[0] = (secondTgzBytes[0]! ^ 0x01) & 0xff;
+      await writeFile(secondTgzPath, secondTgzBytes);
+      await expectBatchError(
+        () =>
+          verifyDownloadedReleaseBatch({
+            batchDir: missingPlusTamperedTgzDir,
+            allowMissingNpmTarballs: true,
+          }),
+        "BATCH_ARTIFACT_INTEGRITY_MISMATCH",
+      );
+
       const missingOciDir = path.join(tempRoot, "missing-oci");
       await cp(originalBatchDir, missingOciDir, { recursive: true });
       await rm(
@@ -1122,12 +1169,28 @@ void describe("Release batch contract, finalization, recovery, and shared regist
         () => verifyDownloadedReleaseBatch({ batchDir: missingOciDir }),
         "BATCH_ARTIFACT_MISSING",
       );
+      await expectBatchError(
+        () =>
+          verifyDownloadedReleaseBatch({
+            batchDir: missingOciDir,
+            allowMissingNpmTarballs: true,
+          }),
+        "BATCH_ARTIFACT_MISSING",
+      );
 
       const missingComposeDir = path.join(tempRoot, "missing-compose");
       await cp(originalBatchDir, missingComposeDir, { recursive: true });
       await rm(path.join(missingComposeDir, HUB_COMPOSE_RELATIVE_PATH));
       await expectBatchError(
         () => verifyDownloadedReleaseBatch({ batchDir: missingComposeDir }),
+        "BATCH_ARTIFACT_MISSING",
+      );
+      await expectBatchError(
+        () =>
+          verifyDownloadedReleaseBatch({
+            batchDir: missingComposeDir,
+            allowMissingNpmTarballs: true,
+          }),
         "BATCH_ARTIFACT_MISSING",
       );
     } finally {

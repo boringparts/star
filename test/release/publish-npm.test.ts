@@ -1197,21 +1197,23 @@ void describe("npm publication and recovery state machine", () => {
     await rm(missingBatch.starTarballPath);
 
     const missingReceiptPath = path.join(tempRoot, "missing-receipt.json");
-    await assert.rejects(
-      () =>
-        publishNpmBatch({
-          batchDir: missingBatchDir,
-          mode: "oidc",
-          receiptPath: missingReceiptPath,
-          registryUrl: registry.url,
-          publishRunner: async () => {
-            publishCount += 1;
-          },
-        }),
-      (err: unknown) =>
-        err instanceof ReleaseBatchError &&
-        err.code === "BATCH_ARTIFACT_MISSING",
-    );
+    let missingError: unknown;
+    try {
+      await publishNpmBatch({
+        batchDir: missingBatchDir,
+        mode: "oidc",
+        receiptPath: missingReceiptPath,
+        registryUrl: registry.url,
+        publishRunner: async () => {
+          publishCount += 1;
+        },
+      });
+    } catch (error) {
+      missingError = error;
+    }
+    assert.ok(missingError instanceof PublishNpmError);
+    assert.equal(missingError.code, "CANDIDATE_ARTIFACT_MISSING");
+    assert.match(missingError.message, /@boringparts\/star/u);
     assert.equal(publishCount, 0);
     assert.equal(await fileExists(missingReceiptPath), false);
 
@@ -1570,5 +1572,337 @@ void describe("npm publication and recovery state machine", () => {
     );
     assert.equal(invalidExit, 2);
     assert.ok(!invalidStreams.readStderr().includes("654321"));
+  });
+
+  void it("Scenario A: skips matching first package whose local tarball was deleted and uploads only the missing second package", async (t) => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-pub-npm-a-"));
+    const manualRegistry = await ControlledNpmRegistryServer.start();
+    const oidcRegistry = await ControlledNpmRegistryServer.start();
+    t.after(async () => {
+      await manualRegistry.close();
+      await oidcRegistry.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    });
+
+    for (const [mode, registry] of [
+      ["manual-local", manualRegistry],
+      ["oidc", oidcRegistry],
+    ] as const) {
+      const batchDir = path.join(tempRoot, `batch-${mode}`);
+      const batch = await createVerifiedDualBatch({
+        batchDir,
+        productVersion: "0.1.0",
+        marker: `scenario-a-partial-missing-tgz-${mode}`,
+      });
+
+      await registry.seedPackageVersion({
+        name: "@boringparts/star",
+        version: "0.1.0",
+        tarballPath: batch.starTarballPath,
+        distTags: { latest: "0.1.0" },
+      });
+      await rm(batch.starTarballPath);
+      assert.equal(await fileExists(batch.starTarballPath), false);
+
+      const publishCalls: NpmPublishRunnerRequest[] = [];
+      const receiptPath = path.join(tempRoot, `receipt-${mode}.json`);
+      const result = await publishNpmBatch({
+        batchDir,
+        mode,
+        expectedBatchId: batch.manifest.batchId,
+        expectedGitCommitSha: batch.manifest.gitCommitSha,
+        expectedProductVersion: "0.1.0",
+        receiptPath,
+        registryUrl: registry.url,
+        publishRunner: async (req) => {
+          publishCalls.push(req);
+          await registry.seedPackageVersion({
+            name: req.packageName,
+            version: req.version,
+            tarballPath: req.tarballPath,
+            distTags: { [req.tag]: req.version },
+          });
+        },
+      });
+
+      assert.equal(publishCalls.length, 1);
+      assert.equal(publishCalls[0]!.packageName, "@boringparts/star-hub");
+      assert.equal(publishCalls[0]!.tarballPath, batch.starHubTarballPath);
+      assert.equal(result.receipt.status, "verified");
+      assert.deepStrictEqual(
+        result.receipt.packages.map((pkg) => ({
+          name: pkg.name,
+          action: pkg.action,
+          integrity: pkg.integrity,
+          remoteLatestTag: pkg.remoteLatestTag,
+          verified: pkg.verified,
+        })),
+        [
+          {
+            name: "@boringparts/star",
+            action: "reused",
+            integrity: batch.manifest.npmPackages[0]!.sha512Integrity,
+            remoteLatestTag: "0.1.0",
+            verified: true,
+          },
+          {
+            name: "@boringparts/star-hub",
+            action: "published",
+            integrity: batch.manifest.npmPackages[1]!.sha512Integrity,
+            remoteLatestTag: "0.1.0",
+            verified: true,
+          },
+        ],
+      );
+      assert.equal(await fileExists(receiptPath), true);
+    }
+  });
+
+  void it("Scenario B: succeeds with zero uploads and writes valid receipts across oidc, manual-local, and verify-only when both matching packages lack local tarballs", async (t) => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-pub-npm-b-"));
+    const registry = await ControlledNpmRegistryServer.start();
+    t.after(async () => {
+      await registry.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    });
+
+    const batchDir = path.join(tempRoot, "batch");
+    const batch = await createVerifiedDualBatch({
+      batchDir,
+      productVersion: "0.1.0",
+      marker: "scenario-b-both-missing-tgz",
+    });
+
+    await registry.seedPackageVersion({
+      name: "@boringparts/star",
+      version: "0.1.0",
+      tarballPath: batch.starTarballPath,
+      distTags: { latest: "0.1.0" },
+    });
+    await registry.seedPackageVersion({
+      name: "@boringparts/star-hub",
+      version: "0.1.0",
+      tarballPath: batch.starHubTarballPath,
+      distTags: { latest: "0.1.0" },
+    });
+
+    await rm(batch.starTarballPath);
+    await rm(batch.starHubTarballPath);
+
+    for (const mode of ["oidc", "manual-local", "verify-only"] as const) {
+      let publishCount = 0;
+      const receiptPath = path.join(tempRoot, `receipt-${mode}.json`);
+      const result = await publishNpmBatch({
+        batchDir,
+        mode,
+        expectedBatchId: batch.manifest.batchId,
+        expectedGitCommitSha: batch.manifest.gitCommitSha,
+        expectedProductVersion: "0.1.0",
+        receiptPath,
+        registryUrl: registry.url,
+        publishRunner: async () => {
+          publishCount += 1;
+        },
+      });
+
+      assert.equal(publishCount, 0);
+      assert.equal(result.receipt.status, "verified");
+      assert.equal(result.receipt.mode, mode);
+      assert.deepStrictEqual(
+        result.receipt.packages.map((pkg) => ({
+          name: pkg.name,
+          action: pkg.action,
+          integrity: pkg.integrity,
+          sha256: pkg.sha256,
+          byteLength: pkg.byteLength,
+          remoteLatestTag: pkg.remoteLatestTag,
+          verified: pkg.verified,
+        })),
+        [
+          {
+            name: "@boringparts/star",
+            action: "reused",
+            integrity: batch.manifest.npmPackages[0]!.sha512Integrity,
+            sha256: batch.manifest.npmPackages[0]!.sha256,
+            byteLength: batch.manifest.npmPackages[0]!.byteLength,
+            remoteLatestTag: "0.1.0",
+            verified: true,
+          },
+          {
+            name: "@boringparts/star-hub",
+            action: "reused",
+            integrity: batch.manifest.npmPackages[1]!.sha512Integrity,
+            sha256: batch.manifest.npmPackages[1]!.sha256,
+            byteLength: batch.manifest.npmPackages[1]!.byteLength,
+            remoteLatestTag: "0.1.0",
+            verified: true,
+          },
+        ],
+      );
+      assert.equal(await fileExists(receiptPath), true);
+    }
+  });
+
+  void it("Scenario C: blocks with CANDIDATE_ARTIFACT_MISSING before any upload or MANUAL_NPM_UPLOAD_PENDING when second missing package lacks local tarball", async (t) => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-pub-npm-c-"));
+    const registry = await ControlledNpmRegistryServer.start();
+    t.after(async () => {
+      await registry.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    });
+
+    const batchDir = path.join(tempRoot, "batch");
+    const batch = await createVerifiedDualBatch({
+      batchDir,
+      productVersion: "0.1.0",
+      marker: "scenario-c-second-missing-before-upload",
+      runId: "11223344",
+    });
+
+    await rm(batch.starHubTarballPath);
+    assert.equal(await fileExists(batch.starTarballPath), true);
+    assert.equal(await fileExists(batch.starHubTarballPath), false);
+
+    for (const mode of ["oidc", "manual-local", "verify-only"] as const) {
+      let publishCount = 0;
+      const receiptPath = path.join(tempRoot, `receipt-${mode}.json`);
+      let caught: unknown;
+      try {
+        await publishNpmBatch({
+          batchDir,
+          mode,
+          receiptPath,
+          registryUrl: registry.url,
+          runId: "11223344",
+          repository: "boringparts/star",
+          publishRunner: async () => {
+            publishCount += 1;
+          },
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      assert.ok(caught instanceof PublishNpmError);
+      assert.equal(caught.code, "CANDIDATE_ARTIFACT_MISSING");
+      assert.notEqual(caught.code, "MANUAL_NPM_UPLOAD_PENDING");
+      assert.match(caught.message, /@boringparts\/star-hub/u);
+      assert.deepStrictEqual(caught.details?.missingPackages, [
+        "@boringparts/star-hub",
+      ]);
+      assert.equal(publishCount, 0);
+      assert.equal(await fileExists(receiptPath), false);
+    }
+  });
+
+  void it("Scenario D: rejects a 1-byte tampered local tarball with BATCH_ARTIFACT_INTEGRITY_MISMATCH even when remote registry already matches", async (t) => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-pub-npm-d-"));
+    const registry = await ControlledNpmRegistryServer.start();
+    t.after(async () => {
+      await registry.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    });
+
+    const bothPresentBatchDir = path.join(tempRoot, "batch-both-present");
+    const bothPresentBatch = await createVerifiedDualBatch({
+      batchDir: bothPresentBatchDir,
+      productVersion: "0.1.0",
+      marker: "scenario-d-both-present",
+    });
+    await registry.seedPackageVersion({
+      name: "@boringparts/star",
+      version: "0.1.0",
+      tarballPath: bothPresentBatch.starTarballPath,
+      distTags: { latest: "0.1.0" },
+    });
+    await registry.seedPackageVersion({
+      name: "@boringparts/star-hub",
+      version: "0.1.0",
+      tarballPath: bothPresentBatch.starHubTarballPath,
+      distTags: { latest: "0.1.0" },
+    });
+
+    const firstTamperedBytes = Buffer.from(
+      await readFile(bothPresentBatch.starTarballPath),
+    );
+    firstTamperedBytes[0] = (firstTamperedBytes[0]! ^ 0x01) & 0xff;
+    await writeFile(bothPresentBatch.starTarballPath, firstTamperedBytes);
+
+    for (const mode of ["oidc", "manual-local", "verify-only"] as const) {
+      let publishCount = 0;
+      const receiptPath = path.join(tempRoot, `receipt-both-${mode}.json`);
+      registry.clearRequests();
+      await assert.rejects(
+        () =>
+          publishNpmBatch({
+            batchDir: bothPresentBatchDir,
+            mode,
+            receiptPath,
+            registryUrl: registry.url,
+            publishRunner: async () => {
+              publishCount += 1;
+            },
+          }),
+        (err: unknown) =>
+          err instanceof ReleaseBatchError &&
+          err.code === "BATCH_ARTIFACT_INTEGRITY_MISMATCH",
+      );
+      assert.equal(publishCount, 0);
+      assert.equal(registry.requests.length, 0);
+      assert.equal(await fileExists(receiptPath), false);
+    }
+
+    // Also cover mixed case: first package deleted, second package tampered 1 byte while both match remotely.
+    const mixedBatchDir = path.join(tempRoot, "batch-mixed");
+    const mixedBatch = await createVerifiedDualBatch({
+      batchDir: mixedBatchDir,
+      productVersion: "0.1.0",
+      marker: "scenario-d-mixed-missing-and-tampered",
+    });
+    registry.deletePackage("@boringparts/star");
+    registry.deletePackage("@boringparts/star-hub");
+    await registry.seedPackageVersion({
+      name: "@boringparts/star",
+      version: "0.1.0",
+      tarballPath: mixedBatch.starTarballPath,
+      distTags: { latest: "0.1.0" },
+    });
+    await registry.seedPackageVersion({
+      name: "@boringparts/star-hub",
+      version: "0.1.0",
+      tarballPath: mixedBatch.starHubTarballPath,
+      distTags: { latest: "0.1.0" },
+    });
+
+    await rm(mixedBatch.starTarballPath);
+    const secondTamperedBytes = Buffer.from(
+      await readFile(mixedBatch.starHubTarballPath),
+    );
+    secondTamperedBytes[0] = (secondTamperedBytes[0]! ^ 0x01) & 0xff;
+    await writeFile(mixedBatch.starHubTarballPath, secondTamperedBytes);
+
+    for (const mode of ["oidc", "manual-local", "verify-only"] as const) {
+      let publishCount = 0;
+      const receiptPath = path.join(tempRoot, `receipt-mixed-${mode}.json`);
+      registry.clearRequests();
+      await assert.rejects(
+        () =>
+          publishNpmBatch({
+            batchDir: mixedBatchDir,
+            mode,
+            receiptPath,
+            registryUrl: registry.url,
+            publishRunner: async () => {
+              publishCount += 1;
+            },
+          }),
+        (err: unknown) =>
+          err instanceof ReleaseBatchError &&
+          err.code === "BATCH_ARTIFACT_INTEGRITY_MISMATCH",
+      );
+      assert.equal(publishCount, 0);
+      assert.equal(registry.requests.length, 0);
+      assert.equal(await fileExists(receiptPath), false);
+    }
   });
 });

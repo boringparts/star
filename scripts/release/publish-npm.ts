@@ -333,19 +333,21 @@ async function verifyTarballOnDiskBeforeUpload(
   try {
     bytes = await readFile(pkg.tarballPath);
   } catch (error) {
-    if (isMissingFileError(error)) {
-      throw new PublishNpmError(
-        "CANDIDATE_ARTIFACT_MISSING",
-        `Verified candidate tarball missing for '${pkg.name}@${pkg.version}' at '${pkg.tarballPath}'.`,
-        {
-          packageName: pkg.name,
-          version: pkg.version,
-          tarballPath: pkg.tarballPath,
-        },
-        error,
-      );
-    }
-    throw error;
+    const missing = isMissingFileError(error);
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new PublishNpmError(
+      "CANDIDATE_ARTIFACT_MISSING",
+      missing
+        ? `Verified candidate tarball missing for '${pkg.name}@${pkg.version}' at '${pkg.tarballPath}': ${reason}`
+        : `Verified candidate tarball unreadable for '${pkg.name}@${pkg.version}' at '${pkg.tarballPath}': ${reason}`,
+      {
+        packageName: pkg.name,
+        version: pkg.version,
+        tarballPath: pkg.tarballPath,
+        reason,
+      },
+      error,
+    );
   }
 
   const actualSha512 = computeSha512Sri(bytes);
@@ -359,6 +361,73 @@ async function verifyTarballOnDiskBeforeUpload(
       "BATCH_ARTIFACT_INTEGRITY_MISMATCH",
       `Candidate tarball integrity mismatch for '${pkg.name}' at '${pkg.tarballPath}': expected ${pkg.sha512Integrity} (${pkg.sha256}, ${String(pkg.byteLength)} bytes), observed ${actualSha512} (${actualSha256}, ${String(bytes.byteLength)} bytes).`,
       { packageName: pkg.name, tarballPath: pkg.tarballPath },
+    );
+  }
+}
+
+async function assertNeededUploadTarballsReady(
+  plans: readonly PlannedPackageAction[],
+): Promise<void> {
+  const missingArtifacts: Array<{
+    readonly packageName: NpmCandidatePackageName;
+    readonly version: string;
+    readonly tarballPath: string;
+    readonly reason: string;
+    readonly cause?: unknown;
+  }> = [];
+
+  for (const plan of plans) {
+    if (!plan.needsUpload) {
+      continue;
+    }
+    if (!plan.pkg.presentOnDisk) {
+      missingArtifacts.push({
+        packageName: plan.pkg.name,
+        version: plan.pkg.version,
+        tarballPath: plan.pkg.tarballPath,
+        reason: `tarball missing on disk (ENOENT) at '${plan.pkg.tarballPath}' while remote state is '${plan.remoteState}'`,
+      });
+      continue;
+    }
+    try {
+      await verifyTarballOnDiskBeforeUpload(plan.pkg);
+    } catch (error) {
+      if (
+        error instanceof PublishNpmError &&
+        error.code === "CANDIDATE_ARTIFACT_MISSING"
+      ) {
+        missingArtifacts.push({
+          packageName: plan.pkg.name,
+          version: plan.pkg.version,
+          tarballPath: plan.pkg.tarballPath,
+          reason: error.message,
+          cause: error,
+        });
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  if (missingArtifacts.length > 0) {
+    const summary = missingArtifacts
+      .map((item) => `${item.packageName}@${item.version} (${item.reason})`)
+      .join("; ");
+    const missingPackages = missingArtifacts.map((item) => item.packageName);
+    throw new PublishNpmError(
+      "CANDIDATE_ARTIFACT_MISSING",
+      `Cannot publish or guide manual upload because verified candidate tarball(s) required for upload are missing or unreadable [${missingPackages.join(", ")}]: ${summary}. Re-running or manual upload cannot verify or publish missing artifacts without the original release batch.`,
+      {
+        packageName: missingArtifacts[0]!.packageName,
+        missingPackages,
+        missingArtifacts: missingArtifacts.map((item) => ({
+          packageName: item.packageName,
+          version: item.version,
+          tarballPath: item.tarballPath,
+          reason: item.reason,
+        })),
+      },
+      missingArtifacts[0]?.cause,
     );
   }
 }
@@ -794,6 +863,7 @@ export async function publishNpmBatch(
     expectedProductVersion: options.expectedProductVersion,
     expectedPlatformMode: "dual",
     allowZeroVersion: false,
+    allowMissingNpmTarballs: true,
     inspectOciArchiveContents: options.inspectOciArchiveContents,
   });
 
@@ -824,6 +894,9 @@ export async function publishNpmBatch(
       }),
     );
   }
+
+  // Validate all needed local tarballs across all packages before emitting verify-only guidance or uploading any package.
+  await assertNeededUploadTarballsReady(plans);
 
   if (options.mode === "verify-only") {
     const hasMissing = plans.some((plan) => plan.needsUpload);

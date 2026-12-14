@@ -121,5 +121,6 @@ jobs:
         with:
           name: npm-publication-receipt
           path: ${{ runner.temp }}/npm-publication-receipt.json
+          overwrite: true
           if-no-files-found: error
           retention-days: 90
