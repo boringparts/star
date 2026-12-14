@@ -1911,11 +1911,26 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.equal(detail?.turns[1]?.resultText, payloadB);
 
       // Verify getTranscriptRecord.
-      assert.equal(storage.getTranscriptRecord(attARes.entryId)?.contentText, undefined);
-      assert.equal(storage.getTranscriptRecord(attARes.entryId)?.contentBlobHash, undefined);
-      assert.equal(storage.getTranscriptRecord(textARes.entryId)?.contentText, payloadA);
-      assert.equal(storage.getTranscriptRecord(attBRes.entryId)?.contentText, undefined);
-      assert.equal(storage.getTranscriptRecord(attBRes.entryId)?.contentBlobHash, undefined);
+      assert.equal(
+        storage.getTranscriptRecord(attARes.entryId)?.contentText,
+        undefined,
+      );
+      assert.equal(
+        storage.getTranscriptRecord(attARes.entryId)?.contentBlobHash,
+        undefined,
+      );
+      assert.equal(
+        storage.getTranscriptRecord(textARes.entryId)?.contentText,
+        payloadA,
+      );
+      assert.equal(
+        storage.getTranscriptRecord(attBRes.entryId)?.contentText,
+        undefined,
+      );
+      assert.equal(
+        storage.getTranscriptRecord(attBRes.entryId)?.contentBlobHash,
+        undefined,
+      );
       assert.equal(
         storage.getTranscriptRecord(attExplicitDistinct.entryId)?.contentText,
         captionDistinct,
@@ -1939,11 +1954,15 @@ void describe("IPC endpoint and SQLite storage", () => {
       );
       assert.equal(byId.get(attExplicitSame.entryId)?.contentText, payloadA);
       assert.equal(
-        Buffer.from(storage.getAttachmentContent("att_col_a")!.bytes!).toString("utf8"),
+        Buffer.from(storage.getAttachmentContent("att_col_a")!.bytes!).toString(
+          "utf8",
+        ),
         payloadA,
       );
       assert.equal(
-        Buffer.from(storage.getAttachmentContent("att_col_b")!.bytes!).toString("utf8"),
+        Buffer.from(storage.getAttachmentContent("att_col_b")!.bytes!).toString(
+          "utf8",
+        ),
         payloadB,
       );
 

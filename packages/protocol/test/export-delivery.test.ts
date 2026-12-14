@@ -398,9 +398,7 @@ void describe("@star/protocol/export-delivery", () => {
   });
 
   void it("rejects external_reference carrying relativeExportPath (traversal, dangling, or colliding), cancels stream, and keeps destination intact", async (t) => {
-    const workDir = mkdtempSync(
-      path.join(tmpdir(), "star-proto-ext-rel-neg-"),
-    );
+    const workDir = mkdtempSync(path.join(tmpdir(), "star-proto-ext-rel-neg-"));
     t.after(() => {
       rmSync(workDir, { recursive: true, force: true });
     });
@@ -688,7 +686,9 @@ void describe("@star/protocol/export-delivery", () => {
             if (
               path.basename(oldPath) === "transcript.jsonl" &&
               path.basename(newPath) === "transcript.jsonl" &&
-              (path.basename(path.dirname(oldPath)).startsWith(".star-export-") ||
+              (path
+                .basename(path.dirname(oldPath))
+                .startsWith(".star-export-") ||
                 path
                   .basename(path.dirname(oldPath))
                   .startsWith(".star-export-backup-")) &&

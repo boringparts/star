@@ -95,7 +95,9 @@ export type DeliverExportBundleOptions = {
     signal?: AbortSignal,
   ) => Promise<ExportAttachmentPayload>;
   /** Optional filesystem rename implementation for boundary fault-recovery tests. */
-  readonly renameSync?: ((oldPath: string, newPath: string) => void) | undefined;
+  readonly renameSync?:
+    | ((oldPath: string, newPath: string) => void)
+    | undefined;
 };
 
 export type DeliverExportBundleResult = {

@@ -1388,10 +1388,22 @@ void describe("HubStorage SQLite archive engine", () => {
         assert.equal(batch2.ack.conflicts.length, 0);
       }
 
-      assert.equal(storage.getTranscriptRecord("ent_hub_att_a")?.contentText, undefined);
-      assert.equal(storage.getTranscriptRecord("ent_hub_text_a")?.contentText, payloadA);
-      assert.equal(storage.getTranscriptRecord("ent_hub_att_b_modern")?.contentText, undefined);
-      assert.equal(storage.getTranscriptRecord("ent_hub_att_b_legacy")?.contentText, undefined);
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_att_a")?.contentText,
+        undefined,
+      );
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_text_a")?.contentText,
+        payloadA,
+      );
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_att_b_modern")?.contentText,
+        undefined,
+      );
+      assert.equal(
+        storage.getTranscriptRecord("ent_hub_att_b_legacy")?.contentText,
+        undefined,
+      );
       assert.equal(
         storage.getTranscriptRecord("ent_hub_att_exp_dist")?.contentText,
         captionDistinct,
@@ -1401,13 +1413,18 @@ void describe("HubStorage SQLite archive engine", () => {
         payloadA,
       );
 
-      const exported = [...storage.iterateExportRecords({ sessionId: "ses_hub_col" })];
+      const exported = [
+        ...storage.iterateExportRecords({ sessionId: "ses_hub_col" }),
+      ];
       const byId = new Map(exported.map((r) => [r.entryId, r]));
       assert.equal(byId.get("ent_hub_att_a")?.contentText, undefined);
       assert.equal(byId.get("ent_hub_text_a")?.contentText, payloadA);
       assert.equal(byId.get("ent_hub_att_b_modern")?.contentText, undefined);
       assert.equal(byId.get("ent_hub_att_b_legacy")?.contentText, undefined);
-      assert.equal(byId.get("ent_hub_att_exp_dist")?.contentText, captionDistinct);
+      assert.equal(
+        byId.get("ent_hub_att_exp_dist")?.contentText,
+        captionDistinct,
+      );
       assert.equal(byId.get("ent_hub_att_exp_same")?.contentText, payloadA);
     } finally {
       storage.close();
