@@ -41,7 +41,12 @@ import {
   transcriptRecordSchema,
 } from "./transcript.ts";
 import { quotaSnapshotSchema, usageLedgerEntrySchema } from "./usage.ts";
-import { workspaceModeSchema, workspaceSchema } from "./workspace.ts";
+import {
+  retainedWorktreeEntrySchema,
+  workspaceModeSchema,
+  workspaceSchema,
+  worktreeRetentionReasonSchema,
+} from "./workspace.ts";
 
 export const validationErrorBodySchema = z.object({
   code: z.enum(["INVALID_CONTENT_TYPE", "VALIDATION_ERROR"]),
@@ -183,6 +188,9 @@ export type CloseRequest = z.output<typeof closeRequestSchema>;
 export const closeReceiptSchema = z.object({
   session: agentSessionSchema,
   worktreeRetained: z.boolean(),
+  worktreePath: z.string().min(1).optional(),
+  worktreeRetainedReason: worktreeRetentionReasonSchema.optional(),
+  worktreeRetainedDetail: z.string().min(1).optional(),
   preservedGitRef: z.string().min(1).optional(),
 });
 export type CloseReceipt = z.output<typeof closeReceiptSchema>;
@@ -199,6 +207,7 @@ export const gcResponseSchema = z.object({
   evictedWorkerPids: z.array(z.number().int().positive()),
   removedWorktreePaths: z.array(z.string().min(1)),
   retainedWorktreePaths: z.array(z.string().min(1)),
+  retainedWorktrees: z.array(retainedWorktreeEntrySchema).optional(),
   preservedGitRefs: z.array(z.string().min(1)),
 });
 export type GcResponse = z.output<typeof gcResponseSchema>;

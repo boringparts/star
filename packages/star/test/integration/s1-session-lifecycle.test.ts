@@ -1645,6 +1645,15 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
     { timeout: 90_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (ctx) => {
+        // Claim ownership of this node's worktrees root first (as any node does on first worktree/gc use),
+        // then simulate orphan worktrees left behind by an interrupted creation in that owned root.
+        const initGc = await runSourceCliCommand({
+          args: ["gc", "--idle-ms", "0"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(initGc.exitCode, 0, initGc.stderr);
+
         // 1. ME-4: Orphan worktrees (not recorded in SQLite) -> clean orphan removed + ref preserved; dirty orphan retained.
         const orphanGroupDir = path.join(
           ctx.stateDir,

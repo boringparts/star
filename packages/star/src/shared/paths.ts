@@ -1,7 +1,67 @@
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+/**
+ * Resolves `targetPath` to its canonical physical path by resolving symlinks on
+ * the path itself or its nearest existing ancestor.
+ */
+export function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const pending: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return pending.length === 0
+        ? real
+        : path.join(real, ...pending.toReversed());
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? (error as { readonly code?: unknown }).code
+          : undefined;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return resolved;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      pending.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Resolves the managed worktree root (`<realWorktreesDir>/<repoBucket>/<sessionId>`)
+ * when `targetCwd` points to that worktree root, any subdirectory inside it, or a
+ * symlink alias into it; returns `undefined` for ordinary external directories.
+ */
+export function findManagedWorktreeRoot(
+  targetCwd: string,
+  worktreesDir: string,
+): string | undefined {
+  const realTarget = canonicalizePath(targetCwd);
+  const realWorktreesDir = canonicalizePath(worktreesDir);
+  const rel = path.relative(realWorktreesDir, realTarget);
+  if (
+    rel.length === 0 ||
+    rel === "." ||
+    rel.startsWith("..") ||
+    path.isAbsolute(rel)
+  ) {
+    return undefined;
+  }
+  const segments = rel.split(path.sep).filter((segment) => segment.length > 0);
+  if (segments.length < 2) {
+    return undefined;
+  }
+  return path.join(realWorktreesDir, segments[0]!, segments[1]!);
+}
 
 /** Validates that `cwd` exists on disk and is a directory. */
 export function resolveExistingDirectory(cwd: string): string | undefined {

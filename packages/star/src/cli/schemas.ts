@@ -17,6 +17,7 @@ import {
   observedTargetSchema,
   quotaResponseSchema,
   requestIdSchema,
+  retainedWorktreeEntrySchema,
   sessionIdSchema,
   targetDivergenceSchema,
   turnErrorSchema,
@@ -26,6 +27,7 @@ import {
   urlSafeIdSchema,
   workspaceModeSchema,
   workspaceSchema,
+  worktreeRetentionReasonSchema,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -205,6 +207,9 @@ export const killInputSchema = z.object({
 export const closeOutputSchema = z.object({
   session: agentSessionSchema,
   worktreeRetained: z.boolean(),
+  worktreePath: z.string().min(1).optional(),
+  worktreeRetainedReason: worktreeRetentionReasonSchema.optional(),
+  worktreeRetainedDetail: z.string().min(1).optional(),
   preservedGitRef: z.string().min(1).optional(),
 });
 
@@ -222,6 +227,7 @@ export const gcOutputSchema = z.object({
   evictedWorkerPids: z.array(z.number().int().positive()),
   removedWorktreePaths: z.array(z.string().min(1)),
   retainedWorktreePaths: z.array(z.string().min(1)),
+  retainedWorktrees: z.array(retainedWorktreeEntrySchema).optional(),
   preservedGitRefs: z.array(z.string().min(1)),
 });
 

@@ -23,6 +23,7 @@ import type {
   QuotaResponse,
   QuotaSnapshot,
   RawCatalog,
+  RetainedWorktreeEntry,
   SendTurnRequest,
   SendTurnResponse,
   SessionDetailResponse,
@@ -37,6 +38,8 @@ import type {
   TurnDetailResponse,
   WaitRequest,
   WaitResponse,
+  Workspace,
+  WorkspaceMode,
 } from "@star/protocol";
 import { isTerminalTurnStatus, knownHarnessValues } from "@star/protocol";
 
@@ -57,7 +60,11 @@ import {
   resolveArchiveConfig,
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
-import { resolveStarPaths } from "../shared/paths.ts";
+import {
+  canonicalizePath,
+  findManagedWorktreeRoot,
+  resolveStarPaths,
+} from "../shared/paths.ts";
 import {
   isDiskFullError,
   isWorkerProcessOrGroupAlive,
@@ -68,10 +75,13 @@ import {
   type OutboxTelemetryPayload,
 } from "../sync/outbox-syncer.ts";
 import {
+  ensureWorktreesDirOwnership,
   inspectWorkspaceLiveState,
   prepareWorkspace,
   reclaimOrphanWorktrees,
   reclaimWorktreeIfSafe,
+  type ReclaimWorktreeResult,
+  type WorktreesDirOwnershipContext,
 } from "../worktree/manager.ts";
 import {
   resolveExistingDirectory,
@@ -114,6 +124,10 @@ export type SendOutcome =
 
 export type CloseOutcome =
   | { readonly ok: true; readonly body: CloseReceipt }
+  | { readonly ok: false; readonly error: CoordinatorHttpError };
+
+export type GcOutcome =
+  | { readonly ok: true; readonly body: GcResponse }
   | { readonly ok: false; readonly error: CoordinatorHttpError };
 
 async function terminateProcessGroupWithConfirmation(
@@ -287,6 +301,8 @@ export class DaemonCoordinator {
   readonly #inflightTurnPromises = new Set<Promise<void>>();
   readonly #inflightTurnPromiseByTurnId = new Map<string, Promise<void>>();
   readonly #sessionLocks = new Map<string, Promise<void>>();
+  readonly #worktreePathLocks = new Map<string, Promise<void>>();
+  readonly #inFlightWorktreeRefs = new Map<string, number>();
   readonly #closingSessionIds = new Set<string>();
   readonly #creatingSessionIds = new Set<string>();
   readonly #syncer: OutboxSyncer;
@@ -700,6 +716,35 @@ export class DaemonCoordinator {
     return this.#storage.nodeId;
   }
 
+  #worktreesOwnership(): WorktreesDirOwnershipContext {
+    return {
+      stateDir: this.#storage.stateDir,
+      nodeId: this.#storage.nodeId,
+      isKnownSessionWorktreePath: (candidatePath) =>
+        this.#storage.isKnownWorktreePath(candidatePath),
+    };
+  }
+
+  async #reclaimWorktreeOnCreateFailure(
+    sessionId: string,
+    workspace: Workspace,
+  ): Promise<ReclaimWorktreeResult | undefined> {
+    if (workspace.mode !== "worktree" || workspace.worktreePath === undefined) {
+      return undefined;
+    }
+    return await this.#withWorktreePathLock(
+      workspace.worktreePath,
+      async () =>
+        await reclaimWorktreeIfSafe({
+          sessionId,
+          workspace,
+          forceKeepWorktree: false,
+          worktreesDir: this.#worktreesDir,
+          ownership: this.#worktreesOwnership(),
+        }),
+    );
+  }
+
   getArchiveConfig(): ResolvedArchiveConfig {
     return resolveArchiveConfig(this.#daemonEnv);
   }
@@ -910,6 +955,260 @@ export class DaemonCoordinator {
     }
   }
 
+  async #withWorktreePathLock<T>(
+    worktreePath: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const lockKey = canonicalizePath(worktreePath);
+    const previous = this.#worktreePathLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.#worktreePathLocks.set(lockKey, chained);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#worktreePathLocks.get(lockKey) === chained) {
+        this.#worktreePathLocks.delete(lockKey);
+      }
+    }
+  }
+
+  #getInFlightWorktreeRefCount(worktreePath: string): number {
+    return this.#inFlightWorktreeRefs.get(canonicalizePath(worktreePath)) ?? 0;
+  }
+
+  #acquireInFlightWorktreeRef(worktreePath: string): () => void {
+    const lockKey = canonicalizePath(worktreePath);
+    this.#inFlightWorktreeRefs.set(
+      lockKey,
+      (this.#inFlightWorktreeRefs.get(lockKey) ?? 0) + 1,
+    );
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const next = (this.#inFlightWorktreeRefs.get(lockKey) ?? 1) - 1;
+      if (next <= 0) {
+        this.#inFlightWorktreeRefs.delete(lockKey);
+      } else {
+        this.#inFlightWorktreeRefs.set(lockKey, next);
+      }
+    };
+  }
+
+  async #acquireInheritedWorktreeAndCheckCapacity(options: {
+    readonly workspace: WorkspaceMode;
+    readonly requestedCwd: string;
+    readonly effectiveCwd: string;
+    readonly harness: string;
+    readonly model: string;
+    readonly effort?: string | undefined;
+  }): Promise<
+    | {
+        readonly ok: true;
+        readonly inheritedWorktreePath: string | undefined;
+        readonly releaseRef?: () => void;
+      }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    const inheritedRoot =
+      options.workspace === "inherit"
+        ? findManagedWorktreeRoot(options.effectiveCwd, this.#worktreesDir)
+        : undefined;
+    let releaseRef: (() => void) | undefined;
+
+    if (inheritedRoot !== undefined) {
+      const precheck = await this.#withWorktreePathLock(
+        inheritedRoot,
+        async () => {
+          if (resolveExistingDirectory(options.effectiveCwd) === undefined) {
+            return false;
+          }
+          releaseRef = this.#acquireInFlightWorktreeRef(inheritedRoot);
+          return true;
+        },
+      );
+      if (!precheck) {
+        return {
+          ok: false,
+          error: {
+            status: 422,
+            body: {
+              code: "INVALID_CWD",
+              message: `Working directory does not exist or is not a directory: ${options.requestedCwd}`,
+            },
+          },
+        };
+      }
+    }
+
+    let handedOff = false;
+    try {
+      const validTarget = await this.#validateTargetForDirectory({
+        harness: options.harness,
+        model: options.model,
+        effort: options.effort,
+        cwd: options.effectiveCwd,
+      });
+      if (!validTarget.ok) {
+        return validTarget;
+      }
+
+      const disk = this.#storage.checkDiskCapacity();
+      if (disk.capacityBlocked && disk.availableDiskBytes !== undefined) {
+        return {
+          ok: false,
+          error: {
+            status: 507,
+            body: {
+              code: "CAPACITY_EXCEEDED",
+              message: `Insufficient free disk space (${String(disk.availableDiskBytes)} bytes available).`,
+            },
+          },
+        };
+      }
+
+      handedOff = true;
+      return {
+        ok: true,
+        inheritedWorktreePath: inheritedRoot,
+        ...(releaseRef !== undefined ? { releaseRef } : {}),
+      };
+    } finally {
+      if (!handedOff) {
+        releaseRef?.();
+      }
+    }
+  }
+
+  async #reclaimWorktreeIfUnusedAndSafe(options: {
+    readonly sessionId: string;
+    readonly workspace: Workspace;
+    readonly forceKeepWorktree: boolean;
+    readonly excludeSessionId?: string;
+  }): Promise<ReclaimWorktreeResult> {
+    const wtPath = options.workspace.worktreePath;
+    if (options.workspace.mode !== "worktree" || wtPath === undefined) {
+      return await reclaimWorktreeIfSafe({
+        sessionId: options.sessionId,
+        workspace: options.workspace,
+        forceKeepWorktree: options.forceKeepWorktree,
+        worktreesDir: this.#worktreesDir,
+        ownership: this.#worktreesOwnership(),
+      });
+    }
+
+    return await this.#withWorktreePathLock(wtPath, async () => {
+      const inFlightRefs = this.#getInFlightWorktreeRefCount(wtPath);
+      const activeUsers = this.#storage.listActiveWorktreeUsers({
+        worktreePath: wtPath,
+        worktreesDir: this.#worktreesDir,
+        ...(options.excludeSessionId !== undefined
+          ? { excludeSessionId: options.excludeSessionId }
+          : {}),
+      });
+      if (inFlightRefs > 0 || activeUsers.length > 0) {
+        const live = await inspectWorkspaceLiveState(options.workspace);
+        const keep =
+          options.forceKeepWorktree || options.workspace.keepWorktree;
+        const userSummary = activeUsers.map((u) => u.sessionId).join(", ");
+        const detail =
+          activeUsers.length > 0
+            ? `Retained worktree at '${wtPath}': still in use by active session(s) ${userSummary}.`
+            : `Retained worktree at '${wtPath}': a new inherit session is currently being created in it.`;
+        return {
+          worktreeRetained: true,
+          removed: false,
+          ...(live.liveGitChecked && live.headCommit !== undefined
+            ? { headCommit: live.headCommit }
+            : {}),
+          ...(live.liveGitChecked && live.dirty !== undefined
+            ? { dirty: live.dirty }
+            : {}),
+          ...(options.workspace.preservedGitRef !== undefined
+            ? { preservedGitRef: options.workspace.preservedGitRef }
+            : {}),
+          retentionReason: keep ? "explicit_keep" : "shared_in_use",
+          retentionDetail: detail,
+        };
+      }
+
+      return await reclaimWorktreeIfSafe({
+        sessionId: options.sessionId,
+        workspace: options.workspace,
+        forceKeepWorktree: options.forceKeepWorktree,
+        worktreesDir: this.#worktreesDir,
+        ownership: this.#worktreesOwnership(),
+      });
+    });
+  }
+
+  async #reconcileInheritedOwnerWorktreeAfterUserClose(
+    inheritedWorktreePath: string,
+    options?: { readonly propagateKeepWorktree?: boolean },
+  ): Promise<void> {
+    const owner = this.#storage.findWorktreeOwnerSession(inheritedWorktreePath);
+    if (owner === undefined) {
+      return;
+    }
+
+    await this.#withSessionLock(owner.sessionId, async () => {
+      let currentOwner = this.#storage.getSession(owner.sessionId);
+      if (currentOwner === undefined) {
+        return;
+      }
+      if (
+        options?.propagateKeepWorktree === true &&
+        !currentOwner.workspace.keepWorktree &&
+        currentOwner.workspace.worktreeRetained
+      ) {
+        const updated = this.#storage.updateSessionWorkspace(
+          currentOwner.sessionId,
+          { keepWorktree: true },
+        );
+        if (updated !== undefined) {
+          currentOwner = updated;
+        }
+      }
+
+      const wtPath = currentOwner.workspace.worktreePath;
+      if (
+        wtPath === undefined ||
+        currentOwner.lifecycle === "open" ||
+        !currentOwner.workspace.worktreeRetained ||
+        currentOwner.workspace.keepWorktree ||
+        this.#closingSessionIds.has(currentOwner.sessionId) ||
+        this.#storage.getActiveTurnForSession(currentOwner.sessionId) !==
+          undefined
+      ) {
+        return;
+      }
+
+      const reclaim = await this.#reclaimWorktreeIfUnusedAndSafe({
+        sessionId: currentOwner.sessionId,
+        workspace: currentOwner.workspace,
+        forceKeepWorktree: false,
+      });
+      this.#storage.updateSessionWorkspace(currentOwner.sessionId, {
+        ...(reclaim.headCommit !== undefined
+          ? { headCommit: reclaim.headCommit }
+          : {}),
+        ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
+        worktreeRetained: reclaim.worktreeRetained,
+        ...(reclaim.preservedGitRef !== undefined
+          ? { preservedGitRef: reclaim.preservedGitRef }
+          : {}),
+      });
+    });
+  }
+
   async #validateTargetForDirectory(options: {
     readonly harness: string;
     readonly model: string;
@@ -1082,44 +1381,36 @@ export class DaemonCoordinator {
       };
     }
 
-    const validTarget = await this.#validateTargetForDirectory({
+    const preparedGuard = await this.#acquireInheritedWorktreeAndCheckCapacity({
+      workspace: input.workspace,
+      requestedCwd: input.cwd,
+      effectiveCwd,
       harness: input.harness,
       model: input.model,
       effort: input.effort,
-      cwd: effectiveCwd,
     });
-    if (!validTarget.ok) {
-      return validTarget;
+    if (!preparedGuard.ok) {
+      return preparedGuard;
     }
-
-    const disk = this.#storage.checkDiskCapacity();
-    if (disk.capacityBlocked && disk.availableDiskBytes !== undefined) {
-      return {
-        ok: false,
-        error: {
-          status: 507,
-          body: {
-            code: "CAPACITY_EXCEEDED",
-            message: `Insufficient free disk space (${String(disk.availableDiskBytes)} bytes available).`,
-          },
-        },
-      };
-    }
+    const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
 
     const sessionId = this.#storage.allocateSessionId();
     this.#creatingSessionIds.add(sessionId);
     try {
+      const ownership = this.#worktreesOwnership();
       const prepared = await prepareWorkspace({
         mode: input.workspace,
         requestedCwd: input.cwd,
         sessionId,
         worktreesDir: this.#worktreesDir,
+        ownership,
       });
       if (!prepared.ok) {
         return {
           ok: false,
           error: {
-            status: 422,
+            status:
+              prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ? 409 : 422,
             body: {
               code: prepared.code,
               message: prepared.message,
@@ -1129,49 +1420,82 @@ export class DaemonCoordinator {
       }
 
       if (this.#shuttingDown) {
-        if (prepared.workspace.mode === "worktree") {
-          await reclaimWorktreeIfSafe({
-            sessionId,
-            workspace: prepared.workspace,
-            forceKeepWorktree: false,
-            worktreesDir: this.#worktreesDir,
-          });
+        const cleanup = await this.#reclaimWorktreeOnCreateFailure(
+          sessionId,
+          prepared.workspace,
+        );
+        const shuttingDownErr = this.#shuttingDownError();
+        if (
+          cleanup?.worktreeRetained &&
+          cleanup.retentionDetail !== undefined
+        ) {
+          return {
+            ok: false,
+            error: {
+              ...shuttingDownErr,
+              body: {
+                ...shuttingDownErr.body,
+                message: `${shuttingDownErr.body.message} ${cleanup.retentionDetail}`,
+              },
+            },
+          };
         }
-        return { ok: false, error: this.#shuttingDownError() };
+        return { ok: false, error: shuttingDownErr };
       }
 
       const effortSelection =
         input.effort !== undefined
           ? ("explicit" as const)
           : ("harness_default" as const);
-      const accepted = this.#storage.acceptCreate({
-        sessionId,
-        ...(input.requestId !== undefined
-          ? { requestId: input.requestId }
-          : {}),
-        requestHash,
-        requestedTarget: {
-          harness: input.harness,
-          model: input.model,
-          ...(input.effort !== undefined ? { effort: input.effort } : {}),
-        },
-        effortSelection,
-        workspace: prepared.workspace,
-        archiveMode: archiveConfig.archiveMode,
-        ...(archiveConfig.archiveMode === "hub"
-          ? { archiveHubUrl: archiveConfig.archiveHubUrl }
-          : {}),
-      });
+      const acceptInDb = () =>
+        this.#storage.acceptCreate({
+          sessionId,
+          ...(input.requestId !== undefined
+            ? { requestId: input.requestId }
+            : {}),
+          requestHash,
+          requestedTarget: {
+            harness: input.harness,
+            model: input.model,
+            ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          },
+          effortSelection,
+          workspace: prepared.workspace,
+          ...(inheritedWorktreePath !== undefined
+            ? { inheritedWorktreePath }
+            : {}),
+          archiveMode: archiveConfig.archiveMode,
+          ...(archiveConfig.archiveMode === "hub"
+            ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+            : {}),
+        });
+
+      let accepted: ReturnType<StarStorage["acceptCreate"]>;
+      try {
+        accepted =
+          inheritedWorktreePath !== undefined
+            ? await this.#withWorktreePathLock(
+                inheritedWorktreePath,
+                async () => acceptInDb(),
+              )
+            : acceptInDb();
+      } catch (error) {
+        await this.#reclaimWorktreeOnCreateFailure(
+          sessionId,
+          prepared.workspace,
+        );
+        throw error;
+      }
 
       if (accepted.kind !== "accepted") {
-        if (prepared.workspace.mode === "worktree") {
-          await reclaimWorktreeIfSafe({
-            sessionId,
-            workspace: prepared.workspace,
-            forceKeepWorktree: false,
-            worktreesDir: this.#worktreesDir,
-          });
-        }
+        const cleanup = await this.#reclaimWorktreeOnCreateFailure(
+          sessionId,
+          prepared.workspace,
+        );
+        const retentionNote =
+          cleanup?.worktreeRetained && cleanup.retentionDetail !== undefined
+            ? ` ${cleanup.retentionDetail}`
+            : "";
         if (accepted.kind === "insufficient_disk") {
           return {
             ok: false,
@@ -1179,7 +1503,7 @@ export class DaemonCoordinator {
               status: 507,
               body: {
                 code: "CAPACITY_EXCEEDED",
-                message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
+                message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
               },
             },
           };
@@ -1191,8 +1515,7 @@ export class DaemonCoordinator {
               status: 409,
               body: {
                 code: "IDEMPOTENCY_CONFLICT",
-                message:
-                  "A different request was already accepted with the same requestId.",
+                message: `A different request was already accepted with the same requestId.${retentionNote}`,
                 existingSessionId: accepted.existingSessionId,
                 ...(accepted.existingTurnId !== undefined
                   ? { existingTurnId: accepted.existingTurnId }
@@ -1229,6 +1552,7 @@ export class DaemonCoordinator {
       };
     } finally {
       this.#creatingSessionIds.delete(sessionId);
+      preparedGuard.releaseRef?.();
     }
   }
 
@@ -1586,45 +1910,36 @@ export class DaemonCoordinator {
     }
 
     // Validate execution target strictly for the requested harness without fallback or downgrade.
-
-    const validTarget = await this.#validateTargetForDirectory({
+    const preparedGuard = await this.#acquireInheritedWorktreeAndCheckCapacity({
+      workspace: input.workspace,
+      requestedCwd: input.cwd,
+      effectiveCwd,
       harness: input.harness,
       model: input.model,
       effort: input.effort,
-      cwd: effectiveCwd,
     });
-    if (!validTarget.ok) {
-      return validTarget;
+    if (!preparedGuard.ok) {
+      return preparedGuard;
     }
-
-    const disk = this.#storage.checkDiskCapacity();
-    if (disk.capacityBlocked && disk.availableDiskBytes !== undefined) {
-      return {
-        ok: false,
-        error: {
-          status: 507,
-          body: {
-            code: "CAPACITY_EXCEEDED",
-            message: `Insufficient free disk space (${String(disk.availableDiskBytes)} bytes available).`,
-          },
-        },
-      };
-    }
+    const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
 
     const sessionId = this.#storage.allocateSessionId();
     this.#creatingSessionIds.add(sessionId);
     try {
+      const ownership = this.#worktreesOwnership();
       const prepared = await prepareWorkspace({
         mode: input.workspace,
         requestedCwd: input.cwd,
         sessionId,
         worktreesDir: this.#worktreesDir,
+        ownership,
       });
       if (!prepared.ok) {
         return {
           ok: false,
           error: {
-            status: 422,
+            status:
+              prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ? 409 : 422,
             body: {
               code: prepared.code,
               message: prepared.message,
@@ -1634,53 +1949,86 @@ export class DaemonCoordinator {
       }
 
       if (this.#shuttingDown) {
-        if (prepared.workspace.mode === "worktree") {
-          await reclaimWorktreeIfSafe({
-            sessionId,
-            workspace: prepared.workspace,
-            forceKeepWorktree: false,
-            worktreesDir: this.#worktreesDir,
-          });
+        const cleanup = await this.#reclaimWorktreeOnCreateFailure(
+          sessionId,
+          prepared.workspace,
+        );
+        const shuttingDownErr = this.#shuttingDownError();
+        if (
+          cleanup?.worktreeRetained &&
+          cleanup.retentionDetail !== undefined
+        ) {
+          return {
+            ok: false,
+            error: {
+              ...shuttingDownErr,
+              body: {
+                ...shuttingDownErr.body,
+                message: `${shuttingDownErr.body.message} ${cleanup.retentionDetail}`,
+              },
+            },
+          };
         }
-        return { ok: false, error: this.#shuttingDownError() };
+        return { ok: false, error: shuttingDownErr };
       }
 
-      const accepted = this.#storage.acceptInvoke({
-        sessionId,
-        ...(input.requestId !== undefined
-          ? { requestId: input.requestId }
-          : {}),
-        requestHash,
-        requestedTarget: {
-          harness: input.harness,
-          model: input.model,
-          ...(input.effort !== undefined ? { effort: input.effort } : {}),
-        },
-        effortSelection,
-        workspace: prepared.workspace,
-        prompt: input.prompt,
-        archiveMode: archiveConfig.archiveMode,
-        ...(archiveConfig.archiveMode === "hub"
-          ? { archiveHubUrl: archiveConfig.archiveHubUrl }
-          : {}),
-      });
+      const acceptInDb = () =>
+        this.#storage.acceptInvoke({
+          sessionId,
+          ...(input.requestId !== undefined
+            ? { requestId: input.requestId }
+            : {}),
+          requestHash,
+          requestedTarget: {
+            harness: input.harness,
+            model: input.model,
+            ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          },
+          effortSelection,
+          workspace: prepared.workspace,
+          ...(inheritedWorktreePath !== undefined
+            ? { inheritedWorktreePath }
+            : {}),
+          prompt: input.prompt,
+          archiveMode: archiveConfig.archiveMode,
+          ...(archiveConfig.archiveMode === "hub"
+            ? { archiveHubUrl: archiveConfig.archiveHubUrl }
+            : {}),
+        });
+
+      let accepted: ReturnType<StarStorage["acceptInvoke"]>;
+      try {
+        accepted =
+          inheritedWorktreePath !== undefined
+            ? await this.#withWorktreePathLock(
+                inheritedWorktreePath,
+                async () => acceptInDb(),
+              )
+            : acceptInDb();
+      } catch (error) {
+        await this.#reclaimWorktreeOnCreateFailure(
+          sessionId,
+          prepared.workspace,
+        );
+        throw error;
+      }
 
       this.#phaseTimingsMs.lastInvokeAcceptMs = Number(
         (performance.now() - start).toFixed(2),
       );
       this.#recordTrace("invoke_accept", accepted.kind);
 
-      if (
-        accepted.kind !== "accepted" &&
-        prepared.workspace.mode === "worktree"
-      ) {
-        await reclaimWorktreeIfSafe({
-          sessionId,
-          workspace: prepared.workspace,
-          forceKeepWorktree: false,
-          worktreesDir: this.#worktreesDir,
-        });
-      }
+      const cleanup =
+        accepted.kind !== "accepted"
+          ? await this.#reclaimWorktreeOnCreateFailure(
+              sessionId,
+              prepared.workspace,
+            )
+          : undefined;
+      const retentionNote =
+        cleanup?.worktreeRetained && cleanup.retentionDetail !== undefined
+          ? ` ${cleanup.retentionDetail}`
+          : "";
 
       if (accepted.kind === "insufficient_disk") {
         return {
@@ -1689,7 +2037,7 @@ export class DaemonCoordinator {
             status: 507,
             body: {
               code: "CAPACITY_EXCEEDED",
-              message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).`,
+              message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
             },
           },
         };
@@ -1701,8 +2049,7 @@ export class DaemonCoordinator {
             status: 409,
             body: {
               code: "IDEMPOTENCY_CONFLICT",
-              message:
-                "A different request was already accepted with the same requestId.",
+              message: `A different request was already accepted with the same requestId.${retentionNote}`,
               existingSessionId: accepted.existingSessionId,
               ...(accepted.existingTurnId !== undefined
                 ? { existingTurnId: accepted.existingTurnId }
@@ -1745,6 +2092,7 @@ export class DaemonCoordinator {
       };
     } finally {
       this.#creatingSessionIds.delete(sessionId);
+      preparedGuard.releaseRef?.();
     }
   }
 
@@ -2565,10 +2913,10 @@ export class DaemonCoordinator {
     const live = await inspectWorkspaceLiveState(session.workspace);
     try {
       this.#storage.updateSessionWorkspace(session.sessionId, {
-        ...(live.headCommit !== undefined
+        ...(live.liveGitChecked && live.headCommit !== undefined
           ? { headCommit: live.headCommit }
           : {}),
-        dirty: live.dirty ?? null,
+        ...(live.liveGitChecked ? { dirty: live.dirty ?? null } : {}),
         worktreeRetained: live.worktreeRetained,
       });
     } catch (error) {
@@ -2914,250 +3262,319 @@ export class DaemonCoordinator {
     sessionId: string,
     options?: CloseRequest,
   ): Promise<CloseOutcome> {
-    return this.#withSessionLock(sessionId, async () => {
-      this.#closingSessionIds.add(sessionId);
-      try {
-        const existingSession = this.#storage.getSession(sessionId);
-        if (existingSession === undefined) {
-          return {
-            ok: false,
-            error: {
-              status: 404,
-              body: {
-                code: "SESSION_NOT_FOUND",
-                message: `Session '${sessionId}' not found.`,
-              },
-            },
-          };
-        }
-
-        if (
-          existingSession.lifecycle !== "open" &&
-          !existingSession.workspace.worktreeRetained
-        ) {
-          return {
-            ok: true,
-            body: {
-              session: existingSession,
-              worktreeRetained: false,
-              ...(existingSession.workspace.preservedGitRef !== undefined
-                ? { preservedGitRef: existingSession.workspace.preservedGitRef }
-                : {}),
-            },
-          };
-        }
-
-        const force = options?.force === true;
-        const keepWorktree =
-          options?.keepWorktree === true ||
-          existingSession.workspace.keepWorktree;
-        let terminatedActiveTurn = false;
-        let settleUnknownTurn = false;
-
-        if (existingSession.lifecycle === "open") {
-          const activeTurn = this.#storage.getActiveTurnForSession(sessionId);
-          if (activeTurn !== undefined) {
-            if (!force) {
-              return {
-                ok: false,
-                error: {
-                  status: 409,
-                  body: {
-                    code: "ACTIVE_TURN_RUNNING",
-                    message: `Session '${sessionId}' has active or unconfirmed turn '${activeTurn.turnId}' (${activeTurn.status}); wait for completion or pass --force.`,
-                    existingSessionId: sessionId,
-                    existingTurnId: activeTurn.turnId,
-                  },
+    let inheritedWorktreeToCheck: string | undefined;
+    const outcome = await this.#withSessionLock(
+      sessionId,
+      async (): Promise<CloseOutcome> => {
+        this.#closingSessionIds.add(sessionId);
+        try {
+          const existingSession = this.#storage.getSession(sessionId);
+          if (existingSession === undefined) {
+            return {
+              ok: false,
+              error: {
+                status: 404,
+                body: {
+                  code: "SESSION_NOT_FOUND",
+                  message: `Session '${sessionId}' not found.`,
                 },
-              };
-            }
+              },
+            };
+          }
 
-            if (activeTurn.status === "unknown") {
-              const proc = this.#storage.getTurnWorkerProcess(
-                activeTurn.turnId,
-              );
-              const stopped = await terminateProcessGroupWithConfirmation(
-                proc?.pid,
-                proc?.pgid,
-              );
-              if (!stopped) {
+          if (
+            existingSession.lifecycle !== "open" &&
+            !existingSession.workspace.worktreeRetained
+          ) {
+            if (existingSession.workspace.mode === "inherit") {
+              inheritedWorktreeToCheck =
+                this.#storage.getSessionInheritedWorktreePath(
+                  sessionId,
+                  this.#worktreesDir,
+                );
+            }
+            return {
+              ok: true,
+              body: {
+                session: existingSession,
+                worktreeRetained: false,
+                ...(existingSession.workspace.preservedGitRef !== undefined
+                  ? {
+                      preservedGitRef:
+                        existingSession.workspace.preservedGitRef,
+                    }
+                  : {}),
+              },
+            };
+          }
+
+          const force = options?.force === true;
+          const keepWorktree =
+            options?.keepWorktree === true ||
+            existingSession.workspace.keepWorktree;
+          let terminatedActiveTurn = false;
+          let settleUnknownTurn = false;
+
+          if (existingSession.lifecycle === "open") {
+            const activeTurn = this.#storage.getActiveTurnForSession(sessionId);
+            if (activeTurn !== undefined) {
+              if (!force) {
                 return {
                   ok: false,
                   error: {
                     status: 409,
                     body: {
-                      code: "ACTIVE_TURN_UNCONFIRMED",
-                      message: `Cannot confirm stop of unknown turn '${activeTurn.turnId}' for session '${sessionId}'; refusing aborted state and retaining worktree.`,
+                      code: "ACTIVE_TURN_RUNNING",
+                      message: `Session '${sessionId}' has active or unconfirmed turn '${activeTurn.turnId}' (${activeTurn.status}); wait for completion or pass --force.`,
                       existingSessionId: sessionId,
                       existingTurnId: activeTurn.turnId,
                     },
                   },
                 };
               }
-              settleUnknownTurn = true;
-              terminatedActiveTurn = true;
-            } else {
-              await this.interruptTurn(activeTurn.turnId);
-              const inflight = this.#inflightTurnPromiseByTurnId.get(
-                activeTurn.turnId,
-              );
-              if (inflight !== undefined) {
-                await Promise.race([
-                  inflight,
-                  new Promise((resolve) => setTimeout(resolve, 1000)),
-                ]);
-              }
 
-              let afterGentle = this.#storage.getTurn(activeTurn.turnId);
-              if (
-                afterGentle !== undefined &&
-                !isTerminalTurnStatus(afterGentle.status)
-              ) {
-                const worker = this.#pool.findWorkerForActiveTurn(
-                  activeTurn.turnId,
-                );
+              if (activeTurn.status === "unknown") {
                 const proc = this.#storage.getTurnWorkerProcess(
                   activeTurn.turnId,
                 );
-                if (worker !== undefined) {
-                  await worker.client.terminate();
-                }
-                const pid = worker?.client.pid ?? proc?.pid;
-                const pgid = worker?.client.pgid ?? proc?.pgid;
                 const stopped = await terminateProcessGroupWithConfirmation(
-                  pid,
-                  pgid,
+                  proc?.pid,
+                  proc?.pgid,
                 );
-                const postKillInflight = this.#inflightTurnPromiseByTurnId.get(
-                  activeTurn.turnId,
-                );
-                if (postKillInflight !== undefined) {
-                  await Promise.race([
-                    postKillInflight,
-                    new Promise((resolve) => setTimeout(resolve, 800)),
-                  ]);
-                }
-                afterGentle = this.#storage.getTurn(activeTurn.turnId);
-                if (
-                  (!stopped &&
-                    afterGentle !== undefined &&
-                    !isTerminalTurnStatus(afterGentle.status)) ||
-                  (afterGentle !== undefined &&
-                    !isTerminalTurnStatus(afterGentle.status) &&
-                    !stopped)
-                ) {
+                if (!stopped) {
                   return {
                     ok: false,
                     error: {
                       status: 409,
                       body: {
                         code: "ACTIVE_TURN_UNCONFIRMED",
-                        message: `Failed to confirm termination of active turn '${activeTurn.turnId}' (${afterGentle.status}); retaining session and worktree.`,
+                        message: `Cannot confirm stop of unknown turn '${activeTurn.turnId}' for session '${sessionId}'; refusing aborted state and retaining worktree.`,
                         existingSessionId: sessionId,
                         existingTurnId: activeTurn.turnId,
                       },
                     },
                   };
                 }
+                settleUnknownTurn = true;
+                terminatedActiveTurn = true;
+              } else {
+                await this.interruptTurn(activeTurn.turnId);
+                const inflight = this.#inflightTurnPromiseByTurnId.get(
+                  activeTurn.turnId,
+                );
+                if (inflight !== undefined) {
+                  await Promise.race([
+                    inflight,
+                    new Promise((resolve) => setTimeout(resolve, 1000)),
+                  ]);
+                }
+
+                let afterGentle = this.#storage.getTurn(activeTurn.turnId);
                 if (
                   afterGentle !== undefined &&
-                  !isTerminalTurnStatus(afterGentle.status) &&
-                  stopped
+                  !isTerminalTurnStatus(afterGentle.status)
                 ) {
-                  // Force-settle lingering active row when managed worker group is confirmed dead.
-                  const forcedSettled = this.#storage.settleTurn({
-                    turnId: activeTurn.turnId,
-                    status: "lost",
-                    error: {
-                      code: "interrupted",
-                      message: "Active execution terminated by forced close.",
-                    },
-                    nativeContextRecoverable: false,
-                  });
-                  if (forcedSettled.milestone !== undefined) {
-                    this.#emitMilestone(forcedSettled.milestone);
+                  const worker = this.#pool.findWorkerForActiveTurn(
+                    activeTurn.turnId,
+                  );
+                  const proc = this.#storage.getTurnWorkerProcess(
+                    activeTurn.turnId,
+                  );
+                  if (worker !== undefined) {
+                    await worker.client.terminate();
                   }
-                  this.#notifyTurnWaiters(activeTurn.turnId);
+                  const pid = worker?.client.pid ?? proc?.pid;
+                  const pgid = worker?.client.pgid ?? proc?.pgid;
+                  const stopped = await terminateProcessGroupWithConfirmation(
+                    pid,
+                    pgid,
+                  );
+                  const postKillInflight =
+                    this.#inflightTurnPromiseByTurnId.get(activeTurn.turnId);
+                  if (postKillInflight !== undefined) {
+                    await Promise.race([
+                      postKillInflight,
+                      new Promise((resolve) => setTimeout(resolve, 800)),
+                    ]);
+                  }
                   afterGentle = this.#storage.getTurn(activeTurn.turnId);
+                  if (
+                    (!stopped &&
+                      afterGentle !== undefined &&
+                      !isTerminalTurnStatus(afterGentle.status)) ||
+                    (afterGentle !== undefined &&
+                      !isTerminalTurnStatus(afterGentle.status) &&
+                      !stopped)
+                  ) {
+                    return {
+                      ok: false,
+                      error: {
+                        status: 409,
+                        body: {
+                          code: "ACTIVE_TURN_UNCONFIRMED",
+                          message: `Failed to confirm termination of active turn '${activeTurn.turnId}' (${afterGentle.status}); retaining session and worktree.`,
+                          existingSessionId: sessionId,
+                          existingTurnId: activeTurn.turnId,
+                        },
+                      },
+                    };
+                  }
+                  if (
+                    afterGentle !== undefined &&
+                    !isTerminalTurnStatus(afterGentle.status) &&
+                    stopped
+                  ) {
+                    // Force-settle lingering active row when managed worker group is confirmed dead.
+                    const forcedSettled = this.#storage.settleTurn({
+                      turnId: activeTurn.turnId,
+                      status: "lost",
+                      error: {
+                        code: "interrupted",
+                        message: "Active execution terminated by forced close.",
+                      },
+                      nativeContextRecoverable: false,
+                    });
+                    if (forcedSettled.milestone !== undefined) {
+                      this.#emitMilestone(forcedSettled.milestone);
+                    }
+                    this.#notifyTurnWaiters(activeTurn.turnId);
+                    afterGentle = this.#storage.getTurn(activeTurn.turnId);
+                  }
                 }
-              }
 
-              terminatedActiveTurn = afterGentle?.status !== "completed";
+                terminatedActiveTurn = afterGentle?.status !== "completed";
+              }
             }
           }
-        }
 
-        await this.#releaseSessionResources(existingSession);
+          await this.#releaseSessionResources(existingSession);
 
-        const reclaim = await reclaimWorktreeIfSafe({
-          sessionId,
-          workspace: existingSession.workspace,
-          forceKeepWorktree: keepWorktree,
-          worktreesDir: this.#worktreesDir,
-        });
+          const reclaim = await this.#reclaimWorktreeIfUnusedAndSafe({
+            sessionId,
+            workspace: existingSession.workspace,
+            forceKeepWorktree: keepWorktree,
+            excludeSessionId: sessionId,
+          });
 
-        const targetLifecycle: "closed" | "aborted" =
-          existingSession.lifecycle !== "open"
-            ? existingSession.lifecycle
-            : terminatedActiveTurn
-              ? "aborted"
-              : "closed";
+          const targetLifecycle: "closed" | "aborted" =
+            existingSession.lifecycle !== "open"
+              ? existingSession.lifecycle
+              : terminatedActiveTurn
+                ? "aborted"
+                : "closed";
 
-        const finalized = this.#storage.finalizeCloseSession({
-          sessionId,
-          lifecycle: targetLifecycle,
-          ...(reclaim.headCommit !== undefined
-            ? { headCommit: reclaim.headCommit }
-            : {}),
-          ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
-          keepWorktree,
-          worktreeRetained: reclaim.worktreeRetained,
-          ...(reclaim.preservedGitRef !== undefined
-            ? { preservedGitRef: reclaim.preservedGitRef }
-            : {}),
-          settleUnknownTurn,
-        });
-        if (finalized.kind === "not_found") {
-          return {
-            ok: false,
-            error: {
-              status: 404,
-              body: {
-                code: "SESSION_NOT_FOUND",
-                message: `Session '${sessionId}' not found.`,
+          const finalized = this.#storage.finalizeCloseSession({
+            sessionId,
+            lifecycle: targetLifecycle,
+            ...(reclaim.headCommit !== undefined
+              ? { headCommit: reclaim.headCommit }
+              : {}),
+            ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
+            keepWorktree,
+            worktreeRetained: reclaim.worktreeRetained,
+            ...(reclaim.preservedGitRef !== undefined
+              ? { preservedGitRef: reclaim.preservedGitRef }
+              : {}),
+            settleUnknownTurn,
+          });
+          if (finalized.kind === "not_found") {
+            return {
+              ok: false,
+              error: {
+                status: 404,
+                body: {
+                  code: "SESSION_NOT_FOUND",
+                  message: `Session '${sessionId}' not found.`,
+                },
               },
+            };
+          }
+
+          if (finalized.session.workspace.mode === "inherit") {
+            inheritedWorktreeToCheck =
+              this.#storage.getSessionInheritedWorktreePath(
+                sessionId,
+                this.#worktreesDir,
+              );
+          }
+
+          for (const tm of finalized.turnMilestones ?? []) {
+            this.#emitMilestone(tm);
+          }
+          for (const tid of finalized.settledUnknownTurnIds ?? []) {
+            this.#notifyTurnWaiters(tid);
+          }
+          if (finalized.milestone !== undefined) {
+            this.#emitMilestone(finalized.milestone);
+          }
+          return {
+            ok: true,
+            body: {
+              session: finalized.session,
+              worktreeRetained: finalized.session.workspace.worktreeRetained,
+              ...(finalized.session.workspace.worktreeRetained &&
+              finalized.session.workspace.worktreePath !== undefined
+                ? { worktreePath: finalized.session.workspace.worktreePath }
+                : {}),
+              ...(finalized.session.workspace.worktreeRetained &&
+              reclaim.retentionReason !== undefined
+                ? { worktreeRetainedReason: reclaim.retentionReason }
+                : {}),
+              ...(finalized.session.workspace.worktreeRetained &&
+              reclaim.retentionDetail !== undefined
+                ? { worktreeRetainedDetail: reclaim.retentionDetail }
+                : {}),
+              ...(finalized.session.workspace.preservedGitRef !== undefined
+                ? {
+                    preservedGitRef:
+                      finalized.session.workspace.preservedGitRef,
+                  }
+                : {}),
             },
           };
+        } finally {
+          this.#closingSessionIds.delete(sessionId);
         }
+      },
+    );
 
-        for (const tm of finalized.turnMilestones ?? []) {
-          this.#emitMilestone(tm);
-        }
-        for (const tid of finalized.settledUnknownTurnIds ?? []) {
-          this.#notifyTurnWaiters(tid);
-        }
-        if (finalized.milestone !== undefined) {
-          this.#emitMilestone(finalized.milestone);
-        }
-        return {
-          ok: true,
-          body: {
-            session: finalized.session,
-            worktreeRetained: finalized.session.workspace.worktreeRetained,
-            ...(finalized.session.workspace.preservedGitRef !== undefined
-              ? {
-                  preservedGitRef: finalized.session.workspace.preservedGitRef,
-                }
-              : {}),
-          },
-        };
-      } finally {
-        this.#closingSessionIds.delete(sessionId);
-      }
-    });
+    if (outcome.ok && inheritedWorktreeToCheck !== undefined) {
+      await this.#reconcileInheritedOwnerWorktreeAfterUserClose(
+        inheritedWorktreeToCheck,
+        { propagateKeepWorktree: options?.keepWorktree === true },
+      );
+    }
+
+    return outcome;
   }
 
   async runGc(input?: GcRequest): Promise<GcResponse> {
+    const outcome = await this.runGcOutcome(input);
+    if (!outcome.ok) {
+      throw new Error(outcome.error.body.message);
+    }
+    return outcome.body;
+  }
+
+  async runGcOutcome(input?: GcRequest): Promise<GcOutcome> {
+    const ownership = this.#worktreesOwnership();
+    const owned = ensureWorktreesDirOwnership({
+      worktreesDir: this.#worktreesDir,
+      ownership,
+    });
+    if (!owned.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          body: {
+            code: owned.code,
+            message: owned.message,
+          },
+        },
+      };
+    }
+
     const maxIdleMs =
       input?.idleWorkerMaxAgeMs ?? this.#defaultIdleWorkerMaxAgeMs;
     let evictedWorkerCount = 0;
@@ -3175,6 +3592,13 @@ export class DaemonCoordinator {
 
     const removedWorktreePaths: string[] = [];
     const retainedWorktreePaths: string[] = [];
+    const retainedByPath = new Map<string, RetainedWorktreeEntry>();
+    const recordRetained = (entry: RetainedWorktreeEntry) => {
+      retainedWorktreePaths.push(entry.path);
+      if (!retainedByPath.has(entry.path)) {
+        retainedByPath.set(entry.path, entry);
+      }
+    };
     const preservedGitRefs: string[] = [];
 
     const retainedSessions = this.#storage.listSessionsWithRetainedWorktrees();
@@ -3193,7 +3617,12 @@ export class DaemonCoordinator {
           session.lifecycle === "open" ||
           this.#storage.getActiveTurnForSession(session.sessionId) !== undefined
         ) {
-          retainedWorktreePaths.push(wtPath);
+          recordRetained({
+            path: wtPath,
+            reason: "active_session",
+            detail: `Retained worktree at '${wtPath}': owner session '${session.sessionId}' is still open or has an active/unconfirmed turn.`,
+            sessionId: session.sessionId,
+          });
           return;
         }
 
@@ -3202,23 +3631,27 @@ export class DaemonCoordinator {
           !session.workspace.worktreeRetained
         ) {
           if (session.workspace.worktreeRetained) {
-            retainedWorktreePaths.push(wtPath);
+            recordRetained({
+              path: wtPath,
+              reason: "explicit_keep",
+              detail: `Retained worktree at '${wtPath}': keepWorktree is enabled.`,
+              sessionId: session.sessionId,
+            });
           }
           return;
         }
 
         await this.#releaseSessionResources(session);
-        const reclaim = await reclaimWorktreeIfSafe({
+        const reclaim = await this.#reclaimWorktreeIfUnusedAndSafe({
           sessionId: session.sessionId,
           workspace: session.workspace,
           forceKeepWorktree: false,
-          worktreesDir: this.#worktreesDir,
         });
         this.#storage.updateSessionWorkspace(session.sessionId, {
           ...(reclaim.headCommit !== undefined
             ? { headCommit: reclaim.headCommit }
             : {}),
-          dirty: reclaim.dirty ?? null,
+          ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
           worktreeRetained: reclaim.worktreeRetained,
           ...(reclaim.preservedGitRef !== undefined
             ? { preservedGitRef: reclaim.preservedGitRef }
@@ -3227,7 +3660,13 @@ export class DaemonCoordinator {
         if (reclaim.removed) {
           removedWorktreePaths.push(wtPath);
         } else if (reclaim.worktreeRetained) {
-          retainedWorktreePaths.push(wtPath);
+          recordRetained({
+            path: wtPath,
+            reason: reclaim.retentionReason ?? "git_inspection_failed",
+            detail:
+              reclaim.retentionDetail ?? `Retained worktree at '${wtPath}'.`,
+            sessionId: session.sessionId,
+          });
         }
         if (reclaim.preservedGitRef !== undefined) {
           preservedGitRefs.push(reclaim.preservedGitRef);
@@ -3237,23 +3676,46 @@ export class DaemonCoordinator {
 
     const orphanSweep = await reclaimOrphanWorktrees({
       worktreesDir: this.#worktreesDir,
-      isTrackedSession: (sessionId) =>
+      ownership,
+      withWorktreePathLock: (candidatePath, fn) =>
+        this.#withWorktreePathLock(candidatePath, fn),
+      isTrackedSession: (sessionId, candidatePath) =>
         this.#creatingSessionIds.has(sessionId) ||
         this.#closingSessionIds.has(sessionId) ||
-        this.#storage.getSession(sessionId) !== undefined,
+        this.#storage.getSession(sessionId) !== undefined ||
+        this.#getInFlightWorktreeRefCount(candidatePath) > 0 ||
+        this.#storage.listActiveWorktreeUsers({
+          worktreePath: candidatePath,
+          worktreesDir: this.#worktreesDir,
+        }).length > 0,
     });
     removedWorktreePaths.push(...orphanSweep.removedPaths);
-    retainedWorktreePaths.push(...orphanSweep.retainedPaths);
+    for (const entry of orphanSweep.retainedWorktrees) {
+      recordRetained(entry);
+    }
+    for (const p of orphanSweep.retainedPaths) {
+      if (!retainedByPath.has(p)) {
+        recordRetained({
+          path: p,
+          reason: "git_inspection_failed",
+          detail: `Retained worktree at '${p}'.`,
+        });
+      }
+    }
     preservedGitRefs.push(...orphanSweep.preservedGitRefs);
 
     return {
-      nodeId: this.#storage.nodeId,
-      observedAt: new Date().toISOString(),
-      evictedWorkerCount,
-      evictedWorkerPids: [...new Set(evictedWorkerPids)],
-      removedWorktreePaths: [...new Set(removedWorktreePaths)],
-      retainedWorktreePaths: [...new Set(retainedWorktreePaths)],
-      preservedGitRefs: [...new Set(preservedGitRefs)],
+      ok: true,
+      body: {
+        nodeId: this.#storage.nodeId,
+        observedAt: new Date().toISOString(),
+        evictedWorkerCount,
+        evictedWorkerPids: [...new Set(evictedWorkerPids)],
+        removedWorktreePaths: [...new Set(removedWorktreePaths)],
+        retainedWorktreePaths: [...new Set(retainedWorktreePaths)],
+        retainedWorktrees: [...retainedByPath.values()],
+        preservedGitRefs: [...new Set(preservedGitRefs)],
+      },
     };
   }
 
