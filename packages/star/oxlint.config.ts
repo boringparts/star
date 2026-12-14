@@ -39,6 +39,38 @@ export default defineConfig({
       },
     },
     {
+      files: ["src/client/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            paths: [
+              {
+                name: "node:sqlite",
+                message: "Client SDK layer must not import node:sqlite.",
+              },
+            ],
+            patterns: [
+              {
+                group: [
+                  "**/cli/**",
+                  "**/cli.ts",
+                  "**/main.ts",
+                  "**/daemon/**",
+                  "**/storage/**",
+                  "**/worktree/**",
+                  "**/adapters/**",
+                  "**/sync/**",
+                ],
+                message:
+                  "Client SDK layer must communicate with daemon solely via src/rpc/* and src/shared/*.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
       files: ["src/rpc/**/*.ts"],
       rules: {
         "no-restricted-imports": [
@@ -53,6 +85,8 @@ export default defineConfig({
             patterns: [
               {
                 group: [
+                  "**/cli/**",
+                  "**/client/**",
                   "**/storage/**",
                   "**/worktree/**",
                   "**/adapters/**",
@@ -82,8 +116,15 @@ export default defineConfig({
           {
             patterns: [
               {
-                group: ["**/cli/**", "**/rpc/**", "**/cli.ts", "**/main.ts"],
-                message: "Daemon layer must not depend on CLI or RPC layers.",
+                group: [
+                  "**/cli/**",
+                  "**/client/**",
+                  "**/rpc/**",
+                  "**/cli.ts",
+                  "**/main.ts",
+                ],
+                message:
+                  "Daemon layer must not depend on CLI, client SDK, or RPC layers.",
               },
             ],
           },
@@ -100,10 +141,13 @@ export default defineConfig({
               {
                 group: [
                   "**/cli/**",
+                  "**/client/**",
                   "**/rpc/**",
                   "**/daemon/**",
                   "**/adapters/**",
                   "**/sync/**",
+                  "**/cli.ts",
+                  "**/main.ts",
                 ],
                 message:
                   "Storage and worktree modules must remain leaf infrastructure layers.",
@@ -130,14 +174,17 @@ export default defineConfig({
               {
                 group: [
                   "**/cli/**",
+                  "**/client/**",
                   "**/rpc/**",
                   "**/daemon/**",
                   "**/storage/**",
                   "**/worktree/**",
                   "**/sync/**",
+                  "**/cli.ts",
+                  "**/main.ts",
                 ],
                 message:
-                  "Adapters must not depend on daemon, CLI, storage, or worktree modules.",
+                  "Adapters must not depend on daemon, CLI, client, storage, or worktree modules.",
               },
             ],
           },
@@ -154,6 +201,7 @@ export default defineConfig({
               {
                 group: [
                   "**/cli/**",
+                  "**/client/**",
                   "**/rpc/**",
                   "**/daemon/**",
                   "**/adapters/**",
@@ -162,7 +210,40 @@ export default defineConfig({
                   "**/main.ts",
                 ],
                 message:
-                  "Sync layer must stay decoupled from CLI, RPC, daemon, adapters, and worktree modules.",
+                  "Sync layer must stay decoupled from CLI, client, RPC, daemon, adapters, and worktree modules.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ["src/shared/**/*.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            paths: [
+              {
+                name: "node:sqlite",
+                message: "Shared leaf modules must not import node:sqlite.",
+              },
+            ],
+            patterns: [
+              {
+                group: [
+                  "**/cli/**",
+                  "**/client/**",
+                  "**/rpc/**",
+                  "**/daemon/**",
+                  "**/storage/**",
+                  "**/worktree/**",
+                  "**/adapters/**",
+                  "**/sync/**",
+                  "**/cli.ts",
+                  "**/main.ts",
+                ],
+                message: "Shared leaf modules must not depend on upper layers.",
               },
             ],
           },

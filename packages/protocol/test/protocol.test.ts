@@ -47,14 +47,18 @@ import {
   rawCatalogSchema,
   sendTurnRequestSchema,
   sendTurnResponseSchema,
+  sessionIdSchema,
   transcriptRecordSchema,
+  turnIdSchema,
   turnSchema,
+  urlSafeIdSchema,
   usageLedgerEntrySchema,
   type AgentSessionLifecycle,
   type AgentSessionSummaryStatus,
   type TurnStatus,
 } from "@star/protocol";
 import { protocolBuildManifest } from "@star/protocol/manifest";
+import { z } from "zod";
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -1108,6 +1112,43 @@ void describe("@star/protocol domain contracts", () => {
       .map((name) => name.replace(/\.ts$/u, ""))
       .sort();
     assert.deepEqual([...protocolBuildManifest.modules].sort(), actualModules);
+  });
+
+  void it("rejects '.' and '..' in urlSafeIdSchema without lookahead while preserving valid dotted IDs and JSON Schema export", () => {
+    for (const validId of [
+      "ses_1",
+      "trn_1",
+      "a.b-c_1",
+      ".a",
+      "._1",
+      "..a",
+      "...",
+      "a..b",
+      "a.",
+    ]) {
+      assert.equal(
+        urlSafeIdSchema.safeParse(validId).success,
+        true,
+        `Expected valid ID '${validId}' to pass urlSafeIdSchema`,
+      );
+    }
+
+    for (const invalidId of ["", ".", "..", "a/b", "../x", "a b"]) {
+      assert.equal(
+        urlSafeIdSchema.safeParse(invalidId).success,
+        false,
+        `Expected invalid ID '${invalidId}' to fail urlSafeIdSchema`,
+      );
+      assert.equal(sessionIdSchema.safeParse(invalidId).success, false);
+      assert.equal(turnIdSchema.safeParse(invalidId).success, false);
+    }
+
+    const exported = z.toJSONSchema(urlSafeIdSchema, {
+      target: "draft-2020-12",
+    }) as { readonly type?: unknown; readonly pattern?: unknown };
+    assert.equal(exported.type, "string");
+    assert.equal(typeof exported.pattern, "string");
+    assert.equal(String(exported.pattern).includes("(?!"), false);
   });
 
   void it("merges catalog and diagnostics harness health across single-source, offset-normalized equal instants, newer instants, duplicates, and deterministic sorting", () => {

@@ -1,0 +1,131 @@
+import type {
+  AgentSession,
+  AgentSessionLifecycle,
+  AgentSessionSummaryStatus,
+  ArchiveMode,
+  EffortSelection,
+  ExecutionTarget,
+  KnownHarness,
+  ObservedTarget,
+  SessionArchiveSyncStatus,
+  SessionListResponse,
+  SessionStatusResponse,
+  TargetDivergence,
+  Turn,
+  TurnError,
+  TurnErrorCode,
+  TurnStatus,
+  TurnStatusResponse,
+  Workspace,
+  WorkspaceDirtyState,
+  WorkspaceMode,
+} from "@star/protocol";
+
+export type {
+  AgentSession,
+  AgentSessionLifecycle,
+  AgentSessionSummaryStatus,
+  ArchiveMode,
+  EffortSelection,
+  ExecutionTarget,
+  KnownHarness,
+  ObservedTarget,
+  SessionArchiveSyncStatus,
+  SessionListResponse,
+  SessionStatusResponse,
+  TargetDivergence,
+  Turn,
+  TurnError,
+  TurnErrorCode,
+  TurnStatus,
+  TurnStatusResponse,
+  Workspace,
+  WorkspaceDirtyState,
+  WorkspaceMode,
+};
+
+/** Identifier of an agent session (`ses_*`). */
+export type SessionId = string;
+/** Identifier of a dispatched turn (`trn_*`). */
+export type TurnId = string;
+/** Derived session summary status (`created`, `idle`, `closed`, `aborted`, etc.). */
+export type SessionStatus = AgentSessionSummaryStatus;
+/** Target harness identifier. */
+export type HarnessId = KnownHarness | (string & {});
+
+/** Configuration options for creating a local `StarClient`. */
+export type StarClientOptions = {
+  /** Override environment variables (defaults to reading `process.env`). */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Explicit state directory override (takes precedence over `env.STAR_STATE_DIR`). */
+  readonly stateDir?: string;
+  /** Explicit worktrees root override (takes precedence over `env.STAR_WORKTREES_DIR`). */
+  readonly worktreesDir?: string;
+  /** Explicit local IPC endpoint override (takes precedence over `env.STAR_SOCKET_PATH`). */
+  readonly socketPath?: string;
+  /** Default caller working directory for repository filtering (defaults to `process.cwd()`). */
+  readonly cwd?: string;
+};
+
+/** Per-call options shared across `StarClient` operations. */
+export type RequestCallOptions = {
+  readonly signal?: AbortSignal;
+};
+
+/** Filter and pagination inputs for listing local agent sessions. */
+export type ListSessionsInput = {
+  readonly cwd?: string;
+  readonly allRepos?: boolean;
+  readonly includeClosed?: boolean;
+  readonly status?: SessionStatus;
+  readonly harness?: HarnessId;
+  readonly limit?: number;
+  readonly cursor?: string;
+};
+
+/** Paginated list of local agent session summaries. */
+export type ListSessionsResponse = SessionListResponse;
+
+/** Input for querying a session's current summary and latest turn status. */
+export type GetSessionStatusInput = {
+  readonly sessionId: SessionId;
+};
+
+/** Input for querying a specific turn's status and historical result. */
+export type GetTurnStatusInput = {
+  readonly turnId: TurnId;
+};
+
+/** Input for looking up status by either a session ID or turn ID. */
+export type GetStatusInput = {
+  readonly id: string;
+};
+
+/** Discriminated union returned by `StarClient.getStatus`. */
+export type StatusResult = SessionStatusResponse | TurnStatusResponse;
+
+/**
+ * Typed Node.js client for interacting with the local `star` node daemon
+ * over IPC without spawning a shell or bypassing daemon rules.
+ */
+export interface StarClient {
+  listSessions(
+    input?: ListSessionsInput,
+    options?: RequestCallOptions,
+  ): Promise<ListSessionsResponse>;
+
+  getSessionStatus(
+    input: GetSessionStatusInput,
+    options?: RequestCallOptions,
+  ): Promise<SessionStatusResponse>;
+
+  getTurnStatus(
+    input: GetTurnStatusInput,
+    options?: RequestCallOptions,
+  ): Promise<TurnStatusResponse>;
+
+  getStatus(
+    input: GetStatusInput,
+    options?: RequestCallOptions,
+  ): Promise<StatusResult>;
+}

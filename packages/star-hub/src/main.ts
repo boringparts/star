@@ -10,6 +10,10 @@ import {
   type WriteCliOutput,
 } from "@boringparts/cli-contract";
 import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
+import {
+  formatManagedSubagentCliFailure,
+  isManagedSubagentEnv,
+} from "@star/protocol";
 
 import type { CliCommandIdentity } from "./cli-command-identity.ts";
 import {
@@ -911,6 +915,15 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
  */
 export async function runCli(runtime: CliRuntime): Promise<number> {
   try {
+    if (isManagedSubagentEnv(runtime.env)) {
+      await runtime.write(
+        formatManagedSubagentCliFailure({
+          command: "star-hub",
+          argv: runtime.argv,
+        }),
+      );
+      return 1;
+    }
     const contract = createStarHubCliContract(runtime.identity);
     const normalizedArgs = normalizeCliArgv(runtime.argv.slice(2));
     const invocation = parseCliInvocation(contract, normalizedArgs);
