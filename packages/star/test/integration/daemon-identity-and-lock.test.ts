@@ -17,16 +17,16 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  createStarClient,
+  isStarClientError,
+  StarClientError,
+} from "@boringparts/star/client";
+import {
   daemonHealthResponseSchema,
   daemonOwnerRecordSchema,
   daemonStatusResultSchema,
   LOCAL_IPC_PROTOCOL_VERSION,
 } from "@star/protocol";
-import {
-  createStarClient,
-  isStarClientError,
-  StarClientError,
-} from "@star/star/client";
 
 import { ensureDaemonClient } from "../../src/rpc/ensure-daemon.ts";
 import { sanitizeHostnameForNodeId } from "../../src/shared/node-config.ts";

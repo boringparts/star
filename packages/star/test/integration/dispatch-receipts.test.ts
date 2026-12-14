@@ -16,8 +16,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { createStarClient, isStarClientError } from "@star/star";
-import { createStarClient as createStarClientFromSubpath } from "@star/star/client";
+import { createStarClient, isStarClientError } from "@boringparts/star";
+import { createStarClient as createStarClientFromSubpath } from "@boringparts/star/client";
 
 import { buildCallerArchiveIntent } from "../../src/shared/env.ts";
 import {

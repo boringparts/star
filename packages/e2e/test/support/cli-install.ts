@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -15,7 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 export type PackedCliArtifact = {
-  readonly packageName: "@star/star" | "@star/star-hub";
+  readonly packageName: "@boringparts/star" | "@star/star-hub";
   readonly filename: string;
   readonly tarballPath: string;
   readonly version: string;
@@ -115,11 +116,41 @@ function assertNoWorkspaceOrInternalDeps(
     }
   }
 
+  if (packageName === "@boringparts/star") {
+    assert.equal(
+      manifest.private,
+      undefined,
+      `${packageName} packed manifest must not declare private: true`,
+    );
+    assert.equal(
+      manifest.license,
+      "MIT",
+      `${packageName} packed manifest must declare MIT license`,
+    );
+    const packedExports: unknown = manifest.exports;
+    assert.ok(
+      isRecord(packedExports),
+      `Expected exports object in ${packageName} manifest`,
+    );
+    for (const exportSubpath of [".", "./client"] as const) {
+      const target: unknown = packedExports[exportSubpath];
+      assert.ok(
+        isRecord(target),
+        `Expected ${packageName} exports["${exportSubpath}"] object`,
+      );
+      assert.equal(
+        target.source,
+        undefined,
+        `${packageName} exports["${exportSubpath}"] must not expose dev-only "source" condition`,
+      );
+    }
+  }
+
   return rawVersion;
 }
 
 async function packAndVerifyCliTarball(
-  packageName: "@star/star" | "@star/star-hub",
+  packageName: "@boringparts/star" | "@star/star-hub",
   packRootDir: string,
 ): Promise<PackedCliArtifact> {
   const slug = packageName.replace("@", "").replaceAll("/", "-");
@@ -266,14 +297,36 @@ async function installTarballStandalone(
     `Expected ${binName} binary (${resolvedBin}) inside isolated consumer dir ${resolvedConsumer}`,
   );
 
-  const topLevelStarEntries = await readdir(
-    path.join(installDir, "node_modules", "@star"),
-  );
-  assert.deepStrictEqual(
-    topLevelStarEntries,
-    [artifact.packageName.split("/")[1]],
-    `Expected only ${artifact.packageName} under node_modules/@star, got: ${topLevelStarEntries.join(", ")}`,
-  );
+  if (artifact.packageName.startsWith("@boringparts/")) {
+    const shortName = artifact.packageName.split("/")[1]!;
+    assert.equal(
+      existsSync(path.join(installDir, "node_modules", "@star")),
+      false,
+      `Standalone install of ${artifact.packageName} must not install any @star/* private packages`,
+    );
+    const topLevelBoringPartsEntries = (
+      await readdir(path.join(installDir, "node_modules", "@boringparts"))
+    ).toSorted();
+    assert.ok(
+      topLevelBoringPartsEntries.includes(shortName),
+      `Expected ${artifact.packageName} under node_modules/@boringparts, got: ${topLevelBoringPartsEntries.join(", ")}`,
+    );
+    for (const entry of topLevelBoringPartsEntries) {
+      assert.ok(
+        entry === shortName || entry === "cli-contract",
+        `Unexpected package @boringparts/${entry} under node_modules/@boringparts for ${artifact.packageName}`,
+      );
+    }
+  } else {
+    const topLevelStarEntries = await readdir(
+      path.join(installDir, "node_modules", "@star"),
+    );
+    assert.deepStrictEqual(
+      topLevelStarEntries,
+      [artifact.packageName.split("/")[1]],
+      `Expected only ${artifact.packageName} under node_modules/@star, got: ${topLevelStarEntries.join(", ")}`,
+    );
+  }
 
   return {
     artifact,
@@ -283,7 +336,7 @@ async function installTarballStandalone(
 }
 
 /**
- * Packs `@star/star` and `@star/star-hub` as standalone release tarballs,
+ * Packs `@boringparts/star` and `@star/star-hub` as standalone release tarballs,
  * verifies zero workspace links or internal `@star/*` dependencies, and
  * installs each package into an isolated empty directory outside the repo.
  */
@@ -297,7 +350,7 @@ export async function installCliPackages(
 
   try {
     const [starArtifact, starHubArtifact] = await Promise.all([
-      packAndVerifyCliTarball("@star/star", packDir),
+      packAndVerifyCliTarball("@boringparts/star", packDir),
       packAndVerifyCliTarball("@star/star-hub", packDir),
     ]);
     const [star, starHub] = await Promise.all([

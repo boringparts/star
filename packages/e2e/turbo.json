@@ -34,7 +34,7 @@
       "dependsOn": [
         "@star/api#build",
         "@star/protocol#build",
-        "@star/star#build",
+        "@boringparts/star#build",
         "@star/star-hub#build"
       ],
       "outputs": [],
@@ -52,7 +52,7 @@
       "dependsOn": [
         "@star/api#build",
         "@star/protocol#build",
-        "@star/star#build",
+        "@boringparts/star#build",
         "@star/star-hub#build"
       ],
       "outputs": [],

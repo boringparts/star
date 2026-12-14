@@ -1,7 +1,12 @@
 {
-  "name": "@star/star",
+  "name": "@boringparts/star",
   "version": "0.0.0",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/boringparts/star.git",
+    "directory": "packages/star"
+  },
   "bin": {
     "star": "./dist/cli.js"
   },
@@ -21,6 +26,19 @@
       "types": "./dist/client/index.d.ts",
       "default": "./dist/client/index.js"
     }
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/client/index.d.ts",
+        "default": "./dist/client/index.js"
+      },
+      "./client": {
+        "types": "./dist/client/index.d.ts",
+        "default": "./dist/client/index.js"
+      }
+    },
+    "access": "public"
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json --pretty false",

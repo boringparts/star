@@ -5,7 +5,7 @@ const restrictApiRuntimeImport = {
   group: ["@star/api", "@star/api/*"],
   allowTypeImports: true,
   message:
-    "@star/star must have zero runtime dependency on @star/api; use `import type` only.",
+    "@boringparts/star must have zero runtime dependency on @star/api; use `import type` only.",
 };
 
 export default defineConfig({

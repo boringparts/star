@@ -12,13 +12,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
 import {
   createStarClient,
   isStarClientError,
   StarClientError,
-} from "@star/star";
-import { createStarClient as createStarClientFromSubpath } from "@star/star/client";
+} from "@boringparts/star";
+import { createStarClient as createStarClientFromSubpath } from "@boringparts/star/client";
+import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
 import { z } from "zod";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
@@ -67,7 +67,7 @@ function parseStructuredFailure(stderr: string): {
   };
 }
 
-void describe("@star/star/client SDK session queries and CLI parity", () => {
+void describe("@boringparts/star/client SDK session queries and CLI parity", () => {
   void it(
     "blocks STAR_MANAGED callers synchronously at SDK construction and on every method call without side effects",
     { timeout: 30_000 },

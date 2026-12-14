@@ -1,5 +1,5 @@
 /**
- * Structured error categories exposed by `@star/star/client` so callers can
+ * Structured error categories exposed by `@boringparts/star/client` so callers can
  * distinguish missing resources, usage errors, state/node/config conflicts,
  * managed-caller blocks, malformed responses, cancellations, and transport faults.
  */
@@ -25,7 +25,7 @@ export type StarClientErrorInit = {
 };
 
 /**
- * Typed client error thrown by all `@star/star/client` operations.
+ * Typed client error thrown by all `@boringparts/star/client` operations.
  */
 export class StarClientError extends Error {
   override readonly name = "StarClientError";

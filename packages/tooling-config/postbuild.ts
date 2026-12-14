@@ -11,6 +11,8 @@ import path from "node:path";
 
 const protocolImportPattern =
   /(from\s+|import\s*\(\s*|import\s+)(["'])@star\/protocol(?:\/([^"']+))?\2/gu;
+const relativeTsImportPattern =
+  /(from\s+|import\s*\(\s*|import\s+)(["'])(\.\.?\/[^"']+?)\.ts\2/gu;
 
 export type ProtocolVendorOptions = {
   readonly pkgDir: string;
@@ -21,6 +23,14 @@ export type ProtocolVendorOptions = {
   readonly executableBins?: readonly string[];
 };
 
+function rewriteRelativeDtsImports(source: string): string {
+  return source.replace(
+    relativeTsImportPattern,
+    (match, prefix: string, quote: string, target: string) =>
+      target.endsWith(".d") ? match : `${prefix}${quote}${target}.js${quote}`,
+  );
+}
+
 function rewriteDistImports(
   dir: string,
   vendorRoot: string,
@@ -29,45 +39,60 @@ function rewriteDistImports(
 ): void {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
-    if (fullPath === vendorRoot) {
-      continue;
-    }
     if (entry.isDirectory()) {
       rewriteDistImports(fullPath, vendorRoot, entryModule, subpaths);
       continue;
     }
-    if (!entry.name.endsWith(".js") && !entry.name.endsWith(".d.ts")) {
+    const isJs = entry.name.endsWith(".js");
+    const isDts = entry.name.endsWith(".d.ts");
+    if (!isJs && !isDts) {
       continue;
     }
     const source = readFileSync(fullPath, "utf8");
-    if (!source.includes("@star/protocol")) {
-      continue;
-    }
-    const rewritten = source.replace(
-      protocolImportPattern,
-      (_match, prefix: string, quote: string, subpath: string | undefined) => {
-        let targetRel = entryModule;
-        if (subpath !== undefined) {
-          const mapped = subpaths[subpath];
-          if (mapped === undefined) {
-            throw new Error(
-              `Undeclared @star/protocol subpath '@star/protocol/${subpath}' referenced from ${fullPath}`,
-            );
+    const inVendorDir =
+      fullPath === vendorRoot ||
+      fullPath.startsWith(`${vendorRoot}${path.sep}`);
+    let rewritten = source;
+
+    if (!inVendorDir && rewritten.includes("@star/protocol")) {
+      rewritten = rewritten.replace(
+        protocolImportPattern,
+        (
+          _match,
+          prefix: string,
+          quote: string,
+          subpath: string | undefined,
+        ) => {
+          let targetRel = entryModule;
+          if (subpath !== undefined) {
+            const mapped = subpaths[subpath];
+            if (mapped === undefined) {
+              throw new Error(
+                `Undeclared @star/protocol subpath '@star/protocol/${subpath}' referenced from ${fullPath}`,
+              );
+            }
+            targetRel = mapped;
           }
-          targetRel = mapped;
-        }
-        const targetFile = path.join(vendorRoot, targetRel);
-        let rel = path
-          .relative(path.dirname(fullPath), targetFile)
-          .split(path.sep)
-          .join("/");
-        if (!rel.startsWith(".")) {
-          rel = `./${rel}`;
-        }
-        return `${prefix}${quote}${rel}${quote}`;
-      },
-    );
-    writeFileSync(fullPath, rewritten, "utf8");
+          const targetFile = path.join(vendorRoot, targetRel);
+          let rel = path
+            .relative(path.dirname(fullPath), targetFile)
+            .split(path.sep)
+            .join("/");
+          if (!rel.startsWith(".")) {
+            rel = `./${rel}`;
+          }
+          return `${prefix}${quote}${rel}${quote}`;
+        },
+      );
+    }
+
+    if (isDts) {
+      rewritten = rewriteRelativeDtsImports(rewritten);
+    }
+
+    if (rewritten !== source) {
+      writeFileSync(fullPath, rewritten, "utf8");
+    }
   }
 }
 
