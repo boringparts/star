@@ -703,7 +703,8 @@ async function fetchRichDaemonStatus(options: {
       });
     });
 
-    if (res.status === 404) {
+    const statusCode: number = res.status;
+    if (statusCode === 404) {
       // Lightweight test stubs that only serve /healthz return HTTP 404 here.
       return buildFallbackDaemonStatus({
         health: options.health,
@@ -715,31 +716,31 @@ async function fetchRichDaemonStatus(options: {
       });
     }
 
-    if (res.status >= 500) {
+    if (statusCode >= 500) {
       const recommendedAction =
         "Check whether the running daemon is healthy or inspect daemon diagnostics before retrying.";
       throw new DaemonRpcError({
         category: "transport_failed",
         code: "DAEMON_UNRESPONSIVE",
-        message: `Daemon at '${options.paths.ipcEndpoint}' returned HTTP ${String(res.status)} from /v1/daemon/status. ${recommendedAction}`,
+        message: `Daemon at '${options.paths.ipcEndpoint}' returned HTTP ${String(statusCode)} from /v1/daemon/status. ${recommendedAction}`,
         details: {
           status: "unresponsive",
           ipcEndpoint: options.paths.ipcEndpoint,
-          httpStatus: res.status,
+          httpStatus: statusCode,
           recommendedAction,
         },
         retryable: true,
       });
     }
 
-    if (res.status !== 200) {
+    if (statusCode !== 200) {
       throw new DaemonRpcError({
         category: "invalid_response",
         code: "INVALID_RESPONSE_SCHEMA",
-        message: `Daemon at '${options.paths.ipcEndpoint}' returned unexpected HTTP ${String(res.status)} from /v1/daemon/status.`,
+        message: `Daemon at '${options.paths.ipcEndpoint}' returned unexpected HTTP ${String(statusCode)} from /v1/daemon/status.`,
         details: {
           ipcEndpoint: options.paths.ipcEndpoint,
-          httpStatus: res.status,
+          httpStatus: statusCode,
         },
         retryable: false,
       });
