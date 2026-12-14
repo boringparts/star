@@ -3370,4 +3370,475 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
       });
     },
   );
+
+  void it(
+    "protects concurrent probe borrows and draining OpenCode lease during force-close of in-flight unknown turns, and permits gentle cancel on shared server",
+    { timeout: 30_000 },
+    async () => {
+      await withPackageTempDir("oc-unk-close-cross-", async (tmpDir) => {
+        const binDir = path.join(tmpDir, "bin");
+        const stateDir = path.join(tmpDir, "state");
+        const worktreesDir = path.join(tmpDir, "worktrees");
+        const repoDir = path.join(tmpDir, "repo");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(stateDir, { recursive: true });
+        mkdirSync(worktreesDir, { recursive: true });
+        mkdirSync(repoDir, { recursive: true });
+
+        execFileSync("git", ["init", "-q"], { cwd: repoDir });
+        execFileSync("git", ["config", "user.email", "t@star.local"], {
+          cwd: repoDir,
+        });
+        execFileSync("git", ["config", "user.name", "Star Test"], {
+          cwd: repoDir,
+        });
+        writeFileSync(
+          path.join(repoDir, "README.md"),
+          "# oc cross 06 07\n",
+          "utf8",
+        );
+        execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+        execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+        const pluginGateEnablePath = path.join(tmpDir, "plugin-gate.enable");
+        const pluginPausedPath = path.join(tmpDir, "plugin-paused.flag");
+        const pluginReleasePath = path.join(tmpDir, "plugin-release.flag");
+        const terminateStartedPath = path.join(tmpDir, "oc-term-started.flag");
+        const dropSseGatePath = path.join(tmpDir, "oc-drop-sse.flag");
+        const allowReconnectPath = path.join(tmpDir, "oc-allow-reconn.flag");
+        const sseReconnectedPath = path.join(tmpDir, "oc-sse-reconn.flag");
+        const gateBPath = path.join(tmpDir, "oc-gate-b.flag");
+
+        writeMockOpenCodeBinary(
+          binDir,
+          `${mockOpenCodeServerPreamble}
+const pluginGateEnablePath = ${JSON.stringify(pluginGateEnablePath)};
+const pluginPausedPath = ${JSON.stringify(pluginPausedPath)};
+const pluginReleasePath = ${JSON.stringify(pluginReleasePath)};
+const terminateStartedPath = ${JSON.stringify(terminateStartedPath)};
+const dropSseGatePath = ${JSON.stringify(dropSseGatePath)};
+const allowReconnectPath = ${JSON.stringify(allowReconnectPath)};
+const sseReconnectedPath = ${JSON.stringify(sseReconnectedPath)};
+const gateBPath = ${JSON.stringify(gateBPath)};
+
+let sesSeq = 0;
+let sseConn = 0;
+const sessions = new Map();
+let ignoreStdinEnd = false;
+
+process.on("SIGTERM", () => {
+  if (ignoreStdinEnd) {
+    fs.writeFileSync(terminateStartedPath, String(process.pid), "utf8");
+    return;
+  }
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+});
+
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) {
+    res.statusCode = 401;
+    return res.end();
+  }
+  const u = new URL(req.url, "http://127.0.0.1");
+  if (u.pathname === "/api/info") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+  }
+  if (u.pathname === "/api/event") {
+    if (fs.existsSync(dropSseGatePath) && !fs.existsSync(allowReconnectPath)) {
+      res.statusCode = 503;
+      return res.end("SSE reconnecting paused");
+    }
+    sseConn += 1;
+    res.statusCode = 200;
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "e_conn_" + sseConn, type: "server.connected", data: { stream: "s" + sseConn } }) + "\\n\\n");
+    if (fs.existsSync(allowReconnectPath)) {
+      fs.writeFileSync(sseReconnectedPath, String(sseConn), "utf8");
+    }
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") {
+    res.setHeader("content-type", "application/json");
+    if (fs.existsSync(pluginGateEnablePath) && !fs.existsSync(pluginReleasePath)) {
+      fs.writeFileSync(pluginPausedPath, "1", "utf8");
+      const iv = setInterval(() => {
+        if (fs.existsSync(pluginReleasePath)) {
+          clearInterval(iv);
+          res.end(JSON.stringify({ data: [{ id: "b", state: { status: "active" } }] }));
+        }
+      }, 15);
+      iv.unref();
+      return;
+    }
+    return res.end(JSON.stringify({ data: [{ id: "b", state: { status: "active" } }] }));
+  }
+  if (u.pathname === "/api/provider") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [{ id: "star-one", activation: "enabled" }] }));
+  }
+  if (u.pathname === "/api/model") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({
+      data: [{ id: "same/id", modelID: "same/id", providerID: "star-one", name: "S1", type: "chat", enabled: true, status: "active", variants: [], cost: [] }],
+    }));
+  }
+  if (u.pathname === "/api/experimental/usage/limits") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: null }));
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    const body = await readJson(req);
+    const sid = "ses_occ_" + String(++sesSeq);
+    sessions.set(sid, { id: sid, dir: body.location?.directory || "/", model: body.model, outcome: null, messages: [] });
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: { id: sid, model: body.model, location: { directory: body.location?.directory } } }));
+  }
+  const sesGetMatch = /^\\/api\\/session\\/([^/]+)$/.exec(u.pathname);
+  if (req.method === "GET" && sesGetMatch) {
+    const s = sessions.get(decodeURIComponent(sesGetMatch[1]));
+    if (!s) { res.statusCode = 404; return res.end(JSON.stringify({ error: "not found" })); }
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: { id: s.id, model: s.model, outcome: s.outcome } }));
+  }
+  const msgGetMatch = /^\\/api\\/session\\/([^/]+)\\/message$/.exec(u.pathname);
+  if (req.method === "GET" && msgGetMatch) {
+    const s = sessions.get(decodeURIComponent(msgGetMatch[1]));
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: s ? s.messages : [] }));
+  }
+  if (req.method === "GET" && u.pathname === "/api/experimental/job") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [] }));
+  }
+  const inbGetMatch = /^\\/api\\/session\\/([^/]+)\\/inbox$/.exec(u.pathname);
+  if (req.method === "GET" && inbGetMatch) {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [] }));
+  }
+  const intPostMatch = /^\\/api\\/session\\/([^/]+)\\/interrupt$/.exec(u.pathname);
+  if (req.method === "POST" && intPostMatch) {
+    const sid = decodeURIComponent(intPostMatch[1]);
+    const s = sessions.get(sid);
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { interrupted: true } }));
+    if (s && s.promptText === "sse-drop-cancelable") {
+      s.outcome = "interrupted";
+      setTimeout(() => {
+        emitSse({ id: "e_int_" + sid, type: "session.execution.interrupted", data: { sessionID: sid } });
+      }, 25);
+    }
+    return;
+  }
+  const promptMatch = /^\\/api\\/session\\/([^/]+)\\/prompt$/.exec(u.pathname);
+  if (req.method === "POST" && promptMatch) {
+    const sid = decodeURIComponent(promptMatch[1]);
+    const s = sessions.get(sid);
+    const body = await readJson(req);
+    s.promptText = body.text;
+    s.outcome = "running";
+    if (body.text === "hang-and-catch-sigterm") {
+      ignoreStdinEnd = true;
+      return;
+    }
+    if (body.text === "fast-complete-after-drain") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_fast", sessionID: sid } }));
+      emitSse({ id: "e_fast_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_fast_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_fast" } });
+      setTimeout(() => {
+        s.outcome = "succeeded";
+        emitSse({ id: "e_fast_txt", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: "m_fast", ordinal: 0, text: "OC-fresh-completed" } });
+        emitSse({ id: "e_fast_done", type: "session.execution.succeeded", data: { sessionID: sid } });
+      }, 30);
+      return;
+    }
+    if (body.text === "sse-drop-cancelable") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_drop_a", sessionID: sid } }));
+      emitSse({ id: "e_drop_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_drop_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_drop_a" } });
+      setTimeout(() => {
+        fs.writeFileSync(dropSseGatePath, "1", "utf8");
+        for (const clientRes of sseClients) {
+          clientRes.destroy(new Error("transient sse drop"));
+        }
+      }, 30);
+      return;
+    }
+    if (body.text === "gated-running-b") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_gate_b", sessionID: sid } }));
+      emitSse({ id: "e_gb_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_gb_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_gate_b" } });
+      const iv = setInterval(() => {
+        if (fs.existsSync(gateBPath)) {
+          clearInterval(iv);
+          s.outcome = "succeeded";
+          emitSse({ id: "e_gb_txt", type: "session.text.ended", data: { sessionID: sid, assistantMessageID: "m_gb", ordinal: 0, text: "OC-B-completed" } });
+          emitSse({ id: "e_gb_done", type: "session.execution.succeeded", data: { sessionID: sid } });
+        }
+      }, 20);
+      iv.unref();
+      return;
+    }
+  }
+  res.statusCode = 404;
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + server.address().port }) + "\\n");
+});
+process.stdin.resume();
+process.stdin.on("end", () => {
+  if (ignoreStdinEnd) {
+    fs.writeFileSync(terminateStartedPath, String(process.pid), "utf8");
+    return;
+  }
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+});
+`,
+        );
+
+        const env = sanitizeIsolatedBaseEnv(process.env, {
+          HOME: tmpDir,
+          STAR_STATE_DIR: stateDir,
+          STAR_WORKTREES_DIR: worktreesDir,
+          PATH: buildIsolatedPathWithoutHarnesses(
+            `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+            new Set(["agy", "codex", "mcode"]),
+            tmpDir,
+          ),
+        });
+        const storage = new StarStorage({
+          dbPath: path.join(stateDir, "star.sqlite"),
+          stateDir,
+          nodeId: "node-oc-unk-close",
+        });
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv: env,
+          dbInitMs: 1,
+          dispatchAckTimeoutMs: 140,
+          sseDisconnectGraceMs: 140,
+        });
+
+        try {
+          // Counter-example A1 + A2:
+          // A1: In-flight unknown turn on resident OpenCode lease + concurrent probe (`getModels refresh`) holding borrow.
+          const invA = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "hang-and-catch-sigterm",
+          });
+          assert.equal(invA.ok, true);
+          if (!invA.ok) return;
+          const sesA = invA.body.session.sessionId;
+          const turnA = invA.body.turn.turnId;
+
+          const waitAUnk = await coordinator.waitForTurns({
+            targets: [turnA],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitAUnk.ok, true);
+          if (!waitAUnk.ok) return;
+          assert.equal(waitAUnk.body.unknownTurnIds?.[0], turnA);
+          const pidA = (
+            await coordinator.getDiagnostics()
+          ).workerPool.managedProcesses.find(
+            (p) => p.harness === "opencode",
+          )?.pid;
+          assert.ok(pidA !== undefined && isPidAlive(pidA));
+
+          // Gate /api/plugin and launch concurrent probe (`getModels refresh`) holding `lease.activeBorrows > 1`.
+          writeFileSync(pluginGateEnablePath, "1", "utf8");
+          const modelsPromise = coordinator.getModels({
+            cwd: repoDir,
+            refresh: true,
+          });
+          const pauseDl = Date.now() + 5000;
+          while (Date.now() < pauseDl && !existsSync(pluginPausedPath)) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          assert.equal(existsSync(pluginPausedPath), true);
+
+          const refusedClose = await coordinator.closeSession(sesA, {
+            force: true,
+          });
+          assert.equal(
+            refusedClose.ok,
+            false,
+            `Counter-example A1 failed: force-close must refuse while concurrent probe borrows resident lease, got ${JSON.stringify(refusedClose)}`,
+          );
+          if (!refusedClose.ok) {
+            assert.equal(
+              refusedClose.error.body.code,
+              "SHARED_WORKER_FORCE_CLOSE_REFUSED",
+            );
+          }
+          assert.equal(isPidAlive(pidA), true);
+
+          writeFileSync(pluginReleasePath, "go\n", "utf8");
+          const catalog = await modelsPromise;
+          const ocProbe = catalog.harnesses.find(
+            (h) => h.harness === "opencode",
+          );
+          assert.equal(
+            ocProbe?.status,
+            "ready",
+            `Concurrent probe must finish ready without SIGKILL interruption: ${JSON.stringify(ocProbe)}`,
+          );
+
+          // A2: Now probe borrow released; `forceStopTurnWorker` must set `lease.draining = true` & clear resident lease BEFORE terminate() closes stdin / SIGKILLs.
+          const closeAPromise = coordinator.closeSession(sesA, { force: true });
+          const termDl = Date.now() + 5000;
+          while (Date.now() < termDl && !existsSync(terminateStartedPath)) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          assert.equal(existsSync(terminateStartedPath), true);
+
+          const invB = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "fast-complete-after-drain",
+          });
+          assert.equal(invB.ok, true);
+          if (!invB.ok) return;
+          const sesB = invB.body.session.sessionId;
+          const turnB = invB.body.turn.turnId;
+
+          const [closeADone, waitBDone] = await Promise.all([
+            closeAPromise,
+            coordinator.waitForTurns({
+              targets: [turnB],
+              mode: "all",
+              timeoutMs: 8000,
+            }),
+          ]);
+          assert.equal(closeADone.ok, true);
+          if (!closeADone.ok) return;
+          assert.equal(closeADone.body.session.lifecycle, "aborted");
+          assert.equal(
+            (await coordinator.getTurnDetailLive(turnA))?.turn.status,
+            "lost",
+          );
+          assert.equal(isPidAlive(pidA), false);
+
+          assert.equal(waitBDone.ok, true);
+          if (!waitBDone.ok) return;
+          assert.equal(waitBDone.body.turns[0]?.status, "completed");
+          assert.equal(
+            waitBDone.body.turns[0]?.resultText,
+            "OC-fresh-completed",
+          );
+          const pidB = storage.getTurnOwnership(turnB)?.workerPid;
+          assert.ok(pidB !== undefined && pidB !== pidA);
+          await coordinator.closeSession(sesB);
+
+          // Counter-example B (OpenCode): Shared server hosts unknown turn C (from SSE grace) + running turn D;
+          // `closeSession(C, { force: true })` uses gentle `/interrupt` cleanly without returning 409 or harming D.
+          const invC = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "sse-drop-cancelable",
+          });
+          assert.equal(invC.ok, true);
+          if (!invC.ok) return;
+          const sesC = invC.body.session.sessionId;
+          const turnC = invC.body.turn.turnId;
+
+          const waitCUnk = await coordinator.waitForTurns({
+            targets: [turnC],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitCUnk.ok, true);
+          if (!waitCUnk.ok) return;
+          assert.equal(waitCUnk.body.unknownTurnIds?.[0], turnC);
+
+          writeFileSync(allowReconnectPath, "1", "utf8");
+          const reconnDl = Date.now() + 5000;
+          while (Date.now() < reconnDl && !existsSync(sseReconnectedPath)) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          assert.equal(existsSync(sseReconnectedPath), true);
+          const invD = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "gated-running-b",
+          });
+          assert.equal(invD.ok, true);
+          if (!invD.ok) return;
+          const sesD = invD.body.session.sessionId;
+          const turnD = invD.body.turn.turnId;
+
+          let pidSharedOc: number | undefined;
+          const shareOcDl = Date.now() + 5000;
+          while (Date.now() < shareOcDl) {
+            const detailD = await coordinator.getTurnDetailLive(turnD);
+            const ownershipC = storage.getTurnOwnership(turnC);
+            const ownershipD = storage.getTurnOwnership(turnD);
+            const diagOc = (
+              await coordinator.getDiagnostics()
+            ).workerPool.managedProcesses.find(
+              (p) => p.harness === "opencode" && p.activeSessions === 2,
+            );
+            if (
+              ownershipC?.workerPid !== undefined &&
+              ownershipC.workerPid === ownershipD?.workerPid &&
+              diagOc?.pid === ownershipC.workerPid &&
+              detailD?.turn.status === "running"
+            ) {
+              pidSharedOc = ownershipC.workerPid;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          assert.ok(pidSharedOc !== undefined && isPidAlive(pidSharedOc));
+
+          const closeC = await coordinator.closeSession(sesC, { force: true });
+          assert.equal(
+            closeC.ok,
+            true,
+            `OpenCode Counter-example B failed: gentle /interrupt must close shared unknown session C cleanly, got ${JSON.stringify(closeC)}`,
+          );
+          if (!closeC.ok) return;
+          assert.equal(closeC.body.session.lifecycle, "aborted");
+          assert.equal(
+            (await coordinator.getTurnDetailLive(turnC))?.turn.status,
+            "interrupted",
+          );
+          assert.equal(isPidAlive(pidSharedOc), true);
+
+          writeFileSync(gateBPath, "go\n", "utf8");
+          const waitDDone = await coordinator.waitForTurns({
+            targets: [turnD],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitDDone.ok, true);
+          if (!waitDDone.ok) return;
+          assert.equal(waitDDone.body.turns[0]?.status, "completed");
+          assert.equal(waitDDone.body.turns[0]?.resultText, "OC-B-completed");
+          await coordinator.closeSession(sesD);
+        } finally {
+          await coordinator.shutdown();
+        }
+      });
+    },
+  );
 });

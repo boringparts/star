@@ -5034,7 +5034,14 @@ export class DaemonCoordinator {
                 };
               }
 
-              if (activeTurn.status === "unknown") {
+              // Only orphan unknown turns without a live in-flight execution in this
+              // daemon bypass adapter gentle cancel & pool draining; live in-flight
+              // unknown turns follow the active branch so interruptTurn and
+              // forceStopTurnWorker atomically drain and check active borrows.
+              if (
+                activeTurn.status === "unknown" &&
+                !this.#inflightTurnPromiseByTurnId.has(activeTurn.turnId)
+              ) {
                 const ownership = this.#storage.getTurnOwnership(
                   activeTurn.turnId,
                 );
