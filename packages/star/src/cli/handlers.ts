@@ -4,7 +4,6 @@ import {
   milestoneEventSchema,
   milestonesListResponseSchema,
   transcriptAttachmentRefSchema,
-  validationErrorBodySchema,
   type AgentSession,
   type ArchiveMode,
   type DaemonDiagnostics,

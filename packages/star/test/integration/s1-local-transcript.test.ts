@@ -1381,8 +1381,7 @@ rl.on("line", (line) => {
           assert.ok(gapEntryCli.stdout.includes("Content: (none)"));
 
           const largeIdx = fullTxData.items.find(
-            (i: { readonly nativeItemId?: string }) =>
-              i.nativeItemId === "msg_large_2",
+            (i) => i.nativeItemId === "msg_large_2",
           );
           assert.ok(largeIdx !== undefined);
           const largeEntryCli = await runSourceCliCommand({
@@ -1407,8 +1406,7 @@ rl.on("line", (line) => {
 
           // 5. Inline binary attachment delivery via CLI & SDK (both bytes & outputPath) vs external reference.
           const inlineAttIdx = fullTxData.items.find(
-            (i: { readonly attachment?: { readonly delivery: string } }) =>
-              i.attachment?.delivery === "inline_bytes",
+            (i) => i.attachment?.delivery === "inline_bytes",
           );
           assert.ok(inlineAttIdx?.attachment !== undefined);
           const inlineAttId = inlineAttIdx.attachment.attachmentId;
@@ -1447,15 +1445,15 @@ rl.on("line", (line) => {
           );
 
           const extAttIdx = fullTxData.items.find(
-            (i: { readonly attachment?: { readonly delivery: string } }) =>
-              i.attachment?.delivery === "external_reference",
+            (i) => i.attachment?.delivery === "external_reference",
           );
-          assert.ok(extAttIdx?.attachment !== undefined);
+          const extAttachment = extAttIdx?.attachment;
+          assert.ok(extAttachment !== undefined);
           const extOutPath = path.join(envCtx.rootDir, `ext-${phaseLabel}.bin`);
           const cliExtRes = await runSourceCliCommand({
             args: [
               "attachment",
-              extAttIdx.attachment.attachmentId,
+              extAttachment.attachmentId,
               "--out",
               extOutPath,
             ],
@@ -1473,7 +1471,7 @@ rl.on("line", (line) => {
           const cliExtText = await runSourceCliCommand({
             args: [
               "attachment",
-              extAttIdx.attachment.attachmentId,
+              extAttachment.attachmentId,
               "--out",
               extOutPath,
               "--output",
@@ -1489,7 +1487,7 @@ rl.on("line", (line) => {
           await assert.rejects(
             () =>
               sdk.getAttachment({
-                attachmentId: extAttIdx.attachment.attachmentId,
+                attachmentId: extAttachment.attachmentId,
                 outputPath: extOutPath,
               }),
             (err: unknown) =>
@@ -1514,24 +1512,31 @@ rl.on("line", (line) => {
             await sdk.getSessionLedger({ sessionId: acpSid }),
           );
           assert.equal(ledgerData.items.length, 2);
-          assert.equal(ledgerData.items[0].turnId, acpT1);
-          assert.equal(ledgerData.items[0].cost, undefined);
-          assert.equal(ledgerData.items[0].tokens?.totalTokens, undefined);
-          assert.equal(ledgerData.items[1].turnId, acpT2);
-          assert.equal(ledgerData.items[1].cost, undefined);
+          const ledger0 = ledgerData.items[0];
+          const ledger1 = ledgerData.items[1];
+          assert.ok(ledger0 !== undefined && ledger1 !== undefined);
+          assert.equal(ledger0.turnId, acpT1);
+          assert.equal(ledger0.cost, undefined);
+          assert.equal(ledger0.tokens?.totalTokens, undefined);
+          assert.equal(ledger1.turnId, acpT2);
+          assert.equal(ledger1.cost, undefined);
           assert.equal(
-            ledgerData.items[1].nativeUsage?.promptUsage?.cost?.rawAmount,
+            (
+              ledger1.nativeUsage as
+                | {
+                    readonly promptUsage?: {
+                      readonly cost?: { readonly rawAmount?: number };
+                    };
+                  }
+                | undefined
+            )?.promptUsage?.cost?.rawAmount,
             0.0125,
           );
-          assert.equal(
-            ledgerData.items[1].tokens?.reasoningOutputTokens,
-            undefined,
-          );
-          assert.ok(ledgerData.items[0].quotaSnapshotId !== undefined);
+          assert.equal(ledger1.tokens?.reasoningOutputTokens, undefined);
+          assert.ok(ledger0.quotaSnapshotId !== undefined);
           assert.ok(
             ledgerData.quotaSnapshots.some(
-              (q: { readonly snapshotId: string }) =>
-                q.snapshotId === ledgerData.items[0].quotaSnapshotId,
+              (q) => q.snapshotId === ledger0.quotaSnapshotId,
             ),
           );
 
