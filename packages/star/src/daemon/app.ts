@@ -121,6 +121,18 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       zValidator("param", sessionIdParamSchema),
       zValidator("json", sendTurnRequestSchema),
       async (c) => {
+        const managedHeader = c.req.header("x-star-managed-caller");
+        if (managedHeader === "1" || managedHeader === "true") {
+          return c.json(
+            {
+              code: "MANAGED_RECURSION_FORBIDDEN",
+              message:
+                "Nested turn dispatch from a star-managed session is not allowed.",
+            },
+            403,
+          );
+        }
+
         const { sessionId } = c.req.valid("param");
         const body = c.req.valid("json");
         const outcome = await coordinator.sendTurn(sessionId, body);

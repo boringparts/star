@@ -2,25 +2,39 @@ import path from "node:path";
 
 import {
   agentSessionSummaryStatusSchema,
+  createSessionResponseSchema,
   daemonErrorBodySchema,
+  effortSchema,
+  harnessSchema,
+  invokeResponseSchema,
   isManagedSubagentEnv,
+  modelSchema,
+  requestIdSchema,
+  sendTurnResponseSchema,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
   turnStatusResponseSchema,
   urlSafeIdSchema,
   validationErrorBodySchema,
+  workspaceModeSchema,
 } from "@star/protocol";
 import type { z } from "zod";
 
 import { ensureDaemonClient } from "../rpc/ensure-daemon.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
+  CreateSessionInput,
+  CreateSessionResult,
   GetSessionStatusInput,
   GetStatusInput,
   GetTurnStatusInput,
+  InvokeInput,
+  InvokeResult,
   ListSessionsInput,
   ListSessionsResponse,
   RequestCallOptions,
+  SendTurnInput,
+  SendTurnResult,
   SessionStatusResponse,
   StarClient,
   StarClientOptions,
@@ -77,10 +91,92 @@ function validateUrlSafeIdentifier(id: string, label: string): void {
   }
 }
 
-function resolveListSessionsCwd(
+function validateOptionalRequestId(
+  requestId: string | undefined,
+): string | undefined {
+  if (requestId === undefined) {
+    return undefined;
+  }
+  const parsed = requestIdSchema.safeParse(requestId);
+  if (!parsed.success) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Invalid requestId: ${parsed.error.issues[0]?.message ?? "must be a non-empty string up to 256 characters."}`,
+      retryable: false,
+    });
+  }
+  return parsed.data;
+}
+
+function validateNonEmptyPrompt(prompt: string): string {
+  if (typeof prompt !== "string" || prompt.length === 0) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Option 'prompt' must be a non-empty string.",
+      retryable: false,
+    });
+  }
+  return prompt;
+}
+
+function validateDispatchTargetInput(input: {
+  readonly harness: string;
+  readonly model: string;
+  readonly effort?: string | undefined;
+  readonly workspace: string;
+}): void {
+  if (!harnessSchema.safeParse(input.harness).success) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Option 'harness' must be a non-empty string.",
+      retryable: false,
+    });
+  }
+  if (!modelSchema.safeParse(input.model).success) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Option 'model' must be a non-empty string.",
+      retryable: false,
+    });
+  }
+  if (
+    input.effort !== undefined &&
+    !effortSchema.safeParse(input.effort).success
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Option 'effort' must be a non-empty string when provided.",
+      retryable: false,
+    });
+  }
+  if (!workspaceModeSchema.safeParse(input.workspace).success) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Invalid workspace mode '${input.workspace}'; expected 'worktree' or 'inherit'.`,
+      retryable: false,
+    });
+  }
+}
+
+function resolveCallerCwd(
   baseCwdOption: string | undefined,
   inputCwd: string | undefined,
+  missingCwdHint: string,
 ): string {
+  if (inputCwd !== undefined && inputCwd.trim().length === 0) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_CWD",
+      message: "Working directory must not be empty.",
+      retryable: false,
+    });
+  }
   if (inputCwd !== undefined && path.isAbsolute(inputCwd)) {
     return path.resolve(inputCwd);
   }
@@ -97,8 +193,7 @@ function resolveListSessionsCwd(
       throw new StarClientError({
         category: "invalid_argument",
         code: "INVALID_CWD",
-        message:
-          "Current working directory no longer exists; provide an explicit 'cwd' or set 'allRepos: true'.",
+        message: missingCwdHint,
         cause: error,
         retryable: false,
       });
@@ -156,10 +251,23 @@ async function readHttpError(response: Response): Promise<StarClientError> {
     }
     if (
       response.status === 400 ||
-      (response.status === 422 && code === "INVALID_CWD")
+      (response.status === 422 &&
+        (code === "INVALID_CWD" ||
+          code === "NOT_A_GIT_REPOSITORY" ||
+          code === "NO_BASE_COMMIT"))
     ) {
       return new StarClientError({
         category: "invalid_argument",
+        code,
+        status: response.status,
+        message,
+        retryable: false,
+        ...(details !== undefined ? { details } : {}),
+      });
+    }
+    if (response.status === 422 && code === "INVALID_HUB_URL") {
+      return new StarClientError({
+        category: "config_conflict",
         code,
         status: response.status,
         message,
@@ -236,8 +344,9 @@ async function parseJsonContractResponse<T>(
   response: Response,
   schema: z.ZodType<T>,
   signal?: AbortSignal,
+  allowedStatuses: readonly number[] = [200],
 ): Promise<T> {
-  if (response.status !== 200) {
+  if (!allowedStatuses.includes(response.status)) {
     throw await readHttpError(response);
   }
 
@@ -367,6 +476,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     signal: AbortSignal | undefined,
     fn: (daemon: Awaited<ReturnType<typeof connect>>) => Promise<Response>,
     schema: z.ZodType<T>,
+    allowedStatuses: readonly number[] = [200],
   ): Promise<T> => {
     const daemon = await connect(signal);
     let response: Response;
@@ -387,7 +497,12 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         retryable: true,
       });
     }
-    return await parseJsonContractResponse(response, schema, signal);
+    return await parseJsonContractResponse(
+      response,
+      schema,
+      signal,
+      allowedStatuses,
+    );
   };
 
   const getSessionStatus = async (
@@ -500,7 +615,11 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       const allRepos = input?.allRepos === true;
       const includeClosed = input?.includeClosed === true;
       const resolvedCwd = !allRepos
-        ? resolveListSessionsCwd(options?.cwd, input?.cwd)
+        ? resolveCallerCwd(
+            options?.cwd,
+            input?.cwd,
+            "Current working directory no longer exists; provide an explicit 'cwd' or set 'allRepos: true'.",
+          )
         : undefined;
 
       return await withRpcTransport(
@@ -572,6 +691,141 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         }
         throw error;
       }
+    },
+
+    async createSession(
+      input: CreateSessionInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<CreateSessionResult> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      validateDispatchTargetInput(input);
+      const requestId = validateOptionalRequestId(input.requestId);
+      const resolvedCwd = resolveCallerCwd(
+        options?.cwd,
+        input.cwd,
+        "Current working directory no longer exists; provide an explicit 'cwd'.",
+      );
+
+      const data = await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.sessions.$post(
+            {
+              json: {
+                harness: input.harness,
+                model: input.model,
+                ...(input.effort !== undefined ? { effort: input.effort } : {}),
+                workspace: input.workspace,
+                cwd: resolvedCwd,
+                ...(requestId !== undefined ? { requestId } : {}),
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        createSessionResponseSchema,
+        [200, 201],
+      );
+      return {
+        session: data.session,
+        reused: data.reused ?? data.idempotentReplay,
+      };
+    },
+
+    async sendTurn(
+      input: SendTurnInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<SendTurnResult> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      const rawExtra = input as Readonly<Record<string, unknown>>;
+      if (
+        rawExtra.harness !== undefined ||
+        rawExtra.model !== undefined ||
+        rawExtra.effort !== undefined ||
+        rawExtra.workspace !== undefined
+      ) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "TARGET_OVERRIDE_FORBIDDEN",
+          message:
+            "Cannot override harness, model, effort, or workspace on an existing session.",
+          retryable: false,
+        });
+      }
+      validateUrlSafeIdentifier(input.sessionId, "Session ID");
+      const prompt = validateNonEmptyPrompt(input.prompt);
+      const requestId = validateOptionalRequestId(input.requestId);
+
+      const data = await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.sessions[":sessionId"].turns.$post(
+            {
+              param: { sessionId: input.sessionId },
+              json: {
+                prompt,
+                ...(requestId !== undefined ? { requestId } : {}),
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        sendTurnResponseSchema,
+        [200, 201],
+      );
+      return {
+        session: data.session,
+        turn: data.turn,
+        reused: data.reused ?? data.idempotentReplay,
+      };
+    },
+
+    async invoke(
+      input: InvokeInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<InvokeResult> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      validateDispatchTargetInput(input);
+      const prompt = validateNonEmptyPrompt(input.prompt);
+      const requestId = validateOptionalRequestId(input.requestId);
+      const resolvedCwd = resolveCallerCwd(
+        options?.cwd,
+        input.cwd,
+        "Current working directory no longer exists; provide an explicit 'cwd'.",
+      );
+
+      const data = await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.sessions.invoke.$post(
+            {
+              json: {
+                harness: input.harness,
+                model: input.model,
+                ...(input.effort !== undefined ? { effort: input.effort } : {}),
+                workspace: input.workspace,
+                cwd: resolvedCwd,
+                prompt,
+                ...(requestId !== undefined ? { requestId } : {}),
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        invokeResponseSchema,
+        [200, 201],
+      );
+      return {
+        session: data.session,
+        turn: data.turn,
+        reused: data.reused ?? data.idempotentReplay,
+      };
     },
   };
 }

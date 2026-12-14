@@ -3,7 +3,6 @@ import path from "node:path";
 import {
   milestoneEventSchema,
   milestonesListResponseSchema,
-  validationErrorBodySchema,
   type AgentSession,
   type ArchiveMode,
   type DaemonDiagnostics,
@@ -18,16 +17,15 @@ import {
   type TurnStatusResponse,
   type WaitResponse,
 } from "@star/protocol";
-import { z } from "zod";
 
 import {
   createStarClient,
   isStarClientError,
+  StarClientError,
   type StarClientErrorCategory,
 } from "../client/index.ts";
 import { ensureDaemonClient, type DaemonClient } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
-import { isManagedCallerEnv } from "../shared/env.ts";
 
 export type StarCliDependencies = {
   readonly cwd: string;
@@ -170,41 +168,31 @@ export type RejectionResult = {
   readonly existingTurnId?: string;
 };
 
-const httpRejectionBodySchema = z.object({
-  code: z.string(),
-  message: z.string(),
-  existingSessionId: z.string().optional(),
-  existingTurnId: z.string().optional(),
-});
-
-async function readHttpRejection(
-  response: Response,
-  actionLabel: string,
-): Promise<RejectionResult> {
-  const rawBody: unknown = await response.json();
-  const parsedBody = httpRejectionBodySchema.safeParse(rawBody);
-  if (parsedBody.success) {
-    return {
-      kind: "rejected",
-      statusCode: response.status,
-      code: parsedBody.data.code,
-      message: parsedBody.data.message,
-      ...(parsedBody.data.existingSessionId !== undefined
-        ? { existingSessionId: parsedBody.data.existingSessionId }
-        : {}),
-      ...(parsedBody.data.existingTurnId !== undefined
-        ? { existingTurnId: parsedBody.data.existingTurnId }
-        : {}),
-    };
-  }
-  const parsedErr = validationErrorBodySchema.safeParse(rawBody);
+function mapClientErrorToRejection(error: StarClientError): RejectionResult {
+  const statusCode =
+    error.status ??
+    (error.category === "managed_forbidden"
+      ? 403
+      : error.category === "not_found"
+        ? 404
+        : error.category === "state_conflict"
+          ? 409
+          : 422);
+  const existingSessionId =
+    typeof error.details?.existingSessionId === "string"
+      ? error.details.existingSessionId
+      : undefined;
+  const existingTurnId =
+    typeof error.details?.existingTurnId === "string"
+      ? error.details.existingTurnId
+      : undefined;
   return {
     kind: "rejected",
-    statusCode: response.status,
-    code: parsedErr.success ? parsedErr.data.code : "BAD_REQUEST",
-    message: parsedErr.success
-      ? parsedErr.data.message
-      : `Daemon rejected ${actionLabel} with HTTP ${String(response.status)}.`,
+    statusCode,
+    code: error.code,
+    message: error.message,
+    ...(existingSessionId !== undefined ? { existingSessionId } : {}),
+    ...(existingTurnId !== undefined ? { existingTurnId } : {}),
   };
 }
 
@@ -316,37 +304,32 @@ export async function executeCreateCommand(
     readonly requestId?: string | undefined;
   },
 ): Promise<CreateCommandResult> {
-  const client = await connectDaemon(deps);
-  const resolvedCwd = path.resolve(deps.cwd, input.cwd ?? ".");
-  const managedHeader: Record<string, string> = isManagedCallerEnv(deps.env)
-    ? { "x-star-managed-caller": "1" }
-    : {};
-
-  const res = await client.v1.sessions.$post(
-    {
-      json: {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const created = await client.createSession(
+      {
         harness: input.harness,
         model: input.model,
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
         workspace: input.workspace,
-        cwd: resolvedCwd,
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         ...(input.requestId !== undefined
           ? { requestId: input.requestId }
           : {}),
       },
-    },
-    { headers: managedHeader },
-  );
-
-  if (res.status !== 200 && res.status !== 201) {
-    return readHttpRejection(res, "create");
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return {
+      kind: "created",
+      session: created.session,
+      idempotentReplay: created.reused,
+    };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return mapClientErrorToRejection(error);
+    }
+    throw error;
   }
-  const body = await res.json();
-  return {
-    kind: "created",
-    session: body.session,
-    idempotentReplay: body.idempotentReplay,
-  };
 }
 
 export type InvokeCommandResult =
@@ -378,26 +361,51 @@ export async function executeSendCommand(
     readonly requestId?: string | undefined;
   },
 ): Promise<InvokeCommandResult> {
-  const client = await connectDaemon(deps);
-  const sendRes = await client.v1.sessions[":sessionId"].turns.$post({
-    param: { sessionId: input.id },
-    json: {
-      prompt: input.prompt,
-      ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
-    },
-  });
-
-  if (sendRes.status !== 200 && sendRes.status !== 201) {
-    return readHttpRejection(sendRes, "send");
+  let accepted: {
+    readonly session: AgentSession;
+    readonly turn: Turn;
+    readonly reused: boolean;
+  };
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const acceptOptions =
+      input.detach && deps.signal !== undefined
+        ? { signal: deps.signal }
+        : undefined;
+    accepted = await client.sendTurn(
+      {
+        sessionId: input.id,
+        prompt: input.prompt,
+        ...(input.requestId !== undefined
+          ? { requestId: input.requestId }
+          : {}),
+      },
+      acceptOptions,
+    );
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return mapClientErrorToRejection(error);
+    }
+    throw error;
   }
-  const accepted = await sendRes.json();
+
+  if (input.detach) {
+    return {
+      kind: "accepted_detached",
+      session: accepted.session,
+      turn: accepted.turn,
+      idempotentReplay: accepted.reused,
+    };
+  }
+
+  const daemonClient = await connectDaemon(deps);
   return awaitDispatchedTurn({
     deps,
-    client,
+    client: daemonClient,
     session: accepted.session,
     turn: accepted.turn,
-    idempotentReplay: accepted.idempotentReplay,
-    detach: input.detach,
+    idempotentReplay: accepted.reused,
+    detach: false,
   });
 }
 
@@ -414,41 +422,55 @@ export async function executeInvokeCommand(
     readonly requestId?: string | undefined;
   },
 ): Promise<InvokeCommandResult> {
-  const client = await connectDaemon(deps);
-  const resolvedCwd = path.resolve(deps.cwd, input.cwd ?? ".");
-  const managedHeader: Record<string, string> = isManagedCallerEnv(deps.env)
-    ? { "x-star-managed-caller": "1" }
-    : {};
-
-  const invokeRes = await client.v1.sessions.invoke.$post(
-    {
-      json: {
+  let accepted: {
+    readonly session: AgentSession;
+    readonly turn: Turn;
+    readonly reused: boolean;
+  };
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const acceptOptions =
+      input.detach && deps.signal !== undefined
+        ? { signal: deps.signal }
+        : undefined;
+    accepted = await client.invoke(
+      {
         harness: input.harness,
         model: input.model,
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
         workspace: input.workspace,
-        cwd: resolvedCwd,
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         prompt: input.prompt,
         ...(input.requestId !== undefined
           ? { requestId: input.requestId }
           : {}),
       },
-    },
-    { headers: managedHeader },
-  );
-
-  if (invokeRes.status !== 200 && invokeRes.status !== 201) {
-    return readHttpRejection(invokeRes, "invoke");
+      acceptOptions,
+    );
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return mapClientErrorToRejection(error);
+    }
+    throw error;
   }
 
-  const accepted = await invokeRes.json();
+  if (input.detach) {
+    return {
+      kind: "accepted_detached",
+      session: accepted.session,
+      turn: accepted.turn,
+      idempotentReplay: accepted.reused,
+    };
+  }
+
+  const daemonClient = await connectDaemon(deps);
   return awaitDispatchedTurn({
     deps,
-    client,
+    client: daemonClient,
     session: accepted.session,
     turn: accepted.turn,
-    idempotentReplay: accepted.idempotentReplay,
-    detach: input.detach,
+    idempotentReplay: accepted.reused,
+    detach: false,
   });
 }
 
