@@ -58,6 +58,20 @@
       "outputs": [],
       "tags": ["quality:light"]
     },
+    "//#setup:verification-env": {
+      "tags": ["work:on-demand"],
+      "cache": false,
+      "passThroughEnv": [
+        "STAR_VERIFY_PLATFORMS",
+        "NPM_CONFIG_PREFIX",
+        "PATH",
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
+        "GITHUB_PATH",
+        "RUNNER_TEMP"
+      ]
+    },
     "//#prepare:npm-tarballs": {
       "tags": ["work:preparation"],
       "dependsOn": [
@@ -93,7 +107,14 @@
         "DOCKER_HOST",
         "DOCKER_CONFIG",
         "DOCKER_CONTEXT",
-        "REMOTE_CONTAINERS_IPC"
+        "REMOTE_CONTAINERS_IPC",
+        "GITHUB_SHA",
+        "GITHUB_REPOSITORY",
+        "GITHUB_REF",
+        "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_OUTPUT",
+        "STAR_CONDITIONAL_LIVE_HARNESSES_EXECUTED"
       ]
     },
     "//#test:release": {
@@ -110,21 +131,111 @@
         "REMOTE_CONTAINERS_IPC"
       ]
     },
+    "//#release:plan": {
+      "tags": ["work:release"],
+      "cache": false,
+      "passThroughEnv": ["STAR_RELEASE_BATCH_DIR"]
+    },
     "//#release:publish-npm": {
       "tags": ["work:release"],
-      "cache": false
+      "cache": false,
+      "passThroughEnv": [
+        "STAR_RELEASE_BATCH_DIR",
+        "GITHUB_RUN_ID",
+        "GITHUB_REPOSITORY",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_userconfig",
+        "NPM_CONFIG_GLOBALCONFIG",
+        "NPM_CONFIG_CACHE",
+        "NPM_CONFIG_OTP",
+        "npm_config_otp",
+        "NPM_TOKEN",
+        "NODE_AUTH_TOKEN",
+        "HOME",
+        "PATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS"
+      ]
     },
     "//#release:publish-ghcr": {
       "tags": ["work:release"],
-      "cache": false
+      "cache": false,
+      "passThroughEnv": [
+        "STAR_RELEASE_BATCH_DIR",
+        "GITHUB_TOKEN",
+        "GITHUB_ACTOR",
+        "GITHUB_RUN_ID",
+        "GITHUB_REPOSITORY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS"
+      ]
     },
     "//#release:verify-public": {
       "tags": ["work:release"],
-      "cache": false
+      "cache": false,
+      "passThroughEnv": [
+        "STAR_RELEASE_BATCH_DIR",
+        "STAR_VERIFY_PLATFORMS",
+        "PATH",
+        "DOCKER_HOST",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "DOCKER_CONTEXT",
+        "REMOTE_CONTAINERS_IPC",
+        "STAR_TEST_HUB_BIND_HOST",
+        "RUNNER_TEMP",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy"
+      ]
     },
     "//#release:github-release": {
       "tags": ["work:release"],
-      "cache": false
+      "cache": false,
+      "passThroughEnv": [
+        "STAR_RELEASE_BATCH_DIR",
+        "GITHUB_TOKEN",
+        "GITHUB_REPOSITORY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS"
+      ]
     },
     "//#dev": {
       "cache": false,

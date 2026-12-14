@@ -893,6 +893,12 @@ void describe("product release notes, four-document gate, and GitHub Release sta
       /https:\/\/raw\.githubusercontent\.com\/boringparts\/star\/v0\.2\.0\/compose\.yaml/u,
     );
     assert.match(body, /## Verified Artifacts & Provenance/u);
+    assert.ok(body.includes("**Release Batch**:"));
+    assert.ok(body.includes("Manifest Digest"));
+    assert.ok(body.includes("Image ID"));
+    assert.ok(!body.includes("Verification Batch ID"));
+    assert.ok(!body.includes("platformManifestDigest="));
+    assert.ok(!body.includes("imageId="));
     assert.ok(body.includes(fixture.manifest.gitCommitSha));
     assert.ok(body.includes(fixture.manifest.batchId));
     assert.ok(body.includes(fixture.manifest.compose.sha256));
@@ -2364,5 +2370,120 @@ export STAR_HUB_READ_TOKEN="$(openssl rand -hex 24)"
       "BATCH_RECEIPT_MISMATCH",
     );
     assert.equal(github.requests.length, 0);
+  });
+
+  void it("15. preserves breaking bullets mentioning @star/protocol without orphaned continuations and strips Changesets Updated dependencies blocks cleanly", async (t) => {
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-noise-fix-"),
+    );
+    t.after(async () => {
+      await rm(tempRoot, { recursive: true, force: true });
+    });
+
+    const fixture = await createCompleteFourDocumentFixture({
+      rootDir: tempRoot,
+      productVersion: "0.2.0",
+      gitCommitSha: "4".repeat(40),
+      marker: "noise-fix",
+    });
+
+    // (a) A BREAKING CHANGE bullet mentioning `@star/protocol` MUST still trigger
+    //     RELEASE_NOTES_MIGRATION_MISSING when guidance is absent, and must not orphan continuations.
+    await assert.rejects(
+      () =>
+        generateProductReleaseNotes({
+          batch: fixture.manifest,
+          changelogs: {
+            "@boringparts/star": `## 0.2.0
+
+### Minor Changes
+
+- abc1234: BREAKING CHANGE: Update @star/protocol session envelope layout.
+
+  Older nodes using v1 envelopes cannot connect.
+`,
+            "@boringparts/star-hub":
+              "## 0.2.0\n\n### Minor Changes\n\n- def5678: Support v2 session envelopes.\n",
+            "@star/api":
+              "## 0.2.0\n\n### Patch Changes\n\n- Updated dependencies [abc1234]\n  - @star/protocol@0.0.0\n  - @boringparts/star@0.2.0\n",
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ReleaseNotesError &&
+        err.code === "RELEASE_NOTES_MIGRATION_MISSING",
+    );
+
+    // When migration guidance is provided, the breaking bullet mentioning `@star/protocol`
+    // renders cleanly without `@star/*` leakage or orphaned continuation lines, and
+    // Changesets `Updated dependencies` blocks are stripped completely.
+    const rendered = await generateProductReleaseNotes({
+      batch: fixture.manifest,
+      changelogs: {
+        "@boringparts/star": `## 0.2.0
+
+### Minor Changes
+
+- abc1234: BREAKING CHANGE: Update @star/protocol session envelope layout.
+
+  Older nodes using v1 envelopes cannot connect.
+  - @star/protocol@0.0.0
+
+  **Impact:** 0.1.x nodes cannot sync sessions to 0.2.0 Hub Server.
+  **Upgrade Order:** Upgrade Hub Server first, then nodes.
+  **Migration:** Restart node daemons after upgrading Hub Server.
+
+### Patch Changes
+
+- Updated dependencies [abc1234]
+  - @star/protocol@0.0.0
+  - @star/tooling-config@0.0.0
+  - @boringparts/star-hub@0.2.0
+`,
+        "@boringparts/star-hub": `## 0.2.0
+
+### Minor Changes
+
+- def5678: Support v2 session envelopes.
+
+### Patch Changes
+
+- Updated dependencies [def5678]
+  - @star/protocol@0.0.0
+`,
+        "@star/api": `## 0.2.0
+
+### Patch Changes
+
+- Updated dependencies [abc1234]
+  - @star/protocol@0.0.0
+`,
+      },
+    });
+
+    assert.equal(rendered.hasBreakingChanges, true);
+    assert.ok(!/@star\//u.test(rendered.body));
+    assert.ok(!/Updated dependencies/iu.test(rendered.body));
+    assert.ok(!rendered.body.includes("@0.0.0"));
+    const whatsChangedSection = rendered.body.slice(
+      rendered.body.indexOf("## What's Changed"),
+      rendered.body.indexOf("## Installation & Deployment"),
+    );
+    assert.ok(!/@boringparts\/star-hub@0\.2\.0/u.test(whatsChangedSection));
+    assert.ok(
+      rendered.body.includes(
+        "BREAKING CHANGE: Update internal protocol session envelope layout.",
+      ),
+    );
+    assert.ok(
+      rendered.body.includes(
+        "  Older nodes using v1 envelopes cannot connect.",
+      ),
+    );
+    // Ensure continuation is attached under the bullet rather than turned into a top-level bullet.
+    assert.ok(
+      !rendered.body.includes(
+        "\n- Older nodes using v1 envelopes cannot connect.",
+      ),
+    );
   });
 });

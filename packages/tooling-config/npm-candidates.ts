@@ -1,9 +1,13 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
+
+import {
+  resolveReleaseBatchDir,
+  type ResolveReleaseBatchDirOptions,
+} from "./hub-candidates.ts";
+
+export { resolveReleaseBatchDir, type ResolveReleaseBatchDirOptions };
 
 export const NPM_CANDIDATES_MANIFEST_FILENAME = "npm-candidates.json";
 export const NPM_CANDIDATES_SCHEMA_VERSION = 1;
@@ -35,12 +39,6 @@ export type NpmCandidateErrorCode =
   | "CANDIDATE_TARBALL_MISSING"
   | "CANDIDATE_VERSION_MISMATCH"
   | "CANDIDATE_INTEGRITY_MISMATCH";
-
-export type ResolveReleaseBatchDirOptions = {
-  readonly cwd?: string | undefined;
-  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly tmpDir?: string | undefined;
-};
 
 export type VerifiedNpmCandidate = {
   readonly batchDir: string;
@@ -119,65 +117,6 @@ export async function computeFileDigests(filePath: string): Promise<{
 /** Returns the expected `npm-candidates.json` manifest path inside `batchDir`. */
 export function getNpmCandidatesManifestPath(batchDir: string): string {
   return path.join(path.resolve(batchDir), NPM_CANDIDATES_MANIFEST_FILENAME);
-}
-
-function resolveGitWorktreeRoot(
-  cwd: string,
-  env: Readonly<Record<string, string | undefined>>,
-): string {
-  const cleanEnv: Record<string, string | undefined> = { ...env };
-  delete cleanEnv.GIT_DIR;
-  delete cleanEnv.GIT_WORK_TREE;
-  delete cleanEnv.GIT_INDEX_FILE;
-  delete cleanEnv.GIT_COMMON_DIR;
-
-  let rawTopLevel: string;
-  try {
-    rawTopLevel = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-      cwd,
-      env: cleanEnv,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-  } catch (error) {
-    throw new Error(
-      `Failed to resolve git worktree root via 'git rev-parse --show-toplevel' from ${cwd}: ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
-    );
-  }
-
-  if (rawTopLevel.length === 0) {
-    throw new Error(
-      `'git rev-parse --show-toplevel' returned an empty path from ${cwd}.`,
-    );
-  }
-  return realpathSync(rawTopLevel);
-}
-
-/**
- * Resolves the release candidate batch directory for the active worktree.
- *
- * Honors `STAR_RELEASE_BATCH_DIR` when set; otherwise returns a deterministic
- * system-temporary path isolated by the SHA-256 of the Git worktree root so
- * multiple worktrees never collide and subpackages stay free of `../` FS paths.
- */
-export function resolveReleaseBatchDir(
-  options?: ResolveReleaseBatchDirOptions,
-): string {
-  const cwd = path.resolve(options?.cwd ?? process.cwd());
-  const env = options?.env ?? process.env;
-  const configured = env.STAR_RELEASE_BATCH_DIR?.trim();
-  if (configured !== undefined && configured.length > 0) {
-    return path.resolve(cwd, configured);
-  }
-
-  const worktreeRoot = resolveGitWorktreeRoot(cwd, env);
-  const worktreeHash = createHash("sha256")
-    .update(worktreeRoot, "utf8")
-    .digest("hex")
-    .slice(0, 16);
-  const baseTmpDir = path.resolve(options?.tmpDir ?? os.tmpdir());
-  return path.join(baseTmpDir, `star-release-batch-${worktreeHash}`);
 }
 
 function resolveBatchRelativePath(

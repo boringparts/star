@@ -691,18 +691,19 @@ function parseReleasePlanCliArgs(argv: readonly string[]):
       readonly json: boolean;
     }
   | { readonly ok: false; readonly message: string } {
+  const effectiveArgv = argv[0] === "--" ? argv.slice(1) : argv;
   let mode: ReleasePlanMode = "release";
   let workspaceRoot = DEFAULT_WORKSPACE_ROOT;
   let json = false;
 
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index]!;
+  for (let index = 0; index < effectiveArgv.length; index += 1) {
+    const arg = effectiveArgv[index]!;
     if (arg === "--json") {
       json = true;
       continue;
     }
     if (arg === "--mode") {
-      const next = argv[index + 1];
+      const next = effectiveArgv[index + 1];
       if (next !== "candidate" && next !== "release") {
         return {
           ok: false,
@@ -714,7 +715,7 @@ function parseReleasePlanCliArgs(argv: readonly string[]):
       continue;
     }
     if (arg === "--workspace-root") {
-      const next = argv[index + 1];
+      const next = effectiveArgv[index + 1];
       if (
         next === undefined ||
         next.trim().length === 0 ||

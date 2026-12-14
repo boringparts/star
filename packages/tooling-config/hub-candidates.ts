@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, realpathSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -217,11 +217,11 @@ export type HubCandidatesErrorCode =
   | "HUB_ARCHIVE_INTEGRITY_MISMATCH";
 
 export type ResolveReleaseBatchDirOptions = {
-  readonly batchDir?: string;
-  readonly worktreeRoot?: string;
-  readonly cwd?: string;
-  readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly tmpDir?: string;
+  readonly batchDir?: string | undefined;
+  readonly worktreeRoot?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly tmpDir?: string | undefined;
 };
 
 export type ValidateHubCandidatesManifestOptions = {
@@ -310,40 +310,58 @@ function resolveSafeBatchRelativePath(
   return resolvedTarget;
 }
 
+function realpathWithFallback(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 /**
  * Resolves the canonical git worktree root for the current repository without
  * relying on relative `../` filesystem lookups across packages.
  */
 export function resolveWorktreeRoot(options?: {
-  readonly worktreeRoot?: string;
-  readonly cwd?: string;
+  readonly worktreeRoot?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
 }): string {
   if (
     options?.worktreeRoot !== undefined &&
     options.worktreeRoot.trim().length > 0
   ) {
-    return path.resolve(options.worktreeRoot.trim());
+    return realpathWithFallback(options.worktreeRoot.trim());
   }
 
   const startDir =
     options?.cwd !== undefined && options.cwd.trim().length > 0
       ? path.resolve(options.cwd.trim())
       : process.cwd();
+  const cleanEnv: Record<string, string | undefined> = {
+    ...(options?.env ?? process.env),
+  };
+  delete cleanEnv.GIT_DIR;
+  delete cleanEnv.GIT_WORK_TREE;
+  delete cleanEnv.GIT_INDEX_FILE;
+  delete cleanEnv.GIT_COMMON_DIR;
 
   try {
     const output = execFileSync("git", ["rev-parse", "--show-toplevel"], {
       cwd: startDir,
+      env: cleanEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
     if (output.length > 0) {
-      return path.resolve(output);
+      return realpathWithFallback(output);
     }
   } catch {
     // Fall back below when executed outside a git worktree.
   }
 
-  return startDir;
+  return realpathWithFallback(startDir);
 }
 
 /**
@@ -352,36 +370,41 @@ export function resolveWorktreeRoot(options?: {
  */
 export function computeWorktreeHash(worktreeRoot: string): string {
   return createHash("sha256")
-    .update(path.resolve(worktreeRoot))
+    .update(realpathWithFallback(worktreeRoot), "utf8")
     .digest("hex")
     .slice(0, 16);
 }
 
 /**
- * Resolves the release candidate batch directory, honoring `STAR_RELEASE_BATCH_DIR`
- * first and otherwise isolating by worktree root under `os.tmpdir()`.
+ * Resolves the release candidate batch directory, honoring `batchDir` /
+ * `STAR_RELEASE_BATCH_DIR` (resolved against `options.cwd` when relative) first
+ * and otherwise isolating by canonical Git worktree root under `os.tmpdir()`.
  */
 export function resolveReleaseBatchDir(
   options?: ResolveReleaseBatchDirOptions,
 ): string {
-  if (options?.batchDir !== undefined && options.batchDir.trim().length > 0) {
-    return path.resolve(options.batchDir.trim());
+  const cwd =
+    options?.cwd !== undefined && options.cwd.trim().length > 0
+      ? path.resolve(options.cwd.trim())
+      : process.cwd();
+  const explicitBatchDir = options?.batchDir?.trim();
+  if (explicitBatchDir !== undefined && explicitBatchDir.length > 0) {
+    return path.resolve(cwd, explicitBatchDir);
   }
 
   const env = options?.env ?? process.env;
   const envBatchDir = env.STAR_RELEASE_BATCH_DIR?.trim();
   if (envBatchDir !== undefined && envBatchDir.length > 0) {
-    return path.resolve(envBatchDir);
+    return path.resolve(cwd, envBatchDir);
   }
 
   const worktreeRoot = resolveWorktreeRoot({
-    ...(options?.worktreeRoot !== undefined
-      ? { worktreeRoot: options.worktreeRoot }
-      : {}),
-    ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+    worktreeRoot: options?.worktreeRoot,
+    cwd,
+    env,
   });
   const worktreeHash = computeWorktreeHash(worktreeRoot);
-  const tmpDir = options?.tmpDir ?? os.tmpdir();
+  const tmpDir = path.resolve(options?.tmpDir ?? os.tmpdir());
   return path.join(tmpDir, `star-release-batch-${worktreeHash}`);
 }
 

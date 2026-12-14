@@ -37,4 +37,4 @@ runs:
         echo "$RUNNER_TEMP/npm-global/bin" >> "$GITHUB_PATH"
         export NPM_CONFIG_PREFIX="$RUNNER_TEMP/npm-global"
         export PATH="$NPM_CONFIG_PREFIX/bin:$PATH"
-        node --conditions=source scripts/setup-verification-env.ts
+        pnpm run setup:verification-env

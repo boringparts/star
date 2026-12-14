@@ -602,22 +602,23 @@ function parseCliArgs(argv: readonly string[]): {
   readonly verifyPlatforms?: string | undefined;
   readonly npmPrefix?: string | undefined;
 } {
+  const effectiveArgv = argv[0] === "--" ? argv.slice(1) : argv;
   let installMissing = true;
   let verifyPlatforms: string | undefined;
   let npmPrefix: string | undefined;
 
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
+  for (let index = 0; index < effectiveArgv.length; index += 1) {
+    const arg = effectiveArgv[index];
     if (arg === "--verify-only") {
       installMissing = false;
     } else if (arg === "--platform-mode") {
-      const next = argv[++index];
+      const next = effectiveArgv[++index];
       if (next === undefined || next.trim().length === 0) {
         throw new Error("--platform-mode requires 'native' or 'dual'.");
       }
       verifyPlatforms = next;
     } else if (arg === "--npm-prefix") {
-      const next = argv[++index];
+      const next = effectiveArgv[++index];
       if (next === undefined || next.trim().length === 0) {
         throw new Error("--npm-prefix requires a directory path.");
       }

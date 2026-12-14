@@ -33,6 +33,7 @@ import {
   type VerifyOciArchiveContentsFn,
 } from "@star/tooling-config/release-batch";
 
+import { generateProductReleaseNotes } from "./release-notes.ts";
 import { resolveProductReleasePlan } from "./release-plan.ts";
 
 const execFileAsync = promisify(execFile);
@@ -506,6 +507,16 @@ export async function finalizeReleaseBatch(
     },
   };
 
+  // Validate component changelogs and breaking-change migration guidance before
+  // persisting a `"passed"` batch so incomplete release notes fail fast in verify.
+  await generateProductReleaseNotes({
+    batch: finalized,
+    workspaceRoot,
+    ...(finalized.workflow.repository !== undefined
+      ? { repository: finalized.workflow.repository }
+      : {}),
+  });
+
   const manifestPath = getReleaseBatchManifestPath(batchDir);
   await writeJsonAtomic(manifestPath, finalized);
 
@@ -552,13 +563,14 @@ function parseCliArgs(argv: readonly string[]):
       readonly json: boolean;
     }
   | { readonly ok: false; readonly message: string } {
+  const effectiveArgv = argv[0] === "--" ? argv.slice(1) : argv;
   let finalizeVerified = false;
   let batchDir: string | undefined;
   let workspaceRoot: string | undefined;
   let json = false;
 
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index]!;
+  for (let index = 0; index < effectiveArgv.length; index += 1) {
+    const arg = effectiveArgv[index]!;
     if (arg === "--finalize-verified") {
       finalizeVerified = true;
       continue;
@@ -568,7 +580,7 @@ function parseCliArgs(argv: readonly string[]):
       continue;
     }
     if (arg === "--batch-dir" || arg === "--workspace-root") {
-      const value = argv[index + 1];
+      const value = effectiveArgv[index + 1];
       if (
         value === undefined ||
         value.startsWith("-") ||

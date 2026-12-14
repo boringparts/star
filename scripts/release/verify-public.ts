@@ -693,17 +693,10 @@ async function verifyNpmPackageFromRegistry(options: {
       );
     }
   } else {
-    if (compareStrictSemver(latestDistTag, options.pkg.version) < 0) {
+    if (compareStrictSemver(latestDistTag, options.pkg.version) <= 0) {
       throw new PublicVerificationError(
         "PUBLIC_NPM_LATEST_INVALID",
-        `Public npm dist-tags.latest for '${options.pkg.name}' regressed to '${latestDistTag}' below '${options.pkg.version}'.`,
-        { subject: options.pkg.name },
-      );
-    }
-    if (latestDistTag !== highestPublished) {
-      throw new PublicVerificationError(
-        "PUBLIC_NPM_LATEST_INVALID",
-        `Public npm dist-tags.latest for '${options.pkg.name}' is '${latestDistTag}', expected highest published release '${highestPublished}'.`,
+        `Public npm dist-tags.latest for '${options.pkg.name}' regressed to '${latestDistTag}' (must be higher than '${options.pkg.version}').`,
         { subject: options.pkg.name },
       );
     }
@@ -1501,22 +1494,39 @@ async function verifyOciRegistryPublicState(options: {
         { subject: `${repository}:latest` },
       );
     }
-    const highestResp = await fetchManifestAnonymously({
-      client: options.client,
-      repository,
-      reference: highestTag,
-    });
-    if (!highestResp.exists) {
+    if (latestResp.digest === versionResp.digest) {
       throw new PublicVerificationError(
         "PUBLIC_GHCR_LATEST_INVALID",
-        `Public OCI highest tag '${repository}:${highestTag}' returned 404 anonymously.`,
-        { subject: `${repository}:${highestTag}` },
+        `Public OCI '${repository}:latest' digest (${latestResp.digest}) regressed to backport '${versionRef}' while higher release '${highestTag}' exists.`,
+        { subject: `${repository}:latest` },
       );
     }
-    if (latestResp.digest !== highestResp.digest) {
+
+    const higherTags = tagList.tags
+      .filter(
+        (tag) =>
+          isStrictReleaseSemver(tag) &&
+          compareStrictSemver(tag, versionRef) > 0,
+      )
+      .toSorted(compareStrictSemver)
+      .toReversed();
+
+    let matchedHigherTag: string | undefined;
+    for (const higherTag of higherTags) {
+      const higherResp = await fetchManifestAnonymously({
+        client: options.client,
+        repository,
+        reference: higherTag,
+      });
+      if (higherResp.exists && higherResp.digest === latestResp.digest) {
+        matchedHigherTag = higherTag;
+        break;
+      }
+    }
+    if (matchedHigherTag === undefined) {
       throw new PublicVerificationError(
         "PUBLIC_GHCR_LATEST_INVALID",
-        `Public OCI '${repository}:latest' digest (${latestResp.digest}) does not match highest formal release '${highestTag}' (${highestResp.digest}); possible :latest regression.`,
+        `Public OCI '${repository}:latest' digest (${latestResp.digest}) does not match any published release higher than '${versionRef}' (${higherTags.join(", ")}); possible :latest regression.`,
         { subject: `${repository}:latest` },
       );
     }
@@ -1527,7 +1537,7 @@ async function verifyOciRegistryPublicState(options: {
       if (latestDescriptors === undefined) {
         throw new PublicVerificationError(
           "PUBLIC_GHCR_LATEST_INVALID",
-          `Public OCI '${repository}:latest' (${highestTag}) is not a multi-arch OCI image index.`,
+          `Public OCI '${repository}:latest' (${matchedHigherTag}) is not a multi-arch OCI image index.`,
           { subject: `${repository}:latest` },
         );
       }
@@ -1539,7 +1549,7 @@ async function verifyOciRegistryPublicState(options: {
         if (desc === undefined) {
           throw new PublicVerificationError(
             "PUBLIC_GHCR_LATEST_INVALID",
-            `Public OCI '${repository}:latest' (${highestTag}) is missing platform '${reqPlatform}'.`,
+            `Public OCI '${repository}:latest' (${matchedHigherTag}) is missing platform '${reqPlatform}'.`,
             { subject: `${repository}:latest` },
           );
         }
@@ -1560,12 +1570,12 @@ async function verifyOciRegistryPublicState(options: {
       if (desc === undefined) {
         throw new PublicVerificationError(
           "PUBLIC_GHCR_LATEST_INVALID",
-          `Public OCI '${repository}:latest' (${highestTag}) is missing platform '${reqPlatform}'.`,
+          `Public OCI '${repository}:latest' (${matchedHigherTag}) is missing platform '${reqPlatform}'.`,
           { subject: `${repository}:latest` },
         );
       }
     }
-    latestMatchedVersion = highestTag;
+    latestMatchedVersion = matchedHigherTag;
   }
 
   return {
@@ -2247,6 +2257,8 @@ export async function verifyPublicRelease(
     expectedProductVersion: options.expectedProductVersion,
     expectedPlatformMode,
     allowZeroVersion,
+    allowMissingNpmTarballs: true,
+    allowMissingHubArchives: true,
     inspectOciArchiveContents: async () => undefined,
   });
 

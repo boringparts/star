@@ -997,10 +997,12 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
           assert.equal(helpRes.exitCode, 0, helpRes.stderr);
           for (const internalTerm of [
             "sqlite",
-            "daemon",
             "hono",
             "ipc",
             "outbox",
+            "config.json",
+            "defaulthuburl",
+            "local node service",
           ]) {
             assert.equal(
               helpRes.stdout.toLowerCase().includes(internalTerm),

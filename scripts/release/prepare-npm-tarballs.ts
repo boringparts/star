@@ -467,18 +467,19 @@ function parseCliArgs(argv: readonly string[]):
       readonly json: boolean;
     }
   | { readonly ok: false; readonly message: string } {
+  const effectiveArgv = argv[0] === "--" ? argv.slice(1) : argv;
   let batchDir: string | undefined;
   let workspaceRoot: string | undefined;
   let json = false;
 
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index]!;
+  for (let index = 0; index < effectiveArgv.length; index += 1) {
+    const arg = effectiveArgv[index]!;
     if (arg === "--json") {
       json = true;
       continue;
     }
     if (arg === "--batch-dir" || arg === "--workspace-root") {
-      const value = argv[index + 1];
+      const value = effectiveArgv[index + 1];
       if (value === undefined || value.startsWith("-")) {
         return { ok: false, message: `Missing value for ${arg}.` };
       }
@@ -498,7 +499,8 @@ function parseCliArgs(argv: readonly string[]):
 
 /**
  * CLI entry point for `prepare:npm-tarballs`. Writes structured output to the
- * provided streams and sets `process.exitCode` without calling `process.exit`.
+ * provided streams and returns the exit code without calling `process.exit`
+ * (only the module entrypoint sets `process.exitCode`).
  */
 export async function runPrepareNpmTarballsCli(
   argv: readonly string[] = process.argv.slice(2),

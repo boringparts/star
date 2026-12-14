@@ -1032,7 +1032,7 @@ async function unpackAndVerifyDualOciArchives(options: {
         extractDir,
       ]);
     } catch (error) {
-      // Wait: if tar fails because archive disappeared right before unpack, classify cleanly.
+      // If tar fails because the archive disappeared right before unpack, classify cleanly.
       const existsAfterFailure = await stat(candidate.archivePath)
         .then(() => true)
         .catch(() => false);

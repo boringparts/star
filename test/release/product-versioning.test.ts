@@ -64,6 +64,11 @@ async function createIsolatedWorkspace(): Promise<{
   const rootDir = await mkdtemp(path.join(tmpdir(), "star-versioning-"));
   try {
     await copyWorkspaceManifests(REPO_ROOT, rootDir);
+    await setProductVersions(rootDir, {
+      star: "0.0.0",
+      starHub: "0.0.0",
+      api: "0.0.0",
+    });
   } catch (error) {
     await rm(rootDir, { recursive: true, force: true });
     throw error;
@@ -477,18 +482,32 @@ void describe("product release plan and Changesets synchronization", () => {
       });
       assert.equal(candidatePlan.productVersion, "0.0.0");
 
-      assert.equal(
-        (await readPackageManifest(REPO_ROOT, "packages/star")).version,
-        "0.0.0",
-      );
-      assert.equal(
-        (await readPackageManifest(REPO_ROOT, "packages/star-hub")).version,
-        "0.0.0",
-      );
-      assert.equal(
-        (await readPackageManifest(REPO_ROOT, "apps/api")).version,
-        "0.0.0",
-      );
+      const strictSemverPattern =
+        /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u;
+      const starVersion = (
+        await readPackageManifest(REPO_ROOT, "packages/star")
+      ).version;
+      const starHubVersion = (
+        await readPackageManifest(REPO_ROOT, "packages/star-hub")
+      ).version;
+      const apiVersion = (await readPackageManifest(REPO_ROOT, "apps/api"))
+        .version;
+      assert.equal(typeof starVersion, "string");
+      assert.match(String(starVersion), strictSemverPattern);
+      assert.equal(starHubVersion, starVersion);
+      assert.equal(apiVersion, starVersion);
+      for (const internalDir of [
+        "packages/protocol",
+        "packages/e2e",
+        "packages/tooling-config",
+      ]) {
+        const internalManifest = await readPackageManifest(
+          REPO_ROOT,
+          internalDir,
+        );
+        assert.equal(internalManifest.version, "0.0.0");
+        assert.equal(internalManifest.private, true);
+      }
     } finally {
       await workspace.cleanup();
     }

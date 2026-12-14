@@ -1327,7 +1327,15 @@ export async function verifyOciArchiveInternalIntegrity(
         `OCI config blob SHA-256 mismatch inside '${options.archivePath}': expected '${options.expectedImageId}', observed '${actualConfigDigest}'.`,
       );
     }
-    const configJson = JSON.parse(configBytes.toString("utf8")) as unknown;
+    let configJson: unknown;
+    try {
+      configJson = JSON.parse(configBytes.toString("utf8")) as unknown;
+    } catch (error) {
+      throw new ReleaseBatchError(
+        "BATCH_ARTIFACT_INTEGRITY_MISMATCH",
+        `Invalid config blob JSON inside '${options.archivePath}': ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     const expectedArch = platformToExpectedArch(options.expectedPlatform);
     if (
       !isRecord(configJson) ||

@@ -1151,7 +1151,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "",
           "Environment & output:",
           "  Node path/identity overrides: `STAR_STATE_DIR`, `STAR_WORKTREES_DIR`, `STAR_SOCKET_PATH`, `STAR_NODE_NAME`.",
-          "  Archive precedence & env: persisted `config.json` `defaultHubUrl` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
+          "  Archive precedence & env: persisted Hub URL configured via `star setup` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
           "  Pass `--json` before `--` (alias for `--output=json`, cannot be combined with `--output`) or `--output text` for human-readable output; `--schema` inspects full structured contracts.",
         ]),
       },
@@ -1287,7 +1287,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
           "",
           "Archive destination & configuration:",
-          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted `config.json` `defaultHubUrl` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured.",
+          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured.",
           "  Caller env vars never override a running daemon or persisted Hub: they must be paired and match the running daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), and also fail on `STAR_HUB_READ_TOKEN` misuse or unapplied/corrupt config. `--local-only` is the sole per-session switch for `local_only`.",
           "",
           "Idempotency & boundary:",
@@ -1643,7 +1643,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Workspace & archive destination:",
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
-          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted `config.json` `defaultHubUrl` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. Caller env vars never override a running daemon or persisted Hub: they must be paired and match the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), and also fail on `STAR_HUB_READ_TOKEN` misuse or unapplied/corrupt config; `--local-only` is the sole per-session switch for `local_only`.",
+          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. Caller env vars never override a running daemon or persisted Hub: they must be paired and match the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), and also fail on `STAR_HUB_READ_TOKEN` misuse or unapplied/corrupt config; `--local-only` is the sole per-session switch for `local_only`.",
           "",
           "Acceptance vs completion & idempotency:",
           "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed` (failing on non-completed settlement or local abort signal). With `--detach`, exits 0 on durable dispatch acceptance (`sessionId`, `turnId`); retrieve settlement via `star wait <turnId>` or `star status <turnId>`.",
@@ -2670,7 +2670,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Local transcript scope:",
           "  Returns ordered local transcript entry summaries, tool-call links, and any detected gaps recorded on this node for a session or turn (combine a session ID with `--turn` to filter to one turn).",
           "  Follow up with `star entry <entryId>` for full entry content and payloads, or `star attachment <attachmentId> --out <file>` to extract locally retained inline attachments.",
-          "  Connects to or auto-starts the local node service on demand and does not download remote Hub history.",
+          "  Connects to or auto-starts the local node daemon on demand and does not download remote Hub history.",
         ]),
         fields: {
           id: {
@@ -2799,7 +2799,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Local inspection:",
           "  Retrieves one locally stored transcript record including full content, origin metadata, and any preserved raw payload.",
-          "  Pass `--session` to enforce ownership against a specific session. Connects to or auto-starts the local node service on demand.",
+          "  Pass `--session` to enforce ownership against a specific session. Connects to or auto-starts the local node daemon on demand.",
         ]),
         fields: {
           entryId: {
@@ -2924,7 +2924,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Delivery & references:",
           "  Writes locally stored inline attachment bytes to `--out` after verifying byte length and SHA-256 digest.",
-          "  Attachments recorded only as `external_reference` cannot be materialized locally and fail with structured reference metadata. Connects to or auto-starts the local node service on demand.",
+          "  Attachments recorded only as `external_reference` cannot be materialized locally and fail with structured reference metadata. Connects to or auto-starts the local node daemon on demand.",
         ]),
         fields: {
           attachmentId: {
@@ -3077,7 +3077,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Sparse accounting:",
           "  Reports directly observed token, cost, duration, and linked quota snapshots stored on this node per turn; unavailable metrics remain omitted rather than estimated or interpolated.",
-          "  Connects to or auto-starts the local node service on demand.",
+          "  Connects to or auto-starts the local node daemon on demand.",
         ]),
         fields: {
           sessionId: {

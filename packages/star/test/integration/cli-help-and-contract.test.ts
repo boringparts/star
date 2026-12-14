@@ -1012,7 +1012,11 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           });
           assert.equal(h.exitCode, 0);
           assert.match(h.stdout, /Notes/u);
-          assert.doesNotMatch(h.stdout, /(sqlite|daemon|hono|ipc|outbox)/iu);
+          assert.match(h.stdout, /local node daemon/u);
+          assert.doesNotMatch(
+            h.stdout,
+            /(sqlite|hono|ipc|outbox|config\.json|defaultHubUrl|local node service)/iu,
+          );
         }
 
         const daemonStopHelp = await runSourceCliCommand({
@@ -1196,7 +1200,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         );
         assert.doesNotMatch(
           transcriptHelp.stdout,
-          /(sqlite|daemon|hono|ipc|outbox)/iu,
+          /(sqlite|hono|ipc|outbox|config\.json|defaultHubUrl|local node service)/iu,
         );
 
         // `setup --help` documents `--no-hub` retaining credentials only for open sessions / pending archive uploads and pruning unreferenced retired hubs.
@@ -1329,10 +1333,22 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         });
         assert.equal(rootHelp.exitCode, 0);
         assert.doesNotMatch(rootHelp.stdout, /Transient Hub overrides/iu);
-        assert.match(rootHelp.stdout, /defaultHubUrl/u);
+        assert.doesNotMatch(rootHelp.stdout, /(config\.json|defaultHubUrl)/iu);
+        assert.match(rootHelp.stdout, /persisted Hub/iu);
         assert.match(rootHelp.stdout, /ARCHIVE_DESTINATION_CONFLICT/u);
         assert.match(rootHelp.stdout, /INCOMPLETE_HUB_ENV_PAIR/u);
         assert.match(rootHelp.stdout, /--local-only/u);
+
+        for (const cmd of ["create", "invoke"] as const) {
+          const cmdHelp = await runSourceCliCommand({
+            args: [cmd, "--help"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cmdHelp.exitCode, 0);
+          assert.doesNotMatch(cmdHelp.stdout, /(config\.json|defaultHubUrl)/iu);
+          assert.match(cmdHelp.stdout, /persisted Hub configuration/iu);
+        }
 
         const sendHelp = await runSourceCliCommand({
           args: ["send", "--help"],

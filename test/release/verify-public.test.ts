@@ -909,7 +909,7 @@ const makeFastAcceptanceRunner = (): PublicAcceptanceRunner => {
       observedImageId: spec.imageId,
       expectedPlatform: spec.platform,
       expectedNodeArch: spec.expectedNodeArch,
-      observedPlatform: spec.platform,
+      observedPlatform: "linux",
       observedNodeArch: spec.expectedNodeArch,
       expectedServiceName: "@star/api" as const,
       observedServiceName: "@star/api",
@@ -927,7 +927,7 @@ const makeFastAcceptanceRunner = (): PublicAcceptanceRunner => {
       instance,
       platform: spec.platform,
       expectedNodeArch: spec.expectedNodeArch,
-      observedPlatform: spec.platform,
+      observedPlatform: "linux",
       observedNodeArch: spec.expectedNodeArch,
       observedServiceName: "@star/api",
       observedServiceVersion: source.productVersion,
@@ -1437,7 +1437,23 @@ void describe("Public consumer release verification (controlled offline drills)"
       path.join(os.tmpdir(), "star-verify-pub-e2e-batch-"),
     );
     const copiedBatchDir = path.join(isolatedBatchRoot, "batch");
-    await cp(preparedDir, copiedBatchDir, { recursive: true });
+    await mkdir(copiedBatchDir, { recursive: true });
+    // Copy only the immutable prepared artifacts to avoid racing with concurrent
+    // @star/e2e writes to hub-runtime-evidence.json.tmp-* inside preparedDir.
+    for (const entryName of [
+      "release-batch.json",
+      "npm-candidates.json",
+      "hub-candidates.json",
+      "compose",
+      "npm",
+      "oci",
+    ] as const) {
+      await cp(
+        path.join(preparedDir, entryName),
+        path.join(copiedBatchDir, entryName),
+        { recursive: true },
+      );
+    }
 
     // Upgrade copied batch status to "passed" with runtime evidence so public verification accepts it.
     const copiedManifest = await readReleaseBatchManifest(copiedBatchDir);
@@ -1816,6 +1832,189 @@ void describe("Public consumer release verification (controlled offline drills)"
       assert.equal(nonHostCall.usePlatformFlag, true);
       assert.equal(hostCall.platform, expectedHostPlatform);
       assert.equal(hostCall.usePlatformFlag, false);
+
+      // Even if a higher 0.3.0 version also exists, latest pointing to verified 0.2.0 (> 0.1.0) remains valid.
+      const star030 = await packSyntheticNpmPackage({
+        workDir: fixture.rootDir,
+        name: "@boringparts/star",
+        version: "0.3.0",
+      });
+      const starHub030 = await packSyntheticNpmPackage({
+        workDir: fixture.rootDir,
+        name: "@boringparts/star-hub",
+        version: "0.3.0",
+      });
+      await fixture.npmServer.seedPackageVersion({
+        name: "@boringparts/star",
+        version: "0.3.0",
+        tarballPath: star030.tarballPath,
+      });
+      await fixture.npmServer.seedPackageVersion({
+        name: "@boringparts/star-hub",
+        version: "0.3.0",
+        tarballPath: starHub030.tarballPath,
+      });
+      fixture.npmServer.setDistTag("@boringparts/star", "latest", "0.2.0");
+      fixture.npmServer.setDistTag("@boringparts/star-hub", "latest", "0.2.0");
+
+      const amd64_030 = seedSyntheticPlatformOciManifest({
+        ociServer: fixture.ociServer,
+        repository: "boringparts/star-hub",
+        platform: "linux/amd64",
+        versionLabel: "0.3.0",
+      });
+      const arm64_030 = seedSyntheticPlatformOciManifest({
+        ociServer: fixture.ociServer,
+        repository: "boringparts/star-hub",
+        platform: "linux/arm64",
+        versionLabel: "0.3.0",
+      });
+      const index030 = buildMultiArchOciIndex([
+        makeFakeHubPlatformCandidate({
+          platform: "linux/amd64",
+          localTag: "star-hub-candidate:0.3.0-amd64",
+          imageId: amd64_030.imageId,
+          platformManifestDigest: amd64_030.platformManifestDigest,
+          platformManifestByteLength: amd64_030.platformManifestByteLength,
+          relativeArchivePath: "oci/amd64-030.tar",
+          archiveByteLength: 10,
+          archiveSha256: "sha256:" + "c".repeat(64),
+        }),
+        makeFakeHubPlatformCandidate({
+          platform: "linux/arm64",
+          localTag: "star-hub-candidate:0.3.0-arm64",
+          imageId: arm64_030.imageId,
+          platformManifestDigest: arm64_030.platformManifestDigest,
+          platformManifestByteLength: arm64_030.platformManifestByteLength,
+          relativeArchivePath: "oci/arm64-030.tar",
+          archiveByteLength: 10,
+          archiveSha256: "sha256:" + "d".repeat(64),
+        }),
+      ]);
+      fixture.ociServer.putManifestBytes({
+        repository: "boringparts/star-hub",
+        reference: "0.3.0",
+        mediaType: OCI_INDEX_MEDIA_TYPE,
+        bytes: Buffer.from(index030.bytes),
+      });
+
+      const backportWithNewerUnpointed = await verifyPublicRelease({
+        batchDir: fixture.batchDir,
+        expectedPlatformMode: "dual",
+        npmRegistryUrl: fixture.npmServer.url,
+        ociRegistryBaseUrl: fixture.ociServer.url,
+        composeUrl: fixture.composeUrl,
+        dockerPullRunner: makeFakePullRunner(fixture.pullCalls),
+        acceptanceRunner: makeFastAcceptanceRunner(),
+      });
+      assert.equal(
+        backportWithNewerUnpointed.receipt.oci.latestMatchedVersion,
+        "0.2.0",
+      );
+      assert.equal(
+        backportWithNewerUnpointed.receipt.oci.latestDigest,
+        index020Digest,
+      );
+      for (const pkg of backportWithNewerUnpointed.receipt.npmPackages) {
+        assert.equal(pkg.latestDistTag, "0.2.0");
+      }
+
+      // Regression to productVersion (latest === 0.1.0) while higher 0.2.0/0.3.0 exist MUST fail.
+      fixture.npmServer.setDistTag("@boringparts/star", "latest", "0.1.0");
+      await expectPublicError(
+        () =>
+          verifyPublicRelease({
+            batchDir: fixture.batchDir,
+            expectedPlatformMode: "dual",
+            npmRegistryUrl: fixture.npmServer.url,
+            ociRegistryBaseUrl: fixture.ociServer.url,
+            composeUrl: fixture.composeUrl,
+            dockerPullRunner: makeFakePullRunner(fixture.pullCalls),
+            acceptanceRunner: makeFastAcceptanceRunner(),
+          }),
+        "PUBLIC_NPM_LATEST_INVALID",
+      );
+      fixture.npmServer.setDistTag("@boringparts/star", "latest", "0.2.0");
+
+      // GHCR :latest pointing to backport 0.1.0 while higher 0.2.0/0.3.0 exist MUST fail.
+      const index010Resp = fixture.ociServer.getStoredManifest(
+        "boringparts/star-hub",
+        "0.1.0",
+      );
+      assert.ok(index010Resp !== undefined);
+      fixture.ociServer.putManifestBytes({
+        repository: "boringparts/star-hub",
+        reference: "latest",
+        mediaType: OCI_INDEX_MEDIA_TYPE,
+        bytes: Buffer.from(index010Resp.bytes),
+      });
+      await expectPublicError(
+        () =>
+          verifyPublicRelease({
+            batchDir: fixture.batchDir,
+            expectedPlatformMode: "dual",
+            npmRegistryUrl: fixture.npmServer.url,
+            ociRegistryBaseUrl: fixture.ociServer.url,
+            composeUrl: fixture.composeUrl,
+            dockerPullRunner: makeFakePullRunner(fixture.pullCalls),
+            acceptanceRunner: makeFastAcceptanceRunner(),
+          }),
+        "PUBLIC_GHCR_LATEST_INVALID",
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  void it("supports symmetric recovery when local .tgz and .oci.tar archives are absent while remote digests and compose match", async () => {
+    const fixture = await createSyntheticDualBatchFixture({
+      productVersion: "0.1.0",
+    });
+    try {
+      await rm(path.join(fixture.batchDir, "npm"), {
+        recursive: true,
+        force: true,
+      });
+      await rm(path.join(fixture.batchDir, "oci"), {
+        recursive: true,
+        force: true,
+      });
+
+      const result = await verifyPublicRelease({
+        batchDir: fixture.batchDir,
+        expectedPlatformMode: "dual",
+        npmRegistryUrl: fixture.npmServer.url,
+        ociRegistryBaseUrl: fixture.ociServer.url,
+        composeUrl: fixture.composeUrl,
+        dockerPullRunner: makeFakePullRunner(fixture.pullCalls),
+        acceptanceRunner: makeFastAcceptanceRunner(),
+      });
+      assert.equal(result.receipt.productVersion, "0.1.0");
+      assert.equal(result.receipt.npmPackages.length, 2);
+      assert.equal(result.receipt.oci.platforms.length, 2);
+
+      // Tampering a local .tgz when present still fails integrity verification before remote checks.
+      const firstPkgPath = path.join(
+        fixture.batchDir,
+        fixture.manifest.npmPackages[0]!.relativePath,
+      );
+      await mkdir(path.dirname(firstPkgPath), { recursive: true });
+      await writeFile(firstPkgPath, "tampered-tgz", "utf8");
+      await assert.rejects(
+        () =>
+          verifyPublicRelease({
+            batchDir: fixture.batchDir,
+            expectedPlatformMode: "dual",
+            npmRegistryUrl: fixture.npmServer.url,
+            ociRegistryBaseUrl: fixture.ociServer.url,
+            composeUrl: fixture.composeUrl,
+            dockerPullRunner: makeFakePullRunner(fixture.pullCalls),
+            acceptanceRunner: makeFastAcceptanceRunner(),
+          }),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.message.includes("BATCH_ARTIFACT_INTEGRITY_MISMATCH"),
+      );
     } finally {
       await fixture.cleanup();
     }

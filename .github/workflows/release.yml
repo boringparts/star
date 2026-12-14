@@ -43,7 +43,7 @@ jobs:
         with:
           platform-mode: dual
       - name: Verify release plan readiness
-        run: node --conditions=source scripts/release/release-plan.ts --mode release
+        run: pnpm run release:plan -- --mode release
       - name: Run dual-platform Full Check
         run: STAR_VERIFY_PLATFORMS=dual STAR_RELEASE_BATCH_DIR="$RUNNER_TEMP/star-release-batch" pnpm run check:full
       - name: Finalize verified release batch
@@ -51,7 +51,7 @@ jobs:
         env:
           STAR_VERIFY_PLATFORMS: dual
           STAR_RELEASE_BATCH_DIR: ${{ runner.temp }}/star-release-batch
-        run: node --conditions=source scripts/release/prepare-release-batch.ts --finalize-verified
+        run: pnpm run prepare:release-batch -- --finalize-verified
       - name: Upload verified release batch
         id: upload-batch
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -108,7 +108,7 @@ jobs:
         env:
           STAR_NPM_MODE: ${{ inputs.npm_publish_mode == 'oidc' && 'oidc' || 'verify-only' }}
         run: |
-          node --conditions=source scripts/release/publish-npm.ts \
+          pnpm run release:publish-npm -- \
             --batch-dir "${{ runner.temp }}/star-release-batch" \
             --mode "$STAR_NPM_MODE" \
             --expected-batch-id "${{ needs.verify.outputs.batch-id }}" \

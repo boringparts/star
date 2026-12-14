@@ -1905,4 +1905,80 @@ void describe("npm publication and recovery state machine", () => {
       assert.equal(await fileExists(receiptPath), false);
     }
   });
+
+  void it("Scenario E: succeeds when Hub .oci.tar archives are absent from batchDir while still rejecting tampered .oci.tar on disk", async (t) => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-pub-npm-e-"));
+    const registry = await ControlledNpmRegistryServer.start();
+    t.after(async () => {
+      await registry.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    });
+
+    const batchDir = path.join(tempRoot, "batch-no-oci");
+    const batch = await createVerifiedDualBatch({
+      batchDir,
+      productVersion: "0.1.0",
+      marker: "scenario-e-missing-oci",
+    });
+
+    await registry.seedPackageVersion({
+      name: "@boringparts/star",
+      version: "0.1.0",
+      tarballPath: batch.starTarballPath,
+      distTags: { latest: "0.1.0" },
+    });
+    await registry.seedPackageVersion({
+      name: "@boringparts/star-hub",
+      version: "0.1.0",
+      tarballPath: batch.starHubTarballPath,
+      distTags: { latest: "0.1.0" },
+    });
+
+    // Remove both Hub .oci.tar archives AND local npm tarballs -> recovery succeeds cleanly.
+    await rm(path.join(batchDir, "oci"), { recursive: true, force: true });
+    await rm(path.join(batchDir, "npm"), { recursive: true, force: true });
+
+    const receiptPath = path.join(tempRoot, "receipt-no-oci.json");
+    let publishCount = 0;
+    const result = await publishNpmBatch({
+      batchDir,
+      mode: "oidc",
+      expectedBatchId: batch.manifest.batchId,
+      expectedGitCommitSha: batch.manifest.gitCommitSha,
+      expectedProductVersion: "0.1.0",
+      receiptPath,
+      registryUrl: registry.url,
+      publishRunner: async () => {
+        publishCount += 1;
+      },
+    });
+    assert.equal(publishCount, 0);
+    assert.equal(result.receipt.status, "verified");
+    assert.equal(await fileExists(receiptPath), true);
+
+    // If an .oci.tar is present on disk and tampered, publishNpmBatch still rejects it before querying npm.
+    const ociPath = path.join(
+      batchDir,
+      batch.manifest.hub.platforms[0]!.relativeArchivePath,
+    );
+    await mkdir(path.dirname(ociPath), { recursive: true });
+    await writeFile(ociPath, "corrupted-oci-archive", "utf8");
+    registry.clearRequests();
+    await assert.rejects(
+      () =>
+        publishNpmBatch({
+          batchDir,
+          mode: "oidc",
+          receiptPath,
+          registryUrl: registry.url,
+          publishRunner: async () => {
+            publishCount += 1;
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ReleaseBatchError &&
+        err.code === "BATCH_ARTIFACT_INTEGRITY_MISMATCH",
+    );
+    assert.equal(registry.requests.length, 0);
+  });
 });

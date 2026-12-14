@@ -151,14 +151,11 @@ const PUBLIC_API_LABEL = "Hub Server (ghcr.io/boringparts/star-hub)";
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 const GIT_SHA_PATTERN = /^[0-9a-f]{40}$/u;
 
-const INTERNAL_NOISE_PATTERNS = [
-  /\bupdated dependencies\b/iu,
-  /^no changes in this release\.?$/iu,
-  /workspace:\*/iu,
-  /@star\/protocol\b/iu,
-  /@star\/tooling-config\b/iu,
-  /@star\/e2e\b/iu,
-];
+const UPDATED_DEPENDENCIES_HEADER_PATTERN =
+  /^(?:(?:\[`?[0-9a-f]{7,40}`?\]\([^)]+\)|`?[0-9a-f]{7,40}`?):?\s+)?updated dependencies(?:\s+\[[^\]]+\])?\s*:?\s*$/iu;
+
+const PURE_DEPENDENCY_BUMP_LINE_PATTERN =
+  /^(?:updated dependencies(?:\s+\[[^\]]+\])?\s*:?|@star\/[A-Za-z0-9._-]+@(?:workspace:\*|\d+\.\d+\.\d+(?:[-+][^\s]+)?)|(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+@workspace:\*)\s*$/iu;
 
 const INTERNAL_PACKAGE_LEAK_PATTERN = /@star\/[A-Za-z0-9._-]+/iu;
 
@@ -242,6 +239,41 @@ function sanitizePublicText(text: string): string {
     );
 }
 
+function formatFallbackInternalPackageLabel(packageName: string): string {
+  if (packageName === "protocol") {
+    return "internal protocol";
+  }
+  if (packageName === "tooling-config") {
+    return "internal tooling";
+  }
+  if (packageName === "e2e") {
+    return "internal end-to-end tests";
+  }
+  if (packageName.startsWith("api/")) {
+    return `Hub Server (${packageName.slice("api/".length)})`;
+  }
+  if (packageName.startsWith("api-")) {
+    return `internal Hub Server (${packageName.slice("api-".length)})`;
+  }
+  return `internal ${packageName.replace(/\//gu, " ")}`;
+}
+
+function sanitizePublicChangelogText(text: string): string {
+  // Map `@star/api` to the public container label first, then replace any remaining
+  // internal `@star/*` workspace identifiers so user-authored bullets never leak them.
+  return sanitizePublicText(text)
+    .replace(
+      /`@star\/([A-Za-z0-9._/-]+?)(?:@[^\s`]+)?`/gu,
+      (_match, packageName: string) =>
+        formatFallbackInternalPackageLabel(packageName),
+    )
+    .replace(
+      /@star\/([A-Za-z0-9._/-]+?)(?:@[^\s,;:.)\]'"!?]+)?(?=$|[\s,;:.)\]'"!?])/gu,
+      (_match, packageName: string) =>
+        formatFallbackInternalPackageLabel(packageName),
+    );
+}
+
 function matchFenceOpen(line: string): CodeFenceState | undefined {
   const match = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
   if (match === null) {
@@ -293,18 +325,28 @@ function extractNonFencedLines(text: string): string[] {
   return nonFenced;
 }
 
-function isInternalNoiseLine(rawLine: string): boolean {
-  const trimmed = rawLine.trim();
-  if (trimmed.length === 0) {
+function isUpdatedDependenciesHeader(rawWithoutBullet: string): boolean {
+  return UPDATED_DEPENDENCIES_HEADER_PATTERN.test(rawWithoutBullet.trim());
+}
+
+function isNoChangesPlaceholder(rawWithoutBullet: string): boolean {
+  return /^no changes in this release\.?$/iu.test(
+    stripCommitPrefix(rawWithoutBullet).trim(),
+  );
+}
+
+function isPureDependencyBumpLine(rawLine: string): boolean {
+  const withoutBullet = rawLine
+    .trim()
+    .replace(/^[-*]\s+/u, "")
+    .trim();
+  if (withoutBullet.length === 0) {
     return false;
   }
-  const withoutBullet = trimmed.replace(/^[-*]\s+/u, "");
-  if (INTERNAL_NOISE_PATTERNS.some((pattern) => pattern.test(withoutBullet))) {
-    return true;
-  }
-  // After mapping `@star/api`, any remaining `@star/*` package name is internal noise.
-  const mapped = sanitizePublicText(withoutBullet);
-  return INTERNAL_PACKAGE_LEAK_PATTERN.test(mapped);
+  return (
+    isNoChangesPlaceholder(withoutBullet) ||
+    PURE_DEPENDENCY_BUMP_LINE_PATTERN.test(withoutBullet)
+  );
 }
 
 function isBreakingSignal(text: string): boolean {
@@ -492,7 +534,7 @@ function parseComponentSection(
   ): void => {
     const bucket = guidanceTarget(kind);
     if (options?.inFence === true) {
-      bucket.push(sanitizePublicText(line).trimEnd());
+      bucket.push(sanitizePublicChangelogText(line).trimEnd());
       return;
     }
     if (line.trim().length === 0) {
@@ -501,10 +543,10 @@ function parseComponentSection(
       }
       return;
     }
-    const cleaned = sanitizePublicText(line).trimEnd();
-    if (!isInternalNoiseLine(cleaned)) {
-      bucket.push(cleaned);
+    if (isPureDependencyBumpLine(line)) {
+      return;
     }
+    bucket.push(sanitizePublicChangelogText(line).trimEnd());
   };
 
   const findNextNonBlankLine = (fromIndex: number): string | undefined => {
@@ -521,12 +563,15 @@ function parseComponentSection(
     if (activeStandaloneFenceLines === undefined) {
       return;
     }
+    const rawCombinedText = activeStandaloneFenceLines
+      .map((line) => line.trimEnd())
+      .join("\n");
     const combinedText = activeStandaloneFenceLines
-      .map((line) => sanitizePublicText(line).trimEnd())
+      .map((line) => sanitizePublicChangelogText(line).trimEnd())
       .join("\n");
     activeStandaloneFenceLines = undefined;
     const isBreakingItem =
-      activeStandaloneFenceBreaking || isBreakingSignal(combinedText);
+      activeStandaloneFenceBreaking || isBreakingSignal(rawCombinedText);
     activeStandaloneFenceBreaking = false;
     if (isBreakingItem) {
       hasBreaking = true;
@@ -542,29 +587,52 @@ function parseComponentSection(
     if (activeBulletLines === undefined) {
       return;
     }
-    const cleanedLines = activeBulletLines
-      .map((item) => ({
-        text: sanitizePublicText(item.text),
-        inFence: item.inFence,
-      }))
-      .filter((item) => item.inFence || !isInternalNoiseLine(item.text));
+    const bufferedLines = activeBulletLines;
     const indentWidth = activeBulletIndentWidth;
     activeBulletLines = undefined;
     activeBulletIndentWidth = 2;
+    const bulletFlaggedBreaking = activeBulletBreaking;
+    activeBulletBreaking = false;
 
-    if (cleanedLines.length === 0) {
-      activeBulletBreaking = false;
+    if (bufferedLines.length === 0) {
       return;
     }
 
-    const firstLine = cleanedLines[0]!.text.replace(/^[-*]\s+/u, "").trim();
-    if (firstLine.length === 0 || isInternalNoiseLine(firstLine)) {
-      activeBulletBreaking = false;
+    const rawFirstLine = bufferedLines[0]!.text.replace(/^[-*]\s+/u, "").trim();
+    if (rawFirstLine.length === 0) {
+      return;
+    }
+
+    const rawRestLines = bufferedLines
+      .slice(1)
+      .map((item) =>
+        item.inFence
+          ? item.text.trimEnd()
+          : dedentBulletLine(item.text, indentWidth),
+      );
+    const rawCombinedText =
+      rawRestLines.length > 0
+        ? `${rawFirstLine}\n${rawRestLines.join("\n")}`
+        : rawFirstLine;
+    // Evaluate breaking status on the raw bullet block before dropping pure
+    // dependency-bump sub-bullets or sanitizing internal `@star/*` names.
+    const isBreakingItem =
+      bulletFlaggedBreaking || isBreakingSignal(rawCombinedText);
+
+    if (!isBreakingItem && isPureDependencyBumpLine(rawFirstLine)) {
+      return;
+    }
+
+    const firstLine = sanitizePublicChangelogText(rawFirstLine).trim();
+    if (firstLine.length === 0) {
       return;
     }
 
     const normalizedRest: string[] = [];
-    for (const item of cleanedLines.slice(1)) {
+    for (const item of bufferedLines.slice(1)) {
+      if (!item.inFence && isPureDependencyBumpLine(item.text)) {
+        continue;
+      }
       const dedented = dedentBulletLine(item.text, indentWidth);
       if (!item.inFence && dedented.length === 0) {
         if (
@@ -574,7 +642,7 @@ function parseComponentSection(
           normalizedRest.push("");
         }
       } else {
-        normalizedRest.push(dedented);
+        normalizedRest.push(sanitizePublicChangelogText(dedented));
       }
     }
     while (
@@ -588,8 +656,6 @@ function parseComponentSection(
       normalizedRest.length > 0
         ? `${firstLine}\n${normalizedRest.join("\n")}`
         : firstLine;
-    const isBreakingItem =
-      activeBulletBreaking || isBreakingSignal(combinedText);
     if (isBreakingItem) {
       hasBreaking = true;
     }
@@ -598,7 +664,6 @@ function parseComponentSection(
       text: combinedText,
       breaking: isBreakingItem,
     });
-    activeBulletBreaking = false;
   };
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
@@ -721,18 +786,11 @@ function parseComponentSection(
       const withoutMarker = rawLine
         .slice(topLevelBulletMatch[1]!.length)
         .trim();
-      if (
-        /^(?:\[?[0-9a-f]{7,40}\]?(?:\([^)]+\))?:?\s*)?updated dependencies\b/iu.test(
-          withoutMarker,
-        )
-      ) {
+      if (isUpdatedDependenciesHeader(withoutMarker)) {
         skipUpdatedDependenciesBlock = true;
         continue;
       }
       skipUpdatedDependenciesBlock = false;
-      if (isInternalNoiseLine(rawLine)) {
-        continue;
-      }
       activeBulletIndentWidth = Math.max(2, topLevelBulletMatch[1]!.length);
       activeBulletLines = [{ text: rawLine, inFence: false }];
       activeBulletBreaking =
@@ -796,12 +854,10 @@ function parseComponentSection(
         continue;
       }
       if (/^\s+/u.test(rawLine)) {
-        if (!isInternalNoiseLine(rawLine)) {
-          activeBulletLines.push({ text: rawLine, inFence: false });
-          if (isBreakingSignal(rawLine)) {
-            activeBulletBreaking = true;
-            hasBreaking = true;
-          }
+        activeBulletLines.push({ text: rawLine, inFence: false });
+        if (isBreakingSignal(rawLine)) {
+          activeBulletBreaking = true;
+          hasBreaking = true;
         }
         continue;
       }
@@ -809,23 +865,30 @@ function parseComponentSection(
       activeGuidanceField = undefined;
     }
 
-    if (trimmed.length === 0 || isInternalNoiseLine(trimmed)) {
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const rawBreaking =
+      currentSectionKind === "major" ||
+      currentSectionKind === "breaking" ||
+      isBreakingSignal(trimmed);
+    if (
+      !rawBreaking &&
+      (isUpdatedDependenciesHeader(trimmed) ||
+        isPureDependencyBumpLine(trimmed))
+    ) {
       continue;
     }
 
-    // Standalone paragraph text inside a release section (e.g., `No changes in this release.` already skipped).
-    const sanitized = sanitizePublicText(trimmed);
-    const breaking =
-      currentSectionKind === "major" ||
-      currentSectionKind === "breaking" ||
-      isBreakingSignal(sanitized);
-    if (breaking) {
+    // Standalone paragraph text inside a release section.
+    const sanitized = sanitizePublicChangelogText(trimmed);
+    if (rawBreaking) {
       hasBreaking = true;
     }
     entries.push({
       key: normalizeDeduplicationKey(sanitized),
       text: sanitized,
-      breaking,
+      breaking: rawBreaking,
     });
   }
 
@@ -1269,12 +1332,12 @@ export async function generateProductReleaseNotes(
     "## Verified Artifacts & Provenance",
     "",
     `- **Git Commit SHA**: \`${gitCommitSha}\``,
-    `- **Verification Batch ID**: \`${batchId}\``,
+    `- **Release Batch**: \`${batchId}\``,
     `- **Node CLI & SDK (\`@boringparts/star@${productVersion}\`)**: \`${starPkg.sha512Integrity}\``,
     `- **Archive Query CLI (\`@boringparts/star-hub@${productVersion}\`)**: \`${starHubPkg.sha512Integrity}\``,
     `- **Hub Server Multi-Arch OCI Index (\`${imageRepo}:${productVersion}\`)**: \`${hubMultiArchDigest}\``,
-    `- **Hub Server \`linux/amd64\`**: platformManifestDigest=\`${amd64.platformManifestDigest}\`, imageId=\`${amd64.imageId}\``,
-    `- **Hub Server \`linux/arm64\`**: platformManifestDigest=\`${arm64.platformManifestDigest}\`, imageId=\`${arm64.imageId}\``,
+    `- **Hub Server \`linux/amd64\`**: Manifest Digest \`${amd64.platformManifestDigest}\`, Image ID \`${amd64.imageId}\``,
+    `- **Hub Server \`linux/arm64\`**: Manifest Digest \`${arm64.platformManifestDigest}\`, Image ID \`${arm64.imageId}\``,
     ...(composeSha256 !== undefined
       ? [`- **Standalone \`compose.yaml\` SHA-256**: \`${composeSha256}\``]
       : []),

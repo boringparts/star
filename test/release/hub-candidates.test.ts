@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -22,6 +29,7 @@ import {
   writeJsonAtomic,
   type HubCandidatesManifest,
 } from "@star/tooling-config/hub-candidates";
+import { resolveReleaseBatchDir as resolveNpmReleaseBatchDir } from "@star/tooling-config/npm-candidates";
 
 import {
   deterministicGzip,
@@ -182,9 +190,11 @@ async function buildSyntheticRawOciTar(options: {
 }
 
 void describe("Hub candidates contract and native OCI archive preparation", () => {
-  void it("resolves worktree-isolated batch directories consistently across packages and honors STAR_RELEASE_BATCH_DIR", () => {
+  void it("resolves worktree-isolated batch directories consistently across packages, symlinks, relative overrides, and honors STAR_RELEASE_BATCH_DIR", async () => {
     const repoRoot = path.resolve(import.meta.dirname, "../..");
     const e2eDir = path.join(repoRoot, "packages/e2e");
+
+    assert.equal(resolveReleaseBatchDir, resolveNpmReleaseBatchDir);
 
     const fromRoot = resolveReleaseBatchDir({ cwd: repoRoot, env: {} });
     const fromE2e = resolveReleaseBatchDir({ cwd: e2eDir, env: {} });
@@ -205,6 +215,35 @@ void describe("Hub candidates contract and native OCI archive preparation", () =
       env: { STAR_RELEASE_BATCH_DIR: "/tmp/explicit-release-batch" },
     });
     assert.equal(overridden, "/tmp/explicit-release-batch");
+
+    const relativeEnv = resolveReleaseBatchDir({
+      cwd: e2eDir,
+      env: { STAR_RELEASE_BATCH_DIR: "rel-batch" },
+    });
+    assert.equal(relativeEnv, path.join(e2eDir, "rel-batch"));
+
+    const relativeExplicit = resolveReleaseBatchDir({
+      cwd: e2eDir,
+      batchDir: "explicit-rel",
+      env: {},
+    });
+    assert.equal(relativeExplicit, path.join(e2eDir, "explicit-rel"));
+
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-wt-symlink-"));
+    try {
+      const symlinkWorktree = path.join(tempRoot, "repo-link");
+      await symlink(repoRoot, symlinkWorktree);
+      assert.equal(
+        resolveReleaseBatchDir({ cwd: symlinkWorktree, env: {} }),
+        fromRoot,
+      );
+      assert.equal(
+        resolveNpmReleaseBatchDir({ cwd: symlinkWorktree, env: {} }),
+        fromRoot,
+      );
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
   });
 
   void it("maps supported Linux Docker daemon platforms and rejects unsupported platforms", () => {

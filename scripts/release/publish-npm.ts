@@ -864,6 +864,7 @@ export async function publishNpmBatch(
     expectedPlatformMode: "dual",
     allowZeroVersion: false,
     allowMissingNpmTarballs: true,
+    allowMissingHubArchives: true,
     inspectOciArchiveContents: options.inspectOciArchiveContents,
   });
 

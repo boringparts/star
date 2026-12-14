@@ -62,7 +62,9 @@ import { EXPECTED_HUB_OCI_LABELS } from "../../scripts/release/prepare-hub-image
 import {
   finalizeReleaseBatch,
   prepareReleaseBatch,
+  runPrepareReleaseBatchCli,
 } from "../../scripts/release/prepare-release-batch.ts";
+import { ReleaseNotesError } from "../../scripts/release/release-notes.ts";
 import {
   ReleasePlanError,
   runReleasePlanCli,
@@ -108,9 +110,82 @@ async function expectBatchError(
   return caught;
 }
 
+async function writeWorkspaceChangelogs(
+  workspaceRoot: string,
+  version: string,
+  mode:
+    | "valid"
+    | "missing-section"
+    | "breaking-no-migration"
+    | "breaking-with-migration",
+): Promise<void> {
+  const starDir = path.join(workspaceRoot, "packages/star");
+  const starHubDir = path.join(workspaceRoot, "packages/star-hub");
+  const apiDir = path.join(workspaceRoot, "apps/api");
+  await Promise.all([
+    mkdir(starDir, { recursive: true }),
+    mkdir(starHubDir, { recursive: true }),
+    mkdir(apiDir, { recursive: true }),
+  ]);
+
+  if (mode === "missing-section") {
+    await writeFile(
+      path.join(starDir, "CHANGELOG.md"),
+      "# @boringparts/star\n\n## 0.0.9\n\n### Patch Changes\n\n- Earlier release.\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(starHubDir, "CHANGELOG.md"),
+      `# @boringparts/star-hub\n\n## ${version}\n\n### Minor Changes\n\n- Archive query improvements.\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(apiDir, "CHANGELOG.md"),
+      `# @star/api\n\n## ${version}\n\n### Minor Changes\n\n- Hub health improvements.\n`,
+      "utf8",
+    );
+    return;
+  }
+
+  const starEntry =
+    mode === "breaking-no-migration"
+      ? `- BREAKING CHANGE: Require v2 archive manifest payload.\n`
+      : mode === "breaking-with-migration"
+        ? [
+            "- BREAKING CHANGE: Require v2 archive manifest payload.",
+            "  **Impact:** 0.0.x nodes cannot upload sessions to the 0.1.0 Hub Server.",
+            "  **Upgrade Order:** 1. Upgrade Hub Server to 0.1.0; 2. Upgrade star nodes and star-hub CLI.",
+            "  **Migration:** Back up Hub data before restarting the container.",
+          ].join("\n") + "\n"
+        : `- abc1234: Add synchronized product release support.\n`;
+
+  await writeFile(
+    path.join(starDir, "CHANGELOG.md"),
+    `# @boringparts/star\n\n## ${version}\n\n### Minor Changes\n\n${starEntry}`,
+    "utf8",
+  );
+  await writeFile(
+    path.join(starHubDir, "CHANGELOG.md"),
+    `# @boringparts/star-hub\n\n## ${version}\n\n### Minor Changes\n\n- def5678: Add synchronized archive query support.\n`,
+    "utf8",
+  );
+  await writeFile(
+    path.join(apiDir, "CHANGELOG.md"),
+    `# @star/api\n\n## ${version}\n\n### Minor Changes\n\n- 1122334: Add synchronized Hub Server support.\n`,
+    "utf8",
+  );
+}
+
 async function createIsolatedProductWorkspace(options: {
   readonly version: string;
   readonly unconsumedChangeset?: boolean | undefined;
+  readonly changelogs?:
+    | "none"
+    | "valid"
+    | "missing-section"
+    | "breaking-no-migration"
+    | "breaking-with-migration"
+    | undefined;
 }): Promise<{
   readonly workspaceRoot: string;
   readonly cleanup: () => Promise<void>;
@@ -168,6 +243,16 @@ async function createIsolatedProductWorkspace(options: {
           "utf8",
         );
       }
+    }
+
+    const changelogMode =
+      options.changelogs ?? (options.version === "0.0.0" ? "none" : "valid");
+    if (changelogMode !== "none") {
+      await writeWorkspaceChangelogs(
+        workspaceRoot,
+        options.version,
+        changelogMode,
+      );
     }
 
     return {
@@ -607,14 +692,10 @@ void describe("Release batch contract, finalization, recovery, and shared regist
   });
 
   void it("release-plan CLI blocks 0.0.0 and unconsumed changesets in --mode release and succeeds on a clean release workspace", async () => {
-    const zeroCli = captureCliStreams();
-    const zeroExit = await runReleasePlanCli(
-      ["--mode", "release", "--workspace-root", REPO_ROOT],
-      { stdout: zeroCli.stdout, stderr: zeroCli.stderr },
-    );
-    assert.equal(zeroExit, 1);
-    assert.match(zeroCli.readStderr(), /UNRELEASED_ZERO_VERSION/u);
-
+    const zeroWs = await createIsolatedProductWorkspace({
+      version: "0.0.0",
+      unconsumedChangeset: false,
+    });
     const unconsumedWs = await createIsolatedProductWorkspace({
       version: "0.1.0",
       unconsumedChangeset: true,
@@ -624,6 +705,14 @@ void describe("Release batch contract, finalization, recovery, and shared regist
       unconsumedChangeset: false,
     });
     try {
+      const zeroCli = captureCliStreams();
+      const zeroExit = await runReleasePlanCli(
+        ["--mode", "release", "--workspace-root", zeroWs.workspaceRoot],
+        { stdout: zeroCli.stdout, stderr: zeroCli.stderr },
+      );
+      assert.equal(zeroExit, 1);
+      assert.match(zeroCli.readStderr(), /UNRELEASED_ZERO_VERSION/u);
+
       const unconsumedCli = captureCliStreams();
       const unconsumedExit = await runReleasePlanCli(
         ["--mode", "release", "--workspace-root", unconsumedWs.workspaceRoot],
@@ -635,6 +724,7 @@ void describe("Release batch contract, finalization, recovery, and shared regist
       const okCli = captureCliStreams();
       const okExit = await runReleasePlanCli(
         [
+          "--",
           "--mode",
           "release",
           "--workspace-root",
@@ -647,6 +737,7 @@ void describe("Release batch contract, finalization, recovery, and shared regist
       const parsedPlan = parseJsonRecord(okCli.readStdout());
       assert.equal(parsedPlan.productVersion, "0.1.0");
     } finally {
+      await zeroWs.cleanup();
       await unconsumedWs.cleanup();
       await cleanWs.cleanup();
     }
@@ -698,6 +789,72 @@ void describe("Release batch contract, finalization, recovery, and shared regist
           }),
         "BATCH_NOT_VERIFIED",
       );
+
+      // Finalize fails fast on missing/incomplete changelogs BEFORE writing a "passed" batch.
+      const missingSectionWs = await createIsolatedProductWorkspace({
+        version: "0.1.0",
+        changelogs: "missing-section",
+      });
+      const breakingNoMigrationWs = await createIsolatedProductWorkspace({
+        version: "0.1.0",
+        changelogs: "breaking-no-migration",
+      });
+      try {
+        await assert.rejects(
+          () =>
+            finalizeReleaseBatch({
+              workspaceRoot: missingSectionWs.workspaceRoot,
+              batchDir: originalBatchDir,
+              env: { GITHUB_SHA: commitSha },
+            }),
+          (err: unknown) =>
+            err instanceof ReleaseNotesError &&
+            err.code === "RELEASE_NOTES_MISSING",
+        );
+        assert.equal(
+          (await readReleaseBatchManifest(originalBatchDir)).verification
+            .status,
+          "prepared",
+        );
+
+        await assert.rejects(
+          () =>
+            finalizeReleaseBatch({
+              workspaceRoot: breakingNoMigrationWs.workspaceRoot,
+              batchDir: originalBatchDir,
+              env: { GITHUB_SHA: commitSha },
+            }),
+          (err: unknown) =>
+            err instanceof ReleaseNotesError &&
+            err.code === "RELEASE_NOTES_MIGRATION_MISSING",
+        );
+        assert.equal(
+          (await readReleaseBatchManifest(originalBatchDir)).verification
+            .status,
+          "prepared",
+        );
+      } finally {
+        await missingSectionWs.cleanup();
+        await breakingNoMigrationWs.cleanup();
+      }
+
+      // Candidate mode works cleanly for 0.0.0 without CHANGELOG.md files.
+      const candidateZeroBatchDir = path.join(tempRoot, "candidate-zero-batch");
+      await seedDualCandidateBatch({
+        batchDir: candidateZeroBatchDir,
+        gitCommitSha: commitSha,
+        productVersion: "0.0.0",
+        variantMarker: "candidate-zero",
+      });
+      const preparedZero = await prepareReleaseBatch({
+        workspaceRoot: zeroWs.workspaceRoot,
+        batchDir: candidateZeroBatchDir,
+        verifyPlatforms: "dual",
+        env: {},
+        resolveGitHeadSha: async () => commitSha,
+      });
+      assert.equal(preparedZero.manifest.productVersion, "0.0.0");
+      assert.equal(preparedZero.manifest.verification.status, "prepared");
 
       // Finalize rejects 0.0.0 and unconsumed changesets before promoting status.
       await assert.rejects(
@@ -1605,5 +1762,115 @@ void describe("Release batch contract, finalization, recovery, and shared regist
       (err: unknown) =>
         err instanceof OciRegistryError && err.code === "OCI_TIMEOUT",
     );
+  });
+
+  void it("wraps invalid OCI config JSON as BATCH_ARTIFACT_INTEGRITY_MISMATCH and supports leading '--' in prepare-release-batch CLI", async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-oci-json-"));
+    try {
+      const stage = path.join(tempRoot, "stage");
+      const blobsDir = path.join(stage, "blobs", "sha256");
+      await mkdir(blobsDir, { recursive: true });
+
+      const layerBytes = deterministicGzip(Buffer.from("layer", "utf8"));
+      const layerDigest = sha256Digest(layerBytes);
+      await writeFile(
+        path.join(blobsDir, layerDigest.slice("sha256:".length)),
+        layerBytes,
+      );
+
+      const invalidConfigBytes = Buffer.from("{invalid-config-json", "utf8");
+      const configDigest = sha256Digest(invalidConfigBytes);
+      await writeFile(
+        path.join(blobsDir, configDigest.slice("sha256:".length)),
+        invalidConfigBytes,
+      );
+
+      const manifestBytes = Buffer.from(
+        JSON.stringify({
+          schemaVersion: 2,
+          mediaType: OCI_MANIFEST_MEDIA_TYPE,
+          config: {
+            mediaType: "application/vnd.oci.image.config.v1+json",
+            digest: configDigest,
+            size: invalidConfigBytes.byteLength,
+          },
+          layers: [
+            {
+              mediaType: "application/vnd.oci.image.layer.v1.tar+gzip",
+              digest: layerDigest,
+              size: layerBytes.byteLength,
+            },
+          ],
+        }),
+        "utf8",
+      );
+      const manifestDigest = sha256Digest(manifestBytes);
+      await writeFile(
+        path.join(blobsDir, manifestDigest.slice("sha256:".length)),
+        manifestBytes,
+      );
+      await writeFile(
+        path.join(stage, "oci-layout"),
+        JSON.stringify({ imageLayoutVersion: "1.0.0" }),
+        "utf8",
+      );
+      await writeFile(
+        path.join(stage, "index.json"),
+        JSON.stringify({
+          schemaVersion: 2,
+          mediaType: OCI_INDEX_MEDIA_TYPE,
+          manifests: [
+            {
+              mediaType: OCI_MANIFEST_MEDIA_TYPE,
+              digest: manifestDigest,
+              size: manifestBytes.byteLength,
+              platform: { os: "linux", architecture: "amd64" },
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      const archivePath = path.join(tempRoot, "bad-config.oci.tar");
+      await execFileAsync("tar", [
+        "--sort=name",
+        "--mtime=@0",
+        "--owner=0",
+        "--group=0",
+        "--numeric-owner",
+        "-cf",
+        archivePath,
+        "-C",
+        stage,
+        "oci-layout",
+        "index.json",
+        "blobs",
+      ]);
+
+      await expectBatchError(
+        () =>
+          verifyOciArchiveInternalIntegrity({
+            archivePath,
+            expectedPlatform: "linux/amd64",
+            expectedImageId: configDigest,
+            expectedPlatformManifestDigest: manifestDigest,
+            expectedPlatformManifestByteLength: manifestBytes.byteLength,
+          }),
+        "BATCH_ARTIFACT_INTEGRITY_MISMATCH",
+      );
+
+      const cliStreams = captureCliStreams();
+      const badCliCode = await runPrepareReleaseBatchCli(
+        ["--", "--unknown-flag"],
+        { stdout: cliStreams.stdout, stderr: cliStreams.stderr },
+      );
+      assert.equal(badCliCode, 2);
+      assert.match(
+        cliStreams.readStderr(),
+        /Unknown argument: --unknown-flag/u,
+      );
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -265,18 +265,19 @@ function parseCliArgs(argv: readonly string[]): {
   readonly batchDir?: string | undefined;
   readonly workspaceRoot?: string | undefined;
 } {
+  const effectiveArgv = argv[0] === "--" ? argv.slice(1) : argv;
   let batchDir: string | undefined;
   let workspaceRoot: string | undefined;
-  for (let index = 0; index < argv.length; index++) {
-    const arg = argv[index];
+  for (let index = 0; index < effectiveArgv.length; index++) {
+    const arg = effectiveArgv[index];
     if (arg === "--batch-dir") {
-      const next = argv[++index];
+      const next = effectiveArgv[++index];
       if (next === undefined || next.trim().length === 0) {
         throw new Error("--batch-dir requires a non-empty path argument.");
       }
       batchDir = next;
     } else if (arg === "--workspace-root") {
-      const next = argv[++index];
+      const next = effectiveArgv[++index];
       if (next === undefined || next.trim().length === 0) {
         throw new Error("--workspace-root requires a non-empty path argument.");
       }

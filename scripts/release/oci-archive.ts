@@ -461,8 +461,9 @@ async function resolvePlatformManifestFromUnpackedOci(
 
 /**
  * Normalizes a raw `docker buildx --output type=oci` or `docker save` archive into
- * a deterministic, gzip-compressed, dual-compatible `.oci.tar` containing both OCI
- * Image Layout (`oci-layout`, `index.json`, `blobs/sha256/*`) and Docker `manifest.json`.
+ * a deterministic, uncompressed POSIX `.oci.tar` archive (with gzip-compressed image
+ * layer blobs) compatible with both OCI Image Layout (`oci-layout`, `index.json`,
+ * `blobs/sha256/*`) and Docker `manifest.json`.
  */
 export async function normalizeOciArchive(options: {
   readonly rawTarPath: string;
