@@ -7,15 +7,33 @@ import type {
   ExecutionTarget,
   KnownHarness,
   ObservedTarget,
+  QuotaSnapshot,
+  QuotaWindow,
+  QuotaWindowScope,
   SessionArchiveSyncStatus,
+  SessionLedgerResponse,
   SessionListResponse,
   SessionStatusResponse,
+  SessionTranscriptResponse,
   TargetDivergence,
+  TokenUsage,
+  ToolCall,
+  ToolCallStatus,
+  TranscriptAttachmentRef,
+  TranscriptCompleteness,
+  TranscriptEntryIndex,
+  TranscriptEntryKind,
+  TranscriptEntryRole,
+  TranscriptRecord,
+  TranscriptToolCall,
   Turn,
   TurnError,
   TurnErrorCode,
   TurnStatus,
   TurnStatusResponse,
+  UsageCost,
+  UsageCostSource,
+  UsageLedgerEntry,
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
@@ -30,15 +48,33 @@ export type {
   ExecutionTarget,
   KnownHarness,
   ObservedTarget,
+  QuotaSnapshot,
+  QuotaWindow,
+  QuotaWindowScope,
   SessionArchiveSyncStatus,
+  SessionLedgerResponse,
   SessionListResponse,
   SessionStatusResponse,
+  SessionTranscriptResponse,
   TargetDivergence,
+  TokenUsage,
+  ToolCall,
+  ToolCallStatus,
+  TranscriptAttachmentRef,
+  TranscriptCompleteness,
+  TranscriptEntryIndex,
+  TranscriptEntryKind,
+  TranscriptEntryRole,
+  TranscriptRecord,
+  TranscriptToolCall,
   Turn,
   TurnError,
   TurnErrorCode,
   TurnStatus,
   TurnStatusResponse,
+  UsageCost,
+  UsageCostSource,
+  UsageLedgerEntry,
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
@@ -48,6 +84,18 @@ export type {
 export type SessionId = string;
 /** Identifier of a dispatched turn (`trn_*`). */
 export type TurnId = string;
+/** Identifier of a transcript entry (`ent_*` / `gap_*`). */
+export type EntryId = string;
+/** Alias for a transcript entry identifier. */
+export type TranscriptItemId = EntryId;
+/** Identifier of an attachment (`att_*`). */
+export type AttachmentId = string;
+/** Identifier of a tool call. */
+export type ToolCallId = string;
+/** Identifier of a usage ledger row (`ldg_*`). */
+export type LedgerId = string;
+/** Identifier of a quota snapshot (`qta_*`). */
+export type SnapshotId = string;
 /** Derived session summary status (`created`, `idle`, `closed`, `aborted`, etc.). */
 export type SessionStatus = AgentSessionSummaryStatus;
 /** Target harness identifier. */
@@ -104,6 +152,67 @@ export type GetStatusInput = {
 /** Discriminated union returned by `StarClient.getStatus`. */
 export type StatusResult = SessionStatusResponse | TurnStatusResponse;
 
+/** Input for querying a session's ordered transcript index and tool links. */
+export type GetSessionTranscriptInput = {
+  readonly sessionId: SessionId;
+  readonly turnId?: TurnId;
+};
+
+/** Input for querying transcript index by either session ID or turn ID. */
+export type GetTranscriptInput = {
+  readonly id: string;
+  readonly turnId?: TurnId;
+};
+
+/** Ordered local transcript index and tool call associations. */
+export type SessionTranscriptIndexResponse = SessionTranscriptResponse;
+
+/** Input for querying a single full transcript entry record. */
+export type GetTranscriptEntryInput = {
+  readonly entryId: TranscriptItemId;
+  readonly sessionId?: SessionId;
+};
+
+/** Full transcript entry record including contentText, nativePayload, and extensions. */
+export type TranscriptEntryDetailResponse = TranscriptRecord;
+
+/** Input for fetching an inline attachment either into memory or atomically to a file. */
+export type GetAttachmentInput = {
+  readonly attachmentId: AttachmentId;
+  readonly sessionId?: SessionId;
+  readonly outputPath?: string;
+};
+
+/** In-memory attachment delivery result containing verified `Uint8Array` bytes. */
+export type GetAttachmentBytesResult = {
+  readonly attachmentId: AttachmentId;
+  readonly byteLength: number;
+  readonly sha256: string;
+  readonly mediaType?: string;
+  readonly originalName?: string;
+  readonly bytes: Uint8Array;
+};
+
+/** File-system attachment delivery result after atomic rename and checksum verification. */
+export type GetAttachmentFileResult = {
+  readonly attachmentId: AttachmentId;
+  readonly byteLength: number;
+  readonly sha256: string;
+  readonly mediaType?: string;
+  readonly originalName?: string;
+  readonly outputPath: string;
+};
+
+/** Result returned by `StarClient.getAttachment`. */
+export type AttachmentDeliveryResult =
+  | GetAttachmentBytesResult
+  | GetAttachmentFileResult;
+
+/** Input for querying a session's sparse usage ledger and linked quota snapshots. */
+export type GetSessionLedgerInput = {
+  readonly sessionId: SessionId;
+};
+
 /**
  * Typed Node.js client for interacting with the local `star` node daemon
  * over IPC without spawning a shell or bypassing daemon rules.
@@ -128,4 +237,37 @@ export interface StarClient {
     input: GetStatusInput,
     options?: RequestCallOptions,
   ): Promise<StatusResult>;
+
+  getSessionTranscript(
+    input: GetSessionTranscriptInput,
+    options?: RequestCallOptions,
+  ): Promise<SessionTranscriptIndexResponse>;
+
+  getTranscript(
+    input: GetTranscriptInput,
+    options?: RequestCallOptions,
+  ): Promise<SessionTranscriptIndexResponse>;
+
+  getTranscriptEntry(
+    input: GetTranscriptEntryInput,
+    options?: RequestCallOptions,
+  ): Promise<TranscriptEntryDetailResponse>;
+
+  getAttachment(
+    input: GetAttachmentInput & { readonly outputPath: string },
+    options?: RequestCallOptions,
+  ): Promise<GetAttachmentFileResult>;
+  getAttachment(
+    input: GetAttachmentInput & { readonly outputPath?: undefined },
+    options?: RequestCallOptions,
+  ): Promise<GetAttachmentBytesResult>;
+  getAttachment(
+    input: GetAttachmentInput,
+    options?: RequestCallOptions,
+  ): Promise<AttachmentDeliveryResult>;
+
+  getSessionLedger(
+    input: GetSessionLedgerInput,
+    options?: RequestCallOptions,
+  ): Promise<SessionLedgerResponse>;
 }

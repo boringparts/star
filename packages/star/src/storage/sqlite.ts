@@ -58,6 +58,7 @@ import {
   type TranscriptEntryKind,
   type TranscriptEntryRole,
   type TranscriptRecord,
+  type TranscriptToolCall,
   type Turn,
   type TurnError,
   type TurnStatus,
@@ -2586,6 +2587,7 @@ export class StarStorage {
         let mergedExtraFields: Readonly<Record<string, unknown>> | undefined =
           input.extraFields;
         let collapsed = false;
+        const removedBlobHashes: string[] = [];
 
         if (
           input.role === "final" &&
@@ -2655,7 +2657,6 @@ export class StarStorage {
               const deleteStmt = this.#db.prepare(
                 "DELETE FROM transcript_entries WHERE entry_id = ?",
               );
-              const removedBlobHashes: string[] = [];
               for (const row of trailingDeltas) {
                 deleteStmt.run(reqStr(row, "entry_id"));
                 const oldHash = optStr(row, "blob_hash");
@@ -2663,7 +2664,6 @@ export class StarStorage {
                   removedBlobHashes.push(oldHash);
                 }
               }
-              this.#pruneUnreferencedBlobs(removedBlobHashes);
               mergedExtraFields = {
                 ...input.extraFields,
                 starFoldMetadata: plan.metadata,
@@ -2720,6 +2720,11 @@ export class StarStorage {
             ? { extraFields: mergedExtraFields }
             : {}),
         });
+
+        // Prune folded delta blobs only after inserting the final row that may share the hash.
+        if (removedBlobHashes.length > 0) {
+          this.#pruneUnreferencedBlobs(removedBlobHashes);
+        }
 
         return {
           entryId,
@@ -4352,7 +4357,7 @@ export class StarStorage {
     readonly items: readonly TranscriptEntryIndex[];
     readonly uniqueBlobCount: number;
     readonly totalBlobBytes: number;
-    readonly toolCalls: readonly ToolCall[];
+    readonly toolCalls: readonly TranscriptToolCall[];
   } {
     this.flushDeferredGapsIfSpaceAvailable();
     const entriesRaw =
@@ -4374,38 +4379,65 @@ export class StarStorage {
     const blobStats = asPlainRow(
       this.#db
         .prepare(
-          `SELECT COUNT(DISTINCT tb.blob_hash) AS cnt, COALESCE(SUM(tb.byte_length), 0) AS bytes
-           FROM transcript_blobs tb
-           WHERE tb.blob_hash IN (
-             SELECT DISTINCT blob_hash FROM transcript_entries WHERE session_id = ? AND blob_hash IS NOT NULL
-           )`,
+          turnId !== undefined
+            ? `SELECT COUNT(DISTINCT tb.blob_hash) AS cnt, COALESCE(SUM(tb.byte_length), 0) AS bytes
+               FROM transcript_blobs tb
+               WHERE tb.blob_hash IN (
+                 SELECT DISTINCT blob_hash FROM transcript_entries WHERE session_id = ? AND turn_id = ? AND blob_hash IS NOT NULL
+               )`
+            : `SELECT COUNT(DISTINCT tb.blob_hash) AS cnt, COALESCE(SUM(tb.byte_length), 0) AS bytes
+               FROM transcript_blobs tb
+               WHERE tb.blob_hash IN (
+                 SELECT DISTINCT blob_hash FROM transcript_entries WHERE session_id = ? AND blob_hash IS NOT NULL
+               )`,
         )
-        .get(sessionId),
+        .get(...(turnId !== undefined ? [sessionId, turnId] : [sessionId])),
     );
     const toolCallsRaw =
       turnId !== undefined
         ? this.#db
             .prepare(
-              "SELECT * FROM tool_calls WHERE session_id = ? AND turn_id = ? ORDER BY started_at ASC",
+              "SELECT * FROM tool_calls WHERE session_id = ? AND turn_id = ? ORDER BY started_at ASC, rowid ASC",
             )
             .all(sessionId, turnId)
         : this.#db
             .prepare(
-              "SELECT * FROM tool_calls WHERE session_id = ? ORDER BY started_at ASC",
+              "SELECT * FROM tool_calls WHERE session_id = ? ORDER BY started_at ASC, rowid ASC",
             )
             .all(sessionId);
+
+    const projectedToolCalls = toolCallsRaw.map((row) =>
+      this.#projectToolCall(asPlainRow(row)),
+    );
+    const childrenByParent = new Map<string, string[]>();
+    for (const tc of projectedToolCalls) {
+      if (tc.parentToolCallId === undefined) {
+        continue;
+      }
+      const existing = childrenByParent.get(tc.parentToolCallId);
+      if (existing !== undefined) {
+        existing.push(tc.toolCallId);
+      } else {
+        childrenByParent.set(tc.parentToolCallId, [tc.toolCallId]);
+      }
+    }
+    const toolCalls: readonly TranscriptToolCall[] = projectedToolCalls.map(
+      (tc) => ({
+        ...tc,
+        childToolCallIds: childrenByParent.get(tc.toolCallId) ?? [],
+      }),
+    );
 
     return {
       items,
       uniqueBlobCount: reqNum(blobStats, "cnt"),
       totalBlobBytes: reqNum(blobStats, "bytes"),
-      toolCalls: toolCallsRaw.map((row) =>
-        this.#projectToolCall(asPlainRow(row)),
-      ),
+      toolCalls,
     };
   }
 
   getTranscriptRecord(entryId: string): TranscriptRecord | undefined {
+    this.flushDeferredGapsIfSpaceAvailable();
     const raw = this.#db
       .prepare("SELECT * FROM transcript_entries WHERE entry_id = ?")
       .get(entryId);
@@ -4431,6 +4463,8 @@ export class StarStorage {
 
   getAttachmentContent(attachmentId: string):
     | {
+        readonly sessionId: string;
+        readonly turnId?: string;
         readonly attachment: TranscriptAttachmentRef;
         readonly bytes?: Uint8Array;
       }
@@ -4442,9 +4476,13 @@ export class StarStorage {
       return undefined;
     }
     const row = asPlainRow(raw);
+    const sessionId = reqStr(row, "session_id");
+    const turnId = optStr(row, "turn_id");
     const attachment = this.#projectAttachmentRow(row);
     const bytes = this.#readBlobBytes(optStr(row, "blob_hash"));
     return {
+      sessionId,
+      ...(turnId !== undefined ? { turnId } : {}),
       attachment,
       ...(bytes !== undefined ? { bytes } : {}),
     };
@@ -4453,7 +4491,7 @@ export class StarStorage {
   getSessionUsageLedger(sessionId: string): readonly UsageLedgerEntry[] {
     return this.#db
       .prepare(
-        "SELECT * FROM usage_ledger WHERE session_id = ? ORDER BY observed_at ASC",
+        "SELECT * FROM usage_ledger WHERE session_id = ? ORDER BY observed_at ASC, rowid ASC",
       )
       .all(sessionId)
       .map((row) => {
@@ -4493,6 +4531,24 @@ export class StarStorage {
           ...(nativeUsage !== undefined ? { nativeUsage } : {}),
         };
       });
+  }
+
+  getQuotaSnapshotsByIds(
+    snapshotIds: readonly string[],
+  ): readonly QuotaSnapshot[] {
+    const uniqueIds = [...new Set(snapshotIds)];
+    if (uniqueIds.length === 0) {
+      return [];
+    }
+    const placeholders = uniqueIds.map(() => "?").join(", ");
+    return this.#db
+      .prepare(
+        `SELECT * FROM quota_snapshots
+         WHERE snapshot_id IN (${placeholders})
+         ORDER BY observed_at ASC, rowid ASC`,
+      )
+      .all(...uniqueIds)
+      .map((row) => this.#projectQuotaSnapshotRow(asPlainRow(row)));
   }
 
   #projectQuotaSnapshotRow(row: SqlRow): QuotaSnapshot {

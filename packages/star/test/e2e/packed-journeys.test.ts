@@ -261,9 +261,14 @@ void test(
   createStarClient as createFromRoot,
   isStarClientError,
   StarClientError,
+  type GetAttachmentBytesResult,
+  type GetAttachmentFileResult,
   type ListSessionsResponse,
+  type SessionLedgerResponse,
   type SessionStatusResponse,
+  type SessionTranscriptIndexResponse,
   type StarClient,
+  type TranscriptEntryDetailResponse,
   type TurnStatusResponse,
 } from "@star/star";
 import { createStarClient } from "@star/star/client";
@@ -288,6 +293,37 @@ async function exerciseTypes(): Promise<void> {
       });
       void ts.turn.status;
     }
+    const tx: SessionTranscriptIndexResponse =
+      await client.getSessionTranscript({ sessionId: first.sessionId });
+    const txByAny: SessionTranscriptIndexResponse = await rootClient.getTranscript({
+      id: first.sessionId,
+    });
+    void txByAny.toolCalls[0]?.childToolCallIds;
+    const firstEntry = tx.items[0];
+    if (firstEntry !== undefined) {
+      const detail: TranscriptEntryDetailResponse =
+        await client.getTranscriptEntry({
+          entryId: firstEntry.entryId,
+          sessionId: first.sessionId,
+        });
+      void detail.contentText;
+      if (firstEntry.attachment !== undefined) {
+        const bytesRes: GetAttachmentBytesResult = await client.getAttachment({
+          attachmentId: firstEntry.attachment.attachmentId,
+        });
+        const _raw: Uint8Array = bytesRes.bytes;
+        void _raw;
+        const fileRes: GetAttachmentFileResult = await rootClient.getAttachment({
+          attachmentId: firstEntry.attachment.attachmentId,
+          outputPath: "/tmp/out.bin",
+        });
+        void fileRes.outputPath;
+      }
+    }
+    const ledger: SessionLedgerResponse = await client.getSessionLedger({
+      sessionId: first.sessionId,
+    });
+    void ledger.quotaSnapshots;
   }
   try {
     await client.getStatus({ id: "ses_check" });
@@ -363,6 +399,24 @@ void client.listSessions({ allRepos: true, limit: "10" });
             turns: [
               {
                 matchPrompt: "packed-sdk-turn",
+                updates: [
+                  {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "packed_att_1",
+                    content: {
+                      type: "resource",
+                      resource: {
+                        uri: "file:///packed.bin",
+                        mimeType: "application/octet-stream",
+                        blob: Buffer.from("PACKED_BYTES").toString("base64"),
+                      },
+                    },
+                  },
+                ],
+                usage: {
+                  inputTokens: 11,
+                  outputTokens: 7,
+                },
                 resultText: "PACKED_SDK_RESULT",
               },
             ],
@@ -392,7 +446,7 @@ void client.listSessions({ allRepos: true, limit: "10" });
           path.join(consumerDir, "verify-runtime.mjs"),
           `import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { createStarClient as createRootClient, isStarClientError } from "@star/star";
@@ -420,7 +474,17 @@ assert.throws(
     err.code === "MANAGED_RECURSION_FORBIDDEN",
 );
 
-for (const args of [["--help"], ["--version"], ["--schema"], ["list"], ["status", "ses_x"]]) {
+for (const args of [
+  ["--help"],
+  ["--version"],
+  ["--schema"],
+  ["list"],
+  ["status", "ses_x"],
+  ["transcript", "ses_x"],
+  ["entry", "ent_x"],
+  ["attachment", "att_x", "--out", path.join(repoDir, "never.bin")],
+  ["ledger", "ses_x"],
+]) {
   const res = spawnSync(packedBin, args, {
     cwd: repoDir,
     env: {
@@ -472,6 +536,60 @@ assert.equal(closedTurn.kind, "turn");
 assert.equal(closedTurn.session.summaryStatus, "closed");
 assert.equal(closedTurn.turn.status, "completed");
 assert.equal(closedTurn.turn.resultText, "PACKED_SDK_RESULT");
+
+const closedTxCli = JSON.parse(
+  execFileSync(packedBin, ["transcript", sessionId, "--turn", turnId], {
+    cwd: repoDir,
+    encoding: "utf8",
+  }),
+);
+const closedTxSdk = await sdk.getTranscript({ id: turnId });
+assert.deepStrictEqual(closedTxCli.data, closedTxSdk);
+assert.equal(closedTxSdk.items.length > 0, true);
+
+const attItem = closedTxSdk.items.find((i) => i.attachment !== undefined);
+assert.ok(attItem !== undefined && attItem.attachment !== undefined);
+
+const entryCli = JSON.parse(
+  execFileSync(packedBin, ["entry", attItem.entryId], {
+    cwd: repoDir,
+    encoding: "utf8",
+  }),
+);
+const entrySdk = await sdk.getTranscriptEntry({
+  entryId: attItem.entryId,
+  sessionId,
+});
+assert.deepStrictEqual(entryCli.data, entrySdk);
+
+const memAtt = await sdk.getAttachment({
+  attachmentId: attItem.attachment.attachmentId,
+});
+assert.equal(Buffer.isBuffer(memAtt.bytes), false);
+assert.equal(new TextDecoder().decode(memAtt.bytes), "PACKED_BYTES");
+
+const outAttPath = path.join(path.dirname(repoDir), "packed-out.bin");
+const cliAtt = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["attachment", attItem.attachment.attachmentId, "--out", outAttPath],
+    { cwd: repoDir, encoding: "utf8" },
+  ),
+);
+assert.equal(cliAtt.data.outPath, outAttPath);
+assert.equal(readFileSync(outAttPath, "utf8"), "PACKED_BYTES");
+
+const ledgerCli = JSON.parse(
+  execFileSync(packedBin, ["ledger", sessionId], {
+    cwd: repoDir,
+    encoding: "utf8",
+  }),
+);
+const ledgerSdk = await sdk.getSessionLedger({ sessionId });
+assert.deepStrictEqual(ledgerCli.data, ledgerSdk);
+assert.equal(ledgerSdk.items.length, 1);
+assert.equal(ledgerSdk.items[0].turnId, turnId);
+assert.equal(ledgerSdk.items[0].cost, undefined);
 
 await assert.rejects(
   () => sdk.listSessions({ cwd: path.join(repoDir, "nonexistent-sub") }),

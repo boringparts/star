@@ -1,0 +1,1712 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+
+import { createStarClient, isStarClientError } from "@star/star/client";
+
+import {
+  runSourceCliCommand,
+  withIsolatedTestEnv,
+} from "../support/test-harness.ts";
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+void describe("S1 local transcript, entry, attachment, and ledger routes", () => {
+  void it(
+    "validates turn ownership, child tool relations, external-ref 422 metadata, attachment headers, and linked ledger quota snapshots",
+    { timeout: 60_000 },
+    async (t) => {
+      const externalHits: string[] = [];
+      const trapServer = http.createServer((req, res) => {
+        externalHits.push(`${req.method ?? "GET"} ${req.url ?? "/"}`);
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end("SHOULD_NEVER_BE_FETCHED");
+      });
+      await new Promise<void>((resolve, reject) => {
+        trapServer.once("error", reject);
+        trapServer.listen(0, "127.0.0.1", () => resolve());
+      });
+      t.after(async () => {
+        await new Promise<void>((resolve) => {
+          trapServer.close(() => resolve());
+          trapServer.closeAllConnections();
+        });
+      });
+      const trapAddr = trapServer.address();
+      assert.ok(trapAddr !== null && typeof trapAddr !== "string");
+      const externalTrapUrl = `http://127.0.0.1:${String(trapAddr.port)}/never-fetch.png`;
+
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const inlineBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+        envCtx.writeFakeConfig({
+          harnessVersion: "2.2.0",
+          authenticated: true,
+          quotaWindows: [
+            {
+              scope: "pool",
+              pool: "gemini",
+              windowKey: "5h",
+              remainingPercent: 80,
+            },
+          ],
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "slice1-turn-1",
+              emitResultAsDelta: false,
+              updates: [
+                {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_parent_1",
+                  title: "run_code",
+                  kind: "execute",
+                  status: "in_progress",
+                  rawInput: { cmd: "inspect" },
+                },
+                {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_child_1",
+                  parentToolCallId: "tc_parent_1",
+                  title: "read_file",
+                  kind: "read",
+                  status: "completed",
+                  rawOutput: { body: "child-ok" },
+                },
+                {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc_parent_1",
+                  status: "completed",
+                  rawOutput: { done: true },
+                },
+                {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "att_inline_1",
+                  content: {
+                    type: "resource",
+                    resource: {
+                      uri: "file:///inline-shot.png",
+                      mimeType: "image/png",
+                      blob: inlineBytes.toString("base64"),
+                    },
+                  },
+                },
+              ],
+              usage: {
+                inputTokens: 12,
+                outputTokens: 6,
+              },
+              resultText: "Turn 1 complete",
+            },
+            {
+              matchPrompt: "slice1-turn-2",
+              emitResultAsDelta: false,
+              updates: [
+                {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_turn2_only",
+                  title: "list_dir",
+                  kind: "read",
+                  status: "completed",
+                  rawOutput: { files: ["README.md"] },
+                },
+                {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "att_ext_2",
+                  content: {
+                    type: "resource_link",
+                    uri: externalTrapUrl,
+                    mimeType: "image/png",
+                    name: "remote-diagram.png",
+                  },
+                },
+                {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "gap_turn_2",
+                  _meta: {
+                    transcriptGap: true,
+                    gapSummary: "Turn 2 stream gap",
+                  },
+                  content: { type: "text", text: "" },
+                },
+              ],
+              resultText: "Turn 2 complete",
+            },
+          ],
+        });
+
+        const client = await envCtx.getDaemonClient();
+
+        // Refresh quota once so usage ledger associates a quotaSnapshotId.
+        const quotaRes = await client.v1.quota.$get({
+          query: { refresh: "true" },
+        });
+        assert.equal(quotaRes.status, 200);
+
+        // Create an empty session S_empty and verify valid empty transcript & ledger.
+        const sEmptyRes = await client.v1.sessions.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          },
+        });
+        assert.equal(sEmptyRes.status, 201);
+        const sEmptyId = (await sEmptyRes.json()).session.sessionId;
+
+        const emptyTxRes = await client.v1.sessions[
+          ":sessionId"
+        ].transcript.$get({
+          param: { sessionId: sEmptyId },
+          query: {},
+        });
+        assert.equal(emptyTxRes.status, 200);
+        const emptyTx = await emptyTxRes.json();
+        assert.deepStrictEqual(emptyTx.items, []);
+        assert.deepStrictEqual(emptyTx.toolCalls, []);
+        assert.equal(emptyTx.uniqueBlobCount, 0);
+        assert.equal(emptyTx.totalBlobBytes, 0);
+
+        const emptyLedgerRes = await client.v1.sessions[
+          ":sessionId"
+        ].ledger.$get({
+          param: { sessionId: sEmptyId },
+        });
+        assert.equal(emptyLedgerRes.status, 200);
+        const emptyLedger = await emptyLedgerRes.json();
+        assert.deepStrictEqual(emptyLedger.items, []);
+
+        // Create two-turn session S1 and another session S2.
+        const inv1Res = await client.v1.sessions.invoke.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "slice1-turn-1",
+          },
+        });
+        assert.equal(inv1Res.status, 201);
+        const inv1 = await inv1Res.json();
+        const s1Id = inv1.session.sessionId;
+        const t1Id = inv1.turn.turnId;
+        await client.v1.turns.wait.$post({
+          json: { targets: [t1Id], mode: "all", timeoutMs: 5000 },
+        });
+
+        const send2Res = await client.v1.sessions[":sessionId"].turns.$post({
+          param: { sessionId: s1Id },
+          json: { prompt: "slice1-turn-2" },
+        });
+        assert.equal(send2Res.status, 201);
+        const t2Id = (await send2Res.json()).turn.turnId;
+        await client.v1.turns.wait.$post({
+          json: { targets: [t2Id], mode: "all", timeoutMs: 5000 },
+        });
+
+        // Missing turnId or turnId belonging to another session must fail cleanly, never return 200 [].
+        const missingTurnTx = await client.v1.sessions[
+          ":sessionId"
+        ].transcript.$get({
+          param: { sessionId: s1Id },
+          query: { turnId: "trn_missing_404" },
+        });
+        assert.equal(missingTurnTx.status, 404);
+
+        const invOtherRes = await client.v1.sessions.invoke.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "slice1-turn-1",
+          },
+        });
+        assert.equal(invOtherRes.status, 201);
+        const invOther = await invOtherRes.json();
+        const otherSessionId = invOther.session.sessionId;
+        const otherTurnId = invOther.turn.turnId;
+        await client.v1.turns.wait.$post({
+          json: { targets: [otherTurnId], mode: "all", timeoutMs: 5000 },
+        });
+
+        const mismatchTurnTx = await client.v1.sessions[
+          ":sessionId"
+        ].transcript.$get({
+          param: { sessionId: s1Id },
+          query: { turnId: otherTurnId },
+        });
+        assert.equal(mismatchTurnTx.status, 409);
+
+        // Turn-filtered transcript includes only Turn 1 items, Turn 1 blob counts, and childToolCallIds.
+        const t1TxRes = await client.v1.sessions[":sessionId"].transcript.$get({
+          param: { sessionId: s1Id },
+          query: { turnId: t1Id },
+        });
+        assert.equal(t1TxRes.status, 200);
+        const t1Tx = (await t1TxRes.json()) as {
+          readonly sessionId: string;
+          readonly turnId?: string;
+          readonly items: readonly {
+            readonly entryId: string;
+            readonly turnId?: string;
+            readonly kind: string;
+            readonly attachment?: {
+              readonly attachmentId: string;
+              readonly delivery: string;
+            };
+          }[];
+          readonly uniqueBlobCount: number;
+          readonly totalBlobBytes: number;
+          readonly toolCalls: readonly {
+            readonly toolCallId: string;
+            readonly turnId: string;
+            readonly parentToolCallId?: string;
+            readonly childToolCallIds?: readonly string[];
+          }[];
+        };
+        assert.equal(t1Tx.turnId, t1Id);
+        assert.ok(t1Tx.items.length > 0);
+        assert.equal(
+          t1Tx.items.every((item) => item.turnId === t1Id),
+          true,
+        );
+        assert.equal(
+          t1Tx.toolCalls.every((tc) => tc.turnId === t1Id),
+          true,
+        );
+        const parentTc = t1Tx.toolCalls.find(
+          (tc) => tc.toolCallId === "tc_parent_1",
+        );
+        assert.deepStrictEqual(parentTc?.childToolCallIds, ["tc_child_1"]);
+
+        const fullTxRes = await client.v1.sessions[
+          ":sessionId"
+        ].transcript.$get({
+          param: { sessionId: s1Id },
+          query: {},
+        });
+        assert.equal(fullTxRes.status, 200);
+        const fullTx = await fullTxRes.json();
+        assert.ok(t1Tx.totalBlobBytes < fullTx.totalBlobBytes);
+
+        // Milestone sequence must never resolve as an entryId.
+        const seqOneRes = await client.v1["transcript-entries"][
+          ":entryId"
+        ].$get({
+          param: { entryId: "1" },
+        });
+        assert.equal(seqOneRes.status, 404);
+
+        // Entry with mismatched sessionId query rejects with 409.
+        const firstEntryId = t1Tx.items[0]!.entryId;
+        const mismatchEntryRes = await client.v1["transcript-entries"][
+          ":entryId"
+        ].$get(
+          { param: { entryId: firstEntryId } },
+          { headers: { "x-star-session-id": sEmptyId } },
+        );
+        assert.equal(mismatchEntryRes.status, 409);
+
+        // External attachment returns 422 with full reference metadata and reason, without fetching remote URL.
+        const extItem = fullTx.items.find(
+          (i) => i.attachment?.delivery === "external_reference",
+        );
+        assert.ok(extItem?.attachment !== undefined);
+        const extAttRes = await client.v1.attachments[":attachmentId"].$get({
+          param: { attachmentId: extItem.attachment.attachmentId },
+        });
+        assert.equal(extAttRes.status, 422);
+        const extBody = (await extAttRes.json()) as {
+          readonly code: string;
+          readonly reason?: string;
+          readonly attachment?: {
+            readonly attachmentId: string;
+            readonly delivery: string;
+            readonly externalUri?: string;
+            readonly originalName?: string;
+            readonly mediaType?: string;
+          };
+        };
+        assert.equal(extBody.code, "EXTERNAL_REFERENCE_ONLY");
+        assert.ok(extBody.reason !== undefined && extBody.reason.length > 0);
+        assert.equal(
+          extBody.attachment?.attachmentId,
+          extItem.attachment.attachmentId,
+        );
+        assert.equal(extBody.attachment?.externalUri, externalTrapUrl);
+        assert.equal(extBody.attachment?.originalName, "remote-diagram.png");
+        assert.deepStrictEqual(externalHits, []);
+
+        // Inline attachment returns exact bytes + Content-Length + X-Content-Sha256 + X-Star-Session-Id.
+        const inlineItem = fullTx.items.find(
+          (i) => i.attachment?.delivery === "inline_bytes",
+        );
+        assert.ok(inlineItem?.attachment !== undefined);
+        const inlineAttRes = await client.v1.attachments[":attachmentId"].$get({
+          param: { attachmentId: inlineItem.attachment.attachmentId },
+        });
+        assert.equal(inlineAttRes.status, 200);
+        assert.equal(
+          inlineAttRes.headers.get("content-length"),
+          String(inlineBytes.byteLength),
+        );
+        assert.equal(
+          inlineAttRes.headers.get("x-content-sha256"),
+          sha256Hex(inlineBytes),
+        );
+        assert.equal(inlineAttRes.headers.get("x-star-session-id"), s1Id);
+        const gotBytes = new Uint8Array(await inlineAttRes.arrayBuffer());
+        assert.equal(sha256Hex(gotBytes), sha256Hex(inlineBytes));
+
+        // Ledger preserves turnId, omits unreported cost/totalTokens, and includes linked quotaSnapshots.
+        const ledgerRes = await client.v1.sessions[":sessionId"].ledger.$get({
+          param: { sessionId: s1Id },
+        });
+        assert.equal(ledgerRes.status, 200);
+        const ledger = (await ledgerRes.json()) as {
+          readonly sessionId: string;
+          readonly items: readonly {
+            readonly turnId: string;
+            readonly tokens?: {
+              readonly inputTokens?: number;
+              readonly outputTokens?: number;
+              readonly totalTokens?: number;
+            };
+            readonly cost?: unknown;
+            readonly quotaSnapshotId?: string;
+          }[];
+          readonly quotaSnapshots?: readonly {
+            readonly snapshotId: string;
+          }[];
+        };
+        assert.equal(ledger.items.length, 1);
+        assert.equal(ledger.items[0]?.turnId, t1Id);
+        assert.equal(ledger.items[0]?.tokens?.inputTokens, 12);
+        assert.equal(ledger.items[0]?.tokens?.totalTokens, undefined);
+        assert.equal(ledger.items[0]?.cost, undefined);
+        assert.ok(ledger.items[0]?.quotaSnapshotId !== undefined);
+        assert.ok(
+          ledger.quotaSnapshots?.some(
+            (q) => q.snapshotId === ledger.items[0]?.quotaSnapshotId,
+          ),
+        );
+
+        // Close all sessions and verify closed local-only sessions remain queryable.
+        for (const sid of [sEmptyId, s1Id, otherSessionId]) {
+          const closeRes = await client.v1.sessions[":sessionId"].close.$post({
+            param: { sessionId: sid },
+            json: {},
+          });
+          assert.equal(closeRes.status, 200);
+        }
+
+        const closedTxRes = await client.v1.sessions[
+          ":sessionId"
+        ].transcript.$get({
+          param: { sessionId: s1Id },
+          query: { turnId: t1Id },
+        });
+        assert.equal(closedTxRes.status, 200);
+        assert.equal(
+          (await closedTxRes.json()).items.length,
+          t1Tx.items.length,
+        );
+
+        const closedLedgerRes = await client.v1.sessions[
+          ":sessionId"
+        ].ledger.$get({
+          param: { sessionId: s1Id },
+        });
+        assert.equal(closedLedgerRes.status, 200);
+        assert.equal((await closedLedgerRes.json()).items.length, 1);
+      });
+    },
+  );
+
+  void it(
+    "enforces STAR_MANAGED and identifier validation, queries transcript/entry/attachment/ledger via @star/star/client, and cleans up aborted or corrupt transfers",
+    { timeout: 60_000 },
+    async (t) => {
+      // 1. STAR_MANAGED blocks every new SDK method with zero filesystem or IPC side effects.
+      const untouchedRoot = mkdtempSync(
+        path.join(tmpdir(), "star-t16-managed-"),
+      );
+      const untouchedSockDir = mkdtempSync(path.join(tmpdir(), "stm-"));
+      t.after(() => {
+        rmSync(untouchedRoot, { recursive: true, force: true });
+        rmSync(untouchedSockDir, { recursive: true, force: true });
+      });
+
+      const untouchedStateDir = path.join(untouchedRoot, "state");
+      const untouchedSocket = path.join(untouchedSockDir, "u.sock");
+      const untouchedOutFile = path.join(untouchedRoot, "never-created.bin");
+
+      const prevManaged = process.env.STAR_MANAGED;
+      delete process.env.STAR_MANAGED;
+      try {
+        const sdkManagedLater = createStarClient({
+          stateDir: untouchedStateDir,
+          socketPath: untouchedSocket,
+          cwd: untouchedRoot,
+        });
+        process.env.STAR_MANAGED = "1";
+
+        for (const call of [
+          () => sdkManagedLater.getSessionTranscript({ sessionId: "ses_1" }),
+          () => sdkManagedLater.getTranscript({ id: "trn_1" }),
+          () => sdkManagedLater.getTranscriptEntry({ entryId: "ent_1" }),
+          () =>
+            sdkManagedLater.getAttachment({
+              attachmentId: "att_1",
+              outputPath: untouchedOutFile,
+            }),
+          () => sdkManagedLater.getSessionLedger({ sessionId: "ses_1" }),
+        ]) {
+          await assert.rejects(
+            call,
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "managed_forbidden" &&
+              err.code === "MANAGED_RECURSION_FORBIDDEN",
+          );
+        }
+      } finally {
+        if (prevManaged === undefined) {
+          delete process.env.STAR_MANAGED;
+        } else {
+          process.env.STAR_MANAGED = prevManaged;
+        }
+      }
+      assert.equal(existsSync(untouchedStateDir), false);
+      assert.equal(existsSync(untouchedSocket), false);
+      assert.equal(existsSync(untouchedOutFile), false);
+
+      // 2. Dot-segment IDs fail before daemon connection.
+      const sdkNoDaemon = createStarClient({
+        env: { ...process.env, STAR_MANAGED: undefined },
+        stateDir: untouchedStateDir,
+        socketPath: untouchedSocket,
+        cwd: untouchedRoot,
+      });
+      for (const badId of [".", ".."]) {
+        for (const call of [
+          () => sdkNoDaemon.getSessionTranscript({ sessionId: badId }),
+          () => sdkNoDaemon.getTranscript({ id: badId }),
+          () => sdkNoDaemon.getTranscriptEntry({ entryId: badId }),
+          () => sdkNoDaemon.getAttachment({ attachmentId: badId }),
+          () => sdkNoDaemon.getSessionLedger({ sessionId: badId }),
+        ]) {
+          await assert.rejects(
+            call,
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "invalid_argument" &&
+              err.code === "INVALID_ARGUMENT",
+          );
+        }
+      }
+      assert.equal(existsSync(untouchedStateDir), false);
+      assert.equal(existsSync(untouchedSocket), false);
+
+      // 3. Mock IPC error / abort / corruption checks for getAttachment & query methods.
+      const mockDir = mkdtempSync(path.join(tmpdir(), "star-t16-mock-"));
+      const mockSockDir = mkdtempSync(path.join(tmpdir(), "smk-"));
+      const mockSocket = path.join(mockSockDir, "m.sock");
+      let attMode: "bad_hash" | "truncated" | "slow_abort" | "bad_json_tx" =
+        "bad_hash";
+
+      const mockServer = http.createServer((req, res) => {
+        const reqPath = new URL(req.url ?? "/", "http://star.local").pathname;
+        if (reqPath === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              pid: process.pid,
+              nodeId: "mock-t16",
+            }),
+          );
+          return;
+        }
+        if (reqPath === "/v1/attachments/att_mock") {
+          if (attMode === "bad_hash") {
+            res.writeHead(200, {
+              "content-type": "application/octet-stream",
+              "content-length": "5",
+              "x-content-sha256": "0".repeat(64),
+            });
+            res.end("hello");
+            return;
+          }
+          if (attMode === "truncated") {
+            res.writeHead(200, {
+              "content-type": "application/octet-stream",
+              "content-length": "100",
+            });
+            res.write("short");
+            res.destroy();
+            return;
+          }
+          if (attMode === "slow_abort") {
+            res.writeHead(200, {
+              "content-type": "application/octet-stream",
+            });
+            res.write("part1-");
+            const timer = setTimeout(() => {
+              if (!res.destroyed) {
+                res.end("part2");
+              }
+            }, 4000);
+            res.on("close", () => clearTimeout(timer));
+            return;
+          }
+        }
+        if (reqPath === "/v1/sessions/ses_mock/transcript") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ badSchema: true }));
+          return;
+        }
+        if (reqPath === "/v1/sessions/ses_cost/ledger") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              sessionId: "ses_cost",
+              items: [
+                {
+                  ledgerId: "ldg_cost_1",
+                  nodeId: "mock-t16",
+                  sessionId: "ses_cost",
+                  turnId: "trn_cost_1",
+                  harness: "opencode",
+                  provider: "minimax",
+                  model: "minimax/m2",
+                  observedAt: "2026-12-14T00:00:00.000Z",
+                  tokens: { inputTokens: 30 },
+                  usageIncomplete: true,
+                  cost: {
+                    rawAmount: 0.0125,
+                    currency: "USD",
+                    source: "harness_reported_actual",
+                  },
+                  quotaSnapshotId: "qta_cost_1",
+                  nativeUsage: { rawStepCost: 0.0125 },
+                },
+              ],
+              quotaSnapshots: [
+                {
+                  snapshotId: "qta_cost_1",
+                  nodeId: "mock-t16",
+                  harness: "opencode",
+                  observedAt: "2026-12-14T00:00:00.000Z",
+                  windows: [
+                    {
+                      scope: "provider",
+                      provider: "minimax",
+                      windowKey: "5h",
+                      remainingPercent: 88,
+                    },
+                  ],
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "NOT_FOUND", message: "missing" }));
+      });
+      await new Promise<void>((resolve, reject) => {
+        mockServer.once("error", reject);
+        mockServer.listen(mockSocket, () => resolve());
+      });
+      t.after(async () => {
+        try {
+          await new Promise<void>((resolve) => {
+            mockServer.close(() => resolve());
+            mockServer.closeAllConnections();
+          });
+        } finally {
+          rmSync(mockDir, { recursive: true, force: true });
+          rmSync(mockSockDir, { recursive: true, force: true });
+        }
+      });
+
+      const mockSdk = createStarClient({
+        env: { ...process.env, STAR_MANAGED: undefined },
+        stateDir: path.join(mockDir, "state"),
+        socketPath: mockSocket,
+        cwd: mockDir,
+      });
+
+      const existingTarget = path.join(mockDir, "keep.bin");
+      writeFileSync(existingTarget, "KEEP_EXISTING", "utf8");
+
+      attMode = "bad_hash";
+      await assert.rejects(
+        () =>
+          mockSdk.getAttachment({
+            attachmentId: "att_mock",
+            outputPath: existingTarget,
+          }),
+        (err: unknown) =>
+          isStarClientError(err) && err.category === "invalid_response",
+      );
+      assert.equal(readFileSync(existingTarget, "utf8"), "KEEP_EXISTING");
+
+      attMode = "truncated";
+      await assert.rejects(
+        () =>
+          mockSdk.getAttachment({
+            attachmentId: "att_mock",
+            outputPath: existingTarget,
+          }),
+        (err: unknown) =>
+          isStarClientError(err) &&
+          (err.category === "invalid_response" ||
+            err.category === "transport_failed"),
+      );
+      assert.equal(readFileSync(existingTarget, "utf8"), "KEEP_EXISTING");
+
+      attMode = "slow_abort";
+      const abortController = new AbortController();
+      setTimeout(() => abortController.abort("cancel-download"), 35);
+      const abortedOut = path.join(mockDir, "aborted-download.bin");
+      await assert.rejects(
+        () =>
+          mockSdk.getAttachment(
+            { attachmentId: "att_mock", outputPath: abortedOut },
+            { signal: abortController.signal },
+          ),
+        (err: unknown) => isStarClientError(err) && err.category === "aborted",
+      );
+      assert.equal(existsSync(abortedOut), false);
+      assert.equal(
+        readdirSync(mockDir).some((n) => n.includes(".tmp-")),
+        false,
+      );
+
+      attMode = "bad_json_tx";
+      await assert.rejects(
+        () => mockSdk.getSessionTranscript({ sessionId: "ses_mock" }),
+        (err: unknown) =>
+          isStarClientError(err) && err.category === "invalid_response",
+      );
+
+      const conflictDir = path.join(mockDir, "dir-conflict");
+      mkdirSync(conflictDir);
+      await assert.rejects(
+        () =>
+          mockSdk.getAttachment({
+            attachmentId: "att_mock",
+            outputPath: conflictDir,
+          }),
+        (err: unknown) =>
+          isStarClientError(err) && err.category === "invalid_argument",
+      );
+
+      // Verify ledger cost + sparse token preservation across SDK & CLI (`--output text` & JSON).
+      const mockEnv = {
+        ...process.env,
+        STAR_MANAGED: undefined,
+        STAR_STATE_DIR: path.join(mockDir, "state"),
+        STAR_SOCKET_PATH: mockSocket,
+      };
+      const costLedgerSdk = await mockSdk.getSessionLedger({
+        sessionId: "ses_cost",
+      });
+      assert.equal(costLedgerSdk.items[0]?.cost?.rawAmount, 0.0125);
+      assert.equal(costLedgerSdk.items[0]?.cost?.currency, "USD");
+      assert.equal(costLedgerSdk.items[0]?.tokens?.outputTokens, undefined);
+      assert.equal(costLedgerSdk.quotaSnapshots[0]?.snapshotId, "qta_cost_1");
+
+      const costLedgerText = await runSourceCliCommand({
+        args: ["ledger", "ses_cost", "--output", "text"],
+        cwd: mockDir,
+        env: mockEnv,
+      });
+      assert.equal(costLedgerText.exitCode, 0, costLedgerText.stderr);
+      assert.ok(costLedgerText.stdout.includes("0.0125 USD"));
+      assert.ok(costLedgerText.stdout.includes("out=-"));
+      assert.ok(costLedgerText.stdout.includes("QuotaSnapshot qta_cost_1"));
+    },
+  );
+
+  void it(
+    "exposes star transcript, entry, attachment, and ledger CLI commands with JSON/text parity, --help hygiene, usage exit=2, and STAR_MANAGED blocking",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const cliHelpCheck = async (cmd: string) => {
+          const helpRes = await runSourceCliCommand({
+            args: [cmd, "--help"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(helpRes.exitCode, 0, helpRes.stderr);
+          for (const internalTerm of [
+            "sqlite",
+            "daemon",
+            "hono",
+            "ipc",
+            "outbox",
+          ]) {
+            assert.equal(
+              helpRes.stdout.toLowerCase().includes(internalTerm),
+              false,
+              `Help for '${cmd}' must not leak internal term '${internalTerm}':\n${helpRes.stdout}`,
+            );
+          }
+        };
+
+        for (const cmd of ["transcript", "entry", "attachment", "ledger"]) {
+          await cliHelpCheck(cmd);
+        }
+
+        // Usage error checks (missing required args/flags or dot-segment IDs exit with 2 before touching daemon).
+        for (const badArgs of [
+          ["transcript"],
+          ["transcript", "."],
+          ["transcript", ".."],
+          ["entry", "."],
+          ["attachment", "att_1"],
+          ["attachment", "att_1", "--out", ""],
+          ["ledger", ".."],
+        ]) {
+          const badRes = await runSourceCliCommand({
+            args: badArgs,
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(
+            badRes.exitCode,
+            2,
+            `Expected exit=2 for ${badArgs.join(" ")}, got ${String(badRes.exitCode)}: ${badRes.stderr}`,
+          );
+        }
+
+        // STAR_MANAGED=1 rejects all 4 CLI commands with zero side effects.
+        const managedOut = path.join(envCtx.rootDir, "managed-att.bin");
+        for (const args of [
+          ["transcript", "ses_1"],
+          ["entry", "ent_1"],
+          ["attachment", "att_1", "--out", managedOut],
+          ["ledger", "ses_1"],
+        ]) {
+          const managedRes = await runSourceCliCommand({
+            args,
+            cwd: envCtx.repoDir,
+            env: { ...envCtx.env, STAR_MANAGED: "1" },
+          });
+          assert.equal(managedRes.exitCode, 1);
+          assert.equal(managedRes.stdout, "");
+          assert.equal(
+            JSON.parse(managedRes.stderr).data.code,
+            "MANAGED_RECURSION_FORBIDDEN",
+          );
+        }
+        assert.equal(existsSync(managedOut), false);
+
+        // Install both fake mcode (ACP) and fake codex binaries for full S1 matrix.
+        const largeText = "Z".repeat(12_288);
+        const binaryAttachmentBytes = Buffer.from([
+          0x89, 0x50, 0x4e, 0x47, 0x00, 0xfe, 0xff, 0x42,
+        ]);
+        const trapHits: string[] = [];
+        const extTrapServer = http.createServer((req, res) => {
+          trapHits.push(`${req.method ?? "GET"} ${req.url ?? "/"}`);
+          res.writeHead(200);
+          res.end("NOPE");
+        });
+        await new Promise<void>((resolve, reject) => {
+          extTrapServer.once("error", reject);
+          extTrapServer.listen(0, "127.0.0.1", () => resolve());
+        });
+        t.after(async () => {
+          await new Promise<void>((resolve) => {
+            extTrapServer.close(() => resolve());
+            extTrapServer.closeAllConnections();
+          });
+        });
+        const extAddr = extTrapServer.address();
+        assert.ok(extAddr !== null && typeof extAddr !== "string");
+        const externalUri = `http://127.0.0.1:${String(extAddr.port)}/remote-only.bin`;
+
+        envCtx.writeFakeConfig({
+          harnessVersion: "2.3.0",
+          authenticated: true,
+          quotaWindows: [
+            {
+              scope: "pool",
+              pool: "gemini",
+              windowKey: "5h",
+              remainingPercent: 64,
+            },
+          ],
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "s1-acp-turn-1",
+              emitResultAsDelta: false,
+              updates: [
+                {
+                  sessionUpdate: "agent_thought_chunk",
+                  messageId: "thought_acp_1",
+                  content: { type: "text", text: "ACP thought fragment" },
+                },
+                {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_acp_p1",
+                  title: "run_code",
+                  kind: "execute",
+                  status: "in_progress",
+                  rawInput: { cmd: "step1" },
+                },
+                {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_acp_c1",
+                  parentToolCallId: "tc_acp_p1",
+                  title: "read_file",
+                  kind: "read",
+                  status: "completed",
+                  omittedBytes: 64,
+                  rawOutput: { snippet: "truncated-child" },
+                },
+                {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc_acp_p1",
+                  status: "completed",
+                  rawOutput: { ok: true },
+                },
+                {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "att_bin_1",
+                  content: {
+                    type: "resource",
+                    resource: {
+                      uri: "file:///patch-diagram.png",
+                      mimeType: "image/png",
+                      blob: binaryAttachmentBytes.toString("base64"),
+                    },
+                  },
+                },
+                {
+                  sessionUpdate: "vendor.telemetry_v9",
+                  id: "tel_1",
+                  customVendorFlag: "v9-alpha",
+                  nestedVendorMap: { level: 2 },
+                  vendorRawCode: 404,
+                },
+              ],
+              usage: {
+                inputTokens: 21,
+                outputTokens: 9,
+              },
+              resultText: "ACP turn 1 done",
+            },
+            {
+              matchPrompt: "s1-acp-turn-2",
+              emitResultAsDelta: false,
+              updates: [
+                {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc_acp_p2",
+                  title: "list_dir",
+                  kind: "read",
+                  status: "completed",
+                  rawOutput: { entries: ["README.md"] },
+                },
+                {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "msg_large_2",
+                  content: { type: "text", text: largeText },
+                },
+                {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "att_ext_2",
+                  content: {
+                    type: "resource_link",
+                    uri: externalUri,
+                    mimeType: "application/octet-stream",
+                    name: "external-bundle.bin",
+                  },
+                },
+                {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "gap_2",
+                  _meta: {
+                    transcriptGap: true,
+                    gapSummary: "Simulated gap in turn 2",
+                  },
+                  content: { type: "text", text: "" },
+                },
+              ],
+              usage: {
+                inputTokens: 30,
+                outputTokens: 15,
+                totalTokens: 45,
+                cost: {
+                  rawAmount: 0.0125,
+                  currency: "USD",
+                  source: "harness_reported_actual",
+                },
+              },
+              resultText: largeText,
+            },
+          ],
+        });
+
+        writeFileSync(
+          path.join(envCtx.binDir, "codex"),
+          `#!${process.execPath}
+import { createInterface } from "node:readline";
+let threadSeq = 0;
+let turnSeq = 0;
+let activeTurn = null;
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => {
+  process.exit(0);
+});
+rl.on("line", (line) => {
+  const txt = line.trim();
+  if (!txt) return;
+  const msg = JSON.parse(txt);
+  if (msg.method === "initialize") {
+    reply(msg.id, { userAgent: "codex-cli/0.177.0 (Linux)" });
+  } else if (msg.method === "account/read") {
+    reply(msg.id, { account: null, requiresOpenaiAuth: false });
+  } else if (msg.method === "account/rateLimits/read") {
+    reply(msg.id, {
+      rateLimits: {
+        primary: { usedPercent: 12, windowDurationMins: 60, resetsAt: 1735689600 },
+      },
+    });
+  } else if (msg.method === "config/read") {
+    reply(msg.id, { config: { model_provider: "mock" }, origins: {} });
+  } else if (msg.method === "model/list") {
+    reply(msg.id, {
+      data: [{
+        id: "m1",
+        model: "mock-model",
+        displayName: "Mock Model",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+        defaultReasoningEffort: "low",
+      }],
+      nextCursor: null,
+    });
+  } else if (msg.method === "thread/start") {
+    threadSeq += 1;
+    const tid = "thr_s1_" + String(process.pid) + "_" + String(threadSeq);
+    reply(msg.id, {
+      thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: "low",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+  } else if (msg.method === "turn/start") {
+    turnSeq += 1;
+    const tid = msg.params.threadId;
+    const turnId = "trn_codex_" + String(turnSeq);
+    const promptText = Array.isArray(msg.params.input) ? msg.params.input.map((p) => p.text || "").join("") : "";
+    reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+    notify("turn/started", { threadId: tid, turn: { id: turnId, items: [], status: "inProgress" } });
+    if (promptText.includes("interrupt-thought")) {
+      notify("item/reasoning/textDelta", { threadId: tid, turnId, itemId: "rs_int", delta: "Interrupted thought part" });
+      notify("item/agentMessage/delta", { threadId: tid, turnId, itemId: "msg_int", delta: "Interrupted answer part" });
+      notify("item/started", {
+        threadId: tid,
+        turnId,
+        item: {
+          id: "cmd_int_1",
+          type: "commandExecution",
+          command: "sleep 10",
+          status: "inProgress",
+        },
+      });
+      notify("item/commandExecution/outputDelta", {
+        threadId: tid,
+        turnId,
+        itemId: "cmd_int_1",
+        delta: "Partial command output before interrupt\\n",
+      });
+      activeTurn = { tid, turnId };
+      return;
+    }
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: {
+        id: "rs_both",
+        type: "reasoning",
+        summary: ["Summary only reasoning"],
+        content: ["Full raw thought text"],
+        providerTraceTag: "codex-r1",
+      },
+    });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: {
+        id: "rs_empty",
+        type: "reasoning",
+        summary: [],
+        content: [],
+      },
+    });
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: {
+        id: "msg_done",
+        type: "agentMessage",
+        text: "Codex turn 1 ok",
+        phase: "final_answer",
+      },
+    });
+    notify("thread/tokenUsage/updated", {
+      threadId: tid,
+      turnId,
+      tokenUsage: { last: { inputTokens: 100, outputTokens: 25, totalTokens: 125 } },
+    });
+    notify("turn/completed", {
+      threadId: tid,
+      turnId,
+      turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+    });
+  } else if (msg.method === "turn/interrupt") {
+    reply(msg.id, {});
+    if (activeTurn) {
+      const { tid, turnId } = activeTurn;
+      activeTurn = null;
+      notify("turn/completed", {
+        threadId: tid,
+        turnId,
+        turn: { id: turnId, items: [], itemsView: "summary", status: "interrupted" },
+      });
+    }
+  } else if (msg.id !== undefined) {
+    reply(msg.id, {});
+  }
+});
+`,
+          "utf8",
+        );
+        chmodSync(path.join(envCtx.binDir, "codex"), 0o755);
+
+        const sdk = createStarClient({ env: envCtx.env, cwd: envCtx.repoDir });
+
+        // Refresh quota before running sessions.
+        const daemonClient = await envCtx.getDaemonClient();
+        await daemonClient.v1.quota.$get({ query: { refresh: "true" } });
+
+        // A. Empty created session -> valid empty transcript & ledger.
+        const emptyCreate = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(emptyCreate.exitCode, 0, emptyCreate.stderr);
+        const emptySid = JSON.parse(emptyCreate.stdout).data
+          .sessionId as string;
+
+        const emptyTxCli = await runSourceCliCommand({
+          args: ["transcript", emptySid],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(emptyTxCli.exitCode, 0, emptyTxCli.stderr);
+        assert.deepStrictEqual(
+          JSON.parse(emptyTxCli.stdout).data,
+          await sdk.getSessionTranscript({ sessionId: emptySid }),
+        );
+        const emptyTxText = await runSourceCliCommand({
+          args: ["transcript", emptySid, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(emptyTxText.exitCode, 0);
+        assert.ok(emptyTxText.stdout.includes("no transcript entries"));
+
+        const emptyLedgerCli = await runSourceCliCommand({
+          args: ["ledger", emptySid],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(emptyLedgerCli.exitCode, 0);
+        assert.deepStrictEqual(
+          JSON.parse(emptyLedgerCli.stdout).data,
+          await sdk.getSessionLedger({ sessionId: emptySid }),
+        );
+
+        // B. Two-turn ACP session (`local_only`, no Hub configured).
+        const acp1 = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "s1-acp-turn-1",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(acp1.exitCode, 0, acp1.stderr);
+        const acpSid = JSON.parse(acp1.stdout).data.sessionId as string;
+        const acpT1 = JSON.parse(acp1.stdout).data.turnId as string;
+
+        const acp2 = await runSourceCliCommand({
+          args: ["send", acpSid, "-p", "s1-acp-turn-2"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(acp2.exitCode, 0, acp2.stderr);
+        const acpT2 = JSON.parse(acp2.stdout).data.turnId as string;
+
+        // Check while open AND after close!
+        const checkAcpTranscriptAndArtifacts = async (phaseLabel: string) => {
+          // 1. Lightweight status does not carry transcript entries or large content.
+          const stCli = await runSourceCliCommand({
+            args: ["status", acpSid],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(stCli.exitCode, 0);
+          const stJson = JSON.parse(stCli.stdout).data as Record<
+            string,
+            unknown
+          >;
+          assert.equal("transcriptEntries" in stJson, false, phaseLabel);
+
+          // 2. Session-level transcript index stays lightweight (no contentText / inline bytes).
+          const fullTxCli = await runSourceCliCommand({
+            args: ["transcript", acpSid],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(fullTxCli.exitCode, 0, fullTxCli.stderr);
+          const fullTxData = JSON.parse(fullTxCli.stdout).data;
+          assert.deepStrictEqual(
+            fullTxData,
+            await sdk.getTranscript({ id: acpSid }),
+          );
+          assert.equal(fullTxCli.stdout.includes("ZZZZZZZZZZ"), false);
+
+          // 3. Turn-filtered transcript by positional turnId AND `--turn <turnId>` match SDK and exclude turn 2!
+          const t1ByTurnPos = await runSourceCliCommand({
+            args: ["transcript", acpT1],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          const t1ByFlag = await runSourceCliCommand({
+            args: ["transcript", acpSid, "--turn", acpT1],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(t1ByTurnPos.exitCode, 0);
+          assert.equal(t1ByFlag.exitCode, 0);
+          const t1Data = JSON.parse(t1ByTurnPos.stdout).data as {
+            readonly sessionId: string;
+            readonly turnId?: string;
+            readonly items: readonly {
+              readonly entryId: string;
+              readonly turnId?: string;
+              readonly kind: string;
+              readonly completeness: string;
+              readonly attachment?: {
+                readonly attachmentId: string;
+                readonly delivery: string;
+                readonly externalUri?: string;
+              };
+            }[];
+            readonly toolCalls: readonly {
+              readonly toolCallId: string;
+              readonly turnId: string;
+              readonly parentToolCallId?: string;
+              readonly childToolCallIds: readonly string[];
+            }[];
+          };
+          assert.deepStrictEqual(t1Data, JSON.parse(t1ByFlag.stdout).data);
+          assert.deepStrictEqual(
+            t1Data,
+            await sdk.getSessionTranscript({
+              sessionId: acpSid,
+              turnId: acpT1,
+            }),
+          );
+          assert.equal(t1Data.turnId, acpT1);
+          assert.equal(
+            t1Data.items.every((i) => i.turnId === acpT1),
+            true,
+          );
+          assert.equal(
+            t1Data.toolCalls.every((tc) => tc.turnId === acpT1),
+            true,
+          );
+          assert.equal(
+            t1Data.toolCalls.some((tc) => tc.toolCallId === "tc_acp_p2"),
+            false,
+          );
+          const parentTc = t1Data.toolCalls.find(
+            (tc) => tc.toolCallId === "tc_acp_p1",
+          );
+          const childTc = t1Data.toolCalls.find(
+            (tc) => tc.toolCallId === "tc_acp_c1",
+          );
+          assert.deepStrictEqual(parentTc?.childToolCallIds, ["tc_acp_c1"]);
+          assert.equal(childTc?.parentToolCallId, "tc_acp_p1");
+
+          // Mismatched session + turn rejected cleanly.
+          const mismatchTurnCli = await runSourceCliCommand({
+            args: ["transcript", emptySid, "--turn", acpT1],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(mismatchTurnCli.exitCode, 1);
+          assert.equal(
+            JSON.parse(mismatchTurnCli.stderr).data.code,
+            "TURN_SESSION_MISMATCH",
+          );
+          const mismatchPosTurnCli = await runSourceCliCommand({
+            args: ["transcript", acpT1, "--turn", acpT2],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(mismatchPosTurnCli.exitCode, 1);
+          assert.equal(
+            JSON.parse(mismatchPosTurnCli.stderr).data.code,
+            "TARGET_MISMATCH",
+          );
+
+          // 4. Entry command preserves unknown fields, nativePayload, gap, and large contentText; rejects seq "1".
+          const nativeOtherIdx = fullTxData.items.find(
+            (i: { readonly kind: string }) => i.kind === "native_other",
+          );
+          assert.ok(nativeOtherIdx !== undefined);
+          const nativeEntryCli = await runSourceCliCommand({
+            args: ["entry", nativeOtherIdx.entryId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(nativeEntryCli.exitCode, 0, nativeEntryCli.stderr);
+          const nativeEntryData = JSON.parse(nativeEntryCli.stdout).data;
+          assert.equal(nativeEntryData.customVendorFlag, "v9-alpha");
+          assert.deepStrictEqual(nativeEntryData.nestedVendorMap, { level: 2 });
+          assert.equal(
+            nativeEntryData.nativePayload?.update?.vendorRawCode,
+            404,
+          );
+          assert.deepStrictEqual(
+            nativeEntryData,
+            await sdk.getTranscriptEntry({
+              entryId: nativeOtherIdx.entryId,
+              sessionId: acpSid,
+            }),
+          );
+          const nativeEntryText = await runSourceCliCommand({
+            args: ["entry", nativeOtherIdx.entryId, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(nativeEntryText.exitCode, 0);
+          assert.ok(
+            nativeEntryText.stdout.includes("Extension[customVendorFlag]"),
+          );
+          assert.ok(nativeEntryText.stdout.includes("NativePayload:"));
+
+          const gapIdx = fullTxData.items.find(
+            (i: { readonly kind: string }) => i.kind === "gap",
+          );
+          assert.ok(gapIdx !== undefined);
+          const gapEntryCli = await runSourceCliCommand({
+            args: ["entry", gapIdx.entryId, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(gapEntryCli.exitCode, 0);
+          assert.ok(gapEntryCli.stdout.includes("missing_gap"));
+          assert.ok(gapEntryCli.stdout.includes("Content: (none)"));
+
+          const largeIdx = fullTxData.items.find(
+            (i: { readonly nativeItemId?: string }) =>
+              i.nativeItemId === "msg_large_2",
+          );
+          assert.ok(largeIdx !== undefined);
+          const largeEntryCli = await runSourceCliCommand({
+            args: ["entry", largeIdx.entryId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(largeEntryCli.exitCode, 0);
+          assert.equal(
+            JSON.parse(largeEntryCli.stdout).data.contentText,
+            largeText,
+          );
+
+          // Milestone seq "1" or milestoneId must return notFound (exit 1).
+          const seqAsEntryCli = await runSourceCliCommand({
+            args: ["entry", "1"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(seqAsEntryCli.exitCode, 1);
+          assert.equal(JSON.parse(seqAsEntryCli.stderr).variant, "notFound");
+
+          // 5. Inline binary attachment delivery via CLI & SDK (both bytes & outputPath) vs external reference.
+          const inlineAttIdx = fullTxData.items.find(
+            (i: { readonly attachment?: { readonly delivery: string } }) =>
+              i.attachment?.delivery === "inline_bytes",
+          );
+          assert.ok(inlineAttIdx?.attachment !== undefined);
+          const inlineAttId = inlineAttIdx.attachment.attachmentId;
+
+          const sdkMemAtt = await sdk.getAttachment({
+            attachmentId: inlineAttId,
+            sessionId: acpSid,
+          });
+          assert.equal(sdkMemAtt.bytes instanceof Uint8Array, true);
+          assert.equal(Buffer.isBuffer(sdkMemAtt.bytes), false);
+          assert.equal(
+            sha256Hex(sdkMemAtt.bytes),
+            sha256Hex(binaryAttachmentBytes),
+          );
+
+          const outAttPath = path.join(envCtx.rootDir, `cli-${phaseLabel}.png`);
+          const cliAttRes = await runSourceCliCommand({
+            args: [
+              "attachment",
+              inlineAttId,
+              "--out",
+              outAttPath,
+              "--session",
+              acpSid,
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cliAttRes.exitCode, 0, cliAttRes.stderr);
+          const cliAttData = JSON.parse(cliAttRes.stdout).data;
+          assert.equal(cliAttData.byteLength, binaryAttachmentBytes.byteLength);
+          assert.equal(cliAttData.sha256, sha256Hex(binaryAttachmentBytes));
+          assert.deepStrictEqual(
+            readFileSync(outAttPath),
+            binaryAttachmentBytes,
+          );
+
+          const extAttIdx = fullTxData.items.find(
+            (i: { readonly attachment?: { readonly delivery: string } }) =>
+              i.attachment?.delivery === "external_reference",
+          );
+          assert.ok(extAttIdx?.attachment !== undefined);
+          const extOutPath = path.join(envCtx.rootDir, `ext-${phaseLabel}.bin`);
+          const cliExtRes = await runSourceCliCommand({
+            args: [
+              "attachment",
+              extAttIdx.attachment.attachmentId,
+              "--out",
+              extOutPath,
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cliExtRes.exitCode, 1);
+          const cliExtErr = JSON.parse(cliExtRes.stderr);
+          assert.equal(cliExtErr.variant, "externalReference");
+          assert.equal(cliExtErr.data.code, "EXTERNAL_REFERENCE_ONLY");
+          assert.equal(cliExtErr.data.attachment?.externalUri, externalUri);
+          assert.ok(typeof cliExtErr.data.reason === "string");
+          assert.equal(existsSync(extOutPath), false);
+
+          const cliExtText = await runSourceCliCommand({
+            args: [
+              "attachment",
+              extAttIdx.attachment.attachmentId,
+              "--out",
+              extOutPath,
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cliExtText.exitCode, 1);
+          assert.ok(cliExtText.stderr.includes(externalUri));
+          assert.deepStrictEqual(trapHits, []);
+
+          await assert.rejects(
+            () =>
+              sdk.getAttachment({
+                attachmentId: extAttIdx.attachment.attachmentId,
+                outputPath: extOutPath,
+              }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "state_conflict" &&
+              err.code === "EXTERNAL_REFERENCE_ONLY" &&
+              (err.details?.attachment as { readonly externalUri?: string })
+                ?.externalUri === externalUri,
+          );
+          assert.deepStrictEqual(trapHits, []);
+
+          // 6. Sparse ledger preserves turnId, missing fields, cost, and linked quotaSnapshot.
+          const ledgerCli = await runSourceCliCommand({
+            args: ["ledger", acpSid],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(ledgerCli.exitCode, 0, ledgerCli.stderr);
+          const ledgerData = JSON.parse(ledgerCli.stdout).data;
+          assert.deepStrictEqual(
+            ledgerData,
+            await sdk.getSessionLedger({ sessionId: acpSid }),
+          );
+          assert.equal(ledgerData.items.length, 2);
+          assert.equal(ledgerData.items[0].turnId, acpT1);
+          assert.equal(ledgerData.items[0].cost, undefined);
+          assert.equal(ledgerData.items[0].tokens?.totalTokens, undefined);
+          assert.equal(ledgerData.items[1].turnId, acpT2);
+          assert.equal(ledgerData.items[1].cost, undefined);
+          assert.equal(
+            ledgerData.items[1].nativeUsage?.promptUsage?.cost?.rawAmount,
+            0.0125,
+          );
+          assert.equal(
+            ledgerData.items[1].tokens?.reasoningOutputTokens,
+            undefined,
+          );
+          assert.ok(ledgerData.items[0].quotaSnapshotId !== undefined);
+          assert.ok(
+            ledgerData.quotaSnapshots.some(
+              (q: { readonly snapshotId: string }) =>
+                q.snapshotId === ledgerData.items[0].quotaSnapshotId,
+            ),
+          );
+
+          const ledgerText = await runSourceCliCommand({
+            args: ["ledger", acpSid, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(ledgerText.exitCode, 0);
+          assert.ok(ledgerText.stdout.includes(`turn=${acpT1}`));
+          assert.ok(ledgerText.stdout.includes(`turn=${acpT2}`));
+          assert.ok(ledgerText.stdout.includes("cost=-"));
+          assert.ok(ledgerText.stdout.includes("NativeUsage:"));
+          assert.ok(ledgerText.stdout.includes("QuotaSnapshot "));
+        };
+
+        await checkAcpTranscriptAndArtifacts("open");
+
+        const closeAcp = await runSourceCliCommand({
+          args: ["close", acpSid],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closeAcp.exitCode, 0, closeAcp.stderr);
+
+        await checkAcpTranscriptAndArtifacts("closed");
+
+        // C. Codex session covering thought vs thought_summary, empty thought, and partial_interrupted delta!
+        const codex1 = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "codex",
+            "--model",
+            "mock-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "codex-turn-1",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(codex1.exitCode, 0, codex1.stderr);
+        const codexSid = JSON.parse(codex1.stdout).data.sessionId as string;
+
+        const codex2Detach = await runSourceCliCommand({
+          args: ["send", codexSid, "-p", "interrupt-thought", "--detach"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(codex2Detach.exitCode, 0, codex2Detach.stderr);
+        const codexT2 = JSON.parse(codex2Detach.stdout).data.turnId as string;
+
+        // Wait briefly until interrupted delta entries are persisted before interrupting.
+        const waitDeadline = Date.now() + 5000;
+        while (Date.now() < waitDeadline) {
+          const t2Tx = await sdk.getSessionTranscript({
+            sessionId: codexSid,
+            turnId: codexT2,
+          });
+          if (t2Tx.items.some((i) => i.kind === "thought")) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+
+        const intRes = await runSourceCliCommand({
+          args: ["interrupt", codexT2],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(intRes.exitCode, 0, intRes.stderr);
+        const waitRes = await runSourceCliCommand({
+          args: ["wait", codexT2],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitRes.exitCode, 0, waitRes.stderr);
+
+        const codexTx = await sdk.getSessionTranscript({ sessionId: codexSid });
+        const summaryIdx = codexTx.items.find(
+          (i) => i.kind === "thought_summary",
+        );
+        const fullThoughtIdx = codexTx.items.find(
+          (i) => i.kind === "thought" && i.completeness === "complete",
+        );
+        const emptyThoughtIdx = codexTx.items.find(
+          (i) => i.kind === "thought" && i.completeness === "empty",
+        );
+        const partialThoughtIdx = codexTx.items.find(
+          (i) =>
+            i.kind === "thought" && i.role === "delta" && i.turnId === codexT2,
+        );
+        const interruptedToolIdx = codexTx.items.find(
+          (i) =>
+            i.kind === "tool_call" &&
+            i.completeness === "partial_interrupted" &&
+            i.turnId === codexT2,
+        );
+        assert.ok(summaryIdx !== undefined);
+        assert.ok(fullThoughtIdx !== undefined);
+        assert.ok(emptyThoughtIdx !== undefined);
+        assert.ok(partialThoughtIdx !== undefined);
+        assert.ok(interruptedToolIdx !== undefined);
+
+        const summaryText = await runSourceCliCommand({
+          args: ["entry", summaryIdx.entryId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(summaryText.exitCode, 0);
+        assert.ok(
+          summaryText.stdout.includes("thought_summary (summary-only)"),
+        );
+        assert.equal(summaryText.stdout.includes("full-text"), false);
+
+        const fullThoughtText = await runSourceCliCommand({
+          args: ["entry", fullThoughtIdx.entryId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(fullThoughtText.exitCode, 0);
+        assert.ok(fullThoughtText.stdout.includes("thought (full-text)"));
+
+        const emptyThoughtText = await runSourceCliCommand({
+          args: ["entry", emptyThoughtIdx.entryId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(emptyThoughtText.exitCode, 0);
+        assert.ok(
+          emptyThoughtText.stdout.includes("thought (counts-only/no-text)"),
+        );
+
+        const partialThoughtText = await runSourceCliCommand({
+          args: ["entry", partialThoughtIdx.entryId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(partialThoughtText.exitCode, 0);
+        assert.ok(
+          partialThoughtText.stdout.includes(
+            "thought (delta-fragment/partial-text",
+          ),
+        );
+        assert.equal(partialThoughtText.stdout.includes("full-text"), false);
+
+        const interruptedToolText = await runSourceCliCommand({
+          args: ["entry", interruptedToolIdx.entryId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(interruptedToolText.exitCode, 0);
+        assert.ok(interruptedToolText.stdout.includes("partial_interrupted"));
+        assert.equal(interruptedToolText.stdout.includes("full-text"), false);
+
+        // Close remaining open sessions (including kill/abort on codexSid -> still queryable after abort!).
+        await runSourceCliCommand({
+          args: ["close", emptySid],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const killCodex = await runSourceCliCommand({
+          args: ["kill", codexSid],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(killCodex.exitCode, 0, killCodex.stderr);
+
+        const abortedTx = await sdk.getSessionTranscript({
+          sessionId: codexSid,
+        });
+        assert.ok(abortedTx.items.length >= 4);
+      });
+    },
+  );
+});

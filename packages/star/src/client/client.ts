@@ -1,11 +1,15 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 
 import {
   agentSessionSummaryStatusSchema,
   daemonErrorBodySchema,
   isManagedSubagentEnv,
+  sessionLedgerResponseSchema,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
+  sessionTranscriptResponseSchema,
+  transcriptRecordSchema,
   turnStatusResponseSchema,
   urlSafeIdSchema,
   validationErrorBodySchema,
@@ -13,18 +17,32 @@ import {
 import type { z } from "zod";
 
 import { ensureDaemonClient } from "../rpc/ensure-daemon.ts";
+import {
+  AttachmentDeliveryError,
+  deliverSingleAttachmentToFile,
+  validateAttachmentOutputPath,
+} from "../shared/atomic-file.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
+  AttachmentDeliveryResult,
+  GetAttachmentInput,
+  GetSessionLedgerInput,
   GetSessionStatusInput,
+  GetSessionTranscriptInput,
   GetStatusInput,
+  GetTranscriptEntryInput,
+  GetTranscriptInput,
   GetTurnStatusInput,
   ListSessionsInput,
   ListSessionsResponse,
   RequestCallOptions,
+  SessionLedgerResponse,
   SessionStatusResponse,
+  SessionTranscriptIndexResponse,
   StarClient,
   StarClientOptions,
   StatusResult,
+  TranscriptEntryDetailResponse,
   TurnStatusResponse,
 } from "./types.ts";
 
@@ -125,14 +143,25 @@ async function readHttpError(response: Response): Promise<StarClientError> {
 
   const daemonErr = daemonErrorBodySchema.safeParse(rawJson);
   if (daemonErr.success) {
-    const { code, message, existingSessionId, existingTurnId } = daemonErr.data;
-    const details =
-      existingSessionId !== undefined || existingTurnId !== undefined
-        ? {
-            ...(existingSessionId !== undefined ? { existingSessionId } : {}),
-            ...(existingTurnId !== undefined ? { existingTurnId } : {}),
-          }
-        : undefined;
+    const {
+      code,
+      message,
+      existingSessionId,
+      existingTurnId,
+      sessionId,
+      turnId,
+      reason,
+      attachment,
+    } = daemonErr.data;
+    const rawDetails: Record<string, unknown> = {
+      ...(existingSessionId !== undefined ? { existingSessionId } : {}),
+      ...(existingTurnId !== undefined ? { existingTurnId } : {}),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(attachment !== undefined ? { attachment } : {}),
+    };
+    const details = Object.keys(rawDetails).length > 0 ? rawDetails : undefined;
 
     if (response.status === 403 && code === "MANAGED_RECURSION_FORBIDDEN") {
       return new StarClientError({
@@ -432,6 +461,275 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     );
   };
 
+  const mapDeliveryError = (
+    error: unknown,
+    signal?: AbortSignal,
+  ): StarClientError => {
+    if (isStarClientError(error)) {
+      return error;
+    }
+    if (error instanceof AttachmentDeliveryError) {
+      return new StarClientError({
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        cause: error.cause ?? error,
+        retryable: error.category === "transport_failed",
+      });
+    }
+    if (isAbortError(error, signal)) {
+      return createAbortedError(signal?.reason ?? error);
+    }
+    return new StarClientError({
+      category: "invalid_argument",
+      code: "WRITE_FAILED",
+      message: error instanceof Error ? error.message : String(error),
+      cause: error,
+      retryable: false,
+    });
+  };
+
+  const getSessionTranscript = async (
+    input: GetSessionTranscriptInput,
+    callOptions?: RequestCallOptions,
+  ): Promise<SessionTranscriptIndexResponse> => {
+    assertNotManagedCaller(resolveEffectiveEnv());
+    assertNotAborted(callOptions?.signal);
+    validateUrlSafeIdentifier(input.sessionId, "Session ID");
+    if (input.turnId !== undefined) {
+      validateUrlSafeIdentifier(input.turnId, "Turn ID");
+    }
+
+    return await withRpcTransport(
+      callOptions?.signal,
+      (daemon) =>
+        daemon.v1.sessions[":sessionId"].transcript.$get(
+          {
+            param: { sessionId: input.sessionId },
+            query: input.turnId !== undefined ? { turnId: input.turnId } : {},
+          },
+          callOptions?.signal !== undefined
+            ? { init: { signal: callOptions.signal } }
+            : undefined,
+        ),
+      sessionTranscriptResponseSchema,
+    );
+  };
+
+  const getAttachment = (async (
+    input: GetAttachmentInput,
+    callOptions?: RequestCallOptions,
+  ): Promise<AttachmentDeliveryResult> => {
+    assertNotManagedCaller(resolveEffectiveEnv());
+    assertNotAborted(callOptions?.signal);
+    validateUrlSafeIdentifier(input.attachmentId, "Attachment ID");
+    if (input.sessionId !== undefined) {
+      validateUrlSafeIdentifier(input.sessionId, "Session ID");
+    }
+
+    if (input.outputPath !== undefined) {
+      try {
+        validateAttachmentOutputPath(input.outputPath, options?.cwd);
+      } catch (error) {
+        throw mapDeliveryError(error, callOptions?.signal);
+      }
+    }
+
+    const daemon = await connect(callOptions?.signal);
+    let response: Response;
+    try {
+      response = await daemon.v1.attachments[":attachmentId"].$get(
+        { param: { attachmentId: input.attachmentId } },
+        {
+          ...(input.sessionId !== undefined
+            ? { headers: { "x-star-session-id": input.sessionId } }
+            : {}),
+          ...(callOptions?.signal !== undefined
+            ? { init: { signal: callOptions.signal } }
+            : {}),
+        },
+      );
+    } catch (error) {
+      if (isStarClientError(error)) {
+        throw error;
+      }
+      if (isAbortError(error, callOptions?.signal)) {
+        throw createAbortedError(callOptions?.signal?.reason ?? error);
+      }
+      throw new StarClientError({
+        category: "transport_failed",
+        code: "DAEMON_TRANSPORT_FAILED",
+        message: `Local daemon IPC request failed: ${error instanceof Error ? error.message : String(error)}`,
+        cause: error,
+        retryable: true,
+      });
+    }
+
+    if (response.status !== 200) {
+      throw await readHttpError(response);
+    }
+    if (callOptions?.signal?.aborted) {
+      await response.body?.cancel().catch(() => {});
+      throw createAbortedError(callOptions.signal.reason);
+    }
+
+    const contentLengthRaw = response.headers.get("content-length")?.trim();
+    let declaredByteSize: number | undefined;
+    if (contentLengthRaw !== undefined && contentLengthRaw.length > 0) {
+      if (!/^\d+$/u.test(contentLengthRaw)) {
+        await response.body?.cancel().catch(() => {});
+        throw new StarClientError({
+          category: "invalid_response",
+          code: "INVALID_RESPONSE_HEADER",
+          status: response.status,
+          message: `Attachment '${input.attachmentId}' returned invalid Content-Length '${contentLengthRaw}'.`,
+          retryable: false,
+        });
+      }
+      declaredByteSize = Number(contentLengthRaw);
+    }
+
+    const headerSha256 = response.headers
+      .get("x-content-sha256")
+      ?.trim()
+      .toLowerCase();
+    const mediaType =
+      response.headers.get("x-attachment-media-type")?.trim() || undefined;
+    const rawOriginalName = response.headers
+      .get("x-attachment-original-name")
+      ?.trim();
+    let originalName: string | undefined;
+    if (rawOriginalName !== undefined && rawOriginalName.length > 0) {
+      try {
+        originalName = decodeURIComponent(rawOriginalName);
+      } catch {
+        originalName = rawOriginalName;
+      }
+    }
+
+    if (response.body === null && declaredByteSize !== 0) {
+      throw new StarClientError({
+        category: "invalid_response",
+        code: "EMPTY_ATTACHMENT_BODY",
+        status: response.status,
+        message: `Attachment '${input.attachmentId}' returned an empty response body.`,
+        retryable: false,
+      });
+    }
+
+    if (input.outputPath !== undefined) {
+      try {
+        const delivered = await deliverSingleAttachmentToFile({
+          bytes: response.body ?? new Uint8Array(0),
+          outputPath: input.outputPath,
+          ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+          ...(headerSha256 !== undefined && headerSha256.length > 0
+            ? { expectedSha256: headerSha256 }
+            : {}),
+          ...(declaredByteSize !== undefined
+            ? { expectedByteSize: declaredByteSize }
+            : {}),
+          ...(callOptions?.signal !== undefined
+            ? { signal: callOptions.signal }
+            : {}),
+        });
+        return {
+          attachmentId: input.attachmentId,
+          outputPath: delivered.outputPath,
+          byteLength: delivered.byteSize,
+          sha256: delivered.sha256,
+          ...(mediaType !== undefined ? { mediaType } : {}),
+          ...(originalName !== undefined ? { originalName } : {}),
+        };
+      } catch (error) {
+        throw mapDeliveryError(error, callOptions?.signal);
+      }
+    }
+
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    const hash = createHash("sha256");
+
+    if (response.body !== null) {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          if (callOptions?.signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            throw createAbortedError(callOptions.signal.reason);
+          }
+          let chunk: Awaited<ReturnType<typeof reader.read>>;
+          try {
+            chunk = await reader.read();
+          } catch (error) {
+            await reader.cancel().catch(() => {});
+            if (isAbortError(error, callOptions?.signal)) {
+              throw createAbortedError(callOptions?.signal?.reason ?? error);
+            }
+            throw new StarClientError({
+              category: "transport_failed",
+              code: "DAEMON_TRANSPORT_FAILED",
+              message: `Attachment '${input.attachmentId}' stream interrupted: ${error instanceof Error ? error.message : String(error)}`,
+              cause: error,
+              retryable: true,
+            });
+          }
+          if (chunk.done) {
+            break;
+          }
+          if (chunk.value !== undefined && chunk.value.byteLength > 0) {
+            hash.update(chunk.value);
+            chunks.push(chunk.value);
+            totalBytes += chunk.value.byteLength;
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+
+    if (declaredByteSize !== undefined && totalBytes !== declaredByteSize) {
+      throw new StarClientError({
+        category: "invalid_response",
+        code: "ATTACHMENT_SIZE_MISMATCH",
+        status: response.status,
+        message: `Attachment '${input.attachmentId}' size mismatch: received ${String(totalBytes)} of ${String(declaredByteSize)} bytes.`,
+        retryable: false,
+      });
+    }
+
+    const actualSha256 = hash.digest("hex");
+    if (
+      headerSha256 !== undefined &&
+      headerSha256.length > 0 &&
+      actualSha256 !== headerSha256
+    ) {
+      throw new StarClientError({
+        category: "invalid_response",
+        code: "ATTACHMENT_CHECKSUM_MISMATCH",
+        status: response.status,
+        message: `Attachment '${input.attachmentId}' SHA-256 mismatch.`,
+        retryable: false,
+      });
+    }
+
+    const bytes = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    return {
+      attachmentId: input.attachmentId,
+      byteLength: totalBytes,
+      sha256: actualSha256,
+      ...(mediaType !== undefined ? { mediaType } : {}),
+      ...(originalName !== undefined ? { originalName } : {}),
+      bytes,
+    };
+  }) as StarClient["getAttachment"];
+
   return {
     async listSessions(
       input?: ListSessionsInput,
@@ -572,6 +870,146 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         }
         throw error;
       }
+    },
+
+    getSessionTranscript,
+
+    async getTranscript(
+      input: GetTranscriptInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<SessionTranscriptIndexResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      validateUrlSafeIdentifier(input.id, "Target ID");
+      if (input.turnId !== undefined) {
+        validateUrlSafeIdentifier(input.turnId, "Turn ID");
+      }
+
+      if (input.id.startsWith("trn_")) {
+        if (input.turnId !== undefined && input.turnId !== input.id) {
+          throw new StarClientError({
+            category: "invalid_argument",
+            code: "TARGET_MISMATCH",
+            message: `Positional turn '${input.id}' does not match turn '${input.turnId}'.`,
+            retryable: false,
+          });
+        }
+        const turnStatus = await getTurnStatus(
+          { turnId: input.id },
+          callOptions,
+        );
+        return await getSessionTranscript(
+          {
+            sessionId: turnStatus.session.sessionId,
+            turnId: input.id,
+          },
+          callOptions,
+        );
+      }
+
+      try {
+        return await getSessionTranscript(
+          {
+            sessionId: input.id,
+            ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+          },
+          callOptions,
+        );
+      } catch (error) {
+        if (
+          !isStarClientError(error) ||
+          error.category !== "not_found" ||
+          error.code !== "SESSION_NOT_FOUND" ||
+          input.id.startsWith("ses_")
+        ) {
+          throw error;
+        }
+      }
+
+      try {
+        const turnStatus = await getTurnStatus(
+          { turnId: input.id },
+          callOptions,
+        );
+        if (input.turnId !== undefined && input.turnId !== input.id) {
+          throw new StarClientError({
+            category: "invalid_argument",
+            code: "TARGET_MISMATCH",
+            message: `Positional turn '${input.id}' does not match turn '${input.turnId}'.`,
+            retryable: false,
+          });
+        }
+        return await getSessionTranscript(
+          {
+            sessionId: turnStatus.session.sessionId,
+            turnId: input.id,
+          },
+          callOptions,
+        );
+      } catch (error) {
+        if (isStarClientError(error) && error.category === "not_found") {
+          throw new StarClientError({
+            category: "not_found",
+            code: "TARGET_NOT_FOUND",
+            status: 404,
+            message: `No session or turn found for '${input.id}'.`,
+            retryable: false,
+          });
+        }
+        throw error;
+      }
+    },
+
+    async getTranscriptEntry(
+      input: GetTranscriptEntryInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<TranscriptEntryDetailResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      validateUrlSafeIdentifier(input.entryId, "Transcript entry ID");
+      if (input.sessionId !== undefined) {
+        validateUrlSafeIdentifier(input.sessionId, "Session ID");
+      }
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1["transcript-entries"][":entryId"].$get(
+            { param: { entryId: input.entryId } },
+            {
+              ...(input.sessionId !== undefined
+                ? { headers: { "x-star-session-id": input.sessionId } }
+                : {}),
+              ...(callOptions?.signal !== undefined
+                ? { init: { signal: callOptions.signal } }
+                : {}),
+            },
+          ),
+        transcriptRecordSchema,
+      );
+    },
+
+    getAttachment,
+
+    async getSessionLedger(
+      input: GetSessionLedgerInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<SessionLedgerResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      validateUrlSafeIdentifier(input.sessionId, "Session ID");
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.sessions[":sessionId"].ledger.$get(
+            { param: { sessionId: input.sessionId } },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        sessionLedgerResponseSchema,
+      );
     },
   };
 }
