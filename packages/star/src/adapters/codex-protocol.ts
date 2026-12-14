@@ -1,5 +1,6 @@
 import type {
   CatalogModel,
+  ObservedTarget,
   QuotaSnapshot,
   QuotaWindow,
   TokenUsage,
@@ -9,7 +10,7 @@ import type {
 } from "@star/protocol";
 import { z } from "zod";
 
-import type { HarnessStreamEvent } from "./types.ts";
+import type { HarnessStreamEvent, HarnessTurnOutcome } from "./types.ts";
 
 export const codexInitializeResultSchema = z.looseObject({
   userAgent: z.string().min(1),
@@ -412,6 +413,7 @@ export function mapCodexTurnError(
     code = "auth_failed";
   } else if (
     infoStr.includes("ratelimit") ||
+    infoStr.includes("usagelimit") ||
     infoStr.includes("usage_limit") ||
     /rate limit/iu.test(message)
   ) {
@@ -910,4 +912,204 @@ export function mapCodexCompletedItem(
       },
     ],
   };
+}
+
+export const codexThreadReadResultSchema = z.looseObject({
+  thread: z.looseObject({
+    id: z.string().min(1),
+    cliVersion: z.string().optional(),
+    modelProvider: z.string().optional(),
+    model: z.string().nullable().optional(),
+    reasoningEffort: z.string().nullable().optional(),
+    turns: z
+      .array(
+        z.looseObject({
+          id: z.string().min(1),
+          status: z.string(),
+          completedAt: z.number().nullable().optional(),
+          error: z.unknown().nullable().optional(),
+          items: z.array(z.looseObject({ type: z.string() })).default([]),
+        }),
+      )
+      .default([]),
+  }),
+});
+
+function extractUserMessageItemText(item: Record<string, unknown>): string {
+  const content = Array.isArray(item.content) ? item.content : [];
+  const parts: string[] = [];
+  for (const part of content) {
+    if (
+      isPlainRecord(part) &&
+      part.type === "text" &&
+      typeof part.text === "string"
+    ) {
+      parts.push(part.text);
+    }
+  }
+  return parts.join("");
+}
+
+/**
+ * Maps a Codex `thread/read` (`includeTurns: true`) payload to a reliable
+ * terminal `HarnessTurnOutcome` when the matched turn has settled on disk.
+ * Returns `undefined` when the turn is still `inProgress`, lacks a non-null
+ * `completedAt` timestamp (Codex synthesizes `status: "interrupted"` with
+ * `completedAt: null` for unclosed rollouts), or cannot be uniquely identified.
+ */
+export function extractCodexTurnRecoveryOutcome(
+  rawReadResult: unknown,
+  options: {
+    readonly nativeSessionId: string;
+    readonly nativeTurnId?: string | undefined;
+    readonly turnSeq: number;
+    readonly promptText?: string | undefined;
+    readonly harnessVersion?: string | undefined;
+  },
+): HarnessTurnOutcome | undefined {
+  const parsed = codexThreadReadResultSchema.safeParse(rawReadResult);
+  if (!parsed.success) {
+    return undefined;
+  }
+  const thread = parsed.data.thread;
+  if (thread.id !== options.nativeSessionId) {
+    return undefined;
+  }
+
+  let matchedTurn =
+    options.nativeTurnId !== undefined
+      ? thread.turns.find((t) => t.id === options.nativeTurnId)
+      : undefined;
+
+  if (matchedTurn === undefined && options.nativeTurnId === undefined) {
+    const candidate = thread.turns[options.turnSeq - 1];
+    if (candidate === undefined) {
+      return undefined;
+    }
+    if (options.promptText !== undefined) {
+      const userItems = candidate.items.filter(
+        (item) => item.type === "userMessage",
+      );
+      if (userItems.length > 0) {
+        const matchesPrompt = userItems.some(
+          (item) => extractUserMessageItemText(item) === options.promptText,
+        );
+        if (!matchesPrompt) {
+          return undefined;
+        }
+      }
+    }
+    matchedTurn = candidate;
+  }
+
+  if (
+    matchedTurn === undefined ||
+    matchedTurn.status === "inProgress" ||
+    matchedTurn.completedAt === null ||
+    matchedTurn.completedAt === undefined
+  ) {
+    return undefined;
+  }
+
+  const finalAnswers: string[] = [];
+  const fallbackMessages: string[] = [];
+  for (const item of matchedTurn.items) {
+    if (item.type !== "agentMessage") {
+      continue;
+    }
+    const text = typeof item.text === "string" ? item.text : undefined;
+    if (text === undefined || text.length === 0) {
+      continue;
+    }
+    if (item.phase === "final_answer") {
+      finalAnswers.push(text);
+    } else {
+      fallbackMessages.push(text);
+    }
+  }
+  const resultText =
+    finalAnswers.length > 0
+      ? finalAnswers.join("")
+      : fallbackMessages.length > 0
+        ? fallbackMessages.join("")
+        : undefined;
+
+  const observedHarnessVersion =
+    typeof thread.cliVersion === "string" && thread.cliVersion.trim().length > 0
+      ? thread.cliVersion.trim()
+      : options.harnessVersion;
+  const observedProvider =
+    typeof thread.modelProvider === "string" &&
+    thread.modelProvider.trim().length > 0
+      ? thread.modelProvider.trim()
+      : undefined;
+  const observedModel =
+    typeof thread.model === "string" && thread.model.trim().length > 0
+      ? thread.model.trim()
+      : undefined;
+  const observedEffort =
+    typeof thread.reasoningEffort === "string" &&
+    thread.reasoningEffort.trim().length > 0
+      ? thread.reasoningEffort.trim()
+      : undefined;
+
+  const observedTarget: ObservedTarget = {
+    ...(observedHarnessVersion !== undefined
+      ? { harnessVersion: observedHarnessVersion }
+      : {}),
+    ...(observedProvider !== undefined ? { provider: observedProvider } : {}),
+    ...(observedModel !== undefined ? { model: observedModel } : {}),
+    ...(observedEffort !== undefined ? { effort: observedEffort } : {}),
+    nativeSessionId: thread.id,
+  };
+
+  if (matchedTurn.status === "completed") {
+    return {
+      status: "completed",
+      observedTarget,
+      ...(resultText !== undefined ? { resultText } : {}),
+      nativeContextRecoverable: true,
+      hasTranscriptGap: true,
+    };
+  }
+
+  if (matchedTurn.status === "interrupted") {
+    const error = mapCodexTurnError(
+      matchedTurn.error,
+      "Turn interrupted (recovered from Codex thread rollout).",
+    );
+    return {
+      status: "interrupted",
+      observedTarget,
+      ...(resultText !== undefined ? { resultText } : {}),
+      error: {
+        code: "interrupted",
+        message:
+          error?.message ??
+          "Turn interrupted (recovered from Codex thread rollout).",
+      },
+      nativeContextRecoverable: true,
+      hasTranscriptGap: true,
+    };
+  }
+
+  if (matchedTurn.status === "failed") {
+    const error = mapCodexTurnError(
+      matchedTurn.error,
+      "Codex turn failed (recovered from thread rollout).",
+    ) ?? {
+      code: "harness_error",
+      message: "Codex turn failed (recovered from thread rollout).",
+    };
+    return {
+      status: "failed",
+      observedTarget,
+      ...(resultText !== undefined ? { resultText } : {}),
+      error,
+      nativeContextRecoverable: true,
+      hasTranscriptGap: true,
+    };
+  }
+
+  return undefined;
 }

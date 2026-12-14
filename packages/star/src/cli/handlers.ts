@@ -17,7 +17,7 @@ import {
   type Turn,
   type TurnStatusResponse,
   type WaitResponse,
-  type WorktreeRetainedReason,
+  type WorktreeRetentionReason,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -822,7 +822,9 @@ export type CloseCommandResult =
       readonly kind: "closed";
       readonly session: AgentSession;
       readonly worktreeRetained: boolean;
-      readonly worktreeRetainedReason?: WorktreeRetainedReason;
+      readonly worktreePath?: string;
+      readonly worktreeRetainedReason?: WorktreeRetentionReason;
+      readonly worktreeRetainedDetail?: string;
       readonly preservedGitRef?: string;
     }
   | { readonly kind: "not_found"; readonly message: string }
@@ -863,8 +865,14 @@ export async function executeCloseCommand(
       kind: "closed",
       session: receipt.session,
       worktreeRetained: receipt.worktreeRetained,
+      ...(receipt.worktreePath !== undefined
+        ? { worktreePath: receipt.worktreePath }
+        : {}),
       ...(receipt.worktreeRetainedReason !== undefined
         ? { worktreeRetainedReason: receipt.worktreeRetainedReason }
+        : {}),
+      ...(receipt.worktreeRetainedDetail !== undefined
+        ? { worktreeRetainedDetail: receipt.worktreeRetainedDetail }
         : {}),
       ...(receipt.preservedGitRef !== undefined
         ? { preservedGitRef: receipt.preservedGitRef }
@@ -898,7 +906,12 @@ export async function executeCloseCommand(
 }
 
 export type GcCommandResult =
-  | { readonly kind: "cleaned"; readonly result: GcResponse }
+  | ({ readonly kind: "cleaned" } & GcResponse)
+  | {
+      readonly kind: "conflict";
+      readonly code: string;
+      readonly message: string;
+    }
   | {
       readonly kind: "failure";
       readonly category: StarClientErrorCategory;
@@ -918,9 +931,16 @@ export async function executeGcCommand(
       idleMs !== undefined ? { idleMs } : undefined,
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     );
-    return { kind: "cleaned", result };
+    return { kind: "cleaned", ...result };
   } catch (error) {
     if (isStarClientError(error)) {
+      if (error.category === "state_conflict") {
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+        };
+      }
       return {
         kind: "failure",
         category: error.category,

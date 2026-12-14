@@ -155,7 +155,8 @@ export const SENSITIVE_VENDOR_ENV_KEYS = [
 /**
  * Copies defined entries from `baseEnv`, strips host vendor keys, inherited
  * harness settings (`OPENCODE_*`, `MINIMAX_*`, `MCODE_*`, `MAVIS_*`, `AGY_*`,
- * `ANTIGRAVITY_*`), `STAR_MANAGED`, `STAR_HUB_URL`, and `STAR_FAKE_ACP_CONFIG`,
+ * `ANTIGRAVITY_*`), `STAR_MANAGED`, `STAR_HUB_URL`, `STAR_FAKE_ACP_CONFIG`,
+ * `STAR_WORKTREES_DIR`, `STAR_STATE_DIR`, and `STAR_SOCKET_PATH`,
  * defaults isolated `agy` subdir/quota flags, then applies explicit test `overrides`.
  */
 export function sanitizeIsolatedBaseEnv(
@@ -167,7 +168,15 @@ export function sanitizeIsolatedBaseEnv(
     STAR_AGY_APP_DATA_DIR: "agy-app",
     STAR_AGY_GEMINI_DIR: ".agy-gem",
   };
-  const blocked = new Set<string>(SENSITIVE_VENDOR_ENV_KEYS);
+  const blocked = new Set<string>([
+    ...SENSITIVE_VENDOR_ENV_KEYS,
+    "STAR_MANAGED",
+    "STAR_HUB_URL",
+    "STAR_FAKE_ACP_CONFIG",
+    "STAR_WORKTREES_DIR",
+    "STAR_STATE_DIR",
+    "STAR_SOCKET_PATH",
+  ]);
   const blockedPrefixes = [
     "OPENCODE_",
     "MINIMAX_",
@@ -185,10 +194,7 @@ export function sanitizeIsolatedBaseEnv(
     }
     if (
       blocked.has(k) ||
-      blockedPrefixes.some((prefix) => k.startsWith(prefix)) ||
-      k === "STAR_MANAGED" ||
-      k === "STAR_HUB_URL" ||
-      k === "STAR_FAKE_ACP_CONFIG"
+      blockedPrefixes.some((prefix) => k.startsWith(prefix))
     ) {
       continue;
     }

@@ -28,6 +28,7 @@ export type {
   ListSessionsResponse,
   ObservedTarget,
   RequestCallOptions,
+  RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
   SessionId,
   SessionListResponse,
@@ -46,5 +47,5 @@ export type {
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
-  WorktreeRetainedReason,
+  WorktreeRetentionReason,
 } from "./types.ts";

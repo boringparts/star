@@ -10,6 +10,7 @@ import type {
   InterruptResponse,
   KnownHarness,
   ObservedTarget,
+  RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
   SessionListResponse,
   SessionStatusResponse,
@@ -22,7 +23,7 @@ import type {
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
-  WorktreeRetainedReason,
+  WorktreeRetentionReason,
 } from "@star/protocol";
 
 export type {
@@ -37,6 +38,7 @@ export type {
   InterruptResponse,
   KnownHarness,
   ObservedTarget,
+  RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
   SessionListResponse,
   SessionStatusResponse,
@@ -49,7 +51,7 @@ export type {
   Workspace,
   WorkspaceDirtyState,
   WorkspaceMode,
-  WorktreeRetainedReason,
+  WorktreeRetentionReason,
 };
 
 /** Identifier of an agent session (`ses_*`). */

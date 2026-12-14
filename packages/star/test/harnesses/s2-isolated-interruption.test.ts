@@ -364,7 +364,7 @@ void describe("S2 real harness isolation: opencode, mcode, and codex cancel/reco
           keepWorktree: true,
         });
         assert.equal(closeA.worktreeRetained, true);
-        assert.equal(closeA.worktreeRetainedReason, "keep_worktree");
+        assert.equal(closeA.worktreeRetainedReason, "explicit_keep");
 
         await client.interrupt({ sessionId: dataB.sessionId });
         const waitB = await runSourceCliCommand({

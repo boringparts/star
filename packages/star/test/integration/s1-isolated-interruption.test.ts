@@ -546,19 +546,19 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
         assert.equal(settledText.exitCode, 0, settledText.stderr);
         assert.match(settledText.stdout, /stopped: status=interrupted/u);
 
-        // Dirty worktree close via SDK reports worktreeRetainedReason = "dirty_worktree".
+        // Explicit keepWorktree close via SDK reports worktreeRetainedReason = "explicit_keep".
         const dirtyCloseCheck = await client.closeSession({
           sessionId: invokedData.sessionId,
           keepWorktree: true,
         });
         assert.equal(dirtyCloseCheck.session.lifecycle, "closed");
         assert.equal(dirtyCloseCheck.worktreeRetained, true);
-        assert.equal(dirtyCloseCheck.worktreeRetainedReason, "keep_worktree");
+        assert.equal(dirtyCloseCheck.worktreeRetainedReason, "explicit_keep");
 
         const wtPath = dirtyCloseCheck.session.workspace.worktreePath;
         assert.ok(wtPath !== undefined && existsSync(wtPath));
 
-        // Second session with dirty uncommitted file verifies "dirty_worktree" reason on default close.
+        // Second session with dirty uncommitted file verifies "dirty_workspace" reason on default close.
         const dirtySessionCreated = await runSourceCliCommand({
           args: [
             "invoke",
@@ -605,7 +605,7 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
         });
         assert.equal(dirtyClosed.session.lifecycle, "closed");
         assert.equal(dirtyClosed.worktreeRetained, true);
-        assert.equal(dirtyClosed.worktreeRetainedReason, "dirty_worktree");
+        assert.equal(dirtyClosed.worktreeRetainedReason, "dirty_workspace");
         assert.equal(dirtyClosed.preservedGitRef, undefined);
 
         // Clean session closed via `star kill` routes through SDK and removes clean worktree.
@@ -1448,10 +1448,10 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
             sesExclusiveId = create3.session.sessionId;
 
             storage.attachTurnWorkerProcess(create1.turn.turnId, pid1, pid1, {
-              processIdentity: "linux:stale-boot:999999999",
+              startTicks: 999_999_999,
             });
             storage.attachTurnWorkerProcess(create2.turn.turnId, pid2, pid2, {
-              skipIdentityLookup: true,
+              skipStartTicksLookup: true,
             });
             storage.attachTurnWorkerProcess(create3.turn.turnId, pid3, pid3);
             storage.reconcileInflightTurnsOnStartup();
@@ -1464,19 +1464,27 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
             cwd: envCtx.repoDir,
           });
 
-          for (const sid of [sesRecycledId, sesNoIdentityId]) {
-            await assert.rejects(
-              () => client.closeSession({ sessionId: sid, force: true }),
-              (error: unknown) =>
-                isStarClientError(error) &&
-                error.category === "state_conflict" &&
-                error.code === "ACTIVE_TURN_UNCONFIRMED",
-            );
-            const detail = await client.getSessionStatus({ sessionId: sid });
-            assert.equal(detail.session.lifecycle, "open");
-          }
-          // Critical guarantee: unrelated processes must never be signaled or killed.
+          // Recycled PID (`startTicks` mismatch) settles safely without signaling unrelated pid1.
+          const recycledClosed = await client.closeSession({
+            sessionId: sesRecycledId,
+            force: true,
+          });
+          assert.equal(recycledClosed.session.lifecycle, "closed");
           assert.equal(isPidAlive(pid1), true);
+
+          // Missing `startTicks` on a live PID refuses force-close without signaling unrelated pid2.
+          await assert.rejects(
+            () =>
+              client.closeSession({ sessionId: sesNoIdentityId, force: true }),
+            (error: unknown) =>
+              isStarClientError(error) &&
+              error.category === "state_conflict" &&
+              error.code === "ACTIVE_TURN_UNCONFIRMED",
+          );
+          const unconfirmedDetail = await client.getSessionStatus({
+            sessionId: sesNoIdentityId,
+          });
+          assert.equal(unconfirmedDetail.session.lifecycle, "open");
           assert.equal(isPidAlive(pid2), true);
 
           // Genuine exclusive unknown worker with verified identity is force-stopped cleanly.
@@ -1665,7 +1673,7 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
         writeFileSync(path.join(dirtyWt, "temp-dirty.txt"), "dirty\n");
         const dirtyClose = await client.closeSession({ sessionId: dirtySid });
         assert.equal(dirtyClose.worktreeRetained, true);
-        assert.equal(dirtyClose.worktreeRetainedReason, "dirty_worktree");
+        assert.equal(dirtyClose.worktreeRetainedReason, "dirty_workspace");
         rmSync(path.join(dirtyWt, "temp-dirty.txt"));
 
         // High idleMs (60_000) preserves the recently idle mcode worker while immediately reclaiming the closed clean worktree.

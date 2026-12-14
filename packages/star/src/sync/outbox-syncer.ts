@@ -3,12 +3,18 @@ import {
   hubIngestBatchAckSchema,
   type DaemonDiagnostics,
   type HubIngestBatchAck,
+  type HubOutboxAuthSource,
+  type HubOutboxAuthState,
   type QuotaSnapshot,
   type RawCatalog,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
-import type { ResolvedArchiveConfig } from "../shared/env.ts";
+import {
+  formatMissingHubTokenError,
+  normalizeHubUrl,
+  type ResolvedArchiveConfig,
+} from "../shared/env.ts";
 import type { OutboxBatchPayload, StarStorage } from "../storage/sqlite.ts";
 
 export type OutboxTelemetryPayload = {
@@ -17,10 +23,18 @@ export type OutboxTelemetryPayload = {
   readonly quotaSnapshots?: readonly QuotaSnapshot[];
 };
 
+export type ResolvedHubAuth = {
+  readonly token: string | null;
+  readonly source: HubOutboxAuthSource;
+};
+
+export type HubAuthResolver = (hubUrl: string) => ResolvedHubAuth;
+
 export type OutboxSyncerOptions = {
   readonly storage: StarStorage;
   readonly getArchiveConfig: () => ResolvedArchiveConfig;
-  readonly getIngestToken?: () => string | undefined;
+  readonly resolveHubAuth?: HubAuthResolver;
+  readonly getDefaultHubUrl?: () => string | undefined;
   readonly getTelemetry?: () => Promise<OutboxTelemetryPayload | undefined>;
   readonly getTelemetrySnapshot?: () => OutboxTelemetryPayload | undefined;
   readonly warmTelemetry?: () => Promise<void>;
@@ -50,6 +64,16 @@ function formatErrorMessage(error: unknown): string {
   return String(error);
 }
 
+function canonicalizeHubKey(hubUrl: string): string {
+  const normalized = normalizeHubUrl(hubUrl);
+  return normalized.ok ? normalized.hubUrl : hubUrl.trim();
+}
+
+const defaultMissingAuthResolver: HubAuthResolver = () => ({
+  token: null,
+  source: "none",
+});
+
 /**
  * Asynchronous per-hub Outbox batch syncer consuming `@star/api/rpc` via Hono's
  * type-safe `hc<HubApi>` client without adding any runtime `@star/api` dependency.
@@ -57,7 +81,8 @@ function formatErrorMessage(error: unknown): string {
 export class OutboxSyncer {
   readonly #storage: StarStorage;
   readonly #getArchiveConfig: () => ResolvedArchiveConfig;
-  readonly #getIngestToken: (() => string | undefined) | undefined;
+  readonly #resolveHubAuth: HubAuthResolver;
+  readonly #getDefaultHubUrl: (() => string | undefined) | undefined;
   readonly #getTelemetry:
     | (() => Promise<OutboxTelemetryPayload | undefined>)
     | undefined;
@@ -80,6 +105,7 @@ export class OutboxSyncer {
     | undefined;
 
   readonly #retryStateByHub = new Map<string, HubRetryState>();
+  readonly #missingTokenRecorded = new Set<string>();
   readonly #stopController = new AbortController();
 
   #stopped = false;
@@ -95,7 +121,8 @@ export class OutboxSyncer {
   constructor(options: OutboxSyncerOptions) {
     this.#storage = options.storage;
     this.#getArchiveConfig = options.getArchiveConfig;
-    this.#getIngestToken = options.getIngestToken;
+    this.#resolveHubAuth = options.resolveHubAuth ?? defaultMissingAuthResolver;
+    this.#getDefaultHubUrl = options.getDefaultHubUrl;
     this.#getTelemetry = options.getTelemetry;
     this.#getTelemetrySnapshot = options.getTelemetrySnapshot;
     this.#warmTelemetry = options.warmTelemetry;
@@ -109,6 +136,29 @@ export class OutboxSyncer {
     this.#onBatchSynced = options.onBatchSynced;
   }
 
+  #resolveNormalizedAuth(hubUrl: string): {
+    readonly token: string | null;
+    readonly source: HubOutboxAuthSource;
+  } {
+    const resolved = this.#resolveHubAuth(canonicalizeHubKey(hubUrl));
+    const trimmed = resolved.token?.trim();
+    if (trimmed === undefined || trimmed.length === 0) {
+      return { token: null, source: "none" };
+    }
+    return { token: trimmed, source: resolved.source };
+  }
+
+  #getEffectiveDefaultHubUrl(): string | undefined {
+    if (this.#getDefaultHubUrl !== undefined) {
+      const url = this.#getDefaultHubUrl();
+      return url !== undefined ? canonicalizeHubKey(url) : undefined;
+    }
+    const archive = this.#getArchiveConfig();
+    return archive.ok && archive.archiveMode === "hub"
+      ? canonicalizeHubKey(archive.archiveHubUrl)
+      : undefined;
+  }
+
   start(): void {
     if (this.#stopped) {
       return;
@@ -117,8 +167,7 @@ export class OutboxSyncer {
       if (this.#stopped) {
         return;
       }
-      const archive = this.#getArchiveConfig();
-      const hasHub = archive.ok && archive.archiveMode === "hub";
+      const hasHub = this.#getEffectiveDefaultHubUrl() !== undefined;
       const hasPending = this.#storage.listPendingHubUrls().length > 0;
       if (hasHub) {
         this.#telemetryDirty = true;
@@ -129,8 +178,7 @@ export class OutboxSyncer {
     }, this.#heartbeatIntervalMs);
     this.#heartbeatTimer.unref();
 
-    const archive = this.#getArchiveConfig();
-    const hasHub = archive.ok && archive.archiveMode === "hub";
+    const hasHub = this.#getEffectiveDefaultHubUrl() !== undefined;
     const hasPending = this.#storage.listPendingHubUrls().length > 0;
     if (hasHub || hasPending) {
       if (hasHub) {
@@ -152,6 +200,36 @@ export class OutboxSyncer {
       return;
     }
     this.#scheduleWake(0);
+  }
+
+  /**
+   * Clears cached auth-pause and error backoff state when credentials for a
+   * Hub change in memory or config, then schedules an immediate flush.
+   */
+  notifyAuthUpdated(hubUrl?: string): void {
+    if (this.#stopped) {
+      return;
+    }
+    if (hubUrl !== undefined) {
+      const key = canonicalizeHubKey(hubUrl);
+      this.#retryStateByHub.delete(key);
+      this.#missingTokenRecorded.delete(key);
+      if (this.#resolveNormalizedAuth(key).token !== null) {
+        this.#storage.clearMissingTokenState(key);
+      }
+    } else {
+      this.#retryStateByHub.clear();
+      this.#missingTokenRecorded.clear();
+      for (const state of this.#storage.listHubSyncStates()) {
+        if (
+          state.authState === "missing_token" &&
+          this.#resolveNormalizedAuth(state.hubUrl).token !== null
+        ) {
+          this.#storage.clearMissingTokenState(state.hubUrl);
+        }
+      }
+    }
+    this.kick();
   }
 
   async flushOnce(options?: {
@@ -240,6 +318,11 @@ export class OutboxSyncer {
     const pendingHubs = this.#storage.listPendingHubUrls();
     let earliestRetryMs: number | undefined;
     for (const hubUrl of pendingHubs) {
+      // Do not tight-loop on hubs paused for missing credentials; they wake on
+      // explicit kick(), flushOnce(), or periodic heartbeat recheck.
+      if (this.#resolveNormalizedAuth(hubUrl).token === null) {
+        continue;
+      }
       const state = this.#retryStateByHub.get(hubUrl);
       const nextAt = state?.nextAttemptAtMs ?? nowMs;
       if (earliestRetryMs === undefined || nextAt < earliestRetryMs) {
@@ -251,28 +334,36 @@ export class OutboxSyncer {
     }
   }
 
+  #recordMissingToken(targetHubUrl: string, forceWrite: boolean): void {
+    this.#retryStateByHub.delete(targetHubUrl);
+    if (!forceWrite && this.#missingTokenRecorded.has(targetHubUrl)) {
+      return;
+    }
+    this.#missingTokenRecorded.add(targetHubUrl);
+    this.#storage.recordHubSyncError(
+      targetHubUrl,
+      formatMissingHubTokenError(targetHubUrl),
+      { authState: "missing_token" },
+    );
+  }
+
   async #runFlushPass(options: {
     readonly includeTelemetry: boolean;
     readonly respectBackoff: boolean;
   }): Promise<void> {
-    const archive = this.#getArchiveConfig();
-    const configuredHubUrl =
-      archive.ok && archive.archiveMode === "hub"
-        ? archive.archiveHubUrl
-        : undefined;
-
-    if (!archive.ok) {
-      // Preserve config validation error cleanly without mutating old hubs' outbox.
-    }
-
+    const defaultHubUrl = this.#getEffectiveDefaultHubUrl();
     const targetHubs = new Set<string>(this.#storage.listPendingHubUrls());
-    if (configuredHubUrl !== undefined) {
-      targetHubs.add(configuredHubUrl);
+    if (defaultHubUrl !== undefined) {
+      targetHubs.add(defaultHubUrl);
     }
+
+    const defaultHubHasToken =
+      defaultHubUrl !== undefined &&
+      this.#resolveNormalizedAuth(defaultHubUrl).token !== null;
 
     let telemetry: OutboxTelemetryPayload | undefined;
     const telemetryWanted =
-      configuredHubUrl !== undefined &&
+      defaultHubHasToken &&
       (options.includeTelemetry ||
         this.#telemetryDirty ||
         Date.now() - this.#lastTelemetrySentAtMs >= this.#heartbeatIntervalMs);
@@ -312,6 +403,14 @@ export class OutboxSyncer {
       if (this.#stopped) {
         return;
       }
+      const auth = this.#resolveNormalizedAuth(targetHubUrl);
+      if (auth.token === null) {
+        this.#recordMissingToken(targetHubUrl, !options.respectBackoff);
+        continue;
+      }
+      this.#missingTokenRecorded.delete(targetHubUrl);
+      this.#storage.clearMissingTokenState(targetHubUrl);
+
       if (options.respectBackoff) {
         const retry = this.#retryStateByHub.get(targetHubUrl);
         if (retry !== undefined && Date.now() < retry.nextAttemptAtMs) {
@@ -320,7 +419,7 @@ export class OutboxSyncer {
       }
 
       const attachTelemetryHere =
-        targetHubUrl === configuredHubUrl ? telemetry : undefined;
+        targetHubUrl === defaultHubUrl ? telemetry : undefined;
       await this.#flushSingleHub(targetHubUrl, attachTelemetryHere);
     }
   }
@@ -333,6 +432,14 @@ export class OutboxSyncer {
     let consecutiveStalls = 0;
 
     while (!this.#stopped) {
+      const auth = this.#resolveNormalizedAuth(targetHubUrl);
+      if (auth.token === null) {
+        this.#recordMissingToken(targetHubUrl, true);
+        return;
+      }
+      this.#missingTokenRecorded.delete(targetHubUrl);
+      this.#storage.clearMissingTokenState(targetHubUrl);
+
       const batch = this.#storage.readPendingOutboxBatch({
         targetHubUrl,
         maxItems: this.#batchMaxItems,
@@ -352,9 +459,14 @@ export class OutboxSyncer {
         return;
       }
 
-      const outcome = await this.#postBatch(targetHubUrl, batch);
+      const hadTelemetryInBatch = pendingTelemetry !== undefined;
+      const outcome = await this.#postBatch(targetHubUrl, batch, auth.token);
       if (outcome.kind === "transient_error") {
-        this.#recordFailure(targetHubUrl, outcome.message);
+        this.#recordFailure(
+          targetHubUrl,
+          outcome.message,
+          outcome.authRejected ? "rejected" : "ok",
+        );
         return;
       }
 
@@ -367,7 +479,7 @@ export class OutboxSyncer {
           syncedAt: new Date().toISOString(),
         });
         if (marked === 0) {
-          this.#recordFailure(targetHubUrl, outcome.message);
+          this.#recordFailure(targetHubUrl, outcome.message, "ok");
           return;
         }
         // Continue immediately to isolate remaining non-conflicting rows.
@@ -376,7 +488,7 @@ export class OutboxSyncer {
 
       // 200 OK with valid HubIngestBatchAck
       const syncedAt = new Date().toISOString();
-      if (pendingTelemetry !== undefined) {
+      if (hadTelemetryInBatch) {
         this.#telemetryDirty = false;
         this.#lastTelemetrySentAtMs = Date.now();
         pendingTelemetry = undefined;
@@ -394,6 +506,7 @@ export class OutboxSyncer {
         sentRows: batch.sentRows,
         ack: outcome.ack,
         syncedAt,
+        hadTelemetry: hadTelemetryInBatch,
       });
 
       if (applied.deletedCount > 0) {
@@ -405,11 +518,15 @@ export class OutboxSyncer {
 
       // Stop spinning if nothing progressed or repeated unconfirmed stalls occur.
       if (applied.deletedCount === 0 && applied.requeuedCount === 0) {
+        if (outcome.ack.unconfirmed.length > 0) {
+          this.#recordBackoffOnly(targetHubUrl);
+        }
         return;
       }
       if (applied.deletedCount === 0) {
         consecutiveStalls += 1;
         if (consecutiveStalls >= 2) {
+          this.#recordBackoffOnly(targetHubUrl);
           return;
         }
       } else {
@@ -421,6 +538,7 @@ export class OutboxSyncer {
   async #postBatch(
     targetHubUrl: string,
     batch: OutboxBatchPayload,
+    ingestToken: string,
   ): Promise<
     | { readonly kind: "ok"; readonly ack: HubIngestBatchAck }
     | {
@@ -428,15 +546,17 @@ export class OutboxSyncer {
         readonly message: string;
         readonly ack: HubIngestBatchAck;
       }
-    | { readonly kind: "transient_error"; readonly message: string }
+    | {
+        readonly kind: "transient_error";
+        readonly authRejected: boolean;
+        readonly message: string;
+      }
   > {
+    // Bind authorization strictly to the resolved per-hub token for this request.
     const client = hc<HubApi>(targetHubUrl, {
       fetch: this.#fetch,
-      headers: () => {
-        const token = this.#getIngestToken?.()?.trim();
-        return token !== undefined && token.length > 0
-          ? { authorization: `Bearer ${token}` }
-          : {};
+      headers: {
+        authorization: `Bearer ${ingestToken}`,
       },
     });
 
@@ -479,6 +599,7 @@ export class OutboxSyncer {
           const detail = rawText.slice(0, 200) || response.statusText;
           return {
             kind: "transient_error",
+            authRejected: false,
             message: `Hub ingest HTTP 409 without structured conflicts: ${detail || "conflict details unavailable"}`,
           };
         }
@@ -498,6 +619,7 @@ export class OutboxSyncer {
       if (!response.ok) {
         return {
           kind: "transient_error",
+          authRejected: response.status === 401 || response.status === 403,
           message: `Hub ingest HTTP ${String(response.status)}: ${rawText.slice(0, 200) || response.statusText}`,
         };
       }
@@ -506,6 +628,7 @@ export class OutboxSyncer {
       if (!ackParsed.success) {
         return {
           kind: "transient_error",
+          authRejected: false,
           message: "Hub returned malformed HubIngestBatchAck response.",
         };
       }
@@ -513,6 +636,7 @@ export class OutboxSyncer {
     } catch (error) {
       return {
         kind: "transient_error",
+        authRejected: false,
         message: `Hub sync failed: ${formatErrorMessage(error)}`,
       };
     } finally {
@@ -521,7 +645,7 @@ export class OutboxSyncer {
     }
   }
 
-  #recordFailure(targetHubUrl: string, errorMessage: string): void {
+  #recordBackoffOnly(targetHubUrl: string, errorMessage?: string): void {
     const prev = this.#retryStateByHub.get(targetHubUrl);
     const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1;
     const delay = Math.min(
@@ -531,9 +655,17 @@ export class OutboxSyncer {
     this.#retryStateByHub.set(targetHubUrl, {
       consecutiveFailures,
       nextAttemptAtMs: Date.now() + delay,
-      lastError: errorMessage,
+      ...(errorMessage !== undefined ? { lastError: errorMessage } : {}),
     });
-    this.#storage.recordHubSyncError(targetHubUrl, errorMessage);
+  }
+
+  #recordFailure(
+    targetHubUrl: string,
+    errorMessage: string,
+    authState: HubOutboxAuthState,
+  ): void {
+    this.#recordBackoffOnly(targetHubUrl, errorMessage);
+    this.#storage.recordHubSyncError(targetHubUrl, errorMessage, { authState });
   }
 
   #clearBackoff(targetHubUrl: string): void {

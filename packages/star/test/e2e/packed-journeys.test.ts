@@ -269,7 +269,7 @@ void test(
   type SessionStatusResponse,
   type StarClient,
   type TurnStatusResponse,
-  type WorktreeRetainedReason,
+  type WorktreeRetentionReason,
 } from "@star/star";
 import { createStarClient } from "@star/star/client";
 
@@ -304,7 +304,7 @@ async function exerciseTypes(): Promise<void> {
       keepWorktree: true,
     });
     const receipt: CloseReceipt = closed;
-    const retainedReason: WorktreeRetainedReason | undefined =
+    const retainedReason: WorktreeRetentionReason | undefined =
       receipt.worktreeRetainedReason;
     void retainedReason;
   }

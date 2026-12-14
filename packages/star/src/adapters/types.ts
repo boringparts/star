@@ -146,6 +146,20 @@ export type ForceStopTurnWorkerResult =
     }
   | { readonly kind: "stopped"; readonly confirmed: boolean };
 
+export type HarnessTurnRecoveryRequest = {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly turnSeq: number;
+  readonly nativeSessionId: string;
+  readonly nativeTurnId?: string | undefined;
+  readonly promptText?: string | undefined;
+  readonly cwd: string;
+};
+
+export type HarnessTurnDispatchInfo = {
+  readonly nativeTurnId?: string | undefined;
+};
+
 export type HarnessAdapter = {
   readonly harness: string;
   probe(
@@ -159,8 +173,14 @@ export type HarnessAdapter = {
     request: HarnessTurnRequest,
     onEvent: (event: HarnessStreamEvent) => void,
     onWorkerAttached?: (worker: HarnessWorkerHandle) => void,
-    onTurnDispatched?: (worker: HarnessWorkerHandle) => void,
+    onTurnDispatched?: (
+      worker: HarnessWorkerHandle,
+      dispatchInfo?: HarnessTurnDispatchInfo,
+    ) => void,
   ): Promise<HarnessTurnOutcome>;
+  recoverTurnOutcome?(
+    request: HarnessTurnRecoveryRequest,
+  ): Promise<HarnessTurnOutcome | undefined>;
   interruptTurn(turnId: string): Promise<void>;
   forceStopTurnWorker?(turnId: string): Promise<ForceStopTurnWorkerResult>;
   closeSession?(sessionId: string): Promise<void>;

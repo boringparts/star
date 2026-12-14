@@ -791,7 +791,7 @@ rl.on("line", (line) => {
           "utf8",
         );
 
-        // Create multiple untracked orphan worktrees so runGc takes real async git time.
+        // Create multiple untracked orphan worktrees owned by this node so runGc takes real async git time.
         const orphanPaths: string[] = [];
         for (let i = 0; i < 4; i += 1) {
           const orphanId = `ses_gc_orphan_${String(i)}`;
@@ -800,6 +800,7 @@ rl.on("line", (line) => {
             requestedCwd: repoDir,
             sessionId: orphanId,
             worktreesDir,
+            ownership: { stateDir, nodeId: "node-gc-race" },
           });
           assert.equal(prep.ok, true);
           if (prep.ok) {

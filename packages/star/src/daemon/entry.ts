@@ -93,7 +93,7 @@ async function runDaemon(): Promise<void> {
     void cleanupAndDrain();
   });
 
-  server.once("listening", () => {
+  server.once("listening", async () => {
     boundBySelf = true;
     try {
       // Open shared SQLite and reconcile only AFTER exclusively owning the IPC endpoint.
@@ -110,7 +110,6 @@ async function runDaemon(): Promise<void> {
         nodeId: preferredNodeId,
         ...(minFreeDiskBytes !== undefined ? { minFreeDiskBytes } : {}),
       });
-      storage.reconcileInflightTurnsOnStartup();
       const dbInitMs = Number((performance.now() - dbStart).toFixed(2));
 
       coordinator = new DaemonCoordinator({
@@ -120,9 +119,14 @@ async function runDaemon(): Promise<void> {
         enableBackgroundTelemetry: true,
       });
       app = createDaemonApp(coordinator);
-      writeFileSync(paths.endpointRecordPath, `${paths.ipcEndpoint}\n`, "utf8");
       process.on("SIGINT", onSignal);
       process.on("SIGTERM", onSignal);
+      await coordinator.reconcileTurnsOnStartup();
+      if (shuttingDown) {
+        readyResolve();
+        return;
+      }
+      writeFileSync(paths.endpointRecordPath, `${paths.ipcEndpoint}\n`, "utf8");
       readyResolve();
     } catch (error) {
       process.exitCode = 1;

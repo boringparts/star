@@ -7,9 +7,18 @@ import { describe, it } from "node:test";
 
 import { z } from "zod";
 
+import { CodexAdapter } from "../../src/adapters/codex-adapter.ts";
+import { buildManagedHarnessEnv } from "../../src/adapters/env.ts";
+import {
+  JsonRpcStdioClient,
+  StdioWorkerPool,
+} from "../../src/adapters/jsonrpc-stdio.ts";
+import { resolveStarPaths } from "../../src/shared/paths.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
 import { runMinimalAdapterBehaviorSuite } from "../support/adapter-behavior-suite.ts";
 import {
   buildFakeCodexConfigOverrides,
+  codexIsolationDisableFlags,
   withIsolatedCodexTestEnv,
   writeSyntheticCodexAuthFile,
 } from "../support/codex-test-env.ts";
@@ -48,6 +57,18 @@ function isFunctionCallOutputItem(item: unknown): boolean {
     "type" in item &&
     item.type === "function_call_output"
   );
+}
+
+async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => {
@@ -1271,6 +1292,456 @@ void describe("S2 real star CLI + daemon driving real codex-cli 0.177.0", () => 
               docData.diagnostics.workerPool.managedProcesses,
               [],
             );
+          },
+        );
+      } finally {
+        await fakeServer.close();
+      }
+    },
+  );
+
+  void it(
+    "keeps live background codex 0.177.0 turns unknown, recovers completed turns once settled on disk, and converges SIGKILLed unclosed rollouts to lost",
+    { timeout: 60_000 },
+    async (t) => {
+      const fakeServer = await startFakeResponsesServer();
+      try {
+        await withIsolatedCodexTestEnv(
+          t,
+          {
+            configOverrides: buildFakeCodexConfigOverrides({
+              responsesBaseUrl: fakeServer.responsesBaseUrl,
+            }),
+          },
+          async (envCtx) => {
+            const client0 = await envCtx.getDaemonClient();
+            const modelsRes = await client0.v1.models.$get({
+              query: { cwd: envCtx.repoDir, refresh: "true" },
+            });
+            assert.equal(modelsRes.status, 200);
+            const catalog = await modelsRes.json();
+            const codexModel = catalog.models.find(
+              (m) => m.harness === "codex",
+            );
+            assert.ok(codexModel !== undefined);
+            await envCtx.stopDaemonGracefully();
+
+            // Case 1 & 2: Real codex app-server (0.177.0) stays alive in the background across daemon restart,
+            // then completes normally with non-null completedAt and exits -> runtime re-verification settles `completed`.
+            let releaseBgLlm: (() => void) | undefined;
+            const bgLlmGate = new Promise<void>((resolve) => {
+              releaseBgLlm = resolve;
+            });
+            let bgRequestReceived: (() => void) | undefined;
+            const bgRequestArrived = new Promise<void>((resolve) => {
+              bgRequestReceived = resolve;
+            });
+
+            fakeServer.setHandler(async (ctx) => {
+              if (ctx.latestUserText === "real-codex-bg-survive") {
+                bgRequestReceived?.();
+                await bgLlmGate;
+                return {
+                  items: [
+                    {
+                      kind: "message",
+                      id: "msg_bg_done",
+                      phase: "final_answer",
+                      text: "REAL_CODEX_BG_COMPLETED",
+                    },
+                  ],
+                };
+              }
+              if (ctx.latestUserText === "real-codex-followup") {
+                const sawPrior = JSON.stringify(ctx.request.input).includes(
+                  "REAL_CODEX_BG_COMPLETED",
+                );
+                return {
+                  items: [
+                    {
+                      kind: "message",
+                      id: "msg_bg_followup",
+                      phase: "final_answer",
+                      text: `followup_saw_prior=${String(sawPrior)}`,
+                    },
+                  ],
+                };
+              }
+              return { hangUntilAborted: true };
+            });
+
+            const codexArgs = [
+              "app-server",
+              "--listen",
+              "stdio://",
+              ...codexIsolationDisableFlags.flatMap((flag) => [
+                "--disable",
+                flag,
+              ]),
+              ...buildFakeCodexConfigOverrides({
+                responsesBaseUrl: fakeServer.responsesBaseUrl,
+              }).flatMap((override) => ["-c", override]),
+            ];
+            const bgClient = new JsonRpcStdioClient({
+              command: envCtx.codexExecutable,
+              args: codexArgs,
+              cwd: envCtx.repoDir,
+              env: buildManagedHarnessEnv(envCtx.env),
+            });
+
+            let bgTurnCompletedPromise: Promise<void> | undefined;
+            let bgNativeThreadId = "";
+            let bgNativeTurnId = "";
+            let bgStarSessionId = "";
+            let bgStarTurnId = "";
+
+            try {
+              await bgClient.request("initialize", {
+                clientInfo: {
+                  name: "star",
+                  title: "Star Recovery Test",
+                  version: "0.1.0",
+                },
+                capabilities: { experimentalApi: true },
+              });
+              bgClient.notify("initialized");
+
+              const threadStartRaw = z
+                .object({ thread: z.object({ id: z.string().min(1) }) })
+                .parse(
+                  await bgClient.request("thread/start", {
+                    cwd: envCtx.repoDir,
+                    model: codexModel.model,
+                    approvalPolicy: "never",
+                    sandbox: "danger-full-access",
+                  }),
+                );
+              bgNativeThreadId = threadStartRaw.thread.id;
+
+              let bgTurnStartedResolve: (() => void) | undefined;
+              const bgTurnStarted = new Promise<void>((resolve) => {
+                bgTurnStartedResolve = resolve;
+              });
+              let bgTurnCompletedResolve: (() => void) | undefined;
+              bgTurnCompletedPromise = new Promise<void>((resolve) => {
+                bgTurnCompletedResolve = resolve;
+              });
+              const offBg = bgClient.onNotification((notif) => {
+                if (notif.method === "turn/started") {
+                  bgTurnStartedResolve?.();
+                } else if (notif.method === "turn/completed") {
+                  bgTurnCompletedResolve?.();
+                }
+              });
+
+              const turnStartRaw = z
+                .object({ turn: z.object({ id: z.string().min(1) }) })
+                .parse(
+                  await bgClient.request("turn/start", {
+                    threadId: bgNativeThreadId,
+                    input: [{ type: "text", text: "real-codex-bg-survive" }],
+                    cwd: envCtx.repoDir,
+                    model: codexModel.model,
+                    approvalPolicy: "never",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                  }),
+                );
+              bgNativeTurnId = turnStartRaw.turn.id;
+
+              await bgTurnStarted;
+              await bgRequestArrived;
+
+              // Even though real codex 0.177.0 reconstructs an unclosed rollout as status="interrupted", completedAt=null,
+              // both extractCodexTurnRecoveryOutcome and daemon startup recovery MUST keep the live worker turn `unknown`.
+              const probeAdapter = new CodexAdapter({
+                daemonEnv: envCtx.env,
+                pool: new StdioWorkerPool(),
+              });
+              try {
+                const prematureRead = await probeAdapter.recoverTurnOutcome({
+                  sessionId: "ses_probe",
+                  turnId: "trn_probe",
+                  turnSeq: 1,
+                  nativeSessionId: bgNativeThreadId,
+                  nativeTurnId: bgNativeTurnId,
+                  promptText: "real-codex-bg-survive",
+                  cwd: envCtx.repoDir,
+                });
+                assert.equal(prematureRead, undefined);
+              } finally {
+                await probeAdapter.shutdown?.();
+              }
+
+              const paths = resolveStarPaths(
+                envCtx.env,
+                envCtx.env.HOME ?? os.homedir(),
+              );
+              const storage = new StarStorage({
+                dbPath: paths.dbPath,
+                stateDir: paths.stateDir,
+                nodeId: "codex-s2-node",
+              });
+              try {
+                const accepted = storage.acceptInvoke({
+                  requestHash: "real-codex-bg-survive",
+                  requestedTarget: {
+                    harness: "codex",
+                    model: codexModel.model,
+                  },
+                  effortSelection: "harness_default",
+                  workspace: {
+                    mode: "inherit",
+                    requestedCwd: envCtx.repoDir,
+                    effectiveCwd: envCtx.repoDir,
+                    keepWorktree: false,
+                    worktreeRetained: false,
+                  },
+                  prompt: "real-codex-bg-survive",
+                  archiveMode: "local_only",
+                });
+                assert.equal(accepted.kind, "accepted");
+                if (accepted.kind !== "accepted") {
+                  return;
+                }
+                bgStarSessionId = accepted.session.sessionId;
+                bgStarTurnId = accepted.turn.turnId;
+
+                assert.ok(bgClient.pid !== undefined);
+                storage.attachTurnWorkerProcess(
+                  bgStarTurnId,
+                  bgClient.pid,
+                  bgClient.pgid,
+                );
+                storage.markTurnDispatchConfirmed(bgStarTurnId, bgNativeTurnId);
+                storage.updateObservedTarget(bgStarSessionId, bgStarTurnId, {
+                  harnessVersion: envCtx.codexVersion,
+                  nativeSessionId: bgNativeThreadId,
+                });
+              } finally {
+                storage.close();
+              }
+
+              // ① While real codex 0.177.0 is still running in background, daemon startup & queries keep `unknown`.
+              const daemon1 = await envCtx.getDaemonClient();
+              const statusUnknown = await daemon1.v1.turns[":turnId"].$get({
+                param: { turnId: bgStarTurnId },
+              });
+              assert.equal(statusUnknown.status, 200);
+              if (statusUnknown.status !== 200) {
+                throw new Error("Expected 200 from statusUnknown");
+              }
+              const unknownBody = await statusUnknown.json();
+              assert.equal(unknownBody.turn.status, "unknown");
+              assert.equal(unknownBody.unknownReason, "daemon_restarted");
+
+              const blockedSend = await daemon1.v1.sessions[
+                ":sessionId"
+              ].turns.$post({
+                param: { sessionId: bgStarSessionId },
+                json: { prompt: "real-codex-followup" },
+              });
+              assert.equal(blockedSend.status, 409);
+
+              // ② Release Fake LLM response -> real codex writes completed + integer completedAt and exits cleanly.
+              releaseBgLlm?.();
+              await bgTurnCompletedPromise;
+              offBg();
+              await bgClient.terminate();
+
+              const statusRecovered = await daemon1.v1.sessions[
+                ":sessionId"
+              ].$get({
+                param: { sessionId: bgStarSessionId },
+              });
+              assert.equal(statusRecovered.status, 200);
+              if (statusRecovered.status !== 200) {
+                throw new Error("Expected 200 from statusRecovered");
+              }
+              const recoveredDetail = await statusRecovered.json();
+              assert.equal(recoveredDetail.latestTurn?.status, "completed");
+              assert.equal(
+                recoveredDetail.latestTurn?.resultText,
+                "REAL_CODEX_BG_COMPLETED",
+              );
+              assert.equal(recoveredDetail.latestTurn?.hasTranscriptGap, true);
+              assert.equal(recoveredDetail.transcriptGapsCount, 1);
+              assert.equal(recoveredDetail.session.summaryStatus, "idle");
+              assert.equal(
+                recoveredDetail.session.nativeContextRecoverable,
+                true,
+              );
+
+              const txRes = await daemon1.v1.sessions[
+                ":sessionId"
+              ].transcript.$get({
+                param: { sessionId: bgStarSessionId },
+                query: { turnId: bgStarTurnId },
+              });
+              assert.equal(txRes.status, 200);
+              if (txRes.status !== 200) {
+                throw new Error("Expected 200 from txRes");
+              }
+              const tx = await txRes.json();
+              assert.equal(tx.items.filter((i) => i.kind === "gap").length, 1);
+              assert.ok(tx.items.some((i) => i.kind === "assistant_message"));
+
+              // Follow-up turn via cold thread/resume succeeds cleanly.
+              const followupCli = await runSourceCliCommand({
+                args: ["send", bgStarSessionId, "-p", "real-codex-followup"],
+                cwd: envCtx.repoDir,
+                env: envCtx.env,
+              });
+              assert.equal(followupCli.exitCode, 0, followupCli.stderr);
+              const followupData = parseStructuredData(
+                followupCli.stdout,
+                z.object({
+                  status: z.string(),
+                  resultText: z.string().optional(),
+                }),
+              ).data;
+              assert.equal(followupData.status, "completed");
+              assert.equal(followupData.resultText, "followup_saw_prior=true");
+
+              const closeBgCli = await runSourceCliCommand({
+                args: ["close", bgStarSessionId],
+                cwd: envCtx.repoDir,
+                env: envCtx.env,
+              });
+              assert.equal(closeBgCli.exitCode, 0, closeBgCli.stderr);
+            } finally {
+              releaseBgLlm?.();
+              await bgClient.terminate();
+            }
+
+            // ③ Real codex 0.177.0 killed with SIGKILL mid-flight (completedAt: null on disk, worker dead)
+            // MUST converge to `lost`, never `interrupted`.
+            let crashRequestArrived: (() => void) | undefined;
+            const crashArrivedPromise = new Promise<void>((resolve) => {
+              crashRequestArrived = resolve;
+            });
+            fakeServer.setHandler((ctx) => {
+              if (ctx.latestUserText === "real-codex-sigkill-midflight") {
+                crashRequestArrived?.();
+              }
+              return { hangUntilAborted: true };
+            });
+
+            const daemonBeforeKill = await envCtx.getDaemonClient();
+            const invCrashRes = await daemonBeforeKill.v1.sessions.invoke.$post(
+              {
+                json: {
+                  harness: "codex",
+                  model: codexModel.model,
+                  workspace: "inherit",
+                  cwd: envCtx.repoDir,
+                  prompt: "real-codex-sigkill-midflight",
+                },
+              },
+            );
+            assert.equal(invCrashRes.status, 201);
+            const crashAccepted = await invCrashRes.json();
+
+            await crashArrivedPromise;
+            const diagMidflight = await envCtx.readDiagnostics();
+            assert.ok(diagMidflight !== undefined);
+            const codexWorkerPid =
+              diagMidflight.workerPool.managedProcesses.find(
+                (p) => p.harness === "codex" && p.activeSessions > 0,
+              )?.pid;
+            assert.equal(typeof codexWorkerPid, "number");
+
+            // SIGKILL daemon first, then SIGKILL codex worker so rollout remains unclosed (`completedAt: null`).
+            process.kill(diagMidflight.pid, "SIGKILL");
+            try {
+              process.kill(codexWorkerPid!, "SIGKILL");
+            } catch {
+              // May already be exiting on stdin EOF.
+            }
+            await waitForPidExit(diagMidflight.pid);
+            await waitForPidExit(codexWorkerPid!);
+
+            // Confirm directly against real codex 0.177.0 that raw thread/read returns status="interrupted", completedAt=null.
+            const crashPaths = resolveStarPaths(
+              envCtx.env,
+              envCtx.env.HOME ?? os.homedir(),
+            );
+            const crashInspectStorage = new StarStorage({
+              dbPath: crashPaths.dbPath,
+              stateDir: crashPaths.stateDir,
+              nodeId: "codex-s2-node",
+            });
+            let crashNativeThreadId: string | undefined;
+            try {
+              crashNativeThreadId = crashInspectStorage.getTurnOwnership(
+                crashAccepted.turn.turnId,
+              )?.nativeSessionId;
+            } finally {
+              crashInspectStorage.close();
+            }
+            assert.ok(crashNativeThreadId !== undefined);
+
+            const rawCheckClient = new JsonRpcStdioClient({
+              command: envCtx.codexExecutable,
+              args: codexArgs,
+              cwd: envCtx.repoDir,
+              env: buildManagedHarnessEnv(envCtx.env),
+            });
+            try {
+              await rawCheckClient.request("initialize", {
+                clientInfo: {
+                  name: "star",
+                  title: "Star Raw Check",
+                  version: "0.1.0",
+                },
+                capabilities: { experimentalApi: true },
+              });
+              rawCheckClient.notify("initialized");
+              const rawRead = z
+                .object({
+                  thread: z.object({
+                    turns: z.array(
+                      z.object({
+                        status: z.string(),
+                        completedAt: z.number().nullable(),
+                      }),
+                    ),
+                  }),
+                })
+                .parse(
+                  await rawCheckClient.request("thread/read", {
+                    threadId: crashNativeThreadId,
+                    includeTurns: true,
+                  }),
+                );
+              assert.equal(rawRead.thread.turns[0]?.status, "interrupted");
+              assert.equal(rawRead.thread.turns[0]?.completedAt, null);
+            } finally {
+              await rawCheckClient.terminate();
+            }
+
+            // Now start new daemon -> startup/status reconciliation converges the SIGKILLed turn to `lost`!
+            const daemonAfterKill = await envCtx.getDaemonClient();
+            const lostStatusRes = await daemonAfterKill.v1.sessions[
+              ":sessionId"
+            ].$get({
+              param: { sessionId: crashAccepted.session.sessionId },
+            });
+            assert.equal(lostStatusRes.status, 200);
+            if (lostStatusRes.status !== 200) {
+              throw new Error("Expected 200 from lostStatusRes");
+            }
+            const lostDetail = await lostStatusRes.json();
+            assert.equal(lostDetail.latestTurn?.status, "lost");
+            assert.equal(lostDetail.latestTurn?.error?.code, "process_crashed");
+            assert.equal(lostDetail.session.summaryStatus, "lost");
+            assert.equal(lostDetail.transcriptGapsCount, 1);
+
+            const closeLostCli = await runSourceCliCommand({
+              args: ["close", crashAccepted.session.sessionId],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(closeLostCli.exitCode, 0, closeLostCli.stderr);
           },
         );
       } finally {
