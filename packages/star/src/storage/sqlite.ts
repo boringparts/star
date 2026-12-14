@@ -585,7 +585,7 @@ function parseUnknownReason(
 }
 
 /**
- * Local SQLite persistence for `@star/star` daemon using Node 24.0.0 `DatabaseSync`
+ * Local SQLite persistence for `@boringparts/star` daemon using Node 24.0.0 `DatabaseSync`
  * intersection (`WAL`, `STRICT` tables, explicit plain-object row projection).
  */
 export class StarStorage {

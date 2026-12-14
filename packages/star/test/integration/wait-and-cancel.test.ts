@@ -12,9 +12,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { createStarClient, isStarClientError } from "@boringparts/star";
+import { createStarClient as createStarClientFromSubpath } from "@boringparts/star/client";
 import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
-import { createStarClient, isStarClientError } from "@star/star";
-import { createStarClient as createStarClientFromSubpath } from "@star/star/client";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import {

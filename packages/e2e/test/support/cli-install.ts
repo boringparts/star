@@ -15,7 +15,14 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-export type CliPackageName = "@star/star" | "@boringparts/star-hub";
+export type CliPackageName = "@boringparts/star" | "@boringparts/star-hub";
+
+const EXPECTED_REPOSITORY_DIRECTORIES: Readonly<
+  Record<CliPackageName, string>
+> = {
+  "@boringparts/star": "packages/star",
+  "@boringparts/star-hub": "packages/star-hub",
+};
 
 export type PackedCliArtifact = {
   readonly packageName: CliPackageName;
@@ -96,34 +103,30 @@ function assertNoWorkspaceOrInternalDeps(
     `Expected non-empty version in ${packageName} manifest`,
   );
 
-  if (packageName === "@boringparts/star-hub") {
-    assert.equal(
-      manifest.private,
-      undefined,
-      `${packageName} packed manifest must not be private`,
-    );
-    assert.equal(
-      manifest.license,
-      "MIT",
-      `${packageName} packed manifest must declare MIT license`,
-    );
-    assert.deepStrictEqual(manifest.repository, {
-      type: "git",
-      url: "git+https://github.com/boringparts/star.git",
-      directory: "packages/star-hub",
-    });
-    assert.deepStrictEqual(manifest.publishConfig, { access: "public" });
-    assert.equal(
-      manifest.exports,
-      undefined,
-      `${packageName} must remain a pure CLI package without exports`,
-    );
-    assert.equal(
-      manifest.types,
-      undefined,
-      `${packageName} must remain a pure CLI package without types`,
-    );
-  }
+  assert.equal(
+    manifest.private,
+    undefined,
+    `${packageName} packed manifest must not declare private: true`,
+  );
+  assert.equal(
+    manifest.license,
+    "MIT",
+    `${packageName} packed manifest must declare MIT license`,
+  );
+  assert.deepStrictEqual(manifest.repository, {
+    type: "git",
+    url: "git+https://github.com/boringparts/star.git",
+    directory: EXPECTED_REPOSITORY_DIRECTORIES[packageName],
+  });
+  assert.ok(
+    isRecord(manifest.publishConfig) &&
+      manifest.publishConfig.access === "public",
+    `${packageName} packed manifest must set publishConfig.access to "public"`,
+  );
+
+  const siblingShortName =
+    packageName === "@boringparts/star" ? "star-hub" : "star";
+  const siblingPackage = `@boringparts/${siblingShortName}`;
 
   for (const field of [
     "dependencies",
@@ -140,15 +143,61 @@ function assertNoWorkspaceOrInternalDeps(
         !depName.startsWith("@star/"),
         `${packageName}.${field} must not depend on internal workspace package ${depName}`,
       );
-      if (packageName === "@boringparts/star-hub") {
-        assert.ok(
-          depName !== "star" && depName !== "@boringparts/star",
-          `${packageName}.${field} must not depend on ${depName}`,
-        );
-      }
+      assert.ok(
+        depName !== "star" &&
+          depName !== "star-hub" &&
+          depName !== siblingPackage,
+        `${packageName}.${field} must not depend on ${depName}`,
+      );
       assert.ok(
         typeof specifier === "string" && !specifier.startsWith("workspace:"),
         `${packageName}.${field}.${depName} must not contain workspace protocol (${String(specifier)})`,
+      );
+    }
+  }
+
+  if (packageName === "@boringparts/star-hub") {
+    assert.equal(
+      manifest.exports,
+      undefined,
+      `${packageName} must remain a pure CLI package without exports`,
+    );
+    assert.equal(
+      manifest.types,
+      undefined,
+      `${packageName} must remain a pure CLI package without types`,
+    );
+  } else {
+    assert.equal(
+      manifest.types,
+      "./dist/client/index.d.ts",
+      `${packageName} packed manifest must point types to ./dist/client/index.d.ts`,
+    );
+    const packedExports: unknown = manifest.exports;
+    assert.ok(
+      isRecord(packedExports),
+      `Expected exports object in ${packageName} manifest`,
+    );
+    for (const exportSubpath of [".", "./client"] as const) {
+      const target: unknown = packedExports[exportSubpath];
+      assert.ok(
+        isRecord(target),
+        `Expected ${packageName} exports["${exportSubpath}"] object`,
+      );
+      assert.equal(
+        target.source,
+        undefined,
+        `${packageName} exports["${exportSubpath}"] must not expose dev-only "source" condition`,
+      );
+      assert.equal(
+        target.types,
+        "./dist/client/index.d.ts",
+        `${packageName} exports["${exportSubpath}"].types must target ./dist/client/index.d.ts`,
+      );
+      assert.equal(
+        target.default,
+        "./dist/client/index.js",
+        `${packageName} exports["${exportSubpath}"].default must target ./dist/client/index.js`,
       );
     }
   }
@@ -223,6 +272,12 @@ async function packAndVerifyCliTarball(
         (entry) => entry.endsWith(".d.ts") || entry.endsWith(".d.ts.map"),
       ),
       `${packageName} tarball must not leak TypeScript declaration files`,
+    );
+  } else {
+    assert.ok(
+      entries.includes("package/dist/client/index.js") &&
+        entries.includes("package/dist/client/index.d.ts"),
+      `${packageName} tarball must ship built client SDK entry and declaration files`,
     );
   }
 
@@ -313,40 +368,42 @@ async function installTarballStandalone(
   );
 
   const [scope, shortName] = artifact.packageName.split("/");
-  if (scope === "@boringparts") {
-    assert.equal(
-      existsSync(path.join(installDir, "node_modules", "@star")),
-      false,
-      `${artifact.packageName} standalone install must not contain node_modules/@star`,
-    );
-    assert.equal(
-      existsSync(path.join(installDir, "node_modules", "star")),
-      false,
-      `${artifact.packageName} standalone install must not contain node_modules/star`,
-    );
-    const boringpartsEntries = await readdir(
-      path.join(installDir, "node_modules", "@boringparts"),
-    );
+  assert.equal(scope, "@boringparts");
+  assert.ok(shortName === "star" || shortName === "star-hub");
+
+  assert.equal(
+    existsSync(path.join(installDir, "node_modules", "@star")),
+    false,
+    `${artifact.packageName} standalone install must not contain node_modules/@star`,
+  );
+  assert.equal(
+    existsSync(path.join(installDir, "node_modules", "star")),
+    false,
+    `${artifact.packageName} standalone install must not contain node_modules/star`,
+  );
+  assert.equal(
+    existsSync(path.join(installDir, "node_modules", "star-hub")),
+    false,
+    `${artifact.packageName} standalone install must not contain node_modules/star-hub`,
+  );
+
+  const topLevelBoringPartsEntries = (
+    await readdir(path.join(installDir, "node_modules", "@boringparts"))
+  ).toSorted();
+  assert.ok(
+    topLevelBoringPartsEntries.includes(shortName),
+    `Expected ${artifact.packageName} under node_modules/@boringparts, got: ${topLevelBoringPartsEntries.join(", ")}`,
+  );
+  const siblingShortName = shortName === "star" ? "star-hub" : "star";
+  assert.equal(
+    topLevelBoringPartsEntries.includes(siblingShortName),
+    false,
+    `${artifact.packageName} standalone install must not pull @boringparts/${siblingShortName}`,
+  );
+  for (const entry of topLevelBoringPartsEntries) {
     assert.ok(
-      boringpartsEntries.includes(shortName!),
-      `Expected ${shortName} under node_modules/@boringparts, got: ${boringpartsEntries.join(", ")}`,
-    );
-    if (shortName === "star-hub") {
-      assert.equal(
-        boringpartsEntries.includes("star"),
-        false,
-        `${artifact.packageName} standalone install must not pull @boringparts/star`,
-      );
-    }
-  } else {
-    // Keep compatibility with @star/star until its package migration lands separately.
-    const topLevelStarEntries = await readdir(
-      path.join(installDir, "node_modules", "@star"),
-    );
-    assert.deepStrictEqual(
-      topLevelStarEntries,
-      [shortName],
-      `Expected only ${artifact.packageName} under node_modules/@star, got: ${topLevelStarEntries.join(", ")}`,
+      entry === shortName || entry === "cli-contract",
+      `Unexpected package @boringparts/${entry} under node_modules/@boringparts for ${artifact.packageName}`,
     );
   }
 
@@ -358,7 +415,7 @@ async function installTarballStandalone(
 }
 
 /**
- * Packs `@star/star` and `@boringparts/star-hub` as standalone release tarballs,
+ * Packs `@boringparts/star` and `@boringparts/star-hub` as standalone release tarballs,
  * verifies zero workspace links or internal `@star/*` dependencies, and
  * installs each package into an isolated empty directory outside the repo.
  */
@@ -372,7 +429,7 @@ export async function installCliPackages(
 
   try {
     const [starArtifact, starHubArtifact] = await Promise.all([
-      packAndVerifyCliTarball("@star/star", packDir),
+      packAndVerifyCliTarball("@boringparts/star", packDir),
       packAndVerifyCliTarball("@boringparts/star-hub", packDir),
     ]);
     const [star, starHub] = await Promise.all([

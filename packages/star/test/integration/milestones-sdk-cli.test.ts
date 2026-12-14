@@ -14,14 +14,14 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
 import {
   createStarClient,
   isStarClientError,
   type MilestoneControlEvent,
   type MilestoneEvent,
   type MilestoneStreamFrame,
-} from "@star/star/client";
+} from "@boringparts/star/client";
+import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
 import { z } from "zod";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";

@@ -19,6 +19,7 @@ import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { createStarClient, isStarClientError } from "@boringparts/star/client";
 import type { HubApi } from "@star/api/rpc";
 import {
   LOCAL_IPC_PROTOCOL_VERSION,
@@ -26,7 +27,6 @@ import {
   type PortableExportRecord,
 } from "@star/protocol";
 import { deliverExportBundleToDirectory } from "@star/protocol/export-delivery";
-import { createStarClient, isStarClientError } from "@star/star/client";
 import { hc } from "hono/client";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";

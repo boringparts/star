@@ -9,6 +9,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import http from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -188,13 +189,16 @@ type InstalledStarClient = {
   }>;
 };
 
+type InstalledStarSdkFactory = (options: {
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly stateDir?: string;
+  readonly socketPath?: string;
+}) => InstalledStarClient;
+
 type InstalledStarSdkModule = {
-  readonly createStarClient: (options: {
-    readonly cwd?: string;
-    readonly env?: Readonly<Record<string, string | undefined>>;
-    readonly stateDir?: string;
-    readonly socketPath?: string;
-  }) => InstalledStarClient;
+  readonly createRootStarClient: InstalledStarSdkFactory;
+  readonly createStarClient: InstalledStarSdkFactory;
   readonly isStarClientError: (
     error: unknown,
   ) => error is Error & { readonly category: string; readonly code: string };
@@ -292,18 +296,28 @@ async function loadInstalledStarSdk(
   installDir: string,
 ): Promise<InstalledStarSdkModule> {
   const resolver = createRequire(path.join(installDir, "package.json"));
-  const clientEntryPath = resolver.resolve("@star/star/client");
-  const resolvedInstall: unknown = await import(
-    pathToFileURL(clientEntryPath).href
-  );
-  const mod = asObjectRecord(resolvedInstall, "@star/star/client");
-  assert.equal(typeof mod.createStarClient, "function");
-  assert.equal(typeof mod.isStarClientError, "function");
+  const rootEntryPath = resolver.resolve("@boringparts/star");
+  const clientEntryPath = resolver.resolve("@boringparts/star/client");
+  const [resolvedRoot, resolvedClient] = await Promise.all([
+    import(pathToFileURL(rootEntryPath).href) as Promise<unknown>,
+    import(pathToFileURL(clientEntryPath).href) as Promise<unknown>,
+  ]);
+  const rootMod = asObjectRecord(resolvedRoot, "@boringparts/star");
+  const clientMod = asObjectRecord(resolvedClient, "@boringparts/star/client");
+  assert.equal(typeof rootMod.createStarClient, "function");
+  assert.equal(typeof rootMod.isStarClientError, "function");
+  assert.equal(typeof rootMod.StarClientError, "function");
+  assert.equal(typeof clientMod.createStarClient, "function");
+  assert.equal(typeof clientMod.isStarClientError, "function");
+  assert.equal(typeof clientMod.StarClientError, "function");
+  assert.equal(rootMod.createStarClient, clientMod.createStarClient);
+  assert.equal(rootMod.isStarClientError, clientMod.isStarClientError);
+  assert.equal(rootMod.StarClientError, clientMod.StarClientError);
   return {
-    createStarClient:
-      mod.createStarClient as InstalledStarSdkModule["createStarClient"],
+    createRootStarClient: rootMod.createStarClient as InstalledStarSdkFactory,
+    createStarClient: clientMod.createStarClient as InstalledStarSdkFactory,
     isStarClientError:
-      mod.isStarClientError as InstalledStarSdkModule["isStarClientError"],
+      clientMod.isStarClientError as InstalledStarSdkModule["isStarClientError"],
   };
 }
 
@@ -346,10 +360,73 @@ void test("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lif
       hubB.readToken,
     ];
     const sdkModule = await loadInstalledStarSdk(clis.star.installDir);
+    const rootSdk = sdkModule.createRootStarClient({
+      cwd: nodeCtx.repoDir,
+      env: nodeCtx.starEnv,
+    });
     const sdk = sdkModule.createStarClient({
       cwd: nodeCtx.repoDir,
       env: nodeCtx.starEnv,
     });
+
+    const sourceCondImport = await runCliSubprocess(
+      process.execPath,
+      [
+        "--conditions=source",
+        "--input-type=module",
+        "-e",
+        [
+          'import assert from "node:assert/strict";',
+          'import { createStarClient as rootCreate } from "@boringparts/star";',
+          'import { createStarClient as subCreate } from "@boringparts/star/client";',
+          "assert.equal(rootCreate, subCreate);",
+        ].join(" "),
+      ],
+      { cwd: clis.star.installDir, env: nodeCtx.starHubEnv },
+    );
+    assert.equal(
+      sourceCondImport.exitCode,
+      0,
+      `--conditions=source import failed: ${sourceCondImport.stderr}`,
+    );
+
+    const starVersionRes = await runCliSubprocess(
+      clis.star.binPath,
+      ["--version"],
+      {
+        cwd: clis.star.installDir,
+        env: nodeCtx.starEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(starVersionRes.exitCode, 0, starVersionRes.stderr);
+    assert.equal(
+      starVersionRes.stdout.trim(),
+      `star ${clis.star.artifact.version}`,
+    );
+    const starHelpRes = await runCliSubprocess(clis.star.binPath, ["--help"], {
+      cwd: clis.star.installDir,
+      env: nodeCtx.starEnv,
+      redactSecrets: secrets,
+    });
+    assert.equal(starHelpRes.exitCode, 0, starHelpRes.stderr);
+    assert.ok(starHelpRes.stdout.includes("invoke"));
+    const starSchemaRes = await runCliSubprocess(
+      clis.star.binPath,
+      ["--schema"],
+      {
+        cwd: clis.star.installDir,
+        env: nodeCtx.starEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(starSchemaRes.exitCode, 0, starSchemaRes.stderr);
+    const parsedStarSchema = JSON.parse(starSchemaRes.stdout) as {
+      readonly kind?: string;
+      readonly command?: string;
+    };
+    assert.equal(parsedStarSchema.kind, "directory");
+    assert.equal(parsedStarSchema.command, "star");
 
     const runStarHub = async <T>(
       targetHub: RunningHub,
@@ -707,7 +784,8 @@ void test("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lif
     assert.equal(sdkWait1.satisfied, true);
     assert.equal(sdkWait1.turns[0]?.status, "completed");
 
-    const sdkStatus1 = await sdk.getSessionStatus({ sessionId });
+    const sdkStatus1 = await rootSdk.getSessionStatus({ sessionId });
+    assert.equal(sdkStatus1.latestTurn?.turnId, turn1Id);
     assert.ok(sdkStatus1.toolCallsCount >= 1);
     const observedNativeId = sdkStatus1.session.observedTarget?.nativeSessionId;
     assert.ok(
@@ -1596,6 +1674,78 @@ void test("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lif
       await rm(standaloneEmptyDir, { recursive: true, force: true }).catch(
         () => undefined,
       );
+    }
+
+    // 11. Local IPC protocol compatibility check via installed CLI and root/subpath SDK.
+    const incompatStateDir = path.join(nodeCtx.rootDir, "incompat-state");
+    const incompatSockPath = path.join(nodeCtx.rootDir, "inc.sock");
+    const incompatServer = http.createServer((req, res) => {
+      if (req.url === "/healthz") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            protocolVersion: 999,
+            pid: process.pid,
+            nodeId: "incompatible-e2e-node",
+            daemonInstanceId: "dmn_incompatible_e2e",
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      incompatServer.listen(incompatSockPath, () => resolve());
+    });
+    try {
+      const incompatRoot = sdkModule.createRootStarClient({
+        cwd: nodeCtx.repoDir,
+        env: nodeCtx.starEnv,
+        stateDir: incompatStateDir,
+        socketPath: incompatSockPath,
+      });
+      const incompatClient = sdkModule.createStarClient({
+        cwd: nodeCtx.repoDir,
+        env: nodeCtx.starEnv,
+        stateDir: incompatStateDir,
+        socketPath: incompatSockPath,
+      });
+      await assert.rejects(
+        () => incompatRoot.getDaemonStatus(),
+        (err) =>
+          sdkModule.isStarClientError(err) &&
+          err.category === "node_conflict" &&
+          err.code === "PROTOCOL_INCOMPATIBLE",
+      );
+      await assert.rejects(
+        () => incompatClient.startDaemon(),
+        (err) =>
+          sdkModule.isStarClientError(err) &&
+          err.category === "node_conflict" &&
+          err.code === "PROTOCOL_INCOMPATIBLE",
+      );
+      const incompatCliRes = await runCliSubprocess(
+        clis.star.binPath,
+        ["models", "--json"],
+        {
+          cwd: nodeCtx.repoDir,
+          env: {
+            ...nodeCtx.starEnv,
+            STAR_STATE_DIR: incompatStateDir,
+            STAR_SOCKET_PATH: incompatSockPath,
+          },
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(incompatCliRes.exitCode, 1);
+      assert.match(incompatCliRes.stderr, /PROTOCOL_INCOMPATIBLE/u);
+      assert.equal(existsSync(incompatSockPath), true);
+    } finally {
+      await new Promise<void>((resolve) => {
+        incompatServer.close(() => resolve());
+      });
     }
   } catch (error) {
     if (hubA !== undefined && !failureCaptured) {

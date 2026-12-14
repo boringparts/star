@@ -17,8 +17,8 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { createStarClient, isStarClientError } from "@boringparts/star/client";
 import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
-import { createStarClient, isStarClientError } from "@star/star/client";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import {
@@ -452,7 +452,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
   );
 
   void it(
-    "enforces STAR_MANAGED and identifier validation, queries transcript/entry/attachment/ledger via @star/star/client, and cleans up aborted or corrupt transfers",
+    "enforces STAR_MANAGED and identifier validation, queries transcript/entry/attachment/ledger via @boringparts/star/client, and cleans up aborted or corrupt transfers",
     { timeout: 60_000 },
     async (t) => {
       // 1. STAR_MANAGED blocks every new SDK method with zero filesystem or IPC side effects.

@@ -52,7 +52,7 @@
       "dependsOn": [
         "@star/api#build",
         "@star/protocol#build",
-        "@star/star#build",
+        "@boringparts/star#build",
         "@boringparts/star-hub#build"
       ],
       "outputs": [],
