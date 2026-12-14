@@ -1832,4 +1832,882 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
       });
     },
   );
+
+  void it(
+    "propagates deferred preservedGitRef and retention metadata into CloseReceipt when closing inherit users of a derived worktree",
+    { timeout: 90_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        // 1. Counterexample 1A: A creates W with unmerged commit C1; B1 & B2 inherit W.
+        //    Closing A retains W (shared_in_use). Closing B1 reflects shared_in_use.
+        //    Closing last user B2 preserves refs/star/sessions/<A> and returns it on B2's CloseReceipt (JSON + text),
+        //    while B2.session.workspace keeps its own `inherit` fields.
+        const cA = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(cA.exitCode, 0, cA.stderr);
+        const sesA = parseJsonData<{
+          readonly sessionId: string;
+          readonly workspace: { readonly worktreePath: string };
+        }>(cA.stdout).data;
+        const wtA = sesA.workspace.worktreePath;
+
+        writeFileSync(path.join(wtA, "commit-c1.txt"), "c1-payload\n", "utf8");
+        git(wtA, "add", "commit-c1.txt");
+        git(wtA, "commit", "-q", "-m", "unmerged commit c1");
+
+        const cB1 = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: wtA,
+          env: ctx.env,
+        });
+        assert.equal(cB1.exitCode, 0, cB1.stderr);
+        const sesB1 = parseJsonData<{ readonly sessionId: string }>(
+          cB1.stdout,
+        ).data;
+
+        // Closing B0 while owner A is still open reflects active_session without changing B0.session.workspace.
+        const cB0 = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: wtA,
+          env: ctx.env,
+        });
+        assert.equal(cB0.exitCode, 0, cB0.stderr);
+        const sesB0 = parseJsonData<{ readonly sessionId: string }>(
+          cB0.stdout,
+        ).data;
+        const closeB0WhileAOpen = await runSourceCliCommand({
+          args: ["close", sesB0.sessionId, "--json"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeB0WhileAOpen.exitCode, 0, closeB0WhileAOpen.stderr);
+        const closeB0Data = parseJsonData<{
+          readonly session: {
+            readonly workspace: {
+              readonly mode: string;
+              readonly worktreeRetained: boolean;
+              readonly worktreePath?: string;
+            };
+          };
+          readonly worktreeRetained: boolean;
+          readonly worktreePath?: string;
+          readonly worktreeRetainedReason?: string;
+          readonly worktreeRetainedDetail?: string;
+        }>(closeB0WhileAOpen.stdout).data;
+        assert.equal(closeB0Data.session.workspace.mode, "inherit");
+        assert.equal(closeB0Data.session.workspace.worktreeRetained, false);
+        assert.equal(closeB0Data.session.workspace.worktreePath, undefined);
+        assert.equal(closeB0Data.worktreeRetained, true);
+        assert.equal(closeB0Data.worktreePath, wtA);
+        assert.equal(closeB0Data.worktreeRetainedReason, "active_session");
+        assert.ok(closeB0Data.worktreeRetainedDetail?.includes(wtA));
+
+        const cB2 = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: wtA,
+          env: ctx.env,
+        });
+        assert.equal(cB2.exitCode, 0, cB2.stderr);
+        const sesB2 = parseJsonData<{ readonly sessionId: string }>(
+          cB2.stdout,
+        ).data;
+
+        assert.equal(
+          (
+            await runSourceCliCommand({
+              args: ["close", sesA.sessionId],
+              cwd: ctx.repoDir,
+              env: ctx.env,
+            })
+          ).exitCode,
+          0,
+        );
+
+        const closeB1 = await runSourceCliCommand({
+          args: ["close", sesB1.sessionId, "--json"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeB1.exitCode, 0, closeB1.stderr);
+        const closeB1Data = parseJsonData<{
+          readonly session: {
+            readonly workspace: {
+              readonly mode: string;
+              readonly worktreeRetained: boolean;
+            };
+          };
+          readonly worktreeRetained: boolean;
+          readonly worktreePath?: string;
+          readonly worktreeRetainedReason?: string;
+          readonly worktreeRetainedDetail?: string;
+        }>(closeB1.stdout).data;
+        assert.equal(closeB1Data.session.workspace.mode, "inherit");
+        assert.equal(closeB1Data.session.workspace.worktreeRetained, false);
+        assert.equal(closeB1Data.worktreeRetained, true);
+        assert.equal(closeB1Data.worktreePath, wtA);
+        assert.equal(closeB1Data.worktreeRetainedReason, "shared_in_use");
+        assert.ok(
+          closeB1Data.worktreeRetainedDetail?.includes(sesB2.sessionId),
+        );
+
+        const closeB2Json = await runSourceCliCommand({
+          args: ["close", sesB2.sessionId, "--json"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeB2Json.exitCode, 0, closeB2Json.stderr);
+        const closeB2Data = parseJsonData<{
+          readonly session: {
+            readonly workspace: {
+              readonly mode: string;
+              readonly worktreeRetained: boolean;
+              readonly worktreePath?: string;
+              readonly preservedGitRef?: string;
+            };
+          };
+          readonly worktreeRetained: boolean;
+          readonly worktreePath?: string;
+          readonly worktreeRetainedReason?: string;
+          readonly preservedGitRef?: string;
+        }>(closeB2Json.stdout).data;
+        const expectedRefA = `refs/star/sessions/${sesA.sessionId}`;
+        assert.equal(closeB2Data.session.workspace.mode, "inherit");
+        assert.equal(closeB2Data.session.workspace.worktreeRetained, false);
+        assert.equal(closeB2Data.session.workspace.worktreePath, undefined);
+        assert.equal(closeB2Data.session.workspace.preservedGitRef, undefined);
+        assert.equal(closeB2Data.worktreeRetained, false);
+        assert.equal(closeB2Data.worktreePath, undefined);
+        assert.equal(closeB2Data.worktreeRetainedReason, undefined);
+        assert.equal(closeB2Data.preservedGitRef, expectedRefA);
+        assert.equal(existsSync(wtA), false);
+        assert.equal(
+          git(ctx.repoDir, "show", `${expectedRefA}:commit-c1.txt`),
+          "c1-payload",
+        );
+
+        // Idempotent repeat close in text mode also surfaces preservedGitRef.
+        const closeB2Text = await runSourceCliCommand({
+          args: ["close", sesB2.sessionId, "--output", "text"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeB2Text.exitCode, 0, closeB2Text.stderr);
+        assert.equal(
+          closeB2Text.stdout.includes(`PreservedGitRef: ${expectedRefA}`),
+          true,
+        );
+
+        // 1A-kill: `kill <B>` as last user with active hanging turn also returns preservedGitRef.
+        ctx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "hang-for-kill-receipt",
+              hangUntilInterrupt: true,
+              ignoreInterrupt: true,
+            },
+          ],
+        });
+        const cAKill = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(cAKill.exitCode, 0, cAKill.stderr);
+        const sesAKill = parseJsonData<{
+          readonly sessionId: string;
+          readonly workspace: { readonly worktreePath: string };
+        }>(cAKill.stdout).data;
+        const wtAKill = sesAKill.workspace.worktreePath;
+        writeFileSync(
+          path.join(wtAKill, "kill-c1.txt"),
+          "kill-c1-payload\n",
+          "utf8",
+        );
+        git(wtAKill, "add", "kill-c1.txt");
+        git(wtAKill, "commit", "-q", "-m", "commit before kill");
+
+        const invBKill = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "hang-for-kill-receipt",
+            "--detach",
+          ],
+          cwd: wtAKill,
+          env: ctx.env,
+        });
+        assert.equal(invBKill.exitCode, 0, invBKill.stderr);
+        const sesBKill = parseJsonData<{ readonly sessionId: string }>(
+          invBKill.stdout,
+        ).data;
+        await new Promise((r) => setTimeout(r, 150));
+
+        assert.equal(
+          (
+            await runSourceCliCommand({
+              args: ["close", sesAKill.sessionId],
+              cwd: ctx.repoDir,
+              env: ctx.env,
+            })
+          ).exitCode,
+          0,
+        );
+        const killB = await runSourceCliCommand({
+          args: ["kill", sesBKill.sessionId, "--json"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(killB.exitCode, 0, killB.stderr);
+        const killBData = parseJsonData<{
+          readonly session: {
+            readonly lifecycle: string;
+            readonly workspace: {
+              readonly mode: string;
+              readonly worktreeRetained: boolean;
+            };
+          };
+          readonly worktreeRetained: boolean;
+          readonly preservedGitRef?: string;
+        }>(killB.stdout).data;
+        const expectedKillRef = `refs/star/sessions/${sesAKill.sessionId}`;
+        assert.equal(killBData.session.lifecycle, "aborted");
+        assert.equal(killBData.session.workspace.mode, "inherit");
+        assert.equal(killBData.session.workspace.worktreeRetained, false);
+        assert.equal(killBData.worktreeRetained, false);
+        assert.equal(killBData.preservedGitRef, expectedKillRef);
+        assert.equal(existsSync(wtAKill), false);
+
+        // 2. Counterexample 1B: dirty file, git status failure, update-ref failure, and --keep-worktree
+        //    all return truthful worktreeRetained + worktreePath + worktreeRetainedReason + worktreeRetainedDetail on close <B>.
+        const createSharedPair = async () => {
+          const ca = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "worktree",
+            ],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(ca.exitCode, 0, ca.stderr);
+          const owner = parseJsonData<{
+            readonly sessionId: string;
+            readonly workspace: { readonly worktreePath: string };
+          }>(ca.stdout).data;
+          const cb = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+            cwd: owner.workspace.worktreePath,
+            env: ctx.env,
+          });
+          assert.equal(cb.exitCode, 0, cb.stderr);
+          const borrower = parseJsonData<{ readonly sessionId: string }>(
+            cb.stdout,
+          ).data;
+          assert.equal(
+            (
+              await runSourceCliCommand({
+                args: ["close", owner.sessionId],
+                cwd: ctx.repoDir,
+                env: ctx.env,
+              })
+            ).exitCode,
+            0,
+          );
+          return {
+            ownerId: owner.sessionId,
+            borrowerId: borrower.sessionId,
+            wtPath: owner.workspace.worktreePath,
+          };
+        };
+
+        // 2a. Unignored file -> dirty_workspace
+        const pairDirty = await createSharedPair();
+        writeFileSync(
+          path.join(pairDirty.wtPath, "new-unignored.txt"),
+          "keep-dirty\n",
+          "utf8",
+        );
+        const closeDirty = await runSourceCliCommand({
+          args: ["close", pairDirty.borrowerId, "--json"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeDirty.exitCode, 0, closeDirty.stderr);
+        const closeDirtyData = parseJsonData<{
+          readonly session: {
+            readonly workspace: {
+              readonly mode: string;
+              readonly worktreeRetained: boolean;
+              readonly worktreePath?: string;
+            };
+          };
+          readonly worktreeRetained: boolean;
+          readonly worktreePath?: string;
+          readonly worktreeRetainedReason?: string;
+          readonly worktreeRetainedDetail?: string;
+        }>(closeDirty.stdout).data;
+        assert.equal(closeDirtyData.session.workspace.mode, "inherit");
+        assert.equal(closeDirtyData.session.workspace.worktreeRetained, false);
+        assert.equal(closeDirtyData.session.workspace.worktreePath, undefined);
+        assert.equal(closeDirtyData.worktreeRetained, true);
+        assert.equal(closeDirtyData.worktreePath, pairDirty.wtPath);
+        assert.equal(closeDirtyData.worktreeRetainedReason, "dirty_workspace");
+        assert.ok(
+          closeDirtyData.worktreeRetainedDetail?.includes(pairDirty.wtPath),
+        );
+        assert.equal(existsSync(pairDirty.wtPath), true);
+
+        const closeDirtyText = await runSourceCliCommand({
+          args: ["close", pairDirty.borrowerId, "--output", "text"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeDirtyText.exitCode, 0, closeDirtyText.stderr);
+        assert.equal(
+          closeDirtyText.stdout.includes(`WorktreePath: ${pairDirty.wtPath}`),
+          true,
+        );
+        assert.equal(
+          closeDirtyText.stdout.includes(
+            "WorktreeRetainedReason: dirty_workspace",
+          ),
+          true,
+        );
+
+        // 2b. Explicit --keep-worktree on borrower (and also inherited from owner --keep-worktree)
+        const pairKeep = await createSharedPair();
+        const closeKeep = await runSourceCliCommand({
+          args: ["close", pairKeep.borrowerId, "--keep-worktree", "--json"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeKeep.exitCode, 0, closeKeep.stderr);
+        const closeKeepData = parseJsonData<{
+          readonly session: {
+            readonly workspace: {
+              readonly mode: string;
+              readonly worktreeRetained: boolean;
+            };
+          };
+          readonly worktreeRetained: boolean;
+          readonly worktreePath?: string;
+          readonly worktreeRetainedReason?: string;
+          readonly worktreeRetainedDetail?: string;
+        }>(closeKeep.stdout).data;
+        assert.equal(closeKeepData.session.workspace.mode, "inherit");
+        assert.equal(closeKeepData.session.workspace.worktreeRetained, false);
+        assert.equal(closeKeepData.worktreeRetained, true);
+        assert.equal(closeKeepData.worktreePath, pairKeep.wtPath);
+        assert.equal(closeKeepData.worktreeRetainedReason, "explicit_keep");
+        assert.ok(
+          closeKeepData.worktreeRetainedDetail?.includes(pairKeep.wtPath),
+        );
+        assert.equal(existsSync(pairKeep.wtPath), true);
+
+        // Owner closed with --keep-worktree -> borrower closing without --keep-worktree also reports explicit_keep!
+        const cOwnerKeep = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(cOwnerKeep.exitCode, 0);
+        const ownerKeep = parseJsonData<{
+          readonly sessionId: string;
+          readonly workspace: { readonly worktreePath: string };
+        }>(cOwnerKeep.stdout).data;
+        const cBorrowerAfterKeep = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: ownerKeep.workspace.worktreePath,
+          env: ctx.env,
+        });
+        assert.equal(cBorrowerAfterKeep.exitCode, 0);
+        const borrowerAfterKeep = parseJsonData<{ readonly sessionId: string }>(
+          cBorrowerAfterKeep.stdout,
+        ).data;
+        assert.equal(
+          (
+            await runSourceCliCommand({
+              args: ["close", ownerKeep.sessionId, "--keep-worktree"],
+              cwd: ctx.repoDir,
+              env: ctx.env,
+            })
+          ).exitCode,
+          0,
+        );
+        const closeBorrowerAfterKeep = await runSourceCliCommand({
+          args: ["close", borrowerAfterKeep.sessionId, "--json"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeBorrowerAfterKeep.exitCode, 0);
+        const closeBorrowerAfterKeepData = parseJsonData<{
+          readonly worktreeRetained: boolean;
+          readonly worktreePath?: string;
+          readonly worktreeRetainedReason?: string;
+          readonly worktreeRetainedDetail?: string;
+        }>(closeBorrowerAfterKeep.stdout).data;
+        assert.equal(closeBorrowerAfterKeepData.worktreeRetained, true);
+        assert.equal(
+          closeBorrowerAfterKeepData.worktreePath,
+          ownerKeep.workspace.worktreePath,
+        );
+        assert.equal(
+          closeBorrowerAfterKeepData.worktreeRetainedReason,
+          "explicit_keep",
+        );
+        assert.ok(
+          closeBorrowerAfterKeepData.worktreeRetainedDetail?.includes(
+            ownerKeep.workspace.worktreePath,
+          ),
+        );
+
+        // 2c. update-ref failure -> ref_preservation_failed
+        const pairRefFail = await createSharedPair();
+        writeFileSync(
+          path.join(pairRefFail.wtPath, "unbranched.txt"),
+          "needs-ref\n",
+          "utf8",
+        );
+        git(pairRefFail.wtPath, "add", "unbranched.txt");
+        git(pairRefFail.wtPath, "commit", "-q", "-m", "needs ref");
+
+        const refBlockerDir = path.join(
+          ctx.repoDir,
+          ".git",
+          "refs",
+          "star",
+          "sessions",
+          pairRefFail.ownerId,
+        );
+        mkdirSync(refBlockerDir, { recursive: true });
+        writeFileSync(
+          path.join(refBlockerDir, "blocker"),
+          "block-ref\n",
+          "utf8",
+        );
+        try {
+          const closeRefFail = await runSourceCliCommand({
+            args: ["close", pairRefFail.borrowerId, "--json"],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(closeRefFail.exitCode, 0, closeRefFail.stderr);
+          const closeRefFailData = parseJsonData<{
+            readonly worktreeRetained: boolean;
+            readonly worktreePath?: string;
+            readonly worktreeRetainedReason?: string;
+            readonly worktreeRetainedDetail?: string;
+            readonly preservedGitRef?: string;
+          }>(closeRefFail.stdout).data;
+          assert.equal(closeRefFailData.worktreeRetained, true);
+          assert.equal(closeRefFailData.worktreePath, pairRefFail.wtPath);
+          assert.equal(
+            closeRefFailData.worktreeRetainedReason,
+            "ref_preservation_failed",
+          );
+          assert.ok(
+            closeRefFailData.worktreeRetainedDetail?.includes(
+              pairRefFail.wtPath,
+            ),
+          );
+          assert.equal(closeRefFailData.preservedGitRef, undefined);
+          assert.equal(existsSync(pairRefFail.wtPath), true);
+        } finally {
+          rmSync(refBlockerDir, { recursive: true, force: true });
+        }
+
+        // 2d. git status failure -> git_inspection_failed
+        const realGit = execFileSync("which", ["git"], {
+          encoding: "utf8",
+        }).trim();
+        const failStatusMarker = path.join(ctx.rootDir, "fail-shared-status");
+        const gitWrapperPath = path.join(ctx.binDir, "git");
+        writeFileSync(
+          gitWrapperPath,
+          `#!/usr/bin/env bash
+set -euo pipefail
+if [[ -f ${JSON.stringify(failStatusMarker)} ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == "status" ]]; then
+      echo "simulated shared git status failure" >&2
+      exit 128
+    fi
+  done
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`,
+          { encoding: "utf8", mode: 0o755 },
+        );
+        const pairStatusFail = await createSharedPair();
+        writeFileSync(failStatusMarker, "1\n", "utf8");
+        const closeStatusFail = await runSourceCliCommand({
+          args: ["close", pairStatusFail.borrowerId, "--json"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeStatusFail.exitCode, 0, closeStatusFail.stderr);
+        const closeStatusFailData = parseJsonData<{
+          readonly worktreeRetained: boolean;
+          readonly worktreePath?: string;
+          readonly worktreeRetainedReason?: string;
+          readonly worktreeRetainedDetail?: string;
+        }>(closeStatusFail.stdout).data;
+        assert.equal(closeStatusFailData.worktreeRetained, true);
+        assert.equal(closeStatusFailData.worktreePath, pairStatusFail.wtPath);
+        assert.equal(
+          closeStatusFailData.worktreeRetainedReason,
+          "git_inspection_failed",
+        );
+        assert.ok(
+          closeStatusFailData.worktreeRetainedDetail?.includes(
+            pairStatusFail.wtPath,
+          ),
+        );
+        assert.equal(existsSync(pairStatusFail.wtPath), true);
+        rmSync(failStatusMarker, { force: true });
+        rmSync(gitWrapperPath, { force: true });
+
+        // Clean up retained worktrees via gc after unblocking git status.
+        rmSync(path.join(pairDirty.wtPath, "new-unignored.txt"), {
+          force: true,
+        });
+        assert.equal(
+          (
+            await runSourceCliCommand({
+              args: ["gc", "--idle-ms", "0"],
+              cwd: ctx.repoDir,
+              env: ctx.env,
+            })
+          ).exitCode,
+          0,
+        );
+
+        // 3. Ordinary external inherit directory still returns worktreeRetained: false (even with --keep-worktree).
+        const cExt = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(cExt.exitCode, 0);
+        const sesExt = parseJsonData<{ readonly sessionId: string }>(
+          cExt.stdout,
+        ).data;
+        const closeExt = await runSourceCliCommand({
+          args: ["close", sesExt.sessionId, "--keep-worktree", "--json"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeExt.exitCode, 0, closeExt.stderr);
+        const closeExtData = parseJsonData<{
+          readonly worktreeRetained: boolean;
+          readonly worktreePath?: string;
+          readonly worktreeRetainedReason?: string;
+          readonly worktreeRetainedDetail?: string;
+          readonly preservedGitRef?: string;
+        }>(closeExt.stdout).data;
+        assert.equal(closeExtData.worktreeRetained, false);
+        assert.equal(closeExtData.worktreePath, undefined);
+        assert.equal(closeExtData.worktreeRetainedReason, undefined);
+        assert.equal(closeExtData.worktreeRetainedDetail, undefined);
+        assert.equal(closeExtData.preservedGitRef, undefined);
+      });
+    },
+  );
+
+  void it(
+    "resolves dangling symlink STAR_WORKTREES_DIR on create and gc, merges distinct aliases to the same uncreated target, and rejects symlink loops or uncreatable paths with HTTP 409 / exit code 1",
+    { timeout: 60_000 },
+    async (t) => {
+      const root = mkdtempSync(path.join(tmpdir(), "star-s1-wt-alias-"));
+      try {
+        // 1. Dangling symlink on `star gc` creates the target directory instead of crashing with exit code 70.
+        const gcTarget = path.join(root, "gc-target-wt");
+        const gcAlias = path.join(root, "gc-alias-wt");
+        symlinkSync(gcTarget, gcAlias);
+
+        await withIsolatedTestEnv(
+          t,
+          {
+            extraEnv: {
+              STAR_WORKTREES_DIR: gcAlias,
+              STAR_NODE_NAME: "node-gc-alias",
+            },
+          },
+          async (ctx) => {
+            const gcRes = await runSourceCliCommand({
+              args: ["gc", "--idle-ms", "0", "--json"],
+              cwd: ctx.repoDir,
+              env: ctx.env,
+            });
+            assert.equal(gcRes.exitCode, 0, gcRes.stderr);
+            assert.equal(existsSync(gcTarget), true);
+            assert.equal(
+              existsSync(path.join(gcTarget, ".star-worktree-owner.json")),
+              true,
+            );
+          },
+        );
+
+        // 2. Two symlinks pointing to the same uncreated target: Node A succeeds via alias1, Node B is rejected with 409 / exit code 1 via alias2.
+        const sharedUncreated = path.join(root, "shared-uncreated-wt");
+        const aliasOne = path.join(root, "alias-one");
+        const aliasTwo = path.join(root, "alias-two");
+        symlinkSync(sharedUncreated, aliasOne);
+        symlinkSync(sharedUncreated, aliasTwo);
+
+        await withIsolatedTestEnv(
+          t,
+          {
+            extraEnv: {
+              STAR_WORKTREES_DIR: aliasOne,
+              STAR_NODE_NAME: "node-alias-a",
+            },
+          },
+          async (ctxA) => {
+            const createA = await runSourceCliCommand({
+              args: [
+                "create",
+                "--harness",
+                "mcode",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "worktree",
+              ],
+              cwd: ctxA.repoDir,
+              env: ctxA.env,
+            });
+            assert.equal(createA.exitCode, 0, createA.stderr);
+            assert.equal(existsSync(sharedUncreated), true);
+            const sesA = parseJsonData<{
+              readonly sessionId: string;
+              readonly workspace: { readonly worktreePath: string };
+            }>(createA.stdout).data;
+            assert.equal(existsSync(sesA.workspace.worktreePath), true);
+
+            await withIsolatedTestEnv(
+              t,
+              {
+                extraEnv: {
+                  STAR_WORKTREES_DIR: aliasTwo,
+                  STAR_NODE_NAME: "node-alias-b",
+                },
+              },
+              async (ctxB) => {
+                const createB = await runSourceCliCommand({
+                  args: [
+                    "create",
+                    "--harness",
+                    "mcode",
+                    "--model",
+                    "acme/shared-model",
+                    "--workspace",
+                    "worktree",
+                  ],
+                  cwd: ctxB.repoDir,
+                  env: ctxB.env,
+                });
+                assert.equal(createB.exitCode, 1);
+                assert.equal(
+                  parseJsonFailure<{ readonly code: string }>(createB.stderr)
+                    .data.code,
+                  "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
+                );
+
+                const gcB = await runSourceCliCommand({
+                  args: ["gc", "--idle-ms", "0"],
+                  cwd: ctxB.repoDir,
+                  env: ctxB.env,
+                });
+                assert.equal(gcB.exitCode, 1);
+                assert.equal(
+                  parseJsonFailure<{ readonly code: string }>(gcB.stderr).data
+                    .code,
+                  "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
+                );
+              },
+            );
+
+            assert.equal(
+              (
+                await runSourceCliCommand({
+                  args: ["close", sesA.sessionId],
+                  cwd: ctxA.repoDir,
+                  env: ctxA.env,
+                })
+              ).exitCode,
+              0,
+            );
+          },
+        );
+
+        // 3. Symlink loop and uncreatable path return HTTP 409 / CLI exit code 1 (never HTTP 500 / exit code 70).
+        const loopA = path.join(root, "loop-a");
+        const loopB = path.join(root, "loop-b");
+        symlinkSync(loopB, loopA);
+        symlinkSync(loopA, loopB);
+
+        const blockingFile = path.join(root, "blocking-file");
+        writeFileSync(blockingFile, "not-a-dir\n", "utf8");
+        const uncreatablePath = path.join(blockingFile, "wt");
+
+        for (const invalidWtDir of [loopA, uncreatablePath]) {
+          await withIsolatedTestEnv(
+            t,
+            {
+              extraEnv: {
+                STAR_WORKTREES_DIR: invalidWtDir,
+                STAR_NODE_NAME: "node-invalid-wt",
+              },
+            },
+            async (ctxBad) => {
+              const createBad = await runSourceCliCommand({
+                args: [
+                  "create",
+                  "--harness",
+                  "mcode",
+                  "--model",
+                  "acme/shared-model",
+                  "--workspace",
+                  "worktree",
+                ],
+                cwd: ctxBad.repoDir,
+                env: ctxBad.env,
+              });
+              assert.equal(createBad.exitCode, 1, createBad.stderr);
+              assert.equal(
+                parseJsonFailure<{ readonly code: string }>(createBad.stderr)
+                  .data.code,
+                "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
+              );
+
+              const gcBad = await runSourceCliCommand({
+                args: ["gc", "--idle-ms", "0"],
+                cwd: ctxBad.repoDir,
+                env: ctxBad.env,
+              });
+              assert.equal(gcBad.exitCode, 1, gcBad.stderr);
+              assert.equal(
+                parseJsonFailure<{ readonly code: string }>(gcBad.stderr).data
+                  .code,
+                "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
+              );
+
+              const client = await ctxBad.getDaemonClient();
+              const httpCreate = await client.v1.sessions.$post({
+                json: {
+                  harness: "mcode",
+                  model: "acme/shared-model",
+                  workspace: "worktree",
+                  cwd: ctxBad.repoDir,
+                },
+              });
+              assert.equal(httpCreate.status, 409);
+
+              const httpGc = await client.v1.gc.$post({ json: {} });
+              assert.equal(httpGc.status, 409);
+            },
+          );
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });

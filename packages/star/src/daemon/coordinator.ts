@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
 
@@ -40,6 +41,7 @@ import type {
   WaitResponse,
   Workspace,
   WorkspaceMode,
+  WorktreeRetentionReason,
 } from "@star/protocol";
 import { isTerminalTurnStatus, knownHarnessValues } from "@star/protocol";
 
@@ -1153,16 +1155,25 @@ export class DaemonCoordinator {
   async #reconcileInheritedOwnerWorktreeAfterUserClose(
     inheritedWorktreePath: string,
     options?: { readonly propagateKeepWorktree?: boolean },
-  ): Promise<void> {
+  ): Promise<
+    | {
+        readonly worktreeRetained: boolean;
+        readonly worktreePath?: string;
+        readonly worktreeRetainedReason?: WorktreeRetentionReason;
+        readonly worktreeRetainedDetail?: string;
+        readonly preservedGitRef?: string;
+      }
+    | undefined
+  > {
     const owner = this.#storage.findWorktreeOwnerSession(inheritedWorktreePath);
     if (owner === undefined) {
-      return;
+      return undefined;
     }
 
-    await this.#withSessionLock(owner.sessionId, async () => {
+    return await this.#withSessionLock(owner.sessionId, async () => {
       let currentOwner = this.#storage.getSession(owner.sessionId);
       if (currentOwner === undefined) {
-        return;
+        return undefined;
       }
       if (
         options?.propagateKeepWorktree === true &&
@@ -1179,16 +1190,45 @@ export class DaemonCoordinator {
       }
 
       const wtPath = currentOwner.workspace.worktreePath;
+      if (wtPath === undefined) {
+        return undefined;
+      }
+
       if (
-        wtPath === undefined ||
         currentOwner.lifecycle === "open" ||
-        !currentOwner.workspace.worktreeRetained ||
-        currentOwner.workspace.keepWorktree ||
         this.#closingSessionIds.has(currentOwner.sessionId) ||
         this.#storage.getActiveTurnForSession(currentOwner.sessionId) !==
           undefined
       ) {
-        return;
+        if (currentOwner.workspace.worktreeRetained && existsSync(wtPath)) {
+          const keep = currentOwner.workspace.keepWorktree;
+          return {
+            worktreeRetained: true,
+            worktreePath: wtPath,
+            worktreeRetainedReason: keep ? "explicit_keep" : "active_session",
+            worktreeRetainedDetail: keep
+              ? `Retained worktree at '${wtPath}': keepWorktree is enabled while owner session '${currentOwner.sessionId}' is still active.`
+              : `Retained worktree at '${wtPath}': owner session '${currentOwner.sessionId}' is still open or has an active/unconfirmed turn.`,
+            ...(currentOwner.workspace.preservedGitRef !== undefined
+              ? { preservedGitRef: currentOwner.workspace.preservedGitRef }
+              : {}),
+          };
+        }
+        return {
+          worktreeRetained: false,
+          ...(currentOwner.workspace.preservedGitRef !== undefined
+            ? { preservedGitRef: currentOwner.workspace.preservedGitRef }
+            : {}),
+        };
+      }
+
+      if (!currentOwner.workspace.worktreeRetained) {
+        return {
+          worktreeRetained: false,
+          ...(currentOwner.workspace.preservedGitRef !== undefined
+            ? { preservedGitRef: currentOwner.workspace.preservedGitRef }
+            : {}),
+        };
       }
 
       const reclaim = await this.#reclaimWorktreeIfUnusedAndSafe({
@@ -1196,16 +1236,34 @@ export class DaemonCoordinator {
         workspace: currentOwner.workspace,
         forceKeepWorktree: false,
       });
-      this.#storage.updateSessionWorkspace(currentOwner.sessionId, {
-        ...(reclaim.headCommit !== undefined
-          ? { headCommit: reclaim.headCommit }
-          : {}),
-        ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
+      const updatedOwner = this.#storage.updateSessionWorkspace(
+        currentOwner.sessionId,
+        {
+          ...(reclaim.headCommit !== undefined
+            ? { headCommit: reclaim.headCommit }
+            : {}),
+          ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
+          worktreeRetained: reclaim.worktreeRetained,
+          ...(reclaim.preservedGitRef !== undefined
+            ? { preservedGitRef: reclaim.preservedGitRef }
+            : {}),
+        },
+      );
+      const effectivePreservedGitRef =
+        reclaim.preservedGitRef ?? updatedOwner?.workspace.preservedGitRef;
+      return {
         worktreeRetained: reclaim.worktreeRetained,
-        ...(reclaim.preservedGitRef !== undefined
-          ? { preservedGitRef: reclaim.preservedGitRef }
+        ...(reclaim.worktreeRetained ? { worktreePath: wtPath } : {}),
+        ...(reclaim.worktreeRetained && reclaim.retentionReason !== undefined
+          ? { worktreeRetainedReason: reclaim.retentionReason }
           : {}),
-      });
+        ...(reclaim.worktreeRetained && reclaim.retentionDetail !== undefined
+          ? { worktreeRetainedDetail: reclaim.retentionDetail }
+          : {}),
+        ...(effectivePreservedGitRef !== undefined
+          ? { preservedGitRef: effectivePreservedGitRef }
+          : {}),
+      };
     });
   }
 
@@ -3539,10 +3597,35 @@ export class DaemonCoordinator {
     );
 
     if (outcome.ok && inheritedWorktreeToCheck !== undefined) {
-      await this.#reconcileInheritedOwnerWorktreeAfterUserClose(
-        inheritedWorktreeToCheck,
-        { propagateKeepWorktree: options?.keepWorktree === true },
-      );
+      const reconciled =
+        await this.#reconcileInheritedOwnerWorktreeAfterUserClose(
+          inheritedWorktreeToCheck,
+          { propagateKeepWorktree: options?.keepWorktree === true },
+        );
+      if (reconciled !== undefined) {
+        return {
+          ok: true,
+          body: {
+            session: outcome.body.session,
+            worktreeRetained: reconciled.worktreeRetained,
+            ...(reconciled.worktreeRetained &&
+            reconciled.worktreePath !== undefined
+              ? { worktreePath: reconciled.worktreePath }
+              : {}),
+            ...(reconciled.worktreeRetained &&
+            reconciled.worktreeRetainedReason !== undefined
+              ? { worktreeRetainedReason: reconciled.worktreeRetainedReason }
+              : {}),
+            ...(reconciled.worktreeRetained &&
+            reconciled.worktreeRetainedDetail !== undefined
+              ? { worktreeRetainedDetail: reconciled.worktreeRetainedDetail }
+              : {}),
+            ...(reconciled.preservedGitRef !== undefined
+              ? { preservedGitRef: reconciled.preservedGitRef }
+              : {}),
+          },
+        };
+      }
     }
 
     return outcome;

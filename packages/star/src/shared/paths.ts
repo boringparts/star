@@ -1,39 +1,84 @@
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { lstatSync, readlinkSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+const maxSymlinkHops = 40;
+
+function getFsErrorCode(error: unknown): string | undefined {
+  return typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+function splitRelativeSegments(relPath: string): string[] {
+  return relPath.split(/[\\/]+/u).filter((segment) => segment.length > 0);
+}
+
 /**
- * Resolves `targetPath` to its canonical physical path by resolving symlinks on
- * the path itself or its nearest existing ancestor.
+ * Resolves `targetPath` to its canonical physical path by inspecting symlinks
+ * segment-by-segment with `lstatSync` / `readlinkSync` (bounded by a finite hop
+ * depth to prevent `ELOOP`), resolving symlinks to not-yet-created targets.
  */
 export function canonicalizePath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
-  const pending: string[] = [];
-  let current = resolved;
+  const parsed = path.parse(resolved);
+  let current = parsed.root;
+  const remaining = splitRelativeSegments(resolved.slice(parsed.root.length));
+  let hops = 0;
 
-  while (true) {
-    try {
-      const real = realpathSync(current);
-      return pending.length === 0
-        ? real
-        : path.join(real, ...pending.toReversed());
-    } catch (error) {
-      const code =
-        typeof error === "object" && error !== null && "code" in error
-          ? (error as { readonly code?: unknown }).code
-          : undefined;
-      if (code !== "ENOENT" && code !== "ENOTDIR") {
-        return resolved;
-      }
-      const parent = path.dirname(current);
-      if (parent === current) {
-        return resolved;
-      }
-      pending.push(path.basename(current));
-      current = parent;
+  while (remaining.length > 0) {
+    const segment = remaining.shift()!;
+    if (segment === ".") {
+      continue;
     }
+    if (segment === "..") {
+      current = path.dirname(current);
+      continue;
+    }
+
+    const candidate = path.join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(candidate);
+    } catch (error) {
+      const code = getFsErrorCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return path.resolve(candidate, ...remaining);
+      }
+      return resolved;
+    }
+
+    if (stat.isSymbolicLink()) {
+      hops += 1;
+      if (hops > maxSymlinkHops) {
+        return resolved;
+      }
+      let rawLink: string;
+      try {
+        rawLink = readlinkSync(candidate);
+      } catch {
+        return resolved;
+      }
+      if (path.isAbsolute(rawLink)) {
+        const parsedLink = path.parse(rawLink);
+        current = parsedLink.root;
+        remaining.unshift(
+          ...splitRelativeSegments(rawLink.slice(parsedLink.root.length)),
+        );
+      } else {
+        remaining.unshift(...splitRelativeSegments(rawLink));
+      }
+      continue;
+    }
+
+    current = candidate;
   }
+
+  return current;
 }
 
 /**

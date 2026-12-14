@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -86,6 +87,33 @@ export type EnsureWorktreesDirOwnershipOutcome =
       readonly message: string;
     };
 
+function getFsErrorCode(error: unknown): string | undefined {
+  return typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+function ownershipConflict(options: {
+  readonly realWorktreesDir: string;
+  readonly realStateDir: string;
+  readonly expectedHash: string;
+  readonly message: string;
+  readonly owner?: WorktreeOwnerMarker;
+}): WorktreesDirOwnershipInspection {
+  return {
+    status: "conflict",
+    realWorktreesDir: options.realWorktreesDir,
+    realStateDir: options.realStateDir,
+    expectedHash: options.expectedHash,
+    code: "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
+    message: options.message,
+    ...(options.owner !== undefined ? { owner: options.owner } : {}),
+  };
+}
+
 /**
  * Inspects ownership of `worktreesDir` without modifying files on disk.
  * Resolves symlink aliases on both `worktreesDir` and `stateDir` before
@@ -98,39 +126,44 @@ export function inspectWorktreesDirOwnership(options: {
   const realWorktreesDir = canonicalizePath(options.worktreesDir);
   const realStateDir = canonicalizePath(options.ownership.stateDir);
   const expectedHash = sha256Hex(realStateDir);
-
-  if (!existsSync(realWorktreesDir)) {
-    return {
-      status: "unclaimed_empty",
+  const conflict = (message: string, owner?: WorktreeOwnerMarker) =>
+    ownershipConflict({
       realWorktreesDir,
       realStateDir,
       expectedHash,
-    };
+      message,
+      ...(owner !== undefined ? { owner } : {}),
+    });
+
+  try {
+    lstatSync(realWorktreesDir);
+  } catch (error) {
+    if (getFsErrorCode(error) === "ENOENT") {
+      return {
+        status: "unclaimed_empty",
+        realWorktreesDir,
+        realStateDir,
+        expectedHash,
+      };
+    }
+    return conflict(
+      `Worktrees root '${realWorktreesDir}' cannot be accessed (${error instanceof Error ? error.message : String(error)}); refusing to modify or clean up.`,
+    );
   }
 
   let dirStat;
   try {
     dirStat = statSync(realWorktreesDir);
   } catch (error) {
-    return {
-      status: "conflict",
-      realWorktreesDir,
-      realStateDir,
-      expectedHash,
-      code: "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
-      message: `Worktrees root '${realWorktreesDir}' cannot be accessed (${error instanceof Error ? error.message : String(error)}); refusing to modify or clean up.`,
-    };
+    return conflict(
+      `Worktrees root '${realWorktreesDir}' cannot be accessed (${error instanceof Error ? error.message : String(error)}); refusing to modify or clean up.`,
+    );
   }
 
   if (!dirStat.isDirectory()) {
-    return {
-      status: "conflict",
-      realWorktreesDir,
-      realStateDir,
-      expectedHash,
-      code: "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
-      message: `Worktrees root '${realWorktreesDir}' exists and is not a directory.`,
-    };
+    return conflict(
+      `Worktrees root '${realWorktreesDir}' exists and is not a directory.`,
+    );
   }
 
   const ownerPath = path.join(realWorktreesDir, worktreeOwnerMarkerFileName);
@@ -140,26 +173,16 @@ export function inspectWorktreesDirOwnership(options: {
       const raw: unknown = JSON.parse(readFileSync(ownerPath, "utf8"));
       parsedOwner = worktreeOwnerFileSchema.parse(raw);
     } catch (error) {
-      return {
-        status: "conflict",
-        realWorktreesDir,
-        realStateDir,
-        expectedHash,
-        code: "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
-        message: `Worktrees root '${realWorktreesDir}' has an invalid or unreadable ownership marker '${worktreeOwnerMarkerFileName}' (${error instanceof Error ? error.message : String(error)}); refusing to modify or clean up.`,
-      };
+      return conflict(
+        `Worktrees root '${realWorktreesDir}' has an invalid or unreadable ownership marker '${worktreeOwnerMarkerFileName}' (${error instanceof Error ? error.message : String(error)}); refusing to modify or clean up.`,
+      );
     }
 
     if (parsedOwner.stateDirRealpathHash !== expectedHash) {
-      return {
-        status: "conflict",
-        realWorktreesDir,
-        realStateDir,
-        expectedHash,
-        code: "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
-        owner: parsedOwner,
-        message: `Worktrees root '${realWorktreesDir}' is owned by node '${parsedOwner.nodeId}' (${parsedOwner.stateDirRealpath}); current node stateDir is '${realStateDir}'.`,
-      };
+      return conflict(
+        `Worktrees root '${realWorktreesDir}' is owned by node '${parsedOwner.nodeId}' (${parsedOwner.stateDirRealpath}); current node stateDir is '${realStateDir}'.`,
+        parsedOwner,
+      );
     }
 
     return {
@@ -171,7 +194,14 @@ export function inspectWorktreesDirOwnership(options: {
     };
   }
 
-  const topEntries = readdirSync(realWorktreesDir, { withFileTypes: true });
+  let topEntries;
+  try {
+    topEntries = readdirSync(realWorktreesDir, { withFileTypes: true });
+  } catch (error) {
+    return conflict(
+      `Worktrees root '${realWorktreesDir}' cannot be read (${error instanceof Error ? error.message : String(error)}); refusing to modify or clean up.`,
+    );
+  }
   if (topEntries.length === 0) {
     return {
       status: "unclaimed_empty",
@@ -191,7 +221,14 @@ export function inspectWorktreesDirOwnership(options: {
       break;
     }
     const bucketPath = path.join(realWorktreesDir, bucketEntry.name);
-    const sessionEntries = readdirSync(bucketPath, { withFileTypes: true });
+    let sessionEntries;
+    try {
+      sessionEntries = readdirSync(bucketPath, { withFileTypes: true });
+    } catch (error) {
+      return conflict(
+        `Worktrees bucket '${bucketPath}' cannot be read (${error instanceof Error ? error.message : String(error)}); refusing to modify or clean up.`,
+      );
+    }
     if (sessionEntries.length === 0) {
       allKnown = false;
       break;
@@ -226,14 +263,9 @@ export function inspectWorktreesDirOwnership(options: {
     };
   }
 
-  return {
-    status: "conflict",
-    realWorktreesDir,
-    realStateDir,
-    expectedHash,
-    code: "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
-    message: `Worktrees root '${realWorktreesDir}' is non-empty and lacks a valid ownership marker for stateDir '${realStateDir}'; refusing to access or clean up unverified directories.`,
-  };
+  return conflict(
+    `Worktrees root '${realWorktreesDir}' is non-empty and lacks a valid ownership marker for stateDir '${realStateDir}'; refusing to access or clean up unverified directories.`,
+  );
 }
 
 /**
@@ -244,39 +276,42 @@ export function ensureWorktreesDirOwnership(options: {
   readonly worktreesDir: string;
   readonly ownership: WorktreesDirOwnershipContext;
 }): EnsureWorktreesDirOwnershipOutcome {
-  const inspected = inspectWorktreesDirOwnership(options);
-  if (inspected.status === "conflict") {
-    return {
-      ok: false,
-      code: inspected.code,
-      message: inspected.message,
-    };
-  }
-  if (inspected.status === "owned_by_self") {
-    return {
-      ok: true,
-      realWorktreesDir: inspected.realWorktreesDir,
-      owner: inspected.owner,
-    };
-  }
-
-  mkdirSync(inspected.realWorktreesDir, { recursive: true, mode: 0o700 });
-  const ownerPath = path.join(
-    inspected.realWorktreesDir,
-    worktreeOwnerMarkerFileName,
-  );
-  const marker: WorktreeOwnerMarker = {
-    schemaVersion: 1,
-    stateDirRealpathHash: inspected.expectedHash,
-    stateDirRealpath: inspected.realStateDir,
-    nodeId: options.ownership.nodeId,
-    createdAt: new Date().toISOString(),
-  };
-  const tmpPath = path.join(
-    inspected.realWorktreesDir,
-    `.star-worktree-owner.json.tmp-${String(process.pid)}-${randomUUID()}`,
-  );
+  let tmpPath: string | undefined;
+  let resolvedRoot = canonicalizePath(options.worktreesDir);
   try {
+    const inspected = inspectWorktreesDirOwnership(options);
+    resolvedRoot = inspected.realWorktreesDir;
+    if (inspected.status === "conflict") {
+      return {
+        ok: false,
+        code: inspected.code,
+        message: inspected.message,
+      };
+    }
+    if (inspected.status === "owned_by_self") {
+      return {
+        ok: true,
+        realWorktreesDir: inspected.realWorktreesDir,
+        owner: inspected.owner,
+      };
+    }
+
+    mkdirSync(inspected.realWorktreesDir, { recursive: true, mode: 0o700 });
+    const ownerPath = path.join(
+      inspected.realWorktreesDir,
+      worktreeOwnerMarkerFileName,
+    );
+    const marker: WorktreeOwnerMarker = {
+      schemaVersion: 1,
+      stateDirRealpathHash: inspected.expectedHash,
+      stateDirRealpath: inspected.realStateDir,
+      nodeId: options.ownership.nodeId,
+      createdAt: new Date().toISOString(),
+    };
+    tmpPath = path.join(
+      inspected.realWorktreesDir,
+      `.star-worktree-owner.json.tmp-${String(process.pid)}-${randomUUID()}`,
+    );
     writeFileSync(tmpPath, `${JSON.stringify(marker, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
@@ -288,11 +323,7 @@ export function ensureWorktreesDirOwnership(options: {
       owner: marker,
     };
   } catch (error) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error
-        ? (error as { readonly code?: unknown }).code
-        : undefined;
-    if (code === "EEXIST") {
+    if (getFsErrorCode(error) === "EEXIST") {
       const rechecked = inspectWorktreesDirOwnership(options);
       if (rechecked.status === "owned_by_self") {
         return {
@@ -312,13 +343,15 @@ export function ensureWorktreesDirOwnership(options: {
     return {
       ok: false,
       code: "WORKTREES_DIR_OWNED_BY_OTHER_NODE",
-      message: `Failed to verify or claim worktrees root '${inspected.realWorktreesDir}': ${error instanceof Error ? error.message : String(error)}`,
+      message: `Failed to verify or claim worktrees root '${resolvedRoot}': ${error instanceof Error ? error.message : String(error)}`,
     };
   } finally {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Temp file already cleaned up or never created.
+    if (tmpPath !== undefined) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Temp file already cleaned up or never created.
+      }
     }
   }
 }
@@ -482,8 +515,8 @@ async function createPreservedSessionRef(
 }
 
 function tryRemoveEmptyParentDir(dirPath: string, stopAt: string): void {
-  const resolvedParent = path.resolve(dirPath);
-  const resolvedStop = path.resolve(stopAt);
+  const resolvedParent = canonicalizePath(dirPath);
+  const resolvedStop = canonicalizePath(stopAt);
   if (
     resolvedParent === resolvedStop ||
     !resolvedParent.startsWith(`${resolvedStop}${path.sep}`)
@@ -758,6 +791,7 @@ export async function prepareWorkspace(options: {
     };
   }
 
+  let worktreesBase = path.resolve(options.worktreesDir);
   if (options.ownership !== undefined) {
     const owned = ensureWorktreesDirOwnership({
       worktreesDir: options.worktreesDir,
@@ -770,13 +804,14 @@ export async function prepareWorkspace(options: {
         message: owned.message,
       };
     }
+    worktreesBase = owned.realWorktreesDir;
   }
 
   const repoRelativeCwd = await resolveRepoRelativeCwd(resolvedRequestedCwd);
   const repoSlug = sanitizeRepoSlug(path.basename(repoRoot));
   const repoHash8 = sha256Hex(repoRoot).slice(0, 8);
   const worktreePath = path.join(
-    path.resolve(options.worktreesDir),
+    worktreesBase,
     `${repoSlug}-${repoHash8}`,
     options.sessionId,
   );
@@ -1126,6 +1161,7 @@ export async function reclaimOrphanWorktrees(options: {
   const retainedWorktrees: RetainedWorktreeEntry[] = [];
   const preservedGitRefs: string[] = [];
 
+  let worktreesRoot = options.worktreesDir;
   if (options.ownership !== undefined) {
     const owned = ensureWorktreesDirOwnership({
       worktreesDir: options.worktreesDir,
@@ -1139,9 +1175,10 @@ export async function reclaimOrphanWorktrees(options: {
         preservedGitRefs,
       };
     }
+    worktreesRoot = owned.realWorktreesDir;
   }
 
-  if (!existsSync(options.worktreesDir)) {
+  if (!existsSync(worktreesRoot)) {
     return {
       removedPaths,
       retainedPaths,
@@ -1154,13 +1191,13 @@ export async function reclaimOrphanWorktrees(options: {
     options.withWorktreePathLock ??
     (async <T>(_path: string, fn: () => Promise<T>) => await fn());
 
-  for (const repoGroupEntry of readdirSync(options.worktreesDir, {
+  for (const repoGroupEntry of readdirSync(worktreesRoot, {
     withFileTypes: true,
   })) {
     if (!repoGroupEntry.isDirectory()) {
       continue;
     }
-    const repoGroupDir = path.join(options.worktreesDir, repoGroupEntry.name);
+    const repoGroupDir = path.join(worktreesRoot, repoGroupEntry.name);
     for (const sessionEntry of readdirSync(repoGroupDir, {
       withFileTypes: true,
     })) {
@@ -1215,7 +1252,7 @@ export async function reclaimOrphanWorktrees(options: {
           repoRoot: liveGit.repoRoot,
           headCommit: liveGit.headCommit,
           dirty: liveGit.dirty,
-          worktreesDir: options.worktreesDir,
+          worktreesDir: worktreesRoot,
         });
         if (reclaimed.removed) {
           removedPaths.push(candidatePath);
