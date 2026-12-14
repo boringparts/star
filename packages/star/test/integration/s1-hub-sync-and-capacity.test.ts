@@ -2169,9 +2169,16 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                 "Hub A marked rejected on 403",
               );
 
-              // Turn 1 remains confirmed while Turn 2 and Session report pending/rejected.
+              // Turn 1 remains completed locally and readable on Hub A, while its session-wide
+              // archiveSync reports pending/rejected while Turn 2 is blocked by 403.
               const turn1Status = parseStructuredData<{
-                readonly archiveSync?: { readonly state: string };
+                readonly turn: { readonly status: string };
+                readonly archiveSync?: {
+                  readonly scope: string;
+                  readonly state: string;
+                  readonly authState?: string;
+                  readonly pendingCount: number;
+                };
               }>(
                 (
                   await runSourceCliCommand({
@@ -2181,7 +2188,11 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
                   })
                 ).stdout,
               ).data;
-              assert.equal(turn1Status.archiveSync?.state, "confirmed");
+              assert.equal(turn1Status.turn.status, "completed");
+              assert.equal(turn1Status.archiveSync?.scope, "session");
+              assert.equal(turn1Status.archiveSync?.state, "pending");
+              assert.equal(turn1Status.archiveSync?.authState, "rejected");
+              assert.ok((turn1Status.archiveSync?.pendingCount ?? 0) > 0);
 
               const turn2Status = parseStructuredData<{
                 readonly archiveSync?: {

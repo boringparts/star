@@ -2798,26 +2798,18 @@ export class DaemonCoordinator {
       workspaceScope: "session",
       turn: status.turn,
       toolCallsCount: status.toolCallsCount,
-      archiveSync: this.#resolveSessionArchiveSyncStatus(
-        status.session,
-        status.turn.turnId,
-      ),
+      archiveSync: this.#resolveSessionArchiveSyncStatus(status.session),
     };
   }
 
   #resolveSessionArchiveSyncStatus(
     session: AgentSession,
-    turnId?: string,
   ): SessionArchiveSyncStatus {
     if (session.archiveMode !== "hub" || session.archiveHubUrl === undefined) {
-      return this.#storage.getSessionArchiveSyncStatus(
-        session.sessionId,
-        turnId !== undefined ? { turnId } : {},
-      );
+      return this.#storage.getSessionArchiveSyncStatus(session.sessionId);
     }
     const auth = this.resolveHubAuth(session.archiveHubUrl);
     return this.#storage.getSessionArchiveSyncStatus(session.sessionId, {
-      ...(turnId !== undefined ? { turnId } : {}),
       authAvailable: auth.token !== null,
     });
   }
@@ -2858,10 +2850,7 @@ export class DaemonCoordinator {
       turn: detail.turn,
       toolCalls: [...detail.toolCalls],
       transcriptEntries: [...detail.transcriptEntries],
-      archiveSync: this.#resolveSessionArchiveSyncStatus(
-        detail.session,
-        detail.turn.turnId,
-      ),
+      archiveSync: this.#resolveSessionArchiveSyncStatus(detail.session),
     };
   }
 

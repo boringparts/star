@@ -2848,4 +2848,118 @@ void describe("Outbox storage and OutboxSyncer", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("reports session-wide archiveSync on getTurnStatusLive and getTurnDetailLive when earlier turns are acked but later turns or close remain pending", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-turn-scope-sync-"));
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://127.0.0.1:19999";
+    const hubB = "http://127.0.0.1:20000";
+    try {
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-turn-scope",
+      });
+      const invoked = storage.acceptInvoke({
+        sessionId: "ses_turn_scope",
+        requestHash: "req_turn_scope_1",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "turn 1 prompt",
+        archiveMode: "hub",
+        archiveHubUrl: hubA,
+      });
+      assert.equal(invoked.kind, "accepted");
+      if (invoked.kind !== "accepted") return;
+      const turn1Id = invoked.turn.turnId;
+
+      storage.settleTurn({
+        turnId: turn1Id,
+        status: "completed",
+        resultText: "turn 1 result",
+        observedTarget: { nativeSessionId: "nat_scope_1" },
+        nativeContextRecoverable: true,
+      });
+
+      const batch1 = storage.readPendingOutboxBatch({ targetHubUrl: hubA });
+      assert.ok(batch1 !== undefined);
+      storage.applyHubBatchAck({
+        targetHubUrl: hubA,
+        sentRows: batch1.sentRows,
+        ack: {
+          acked: batch1.sentRows.map((r) => ({
+            factKind: r.factKind,
+            factId: r.factId,
+            factHash: r.factHash,
+          })),
+          unconfirmed: [],
+          conflicts: [],
+        },
+        syncedAt: "2026-12-14T03:00:00.000Z",
+      });
+
+      // Queue Turn 2 and closeSession while offline so Turn 1 is already acked on Hub A,
+      // but the session itself still has pending outbox facts.
+      const send2 = storage.acceptSend({
+        sessionId: "ses_turn_scope",
+        requestHash: "req_turn_scope_2",
+        prompt: "turn 2 prompt",
+      });
+      assert.equal(send2.kind, "accepted");
+      if (send2.kind !== "accepted") return;
+      storage.settleTurn({
+        turnId: send2.turn.turnId,
+        status: "completed",
+        resultText: "turn 2 result",
+        observedTarget: { nativeSessionId: "nat_scope_1" },
+        nativeContextRecoverable: true,
+      });
+      storage.closeSession("ses_turn_scope");
+
+      const coord = new DaemonCoordinator({
+        storage,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_TOKEN: "tok-b",
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        const sessionStatus =
+          await coord.getSessionStatusLive("ses_turn_scope");
+        const turn1Status = await coord.getTurnStatusLive(turn1Id);
+        const turn1Detail = coord.getTurnDetail(turn1Id);
+        const turn1DetailLive = await coord.getTurnDetailLive(turn1Id);
+
+        assert.ok(sessionStatus?.archiveSync !== undefined);
+        assert.equal(sessionStatus.archiveSync.scope, "session");
+        assert.equal(sessionStatus.archiveSync.state, "pending");
+        assert.ok(sessionStatus.archiveSync.pendingCount > 0);
+
+        assert.deepStrictEqual(
+          turn1Status?.archiveSync,
+          sessionStatus.archiveSync,
+        );
+        assert.deepStrictEqual(
+          turn1Detail?.archiveSync,
+          sessionStatus.archiveSync,
+        );
+        assert.deepStrictEqual(
+          turn1DetailLive?.archiveSync,
+          sessionStatus.archiveSync,
+        );
+        assert.equal(turn1Status?.archiveSync?.authState, "missing_token");
+      } finally {
+        await coord.shutdown();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
