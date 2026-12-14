@@ -727,6 +727,7 @@ export class AcpAdapter implements HarnessAdapter {
       worker: HarnessWorkerHandle,
       dispatchInfo?: HarnessTurnDispatchInfo,
     ) => void,
+    onPromptSubmitted?: (worker: HarnessWorkerHandle) => void,
   ): Promise<HarnessTurnOutcome> {
     const command = resolveExecutableOnPath(
       this.#commandName,
@@ -1408,7 +1409,7 @@ export class AcpAdapter implements HarnessAdapter {
               },
             },
           );
-          onTurnDispatched?.(workerHandle, { confirmDispatch: false });
+          onPromptSubmitted?.(workerHandle);
           if (activeTurnState.interruptRequested) {
             activeTurnState.sendCancel();
           }

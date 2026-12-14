@@ -168,7 +168,6 @@ export type HarnessTurnRecoveryRequest = {
 
 export type HarnessTurnDispatchInfo = {
   readonly nativeTurnId?: string | undefined;
-  readonly confirmDispatch?: boolean | undefined;
 };
 
 export type HarnessAdapter = {
@@ -188,6 +187,7 @@ export type HarnessAdapter = {
       worker: HarnessWorkerHandle,
       dispatchInfo?: HarnessTurnDispatchInfo,
     ) => void,
+    onPromptSubmitted?: (worker: HarnessWorkerHandle) => void,
   ): Promise<HarnessTurnOutcome>;
   recoverTurnOutcome?(
     request: HarnessTurnRecoveryRequest,

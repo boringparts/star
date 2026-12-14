@@ -2802,19 +2802,22 @@ export class DaemonCoordinator {
           }
         },
         (_worker, dispatchInfo) => {
-          if (dispatchInfo?.confirmDispatch !== false) {
-            turnRuntime.dispatchConfirmed = true;
-            try {
-              this.#storage.markTurnDispatchConfirmed(
-                turn.turnId,
-                dispatchInfo?.nativeTurnId,
-              );
-            } catch (error) {
-              if (!isDiskFullError(error)) {
-                throw error;
-              }
+          turnRuntime.dispatchConfirmed = true;
+          try {
+            this.#storage.markTurnDispatchConfirmed(
+              turn.turnId,
+              dispatchInfo?.nativeTurnId,
+            );
+          } catch (error) {
+            if (!isDiskFullError(error)) {
+              throw error;
             }
           }
+          if (this.#pendingInterruptTurnIds.has(turn.turnId)) {
+            void adapter.interruptTurn(turn.turnId);
+          }
+        },
+        () => {
           if (this.#pendingInterruptTurnIds.has(turn.turnId)) {
             void adapter.interruptTurn(turn.turnId);
           }
