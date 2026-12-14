@@ -162,11 +162,19 @@ export const waitRequestSchema = z.object({
 });
 export type WaitRequest = z.output<typeof waitRequestSchema>;
 
+export const turnUnknownReasonSchema = z.enum([
+  "daemon_restarted",
+  "dispatch_ack_timeout",
+  "adapter_stream_disconnected",
+]);
+export type TurnUnknownReason = z.output<typeof turnUnknownReasonSchema>;
+
 export const waitResponseSchema = z.object({
   satisfied: z.boolean(),
   mode: z.enum(["all", "any"]),
   turns: z.array(turnSchema),
   unknownTurnIds: z.array(turnIdSchema),
+  unknownReasons: z.record(turnIdSchema, z.string()).optional(),
   pendingTurnIds: z.array(turnIdSchema),
 });
 export type WaitResponse = z.output<typeof waitResponseSchema>;
@@ -254,6 +262,8 @@ export const sessionStatusResponseSchema = z.object({
   session: agentSessionSchema,
   workspaceScope: z.literal("session"),
   latestTurn: turnSchema.optional(),
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCallsCount: z.number().int().nonnegative(),
   transcriptGapsCount: z.number().int().nonnegative(),
   archiveSync: sessionArchiveSyncStatusSchema.optional(),
@@ -267,6 +277,8 @@ export const turnStatusResponseSchema = z.object({
   session: agentSessionSchema,
   workspaceScope: z.literal("session"),
   turn: turnSchema,
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCallsCount: z.number().int().nonnegative(),
   archiveSync: sessionArchiveSyncStatusSchema.optional(),
 });
@@ -276,6 +288,8 @@ export const sessionDetailResponseSchema = z.object({
   session: agentSessionSchema,
   turns: z.array(turnSchema),
   latestTurn: turnSchema.optional(),
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCalls: z.array(toolCallSchema),
   transcriptEntries: z.array(transcriptEntryIndexSchema),
   transcriptGapsCount: z.number().int().nonnegative(),
@@ -287,6 +301,8 @@ export type SessionDetailResponse = z.output<
 export const turnDetailResponseSchema = z.object({
   session: agentSessionSchema,
   turn: turnSchema,
+  unknownReason: turnUnknownReasonSchema.optional(),
+  unknownDetail: z.string().min(1).optional(),
   toolCalls: z.array(toolCallSchema),
   transcriptEntries: z.array(transcriptEntryIndexSchema),
 });

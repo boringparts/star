@@ -1208,6 +1208,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
             readonly satisfied: boolean;
             readonly mode?: string | undefined;
             readonly unknownTurnIds: readonly string[];
+            readonly unknownReasons?:
+              | Readonly<Record<string, string>>
+              | undefined;
             readonly pendingTurnIds: readonly string[];
             readonly turns: readonly Turn[];
           }) => {
@@ -1218,6 +1221,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
               lines.push(
                 `UnverifiedTargets: ${payload.unknownTurnIds.join(", ")}`,
               );
+              for (const turnId of payload.unknownTurnIds) {
+                const detail = payload.unknownReasons?.[turnId];
+                if (detail !== undefined) {
+                  lines.push(
+                    `  ${turnId}: ${toSingleSafeLine(detail, detail)}`,
+                  );
+                }
+              }
             }
             for (const turn of payload.turns) {
               lines.push(`${turn.turnId} (${turn.sessionId}): ${turn.status}`);
@@ -1368,6 +1379,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       lines.push(
                         `Latest Turn ${payload.latestTurn.turnId}: ${payload.latestTurn.status}`,
                       );
+                      if (
+                        payload.latestTurn.status === "unknown" &&
+                        (payload.unknownDetail ?? payload.unknownReason) !==
+                          undefined
+                      ) {
+                        const detail =
+                          payload.unknownDetail ?? payload.unknownReason!;
+                        lines.push(
+                          `Unknown Reason: ${toSingleSafeLine(detail, detail)}`,
+                        );
+                      }
                       if (payload.latestTurn.error !== undefined) {
                         lines.push(
                           `TurnError: code=${payload.latestTurn.error.code} message=${toSingleSafeLine(payload.latestTurn.error.message, "Turn failed.")}`,
@@ -1407,6 +1429,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     ) {
                       lines.push(
                         "ArchiveScopeNote: sessionSync reflects session-wide outbox state; nodeLastContactAt is node-level Hub contact, not per-turn archive proof.",
+                      );
+                    }
+                    if (
+                      payload.turn.status === "unknown" &&
+                      (payload.unknownDetail ?? payload.unknownReason) !==
+                        undefined
+                    ) {
+                      const detail =
+                        payload.unknownDetail ?? payload.unknownReason!;
+                      lines.push(
+                        `Unknown Reason: ${toSingleSafeLine(detail, detail)}`,
                       );
                     }
                     if (payload.turn.error !== undefined) {

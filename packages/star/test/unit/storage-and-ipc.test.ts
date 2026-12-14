@@ -3,11 +3,37 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
+
+function killGroupBestEffort(pid: number | undefined): void {
+  if (pid === undefined || pid <= 0) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
+async function waitPidGone(pid: number): Promise<void> {
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
 
 void describe("IPC endpoint and SQLite storage", () => {
   void it("produces short Unix socket paths even for deeply nested state dirs", () => {
@@ -362,6 +388,794 @@ void describe("IPC endpoint and SQLite storage", () => {
         }
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("migrates legacy v1 turns, tracks daemon ownership and start ticks, reconciles existing unknown turns, prevents PID reuse, and keeps re-verification idempotent", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-storage-v1-"));
+    const liveProcessesToCleanup: number[] = [];
+
+    try {
+      const dbPath = path.join(dir, "legacy-v1.sqlite");
+      const now = new Date().toISOString();
+      const deadRun = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      assert.ok(deadRun.pid !== undefined && deadRun.pid > 0);
+
+      const legacyLive = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 10000)"],
+        { detached: true, stdio: "ignore" },
+      );
+      assert.ok(legacyLive.pid !== undefined && legacyLive.pid > 0);
+      liveProcessesToCleanup.push(legacyLive.pid);
+
+      // Build an exact v1 SQLite database without turn ownership and recovery columns.
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec(`
+        CREATE TABLE node_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        CREATE TABLE sessions (
+          session_id TEXT PRIMARY KEY,
+          node_id TEXT NOT NULL,
+          lifecycle TEXT NOT NULL,
+          harness TEXT NOT NULL,
+          model TEXT NOT NULL,
+          effort TEXT,
+          effort_selection TEXT NOT NULL,
+          observed_harness_version TEXT,
+          observed_provider TEXT,
+          observed_model TEXT,
+          observed_effort TEXT,
+          observed_native_session_id TEXT,
+          workspace_mode TEXT NOT NULL,
+          requested_cwd TEXT NOT NULL,
+          effective_cwd TEXT NOT NULL,
+          repo_root TEXT,
+          repo_relative_cwd TEXT,
+          worktree_path TEXT,
+          base_commit TEXT,
+          head_commit TEXT,
+          dirty_json TEXT,
+          keep_worktree INTEGER NOT NULL,
+          worktree_retained INTEGER NOT NULL,
+          preserved_git_ref TEXT,
+          archive_mode TEXT NOT NULL,
+          archive_hub_url TEXT,
+          native_context_recoverable INTEGER NOT NULL,
+          turn_seq_counter INTEGER NOT NULL DEFAULT 0,
+          transcript_seq_counter INTEGER NOT NULL DEFAULT 0,
+          milestone_seq_counter INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          closed_at TEXT
+        ) STRICT;
+        CREATE TABLE turns (
+          turn_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id),
+          turn_seq INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          requested_harness TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          requested_effort TEXT,
+          effort_selection TEXT NOT NULL,
+          observed_harness_version TEXT,
+          observed_provider TEXT,
+          observed_model TEXT,
+          observed_effort TEXT,
+          observed_native_session_id TEXT,
+          target_divergence_json TEXT,
+          prompt_blob_hash TEXT,
+          result_blob_hash TEXT,
+          error_json TEXT,
+          has_transcript_gap INTEGER NOT NULL DEFAULT 0,
+          worker_pid INTEGER,
+          worker_pgid INTEGER,
+          started_at TEXT NOT NULL,
+          ended_at TEXT,
+          UNIQUE(session_id, turn_seq)
+        ) STRICT;
+        CREATE TABLE transcript_entries (
+          entry_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id),
+          sequence INTEGER NOT NULL,
+          turn_id TEXT,
+          observed_at TEXT NOT NULL,
+          source TEXT NOT NULL,
+          harness TEXT,
+          harness_version TEXT,
+          kind TEXT NOT NULL,
+          native_type TEXT,
+          native_item_id TEXT,
+          tool_call_id TEXT,
+          parent_tool_call_id TEXT,
+          role TEXT NOT NULL,
+          blob_hash TEXT,
+          replaces_entry_ids_json TEXT,
+          byte_length INTEGER NOT NULL,
+          completeness TEXT NOT NULL,
+          omitted_bytes INTEGER,
+          summary TEXT,
+          attachment_id TEXT,
+          native_payload_json TEXT,
+          extra_json TEXT,
+          outbox_locked INTEGER NOT NULL DEFAULT 0,
+          hub_confirmed INTEGER NOT NULL DEFAULT 0,
+          UNIQUE(session_id, sequence)
+        ) STRICT;
+        CREATE TABLE milestones (
+          milestone_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id),
+          sequence INTEGER NOT NULL,
+          turn_id TEXT,
+          kind TEXT NOT NULL,
+          observed_at TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          byte_length INTEGER,
+          duration_ms INTEGER,
+          completeness TEXT,
+          turn_status TEXT,
+          tool_call_id TEXT,
+          tool_name TEXT,
+          error_code TEXT,
+          UNIQUE(session_id, sequence)
+        ) STRICT;
+      `);
+      rawDb
+        .prepare(
+          "INSERT INTO node_meta (key, value) VALUES ('node_id', 'v1-node')",
+        )
+        .run();
+
+      const insertLegacySession = (sid: string, recoverable = 0) => {
+        rawDb
+          .prepare(
+            `INSERT INTO sessions (
+              session_id, node_id, lifecycle, harness, model, effort_selection,
+              workspace_mode, requested_cwd, effective_cwd, keep_worktree,
+              worktree_retained, archive_mode, native_context_recoverable,
+              turn_seq_counter, transcript_seq_counter, milestone_seq_counter,
+              created_at, updated_at
+            ) VALUES (?, 'v1-node', 'open', 'mcode', 'acme/m1', 'harness_default', 'inherit', ?, ?, 0, 0, 'local_only', ?, 1, 1, 1, ?, ?)`,
+          )
+          .run(sid, dir, dir, recoverable, now, now);
+      };
+
+      // 1) Legacy unknown turn whose worker PID+PGID exited -> must converge to lost on startup!
+      insertLegacySession("ses_v1_unk_dead", 0);
+      rawDb
+        .prepare(
+          `INSERT INTO turns (
+            turn_id, session_id, turn_seq, status, requested_harness, requested_model,
+            effort_selection, has_transcript_gap, worker_pid, worker_pgid, started_at
+          ) VALUES ('trn_v1_unk_dead', 'ses_v1_unk_dead', 1, 'unknown', 'mcode', 'acme/m1', 'harness_default', 1, ?, ?, ?)`,
+        )
+        .run(deadRun.pid, deadRun.pid, now);
+      rawDb
+        .prepare(
+          `INSERT INTO transcript_entries (
+            entry_id, session_id, sequence, turn_id, observed_at, source, kind, role, byte_length, completeness, summary
+          ) VALUES ('ent_v1_gap', 'ses_v1_unk_dead', 1, 'trn_v1_unk_dead', ?, 'star', 'gap', 'gap', 0, 'missing_gap', 'prior gap')`,
+        )
+        .run(now);
+      rawDb
+        .prepare(
+          `INSERT INTO milestones (
+            milestone_id, session_id, sequence, turn_id, kind, observed_at, summary, turn_status
+          ) VALUES ('mil_v1_unk', 'ses_v1_unk_dead', 1, 'trn_v1_unk_dead', 'turn.status_changed', ?, 'prior unknown', 'unknown')`,
+        )
+        .run(now);
+
+      // 2) Legacy unknown turn with live PID but NO start ticks (unverified legacy PID) -> stays unknown with reason, zero duplicate gaps/milestones!
+      insertLegacySession("ses_v1_unk_unverified", 0);
+      rawDb
+        .prepare(
+          `INSERT INTO turns (
+            turn_id, session_id, turn_seq, status, requested_harness, requested_model,
+            effort_selection, has_transcript_gap, worker_pid, worker_pgid, started_at
+          ) VALUES ('trn_v1_unk_unverified', 'ses_v1_unk_unverified', 1, 'unknown', 'mcode', 'acme/m1', 'harness_default', 1, ?, ?, ?)`,
+        )
+        .run(legacyLive.pid, legacyLive.pid, now);
+      rawDb
+        .prepare(
+          `INSERT INTO transcript_entries (
+            entry_id, session_id, sequence, turn_id, observed_at, source, kind, role, byte_length, completeness, summary
+          ) VALUES ('ent_v1_unv_gap', 'ses_v1_unk_unverified', 1, 'trn_v1_unk_unverified', ?, 'star', 'gap', 'gap', 0, 'missing_gap', 'prior gap')`,
+        )
+        .run(now);
+      rawDb
+        .prepare(
+          `INSERT INTO milestones (
+            milestone_id, session_id, sequence, turn_id, kind, observed_at, summary, turn_status
+          ) VALUES ('mil_v1_unv', 'ses_v1_unk_unverified', 1, 'trn_v1_unk_unverified', 'turn.status_changed', ?, 'prior unknown', 'unknown')`,
+        )
+        .run(now);
+
+      // 3) Legacy running turn with missing worker_pgid on POSIX (worker_pid exited, pgid NULL) -> stays unknown because group cannot be confirmed stopped.
+      insertLegacySession("ses_v1_no_pgid", 0);
+      rawDb
+        .prepare(
+          `INSERT INTO turns (
+            turn_id, session_id, turn_seq, status, requested_harness, requested_model,
+            effort_selection, has_transcript_gap, worker_pid, worker_pgid, started_at
+          ) VALUES ('trn_v1_no_pgid', 'ses_v1_no_pgid', 1, 'running', 'mcode', 'acme/m1', 'harness_default', 0, ?, NULL, ?)`,
+        )
+        .run(deadRun.pid, now);
+      rawDb.close();
+
+      // Open StarStorage -> idempotent migration + reconcileInflightTurnsOnStartup covers running, stopping, AND unknown!
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "v1-node",
+        daemonInstanceId: "dmn_migrated_1",
+        minFreeDiskBytes: 0,
+      });
+
+      const reconciled = storage.reconcileInflightTurnsOnStartup();
+      const reconciledMap = new Map(reconciled.map((t) => [t.turnId, t]));
+      assert.equal(reconciledMap.get("trn_v1_unk_dead")?.status, "lost");
+      assert.equal(reconciledMap.get("trn_v1_no_pgid")?.status, "unknown");
+      // Existing unknown -> unknown must NOT emit duplicate changes, gaps, or milestones.
+      assert.equal(reconciledMap.has("trn_v1_unk_unverified"), false);
+      assert.equal(storage.getTurn("trn_v1_unk_unverified")?.status, "unknown");
+
+      const deadOwnership = storage.getTurnOwnership("trn_v1_unk_dead");
+      assert.equal(deadOwnership?.ownerDaemonInstanceId, undefined);
+      assert.equal(deadOwnership?.dispatchState, "confirmed");
+      assert.equal(
+        storage
+          .getSessionTranscript("ses_v1_unk_dead")
+          .items.filter((i) => i.kind === "gap").length,
+        1,
+      );
+
+      const unvOwnership = storage.getTurnOwnership("trn_v1_unk_unverified");
+      assert.equal(unvOwnership?.ownerDaemonInstanceId, undefined);
+      assert.equal(unvOwnership?.unknownReason, "daemon_restarted");
+      assert.match(
+        unvOwnership?.unknownDetail ?? "",
+        /start time|legacy|verified/iu,
+      );
+      assert.equal(
+        storage
+          .getSessionTranscript("ses_v1_unk_unverified")
+          .items.filter((i) => i.kind === "gap").length,
+        1,
+      );
+      assert.equal(
+        storage.getMilestones("ses_v1_unk_unverified", {}).length,
+        1,
+      );
+
+      // Re-running reverifyTurn repeatedly on unchanged unknown or terminal lost is strictly idempotent.
+      const reverifyUnv = storage.reverifyTurn("trn_v1_unk_unverified");
+      assert.equal(reverifyUnv?.changed, false);
+      assert.equal(reverifyUnv?.turn.status, "unknown");
+      assert.equal(
+        storage
+          .getSessionTranscript("ses_v1_unk_unverified")
+          .items.filter((i) => i.kind === "gap").length,
+        1,
+      );
+      assert.equal(
+        storage.getMilestones("ses_v1_unk_unverified", {}).length,
+        1,
+      );
+
+      const reverifyDead = storage.reverifyTurn("trn_v1_unk_dead");
+      assert.equal(reverifyDead?.changed, false);
+      assert.equal(reverifyDead?.turn.status, "lost");
+
+      // New turns record daemonInstanceId, dispatchState, nativeTurnId, and workerStartTicks;
+      // PID reuse (startTicks mismatch) must converge to lost instead of thinking the worker is alive!
+      const reusedProc = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 10000)"],
+        { detached: true, stdio: "ignore" },
+      );
+      assert.ok(reusedProc.pid !== undefined && reusedProc.pid > 0);
+      liveProcessesToCleanup.push(reusedProc.pid);
+
+      const reuseSession = storage.acceptInvoke({
+        requestHash: "hash-reuse",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "reuse-check",
+        archiveMode: "local_only",
+      });
+      assert.equal(reuseSession.kind, "accepted");
+      if (reuseSession.kind !== "accepted") return;
+
+      const initialOwnership = storage.getTurnOwnership(
+        reuseSession.turn.turnId,
+      );
+      assert.equal(initialOwnership?.ownerDaemonInstanceId, "dmn_migrated_1");
+      assert.equal(initialOwnership?.dispatchState, "dispatching");
+
+      storage.markTurnDispatchConfirmed(
+        reuseSession.turn.turnId,
+        "codex_turn_1",
+      );
+      storage.attachTurnWorkerProcess(
+        reuseSession.turn.turnId,
+        reusedProc.pid,
+        reusedProc.pid,
+        { startTicks: 1 },
+      );
+
+      const confirmedOwnership = storage.getTurnOwnership(
+        reuseSession.turn.turnId,
+      );
+      assert.equal(confirmedOwnership?.dispatchState, "confirmed");
+      assert.equal(confirmedOwnership?.nativeTurnId, "codex_turn_1");
+      assert.equal(confirmedOwnership?.workerStartTicks, 1);
+
+      storage.close();
+      const storage2 = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "v1-node",
+        daemonInstanceId: "dmn_migrated_2",
+        minFreeDiskBytes: 0,
+      });
+      const afterReuseStartup = storage2.reconcileInflightTurnsOnStartup();
+      const reuseTurnAfter = afterReuseStartup.find(
+        (t) => t.turnId === reuseSession.turn.turnId,
+      );
+      assert.equal(reuseTurnAfter?.status, "lost");
+      assert.equal(
+        storage2.getTurnOwnership(reuseSession.turn.turnId)
+          ?.ownerDaemonInstanceId,
+        "dmn_migrated_1",
+      );
+
+      // Now test real worker surviving startup -> unknown, then exiting -> reverifyTurn converges unknown -> lost!
+      const workerChild = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 10000)"],
+        { detached: true, stdio: "ignore" },
+      );
+      assert.ok(workerChild.pid !== undefined && workerChild.pid > 0);
+      liveProcessesToCleanup.push(workerChild.pid);
+
+      const twoStep = storage2.acceptInvoke({
+        requestHash: "hash-twostep",
+        requestedTarget: { harness: "mcode", model: "acme/m1" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "two-step",
+        archiveMode: "local_only",
+      });
+      assert.equal(twoStep.kind, "accepted");
+      if (twoStep.kind !== "accepted") return;
+
+      storage2.attachTurnWorkerProcess(
+        twoStep.turn.turnId,
+        workerChild.pid,
+        workerChild.pid,
+      );
+      const attachedOwnership = storage2.getTurnOwnership(twoStep.turn.turnId);
+      assert.ok(
+        attachedOwnership?.workerStartTicks !== undefined &&
+          attachedOwnership.workerStartTicks > 0,
+      );
+      assert.ok(attachedOwnership.workerStartedAt !== undefined);
+
+      // Daemon 2 crashes -> Daemon 3 starts up while worker is alive -> unknown
+      storage2.close();
+      const storage3 = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "v1-node",
+        daemonInstanceId: "dmn_migrated_3",
+        minFreeDiskBytes: 0,
+      });
+      const step1 = storage3.reconcileInflightTurnsOnStartup();
+      assert.equal(
+        step1.find((t) => t.turnId === twoStep.turn.turnId)?.status,
+        "unknown",
+      );
+      assert.match(
+        storage3.getTurnOwnership(twoStep.turn.turnId)?.unknownDetail ?? "",
+        /still running/iu,
+      );
+
+      // Missing worker_pid on unknown turn keeps unknown with explicit explanation.
+      const nullPidSes = storage3.acceptInvoke({
+        requestHash: "hash-null-pid",
+        requestedTarget: { harness: "mcode", model: "acme/m1" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "null-pid",
+        archiveMode: "local_only",
+      });
+      assert.equal(nullPidSes.kind, "accepted");
+      if (nullPidSes.kind !== "accepted") return;
+      storage3.reconcileInflightTurnsOnStartup();
+      assert.equal(storage3.getTurn(nullPidSes.turn.turnId)?.status, "unknown");
+      assert.match(
+        storage3.getTurnOwnership(nullPidSes.turn.turnId)?.unknownDetail ?? "",
+        /not recorded|Worker process ID/iu,
+      );
+      assert.equal(
+        storage3.reverifyTurn(nullPidSes.turn.turnId)?.changed,
+        false,
+      );
+
+      // Worker leader exited, but child tool in same process group (-pgid) survives -> stays unknown until child exits!
+      const groupLeader = spawn(
+        process.execPath,
+        [
+          "-e",
+          `const { spawn } = require("node:child_process");
+           const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });
+           process.stdout.write(String(c.pid) + "\\n");
+           process.exit(0);`,
+        ],
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      assert.ok(groupLeader.pid !== undefined && groupLeader.pid > 0);
+      liveProcessesToCleanup.push(groupLeader.pid);
+      let grandchildPid = 0;
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        groupLeader.stdout.setEncoding("utf8");
+        groupLeader.stdout.on("data", (chunk: string) => {
+          out += chunk;
+          const parsed = Number.parseInt(out.trim(), 10);
+          if (Number.isInteger(parsed) && parsed > 0) {
+            grandchildPid = parsed;
+            resolve();
+          }
+        });
+        groupLeader.once("error", reject);
+      });
+      await waitPidGone(groupLeader.pid);
+
+      const groupSes = storage3.acceptInvoke({
+        requestHash: "hash-group-alive",
+        requestedTarget: { harness: "mcode", model: "acme/m1" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "group-alive",
+        archiveMode: "local_only",
+      });
+      assert.equal(groupSes.kind, "accepted");
+      if (groupSes.kind !== "accepted") return;
+      storage3.attachTurnWorkerProcess(
+        groupSes.turn.turnId,
+        groupLeader.pid,
+        groupLeader.pid,
+        { startTicks: 1 },
+      );
+      storage3.reconcileInflightTurnsOnStartup();
+      assert.equal(storage3.getTurn(groupSes.turn.turnId)?.status, "unknown");
+      assert.match(
+        storage3.getTurnOwnership(groupSes.turn.turnId)?.unknownDetail ?? "",
+        /process group/iu,
+      );
+      assert.equal(storage3.reverifyTurn(groupSes.turn.turnId)?.changed, false);
+
+      // Now grandchild tool exits -> reverifyTurn converges unknown -> lost!
+      killGroupBestEffort(groupLeader.pid);
+      await waitPidGone(grandchildPid);
+      const groupSettled = storage3.reverifyTurn(groupSes.turn.turnId);
+      assert.equal(groupSettled?.changed, true);
+      assert.equal(groupSettled?.turn.status, "lost");
+
+      // Repeated reverify while worker alive -> no change, no duplicate gap/milestone
+      const stillAlive = storage3.reverifyTurn(twoStep.turn.turnId);
+      assert.equal(stillAlive?.changed, false);
+      assert.equal(stillAlive?.turn.status, "unknown");
+      assert.equal(
+        storage3
+          .getSessionTranscript(twoStep.session.sessionId)
+          .items.filter((i) => i.kind === "gap").length,
+        1,
+      );
+
+      // Worker exits on its own -> reverifyTurn converges unknown -> lost!
+      killGroupBestEffort(workerChild.pid);
+      await waitPidGone(workerChild.pid);
+      const converged = storage3.reverifyTurn(twoStep.turn.turnId);
+      assert.equal(converged?.changed, true);
+      assert.equal(converged?.turn.status, "lost");
+      assert.equal(
+        storage3
+          .getSessionTranscript(twoStep.session.sessionId)
+          .items.filter((i) => i.kind === "gap").length,
+        1,
+      );
+      // Terminal state stays lost forever
+      const afterConverged = storage3.reverifyTurn(twoStep.turn.turnId);
+      assert.equal(afterConverged?.changed, false);
+      assert.equal(afterConverged?.turn.status, "lost");
+
+      // Live worker process or live process group must block even an explicit recoveredOutcome from settling early.
+      const guardWorker = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 10000)"],
+        { detached: true, stdio: "ignore" },
+      );
+      assert.ok(guardWorker.pid !== undefined && guardWorker.pid > 0);
+      liveProcessesToCleanup.push(guardWorker.pid);
+
+      const guardSes = storage3.acceptInvoke({
+        requestHash: "hash-live-guard",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "live-guard",
+        archiveMode: "local_only",
+      });
+      assert.equal(guardSes.kind, "accepted");
+      if (guardSes.kind !== "accepted") return;
+
+      storage3.attachTurnWorkerProcess(
+        guardSes.turn.turnId,
+        guardWorker.pid,
+        guardWorker.pid,
+      );
+      const prematureOutcome = {
+        status: "completed" as const,
+        resultText: "Premature recovered result",
+        nativeContextRecoverable: true,
+        hasTranscriptGap: true,
+      };
+      const startupBlocked = storage3.reconcileStartupTurn(
+        guardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(startupBlocked?.changed, true);
+      assert.equal(startupBlocked?.turn.status, "unknown");
+      assert.match(
+        storage3.getTurnOwnership(guardSes.turn.turnId)?.unknownDetail ?? "",
+        /still running/iu,
+      );
+
+      const runtimeBlocked = storage3.reverifyTurn(
+        guardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(runtimeBlocked?.changed, false);
+      assert.equal(runtimeBlocked?.turn.status, "unknown");
+
+      // Also verify live process group (`worker_group_alive`) blocks recoveredOutcome even after leader PID exits.
+      const guardGroupLeader = spawn(
+        process.execPath,
+        [
+          "-e",
+          `const { spawn } = require("node:child_process");
+           const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });
+           process.stdout.write(String(c.pid) + "\\n");
+           process.exit(0);`,
+        ],
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      assert.ok(guardGroupLeader.pid !== undefined && guardGroupLeader.pid > 0);
+      liveProcessesToCleanup.push(guardGroupLeader.pid);
+      let guardGrandchildPid = 0;
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        guardGroupLeader.stdout.setEncoding("utf8");
+        guardGroupLeader.stdout.on("data", (chunk: string) => {
+          out += chunk;
+          const parsed = Number.parseInt(out.trim(), 10);
+          if (Number.isInteger(parsed) && parsed > 0) {
+            guardGrandchildPid = parsed;
+            resolve();
+          }
+        });
+        guardGroupLeader.once("error", reject);
+      });
+      await waitPidGone(guardGroupLeader.pid);
+
+      const groupGuardSes = storage3.acceptInvoke({
+        requestHash: "hash-group-guard",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "group-guard",
+        archiveMode: "local_only",
+      });
+      assert.equal(groupGuardSes.kind, "accepted");
+      if (groupGuardSes.kind !== "accepted") return;
+      storage3.attachTurnWorkerProcess(
+        groupGuardSes.turn.turnId,
+        guardGroupLeader.pid,
+        guardGroupLeader.pid,
+        { startTicks: 1 },
+      );
+
+      const groupBlocked = storage3.reconcileStartupTurn(
+        groupGuardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(groupBlocked?.changed, true);
+      assert.equal(groupBlocked?.turn.status, "unknown");
+      assert.match(
+        storage3.getTurnOwnership(groupGuardSes.turn.turnId)?.unknownDetail ??
+          "",
+        /process group/iu,
+      );
+
+      // Once grandchild exits, reverifyTurn accepts recoveredOutcome.
+      killGroupBestEffort(guardGroupLeader.pid);
+      await waitPidGone(guardGrandchildPid);
+      const groupSettledRecovered = storage3.reverifyTurn(
+        groupGuardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(groupSettledRecovered?.changed, true);
+      assert.equal(groupSettledRecovered?.turn.status, "completed");
+
+      // Once main worker exits, reverifyTurn accepts recoveredOutcome too.
+      killGroupBestEffort(guardWorker.pid);
+      await waitPidGone(guardWorker.pid);
+      const workerSettledRecovered = storage3.reverifyTurn(
+        guardSes.turn.turnId,
+        prematureOutcome,
+      );
+      assert.equal(workerSettledRecovered?.changed, true);
+      assert.equal(workerSettledRecovered?.turn.status, "completed");
+
+      // Direct startup settlement from running -> completed with hasTranscriptGap: true must emit a symmetric gap entry,
+      // and a prior commentary assistant_message (role: "final") must NOT suppress recording a distinct final answer.
+      const gapAndMsgSes = storage3.acceptInvoke({
+        requestHash: "hash-gap-and-msg",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "commentary-then-recover",
+        archiveMode: "local_only",
+      });
+      assert.equal(gapAndMsgSes.kind, "accepted");
+      if (gapAndMsgSes.kind !== "accepted") return;
+
+      storage3.attachTurnWorkerProcess(
+        gapAndMsgSes.turn.turnId,
+        deadRun.pid,
+        deadRun.pid,
+      );
+      storage3.appendTranscriptEntry({
+        sessionId: gapAndMsgSes.session.sessionId,
+        turnId: gapAndMsgSes.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: "Checking repo state before crash...",
+        completeness: "complete",
+      });
+
+      const directRecovered = storage3.reconcileStartupTurn(
+        gapAndMsgSes.turn.turnId,
+        {
+          status: "completed",
+          resultText: "Recovered final answer after commentary",
+          nativeContextRecoverable: true,
+          hasTranscriptGap: true,
+        },
+      );
+      assert.equal(directRecovered?.changed, true);
+      assert.equal(directRecovered?.turn.status, "completed");
+      assert.equal(directRecovered?.turn.hasTranscriptGap, true);
+
+      const gapAndMsgDetail = storage3.getSessionDetail(
+        gapAndMsgSes.session.sessionId,
+      );
+      assert.equal(gapAndMsgDetail?.transcriptGapsCount, 1);
+      assert.equal(
+        gapAndMsgDetail?.transcriptEntries.filter((e) => e.kind === "gap")
+          .length,
+        1,
+      );
+      const assistantTexts = (gapAndMsgDetail?.transcriptEntries ?? [])
+        .filter((e) => e.kind === "assistant_message")
+        .map((e) => storage3.getTranscriptRecord(e.entryId)?.contentText);
+      assert.deepStrictEqual(assistantTexts, [
+        "Checking repo state before crash...",
+        "Recovered final answer after commentary",
+      ]);
+
+      // Conversely, when the exact same final answer blob was already recorded, recovery must NOT duplicate it.
+      const dedupeSes = storage3.acceptInvoke({
+        requestHash: "hash-dedupe-same-final",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "dedupe-same-final",
+        archiveMode: "local_only",
+      });
+      assert.equal(dedupeSes.kind, "accepted");
+      if (dedupeSes.kind !== "accepted") return;
+
+      storage3.attachTurnWorkerProcess(
+        dedupeSes.turn.turnId,
+        deadRun.pid,
+        deadRun.pid,
+      );
+      storage3.appendTranscriptEntry({
+        sessionId: dedupeSes.session.sessionId,
+        turnId: dedupeSes.turn.turnId,
+        source: "harness",
+        harness: "codex",
+        kind: "assistant_message",
+        role: "final",
+        contentText: "Exact final answer already streamed",
+        completeness: "complete",
+      });
+      storage3.reconcileStartupTurn(dedupeSes.turn.turnId, {
+        status: "completed",
+        resultText: "Exact final answer already streamed",
+        nativeContextRecoverable: true,
+        hasTranscriptGap: true,
+      });
+      const dedupeDetail = storage3.getSessionDetail(
+        dedupeSes.session.sessionId,
+      );
+      assert.equal(dedupeDetail?.transcriptGapsCount, 1);
+      assert.equal(
+        dedupeDetail?.transcriptEntries.filter(
+          (e) => e.kind === "assistant_message",
+        ).length,
+        1,
+      );
+
+      storage3.close();
+    } finally {
+      for (const pid of liveProcessesToCleanup) {
+        killGroupBestEffort(pid);
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });

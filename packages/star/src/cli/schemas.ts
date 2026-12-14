@@ -141,6 +141,7 @@ export const waitOutputSchema = z.object({
   mode: z.enum(["all", "any"]),
   turns: z.array(turnSchema),
   unknownTurnIds: z.array(turnIdSchema),
+  unknownReasons: z.record(turnIdSchema, z.string()).optional(),
   pendingTurnIds: z.array(turnIdSchema),
 });
 

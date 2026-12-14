@@ -39,6 +39,7 @@ import type {
   Turn,
   TurnDetailResponse,
   TurnStatusResponse,
+  TurnUnknownReason,
   WaitRequest,
   WaitResponse,
   Workspace,
@@ -69,10 +70,14 @@ import {
   findManagedWorktreeRoot,
   resolveStarPaths,
 } from "../shared/paths.ts";
+import { readLinuxProcessStartTicks } from "../storage/process-liveness.ts";
 import {
+  inspectWorkerProcessExecution,
   isDiskFullError,
-  isWorkerProcessOrGroupAlive,
+  isLiveManagedWorkerAssessment,
+  type SettleTurnInput,
   StarStorage,
+  type TurnOwnershipInfo,
 } from "../storage/sqlite.ts";
 import {
   OutboxSyncer,
@@ -144,10 +149,12 @@ export type ListSessionsOutcome =
       };
     };
 
-async function terminateProcessGroupWithConfirmation(
-  pid: number | undefined,
-  pgid: number | undefined,
-): Promise<boolean> {
+async function terminateProcessGroupWithConfirmation(options: {
+  readonly pid: number | undefined;
+  readonly pgid: number | undefined;
+  readonly startTicks?: number | undefined;
+}): Promise<boolean> {
+  const { pid, pgid, startTicks } = options;
   if (pid === undefined || pid <= 0 || pid === process.pid) {
     return false;
   }
@@ -158,6 +165,23 @@ async function terminateProcessGroupWithConfirmation(
     return false;
   }
 
+  const initialAssessment = inspectWorkerProcessExecution({
+    pid,
+    pgid,
+    startTicks,
+  });
+  if (initialAssessment.state === "stopped") {
+    return true;
+  }
+  if (
+    initialAssessment.reason !== "worker_process_alive" &&
+    initialAssessment.reason !== "worker_group_alive"
+  ) {
+    // Refuse to signal an unverified legacy PID, reused PID without live group, or EPERM process.
+    return false;
+  }
+
+  const signalMainPid = initialAssessment.reason === "worker_process_alive";
   const sendSignal = (sig: NodeJS.Signals) => {
     if (process.platform !== "win32" && pgid !== undefined && pgid > 0) {
       try {
@@ -166,33 +190,61 @@ async function terminateProcessGroupWithConfirmation(
         // Group may already be gone.
       }
     }
-    try {
-      process.kill(pid, sig);
-    } catch {
-      // Process may already be gone.
+    if (signalMainPid) {
+      try {
+        process.kill(pid, sig);
+      } catch {
+        // Process may already be gone.
+      }
     }
   };
+
+  const isConfirmedStopped = () =>
+    inspectWorkerProcessExecution({ pid, pgid, startTicks }).state ===
+    "stopped";
 
   const waitUntilExited = async (timeoutMs: number): Promise<boolean> => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (!isWorkerProcessOrGroupAlive(pid, pgid)) {
+      if (isConfirmedStopped()) {
         return true;
       }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    return !isWorkerProcessOrGroupAlive(pid, pgid);
+    return isConfirmedStopped();
   };
 
-  if (!isWorkerProcessOrGroupAlive(pid, pgid)) {
-    return true;
-  }
   sendSignal("SIGTERM");
   if (await waitUntilExited(600)) {
     return true;
   }
   sendSignal("SIGKILL");
   return waitUntilExited(800);
+}
+
+function buildWaitBody(
+  state: WaitResponse & { readonly hasPendingRunning: boolean },
+): WaitResponse {
+  return {
+    satisfied: state.satisfied,
+    mode: state.mode,
+    turns: state.turns,
+    unknownTurnIds: state.unknownTurnIds,
+    ...(state.unknownReasons !== undefined
+      ? { unknownReasons: state.unknownReasons }
+      : {}),
+    pendingTurnIds: state.pendingTurnIds,
+  };
+}
+
+function shouldReturnWaitImmediately(
+  state: WaitResponse & { readonly hasPendingRunning: boolean },
+): boolean {
+  return (
+    state.satisfied ||
+    !state.hasPendingRunning ||
+    (!state.satisfied && state.unknownTurnIds.length > 0)
+  );
 }
 
 type MilestoneListener = (event: MilestoneEvent) => void;
@@ -317,6 +369,8 @@ export class DaemonCoordinator {
   readonly #sessionLocks = new Map<string, Promise<void>>();
   readonly #worktreePathLocks = new Map<string, Promise<void>>();
   readonly #inFlightWorktreeRefs = new Map<string, number>();
+  readonly #reverifyLocksByTurnId = new Map<string, Promise<void>>();
+  readonly #daemonInstanceId: string;
   readonly #closingSessionIds = new Set<string>();
   readonly #creatingSessionIds = new Set<string>();
   readonly #syncer: OutboxSyncer;
@@ -341,9 +395,12 @@ export class DaemonCoordinator {
     readonly storage: StarStorage;
     readonly daemonEnv: Readonly<Record<string, string | undefined>>;
     readonly dbInitMs: number;
+    readonly daemonInstanceId?: string | undefined;
     readonly enableBackgroundTelemetry?: boolean | undefined;
   }) {
     this.#storage = options.storage;
+    this.#daemonInstanceId =
+      options.daemonInstanceId ?? options.storage.daemonInstanceId;
     this.#daemonEnv = options.daemonEnv;
     this.#worktreesDir = resolveStarPaths(
       options.daemonEnv,
@@ -947,26 +1004,38 @@ export class DaemonCoordinator {
     };
   }
 
-  async #withSessionLock<T>(
-    sessionId: string,
+  async #withKeyedLock<T>(
+    locks: Map<string, Promise<void>>,
+    key: string,
     fn: () => Promise<T>,
   ): Promise<T> {
-    const previous = this.#sessionLocks.get(sessionId) ?? Promise.resolve();
+    const previous = locks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((resolve) => {
       release = resolve;
     });
     const chained = previous.then(() => current);
-    this.#sessionLocks.set(sessionId, chained);
+    locks.set(key, chained);
     await previous;
     try {
       return await fn();
     } finally {
       release();
-      if (this.#sessionLocks.get(sessionId) === chained) {
-        this.#sessionLocks.delete(sessionId);
+      if (locks.get(key) === chained) {
+        locks.delete(key);
       }
     }
+  }
+
+  async #withSessionLock<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return this.#withKeyedLock(this.#sessionLocks, sessionId, fn);
+  }
+
+  get daemonInstanceId(): string {
+    return this.#daemonInstanceId;
   }
 
   async #withWorktreePathLock<T>(
@@ -1277,6 +1346,165 @@ export class DaemonCoordinator {
           : {}),
       };
     });
+  }
+
+  async #recoverTurnOutcomeSafely(
+    ownership: TurnOwnershipInfo,
+  ): Promise<Omit<SettleTurnInput, "turnId"> | undefined> {
+    if (this.#shuttingDown) {
+      return undefined;
+    }
+    const adapter = this.#adapters.get(ownership.requestedHarness);
+    if (adapter?.recoverTurnOutcome === undefined) {
+      return undefined;
+    }
+    const session = this.#storage.getSession(ownership.sessionId);
+    const nativeSessionId =
+      ownership.nativeSessionId ?? session?.observedTarget?.nativeSessionId;
+    if (nativeSessionId === undefined) {
+      return undefined;
+    }
+    try {
+      const recovered = await adapter.recoverTurnOutcome({
+        sessionId: ownership.sessionId,
+        turnId: ownership.turnId,
+        turnSeq: ownership.turnSeq,
+        nativeSessionId,
+        ...(ownership.nativeTurnId !== undefined
+          ? { nativeTurnId: ownership.nativeTurnId }
+          : {}),
+        ...(ownership.promptText !== undefined
+          ? { promptText: ownership.promptText }
+          : {}),
+        cwd: session?.workspace.effectiveCwd ?? ".",
+      });
+      if (recovered === undefined) {
+        return undefined;
+      }
+      return {
+        status: recovered.status,
+        ...(recovered.observedTarget !== undefined
+          ? { observedTarget: recovered.observedTarget }
+          : {}),
+        ...(recovered.resultText !== undefined
+          ? { resultText: recovered.resultText }
+          : {}),
+        ...(recovered.error !== undefined ? { error: recovered.error } : {}),
+        nativeContextRecoverable: recovered.nativeContextRecoverable,
+        ...(recovered.hasTranscriptGap === true
+          ? { hasTranscriptGap: true }
+          : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #reconcileSingleTurn(
+    ownership: TurnOwnershipInfo,
+    mode: "startup" | "runtime",
+  ): Promise<Turn | undefined> {
+    if (this.#shuttingDown) {
+      return undefined;
+    }
+    return this.#withKeyedLock(
+      this.#reverifyLocksByTurnId,
+      ownership.turnId,
+      async () => {
+        if (
+          this.#shuttingDown ||
+          this.#inflightTurnPromiseByTurnId.has(ownership.turnId)
+        ) {
+          return undefined;
+        }
+        const latest = this.#storage.getTurnOwnership(ownership.turnId);
+        if (latest === undefined || isTerminalTurnStatus(latest.status)) {
+          return undefined;
+        }
+        if (mode === "runtime" && latest.status !== "unknown") {
+          return undefined;
+        }
+        const assessment = inspectWorkerProcessExecution({
+          pid: latest.workerPid,
+          pgid: latest.workerPgid,
+          startTicks: latest.workerStartTicks,
+          startedAt: latest.workerStartedAt,
+        });
+        const recoveredOutcome = isLiveManagedWorkerAssessment(assessment)
+          ? undefined
+          : await this.#recoverTurnOutcomeSafely(latest);
+        const result =
+          mode === "startup"
+            ? this.#storage.reconcileStartupTurn(
+                latest.turnId,
+                recoveredOutcome,
+              )
+            : this.#storage.reverifyTurn(latest.turnId, recoveredOutcome);
+        if (result === undefined || !result.changed) {
+          return undefined;
+        }
+        if (result.milestone !== undefined) {
+          this.#emitMilestone(result.milestone);
+        }
+        this.#notifyTurnWaiters(latest.turnId);
+        return result.turn;
+      },
+    );
+  }
+
+  /**
+   * Reconciles legacy `running`, `stopping`, and pre-existing `unknown` turns
+   * at daemon startup by checking worker process/group liveness first and
+   * attempting harness recovery only when no live managed process is observed.
+   */
+  async reconcileTurnsOnStartup(): Promise<readonly Turn[]> {
+    const pending = this.#storage.listTurnsPendingStartupReconciliation();
+    const updated: Turn[] = [];
+    for (const ownership of pending) {
+      const reconciled = await this.#reconcileSingleTurn(ownership, "startup");
+      if (reconciled !== undefined) {
+        updated.push(reconciled);
+      }
+    }
+    return updated;
+  }
+
+  /**
+   * Re-verifies targeted `unknown` turns (or all `unknown` turns when omitted)
+   * without sending stop signals, closing sessions, or re-dispatching work.
+   */
+  async reverifyUnknownTurns(
+    turnIds?: readonly string[],
+  ): Promise<readonly Turn[]> {
+    const candidates: TurnOwnershipInfo[] = [];
+    if (turnIds === undefined) {
+      for (const ownership of this.#storage.listUnknownTurnOwnerships()) {
+        if (!this.#inflightTurnPromiseByTurnId.has(ownership.turnId)) {
+          candidates.push(ownership);
+        }
+      }
+    } else {
+      const seen = new Set<string>();
+      for (const turnId of turnIds) {
+        if (seen.has(turnId) || this.#inflightTurnPromiseByTurnId.has(turnId)) {
+          continue;
+        }
+        seen.add(turnId);
+        const ownership = this.#storage.getTurnOwnership(turnId);
+        if (ownership !== undefined && ownership.status === "unknown") {
+          candidates.push(ownership);
+        }
+      }
+    }
+
+    const updated: Turn[] = [];
+    for (const ownership of candidates) {
+      const reconciled = await this.#reconcileSingleTurn(ownership, "runtime");
+      if (reconciled !== undefined) {
+        updated.push(reconciled);
+      }
+    }
+    return updated;
   }
 
   async #validateTargetForDirectory(options: {
@@ -1679,7 +1907,7 @@ export class DaemonCoordinator {
         }
       }
 
-      const existing = this.#storage.getSession(sessionId);
+      let existing = this.#storage.getSession(sessionId);
       if (existing === undefined) {
         return {
           ok: false,
@@ -1706,15 +1934,43 @@ export class DaemonCoordinator {
         };
       }
 
-      const activeTurn = this.#storage.getActiveTurnForSession(sessionId);
+      let activeTurn = this.#storage.getActiveTurnForSession(sessionId);
+      if (activeTurn?.status === "unknown") {
+        await this.reverifyUnknownTurns([activeTurn.turnId]);
+        activeTurn = this.#storage.getActiveTurnForSession(sessionId);
+        const refreshed = this.#storage.getSession(sessionId);
+        if (refreshed !== undefined) {
+          existing = refreshed;
+        }
+        if (existing.lifecycle !== "open") {
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              body: {
+                code: "SESSION_CLOSED",
+                message: `Session '${sessionId}' is already '${existing.lifecycle}'.`,
+                existingSessionId: sessionId,
+              },
+            },
+          };
+        }
+      }
       if (activeTurn !== undefined) {
+        const ownership =
+          activeTurn.status === "unknown"
+            ? this.#storage.getTurnOwnership(activeTurn.turnId)
+            : undefined;
         return {
           ok: false,
           error: {
             status: 409,
             body: {
               code: "ACTIVE_TURN_RUNNING",
-              message: `Session '${sessionId}' already has active turn '${activeTurn.turnId}' (${activeTurn.status}).`,
+              message:
+                ownership?.unknownDetail !== undefined
+                  ? `Session '${sessionId}' has active turn '${activeTurn.turnId}' (${activeTurn.status}): ${ownership.unknownDetail}`
+                  : `Session '${sessionId}' already has active turn '${activeTurn.turnId}' (${activeTurn.status}).`,
               existingSessionId: sessionId,
               existingTurnId: activeTurn.turnId,
             },
@@ -2195,6 +2451,7 @@ export class DaemonCoordinator {
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
+      dispatchConfirmed: boolean;
     } = {
       observedTarget: undefined,
       confirmedDivergence: undefined,
@@ -2202,6 +2459,7 @@ export class DaemonCoordinator {
       workerHarnessVersion: undefined,
       latestQuotaSnapshotId: undefined,
       hasTranscriptGap: false,
+      dispatchConfirmed: false,
     };
 
     const promise = adapter
@@ -2263,7 +2521,18 @@ export class DaemonCoordinator {
             }
           }
         },
-        () => {
+        (_worker, dispatchInfo) => {
+          turnRuntime.dispatchConfirmed = true;
+          try {
+            this.#storage.markTurnDispatchConfirmed(
+              turn.turnId,
+              dispatchInfo?.nativeTurnId,
+            );
+          } catch (error) {
+            if (!isDiskFullError(error)) {
+              throw error;
+            }
+          }
           if (this.#pendingInterruptTurnIds.has(turn.turnId)) {
             void adapter.interruptTurn(turn.turnId);
           }
@@ -2380,6 +2649,7 @@ export class DaemonCoordinator {
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
+      dispatchConfirmed: boolean;
     },
   ): void {
     if (event.kind === "trace") {
@@ -2393,6 +2663,17 @@ export class DaemonCoordinator {
         turnRuntime.latestQuotaSnapshotId = saved.snapshotId;
       }
       return;
+    }
+
+    if (!turnRuntime.dispatchConfirmed) {
+      turnRuntime.dispatchConfirmed = true;
+      try {
+        this.#storage.markTurnDispatchConfirmed(turn.turnId);
+      } catch (error) {
+        if (!isDiskFullError(error)) {
+          throw error;
+        }
+      }
     }
 
     if (event.kind === "observed_target") {
@@ -2914,7 +3195,7 @@ export class DaemonCoordinator {
         ? await resolveMainRepoRoot(resolvedCwd)
         : undefined;
 
-    const page = this.#storage.listSessionsPage({
+    const listQuery = {
       ...(repoRoot !== undefined ? { repoRoot } : {}),
       ...(resolvedCwd !== undefined ? { requestedCwd: resolvedCwd } : {}),
       allRepos,
@@ -2923,7 +3204,8 @@ export class DaemonCoordinator {
       ...(query.harness !== undefined ? { harness: query.harness } : {}),
       ...(query.limit !== undefined ? { limit: query.limit } : {}),
       ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
-    });
+    };
+    let page = this.#storage.listSessionsPage(listQuery);
     if (!page.ok) {
       return {
         ok: false,
@@ -2932,6 +3214,28 @@ export class DaemonCoordinator {
           body: { code: page.code, message: page.message },
         },
       };
+    }
+
+    const unknownTurnIds: string[] = [];
+    for (const session of page.items) {
+      if (session.latestTurnStatus !== "unknown") {
+        continue;
+      }
+      const unknownTurn = this.#storage.getUnknownTurnOwnershipForSession(
+        session.sessionId,
+      );
+      if (unknownTurn !== undefined) {
+        unknownTurnIds.push(unknownTurn.turnId);
+      }
+    }
+    if (unknownTurnIds.length > 0) {
+      const updated = await this.reverifyUnknownTurns(unknownTurnIds);
+      if (updated.length > 0) {
+        const refreshed = this.#storage.listSessionsPage(listQuery);
+        if (refreshed.ok) {
+          page = refreshed;
+        }
+      }
     }
 
     return {
@@ -2948,9 +3252,18 @@ export class DaemonCoordinator {
   async getSessionStatusLive(
     sessionId: string,
   ): Promise<SessionStatusResponse | undefined> {
-    const existing = this.#storage.getSession(sessionId);
+    let existing = this.#storage.getSession(sessionId);
     if (existing === undefined) {
       return undefined;
+    }
+    const unknownTurn =
+      this.#storage.getUnknownTurnOwnershipForSession(sessionId);
+    if (unknownTurn !== undefined) {
+      await this.reverifyUnknownTurns([unknownTurn.turnId]);
+      existing = this.#storage.getSession(sessionId);
+      if (existing === undefined) {
+        return undefined;
+      }
     }
     if (this.#shouldRefreshWorkspaceLive(existing)) {
       await this.#refreshWorkspaceLive(existing);
@@ -2966,6 +3279,7 @@ export class DaemonCoordinator {
       ...(status.latestTurn !== undefined
         ? { latestTurn: status.latestTurn }
         : {}),
+      ...this.#buildUnknownMetadata(status.latestTurn),
       toolCallsCount: status.toolCallsCount,
       transcriptGapsCount: status.transcriptGapsCount,
       archiveSync: this.#storage.getSessionArchiveSyncStatus(sessionId),
@@ -2975,9 +3289,16 @@ export class DaemonCoordinator {
   async getTurnStatusLive(
     turnId: string,
   ): Promise<TurnStatusResponse | undefined> {
-    const existingTurn = this.#storage.getTurn(turnId);
+    let existingTurn = this.#storage.getTurn(turnId);
     if (existingTurn === undefined) {
       return undefined;
+    }
+    if (existingTurn.status === "unknown") {
+      await this.reverifyUnknownTurns([turnId]);
+      existingTurn = this.#storage.getTurn(turnId);
+      if (existingTurn === undefined) {
+        return undefined;
+      }
     }
     const existingSession = this.#storage.getSession(existingTurn.sessionId);
     if (existingSession === undefined) {
@@ -2995,10 +3316,32 @@ export class DaemonCoordinator {
       session: status.session,
       workspaceScope: "session",
       turn: status.turn,
+      ...this.#buildUnknownMetadata(status.turn),
       toolCallsCount: status.toolCallsCount,
       archiveSync: this.#storage.getSessionArchiveSyncStatus(
         status.session.sessionId,
       ),
+    };
+  }
+
+  #buildUnknownMetadata(turn: Turn | undefined): {
+    readonly unknownReason?: TurnUnknownReason;
+    readonly unknownDetail?: string;
+  } {
+    if (turn === undefined || turn.status !== "unknown") {
+      return {};
+    }
+    const ownership = this.#storage.getTurnOwnership(turn.turnId);
+    if (ownership === undefined) {
+      return {};
+    }
+    return {
+      ...(ownership.unknownReason !== undefined
+        ? { unknownReason: ownership.unknownReason }
+        : {}),
+      ...(ownership.unknownDetail !== undefined
+        ? { unknownDetail: ownership.unknownDetail }
+        : {}),
     };
   }
 
@@ -3019,6 +3362,7 @@ export class DaemonCoordinator {
       ...(detail.latestTurn !== undefined
         ? { latestTurn: detail.latestTurn }
         : {}),
+      ...this.#buildUnknownMetadata(detail.latestTurn),
       toolCalls: [...detail.toolCalls],
       transcriptEntries: [...detail.transcriptEntries],
       transcriptGapsCount: detail.transcriptGapsCount,
@@ -3040,6 +3384,7 @@ export class DaemonCoordinator {
     return {
       session: detail.session,
       turn: detail.turn,
+      ...this.#buildUnknownMetadata(detail.turn),
       toolCalls: [...detail.toolCalls],
       transcriptEntries: [...detail.transcriptEntries],
       archiveSync: this.#storage.getSessionArchiveSyncStatus(
@@ -3122,9 +3467,18 @@ export class DaemonCoordinator {
       })
     | undefined
   > {
-    const existing = this.#storage.getSessionDetail(sessionId);
+    let existing = this.#storage.getSessionDetail(sessionId);
     if (existing === undefined) {
       return undefined;
+    }
+    const unknownTurn =
+      this.#storage.getUnknownTurnOwnershipForSession(sessionId);
+    if (unknownTurn !== undefined) {
+      await this.reverifyUnknownTurns([unknownTurn.turnId]);
+      existing = this.#storage.getSessionDetail(sessionId);
+      if (existing === undefined) {
+        return undefined;
+      }
     }
     if (this.#shouldRefreshWorkspaceLive(existing.session)) {
       await this.#refreshWorkspaceLive(existing.session);
@@ -3140,9 +3494,16 @@ export class DaemonCoordinator {
       })
     | undefined
   > {
-    const existing = this.#storage.getTurnDetail(turnId);
+    let existing = this.#storage.getTurnDetail(turnId);
     if (existing === undefined) {
       return undefined;
+    }
+    if (existing.turn.status === "unknown") {
+      await this.reverifyUnknownTurns([turnId]);
+      existing = this.#storage.getTurnDetail(turnId);
+      if (existing === undefined) {
+        return undefined;
+      }
     }
     if (this.#shouldRefreshWorkspaceLive(existing.session)) {
       await this.#refreshWorkspaceLive(existing.session);
@@ -3198,6 +3559,14 @@ export class DaemonCoordinator {
       };
     }
 
+    const initialUnknownIds = this.#storage
+      .getTurnsForIds(resolvedTurnIds)
+      .filter((t) => t.status === "unknown")
+      .map((t) => t.turnId);
+    if (initialUnknownIds.length > 0) {
+      await this.reverifyUnknownTurns(initialUnknownIds);
+    }
+
     const evaluate = (): WaitResponse & {
       readonly hasPendingRunning: boolean;
     } => {
@@ -3208,6 +3577,14 @@ export class DaemonCoordinator {
       const unknownTurnIds = turns
         .filter((t) => t.status === "unknown")
         .map((t) => t.turnId);
+      const unknownReasons: Record<string, string> = {};
+      for (const turnId of unknownTurnIds) {
+        const ownership = this.#storage.getTurnOwnership(turnId);
+        const reasonText = ownership?.unknownDetail ?? ownership?.unknownReason;
+        if (reasonText !== undefined) {
+          unknownReasons[turnId] = reasonText;
+        }
+      }
       const pendingTurnIds = turns
         .filter((t) => t.status === "running" || t.status === "stopping")
         .map((t) => t.turnId);
@@ -3222,29 +3599,17 @@ export class DaemonCoordinator {
         mode: input.mode,
         turns: [...turns],
         unknownTurnIds,
+        ...(Object.keys(unknownReasons).length > 0 ? { unknownReasons } : {}),
         pendingTurnIds,
         hasPendingRunning: pendingTurnIds.length > 0,
       };
     };
 
-    const shouldReturnImmediately = (
-      state: WaitResponse & { readonly hasPendingRunning: boolean },
-    ): boolean =>
-      state.satisfied ||
-      !state.hasPendingRunning ||
-      (!state.satisfied && state.unknownTurnIds.length > 0);
-
     const initial = evaluate();
-    if (shouldReturnImmediately(initial)) {
+    if (shouldReturnWaitImmediately(initial)) {
       return {
         ok: true,
-        body: {
-          satisfied: initial.satisfied,
-          mode: initial.mode,
-          turns: initial.turns,
-          unknownTurnIds: initial.unknownTurnIds,
-          pendingTurnIds: initial.pendingTurnIds,
-        },
+        body: buildWaitBody(initial),
       };
     }
 
@@ -3266,7 +3631,7 @@ export class DaemonCoordinator {
 
       const check = () => {
         const state = evaluate();
-        if (shouldReturnImmediately(state)) {
+        if (shouldReturnWaitImmediately(state)) {
           finish();
         }
       };
@@ -3296,13 +3661,7 @@ export class DaemonCoordinator {
     const finalState = evaluate();
     return {
       ok: true,
-      body: {
-        satisfied: finalState.satisfied,
-        mode: finalState.mode,
-        turns: finalState.turns,
-        unknownTurnIds: finalState.unknownTurnIds,
-        pendingTurnIds: finalState.pendingTurnIds,
-      },
+      body: buildWaitBody(finalState),
     };
   }
 
@@ -3354,7 +3713,7 @@ export class DaemonCoordinator {
     | { readonly ok: true; readonly body: InterruptResponse }
     | { readonly ok: false; readonly error: CoordinatorHttpError }
   > {
-    const before = this.#storage.getTurn(turnId);
+    let before = this.#storage.getTurn(turnId);
     if (before === undefined) {
       return {
         ok: false,
@@ -3368,7 +3727,20 @@ export class DaemonCoordinator {
       };
     }
 
-    if (isTerminalTurnStatus(before.status) || before.status === "unknown") {
+    if (before.status === "unknown") {
+      await this.reverifyUnknownTurns([turnId]);
+      before = this.#storage.getTurn(turnId) ?? before;
+      return {
+        ok: true,
+        body: {
+          turnId: before.turnId,
+          sessionId: before.sessionId,
+          status: before.status,
+        },
+      };
+    }
+
+    if (isTerminalTurnStatus(before.status)) {
       return {
         ok: true,
         body: {
@@ -3504,16 +3876,27 @@ export class DaemonCoordinator {
           let settleUnknownTurn = false;
 
           if (existingSession.lifecycle === "open") {
-            const activeTurn = this.#storage.getActiveTurnForSession(sessionId);
+            let activeTurn = this.#storage.getActiveTurnForSession(sessionId);
+            if (activeTurn?.status === "unknown") {
+              await this.reverifyUnknownTurns([activeTurn.turnId]);
+              activeTurn = this.#storage.getActiveTurnForSession(sessionId);
+            }
             if (activeTurn !== undefined) {
               if (!force) {
+                const ownership =
+                  activeTurn.status === "unknown"
+                    ? this.#storage.getTurnOwnership(activeTurn.turnId)
+                    : undefined;
                 return {
                   ok: false,
                   error: {
                     status: 409,
                     body: {
                       code: "ACTIVE_TURN_RUNNING",
-                      message: `Session '${sessionId}' has active or unconfirmed turn '${activeTurn.turnId}' (${activeTurn.status}); wait for completion or pass --force.`,
+                      message:
+                        ownership?.unknownDetail !== undefined
+                          ? `Session '${sessionId}' has active or unconfirmed turn '${activeTurn.turnId}' (${activeTurn.status}): ${ownership.unknownDetail}; wait for completion or pass --force.`
+                          : `Session '${sessionId}' has active or unconfirmed turn '${activeTurn.turnId}' (${activeTurn.status}); wait for completion or pass --force.`,
                       existingSessionId: sessionId,
                       existingTurnId: activeTurn.turnId,
                     },
@@ -3522,13 +3905,14 @@ export class DaemonCoordinator {
               }
 
               if (activeTurn.status === "unknown") {
-                const proc = this.#storage.getTurnWorkerProcess(
+                const ownership = this.#storage.getTurnOwnership(
                   activeTurn.turnId,
                 );
-                const stopped = await terminateProcessGroupWithConfirmation(
-                  proc?.pid,
-                  proc?.pgid,
-                );
+                const stopped = await terminateProcessGroupWithConfirmation({
+                  pid: ownership?.workerPid,
+                  pgid: ownership?.workerPgid,
+                  startTicks: ownership?.workerStartTicks,
+                });
                 if (!stopped) {
                   return {
                     ok: false,
@@ -3536,7 +3920,10 @@ export class DaemonCoordinator {
                       status: 409,
                       body: {
                         code: "ACTIVE_TURN_UNCONFIRMED",
-                        message: `Cannot confirm stop of unknown turn '${activeTurn.turnId}' for session '${sessionId}'; refusing aborted state and retaining worktree.`,
+                        message:
+                          ownership?.unknownDetail !== undefined
+                            ? `Cannot confirm stop of unknown turn '${activeTurn.turnId}' for session '${sessionId}' (${ownership.unknownDetail}); refusing aborted state and retaining worktree.`
+                            : `Cannot confirm stop of unknown turn '${activeTurn.turnId}' for session '${sessionId}'; refusing aborted state and retaining worktree.`,
                         existingSessionId: sessionId,
                         existingTurnId: activeTurn.turnId,
                       },
@@ -3573,10 +3960,16 @@ export class DaemonCoordinator {
                   }
                   const pid = worker?.client.pid ?? proc?.pid;
                   const pgid = worker?.client.pgid ?? proc?.pgid;
-                  const stopped = await terminateProcessGroupWithConfirmation(
+                  const startTicks =
+                    proc?.startTicks ??
+                    (worker !== undefined && pid !== undefined
+                      ? readLinuxProcessStartTicks(pid)
+                      : undefined);
+                  const stopped = await terminateProcessGroupWithConfirmation({
                     pid,
                     pgid,
-                  );
+                    startTicks,
+                  });
                   const postKillInflight =
                     this.#inflightTurnPromiseByTurnId.get(activeTurn.turnId);
                   if (postKillInflight !== undefined) {
@@ -3635,18 +4028,20 @@ export class DaemonCoordinator {
             }
           }
 
-          await this.#releaseSessionResources(existingSession);
+          const latestSession =
+            this.#storage.getSession(sessionId) ?? existingSession;
+          await this.#releaseSessionResources(latestSession);
 
           const reclaim = await this.#reclaimWorktreeIfUnusedAndSafe({
             sessionId,
-            workspace: existingSession.workspace,
+            workspace: latestSession.workspace,
             forceKeepWorktree: keepWorktree,
             excludeSessionId: sessionId,
           });
 
           const targetLifecycle: "closed" | "aborted" =
-            existingSession.lifecycle !== "open"
-              ? existingSession.lifecycle
+            latestSession.lifecycle !== "open"
+              ? latestSession.lifecycle
               : terminatedActiveTurn
                 ? "aborted"
                 : "closed";
@@ -3817,7 +4212,7 @@ export class DaemonCoordinator {
     const retainedSessions = this.#storage.listSessionsWithRetainedWorktrees();
     for (const sessionSnapshot of retainedSessions) {
       await this.#withSessionLock(sessionSnapshot.sessionId, async () => {
-        const session = this.#storage.getSession(sessionSnapshot.sessionId);
+        let session = this.#storage.getSession(sessionSnapshot.sessionId);
         if (session === undefined) {
           return;
         }
@@ -3825,10 +4220,18 @@ export class DaemonCoordinator {
         if (wtPath === undefined) {
           return;
         }
+        let activeTurn = this.#storage.getActiveTurnForSession(
+          session.sessionId,
+        );
+        if (activeTurn?.status === "unknown") {
+          await this.reverifyUnknownTurns([activeTurn.turnId]);
+          session = this.#storage.getSession(session.sessionId) ?? session;
+          activeTurn = this.#storage.getActiveTurnForSession(session.sessionId);
+        }
         if (
           this.#closingSessionIds.has(session.sessionId) ||
           session.lifecycle === "open" ||
-          this.#storage.getActiveTurnForSession(session.sessionId) !== undefined
+          activeTurn !== undefined
         ) {
           recordRetained({
             path: wtPath,
