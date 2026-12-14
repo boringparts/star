@@ -9,6 +9,7 @@ import {
 } from "../../src/daemon/stop-safety.ts";
 import {
   listLinuxDescendantProcesses,
+  parseLinuxProcessStat,
   readCurrentProcessGroupId,
   readLinuxProcessStat,
 } from "../../src/shared/process.ts";
@@ -485,5 +486,37 @@ void describe("daemon stop safety three-state evaluation", () => {
     });
     assert.equal(decision.allowed, true);
     assert.deepStrictEqual(decision.ignoredLegacyUnknownTurnIds, ["turn_win"]);
+  });
+
+  void it("parses Linux /proc/<pid>/stat strings including spaces and nested parentheses in comm", () => {
+    const parsedNested = parseLinuxProcessStat(
+      "1234 (my (worker) 1) S 100 200 200 0 -1 4194304 10 0 0 0 1 0 0 0 20 0 1 0 987654 1000 50\n",
+    );
+    assert.deepStrictEqual(parsedNested, {
+      state: "S",
+      ppid: 100,
+      pgrp: 200,
+      startTicks: 987654,
+    });
+
+    const parsedEmptyComm = parseLinuxProcessStat(
+      "4321 () Z 1 4321 4321 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 42",
+    );
+    assert.deepStrictEqual(parsedEmptyComm, {
+      state: "Z",
+      ppid: 1,
+      pgrp: 4321,
+      startTicks: 42,
+    });
+
+    assert.equal(parseLinuxProcessStat(""), undefined);
+    assert.equal(parseLinuxProcessStat("1234 (unclosed S 1 2 3"), undefined);
+    assert.equal(
+      parseLinuxProcessStat(
+        "notpid (worker) S 1 2 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 10",
+      ),
+      undefined,
+    );
+    assert.equal(parseLinuxProcessStat("1234 (worker) S 1 2"), undefined);
   });
 });

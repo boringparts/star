@@ -326,7 +326,9 @@ export function createDaemonApp(
         const body = c.req.valid("json");
         const outcome = coordinator.applyPersistedConfig(body);
         if (!outcome.ok) {
-          return c.json(outcome.error.body, outcome.error.status);
+          return outcome.error.status === 503
+            ? c.json(outcome.error.body, 503)
+            : c.json(outcome.error.body, 409);
         }
         return c.json(outcome.body, 200);
       },
@@ -750,9 +752,18 @@ export function createDaemonApp(
         const body = c.req.valid("json");
         const outcome = await coordinator.closeSession(sessionId, body);
         if (!outcome.ok) {
-          return outcome.error.status === 404
-            ? c.json(outcome.error.body, 404)
-            : c.json(outcome.error.body, 409);
+          switch (outcome.error.status) {
+            case 404:
+              return c.json(outcome.error.body, 404);
+            case 409:
+              return c.json(outcome.error.body, 409);
+            case 422:
+              return c.json(outcome.error.body, 422);
+            case 503:
+              return c.json(outcome.error.body, 503);
+            case 507:
+              return c.json(outcome.error.body, 507);
+          }
         }
         return c.json(outcome.body, 200);
       },
@@ -761,7 +772,18 @@ export function createDaemonApp(
       const body = c.req.valid("json");
       const outcome = await coordinator.runGcOutcome(body);
       if (!outcome.ok) {
-        return c.json(outcome.error.body, 409);
+        switch (outcome.error.status) {
+          case 404:
+            return c.json(outcome.error.body, 404);
+          case 409:
+            return c.json(outcome.error.body, 409);
+          case 422:
+            return c.json(outcome.error.body, 422);
+          case 503:
+            return c.json(outcome.error.body, 503);
+          case 507:
+            return c.json(outcome.error.body, 507);
+        }
       }
       return c.json(outcome.body, 200);
     })

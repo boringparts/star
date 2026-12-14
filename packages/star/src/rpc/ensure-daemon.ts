@@ -816,6 +816,56 @@ async function fetchRichDaemonStatus(options: {
   }
 }
 
+function createCorruptNodeIdentityError(options: {
+  readonly anchorPath: string;
+  readonly error: string;
+  readonly stateDirRealpath: string;
+  readonly ipcEndpoint: string;
+  readonly message: string;
+  readonly recommendedAction: string;
+  readonly extraDetails?: Readonly<Record<string, unknown>>;
+}): DaemonRpcError {
+  return new DaemonRpcError({
+    category: "node_conflict",
+    code: "NODE_IDENTITY_CONFLICT",
+    message: options.message,
+    details: {
+      status: "node_conflict",
+      anchorPath: options.anchorPath,
+      stateDirRealpath: options.stateDirRealpath,
+      ipcEndpoint: options.ipcEndpoint,
+      recommendedAction: options.recommendedAction,
+      ...options.extraDetails,
+    },
+    retryable: false,
+  });
+}
+
+function createConflictingNodeNameError(options: {
+  readonly stateDirRealpath: string;
+  readonly ipcEndpoint: string;
+  readonly persistedNodeId: string;
+  readonly requestedNodeName: string;
+  readonly extraDetails?: Readonly<Record<string, unknown>>;
+}): DaemonRpcError {
+  const recommendedAction = `Unset STAR_NODE_NAME or set STAR_NODE_NAME='${options.persistedNodeId}' to match the initialized node identity.`;
+  return new DaemonRpcError({
+    category: "node_conflict",
+    code: "NODE_IDENTITY_CONFLICT",
+    message: `Node at '${options.stateDirRealpath}' is already initialized with nodeId '${options.persistedNodeId}'; refusing conflicting STAR_NODE_NAME '${options.requestedNodeName}'. ${recommendedAction}`,
+    details: {
+      status: "node_conflict",
+      persistedNodeId: options.persistedNodeId,
+      requestedNodeId: options.requestedNodeName,
+      stateDirRealpath: options.stateDirRealpath,
+      ipcEndpoint: options.ipcEndpoint,
+      recommendedAction,
+      ...options.extraDetails,
+    },
+    retryable: false,
+  });
+}
+
 function resolveStoppedNodeIdentityOrThrow(options: {
   readonly paths: StarPaths;
   readonly requestedNodeName: string | undefined;
@@ -826,17 +876,13 @@ function resolveStoppedNodeIdentityOrThrow(options: {
   const anchor = readNodeIdentityAnchor(options.paths.stateDirRealpath);
   if (anchor.kind === "corrupt") {
     const recommendedAction = `Inspect or repair '${anchor.anchorPath}' before continuing.`;
-    throw new DaemonRpcError({
-      category: "node_conflict",
-      code: "NODE_IDENTITY_CONFLICT",
+    throw createCorruptNodeIdentityError({
+      anchorPath: anchor.anchorPath,
+      error: anchor.error,
+      stateDirRealpath: options.paths.stateDirRealpath,
+      ipcEndpoint: options.paths.ipcEndpoint,
       message: `${anchor.error} ${recommendedAction}`,
-      details: {
-        status: "node_conflict",
-        stateDirRealpath: options.paths.stateDirRealpath,
-        ipcEndpoint: options.paths.ipcEndpoint,
-        recommendedAction,
-      },
-      retryable: false,
+      recommendedAction,
     });
   }
 
@@ -857,20 +903,11 @@ function resolveStoppedNodeIdentityOrThrow(options: {
     options.requestedNodeName !== undefined &&
     persistedNodeId !== options.requestedNodeName
   ) {
-    const recommendedAction = `Unset STAR_NODE_NAME or set STAR_NODE_NAME='${persistedNodeId}' to match the initialized node identity.`;
-    throw new DaemonRpcError({
-      category: "node_conflict",
-      code: "NODE_IDENTITY_CONFLICT",
-      message: `Node at '${options.paths.stateDirRealpath}' is already initialized with nodeId '${persistedNodeId}'; refusing conflicting STAR_NODE_NAME '${options.requestedNodeName}'. ${recommendedAction}`,
-      details: {
-        status: "node_conflict",
-        persistedNodeId,
-        requestedNodeId: options.requestedNodeName,
-        stateDirRealpath: options.paths.stateDirRealpath,
-        ipcEndpoint: options.paths.ipcEndpoint,
-        recommendedAction,
-      },
-      retryable: false,
+    throw createConflictingNodeNameError({
+      stateDirRealpath: options.paths.stateDirRealpath,
+      ipcEndpoint: options.paths.ipcEndpoint,
+      persistedNodeId,
+      requestedNodeName: options.requestedNodeName,
     });
   }
 
@@ -1760,7 +1797,7 @@ export async function applyRunningDaemonConfig(options: {
         code: code ?? "CONFIG_APPLY_FAILED",
         message,
         details: { status: res.status },
-        retryable: false,
+        retryable: statusCode === 503 && code === "DAEMON_SHUTTING_DOWN",
       });
     }
 
@@ -1789,6 +1826,7 @@ export async function applyRunningDaemonConfig(options: {
 export async function isDaemonShuttingDownAfterTransportError(options: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly homeDir?: string;
+  readonly expectedDaemonInstanceId?: string;
   readonly probeTimeoutMs?: number;
   readonly signal?: AbortSignal;
 }): Promise<boolean> {
@@ -1821,10 +1859,24 @@ export async function isDaemonShuttingDownAfterTransportError(options: {
       return true;
     }
 
+    if (
+      options.expectedDaemonInstanceId !== undefined &&
+      ((healthOutcome?.kind === "healthy" &&
+        healthOutcome.health.daemonInstanceId !==
+          options.expectedDaemonInstanceId) ||
+        (ownerProbe?.alive === true &&
+          ownerProbe.record !== undefined &&
+          ownerProbe.record.daemonInstanceId !==
+            options.expectedDaemonInstanceId))
+    ) {
+      return true;
+    }
+
     // Controlled shutdown unlinks daemon.owner.json before releasing the owner lock;
     // ungraceful SIGKILL leaves daemon.owner.json behind while the socket stops listening.
     if (
-      healthOutcome?.kind === "not_listening" &&
+      (healthOutcome?.kind === "not_listening" ||
+        healthOutcome?.kind === "connection_reset") &&
       ownerProbe?.alive === false &&
       !existsSync(paths.ownerRecordPath)
     ) {
@@ -2181,11 +2233,71 @@ export async function restartDaemonRpc(options: {
   });
 
   if (initialStatus.running) {
+    const nodeNameCheck = validateNodeNameEnv(options.env);
+    if (!nodeNameCheck.ok) {
+      const recommendedAction =
+        "Unset STAR_NODE_NAME or set it to 1-128 characters from [A-Za-z0-9._-] (not '.' or '..').";
+      throw new DaemonRpcError({
+        category: "invalid_argument",
+        code: nodeNameCheck.code,
+        message: `${nodeNameCheck.message} ${recommendedAction}`,
+        details: { recommendedAction },
+        retryable: false,
+      });
+    }
+    const requestedNodeName = nodeNameCheck.nodeName;
+
+    const anchor = readNodeIdentityAnchor(initialStatus.stateDirRealpath);
+    if (anchor.kind === "corrupt") {
+      const recommendedAction = `Inspect or repair '${anchor.anchorPath}' before restarting; running daemon was left untouched.`;
+      throw createCorruptNodeIdentityError({
+        anchorPath: anchor.anchorPath,
+        error: anchor.error,
+        stateDirRealpath: initialStatus.stateDirRealpath,
+        ipcEndpoint: initialStatus.ipcEndpoint,
+        message: `Refusing to restart running daemon because '${anchor.anchorPath}' is invalid or corrupt: ${anchor.error} ${recommendedAction}`,
+        recommendedAction,
+        extraDetails: {
+          ...(anchor.corruptReason !== undefined
+            ? { corruptReason: anchor.corruptReason }
+            : {}),
+          pid: initialStatus.pid,
+          daemonInstanceId: initialStatus.daemonInstanceId,
+          ...(initialStatus.nodeId !== undefined
+            ? { nodeId: initialStatus.nodeId }
+            : {}),
+        },
+      });
+    }
+    if (
+      anchor.kind === "ok" &&
+      initialStatus.nodeId !== undefined &&
+      anchor.identity.nodeId !== initialStatus.nodeId
+    ) {
+      const recommendedAction = `Inspect '${anchor.anchorPath}' and restore nodeId '${initialStatus.nodeId}' before restarting; running daemon was left untouched.`;
+      throw createCorruptNodeIdentityError({
+        anchorPath: anchor.anchorPath,
+        error: `Node identity anchor specifies '${anchor.identity.nodeId}', conflicting with running nodeId '${initialStatus.nodeId}'.`,
+        stateDirRealpath: initialStatus.stateDirRealpath,
+        ipcEndpoint: initialStatus.ipcEndpoint,
+        message: `Refusing to restart running daemon because '${anchor.anchorPath}' specifies nodeId '${anchor.identity.nodeId}', which conflicts with running nodeId '${initialStatus.nodeId}'. ${recommendedAction}`,
+        recommendedAction,
+        extraDetails: {
+          corruptReason: "node_id_conflict",
+          persistedNodeId: initialStatus.nodeId,
+          requestedNodeId: anchor.identity.nodeId,
+          pid: initialStatus.pid,
+          daemonInstanceId: initialStatus.daemonInstanceId,
+        },
+      });
+    }
+
+    const expectedNodeId =
+      initialStatus.nodeId ??
+      (anchor.kind === "ok" ? anchor.identity.nodeId : undefined);
     const diskConfig = readNodeConfig(
       initialStatus.stateDirRealpath,
-      initialStatus.nodeId !== undefined
-        ? { expectedNodeId: initialStatus.nodeId }
-        : undefined,
+      expectedNodeId !== undefined ? { expectedNodeId } : undefined,
     );
     if (diskConfig.kind === "corrupt") {
       throw new DaemonRpcError({
@@ -2201,6 +2313,26 @@ export async function restartDaemonRpc(options: {
           recommendedAction: `Fix '${diskConfig.configPath}' or run 'star setup' before restarting; running daemon was left untouched.`,
         },
         retryable: false,
+      });
+    }
+
+    const effectiveNodeId =
+      expectedNodeId ??
+      (diskConfig.kind === "ok" ? diskConfig.config.nodeId : undefined);
+    if (
+      effectiveNodeId !== undefined &&
+      requestedNodeName !== undefined &&
+      requestedNodeName !== effectiveNodeId
+    ) {
+      throw createConflictingNodeNameError({
+        stateDirRealpath: initialStatus.stateDirRealpath,
+        ipcEndpoint: initialStatus.ipcEndpoint,
+        persistedNodeId: effectiveNodeId,
+        requestedNodeName,
+        extraDetails: {
+          pid: initialStatus.pid,
+          daemonInstanceId: initialStatus.daemonInstanceId,
+        },
       });
     }
 

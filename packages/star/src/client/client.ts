@@ -904,30 +904,69 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     assertNotManagedCaller(effectiveEnv);
     assertNotAborted(signal);
     try {
-      const connection = await ensureDaemonClient({
+      return await ensureDaemonClient({
         env: effectiveEnv,
         ...(signal !== undefined ? { signal } : {}),
       });
-      return connection.client;
     } catch (error) {
       throw mapDaemonConnectError(error, signal);
     }
   };
 
-  const fetchRaw = async (
+  const reclassifyIfShuttingDown = async (options: {
+    readonly error: unknown;
+    readonly expectedDaemonInstanceId: string;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<never> => {
+    if (
+      await isDaemonShuttingDownAfterTransportError({
+        env: resolveEffectiveEnv(),
+        expectedDaemonInstanceId: options.expectedDaemonInstanceId,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      })
+    ) {
+      throw new StarClientError({
+        category: "state_conflict",
+        code: "DAEMON_SHUTTING_DOWN",
+        status: 503,
+        message: "Daemon is shutting down and not accepting new work.",
+        cause: options.error,
+        retryable: true,
+      });
+    }
+    if (isStarClientError(options.error)) {
+      throw options.error;
+    }
+    throw new StarClientError({
+      category: "transport_failed",
+      code: "DAEMON_TRANSPORT_FAILED",
+      message: `Local daemon IPC request failed: ${options.error instanceof Error ? options.error.message : String(options.error)}`,
+      cause: options.error,
+      retryable: true,
+    });
+  };
+
+  const fetchRawWithContext = async (
     signals: AbortSignal | RpcTransportSignals | undefined,
     fn: (
-      daemon: Awaited<ReturnType<typeof connect>>,
+      daemon: Awaited<ReturnType<typeof connect>>["client"],
       requestSignal: AbortSignal | undefined,
     ) => Promise<Response>,
-  ): Promise<Response> => {
+  ): Promise<{
+    readonly response: Response;
+    readonly daemonInstanceId: string;
+  }> => {
     const { connectSignal, requestSignal } = resolveRpcSignals(signals);
-    const daemon = await connect(connectSignal);
+    const connection = await connect(connectSignal);
     // Re-check signals after connection setup so a pre-POST abort never sends mutating requests.
     assertNotAborted(connectSignal);
     assertNotAborted(requestSignal);
     try {
-      return await fn(daemon, requestSignal);
+      const response = await fn(connection.client, requestSignal);
+      return {
+        response,
+        daemonInstanceId: connection.health.daemonInstanceId,
+      };
     } catch (error) {
       if (isStarClientError(error)) {
         throw error;
@@ -935,48 +974,59 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       if (isAbortError(error, requestSignal)) {
         throw createAbortedError(requestSignal?.reason ?? error);
       }
-      if (
-        await isDaemonShuttingDownAfterTransportError({
-          env: resolveEffectiveEnv(),
-          ...(requestSignal !== undefined ? { signal: requestSignal } : {}),
-        })
-      ) {
-        throw new StarClientError({
-          category: "state_conflict",
-          code: "DAEMON_SHUTTING_DOWN",
-          status: 503,
-          message: "Daemon is shutting down and not accepting new work.",
-          cause: error,
-          retryable: true,
-        });
-      }
-      throw new StarClientError({
-        category: "transport_failed",
-        code: "DAEMON_TRANSPORT_FAILED",
-        message: `Local daemon IPC request failed: ${error instanceof Error ? error.message : String(error)}`,
-        cause: error,
-        retryable: true,
+      return await reclassifyIfShuttingDown({
+        error,
+        expectedDaemonInstanceId: connection.health.daemonInstanceId,
+        signal: requestSignal,
       });
     }
+  };
+
+  const fetchRaw = async (
+    signals: AbortSignal | RpcTransportSignals | undefined,
+    fn: (
+      daemon: Awaited<ReturnType<typeof connect>>["client"],
+      requestSignal: AbortSignal | undefined,
+    ) => Promise<Response>,
+  ): Promise<Response> => {
+    const { response } = await fetchRawWithContext(signals, fn);
+    return response;
   };
 
   const withRpcTransport = async <T>(
     signals: AbortSignal | RpcTransportSignals | undefined,
     fn: (
-      daemon: Awaited<ReturnType<typeof connect>>,
+      daemon: Awaited<ReturnType<typeof connect>>["client"],
       requestSignal: AbortSignal | undefined,
     ) => Promise<Response>,
     schema: z.ZodType<T>,
     allowedStatuses: readonly number[] = [200],
   ): Promise<T> => {
     const { requestSignal } = resolveRpcSignals(signals);
-    const response = await fetchRaw(signals, fn);
-    return await parseJsonContractResponse(
-      response,
-      schema,
-      requestSignal,
-      allowedStatuses,
+    const { response, daemonInstanceId } = await fetchRawWithContext(
+      signals,
+      fn,
     );
+    try {
+      return await parseJsonContractResponse(
+        response,
+        schema,
+        requestSignal,
+        allowedStatuses,
+      );
+    } catch (error) {
+      if (
+        isStarClientError(error) &&
+        error.code === "DAEMON_TRANSPORT_FAILED"
+      ) {
+        return await reclassifyIfShuttingDown({
+          error,
+          expectedDaemonInstanceId: daemonInstanceId,
+          signal: requestSignal,
+        });
+      }
+      throw error;
+    }
   };
 
   const getSessionStatus = async (

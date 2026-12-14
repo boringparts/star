@@ -9,6 +9,57 @@ export type LinuxProcessStat = {
 };
 
 /**
+ * Parses a raw `/proc/<pid>/stat` line into state, parent PID, process group
+ * ID, and immutable kernel start ticks (field 22). Uses the last `)` so
+ * process names containing spaces or nested parentheses do not shift fields.
+ */
+export function parseLinuxProcessStat(
+  raw: string,
+): LinuxProcessStat | undefined {
+  const openParen = raw.indexOf("(");
+  const closeParen = raw.lastIndexOf(")");
+  if (openParen <= 0 || closeParen <= openParen) {
+    return undefined;
+  }
+  const pidPrefix = raw.slice(0, openParen).trim();
+  if (!/^\d+$/u.test(pidPrefix)) {
+    return undefined;
+  }
+  const afterComm = raw.slice(closeParen + 1).trim();
+  if (afterComm.length === 0) {
+    return undefined;
+  }
+  const fields = afterComm.split(/\s+/u);
+  const state = fields[0];
+  const ppidRaw = fields[1];
+  const pgrpRaw = fields[2];
+  const startTicksRaw = fields[19];
+  if (
+    state === undefined ||
+    !/^[A-Za-z]$/u.test(state) ||
+    ppidRaw === undefined ||
+    !/^\d+$/u.test(ppidRaw) ||
+    pgrpRaw === undefined ||
+    !/^-?\d+$/u.test(pgrpRaw) ||
+    startTicksRaw === undefined ||
+    !/^\d+$/u.test(startTicksRaw)
+  ) {
+    return undefined;
+  }
+  const ppid = Number.parseInt(ppidRaw, 10);
+  const pgrp = Number.parseInt(pgrpRaw, 10);
+  const startTicks = Number.parseInt(startTicksRaw, 10);
+  if (
+    !Number.isSafeInteger(ppid) ||
+    !Number.isSafeInteger(pgrp) ||
+    !Number.isSafeInteger(startTicks)
+  ) {
+    return undefined;
+  }
+  return { state, ppid, pgrp, startTicks };
+}
+
+/**
  * Reads process state, parent PID, process group ID, and immutable kernel
  * start ticks (field 22 of `/proc/<pid>/stat`) on Linux to guard against PID reuse.
  */
@@ -23,37 +74,7 @@ export function readLinuxProcessStat(
       path.posix.join("/proc", String(pid), "stat"),
       "utf8",
     );
-    const closeParen = raw.lastIndexOf(")");
-    if (closeParen < 0) {
-      return undefined;
-    }
-    const fields = raw
-      .slice(closeParen + 2)
-      .trim()
-      .split(/\s+/u);
-    const state = fields[0];
-    const ppidRaw = fields[1];
-    const pgrpRaw = fields[2];
-    const startTicksRaw = fields[19];
-    if (
-      state === undefined ||
-      ppidRaw === undefined ||
-      pgrpRaw === undefined ||
-      startTicksRaw === undefined
-    ) {
-      return undefined;
-    }
-    const ppid = Number.parseInt(ppidRaw, 10);
-    const pgrp = Number.parseInt(pgrpRaw, 10);
-    const startTicks = Number.parseInt(startTicksRaw, 10);
-    if (
-      !Number.isSafeInteger(ppid) ||
-      !Number.isSafeInteger(pgrp) ||
-      !Number.isSafeInteger(startTicks)
-    ) {
-      return undefined;
-    }
-    return { state, ppid, pgrp, startTicks };
+    return parseLinuxProcessStat(raw);
   } catch {
     return undefined;
   }

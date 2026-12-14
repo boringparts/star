@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
@@ -27,9 +28,12 @@ import {
   isStarClientError,
   type MilestoneStreamFrame,
 } from "../../src/client/index.ts";
+import { createDaemonApp } from "../../src/daemon/app.ts";
+import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { readNodeConfig } from "../../src/shared/node-config.ts";
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import { readLinuxProcessStartTicks } from "../../src/shared/process.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
   packageRoot,
   runSourceCliCommand,
@@ -454,9 +458,122 @@ void describe("S1 safe daemon shutdown and restart integration", () => {
           false,
         );
 
+        // 5b. Corrupt or conflicting node-identity.json or conflicting STAR_NODE_NAME while running
+        //     MUST reject before stopping the healthy daemon!
+        const sdk = createStarClient({ cwd: envCtx.repoDir, env: envCtx.env });
+        const identityAnchorPath = path.join(
+          path.dirname(configPath),
+          "node-identity.json",
+        );
+        const originalAnchorJson = readFileSync(identityAnchorPath, "utf8");
+        try {
+          const assertDaemonUntouched = async () => {
+            const liveStatus = await sdk.getDaemonStatus();
+            assert.equal(liveStatus.running, true);
+            assert.equal(liveStatus.pid, secondPid);
+            assert.equal(liveStatus.daemonInstanceId, secondInstanceId);
+          };
+
+          // Corrupt JSON
+          writeFileSync(identityAnchorPath, "{corrupt-anchor", "utf8");
+          await assert.rejects(
+            () => sdk.restartDaemon(),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "node_conflict" &&
+              err.code === "NODE_IDENTITY_CONFLICT",
+          );
+          const corruptAnchorCli = await runCliJson<{
+            readonly kind: string;
+            readonly variant: string;
+            readonly data: { readonly code: string };
+          }>({
+            args: ["daemon", "restart"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(corruptAnchorCli.exitCode, 1);
+          assert.equal(corruptAnchorCli.json?.variant, "nodeConflict");
+          assert.equal(
+            corruptAnchorCli.json?.data.code,
+            "NODE_IDENTITY_CONFLICT",
+          );
+          await assertDaemonUntouched();
+
+          // Invalid schema
+          writeFileSync(
+            identityAnchorPath,
+            JSON.stringify({ schemaVersion: 1 }),
+            "utf8",
+          );
+          await assert.rejects(
+            () => sdk.restartDaemon(),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "node_conflict" &&
+              err.code === "NODE_IDENTITY_CONFLICT",
+          );
+          await assertDaemonUntouched();
+
+          // Symlinked node-identity.json
+          const symlinkTarget = path.join(envCtx.rootDir, "fake-anchor.json");
+          writeFileSync(symlinkTarget, originalAnchorJson, "utf8");
+          rmSync(identityAnchorPath, { force: true });
+          symlinkSync(symlinkTarget, identityAnchorPath);
+          await assert.rejects(
+            () => sdk.restartDaemon(),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "node_conflict" &&
+              err.code === "NODE_IDENTITY_CONFLICT",
+          );
+          await assertDaemonUntouched();
+
+          // Conflicting nodeId inside node-identity.json
+          rmSync(identityAnchorPath, { force: true });
+          writeFileSync(
+            identityAnchorPath,
+            JSON.stringify(
+              {
+                schemaVersion: 1,
+                nodeId: "conflicting-anchor-node",
+                initializedAt: "2026-12-14T00:00:00Z",
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+          await assert.rejects(
+            () => sdk.restartDaemon(),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "node_conflict" &&
+              err.code === "NODE_IDENTITY_CONFLICT",
+          );
+          await assertDaemonUntouched();
+
+          // Conflicting STAR_NODE_NAME passed on restart
+          writeFileSync(identityAnchorPath, originalAnchorJson, "utf8");
+          const conflictEnvSdk = createStarClient({
+            cwd: envCtx.repoDir,
+            env: { ...envCtx.env, STAR_NODE_NAME: "different-node-id" },
+          });
+          await assert.rejects(
+            () => conflictEnvSdk.restartDaemon(),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "node_conflict" &&
+              err.code === "NODE_IDENTITY_CONFLICT",
+          );
+          await assertDaemonUntouched();
+        } finally {
+          rmSync(identityAnchorPath, { force: true });
+          writeFileSync(identityAnchorPath, originalAnchorJson, "utf8");
+        }
+
         // 6. Corrupt config.json while running -> restart MUST reject before stopping healthy daemon!
         writeFileSync(configPath, "{not valid json!!!", "utf8");
-        const sdk = createStarClient({ cwd: envCtx.repoDir, env: envCtx.env });
         await assert.rejects(
           () => sdk.restartDaemon(),
           (err) =>
@@ -1298,6 +1415,69 @@ rl.on("line", (line) => {
           ),
         );
 
+        // 1b. Real CLI `star logs <sessionId> --follow --json` child exits 0 with `daemon_stopping` on idle stop.
+        const cliFollowProc = spawn(
+          process.execPath,
+          [...cliPrefix, "logs", sessionId, "--follow", "--json"],
+          {
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let cliFollowStdout = "";
+        let cliFollowStderr = "";
+        cliFollowProc.stdout.setEncoding("utf8");
+        cliFollowProc.stderr.setEncoding("utf8");
+        cliFollowProc.stdout.on("data", (chunk: string) => {
+          cliFollowStdout += chunk;
+        });
+        cliFollowProc.stderr.on("data", (chunk: string) => {
+          cliFollowStderr += chunk;
+        });
+        const cliFollowExitPromise = new Promise<number>((resolve, reject) => {
+          cliFollowProc.once("error", reject);
+          cliFollowProc.once("close", (code) => resolve(code ?? 1));
+        });
+
+        await waitUntil(async () => {
+          const diag = await envCtx.readDiagnostics();
+          return (
+            (diag?.activeLogSubscribers ?? 0) >= 1 &&
+            cliFollowStdout.includes('"variant":"milestone"')
+          );
+        });
+
+        const idleCliStop = await sdk.stopDaemon();
+        assert.equal(idleCliStop.stopped, true);
+
+        const cliFollowExitCode = await cliFollowExitPromise;
+        assert.equal(cliFollowExitCode, 0, cliFollowStderr);
+        assert.equal(cliFollowStderr, "");
+        const cliFollowLines = cliFollowStdout
+          .trim()
+          .split(/\r?\n/u)
+          .filter(Boolean)
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                readonly kind?: string;
+                readonly variant?: string;
+                readonly data?: {
+                  readonly type?: string;
+                  readonly sessionId?: string;
+                  readonly lastSeq?: number;
+                };
+              },
+          );
+        const cliStoppingControl = cliFollowLines.find(
+          (line) => line.kind === "record" && line.variant === "control",
+        );
+        assert.equal(cliStoppingControl?.data?.type, "daemon_stopping");
+        assert.equal(cliStoppingControl?.data?.sessionId, sessionId);
+        assert.ok((cliStoppingControl?.data?.lastSeq ?? 0) > 0);
+        assert.equal(cliFollowLines.at(-1)?.kind, "streamSuccess");
+
         // 2. Concurrent same-daemon `stop` vs burst of `invoke` dispatches:
         //    either an incoming invoke receives `DAEMON_SHUTTING_DOWN` (never interrupted mid-flight),
         //    or once accepted, `stop` rejects with `DAEMON_STOP_BLOCKED_ACTIVE_TURNS` and every accepted turn completes.
@@ -1695,6 +1875,340 @@ rl.on("line", (line) => {
           await sdk.stopDaemon();
         } finally {
           await hubProxy.stop();
+        }
+      });
+    },
+  );
+
+  void it(
+    "drains in-flight closeSession and invoke worktree cleanups before closing SQLite or releasing owner lock, and rejects mutations during shutdown with 503 DAEMON_SHUTTING_DOWN",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, { installMcode: true }, async (envCtx) => {
+        const sdk = createStarClient({ cwd: envCtx.repoDir, env: envCtx.env });
+        const paths = resolveStarPaths(
+          envCtx.env,
+          envCtx.env.HOME ?? envCtx.rootDir,
+        );
+
+        // Find real `git` before placing a test wrapper into `envCtx.binDir`.
+        const realGitPath = execFileSync("which", ["git"], {
+          env: envCtx.env,
+          encoding: "utf8",
+        }).trim();
+        assert.ok(realGitPath.length > 0);
+
+        const removeGateEnable = path.join(envCtx.rootDir, "git-rm.enable");
+        const removeStartedFile = path.join(envCtx.rootDir, "git-rm.started");
+        const removeReleaseFile = path.join(envCtx.rootDir, "git-rm.release");
+
+        // 1. Counterexample A: slow `git worktree remove` (> 1s) during `closeSession` + concurrent `restartDaemon`.
+        const wtSeed = await sdk.invokeAndWait({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "worktree",
+          prompt: "close-drain-seed",
+        });
+        assert.equal(wtSeed.wait.timedOut, false);
+        const wtSessionId = wtSeed.session.sessionId;
+        const wtPath = wtSeed.session.workspace.worktreePath!;
+        assert.equal(existsSync(wtPath), true);
+        const oldStatusA = await sdk.getDaemonStatus();
+        const oldPidA = oldStatusA.pid!;
+
+        const gitWrapperPath = path.join(envCtx.binDir, "git");
+        writeFileSync(
+          gitWrapperPath,
+          `#!${process.execPath}
+import { spawnSync } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+
+async function main() {
+  const args = process.argv.slice(2);
+  const enablePath = ${JSON.stringify(removeGateEnable)};
+  const startedPath = ${JSON.stringify(removeStartedFile)};
+  const releasePath = ${JSON.stringify(removeReleaseFile)};
+  const realGit = ${JSON.stringify(realGitPath)};
+
+  if (args.includes("worktree") && args.includes("remove") && existsSync(enablePath)) {
+    writeFileSync(startedPath, args.join(" "), "utf8");
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(releasePath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
+  const res = spawnSync(realGit, args, { stdio: "inherit" });
+  process.exit(res.status ?? 1);
+}
+
+void main();
+`,
+          "utf8",
+        );
+        chmodSync(gitWrapperPath, 0o755);
+
+        try {
+          writeFileSync(removeGateEnable, "1", "utf8");
+
+          const closePromise = sdk
+            .closeSession({ sessionId: wtSessionId })
+            .then(
+              (res) => ({ ok: true as const, res }),
+              (err: unknown) => ({ ok: false as const, err }),
+            );
+
+          await waitUntil(() => existsSync(removeStartedFile));
+
+          let restartSettled = false;
+          const restartPromise = sdk.restartDaemon().finally(() => {
+            restartSettled = true;
+          });
+
+          // Wait strictly longer than closeHttpServerWithDrain's 1000ms timeout:
+          // the old daemon MUST stay alive and keep ownerSocketPath held while closeSession drains.
+          await new Promise((resolve) => setTimeout(resolve, 1350));
+          assert.equal(restartSettled, false);
+          assert.equal(isPidAlive(oldPidA), true);
+
+          writeFileSync(removeReleaseFile, "go", "utf8");
+          const restartedA = await restartPromise;
+          await closePromise;
+
+          assert.equal(restartedA.running, true);
+          assert.notEqual(restartedA.pid, oldPidA);
+          assert.equal(await waitForPidExit(oldPidA, 5000), true);
+          assert.equal(existsSync(wtPath), false);
+
+          const sessionAfterCloseDrain = await sdk.getSessionStatus({
+            sessionId: wtSessionId,
+          });
+          assert.equal(sessionAfterCloseDrain.session.lifecycle, "closed");
+          assert.equal(
+            sessionAfterCloseDrain.session.workspace.worktreeRetained,
+            false,
+          );
+        } finally {
+          writeFileSync(removeReleaseFile, "go", "utf8");
+          rmSync(removeGateEnable, { force: true });
+          rmSync(removeStartedFile, { force: true });
+          rmSync(removeReleaseFile, { force: true });
+          rmSync(gitWrapperPath, { force: true });
+        }
+
+        // 2. Counterexample B: `invoke({ workspace: "worktree" })` inside slow `#validateTargetForDirectory` (> 1s)
+        //    after temp worktree creation + concurrent `stopDaemon()` -> must finish `#reclaimWorktreeWithErrorNote`
+        //    before releasing owner lock and exiting.
+        const probeGateEnable = path.join(envCtx.rootDir, "probe-gate.enable");
+        const probeStartedFile = path.join(
+          envCtx.rootDir,
+          "probe-gate.started",
+        );
+        const probeReleaseFile = path.join(
+          envCtx.rootDir,
+          "probe-gate.release",
+        );
+        const mockCodexBin = path.join(envCtx.binDir, "codex");
+        writeFileSync(
+          mockCodexBin,
+          `#!${process.execPath} --disable-warning=ExperimentalWarning
+import { existsSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+if (process.argv.slice(2).includes("--version")) {
+  process.stdout.write("codex-cli 0.177.0\\n");
+  process.exit(0);
+}
+
+const worktreesDir = ${JSON.stringify(paths.worktreesDir)};
+const enablePath = ${JSON.stringify(probeGateEnable)};
+const startedPath = ${JSON.stringify(probeStartedFile)};
+const releasePath = ${JSON.stringify(probeReleaseFile)};
+
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    return reply(msg.id, { userAgent: "star/0.177.0", codexHome: process.env.CODEX_HOME });
+  }
+  if (msg.method === "account/read") {
+    return reply(msg.id, { account: null, requiresOpenaiAuth: false });
+  }
+  if (msg.method === "config/read") {
+    return reply(msg.id, { config: { model_provider: "mock" }, origins: {} });
+  }
+  if (msg.method === "model/list") {
+    if (process.cwd().startsWith(worktreesDir) && existsSync(enablePath)) {
+      writeFileSync(startedPath, process.cwd(), "utf8");
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(releasePath) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+    return reply(msg.id, {
+      data: [{
+        id: "mock-model",
+        model: "mock-model",
+        displayName: "Mock",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+        defaultReasoningEffort: "low",
+      }],
+      nextCursor: null,
+    });
+  }
+});
+`,
+          "utf8",
+        );
+        chmodSync(mockCodexBin, 0o755);
+
+        const daemonStatusB = await sdk.getDaemonStatus();
+        const daemonPidB = daemonStatusB.pid!;
+        const sessionCountBeforeInvoke = (await sdk.listSessions({})).items
+          .length;
+
+        try {
+          writeFileSync(probeGateEnable, "1", "utf8");
+          const invokePromise = sdk
+            .invoke({
+              harness: "codex",
+              model: "mock-model",
+              workspace: "worktree",
+              prompt: "invoke-probe-drain",
+            })
+            .then(
+              (res) => ({ ok: true as const, res }),
+              (err: unknown) => ({ ok: false as const, err }),
+            );
+
+          await waitUntil(() => existsSync(probeStartedFile));
+          const tempWorktreePath = readFileSync(
+            probeStartedFile,
+            "utf8",
+          ).trim();
+          assert.ok(tempWorktreePath.startsWith(paths.worktreesDir));
+          assert.equal(existsSync(tempWorktreePath), true);
+
+          let stopSettled = false;
+          const stopPromise = sdk.stopDaemon().finally(() => {
+            stopSettled = true;
+          });
+
+          // Must NOT finish stop / release ownerSocketPath while invoke probe & rollback are pending.
+          await new Promise((resolve) => setTimeout(resolve, 1350));
+          assert.equal(stopSettled, false);
+          assert.equal(isPidAlive(daemonPidB), true);
+          assert.equal(existsSync(paths.ownerSocketPath), true);
+
+          writeFileSync(probeReleaseFile, "go", "utf8");
+          const [stopResult, invokeResult] = await Promise.all([
+            stopPromise,
+            invokePromise,
+          ]);
+
+          assert.equal(stopResult.stopped, true);
+          assert.equal(await waitForPidExit(daemonPidB, 5000), true);
+          assert.equal(invokeResult.ok, false);
+          assert.ok(isStarClientError(invokeResult.err));
+          assert.equal(invokeResult.err.code, "DAEMON_SHUTTING_DOWN");
+          assert.equal(existsSync(tempWorktreePath), false);
+        } finally {
+          writeFileSync(probeReleaseFile, "go", "utf8");
+          rmSync(probeGateEnable, { force: true });
+          rmSync(probeStartedFile, { force: true });
+          rmSync(probeReleaseFile, { force: true });
+        }
+
+        await sdk.startDaemon();
+        const sessionsAfterB = await sdk.listSessions({});
+        assert.equal(sessionsAfterB.items.length, sessionCountBeforeInvoke);
+        const gcAfterB = await sdk.gc();
+        assert.deepStrictEqual(gcAfterB.removedWorktreePaths, []);
+        const worktreeListOut = execFileSync(
+          realGitPath,
+          ["worktree", "list", "--porcelain"],
+          { cwd: envCtx.repoDir, encoding: "utf8" },
+        );
+        assert.equal(worktreeListOut.split("worktree ").length - 1, 1);
+        await sdk.stopDaemon();
+
+        // 3. Verify all mutating endpoints reject with HTTP 503 DAEMON_SHUTTING_DOWN once stopping begins.
+        const directStorage = new StarStorage({
+          dbPath: paths.dbPath,
+          stateDir: paths.stateDirRealpath,
+          nodeId: oldStatusA.nodeId ?? "test-node",
+        });
+        const directCoordinator = new DaemonCoordinator({
+          storage: directStorage,
+          daemonEnv: envCtx.env,
+          dbInitMs: 0,
+        });
+        const directApp = createDaemonApp(directCoordinator);
+        try {
+          const stopOutcome = await directCoordinator.requestControlledStop();
+          assert.equal(stopOutcome.ok, true);
+          assert.equal(directCoordinator.isShuttingDown, true);
+
+          const rejectCases: readonly {
+            readonly path: string;
+            readonly body: Record<string, unknown>;
+          }[] = [
+            {
+              path: `/v1/sessions/${wtSessionId}/close`,
+              body: {},
+            },
+            {
+              path: "/v1/gc",
+              body: {},
+            },
+            {
+              path: "/v1/config/apply",
+              body: {},
+            },
+            {
+              path: "/v1/sessions",
+              body: {
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+                cwd: envCtx.repoDir,
+              },
+            },
+            {
+              path: `/v1/sessions/${wtSessionId}/turns`,
+              body: { prompt: "rejected-during-stop" },
+            },
+            {
+              path: "/v1/sessions/invoke",
+              body: {
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+                cwd: envCtx.repoDir,
+                prompt: "rejected-during-stop",
+              },
+            },
+          ];
+
+          for (const entry of rejectCases) {
+            const res = await directApp.request(entry.path, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(entry.body),
+            });
+            assert.equal(res.status, 503, `Expected 503 for ${entry.path}`);
+            const errJson = (await res.json()) as { readonly code: string };
+            assert.equal(errJson.code, "DAEMON_SHUTTING_DOWN", entry.path);
+          }
+        } finally {
+          await directCoordinator.shutdown();
         }
       });
     },
