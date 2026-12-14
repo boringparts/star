@@ -1858,6 +1858,7 @@ void describe("S1 archive intent adjudication and local-only isolation", () => {
       await withIsolatedTestEnv(
         t,
         {
+          installAgy: true,
           extraEnv: {
             STAR_HUB_SYNC_INTERVAL_MS: "100",
           },

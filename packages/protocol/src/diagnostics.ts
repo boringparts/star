@@ -207,6 +207,7 @@ export const daemonDiagnosticsSchema = z.object({
   pid: z.number().int().positive(),
   startedAt: isoTimestampSchema,
   observedAt: isoTimestampSchema,
+  observedCwd: z.string().min(1).optional(),
   tracingEnabled: z.boolean(),
   traceEventCount: z.number().int().nonnegative().optional(),
   activeLogSubscribers: z.number().int().nonnegative().optional(),
@@ -266,3 +267,141 @@ export const hubDiagnosticsSchema = z.object({
   nodes: z.array(hubNodeDiagnosticsSnapshotSchema),
 });
 export type HubDiagnostics = z.output<typeof hubDiagnosticsSchema>;
+
+export const doctorSnapshotStatusSchema = z.enum([
+  "live",
+  "cached",
+  "persisted_stale",
+  "missing_cold_cache",
+  "missing_daemon_stopped",
+]);
+export type DoctorSnapshotStatus = z.output<typeof doctorSnapshotStatusSchema>;
+
+export const doctorOverallStatusSchema = z.enum([
+  "ready",
+  "degraded",
+  "unhealthy",
+]);
+export type DoctorOverallStatus = z.output<typeof doctorOverallStatusSchema>;
+
+export const doctorNodeSummarySchema = z.object({
+  nodeId: nodeIdSchema.optional(),
+  daemonRunning: z.boolean(),
+  pid: z.number().int().positive().optional(),
+  daemonInstanceId: z.string().min(1).optional(),
+  startedAt: isoTimestampSchema.optional(),
+  shuttingDown: z.boolean().optional(),
+  stateDirRealpath: z.string().min(1),
+  worktreesDir: z.string().min(1),
+});
+export type DoctorNodeSummary = z.output<typeof doctorNodeSummarySchema>;
+
+export const doctorHarnessesSummarySchema = z.object({
+  probeTriggered: z.boolean(),
+  snapshotAvailable: z.boolean(),
+  totalCount: z.number().int().nonnegative(),
+  readyCount: z.number().int().nonnegative(),
+  unavailableCount: z.number().int().nonnegative(),
+  allReady: z.boolean(),
+  anyReady: z.boolean(),
+  canDispatch: z.boolean(),
+  harnesses: z.array(harnessHealthSchema),
+});
+export type DoctorHarnessesSummary = z.output<
+  typeof doctorHarnessesSummarySchema
+>;
+
+export const doctorWorktreeOwnershipStatusSchema = z.enum([
+  "owned_by_self",
+  "unclaimed_empty",
+  "upgradeable_self",
+  "conflict",
+]);
+export type DoctorWorktreeOwnershipStatus = z.output<
+  typeof doctorWorktreeOwnershipStatusSchema
+>;
+
+export const doctorStorageSummarySchema = z.object({
+  dbPath: z.string().min(1),
+  dbExists: z.boolean(),
+  dbBytes: z.number().int().nonnegative(),
+  blobBytes: z.number().int().nonnegative(),
+  availableDiskBytes: z.number().int().nonnegative().optional(),
+  capacityBlocked: z.boolean(),
+  worktreesDir: z.string().min(1),
+  worktreeOwnershipStatus: doctorWorktreeOwnershipStatusSchema,
+  worktreeOwnershipError: z.string().min(1).optional(),
+  configPermissionsTooBroad: z.boolean(),
+  configPermissionsMode: z.string().min(1).optional(),
+  identityPermissionsTooBroad: z.boolean(),
+  identityPermissionsMode: z.string().min(1).optional(),
+  warnings: z.array(z.string().min(1)),
+});
+export type DoctorStorageSummary = z.output<typeof doctorStorageSummarySchema>;
+
+export const doctorConfiguredHubEntrySchema = z.object({
+  hubUrl: z.string().min(1),
+  isDefault: z.boolean(),
+  hasIngestToken: z.boolean(),
+});
+export type DoctorConfiguredHubEntry = z.output<
+  typeof doctorConfiguredHubEntrySchema
+>;
+
+export const doctorCallerEnvSummarySchema = z.object({
+  archiveMode: archiveModeSchema,
+  hubUrl: z.string().min(1).optional(),
+  hasIngestToken: z.boolean(),
+  hasReadToken: z.boolean(),
+  ingestTokenFingerprint: z.string().min(1).optional(),
+  nodeName: z.string().min(1).optional(),
+  configError: z.string().min(1).optional(),
+  differsFromEffective: z.boolean(),
+  diffReasons: z.array(z.string().min(1)),
+});
+export type DoctorCallerEnvSummary = z.output<
+  typeof doctorCallerEnvSummarySchema
+>;
+
+export const doctorPersistedConfigSummarySchema = z.object({
+  configPath: z.string().min(1),
+  state: daemonConfigStateSchema,
+  error: z.string().min(1).optional(),
+  archiveMode: archiveModeSchema,
+  defaultHubUrl: z.string().min(1).optional(),
+  configuredHubUrls: z.array(z.string().min(1)),
+  configuredHubs: z.array(doctorConfiguredHubEntrySchema),
+  nodeId: nodeIdSchema.optional(),
+  digest: z.string().min(1).optional(),
+});
+export type DoctorPersistedConfigSummary = z.output<
+  typeof doctorPersistedConfigSummarySchema
+>;
+
+export const doctorEffectiveConfigSummarySchema = z.object({
+  source: effectiveArchiveSourceSchema,
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  configuredHubUrls: z.array(z.string().min(1)),
+  digest: z.string().min(1).nullable().optional(),
+});
+export type DoctorEffectiveConfigSummary = z.output<
+  typeof doctorEffectiveConfigSummarySchema
+>;
+
+export const doctorConfigReportSchema = z.object({
+  identityState: daemonConfigStateSchema,
+  identityError: z.string().min(1).optional(),
+  persisted: doctorPersistedConfigSummarySchema,
+  callerEnv: doctorCallerEnvSummarySchema,
+  effective: doctorEffectiveConfigSummarySchema,
+  hasPendingConfigChanges: z.boolean(),
+});
+export type DoctorConfigReport = z.output<typeof doctorConfigReportSchema>;
+
+export const doctorArchiveSummarySchema = z.object({
+  defaultHubUrl: z.string().min(1).optional(),
+  hubs: z.array(hubOutboxSyncStatusSchema),
+  scopeNote: z.string().min(1).optional(),
+});
+export type DoctorArchiveSummary = z.output<typeof doctorArchiveSummarySchema>;

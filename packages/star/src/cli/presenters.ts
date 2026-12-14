@@ -1,7 +1,11 @@
 import { text } from "@boringparts/cli-contract";
 import {
   transcriptRecordSchema,
+  type DoctorResponse,
+  type ModelsResponse,
+  type QuotaResponse,
   type QuotaSnapshot,
+  type QuotaWindow,
   type SessionLedgerResponse,
   type SessionTranscriptResponse,
   type TranscriptAttachmentRef,
@@ -302,6 +306,273 @@ export function presentLocalLedgerText(payload: SessionLedgerResponse) {
   }
   for (const snapshot of payload.quotaSnapshots) {
     lines.push(...formatLinkedQuotaSnapshotLines(snapshot));
+  }
+  return text.lines(lines);
+}
+
+function formatQuotaWindowLine(win: QuotaWindow): string {
+  const parts: string[] = [`  window=${win.windowKey}`, `scope=${win.scope}`];
+  if (win.provider !== undefined) {
+    parts.push(`provider=${win.provider}`);
+  }
+  if (win.pool !== undefined) {
+    parts.push(`pool=${win.pool}`);
+  }
+  if (win.windowDurationMins !== undefined) {
+    parts.push(`durationMins=${String(win.windowDurationMins)}`);
+  }
+  if (win.usedPercent !== undefined) {
+    parts.push(`used=${String(win.usedPercent)}%`);
+  }
+  if (win.remainingPercent !== undefined) {
+    parts.push(`remaining=${String(win.remainingPercent)}%`);
+  }
+  if (win.limited !== undefined) {
+    parts.push(`limited=${String(win.limited)}`);
+  }
+  if (win.resetsAt !== undefined) {
+    parts.push(`resetsAt=${win.resetsAt}`);
+  }
+  return parts.join(" ");
+}
+
+export function presentModelsText(payload: ModelsResponse) {
+  const archiveText =
+    payload.archiveMode === "hub"
+      ? `hub (${payload.archiveHubUrl ?? "configured"})`
+      : payload.archiveConfigError !== undefined
+        ? `local-only (${toSingleSafeLine(payload.archiveConfigError, "invalid STAR_HUB_URL")})`
+        : "local-only (no Hub configured)";
+  const lines: [string, ...string[]] = [
+    `Node: ${payload.nodeId} | Archive: ${archiveText}`,
+    `ObservedCwd: ${payload.observedCwd} observedAt=${payload.observedAt}`,
+  ];
+  if (payload.nodeReportedCwd !== undefined) {
+    lines.push(
+      `NodeReportedCwd: ${payload.nodeReportedCwd}${payload.nodeReportedAt !== undefined ? ` observedAt=${payload.nodeReportedAt}` : ""}`,
+    );
+  }
+  for (const h of payload.harnesses) {
+    const ver = h.version !== undefined ? ` (${h.version})` : "";
+    const msg =
+      h.message !== undefined ? ` - ${toSingleSafeLine(h.message, "")}` : "";
+    lines.push(`Harness ${h.harness}${ver}: ${h.status}${msg}`);
+  }
+  if (payload.models.length === 0) {
+    lines.push("No enabled models discovered.");
+  } else {
+    for (const m of payload.models) {
+      const efforts =
+        m.supportedEfforts.length > 0
+          ? m.supportedEfforts.join(",")
+          : "harness-default";
+      const prov = m.provider !== undefined ? ` provider=${m.provider}` : "";
+      lines.push(
+        `  ${m.harness}  ${m.model}${prov}  efforts=[${efforts}] enabled=${String(m.enabled)}`,
+      );
+    }
+  }
+  return text.lines(lines);
+}
+
+export function presentQuotaText(payload: QuotaResponse) {
+  const lines: [string, ...string[]] = [
+    `Quota: node=${payload.nodeId} observed=${payload.observedAt} refreshed=${String(payload.refreshed)} snapshots=${String(payload.snapshots.length)} states=${String(payload.harnessStates.length)}`,
+  ];
+  for (const st of payload.harnessStates) {
+    const parts = [
+      `HarnessState ${st.harness}:`,
+      ...(st.lastRefreshOutcome !== undefined
+        ? [`outcome=${st.lastRefreshOutcome}`]
+        : ["outcome=none"]),
+      ...(st.lastRefreshAt !== undefined
+        ? [`lastRefreshAt=${st.lastRefreshAt}`]
+        : []),
+      ...(st.lastRefreshError !== undefined
+        ? [
+            `refreshError=${toSingleSafeLine(st.lastRefreshError, st.lastRefreshError)}`,
+          ]
+        : []),
+      ...(st.lastValidObservedAt !== undefined
+        ? [`lastValidAt=${st.lastValidObservedAt}`]
+        : []),
+      ...(st.rateLimitError !== undefined
+        ? [
+            `rateLimitError=${toSingleSafeLine(st.rateLimitError, st.rateLimitError)}`,
+          ]
+        : []),
+      ...(st.authError !== undefined
+        ? [`authError=${toSingleSafeLine(st.authError, st.authError)}`]
+        : []),
+    ];
+    lines.push(parts.join(" "));
+    if (st.lastValidWindows !== undefined) {
+      for (const win of st.lastValidWindows) {
+        lines.push(formatQuotaWindowLine(win));
+      }
+    }
+  }
+  for (const snap of payload.snapshots) {
+    const errParts: string[] = [];
+    if (snap.authError !== undefined) {
+      errParts.push(
+        `authError=${toSingleSafeLine(snap.authError, snap.authError)}`,
+      );
+    }
+    if (snap.rateLimitError !== undefined) {
+      errParts.push(
+        `rateLimitError=${toSingleSafeLine(snap.rateLimitError, snap.rateLimitError)}`,
+      );
+    }
+    const errSuffix = errParts.length > 0 ? ` ${errParts.join(" ")}` : "";
+    lines.push(
+      `Harness ${snap.harness}: observed=${snap.observedAt}${errSuffix}`,
+    );
+    for (const win of snap.windows) {
+      lines.push(formatQuotaWindowLine(win));
+    }
+  }
+  return text.lines(lines);
+}
+
+export function presentDoctorText(payload: DoctorResponse) {
+  const { ok, diagnostics } = payload;
+  const nodeLabel =
+    payload.node?.nodeId ?? diagnostics?.nodeId ?? "uninitialized";
+  const pidLabel =
+    payload.node?.pid !== undefined
+      ? String(payload.node.pid)
+      : diagnostics?.pid !== undefined
+        ? String(diagnostics.pid)
+        : "none";
+  const daemonRunningLabel = String(
+    payload.daemonRunning ?? diagnostics !== undefined,
+  );
+  const overallLabel = payload.overallStatus ?? (ok ? "ready" : "unhealthy");
+  const snapshotStatusLabel = payload.snapshotStatus ?? "live";
+  const lines: [string, ...string[]] = [
+    `Doctor: ok=${String(ok)} overallStatus=${overallLabel} daemonRunning=${daemonRunningLabel} node=${nodeLabel} pid=${pidLabel} tracing=${String(diagnostics?.tracingEnabled ?? false)}`,
+  ];
+  if (payload.observedCwd !== undefined || payload.observedAt !== undefined) {
+    lines.push(
+      `Observation: snapshotAvailable=${String(payload.snapshotAvailable ?? true)} snapshotStatus=${snapshotStatusLabel}${payload.observedCwd !== undefined ? ` observedCwd=${payload.observedCwd}` : ""}${payload.observedAt !== undefined ? ` observedAt=${payload.observedAt}` : ""}${payload.nodeReportedCwd !== undefined ? ` nodeReportedCwd=${payload.nodeReportedCwd}` : ""}`,
+    );
+  }
+  if (payload.snapshotMessage !== undefined) {
+    lines.push(
+      `SnapshotNote: ${toSingleSafeLine(payload.snapshotMessage, payload.snapshotMessage)}`,
+    );
+  }
+  if (payload.harnessesSummary !== undefined) {
+    const hs = payload.harnessesSummary;
+    lines.push(
+      `HarnessesSummary: probeTriggered=${String(hs.probeTriggered)} ready=${String(hs.readyCount)}/${String(hs.totalCount)} unavailable=${String(hs.unavailableCount)} canDispatch=${String(hs.canDispatch)}`,
+    );
+  }
+  if (diagnostics !== undefined) {
+    const timings = Object.entries(diagnostics.phaseTimingsMs)
+      .map(([k, v]) => `${k}=${String(v)}ms`)
+      .join(" ");
+    lines.push(
+      `WorkerPool: hits=${String(diagnostics.workerPool.hits)} misses=${String(diagnostics.workerPool.misses)} evictions=${String(diagnostics.workerPool.evictions)} managed=${String(diagnostics.workerPool.managedProcesses.length)}`,
+    );
+    lines.push(`PhaseTimings: ${timings || "none"}`);
+    const diskAvail =
+      diagnostics.storage.availableDiskBytes !== undefined
+        ? ` availableDiskBytes=${String(diagnostics.storage.availableDiskBytes)}`
+        : "";
+    lines.push(
+      `Storage: dbBytes=${String(diagnostics.storage.dbBytes)} blobBytes=${String(diagnostics.storage.blobBytes)}${diskAvail} capacityBlocked=${String(diagnostics.storage.capacityBlocked)} gaps=${String(diagnostics.transcriptGapsCount)}`,
+    );
+  } else if (payload.storageCheck !== undefined) {
+    const sc = payload.storageCheck;
+    lines.push(
+      `Storage: dbExists=${String(sc.dbExists)} dbBytes=${String(sc.dbBytes)} blobBytes=${String(sc.blobBytes)} capacityBlocked=${String(sc.capacityBlocked)}`,
+    );
+  }
+  if (payload.storageCheck !== undefined) {
+    const sc = payload.storageCheck;
+    lines.push(
+      `Worktrees: dir=${sc.worktreesDir} ownership=${sc.worktreeOwnershipStatus}${sc.worktreeOwnershipError !== undefined ? ` error=${toSingleSafeLine(sc.worktreeOwnershipError, sc.worktreeOwnershipError)}` : ""}`,
+    );
+    lines.push(
+      `Permissions: configTooBroad=${String(sc.configPermissionsTooBroad)}${sc.configPermissionsMode !== undefined ? ` configMode=${sc.configPermissionsMode}` : ""} identityTooBroad=${String(sc.identityPermissionsTooBroad)}${sc.identityPermissionsMode !== undefined ? ` identityMode=${sc.identityPermissionsMode}` : ""}`,
+    );
+    for (const warning of sc.warnings) {
+      lines.push(`Warning: ${toSingleSafeLine(warning, warning)}`);
+    }
+  }
+  if (payload.configReport !== undefined) {
+    const cr = payload.configReport;
+    lines.push(
+      `ConfigPersisted: state=${cr.persisted.state} mode=${cr.persisted.archiveMode}${cr.persisted.defaultHubUrl !== undefined ? ` defaultHub=${cr.persisted.defaultHubUrl}` : ""} hubs=[${cr.persisted.configuredHubUrls.join(",")}]${cr.persisted.error !== undefined ? ` error=${toSingleSafeLine(cr.persisted.error, cr.persisted.error)}` : ""}`,
+    );
+    lines.push(
+      `ConfigCallerEnv: mode=${cr.callerEnv.archiveMode}${cr.callerEnv.hubUrl !== undefined ? ` hub=${cr.callerEnv.hubUrl}` : ""} hasIngestToken=${String(cr.callerEnv.hasIngestToken)} hasReadToken=${String(cr.callerEnv.hasReadToken)} differsFromEffective=${String(cr.callerEnv.differsFromEffective)}${cr.callerEnv.diffReasons.length > 0 ? ` reasons=${toSingleSafeLine(cr.callerEnv.diffReasons.join("; "), "")}` : ""}`,
+    );
+    lines.push(
+      `ConfigEffective: source=${cr.effective.source} mode=${cr.effective.archiveMode}${cr.effective.archiveHubUrl !== undefined ? ` hub=${cr.effective.archiveHubUrl}` : ""} pendingChanges=${String(cr.hasPendingConfigChanges)}`,
+    );
+  }
+  if (diagnostics !== undefined) {
+    const outboxHub =
+      diagnostics.outbox.configuredHubUrl !== undefined
+        ? ` defaultHub=${diagnostics.outbox.configuredHubUrl}`
+        : " defaultHub=local_only";
+    const outboxSynced =
+      diagnostics.outbox.lastSyncAt !== undefined
+        ? ` lastSyncAt=${diagnostics.outbox.lastSyncAt}`
+        : "";
+    const outboxErr =
+      diagnostics.outbox.lastSyncError !== undefined
+        ? ` lastSyncError=${toSingleSafeLine(diagnostics.outbox.lastSyncError, diagnostics.outbox.lastSyncError)}`
+        : "";
+    lines.push(
+      `Outbox:${outboxHub} totalPendingCount=${String(diagnostics.outbox.pendingCount)} totalPendingBytes=${String(diagnostics.outbox.pendingBytes)} totalAckedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
+    );
+  } else {
+    const defHub = payload.archiveSummary?.defaultHubUrl ?? "local_only";
+    lines.push(`Outbox: defaultHub=${defHub} totalPendingCount=0`);
+  }
+  const hubs = payload.archiveSummary?.hubs ?? diagnostics?.outbox.hubs ?? [];
+  for (const hub of hubs) {
+    const rolePart =
+      hub.isDefault === true ? " default=true" : " default=false";
+    const factAckPart =
+      hub.lastFactAckAt !== undefined
+        ? ` lastFactAckAt=${hub.lastFactAckAt}`
+        : "";
+    const heartbeatPart =
+      hub.lastHeartbeatAt !== undefined
+        ? ` lastHeartbeatAt=${hub.lastHeartbeatAt}`
+        : "";
+    const hubErrPart =
+      hub.lastSyncError !== undefined
+        ? ` lastSyncError=${toSingleSafeLine(hub.lastSyncError, hub.lastSyncError)}`
+        : "";
+    lines.push(
+      `OutboxHub: url=${hub.hubUrl}${rolePart} auth=${hub.authState} pendingCount=${String(hub.pendingCount)} pendingBytes=${String(hub.pendingBytes)} ackedCount=${String(hub.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
+    );
+  }
+  if (hubs.length > 0 && payload.archiveSummary?.scopeNote !== undefined) {
+    lines.push(
+      `ArchiveScope: ${toSingleSafeLine(payload.archiveSummary.scopeNote, payload.archiveSummary.scopeNote)}`,
+    );
+  }
+  for (const proc of diagnostics?.workerPool.managedProcesses ?? []) {
+    lines.push(
+      `WorkerProcess: harness=${proc.harness} pid=${String(proc.pid)} activeSessions=${String(proc.activeSessions)}${proc.idleSince !== undefined ? ` idleSince=${proc.idleSince}` : ""}`,
+    );
+  }
+  const harnesses =
+    payload.harnessesSummary?.harnesses ?? diagnostics?.harnesses ?? [];
+  for (const h of harnesses) {
+    const ver = h.version !== undefined ? ` (${h.version})` : "";
+    const msg =
+      h.message !== undefined
+        ? ` - ${toSingleSafeLine(h.message, h.message)}`
+        : "";
+    lines.push(`Harness ${h.harness}${ver}: ${h.status}${msg}`);
   }
   return text.lines(lines);
 }

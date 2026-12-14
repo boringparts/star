@@ -44,6 +44,25 @@ export type HarnessProbeOutcome = {
   readonly models: readonly CatalogModel[];
 };
 
+export type HarnessQuotaProbeOutcome =
+  | {
+      readonly status: "updated";
+      readonly observedAt: string;
+      readonly snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">;
+    }
+  | {
+      readonly status: "no_data";
+      readonly observedAt: string;
+    }
+  | {
+      readonly status: "probe_failed";
+      readonly observedAt: string;
+      readonly error: string;
+      readonly snapshot?:
+        | Omit<QuotaSnapshot, "snapshotId" | "nodeId">
+        | undefined;
+    };
+
 export type HarnessTurnRequest = {
   readonly sessionId: string;
   readonly turnId: string;
@@ -182,11 +201,19 @@ export type HarnessAdapter = {
   readonly harness: string;
   probe(
     cwd: string,
-    options?: { readonly refresh?: boolean | undefined },
+    options?: {
+      readonly refresh?: boolean | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
   ): Promise<HarnessProbeOutcome>;
   probeQuota?(options?: {
     readonly refresh?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined>;
+  probeQuotaDetailed?(options?: {
+    readonly refresh?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<HarnessQuotaProbeOutcome>;
   runTurn(
     request: HarnessTurnRequest,
     onEvent: (event: HarnessStreamEvent) => void,

@@ -1663,6 +1663,16 @@ export async function ensureDaemonClient(options: {
 }
 
 /**
+ * Builds an Hono RPC client pinned to an already-verified daemon IPC endpoint
+ * without spawning or modifying any daemon state.
+ */
+export function createConnectedDaemonClient(ipcEndpoint: string): DaemonClient {
+  return hc<DaemonApi>("http://star.local", {
+    fetch: createIpcFetch(ipcEndpoint),
+  });
+}
+
+/**
  * Fetches rich `DaemonStatusResult` from an already-connected compatible daemon,
  * falling back to `/healthz` + local config summary when a lightweight mock omits
  * `/v1/daemon/status`.

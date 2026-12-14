@@ -42,6 +42,7 @@ export type CatalogModel = z.output<typeof catalogModelSchema>;
 export const rawCatalogSchema = z.strictObject({
   nodeId: nodeIdSchema,
   observedAt: isoTimestampSchema,
+  observedCwd: z.string().min(1).optional(),
   harnesses: z.array(harnessHealthSchema),
   models: z.array(catalogModelSchema),
 });

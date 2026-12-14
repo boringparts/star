@@ -4,16 +4,14 @@ import {
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
   attachmentIdSchema,
-  catalogModelSchema,
-  daemonDiagnosticsSchema,
   daemonStatusResultSchema,
   daemonStopBlockerSchema,
   daemonStopResultSchema,
+  doctorResponseSchema,
   effortSchema,
   effortSelectionSchema,
   entryIdSchema,
   executionTargetSchema,
-  harnessHealthSchema,
   harnessSchema,
   isoTimestampSchema,
   MAX_MILESTONE_AFTER_SEQ,
@@ -21,6 +19,7 @@ import {
   milestoneControlEventSchema,
   milestoneEventSchema,
   modelSchema,
+  modelsResponseSchema,
   nodeIdSchema,
   nodeSetupResultSchema,
   observedTargetSchema,
@@ -53,15 +52,7 @@ export const modelsInputSchema = z.object({
   refresh: z.boolean().default(false),
 });
 
-export const modelsOutputSchema = z.object({
-  nodeId: nodeIdSchema,
-  observedAt: isoTimestampSchema,
-  archiveMode: archiveModeSchema,
-  archiveHubUrl: z.string().min(1).optional(),
-  archiveConfigError: z.string().min(1).optional(),
-  harnesses: z.array(harnessHealthSchema),
-  models: z.array(catalogModelSchema),
-});
+export const modelsOutputSchema = modelsResponseSchema;
 
 export const createInputSchema = z.object({
   harness: harnessSchema,
@@ -266,13 +257,11 @@ export const doctorInputSchema = z.object({
   refresh: z.boolean().optional(),
 });
 
-export const doctorOutputSchema = z.object({
-  ok: z.boolean(),
-  diagnostics: daemonDiagnosticsSchema,
-});
+export const doctorOutputSchema = doctorResponseSchema;
 
 export const quotaInputSchema = z.object({
   refresh: z.boolean().default(false),
+  harness: harnessSchema.optional(),
 });
 
 export const quotaOutputSchema = quotaResponseSchema;

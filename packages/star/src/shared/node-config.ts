@@ -17,7 +17,17 @@ import {
 import { hostname as getOsHostname } from "node:os";
 import path from "node:path";
 
-import { nodeIdSchema, type DaemonConfigSummary } from "@star/protocol";
+import {
+  daemonDiagnosticsSchema,
+  isoTimestampSchema,
+  nodeIdSchema,
+  type DaemonConfigSummary,
+  type DaemonDiagnostics,
+  type DoctorCallerEnvInput,
+  type DoctorConfigReport,
+  type DoctorEffectiveConfigSummary,
+  type DoctorPersistedConfigSummary,
+} from "@star/protocol";
 import { z } from "zod";
 
 import {
@@ -29,6 +39,7 @@ import {
   type IngestTokenValidationResult,
   type NormalizeHubUrlResult,
 } from "./env.ts";
+import { canonicalizePath } from "./paths.ts";
 
 export {
   isValidIngestToken,
@@ -102,7 +113,7 @@ export const persistedNodeConfigSchema = z
       if (!normalized.ok) {
         ctx.addIssue({
           code: "custom",
-          path: ["hubs", url],
+          path: ["hubs", "<invalid-url>"],
           message: normalized.message,
         });
       } else if (normalized.hubUrl !== url) {
@@ -268,6 +279,7 @@ export type ReadNodeIdentityAnchorResult =
       readonly anchorPath: string;
       readonly identity: NodeIdentityAnchor;
       readonly permissionsTooBroad: boolean;
+      readonly permissionsMode?: string;
     }
   | {
       readonly kind: "corrupt";
@@ -284,6 +296,7 @@ export type ReadNodeConfigResult =
       readonly config: PersistedNodeConfig;
       readonly digest: string;
       readonly permissionsTooBroad: boolean;
+      readonly permissionsMode?: string;
     }
   | {
       readonly kind: "corrupt";
@@ -323,6 +336,24 @@ function assertRegularOrMissingTarget(filePath: string, label: string): void {
   }
 }
 
+function formatValidationIssuePath(issuePath: readonly PropertyKey[]): string {
+  if (issuePath.length === 0) {
+    return "";
+  }
+  const parts: string[] = [];
+  for (let i = 0; i < issuePath.length; i += 1) {
+    const segment = String(issuePath[i]);
+    if (i === 1 && issuePath[0] === "hubs") {
+      if (segment === "<invalid-url>" || !normalizeHubUrl(segment).ok) {
+        parts[0] = "hubs[<invalid-url>]";
+        continue;
+      }
+    }
+    parts.push(segment);
+  }
+  return `${parts.join(".")}: `;
+}
+
 function readStrictJsonFile<TSchema extends z.ZodType>(options: {
   readonly filePath: string;
   readonly label: string;
@@ -334,6 +365,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
       readonly filePath: string;
       readonly value: z.output<TSchema>;
       readonly permissionsTooBroad: boolean;
+      readonly permissionsMode?: string;
     }
   | {
       readonly kind: "corrupt";
@@ -379,6 +411,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
 
   let rawText: string;
   let permissionsTooBroad = false;
+  let permissionsMode: string | undefined;
   let fd: number | undefined;
   try {
     fd = openSync(
@@ -395,7 +428,9 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
       };
     }
     if (process.platform !== "win32") {
-      permissionsTooBroad = (fdStat.mode & 0o077) !== 0;
+      const modeBits = fdStat.mode & 0o777;
+      permissionsTooBroad = (modeBits & 0o077) !== 0;
+      permissionsMode = modeBits.toString(8).padStart(4, "0");
     }
     rawText = readFileSync(fd, "utf8");
   } catch (error) {
@@ -430,12 +465,12 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(rawText);
-  } catch (error) {
+  } catch {
     return {
       kind: "corrupt",
       filePath: options.filePath,
       corruptReason: "invalid_json",
-      error: `Invalid JSON in '${options.filePath}': ${error instanceof Error ? error.message : String(error)}`,
+      error: `Invalid JSON syntax in '${options.filePath}'.`,
     };
   }
 
@@ -443,9 +478,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     const where =
-      issue !== undefined && issue.path.length > 0
-        ? `${issue.path.join(".")}: `
-        : "";
+      issue !== undefined ? formatValidationIssuePath(issue.path) : "";
     return {
       kind: "corrupt",
       filePath: options.filePath,
@@ -459,6 +492,7 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
     filePath: options.filePath,
     value: parsed.data,
     permissionsTooBroad,
+    ...(permissionsMode !== undefined ? { permissionsMode } : {}),
   };
 }
 
@@ -553,6 +587,9 @@ export function readNodeIdentityAnchor(
     anchorPath,
     identity: result.value,
     permissionsTooBroad: result.permissionsTooBroad,
+    ...(result.permissionsMode !== undefined
+      ? { permissionsMode: result.permissionsMode }
+      : {}),
   };
 }
 
@@ -644,6 +681,9 @@ export function readNodeConfig(
     config: result.value,
     digest: computePersistedConfigDigest(result.value),
     permissionsTooBroad: result.permissionsTooBroad,
+    ...(result.permissionsMode !== undefined
+      ? { permissionsMode: result.permissionsMode }
+      : {}),
   };
 }
 
@@ -752,5 +792,380 @@ export function summarizeDaemonConfig(options: {
     ...(archiveConfigError !== undefined ? { archiveConfigError } : {}),
     effectiveSource,
     hasPendingConfigChanges,
+  };
+}
+
+const persistedDiagnosticsFileName = "last-diagnostics.json";
+
+export const persistedDirectoryDiagnosticsEntrySchema = z.object({
+  observedCwd: z.string().min(1),
+  observedAt: isoTimestampSchema,
+  diagnostics: daemonDiagnosticsSchema,
+});
+export type PersistedDirectoryDiagnosticsEntry = z.output<
+  typeof persistedDirectoryDiagnosticsEntrySchema
+>;
+
+export const persistedDiagnosticsStoreSchema = z.object({
+  schemaVersion: z.literal(2),
+  nodeId: nodeIdSchema,
+  nodeReportedCwd: z.string().min(1).optional(),
+  nodeReportedAt: isoTimestampSchema.optional(),
+  byCwd: z.record(z.string(), persistedDirectoryDiagnosticsEntrySchema),
+});
+export type PersistedDiagnosticsStore = z.output<
+  typeof persistedDiagnosticsStoreSchema
+>;
+
+const persistedDiagnosticsFileSchema = z.union([
+  persistedDiagnosticsStoreSchema,
+  daemonDiagnosticsSchema,
+]);
+
+function normalizePersistedDiagnosticsStore(
+  parsed: z.output<typeof persistedDiagnosticsFileSchema>,
+): PersistedDiagnosticsStore {
+  if ("byCwd" in parsed) {
+    return parsed;
+  }
+  const legacyObservedCwd =
+    parsed.observedCwd !== undefined
+      ? canonicalizePath(parsed.observedCwd)
+      : undefined;
+  return {
+    schemaVersion: 2,
+    nodeId: parsed.nodeId,
+    ...(legacyObservedCwd !== undefined
+      ? {
+          nodeReportedCwd: legacyObservedCwd,
+          nodeReportedAt: parsed.observedAt,
+          byCwd: {
+            [legacyObservedCwd]: {
+              observedCwd: legacyObservedCwd,
+              observedAt: parsed.observedAt,
+              diagnostics: { ...parsed, observedCwd: legacyObservedCwd },
+            },
+          },
+        }
+      : {
+          nodeReportedAt: parsed.observedAt,
+          byCwd: {},
+        }),
+  };
+}
+
+function findDirectoryDiagnosticsEntry(
+  store: PersistedDiagnosticsStore,
+  canonicalCwd: string,
+): PersistedDirectoryDiagnosticsEntry | undefined {
+  const direct = store.byCwd[canonicalCwd];
+  if (direct !== undefined) {
+    return direct;
+  }
+  for (const [key, entry] of Object.entries(store.byCwd)) {
+    if (
+      canonicalizePath(key) === canonicalCwd ||
+      canonicalizePath(entry.observedCwd) === canonicalCwd
+    ) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Passively reads the directory-scoped sanitized diagnostics snapshot persisted
+ * by the daemon, without creating directories, files, or SQLite state.
+ * Compatible with legacy single-snapshot files while never attributing an unknown
+ * or different directory's snapshot to the requested directory.
+ */
+export function readPersistedDiagnosticsSnapshot(
+  stateDirRealpath: string,
+  observedCwd: string,
+):
+  | { readonly kind: "missing" }
+  | {
+      readonly kind: "ok";
+      readonly nodeId: string;
+      readonly entry?: PersistedDirectoryDiagnosticsEntry;
+      readonly nodeReportedCwd?: string;
+      readonly nodeReportedAt?: string;
+    }
+  | { readonly kind: "corrupt"; readonly error: string } {
+  const result = readStrictJsonFile({
+    filePath: path.join(stateDirRealpath, persistedDiagnosticsFileName),
+    label: "persisted diagnostics snapshot",
+    schema: persistedDiagnosticsFileSchema,
+  });
+  if (result.kind === "missing") {
+    return { kind: "missing" };
+  }
+  if (result.kind === "corrupt") {
+    return { kind: "corrupt", error: result.error };
+  }
+  const store = normalizePersistedDiagnosticsStore(result.value);
+  const canonicalCwd = canonicalizePath(observedCwd);
+  const entry = findDirectoryDiagnosticsEntry(store, canonicalCwd);
+  return {
+    kind: "ok",
+    nodeId: store.nodeId,
+    ...(entry !== undefined ? { entry } : {}),
+    ...(store.nodeReportedCwd !== undefined
+      ? { nodeReportedCwd: store.nodeReportedCwd }
+      : {}),
+    ...(store.nodeReportedAt !== undefined
+      ? { nodeReportedAt: store.nodeReportedAt }
+      : {}),
+  };
+}
+
+/**
+ * Atomically persists a directory-scoped sanitized diagnostics snapshot (`0o600`)
+ * for read-only offline `doctor --no-refresh` inspection, preserving snapshots for
+ * other previously probed directories of the same node.
+ */
+export function writePersistedDiagnosticsSnapshotAtomic(
+  stateDirRealpath: string,
+  options: {
+    readonly diagnostics: DaemonDiagnostics;
+    readonly observedCwd: string;
+    readonly observedAt: string;
+    readonly nodeReportedCwd?: string;
+    readonly nodeReportedAt?: string;
+  },
+): void {
+  const canonicalCwd = canonicalizePath(options.observedCwd);
+  const validatedDiagnostics = daemonDiagnosticsSchema.parse({
+    ...options.diagnostics,
+    observedCwd: canonicalCwd,
+  });
+  const filePath = path.join(stateDirRealpath, persistedDiagnosticsFileName);
+  const existing = readStrictJsonFile({
+    filePath,
+    label: "persisted diagnostics snapshot",
+    schema: persistedDiagnosticsFileSchema,
+  });
+  const existingStore =
+    existing.kind === "ok"
+      ? normalizePersistedDiagnosticsStore(existing.value)
+      : undefined;
+  const sameNodeStore =
+    existingStore !== undefined &&
+    existingStore.nodeId === validatedDiagnostics.nodeId
+      ? existingStore
+      : undefined;
+
+  const byCwd: Record<string, PersistedDirectoryDiagnosticsEntry> = {
+    ...sameNodeStore?.byCwd,
+    [canonicalCwd]: {
+      observedCwd: canonicalCwd,
+      observedAt: options.observedAt,
+      diagnostics: validatedDiagnostics,
+    },
+  };
+  const nextReportedCwd =
+    options.nodeReportedCwd !== undefined
+      ? canonicalizePath(options.nodeReportedCwd)
+      : sameNodeStore?.nodeReportedCwd;
+  const nextReportedAt =
+    options.nodeReportedAt ??
+    (options.nodeReportedCwd === undefined
+      ? sameNodeStore?.nodeReportedAt
+      : undefined);
+
+  const store = persistedDiagnosticsStoreSchema.parse({
+    schemaVersion: 2,
+    nodeId: validatedDiagnostics.nodeId,
+    ...(nextReportedCwd !== undefined
+      ? { nodeReportedCwd: nextReportedCwd }
+      : {}),
+    ...(nextReportedAt !== undefined ? { nodeReportedAt: nextReportedAt } : {}),
+    byCwd,
+  });
+  writeJsonFile0600Atomic(filePath, store, "persisted diagnostics snapshot");
+}
+
+/**
+ * Extracts a secret-free summary of the caller's environment variables so
+ * `doctor` can compare persisted, callerEnv, and daemon effective config.
+ */
+export function inspectCallerArchiveEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): DoctorCallerEnvInput {
+  const archive = resolveArchiveConfig(env);
+  const rawIngest = env.STAR_HUB_INGEST_TOKEN;
+  const hasIngestToken =
+    typeof rawIngest === "string" && rawIngest.trim().length > 0;
+  const ingestTokenFingerprint = hasIngestToken
+    ? fingerprintToken(rawIngest)
+    : undefined;
+  const rawRead = env.STAR_HUB_READ_TOKEN;
+  const hasReadToken = typeof rawRead === "string" && rawRead.trim().length > 0;
+  const nodeNameCheck = validateNodeNameEnv(env);
+  const errors: string[] = [];
+  if (!archive.ok) {
+    errors.push(archive.message);
+  }
+  if (!nodeNameCheck.ok) {
+    errors.push(nodeNameCheck.message);
+  }
+  return {
+    archiveMode:
+      archive.ok && archive.archiveMode === "hub" ? "hub" : "local_only",
+    ...(archive.ok && archive.archiveMode === "hub"
+      ? { hubUrl: archive.archiveHubUrl }
+      : {}),
+    hasIngestToken,
+    hasReadToken,
+    ...(ingestTokenFingerprint !== undefined ? { ingestTokenFingerprint } : {}),
+    ...(nodeNameCheck.ok && nodeNameCheck.nodeName !== undefined
+      ? { nodeName: nodeNameCheck.nodeName }
+      : {}),
+    ...(errors.length > 0 ? { configError: errors.join("; ") } : {}),
+  };
+}
+
+function summarizePersistedConfigForDoctor(
+  disk: ReadNodeConfigResult,
+): DoctorPersistedConfigSummary {
+  if (disk.kind !== "ok") {
+    return {
+      configPath: disk.configPath,
+      state: disk.kind,
+      ...(disk.kind === "corrupt" ? { error: disk.error } : {}),
+      archiveMode: "local_only",
+      configuredHubUrls: [],
+      configuredHubs: [],
+    };
+  }
+  const hubUrls = Object.keys(disk.config.hubs).toSorted();
+  return {
+    configPath: disk.configPath,
+    state: "ok",
+    archiveMode: disk.config.defaultHubUrl !== null ? "hub" : "local_only",
+    ...(disk.config.defaultHubUrl !== null
+      ? { defaultHubUrl: disk.config.defaultHubUrl }
+      : {}),
+    configuredHubUrls: hubUrls,
+    configuredHubs: hubUrls.map((hubUrl) => {
+      const entry = disk.config.hubs[hubUrl];
+      return {
+        hubUrl,
+        isDefault: disk.config.defaultHubUrl === hubUrl,
+        hasIngestToken:
+          entry !== undefined && entry.ingestToken.trim().length > 0,
+      };
+    }),
+    ...(disk.config.nodeId !== undefined ? { nodeId: disk.config.nodeId } : {}),
+    digest: disk.digest,
+  };
+}
+
+export function buildDoctorConfigReport(options: {
+  readonly diskConfig: ReadNodeConfigResult;
+  readonly identityAnchor: ReadNodeIdentityAnchorResult;
+  readonly callerEnv: DoctorCallerEnvInput;
+  readonly effective: DoctorEffectiveConfigSummary;
+  readonly effectiveNodeId?: string;
+  readonly effectiveIngestTokenFingerprint?: string;
+  readonly hasPendingConfigChanges: boolean;
+}): {
+  readonly configReport: DoctorConfigReport;
+  readonly warnings: string[];
+  readonly configPermissionsTooBroad: boolean;
+  readonly configPermissionsMode?: string;
+  readonly identityPermissionsTooBroad: boolean;
+  readonly identityPermissionsMode?: string;
+} {
+  const persisted = summarizePersistedConfigForDoctor(options.diskConfig);
+  const diffReasons: string[] = [];
+
+  if (options.callerEnv.configError !== undefined) {
+    diffReasons.push(`caller env error: ${options.callerEnv.configError}`);
+  }
+  if (
+    options.callerEnv.nodeName !== undefined &&
+    options.effectiveNodeId !== undefined &&
+    options.callerEnv.nodeName !== options.effectiveNodeId
+  ) {
+    diffReasons.push(
+      `caller STAR_NODE_NAME '${options.callerEnv.nodeName}' differs from node '${options.effectiveNodeId}'`,
+    );
+  }
+  if (options.callerEnv.archiveMode === "hub") {
+    if (options.effective.archiveMode !== "hub") {
+      diffReasons.push(
+        `caller env sets STAR_HUB_URL='${options.callerEnv.hubUrl ?? ""}' while effective archiveMode is local_only`,
+      );
+    } else if (options.callerEnv.hubUrl !== options.effective.archiveHubUrl) {
+      diffReasons.push(
+        `caller STAR_HUB_URL '${options.callerEnv.hubUrl ?? ""}' differs from effective archiveHubUrl '${options.effective.archiveHubUrl ?? ""}'`,
+      );
+    } else if (
+      options.callerEnv.hasIngestToken &&
+      options.effectiveIngestTokenFingerprint !== undefined &&
+      options.callerEnv.ingestTokenFingerprint !==
+        options.effectiveIngestTokenFingerprint
+    ) {
+      diffReasons.push(
+        "caller STAR_HUB_INGEST_TOKEN differs from effective node credential",
+      );
+    }
+  } else if (
+    options.callerEnv.configError === undefined &&
+    options.effective.source === "ephemeral_env"
+  ) {
+    diffReasons.push(
+      "effective config uses ephemeral environment hub archive not set in caller env",
+    );
+  }
+
+  const warnings: string[] = [];
+  const configPermissionsTooBroad =
+    options.diskConfig.kind === "ok" && options.diskConfig.permissionsTooBroad;
+  const configPermissionsMode =
+    options.diskConfig.kind === "ok"
+      ? options.diskConfig.permissionsMode
+      : undefined;
+  if (configPermissionsTooBroad) {
+    warnings.push(
+      `Permissions on '${options.diskConfig.configPath}' are ${configPermissionsMode ?? "too broad"} (too broad); expected 0600.`,
+    );
+  }
+  const identityPermissionsTooBroad =
+    options.identityAnchor.kind === "ok" &&
+    options.identityAnchor.permissionsTooBroad;
+  const identityPermissionsMode =
+    options.identityAnchor.kind === "ok"
+      ? options.identityAnchor.permissionsMode
+      : undefined;
+  if (identityPermissionsTooBroad) {
+    warnings.push(
+      `Permissions on '${options.identityAnchor.anchorPath}' are ${identityPermissionsMode ?? "too broad"} (too broad); expected 0600.`,
+    );
+  }
+
+  return {
+    configReport: {
+      identityState: options.identityAnchor.kind,
+      ...(options.identityAnchor.kind === "corrupt"
+        ? { identityError: options.identityAnchor.error }
+        : {}),
+      persisted,
+      callerEnv: {
+        ...options.callerEnv,
+        differsFromEffective: diffReasons.length > 0,
+        diffReasons,
+      },
+      effective: options.effective,
+      hasPendingConfigChanges: options.hasPendingConfigChanges,
+    },
+    warnings,
+    configPermissionsTooBroad,
+    ...(configPermissionsMode !== undefined ? { configPermissionsMode } : {}),
+    identityPermissionsTooBroad,
+    ...(identityPermissionsMode !== undefined
+      ? { identityPermissionsMode }
+      : {}),
   };
 }

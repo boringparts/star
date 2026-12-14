@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 
 import {
@@ -6,6 +8,7 @@ import {
   closeReceiptSchema,
   createSessionResponseSchema,
   daemonErrorBodySchema,
+  doctorResponseSchema,
   effortSchema,
   gcResponseSchema,
   harnessSchema,
@@ -19,6 +22,8 @@ import {
   milestoneEventSchema,
   milestonesListResponseSchema,
   modelSchema,
+  modelsResponseSchema,
+  quotaResponseSchema,
   requestIdSchema,
   sendTurnResponseSchema,
   sessionLedgerResponseSchema,
@@ -42,6 +47,7 @@ import {
 import type { z } from "zod";
 
 import {
+  createConnectedDaemonClient,
   DaemonRpcError,
   ensureDaemonClient,
   fetchConnectedDaemonStatus,
@@ -52,6 +58,20 @@ import {
 } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
 import { buildCallerArchiveIntent } from "../shared/env.ts";
+import {
+  buildDoctorConfigReport,
+  fingerprintToken,
+  inspectCallerArchiveEnv,
+  readNodeConfig,
+  readNodeIdentityAnchor,
+  readPersistedDiagnosticsSnapshot,
+} from "../shared/node-config.ts";
+import {
+  canonicalizePath,
+  resolveExistingDirectory,
+  resolveStarPaths,
+} from "../shared/paths.ts";
+import { inspectWorktreesDirOwnership } from "../shared/worktree-owner.ts";
 import { executeConfigureNode } from "./configure-node.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
@@ -64,11 +84,17 @@ import type {
   DaemonStatusResult,
   DaemonStopResult,
   DispatchAndWaitCallOptions,
+  DoctorHarnessesSummary,
+  DoctorInput,
+  DoctorResponse,
+  DoctorSnapshotStatus,
+  DoctorStorageSummary,
   ExportSessionInput,
   ExportSessionResult,
   GcInput,
   GcResponse,
   GetAttachmentInput,
+  GetQuotaInput,
   GetSessionLedgerInput,
   GetSessionStatusInput,
   GetSessionTranscriptInput,
@@ -76,12 +102,16 @@ import type {
   GetTranscriptEntryInput,
   GetTranscriptInput,
   GetTurnStatusInput,
+  HubOutboxSyncStatus,
   InterruptInput,
   InterruptResponse,
   InvokeAndWaitInput,
   InvokeAndWaitResult,
   InvokeInput,
   InvokeResult,
+  ListModelsInput,
+  ModelsResponse,
+  QuotaResponse,
   ListSessionsInput,
   ListSessionsResponse,
   MilestoneStreamFrame,
@@ -356,6 +386,48 @@ function resolveCallerCwd(
     }
     throw error;
   }
+}
+
+function validateDirectoryCwd(
+  baseCwdOption: string | undefined,
+  inputCwd: string | undefined,
+  missingCwdHint: string,
+  canonicalize = true,
+): string {
+  const candidateCwd = resolveCallerCwd(
+    baseCwdOption,
+    inputCwd,
+    missingCwdHint,
+  );
+  const existing = resolveExistingDirectory(candidateCwd);
+  if (existing === undefined) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_CWD",
+      status: 422,
+      message: `Working directory does not exist or is not a directory: ${inputCwd ?? candidateCwd}`,
+      retryable: false,
+    });
+  }
+  return canonicalize ? canonicalizePath(existing) : existing;
+}
+
+function validateOptionalBoolean(
+  value: unknown,
+  fieldName: string,
+): boolean | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "boolean") {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Option '${fieldName}' must be a boolean.`,
+      retryable: false,
+    });
+  }
+  return value;
 }
 
 function extractDaemonErrorDetails(
@@ -1892,7 +1964,377 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     }
   }) as StarClient["getAttachment"];
 
+  const buildStoppedPassiveDoctor = (
+    status: DaemonStatusResult,
+    observedCwd: string,
+    effectiveEnv: Readonly<Record<string, string | undefined>>,
+  ): DoctorResponse => {
+    const paths = resolveStarPaths(effectiveEnv, homedir());
+    const identityAnchor = readNodeIdentityAnchor(paths.stateDirRealpath);
+    const expectedNodeId =
+      status.nodeId ??
+      (identityAnchor.kind === "ok"
+        ? identityAnchor.identity.nodeId
+        : undefined);
+    const diskConfig = readNodeConfig(
+      paths.stateDirRealpath,
+      expectedNodeId !== undefined ? { expectedNodeId } : undefined,
+    );
+    const persistedSnapshot = readPersistedDiagnosticsSnapshot(
+      paths.stateDirRealpath,
+      observedCwd,
+    );
+    const hasCompatiblePersisted =
+      persistedSnapshot.kind === "ok" &&
+      (expectedNodeId === undefined ||
+        persistedSnapshot.nodeId === expectedNodeId);
+    const persistedEntry = hasCompatiblePersisted
+      ? persistedSnapshot.entry
+      : undefined;
+    const persistedDiag = persistedEntry?.diagnostics;
+    const persistedNodeReportedCwd = hasCompatiblePersisted
+      ? persistedSnapshot.nodeReportedCwd
+      : undefined;
+    const persistedNodeReportedAt = hasCompatiblePersisted
+      ? persistedSnapshot.nodeReportedAt
+      : undefined;
+
+    const dbPath = path.join(paths.stateDirRealpath, "star.sqlite");
+    const dbExists = existsSync(dbPath);
+    let dbBytes = persistedDiag?.storage.dbBytes ?? 0;
+    if (dbExists) {
+      try {
+        dbBytes = statSync(dbPath).size;
+      } catch {
+        // Ignore stat failures in passive mode.
+      }
+    }
+
+    const worktreeOwnership = inspectWorktreesDirOwnership({
+      worktreesDir: paths.worktreesDir,
+      ownership: {
+        stateDir: paths.stateDirRealpath,
+        nodeId: expectedNodeId ?? "uninitialized",
+      },
+    });
+    const callerEnv = inspectCallerArchiveEnv(effectiveEnv);
+    const effectiveDefaultHubUrl = status.config.archiveHubUrl;
+    const rawEnvIngest = effectiveEnv.STAR_HUB_INGEST_TOKEN?.trim();
+    const persistedTokenForEffective =
+      diskConfig.kind === "ok" && effectiveDefaultHubUrl !== undefined
+        ? diskConfig.config.hubs[effectiveDefaultHubUrl]?.ingestToken
+        : undefined;
+    const effectiveToken =
+      status.config.effectiveSource === "persisted"
+        ? persistedTokenForEffective
+        : rawEnvIngest;
+    const effectiveIngestTokenFingerprint =
+      effectiveToken !== undefined && effectiveToken.length > 0
+        ? fingerprintToken(effectiveToken)
+        : undefined;
+    const configuredHubUrls =
+      diskConfig.kind === "ok"
+        ? Object.keys(diskConfig.config.hubs).toSorted()
+        : [];
+    const configResult = buildDoctorConfigReport({
+      diskConfig,
+      identityAnchor,
+      callerEnv,
+      effective: {
+        source: status.config.effectiveSource,
+        archiveMode: status.config.archiveMode,
+        ...(effectiveDefaultHubUrl !== undefined
+          ? { archiveHubUrl: effectiveDefaultHubUrl }
+          : {}),
+        configuredHubUrls,
+        digest: null,
+      },
+      ...(expectedNodeId !== undefined
+        ? { effectiveNodeId: expectedNodeId }
+        : {}),
+      ...(effectiveIngestTokenFingerprint !== undefined
+        ? { effectiveIngestTokenFingerprint }
+        : {}),
+      hasPendingConfigChanges: status.config.hasPendingConfigChanges,
+    });
+
+    const snapshotAvailable = persistedDiag !== undefined;
+    const snapshotStatus: DoctorSnapshotStatus = snapshotAvailable
+      ? "persisted_stale"
+      : "missing_daemon_stopped";
+    const snapshotMessage = snapshotAvailable
+      ? "Daemon is not running; showing persisted read-only snapshot from disk (no live probes executed)."
+      : persistedSnapshot.kind === "corrupt"
+        ? `Daemon is not running and persisted diagnostics snapshot is corrupt (${persistedSnapshot.error}); start daemon or run 'star doctor'.`
+        : "Daemon is not running and no persisted diagnostics snapshot exists for this directory; start daemon or run 'star doctor' to probe harnesses.";
+
+    const harnesses =
+      persistedDiag !== undefined ? [...persistedDiag.harnesses] : [];
+    const totalCount = harnesses.length;
+    const readyCount = harnesses.filter((h) => h.status === "ready").length;
+    const harnessesSummary: DoctorHarnessesSummary = {
+      probeTriggered: false,
+      snapshotAvailable,
+      totalCount,
+      readyCount,
+      unavailableCount: totalCount - readyCount,
+      allReady:
+        snapshotAvailable && totalCount > 0 && readyCount === totalCount,
+      anyReady: snapshotAvailable && readyCount > 0,
+      canDispatch: false,
+      harnesses,
+    };
+
+    const storageCheck: DoctorStorageSummary = {
+      dbPath,
+      dbExists,
+      dbBytes,
+      blobBytes: persistedDiag?.storage.blobBytes ?? 0,
+      ...(persistedDiag?.storage.availableDiskBytes !== undefined
+        ? { availableDiskBytes: persistedDiag.storage.availableDiskBytes }
+        : {}),
+      capacityBlocked: persistedDiag?.storage.capacityBlocked ?? false,
+      worktreesDir: paths.worktreesDir,
+      worktreeOwnershipStatus: worktreeOwnership.status,
+      ...(worktreeOwnership.status === "conflict"
+        ? { worktreeOwnershipError: worktreeOwnership.message }
+        : {}),
+      configPermissionsTooBroad: configResult.configPermissionsTooBroad,
+      ...(configResult.configPermissionsMode !== undefined
+        ? { configPermissionsMode: configResult.configPermissionsMode }
+        : {}),
+      identityPermissionsTooBroad: configResult.identityPermissionsTooBroad,
+      ...(configResult.identityPermissionsMode !== undefined
+        ? { identityPermissionsMode: configResult.identityPermissionsMode }
+        : {}),
+      warnings: configResult.warnings,
+    };
+
+    let hubs: HubOutboxSyncStatus[];
+    if (persistedDiag?.outbox.hubs !== undefined) {
+      hubs = [...persistedDiag.outbox.hubs];
+    } else if (diskConfig.kind === "ok") {
+      hubs = configuredHubUrls.map((hubUrl) => {
+        const entry = diskConfig.config.hubs[hubUrl];
+        const hasToken =
+          entry !== undefined && entry.ingestToken.trim().length > 0;
+        return {
+          hubUrl,
+          isDefault: diskConfig.config.defaultHubUrl === hubUrl,
+          authState: hasToken ? "ok" : "missing_token",
+          authAvailable: hasToken,
+          authSource: hasToken ? "persisted" : "none",
+          pendingCount: 0,
+          pendingBytes: 0,
+          ackedCount: 0,
+        };
+      });
+    } else {
+      hubs = [];
+    }
+
+    return {
+      ok: false,
+      overallStatus: "unhealthy",
+      daemonRunning: false,
+      snapshotAvailable,
+      snapshotStatus,
+      snapshotMessage,
+      observedCwd,
+      observedAt: persistedEntry?.observedAt ?? new Date().toISOString(),
+      ...(persistedNodeReportedCwd !== undefined
+        ? { nodeReportedCwd: persistedNodeReportedCwd }
+        : {}),
+      ...(persistedNodeReportedAt !== undefined
+        ? { nodeReportedAt: persistedNodeReportedAt }
+        : {}),
+      node: {
+        ...(expectedNodeId !== undefined ? { nodeId: expectedNodeId } : {}),
+        daemonRunning: false,
+        stateDirRealpath: paths.stateDirRealpath,
+        worktreesDir: paths.worktreesDir,
+      },
+      harnessesSummary,
+      storageCheck,
+      configReport: configResult.configReport,
+      archiveSummary: {
+        ...(effectiveDefaultHubUrl !== undefined
+          ? { defaultHubUrl: effectiveDefaultHubUrl }
+          : {}),
+        hubs,
+        scopeNote:
+          "daemon is stopped; no live hub contact performed in passive mode.",
+      },
+      ...(persistedDiag !== undefined ? { diagnostics: persistedDiag } : {}),
+    };
+  };
+
   return {
+    async listModels(
+      input?: ListModelsInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<ModelsResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      const refresh =
+        validateOptionalBoolean(input?.refresh, "refresh") ?? false;
+      const resolvedCwd = validateDirectoryCwd(
+        options?.cwd,
+        input?.cwd,
+        "Current working directory no longer exists; provide an explicit 'cwd'.",
+      );
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.models.$get(
+            {
+              query: {
+                cwd: resolvedCwd,
+                refresh: refresh ? "true" : "false",
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        modelsResponseSchema,
+      );
+    },
+
+    async doctor(
+      input?: DoctorInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<DoctorResponse> {
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
+      assertNotAborted(callOptions?.signal);
+      const refresh =
+        validateOptionalBoolean(input?.refresh, "refresh") ?? true;
+      const observedCwd = validateDirectoryCwd(
+        options?.cwd,
+        input?.cwd,
+        "Current working directory no longer exists; provide an explicit 'cwd'.",
+      );
+      const callerEnv = inspectCallerArchiveEnv(effectiveEnv);
+
+      if (!refresh) {
+        let daemonStatus: DaemonStatusResult;
+        try {
+          daemonStatus = await probeDaemonStatus({
+            env: effectiveEnv,
+            ...(callOptions?.signal !== undefined
+              ? { signal: callOptions.signal }
+              : {}),
+          });
+        } catch (error) {
+          throw mapDaemonConnectError(error, callOptions?.signal);
+        }
+        assertNotAborted(callOptions?.signal);
+        if (!daemonStatus.running) {
+          return buildStoppedPassiveDoctor(
+            daemonStatus,
+            observedCwd,
+            effectiveEnv,
+          );
+        }
+        const existingDaemon = createConnectedDaemonClient(
+          daemonStatus.ipcEndpoint,
+        );
+        let response: Response;
+        try {
+          response = await existingDaemon.v1.doctor.$post(
+            {
+              json: {
+                cwd: observedCwd,
+                refresh: false,
+                callerEnv,
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          );
+        } catch (error) {
+          if (isAbortError(error, callOptions?.signal)) {
+            throw createAbortedError(callOptions?.signal?.reason ?? error);
+          }
+          throw new StarClientError({
+            category: "transport_failed",
+            code: "DAEMON_TRANSPORT_FAILED",
+            message: `Local daemon IPC request failed: ${error instanceof Error ? error.message : String(error)}`,
+            cause: error,
+            retryable: true,
+          });
+        }
+        return await parseJsonContractResponse(
+          response,
+          doctorResponseSchema,
+          callOptions?.signal,
+        );
+      }
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.doctor.$post(
+            {
+              json: {
+                cwd: observedCwd,
+                refresh: true,
+                callerEnv,
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        doctorResponseSchema,
+      );
+    },
+
+    async getQuota(
+      input?: GetQuotaInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<QuotaResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      const refresh =
+        validateOptionalBoolean(input?.refresh, "refresh") ?? false;
+      let validatedHarness: string | undefined;
+      if (input?.harness !== undefined) {
+        const parsedHarness = harnessSchema.safeParse(input.harness);
+        if (!parsedHarness.success) {
+          throw new StarClientError({
+            category: "invalid_argument",
+            code: "INVALID_ARGUMENT",
+            message: `Invalid harness filter '${String(input.harness)}'.`,
+            retryable: false,
+          });
+        }
+        validatedHarness = parsedHarness.data;
+      }
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.quota.$get(
+            {
+              query: {
+                refresh: refresh ? "true" : "false",
+                ...(validatedHarness !== undefined
+                  ? { harness: validatedHarness }
+                  : {}),
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        quotaResponseSchema,
+      );
+    },
+
     async listSessions(
       input?: ListSessionsInput,
       callOptions?: RequestCallOptions,
@@ -1960,10 +2402,11 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       const allRepos = input?.allRepos === true;
       const includeClosed = input?.includeClosed === true;
       const resolvedCwd = !allRepos
-        ? resolveCallerCwd(
+        ? validateDirectoryCwd(
             options?.cwd,
             input?.cwd,
             "Current working directory no longer exists; provide an explicit 'cwd' or set 'allRepos: true'.",
+            false,
           )
         : undefined;
 

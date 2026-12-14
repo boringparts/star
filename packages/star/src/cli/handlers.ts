@@ -1,16 +1,13 @@
-import path from "node:path";
-
 import {
   transcriptAttachmentRefSchema,
   type AgentSession,
-  type ArchiveMode,
-  type DaemonDiagnostics,
   type DaemonStatusResult,
   type DaemonStopResult,
+  type DoctorResponse,
   type GcResponse,
   type InterruptResponse,
+  type ModelsResponse,
   type QuotaResponse,
-  type RawCatalog,
   type SessionArchiveSyncStatus,
   type SessionLedgerResponse,
   type SessionStatusResponse,
@@ -32,7 +29,6 @@ import {
   type NodeSetupResult,
   type StarClientErrorCategory,
 } from "../client/index.ts";
-import { ensureDaemonClient, type DaemonClient } from "../rpc/ensure-daemon.ts";
 import { parseIngestTokenFromStdin } from "../shared/node-config.ts";
 
 export type StarCliDependencies = {
@@ -44,32 +40,53 @@ export type StarCliDependencies = {
   readonly waitTimeoutMs?: number;
 };
 
-export async function connectDaemon(
+export type CliSdkFailure = {
+  readonly kind: "failure";
+  readonly category: StarClientErrorCategory;
+  readonly code: string;
+  readonly message: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+};
+
+export type CliSdkResult<T> =
+  | { readonly kind: "ok"; readonly data: T }
+  | CliSdkFailure;
+
+async function runCliSdkCall<T>(
   deps: StarCliDependencies,
-): Promise<DaemonClient> {
-  const { client } = await ensureDaemonClient({ env: deps.env });
-  return client;
+  fn: (client: ReturnType<typeof createStarClient>) => Promise<T>,
+): Promise<CliSdkResult<T>> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const data = await fn(client);
+    return { kind: "ok", data };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    throw error;
+  }
 }
 
 export async function fetchModelsCatalog(
   deps: StarCliDependencies,
   input: { readonly cwd?: string | undefined; readonly refresh: boolean },
-): Promise<
-  RawCatalog & {
-    readonly archiveMode: ArchiveMode;
-    readonly archiveHubUrl?: string;
-    readonly archiveConfigError?: string;
-  }
-> {
-  const client = await connectDaemon(deps);
-  const resolvedCwd = path.resolve(deps.cwd, input.cwd ?? ".");
-  const res = await client.v1.models.$get({
-    query: {
-      cwd: resolvedCwd,
-      refresh: input.refresh ? "true" : "false",
-    },
-  });
-  return await res.json();
+): Promise<CliSdkResult<ModelsResponse>> {
+  return await runCliSdkCall(deps, (client) =>
+    client.listModels(
+      {
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        refresh: input.refresh,
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    ),
+  );
 }
 
 export type RejectionResult = {
@@ -805,29 +822,34 @@ export async function executeDoctorCommand(
     readonly cwd?: string | undefined;
     readonly refresh?: boolean | undefined;
   },
-): Promise<{ readonly ok: boolean; readonly diagnostics: DaemonDiagnostics }> {
-  const client = await connectDaemon(deps);
-  const resolvedCwd = path.resolve(deps.cwd, input.cwd ?? ".");
-  const res = await client.v1.doctor.$post({
-    json: {
-      cwd: resolvedCwd,
-      refresh: input.refresh ?? true,
-    },
-  });
-  return await res.json();
+): Promise<CliSdkResult<DoctorResponse>> {
+  return await runCliSdkCall(deps, (client) =>
+    client.doctor(
+      {
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        ...(input.refresh !== undefined ? { refresh: input.refresh } : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    ),
+  );
 }
 
 export async function executeQuotaCommand(
   deps: StarCliDependencies,
-  input: { readonly refresh?: boolean | undefined },
-): Promise<QuotaResponse> {
-  const client = await connectDaemon(deps);
-  const res = await client.v1.quota.$get({
-    query: {
-      refresh: input.refresh === true ? "true" : "false",
-    },
-  });
-  return await res.json();
+  input: {
+    readonly refresh?: boolean | undefined;
+    readonly harness?: string | undefined;
+  },
+): Promise<CliSdkResult<QuotaResponse>> {
+  return await runCliSdkCall(deps, (client) =>
+    client.getQuota(
+      {
+        ...(input.refresh !== undefined ? { refresh: input.refresh } : {}),
+        ...(input.harness !== undefined ? { harness: input.harness } : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    ),
+  );
 }
 
 export type DaemonCommandFailure = {

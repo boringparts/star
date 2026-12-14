@@ -3,18 +3,39 @@ import type {
   AgentSessionLifecycle,
   AgentSessionSummaryStatus,
   ArchiveMode,
+  CatalogModel,
   CloseReceipt,
   DaemonConfigState,
   DaemonConfigSummary,
+  DaemonDiagnostics,
   DaemonRuntimeSummary,
   DaemonStatusResult,
   DaemonStopBlocker,
   DaemonStopBlockerReason,
   DaemonStopResult,
+  DoctorArchiveSummary,
+  DoctorCallerEnvSummary,
+  DoctorConfigReport,
+  DoctorConfiguredHubEntry,
+  DoctorEffectiveConfigSummary,
+  DoctorHarnessesSummary,
+  DoctorNodeSummary,
+  DoctorOverallStatus,
+  DoctorPersistedConfigSummary,
+  DoctorResponse,
+  DoctorSnapshotStatus,
+  DoctorStorageSummary,
+  DoctorWorktreeOwnershipStatus,
   EffectiveArchiveSource,
   EffortSelection,
   ExecutionTarget,
   GcResponse,
+  HarnessHealth,
+  HarnessHealthStatus,
+  HarnessQuotaState,
+  HubOutboxAuthSource,
+  HubOutboxAuthState,
+  HubOutboxSyncStatus,
   IgnoredLegacyUnknownTurn,
   InterruptResponse,
   KnownHarness,
@@ -22,9 +43,12 @@ import type {
   MilestoneControlType,
   MilestoneEvent,
   MilestoneKind,
+  ModelsResponse,
   NodeSetupAction,
   NodeSetupResult,
   ObservedTarget,
+  QuotaRefreshOutcome,
+  QuotaResponse,
   QuotaSnapshot,
   QuotaWindow,
   QuotaWindowScope,
@@ -65,18 +89,39 @@ export type {
   AgentSessionLifecycle,
   AgentSessionSummaryStatus,
   ArchiveMode,
+  CatalogModel,
   CloseReceipt,
   DaemonConfigState,
   DaemonConfigSummary,
+  DaemonDiagnostics,
   DaemonRuntimeSummary,
   DaemonStatusResult,
   DaemonStopBlocker,
   DaemonStopBlockerReason,
   DaemonStopResult,
+  DoctorArchiveSummary,
+  DoctorCallerEnvSummary,
+  DoctorConfigReport,
+  DoctorConfiguredHubEntry,
+  DoctorEffectiveConfigSummary,
+  DoctorHarnessesSummary,
+  DoctorNodeSummary,
+  DoctorOverallStatus,
+  DoctorPersistedConfigSummary,
+  DoctorResponse,
+  DoctorSnapshotStatus,
+  DoctorStorageSummary,
+  DoctorWorktreeOwnershipStatus,
   EffectiveArchiveSource,
   EffortSelection,
   ExecutionTarget,
   GcResponse,
+  HarnessHealth,
+  HarnessHealthStatus,
+  HarnessQuotaState,
+  HubOutboxAuthSource,
+  HubOutboxAuthState,
+  HubOutboxSyncStatus,
   IgnoredLegacyUnknownTurn,
   InterruptResponse,
   KnownHarness,
@@ -84,9 +129,12 @@ export type {
   MilestoneControlType,
   MilestoneEvent,
   MilestoneKind,
+  ModelsResponse,
   NodeSetupAction,
   NodeSetupResult,
   ObservedTarget,
+  QuotaRefreshOutcome,
+  QuotaResponse,
   QuotaSnapshot,
   QuotaWindow,
   QuotaWindowScope,
@@ -468,11 +516,53 @@ export type WaitForTurnsInput = {
   readonly pollSliceMs?: number;
 };
 
+/** Input for discovering harnesses and models scoped to a working directory. */
+export type ListModelsInput = {
+  /** Working directory for catalog observation (defaults to client cwd). */
+  readonly cwd?: string | undefined;
+  /** Bypass cached directory catalog and force live harness probing. */
+  readonly refresh?: boolean | undefined;
+};
+
+/** Input for inspecting node diagnostics passively or with live harness probing. */
+export type DoctorInput = {
+  /** Working directory for harness diagnostics (defaults to client cwd). */
+  readonly cwd?: string | undefined;
+  /** Re-probe harnesses (`true`, default) or passively read cached/persisted state (`false`). */
+  readonly refresh?: boolean | undefined;
+};
+
+/** Input for reading cached or refreshed quota snapshots and harness refresh state. */
+export type GetQuotaInput = {
+  /** Refresh live quota probes before returning snapshots (`false` by default). */
+  readonly refresh?: boolean | undefined;
+  /** Optional harness identifier to filter snapshots and refresh state. */
+  readonly harness?: KnownHarness | (string & {}) | undefined;
+};
+
 /**
  * Typed Node.js client for interacting with the local `star` node daemon
  * over IPC without spawning a shell or bypassing daemon rules.
  */
 export interface StarClient {
+  /** Discovers native models and harness health observed for a working directory. */
+  listModels(
+    input?: ListModelsInput,
+    options?: RequestCallOptions,
+  ): Promise<ModelsResponse>;
+
+  /** Inspects node diagnostics (`refresh: false` stays strictly passive and never starts a stopped daemon). */
+  doctor(
+    input?: DoctorInput,
+    options?: RequestCallOptions,
+  ): Promise<DoctorResponse>;
+
+  /** Reads cached or refreshed per-harness quota snapshots and refresh states. */
+  getQuota(
+    input?: GetQuotaInput,
+    options?: RequestCallOptions,
+  ): Promise<QuotaResponse>;
+
   listSessions(
     input?: ListSessionsInput,
     options?: RequestCallOptions,

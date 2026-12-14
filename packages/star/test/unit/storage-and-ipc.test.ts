@@ -18,7 +18,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import { portableExportRecordSchema } from "@star/protocol";
+import { canonicalSha256, portableExportRecordSchema } from "@star/protocol";
 
 import { createDaemonApp } from "../../src/daemon/app.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
@@ -27,10 +27,13 @@ import {
   ensurePersistedNodeId,
   generateDefaultNodeId,
   parseIngestTokenFromStdin,
+  persistedNodeConfigSchema,
   readNodeConfig,
   readNodeIdentityAnchor,
+  readPersistedDiagnosticsSnapshot,
   validateNodeNameEnv,
   writeNodeConfigAtomic,
+  writePersistedDiagnosticsSnapshotAtomic,
 } from "../../src/shared/node-config.ts";
 import {
   canonicalizePath,
@@ -624,6 +627,77 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.equal(corrupt.kind, "corrupt");
       const afterCorrupt = ensurePersistedNodeId(realTarget, "node-gamma");
       assert.equal(afterCorrupt.kind, "corrupt");
+
+      // Corrupt JSON near ingestToken must never leak raw V8 SyntaxError context fragments.
+      const bareSyntaxSecret = "TOP_SECRET_BARE_SYNTAX_4411";
+      writeFileSync(
+        path.join(realTarget, "config.json"),
+        `{"schemaVersion":1,"defaultHubUrl":null,"hubs":{"http://127.0.0.1:4310":{"ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"}},"updatedAt":"2026-01-01T00:00:00.000Z"}`,
+        "utf8",
+      );
+      const bareSyntaxCorrupt = readNodeConfig(realTarget);
+      assert.equal(bareSyntaxCorrupt.kind, "corrupt");
+      if (bareSyntaxCorrupt.kind === "corrupt") {
+        assert.equal(bareSyntaxCorrupt.corruptReason, "invalid_json");
+        assert.equal(bareSyntaxCorrupt.error.includes(bareSyntaxSecret), false);
+        assert.equal(bareSyntaxCorrupt.error.includes("TOP_SECRET"), false);
+        assert.equal(bareSyntaxCorrupt.error.includes('"estToken"'), false);
+      }
+
+      // Invalid hubs URL keys with embedded credentials or query tokens must be redacted in schema paths and errors.
+      const embeddedPass = "EMBEDDED_SECRET_7766";
+      const querySecret = "QUERY_SECRET_8899";
+      const badHubInputs = [
+        {
+          url: `http://admin:${embeddedPass}@127.0.0.1:4310`,
+          secret: embeddedPass,
+          ingestToken: "tok_val_1",
+        },
+        {
+          url: `http://127.0.0.1:4310?token=${querySecret}`,
+          secret: querySecret,
+          ingestToken: "tok_val_2",
+        },
+        {
+          url: `http://admin:${embeddedPass}@127.0.0.1:4310`,
+          secret: embeddedPass,
+          ingestToken: "",
+        },
+      ] as const;
+      for (const badCase of badHubInputs) {
+        const candidateCfg = {
+          schemaVersion: 1,
+          defaultHubUrl: null,
+          hubs: {
+            [badCase.url]: {
+              ingestToken: badCase.ingestToken,
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          },
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        };
+        const schemaCheck = persistedNodeConfigSchema.safeParse(candidateCfg);
+        assert.equal(schemaCheck.success, false);
+        if (!schemaCheck.success && badCase.ingestToken.length > 0) {
+          assert.equal(
+            schemaCheck.error.issues.some((i) => i.path.includes(badCase.url)),
+            false,
+          );
+        }
+        writeFileSync(
+          path.join(realTarget, "config.json"),
+          JSON.stringify(candidateCfg, null, 2),
+          "utf8",
+        );
+        const badHubCorrupt = readNodeConfig(realTarget);
+        assert.equal(badHubCorrupt.kind, "corrupt");
+        if (badHubCorrupt.kind === "corrupt") {
+          assert.equal(badHubCorrupt.corruptReason, "invalid_schema");
+          assert.match(badHubCorrupt.error, /hubs\[<invalid-url>\]/u);
+          assert.equal(badHubCorrupt.error.includes(badCase.secret), false);
+          assert.equal(badHubCorrupt.error.includes(badCase.url), false);
+        }
+      }
 
       // StarStorage reports whether node_id was already initialized prior to open.
       const dbPath = path.join(realTarget, "star.sqlite");
@@ -1706,6 +1780,220 @@ void describe("IPC endpoint and SQLite storage", () => {
     }
   });
 
+  void it("preserves valid watermarks and 429 errors across harness_quota_state transitions and filters local_only_turn snapshots", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-qstate-"));
+    try {
+      const storage = new StarStorage({
+        dbPath: path.join(dir, "star.sqlite"),
+        stateDir: dir,
+        nodeId: "node-qstate",
+        daemonInstanceId: "dmn_qstate",
+        minFreeDiskBytes: 0,
+      });
+
+      const validSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "mcode",
+          observedAt: "2026-01-01T00:00:00.000Z",
+          windows: [
+            {
+              scope: "account",
+              windowKey: "daily",
+              usedPercent: 30,
+              remainingPercent: 70,
+            },
+          ],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "node_probe",
+        },
+      );
+      const localTurnSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "mcode",
+          observedAt: "2026-01-01T00:05:00.000Z",
+          rateLimitError: "429 Too Many Requests",
+          windows: [],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "local_only_turn",
+        },
+      );
+      assert.equal(localTurnSnap.rateLimitError, "429 Too Many Requests");
+
+      // Only the node_probe snapshot is queued for hub sync; local_only_turn is never enqueued or reported to hub telemetry.
+      const nodeProbeMcode = storage.getLatestQuotaSnapshots({
+        harness: "mcode",
+        originScopes: ["node_probe"],
+      });
+      assert.equal(nodeProbeMcode.length, 1);
+      assert.deepStrictEqual(nodeProbeMcode[0], validSnap);
+      assert.equal(
+        canonicalSha256(nodeProbeMcode[0]),
+        canonicalSha256(validSnap),
+      );
+
+      // Snapshot rows are immutable per snapshotId: validSnap is returned verbatim rather than rewriting localTurnSnap.snapshotId.
+      const projectedMcode = storage.getLatestQuotaSnapshots({
+        harness: "mcode",
+      })[0];
+      assert.deepStrictEqual(projectedMcode, validSnap);
+      assert.equal(canonicalSha256(projectedMcode), canonicalSha256(validSnap));
+
+      // Archiveable business-turn 429 snapshots after a valid node_probe snapshot must ALSO keep every snapshotId immutable in getLatestQuotaSnapshots() and outbox.
+      const codexValidSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "codex",
+          observedAt: "2026-01-01T00:02:00.000Z",
+          windows: [
+            {
+              scope: "account",
+              windowKey: "five_hour",
+              usedPercent: 25,
+              remainingPercent: 75,
+            },
+          ],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "node_probe",
+        },
+      );
+      const codexArchiveTurnSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "codex",
+          observedAt: "2026-01-01T00:06:00.000Z",
+          rateLimitError: "429 Too Many Requests",
+          windows: [],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "archiveable_turn",
+        },
+      );
+      const pendingBatch = storage.readPendingOutboxBatch({
+        targetHubUrl: "http://127.0.0.1:9999",
+      });
+      const outboxQuotaRows = (pendingBatch?.sentRows ?? []).filter(
+        (row) => row.factKind === "quota_snapshot",
+      );
+      assert.equal(
+        outboxQuotaRows.find((r) => r.factId === codexValidSnap.snapshotId)
+          ?.factHash,
+        canonicalSha256(codexValidSnap),
+      );
+      assert.equal(
+        outboxQuotaRows.find(
+          (r) => r.factId === codexArchiveTurnSnap.snapshotId,
+        )?.factHash,
+        canonicalSha256(codexArchiveTurnSnap),
+      );
+
+      // Telemetry (`originScopes: ["node_probe"]`) and unfiltered snapshot lookups MUST both return raw immutable codexValidSnap.
+      const codexTelemetry = storage.getLatestQuotaSnapshots({
+        harness: "codex",
+        originScopes: ["node_probe"],
+      })[0];
+      assert.deepStrictEqual(codexTelemetry, codexValidSnap);
+      assert.equal(
+        canonicalSha256(codexTelemetry),
+        canonicalSha256(codexValidSnap),
+      );
+      const codexUnfiltered = storage.getLatestQuotaSnapshots({
+        harness: "codex",
+      })[0];
+      assert.deepStrictEqual(codexUnfiltered, codexValidSnap);
+      assert.equal(
+        canonicalSha256(codexUnfiltered),
+        canonicalSha256(codexValidSnap),
+      );
+
+      // Recording no_data / probe_failed refresh outcomes in harness_quota_state preserves both lastValidWindows and 429 rateLimitError across scopes.
+      storage.recordHarnessQuotaState({
+        harness: "mcode",
+        lastRefreshAt: "2026-01-01T00:10:00.000Z",
+        lastRefreshOutcome: "no_data",
+      });
+      storage.recordHarnessQuotaState({
+        harness: "codex",
+        lastRefreshAt: "2026-01-01T00:10:00.000Z",
+        lastRefreshOutcome: "probe_failed",
+        lastRefreshError: "429 Too Many Requests",
+      });
+
+      const states = storage.listHarnessQuotaStates({
+        knownHarnesses: ["codex", "opencode", "agy", "mcode"],
+      });
+      const mcodeState = states.find((entry) => entry.harness === "mcode");
+      assert.equal(mcodeState?.lastRefreshOutcome, "no_data");
+      assert.equal(mcodeState?.lastRefreshAt, "2026-01-01T00:10:00.000Z");
+      assert.equal(mcodeState?.lastValidObservedAt, "2026-01-01T00:00:00.000Z");
+      assert.equal(mcodeState?.lastValidWindows?.[0]?.usedPercent, 30);
+      assert.equal(mcodeState?.rateLimitError, "429 Too Many Requests");
+      assert.equal(mcodeState?.rateLimitObservedAt, "2026-01-01T00:05:00.000Z");
+
+      const codexState = states.find((entry) => entry.harness === "codex");
+      assert.equal(codexState?.lastRefreshOutcome, "probe_failed");
+      assert.equal(codexState?.lastRefreshError, "429 Too Many Requests");
+      assert.equal(codexState?.lastValidObservedAt, "2026-01-01T00:02:00.000Z");
+      assert.equal(codexState?.lastValidWindows?.[0]?.usedPercent, 25);
+      assert.equal(codexState?.rateLimitError, "429 Too Many Requests");
+      assert.equal(codexState?.rateLimitObservedAt, "2026-01-01T00:06:00.000Z");
+
+      // Error-only harness returns raw error snapshot verbatim when no valid watermark exists.
+      const opencodeAuthSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "opencode",
+          observedAt: "2026-01-01T00:07:00.000Z",
+          authError: "401 Unauthorized",
+          windows: [],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "local_only_turn",
+        },
+      );
+      const opencodeLatest = storage.getLatestQuotaSnapshots({
+        harness: "opencode",
+      })[0];
+      assert.deepStrictEqual(opencodeLatest, opencodeAuthSnap);
+      assert.equal(
+        canonicalSha256(opencodeLatest),
+        canonicalSha256(opencodeAuthSnap),
+      );
+
+      // A newer healthy snapshot clears stale rateLimitError while keeping latest valid windows.
+      storage.saveQuotaSnapshot({
+        harness: "mcode",
+        observedAt: "2026-01-01T00:15:00.000Z",
+        windows: [
+          {
+            scope: "account",
+            windowKey: "daily",
+            usedPercent: 10,
+            remainingPercent: 90,
+          },
+        ],
+      });
+      storage.recordHarnessQuotaState({
+        harness: "mcode",
+        lastRefreshAt: "2026-01-01T00:15:00.000Z",
+        lastRefreshOutcome: "updated",
+      });
+      const recovered = storage
+        .listHarnessQuotaStates({ harness: "mcode" })
+        .find((entry) => entry.harness === "mcode");
+      assert.equal(recovered?.lastRefreshOutcome, "updated");
+      assert.equal(recovered?.rateLimitError, undefined);
+      assert.equal(recovered?.lastValidWindows?.[0]?.remainingPercent, 90);
+      storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   void it("tracks and filters quota_snapshots by origin_scope and never enqueues local_only_turn snapshots to outbox", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-quota-scope-"));
     try {
@@ -2244,8 +2532,103 @@ void describe("IPC endpoint and SQLite storage", () => {
         ),
         payloadB,
       );
-
       storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("isolates persisted diagnostics snapshots per directory and safely handles legacy single-snapshot files", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-persisted-diag-"));
+    try {
+      const stateDir = path.join(dir, "state");
+      const dirA = path.join(dir, "proj-a");
+      const dirB = path.join(dir, "proj-b");
+      const dirC = path.join(dir, "proj-c");
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      mkdirSync(dirA, { recursive: true });
+      mkdirSync(dirB, { recursive: true });
+      mkdirSync(dirC, { recursive: true });
+
+      const baseDiag = (
+        observedAt: string,
+        harnessStatus: "ready" | "not_found",
+        observedCwd?: string,
+      ) => ({
+        nodeId: "node-diag-test",
+        pid: 4242,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        observedAt,
+        ...(observedCwd !== undefined ? { observedCwd } : {}),
+        tracingEnabled: false,
+        workerPool: { hits: 0, misses: 0, evictions: 0, managedProcesses: [] },
+        phaseTimingsMs: {},
+        storage: { dbBytes: 128, blobBytes: 0, capacityBlocked: false },
+        outbox: { pendingCount: 0, pendingBytes: 0, ackedCount: 0 },
+        harnesses: [{ harness: "mcode", status: harnessStatus, observedAt }],
+        transcriptGapsCount: 0,
+      });
+
+      // 1. Legacy single snapshot WITHOUT observedCwd must not be attributed to any directory.
+      writeFileSync(
+        path.join(stateDir, "last-diagnostics.json"),
+        JSON.stringify(baseDiag("2026-01-01T00:01:00.000Z", "ready")),
+        "utf8",
+      );
+      const legacyUnknown = readPersistedDiagnosticsSnapshot(stateDir, dirA);
+      assert.equal(legacyUnknown.kind, "ok");
+      if (legacyUnknown.kind === "ok") {
+        assert.equal(legacyUnknown.entry, undefined);
+        assert.equal(legacyUnknown.nodeReportedAt, "2026-01-01T00:01:00.000Z");
+      }
+
+      // 2. Legacy single snapshot WITH observedCwd=dirA matches dirA only, never dirB.
+      writeFileSync(
+        path.join(stateDir, "last-diagnostics.json"),
+        JSON.stringify(baseDiag("2026-01-01T00:02:00.000Z", "ready", dirA)),
+        "utf8",
+      );
+      const legacyMatchA = readPersistedDiagnosticsSnapshot(stateDir, dirA);
+      assert.equal(legacyMatchA.kind, "ok");
+      if (legacyMatchA.kind === "ok") {
+        assert.equal(legacyMatchA.entry?.observedCwd, canonicalizePath(dirA));
+        assert.equal(
+          legacyMatchA.entry?.observedAt,
+          "2026-01-01T00:02:00.000Z",
+        );
+      }
+      const legacyMissB = readPersistedDiagnosticsSnapshot(stateDir, dirB);
+      assert.equal(legacyMissB.kind, "ok");
+      if (legacyMissB.kind === "ok") {
+        assert.equal(legacyMissB.entry, undefined);
+        assert.equal(legacyMissB.nodeReportedCwd, canonicalizePath(dirA));
+      }
+
+      // 3. Multi-directory v2 writes preserve dirA while adding dirB, leaving dirC absent.
+      writePersistedDiagnosticsSnapshotAtomic(stateDir, {
+        diagnostics: baseDiag("2026-01-01T00:03:00.000Z", "not_found", dirB),
+        observedCwd: dirB,
+        observedAt: "2026-01-01T00:03:00.000Z",
+        nodeReportedCwd: dirA,
+        nodeReportedAt: "2026-01-01T00:02:30.000Z",
+      });
+      const readA = readPersistedDiagnosticsSnapshot(stateDir, dirA);
+      const readB = readPersistedDiagnosticsSnapshot(stateDir, dirB);
+      const readC = readPersistedDiagnosticsSnapshot(stateDir, dirC);
+      assert.equal(readA.kind, "ok");
+      assert.equal(readB.kind, "ok");
+      assert.equal(readC.kind, "ok");
+      if (readA.kind === "ok" && readB.kind === "ok" && readC.kind === "ok") {
+        assert.equal(readA.entry?.diagnostics.harnesses[0]?.status, "ready");
+        assert.equal(
+          readB.entry?.diagnostics.harnesses[0]?.status,
+          "not_found",
+        );
+        assert.equal(readB.entry?.observedAt, "2026-01-01T00:03:00.000Z");
+        assert.equal(readC.entry, undefined);
+        assert.equal(readC.nodeReportedCwd, canonicalizePath(dirA));
+        assert.equal(readC.nodeReportedAt, "2026-01-01T00:02:30.000Z");
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

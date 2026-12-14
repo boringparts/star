@@ -45,6 +45,7 @@ import {
   type DaemonDiagnostics,
   type EffortSelection,
   type ExecutionTarget,
+  type HarnessQuotaState,
   type HubIngestAttachment,
   type HubIngestBatchAck,
   type HubIngestBatchRequest,
@@ -56,6 +57,7 @@ import {
   type MilestoneKind,
   type ObservedTarget,
   type PortableExportRecord,
+  type QuotaRefreshOutcome,
   type QuotaSnapshot,
   type SessionArchiveSyncStatus,
   type TargetDivergence,
@@ -873,6 +875,13 @@ export class StarStorage {
         rate_limit_error TEXT,
         windows_json TEXT NOT NULL,
         origin_scope TEXT NOT NULL DEFAULT 'node_probe'
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS harness_quota_state (
+        harness TEXT PRIMARY KEY,
+        last_refresh_at TEXT NOT NULL,
+        last_refresh_outcome TEXT NOT NULL,
+        last_refresh_error TEXT
       ) STRICT;
 
       CREATE TABLE IF NOT EXISTS outbox (
@@ -3463,7 +3472,10 @@ export class StarStorage {
         options.targetHubUrl.length > 0
           ? canonicalizeOptionalHubUrl(options.targetHubUrl)
           : undefined;
-      if (canonicalTargetHubUrl !== undefined) {
+      if (
+        canonicalTargetHubUrl !== undefined &&
+        originScope !== "local_only_turn"
+      ) {
         this.#enqueueOutboxFactInTx({
           targetHubUrl: canonicalTargetHubUrl,
           factKind: "quota_snapshot",
@@ -3473,6 +3485,32 @@ export class StarStorage {
         });
       }
       return saved;
+    });
+  }
+
+  recordHarnessQuotaState(options: {
+    readonly harness: string;
+    readonly lastRefreshAt: string;
+    readonly lastRefreshOutcome: QuotaRefreshOutcome;
+    readonly lastRefreshError?: string;
+  }): void {
+    this.#inImmediateTransaction(() => {
+      this.#db
+        .prepare(
+          `INSERT INTO harness_quota_state (
+             harness, last_refresh_at, last_refresh_outcome, last_refresh_error
+           ) VALUES (?, ?, ?, ?)
+           ON CONFLICT(harness) DO UPDATE SET
+             last_refresh_at = excluded.last_refresh_at,
+             last_refresh_outcome = excluded.last_refresh_outcome,
+             last_refresh_error = excluded.last_refresh_error`,
+        )
+        .run(
+          options.harness,
+          options.lastRefreshAt,
+          options.lastRefreshOutcome,
+          options.lastRefreshError ?? null,
+        );
     });
   }
 
@@ -5802,63 +5840,212 @@ export class StarStorage {
     };
   }
 
-  getLatestQuotaSnapshotForHarness(
-    harness: string,
-    options?: { readonly originScopes?: readonly QuotaSnapshotOriginScope[] },
-  ): QuotaSnapshot | undefined {
-    const originScopes = options?.originScopes;
-    if (originScopes !== undefined && originScopes.length === 0) {
-      return undefined;
-    }
-    const scopeClause =
-      originScopes === undefined
-        ? ""
-        : ` AND origin_scope IN (${originScopes.map(() => "?").join(", ")})`;
-    const params: SQLInputValue[] =
-      originScopes === undefined ? [harness] : [harness, ...originScopes];
-    const raw = this.#db
-      .prepare(
-        `SELECT * FROM quota_snapshots
-         WHERE harness = ?${scopeClause}
-         ORDER BY observed_at DESC, rowid DESC
-         LIMIT 1`,
-      )
-      .get(...params);
-    return raw === undefined
-      ? undefined
-      : this.#projectQuotaSnapshotRow(asPlainRow(raw));
-  }
-
-  getLatestQuotaSnapshots(options?: {
+  #collectQuotaProjectionByHarness(options?: {
+    readonly harness?: string;
     readonly originScopes?: readonly QuotaSnapshotOriginScope[];
-  }): readonly QuotaSnapshot[] {
+  }): {
+    readonly newestByHarness: Map<string, QuotaSnapshot>;
+    readonly validByHarness: Map<string, QuotaSnapshot>;
+    readonly rateLimitByHarness: Map<string, QuotaSnapshot>;
+    readonly authErrByHarness: Map<string, QuotaSnapshot>;
+  } {
     const originScopes = options?.originScopes;
     if (originScopes !== undefined && originScopes.length === 0) {
-      return [];
+      return {
+        newestByHarness: new Map(),
+        validByHarness: new Map(),
+        rateLimitByHarness: new Map(),
+        authErrByHarness: new Map(),
+      };
     }
-    const whereClause =
-      originScopes === undefined
-        ? ""
-        : `WHERE origin_scope IN (${originScopes.map(() => "?").join(", ")}) `;
-    const params: SQLInputValue[] =
-      originScopes === undefined ? [] : [...originScopes];
-    const rows = this.#db
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (options?.harness !== undefined) {
+      clauses.push("harness = ?");
+      params.push(options.harness);
+    }
+    if (originScopes !== undefined) {
+      clauses.push(
+        `origin_scope IN (${originScopes.map(() => "?").join(", ")})`,
+      );
+      params.push(...originScopes);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const snapshotRows = this.#db
       .prepare(
         `SELECT * FROM quota_snapshots
-         ${whereClause}ORDER BY observed_at DESC, rowid DESC`,
+         ${whereSql}
+         ORDER BY observed_at DESC, rowid DESC`,
       )
       .all(...params)
       .map(asPlainRow);
 
-    const latestByHarness = new Map<string, QuotaSnapshot>();
-    for (const row of rows) {
-      const harness = reqStr(row, "harness");
-      if (latestByHarness.has(harness)) {
-        continue;
+    const newestByHarness = new Map<string, QuotaSnapshot>();
+    const validByHarness = new Map<string, QuotaSnapshot>();
+    const rateLimitByHarness = new Map<string, QuotaSnapshot>();
+    const rateLimitSettled = new Set<string>();
+    const authErrByHarness = new Map<string, QuotaSnapshot>();
+    const authErrSettled = new Set<string>();
+
+    for (const row of snapshotRows) {
+      const snap = this.#projectQuotaSnapshotRow(row);
+      if (!newestByHarness.has(snap.harness)) {
+        newestByHarness.set(snap.harness, snap);
       }
-      latestByHarness.set(harness, this.#projectQuotaSnapshotRow(row));
+      if (snap.windows.length > 0 && !validByHarness.has(snap.harness)) {
+        validByHarness.set(snap.harness, snap);
+      }
+      const isHealthyUpdatedSnapshot =
+        snap.windows.length > 0 &&
+        snap.rateLimitError === undefined &&
+        snap.authError === undefined;
+      if (!rateLimitSettled.has(snap.harness)) {
+        if (snap.rateLimitError !== undefined) {
+          rateLimitByHarness.set(snap.harness, snap);
+          rateLimitSettled.add(snap.harness);
+        } else if (isHealthyUpdatedSnapshot) {
+          rateLimitSettled.add(snap.harness);
+        }
+      }
+      if (!authErrSettled.has(snap.harness)) {
+        if (snap.authError !== undefined) {
+          authErrByHarness.set(snap.harness, snap);
+          authErrSettled.add(snap.harness);
+        } else if (isHealthyUpdatedSnapshot) {
+          authErrSettled.add(snap.harness);
+        }
+      }
     }
-    return [...latestByHarness.values()];
+
+    return {
+      newestByHarness,
+      validByHarness,
+      rateLimitByHarness,
+      authErrByHarness,
+    };
+  }
+
+  getLatestQuotaSnapshotForHarness(
+    harness: string,
+    options?: { readonly originScopes?: readonly QuotaSnapshotOriginScope[] },
+  ): QuotaSnapshot | undefined {
+    return this.getLatestQuotaSnapshots({
+      harness,
+      ...(options?.originScopes !== undefined
+        ? { originScopes: options.originScopes }
+        : {}),
+    })[0];
+  }
+
+  getLatestQuotaSnapshots(options?: {
+    readonly harness?: string;
+    readonly originScopes?: readonly QuotaSnapshotOriginScope[];
+  }): readonly QuotaSnapshot[] {
+    const { newestByHarness, validByHarness } =
+      this.#collectQuotaProjectionByHarness(options);
+
+    // Preserve row immutability per snapshotId (never splice windows onto another row's ID).
+    const snapshots: QuotaSnapshot[] = [];
+    for (const [harness, newest] of newestByHarness.entries()) {
+      snapshots.push(validByHarness.get(harness) ?? newest);
+    }
+    return snapshots;
+  }
+
+  listHarnessQuotaStates(options?: {
+    readonly harness?: string;
+    readonly knownHarnesses?: readonly string[];
+  }): readonly HarnessQuotaState[] {
+    const stateRows = (
+      options?.harness !== undefined
+        ? this.#db
+            .prepare("SELECT * FROM harness_quota_state WHERE harness = ?")
+            .all(options.harness)
+        : this.#db.prepare("SELECT * FROM harness_quota_state").all()
+    ).map(asPlainRow);
+
+    const stateByHarness = new Map<
+      string,
+      {
+        readonly lastRefreshAt: string;
+        readonly lastRefreshOutcome: QuotaRefreshOutcome;
+        readonly lastRefreshError?: string;
+      }
+    >();
+    for (const row of stateRows) {
+      const harness = reqStr(row, "harness");
+      const rawOutcome = reqStr(row, "last_refresh_outcome");
+      const lastRefreshOutcome: QuotaRefreshOutcome =
+        rawOutcome === "updated" ||
+        rawOutcome === "no_data" ||
+        rawOutcome === "probe_failed"
+          ? rawOutcome
+          : "probe_failed";
+      const lastRefreshError = optStr(row, "last_refresh_error");
+      stateByHarness.set(harness, {
+        lastRefreshAt: reqStr(row, "last_refresh_at"),
+        lastRefreshOutcome,
+        ...(lastRefreshError !== undefined ? { lastRefreshError } : {}),
+      });
+    }
+
+    const {
+      newestByHarness,
+      validByHarness,
+      rateLimitByHarness,
+      authErrByHarness,
+    } = this.#collectQuotaProjectionByHarness(
+      options?.harness !== undefined ? { harness: options.harness } : undefined,
+    );
+
+    const harnesses = new Set<string>([
+      ...stateByHarness.keys(),
+      ...newestByHarness.keys(),
+    ]);
+    if (options?.knownHarnesses !== undefined) {
+      for (const harness of options.knownHarnesses) {
+        if (options.harness === undefined || options.harness === harness) {
+          harnesses.add(harness);
+        }
+      }
+    }
+
+    return [...harnesses].toSorted().map((harness): HarnessQuotaState => {
+      const state = stateByHarness.get(harness);
+      const valid = validByHarness.get(harness);
+      const rateLimit = rateLimitByHarness.get(harness);
+      const auth = authErrByHarness.get(harness);
+      return {
+        harness,
+        ...(state !== undefined
+          ? {
+              lastRefreshAt: state.lastRefreshAt,
+              lastRefreshOutcome: state.lastRefreshOutcome,
+              ...(state.lastRefreshError !== undefined
+                ? { lastRefreshError: state.lastRefreshError }
+                : {}),
+            }
+          : {}),
+        ...(valid !== undefined
+          ? {
+              lastValidObservedAt: valid.observedAt,
+              lastValidWindows: valid.windows,
+            }
+          : {}),
+        ...(rateLimit?.rateLimitError !== undefined
+          ? {
+              rateLimitObservedAt: rateLimit.observedAt,
+              rateLimitError: rateLimit.rateLimitError,
+            }
+          : {}),
+        ...(auth?.authError !== undefined
+          ? {
+              authErrorObservedAt: auth.observedAt,
+              authError: auth.authError,
+            }
+          : {}),
+      };
+    });
   }
 
   getStorageAndOutboxStats(): {

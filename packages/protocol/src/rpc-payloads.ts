@@ -8,6 +8,13 @@ import {
 import {
   daemonDiagnosticsSchema,
   daemonStopBlockerSchema,
+  doctorArchiveSummarySchema,
+  doctorConfigReportSchema,
+  doctorHarnessesSummarySchema,
+  doctorNodeSummarySchema,
+  doctorOverallStatusSchema,
+  doctorSnapshotStatusSchema,
+  doctorStorageSummarySchema,
   effectiveArchiveSourceSchema,
   hubOutboxAuthStateSchema,
   ignoredLegacyUnknownTurnSchema,
@@ -51,7 +58,11 @@ import {
   transcriptRecordSchema,
   transcriptToolCallSchema,
 } from "./transcript.ts";
-import { quotaSnapshotSchema, usageLedgerEntrySchema } from "./usage.ts";
+import {
+  harnessQuotaStateSchema,
+  quotaSnapshotSchema,
+  usageLedgerEntrySchema,
+} from "./usage.ts";
 import {
   retainedWorktreeEntrySchema,
   workspaceModeSchema,
@@ -162,6 +173,20 @@ export const modelsQuerySchema = z.object({
   refresh: z.enum(["true", "false"]).optional(),
 });
 export type ModelsQuery = z.output<typeof modelsQuerySchema>;
+
+export const modelsResponseSchema = z.object({
+  nodeId: nodeIdSchema,
+  observedAt: isoTimestampSchema,
+  observedCwd: z.string().min(1),
+  nodeReportedCwd: z.string().min(1).optional(),
+  nodeReportedAt: isoTimestampSchema.optional(),
+  harnesses: z.array(harnessHealthSchema),
+  models: z.array(catalogModelSchema),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  archiveConfigError: z.string().min(1).optional(),
+});
+export type ModelsResponse = z.output<typeof modelsResponseSchema>;
 
 const sessionPageLimitQuerySchema = z
   .string()
@@ -404,27 +429,56 @@ export type SessionLedgerResponse = z.output<
   typeof sessionLedgerResponseSchema
 >;
 
+export const doctorCallerEnvInputSchema = z.object({
+  archiveMode: archiveModeSchema,
+  hubUrl: z.string().min(1).optional(),
+  hasIngestToken: z.boolean(),
+  hasReadToken: z.boolean(),
+  ingestTokenFingerprint: z.string().min(1).optional(),
+  nodeName: z.string().min(1).optional(),
+  configError: z.string().min(1).optional(),
+});
+export type DoctorCallerEnvInput = z.output<typeof doctorCallerEnvInputSchema>;
+
 export const doctorRequestSchema = z.object({
   cwd: z.string().min(1).optional(),
   refresh: z.boolean().optional(),
+  callerEnv: doctorCallerEnvInputSchema.optional(),
 });
 export type DoctorRequest = z.output<typeof doctorRequestSchema>;
 
 export const doctorResponseSchema = z.object({
   ok: z.boolean(),
-  diagnostics: daemonDiagnosticsSchema,
+  overallStatus: doctorOverallStatusSchema.optional(),
+  daemonRunning: z.boolean().optional(),
+  snapshotAvailable: z.boolean().optional(),
+  snapshotStatus: doctorSnapshotStatusSchema.optional(),
+  snapshotMessage: z.string().min(1).optional(),
+  observedCwd: z.string().min(1).optional(),
+  observedAt: isoTimestampSchema.optional(),
+  nodeReportedCwd: z.string().min(1).optional(),
+  nodeReportedAt: isoTimestampSchema.optional(),
+  node: doctorNodeSummarySchema.optional(),
+  harnessesSummary: doctorHarnessesSummarySchema.optional(),
+  storageCheck: doctorStorageSummarySchema.optional(),
+  configReport: doctorConfigReportSchema.optional(),
+  archiveSummary: doctorArchiveSummarySchema.optional(),
+  diagnostics: daemonDiagnosticsSchema.optional(),
 });
 export type DoctorResponse = z.output<typeof doctorResponseSchema>;
 
 export const quotaQuerySchema = z.object({
   refresh: z.enum(["true", "false"]).optional(),
+  harness: harnessSchema.optional(),
 });
 export type QuotaQuery = z.output<typeof quotaQuerySchema>;
 
 export const quotaResponseSchema = z.object({
   nodeId: nodeIdSchema,
   observedAt: isoTimestampSchema,
+  refreshed: z.boolean().default(false),
   snapshots: z.array(quotaSnapshotSchema),
+  harnessStates: z.array(harnessQuotaStateSchema).default([]),
 });
 export type QuotaResponse = z.output<typeof quotaResponseSchema>;
 

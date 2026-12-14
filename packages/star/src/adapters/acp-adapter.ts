@@ -10,6 +10,7 @@ import type {
   TurnUnknownReason,
 } from "@star/protocol";
 
+import { createAbortError, throwIfAborted } from "../shared/abort.ts";
 import { isProcessGroupAlive } from "../shared/process.ts";
 import {
   ACP_PROTOCOL_VERSION,
@@ -47,6 +48,7 @@ import {
 import type {
   HarnessAdapter,
   HarnessProbeOutcome,
+  HarnessQuotaProbeOutcome,
   HarnessStreamEvent,
   HarnessTurnDispatchInfo,
   HarnessTurnOutcome,
@@ -218,9 +220,6 @@ export class AcpAdapter implements HarnessAdapter {
   readonly #activeQuotaChildPids = new Set<number>();
   #lastQuotaRefreshMs = 0;
   #quotaRefreshPromise: Promise<void> | undefined;
-  #latestQuotaSnapshot:
-    | Omit<QuotaSnapshot, "snapshotId" | "nodeId">
-    | undefined;
   #shuttingDown = false;
 
   constructor(options: AcpAdapterOptions) {
@@ -278,12 +277,18 @@ export class AcpAdapter implements HarnessAdapter {
     return ["acp"];
   }
 
-  async #readVerifiedVersion(command: string, cwd: string): Promise<string> {
+  async #readVerifiedVersion(
+    command: string,
+    cwd: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    throwIfAborted(signal);
     const { stdout } = await execFileAsync(command, ["--version"], {
       cwd,
       env: buildManagedHarnessEnv(this.#daemonEnv),
       timeout: ACP_CONTROL_RPC_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
+      ...(signal !== undefined ? { signal } : {}),
     });
     const parsed =
       this.#flavor === "agy"
@@ -331,21 +336,32 @@ export class AcpAdapter implements HarnessAdapter {
     return nonEmptyTrimmed(this.#daemonEnv.STAR_DISABLE_AGY_QUOTA) !== "1";
   }
 
-  async #fetchAgyQuota(): Promise<
-    Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
-  > {
-    if (this.#flavor !== "agy" || this.#shuttingDown) {
-      return undefined;
-    }
+  async #fetchAgyQuotaDetailed(
+    signal?: AbortSignal,
+  ): Promise<HarnessQuotaProbeOutcome> {
+    throwIfAborted(signal);
     const observedAt = new Date().toISOString();
+    if (this.#flavor !== "agy" || this.#shuttingDown) {
+      return {
+        status: "probe_failed",
+        observedAt,
+        error: "Adapter is shutting down or does not support agy usage probe.",
+      };
+    }
     const command = resolveExecutableOnPath(
       this.#commandName,
       this.#daemonEnv.PATH,
     );
     if (command === undefined) {
-      return undefined;
+      return {
+        status: "probe_failed",
+        observedAt,
+        error: `Executable '${this.#commandName}' was not found on daemon PATH.`,
+      };
     }
     const controller = new AbortController();
+    const forwardAbort = () => controller.abort();
+    signal?.addEventListener("abort", forwardAbort, { once: true });
     this.#activeQuotaAbortControllers.add(controller);
     try {
       const { stdout: usageStdout } = await new Promise<{
@@ -458,14 +474,50 @@ export class AcpAdapter implements HarnessAdapter {
           finishIfReady();
         });
       });
-      const parsed = parseAgyUsageOutput(usageStdout, observedAt);
-      if (parsed !== undefined) {
-        this.#latestQuotaSnapshot = parsed;
+      throwIfAborted(signal);
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(usageStdout);
+      } catch {
+        return {
+          status: "probe_failed",
+          observedAt,
+          error: "agy usage --json returned invalid JSON.",
+        };
       }
-      return parsed;
+      if (
+        typeof rawJson !== "object" ||
+        rawJson === null ||
+        Array.isArray(rawJson)
+      ) {
+        return {
+          status: "probe_failed",
+          observedAt,
+          error: "agy usage --json returned a non-object payload.",
+        };
+      }
+      const parsed = parseAgyUsageOutput(usageStdout, observedAt);
+      if (parsed === undefined || parsed.windows.length === 0) {
+        return {
+          status: "no_data",
+          observedAt,
+        };
+      }
+      return {
+        status: "updated",
+        observedAt,
+        snapshot: parsed,
+      };
     } catch (error) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
       if (this.#shuttingDown || controller.signal.aborted) {
-        return undefined;
+        return {
+          status: "probe_failed",
+          observedAt,
+          error: "Adapter usage probe cancelled during shutdown.",
+        };
       }
       const errObj = isPlainRecord(error) ? error : undefined;
       const stderr =
@@ -483,18 +535,35 @@ export class AcpAdapter implements HarnessAdapter {
       const kind = classifyAcpRpcAuthOrRecoverableError({ message });
       if (kind === "auth_failed" || kind === "rate_limited") {
         return {
-          harness: this.harness,
+          status: "probe_failed",
           observedAt,
-          ...(kind === "auth_failed"
-            ? { authError: message }
-            : { rateLimitError: message }),
-          windows: [],
+          error: message,
+          snapshot: {
+            harness: this.harness,
+            observedAt,
+            ...(kind === "auth_failed"
+              ? { authError: message }
+              : { rateLimitError: message }),
+            windows: [],
+          },
         };
       }
-      return undefined;
+      return {
+        status: "probe_failed",
+        observedAt,
+        error: message,
+      };
     } finally {
+      signal?.removeEventListener("abort", forwardAbort);
       this.#activeQuotaAbortControllers.delete(controller);
     }
+  }
+
+  async #fetchAgyQuota(): Promise<
+    Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
+  > {
+    const detailed = await this.#fetchAgyQuotaDetailed();
+    return detailed.status === "updated" ? detailed.snapshot : undefined;
   }
 
   #trackQuotaPromise<T>(promise: Promise<T>): Promise<T> {
@@ -520,7 +589,7 @@ export class AcpAdapter implements HarnessAdapter {
         ...(errCode === "auth_failed"
           ? { authError: message }
           : { rateLimitError: message }),
-        windows: this.#latestQuotaSnapshot?.windows ?? [],
+        windows: [],
       },
     });
   }
@@ -558,7 +627,14 @@ export class AcpAdapter implements HarnessAdapter {
     this.#quotaRefreshPromise = task;
   }
 
-  async probe(cwd: string): Promise<HarnessProbeOutcome> {
+  async probe(
+    cwd: string,
+    options?: {
+      readonly refresh?: boolean | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ): Promise<HarnessProbeOutcome> {
+    throwIfAborted(options?.signal);
     const observedAt = new Date().toISOString();
     const command = resolveExecutableOnPath(
       this.#commandName,
@@ -581,8 +657,12 @@ export class AcpAdapter implements HarnessAdapter {
       cliVersion = await this.#readVerifiedVersion(
         command,
         resolvePooledWorkerCwd(this.#daemonEnv, cwd),
+        options?.signal,
       );
     } catch (error) {
+      if (options?.signal?.aborted) {
+        throw createAbortError();
+      }
       const message = error instanceof Error ? error.message : String(error);
       const isVersionError = /Unsupported|Unable to parse/iu.test(message);
       return {
@@ -597,23 +677,30 @@ export class AcpAdapter implements HarnessAdapter {
       };
     }
 
+    throwIfAborted(options?.signal);
     const client = new JsonRpcStdioClient({
       command,
       args: this.buildSpawnArgs(),
       cwd: resolvePooledWorkerCwd(this.#daemonEnv, cwd),
       env: buildManagedHarnessEnv(this.#daemonEnv),
     });
+    const onAbort = () => {
+      void client.terminate();
+    };
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
 
     let init: AcpInitializeInfo | undefined;
     let probeSessionId: string | undefined;
 
     try {
       init = await this.#initializeClient(client, cliVersion);
+      throwIfAborted(options?.signal);
       const rawSession = await client.request(
         "session/new",
         { cwd, mcpServers: [] },
         ACP_CONTROL_RPC_TIMEOUT_MS,
       );
+      throwIfAborted(options?.signal);
       const created = acpSessionCreateOrLoadResultSchema.parse(rawSession);
       probeSessionId = created.sessionId;
       const baseConfig = created.configOptions ?? [];
@@ -638,6 +725,7 @@ export class AcpAdapter implements HarnessAdapter {
           if (opt.value === modelOption.currentValue) {
             continue;
           }
+          throwIfAborted(options?.signal);
           const rawUpdated = await client.request(
             "session/set_config_option",
             {
@@ -671,6 +759,9 @@ export class AcpAdapter implements HarnessAdapter {
       };
       return { health, models };
     } catch (error) {
+      if (options?.signal?.aborted) {
+        throw createAbortError();
+      }
       const rpcCode =
         error instanceof JsonRpcProtocolError ? error.rpcCode : undefined;
       const message = error instanceof Error ? error.message : String(error);
@@ -694,7 +785,12 @@ export class AcpAdapter implements HarnessAdapter {
         models: [],
       };
     } finally {
-      if (init?.capabilities.supportsClose && probeSessionId !== undefined) {
+      options?.signal?.removeEventListener("abort", onAbort);
+      if (
+        !options?.signal?.aborted &&
+        init?.capabilities.supportsClose &&
+        probeSessionId !== undefined
+      ) {
         await client
           .request("session/close", { sessionId: probeSessionId }, 5_000)
           .catch(() => undefined);
@@ -703,11 +799,18 @@ export class AcpAdapter implements HarnessAdapter {
     }
   }
 
-  async probeQuota(): Promise<
-    Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined
-  > {
+  async probeQuotaDetailed(options?: {
+    readonly refresh?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<HarnessQuotaProbeOutcome> {
+    throwIfAborted(options?.signal);
+    const observedAt = new Date().toISOString();
     if (this.#shuttingDown) {
-      return undefined;
+      return {
+        status: "probe_failed",
+        observedAt,
+        error: "Adapter is shutting down.",
+      };
     }
     if (this.#flavor === "mcode") {
       const command = resolveExecutableOnPath(
@@ -715,22 +818,44 @@ export class AcpAdapter implements HarnessAdapter {
         this.#daemonEnv.PATH,
       );
       if (command === undefined) {
-        return undefined;
+        return {
+          status: "probe_failed",
+          observedAt,
+          error: `Executable '${this.#commandName}' was not found on daemon PATH.`,
+        };
       }
       return {
-        harness: this.harness,
-        observedAt: new Date().toISOString(),
-        windows: [],
+        status: "no_data",
+        observedAt,
       };
     }
     if (
       this.#flavor !== "agy" ||
       nonEmptyTrimmed(this.#daemonEnv.STAR_DISABLE_AGY_QUOTA) === "1"
     ) {
-      return undefined;
+      return {
+        status: "no_data",
+        observedAt,
+      };
     }
     this.#lastQuotaRefreshMs = Date.now();
-    return await this.#trackQuotaPromise(this.#fetchAgyQuota());
+    return await this.#trackQuotaPromise(
+      this.#fetchAgyQuotaDetailed(options?.signal),
+    );
+  }
+
+  async probeQuota(options?: {
+    readonly refresh?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<Omit<QuotaSnapshot, "snapshotId" | "nodeId"> | undefined> {
+    const detailed = await this.probeQuotaDetailed(options);
+    if (detailed.status === "updated") {
+      return detailed.snapshot;
+    }
+    if (detailed.status === "probe_failed") {
+      return detailed.snapshot;
+    }
+    return undefined;
   }
 
   async runTurn(

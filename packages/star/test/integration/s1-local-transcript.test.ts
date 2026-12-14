@@ -55,10 +55,10 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
       assert.ok(trapAddr !== null && typeof trapAddr !== "string");
       const externalTrapUrl = `http://127.0.0.1:${String(trapAddr.port)}/never-fetch.png`;
 
-      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      await withIsolatedTestEnv(t, { installAgy: true }, async (envCtx) => {
         const inlineBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
         envCtx.writeFakeConfig({
-          harnessVersion: "2.2.0",
+          harnessVersion: "1.5.30",
           authenticated: true,
           quotaWindows: [
             {
@@ -172,7 +172,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
         // Create an empty session S_empty and verify valid empty transcript & ledger.
         const sEmptyRes = await client.v1.sessions.$post({
           json: {
-            harness: "mcode",
+            harness: "agy",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -206,7 +206,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
         // Create two-turn session S1 and another session S2.
         const inv1Res = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "mcode",
+            harness: "agy",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -242,7 +242,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
 
         const invOtherRes = await client.v1.sessions.invoke.$post({
           json: {
-            harness: "mcode",
+            harness: "agy",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: envCtx.repoDir,
@@ -987,7 +987,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
     "exposes star transcript, entry, attachment, and ledger CLI commands with JSON/text parity, --help hygiene, usage exit=2, and STAR_MANAGED blocking",
     { timeout: 60_000 },
     async (t) => {
-      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      await withIsolatedTestEnv(t, { installAgy: true }, async (envCtx) => {
         const cliHelpCheck = async (cmd: string) => {
           const helpRes = await runSourceCliCommand({
             args: [cmd, "--help"],
@@ -1084,7 +1084,7 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
         const externalUri = `http://127.0.0.1:${String(extAddr.port)}/remote-only.bin`;
 
         envCtx.writeFakeConfig({
-          harnessVersion: "2.3.0",
+          harnessVersion: "1.5.30",
           authenticated: true,
           quotaWindows: [
             {
@@ -1525,7 +1525,7 @@ process.stdin.resume();
           args: [
             "create",
             "--harness",
-            "mcode",
+            "agy",
             "--model",
             "acme/shared-model",
             "--workspace",
@@ -1572,7 +1572,7 @@ process.stdin.resume();
           args: [
             "invoke",
             "--harness",
-            "mcode",
+            "agy",
             "--model",
             "acme/shared-model",
             "--workspace",
