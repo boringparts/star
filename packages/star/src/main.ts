@@ -1886,7 +1886,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
               const res = await executeTranscriptCommand(dependencies, input);
               if (res.kind === "not_found") {
                 return outcome.failure.notFound({
-                  id: input.turn ?? input.id,
+                  id:
+                    res.code === "SESSION_NOT_FOUND" ||
+                    res.code === "TARGET_NOT_FOUND"
+                      ? input.id
+                      : (input.turn ?? input.id),
                   message: res.message,
                 });
               }
@@ -2003,7 +2007,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
               const res = await executeEntryCommand(dependencies, input);
               if (res.kind === "not_found") {
                 return outcome.failure.notFound({
-                  id: input.entryId,
+                  id:
+                    res.code === "SESSION_NOT_FOUND" &&
+                    input.session !== undefined
+                      ? input.session
+                      : input.entryId,
                   message: res.message,
                 });
               }
@@ -2132,7 +2140,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
               const res = await executeAttachmentCommand(dependencies, input);
               if (res.kind === "not_found") {
                 return outcome.failure.notFound({
-                  id: input.attachmentId,
+                  id:
+                    res.code === "SESSION_NOT_FOUND" &&
+                    input.session !== undefined
+                      ? input.session
+                      : input.attachmentId,
                   message: res.message,
                 });
               }

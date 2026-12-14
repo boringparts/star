@@ -913,7 +913,11 @@ export async function executeQuotaCommand(
 
 export type TranscriptCommandResult =
   | { readonly kind: "ok"; readonly data: SessionTranscriptResponse }
-  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
   | {
       readonly kind: "conflict";
       readonly code: string;
@@ -945,7 +949,7 @@ export async function executeTranscriptCommand(
   } catch (error) {
     if (isStarClientError(error)) {
       if (error.category === "not_found") {
-        return { kind: "not_found", message: error.message };
+        return { kind: "not_found", code: error.code, message: error.message };
       }
       if (
         error.category === "state_conflict" ||
@@ -982,7 +986,11 @@ export async function executeTranscriptCommand(
 
 export type EntryCommandResult =
   | { readonly kind: "ok"; readonly data: TranscriptRecord }
-  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
   | {
       readonly kind: "conflict";
       readonly code: string;
@@ -1013,7 +1021,7 @@ export async function executeEntryCommand(
   } catch (error) {
     if (isStarClientError(error)) {
       if (error.category === "not_found") {
-        return { kind: "not_found", message: error.message };
+        return { kind: "not_found", code: error.code, message: error.message };
       }
       if (error.category === "state_conflict") {
         const existingSessionId =
@@ -1052,7 +1060,11 @@ export type AttachmentCommandResult =
         readonly originalName?: string;
       };
     }
-  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
   | {
       readonly kind: "external_reference";
       readonly code: string;
@@ -1111,7 +1123,7 @@ export async function executeAttachmentCommand(
   } catch (error) {
     if (isStarClientError(error)) {
       if (error.category === "not_found") {
-        return { kind: "not_found", message: error.message };
+        return { kind: "not_found", code: error.code, message: error.message };
       }
       if (
         error.category === "state_conflict" &&
@@ -1172,7 +1184,11 @@ export async function executeAttachmentCommand(
 
 export type LedgerCommandResult =
   | { readonly kind: "ok"; readonly data: SessionLedgerResponse }
-  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
   | {
       readonly kind: "failure";
       readonly category: StarClientErrorCategory;
@@ -1194,7 +1210,7 @@ export async function executeLedgerCommand(
   } catch (error) {
     if (isStarClientError(error)) {
       if (error.category === "not_found") {
-        return { kind: "not_found", message: error.message };
+        return { kind: "not_found", code: error.code, message: error.message };
       }
       return {
         kind: "failure",

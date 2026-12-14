@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -14,6 +15,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { createStarClient, isStarClientError } from "@star/star/client";
 
@@ -536,8 +538,21 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
       const mockDir = mkdtempSync(path.join(tmpdir(), "star-t16-mock-"));
       const mockSockDir = mkdtempSync(path.join(tmpdir(), "smk-"));
       const mockSocket = path.join(mockSockDir, "m.sock");
-      let attMode: "bad_hash" | "truncated" | "slow_abort" | "bad_json_tx" =
-        "bad_hash";
+      let attMode:
+        | "bad_hash"
+        | "truncated"
+        | "slow_abort"
+        | "large_2mb_stream"
+        | "bad_json_tx" = "bad_hash";
+      const largeStreamEvents: {
+        bytesSent: number;
+        closedEarly: boolean;
+        readonly closePromises: Promise<void>[];
+      } = {
+        bytesSent: 0,
+        closedEarly: false,
+        closePromises: [],
+      };
 
       const mockServer = http.createServer((req, res) => {
         const reqPath = new URL(req.url ?? "/", "http://star.local").pathname;
@@ -582,6 +597,49 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
               }
             }, 4000);
             res.on("close", () => clearTimeout(timer));
+            return;
+          }
+          if (attMode === "large_2mb_stream") {
+            const totalTargetBytes = 2 * 1024 * 1024;
+            const chunk = Buffer.alloc(64 * 1024, 0x5a);
+            let sent = 0;
+            let finishedNormally = false;
+            res.writeHead(200, {
+              "content-type": "application/octet-stream",
+              "content-length": String(totalTargetBytes),
+            });
+            res.write(chunk);
+            sent += chunk.byteLength;
+            largeStreamEvents.bytesSent = sent;
+            const timer = setInterval(() => {
+              if (res.destroyed || res.writableEnded) {
+                clearInterval(timer);
+                return;
+              }
+              const nextSize = Math.min(
+                chunk.byteLength,
+                totalTargetBytes - sent,
+              );
+              if (nextSize > 0) {
+                res.write(chunk.subarray(0, nextSize));
+                sent += nextSize;
+                largeStreamEvents.bytesSent = sent;
+              }
+              if (sent >= totalTargetBytes) {
+                finishedNormally = true;
+                clearInterval(timer);
+                res.end();
+              }
+            }, 40);
+            largeStreamEvents.closePromises.push(
+              new Promise<void>((resolve) => {
+                res.on("close", () => {
+                  clearInterval(timer);
+                  largeStreamEvents.closedEarly = !finishedNormally;
+                  resolve();
+                });
+              }),
+            );
             return;
           }
         }
@@ -727,6 +785,153 @@ void describe("S1 local transcript, entry, attachment, and ledger routes", () =>
         (err: unknown) =>
           isStarClientError(err) && err.category === "invalid_argument",
       );
+
+      // Large 2 MiB streaming attachment into unwritable parent dir (0o555 & ENAMETOOLONG) cancels response.body
+      // and closes the underlying Unix socket promptly without leaking handles.
+      attMode = "large_2mb_stream";
+      largeStreamEvents.closedEarly = false;
+      largeStreamEvents.closePromises.length = 0;
+      const longFilenameOut = path.join(mockDir, `${"z".repeat(240)}.bin`);
+      await assert.rejects(
+        () =>
+          mockSdk.getAttachment({
+            attachmentId: "att_mock",
+            outputPath: longFilenameOut,
+          }),
+        (err: unknown) =>
+          isStarClientError(err) &&
+          err.category === "invalid_argument" &&
+          err.code === "WRITE_FAILED",
+      );
+      await Promise.race([
+        Promise.all(largeStreamEvents.closePromises),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                new Error(
+                  "Timed out waiting for server Unix socket close after open() WRITE_FAILED",
+                ),
+              ),
+            1000,
+          ),
+        ),
+      ]);
+      assert.equal(largeStreamEvents.closedEarly, true);
+
+      // Read-only (0o555) parent directory regression over real Unix socket IPC (drops to nobody when root).
+      chmodSync(mockDir, 0o755);
+      chmodSync(mockSockDir, 0o755);
+      chmodSync(mockSocket, 0o666);
+      const roParentDir = path.join(mockDir, "ro-parent");
+      mkdirSync(roParentDir);
+      chmodSync(roParentDir, 0o555);
+      try {
+        largeStreamEvents.closedEarly = false;
+        largeStreamEvents.closePromises.length = 0;
+        const roTargetFile = path.join(roParentDir, "large-2mb.bin");
+        if (typeof process.getuid === "function" && process.getuid() === 0) {
+          const clientEntryUrl = new URL(
+            "../../src/client/index.ts",
+            import.meta.url,
+          ).href;
+          const childScript = `
+            import assert from "node:assert/strict";
+            const { createStarClient, isStarClientError } = await import(${JSON.stringify(clientEntryUrl)});
+            const sdk = createStarClient({
+              env: { ...process.env, STAR_MANAGED: undefined },
+              stateDir: ${JSON.stringify(path.join(mockDir, "state-nobody"))},
+              socketPath: ${JSON.stringify(mockSocket)},
+              cwd: ${JSON.stringify(mockDir)},
+            });
+            let caught;
+            try {
+              await sdk.getAttachment({
+                attachmentId: "att_mock",
+                outputPath: ${JSON.stringify(roTargetFile)},
+              });
+            } catch (err) {
+              caught = err;
+            }
+            assert.equal(isStarClientError(caught), true);
+            assert.equal(caught.code, "WRITE_FAILED");
+          `;
+          const sub = await new Promise<{
+            readonly status: number | null;
+            readonly stdout: string;
+            readonly stderr: string;
+          }>((resolve, reject) => {
+            const child = spawn(
+              process.execPath,
+              ["--conditions=source", "--input-type=module", "-e", childScript],
+              {
+                cwd: path.dirname(fileURLToPath(import.meta.url)),
+                uid: 65534,
+                gid: 65534,
+                stdio: ["ignore", "pipe", "pipe"],
+              },
+            );
+            let stdout = "";
+            let stderr = "";
+            child.stdout.setEncoding("utf8");
+            child.stderr.setEncoding("utf8");
+            child.stdout.on("data", (chunk: string) => {
+              stdout += chunk;
+            });
+            child.stderr.on("data", (chunk: string) => {
+              stderr += chunk;
+            });
+            const killTimer = setTimeout(() => {
+              child.kill("SIGKILL");
+              reject(
+                new Error("Timed out waiting for 0o555 child process exit"),
+              );
+            }, 3000);
+            child.once("error", (err) => {
+              clearTimeout(killTimer);
+              reject(err);
+            });
+            child.once("exit", (code) => {
+              clearTimeout(killTimer);
+              resolve({ status: code, stdout, stderr });
+            });
+          });
+          assert.equal(
+            sub.status,
+            0,
+            `Unprivileged 0o555 2MiB attachment check failed:\n${sub.stderr}\n${sub.stdout}`,
+          );
+        } else {
+          await assert.rejects(
+            () =>
+              mockSdk.getAttachment({
+                attachmentId: "att_mock",
+                outputPath: roTargetFile,
+              }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "invalid_argument" &&
+              err.code === "WRITE_FAILED",
+          );
+        }
+        await Promise.race([
+          Promise.all(largeStreamEvents.closePromises),
+          new Promise<never>((_, reject) =>
+            setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    "Timed out waiting for server Unix socket close after 0o555 WRITE_FAILED",
+                  ),
+                ),
+              1000,
+            ),
+          ),
+        ]);
+        assert.equal(largeStreamEvents.closedEarly, true);
+      } finally {
+        chmodSync(roParentDir, 0o755);
+      }
 
       // Verify ledger cost + sparse token preservation across SDK & CLI (`--output text` & JSON).
       const mockEnv = {
@@ -1135,6 +1340,157 @@ rl.on("line", (line) => {
         );
         chmodSync(path.join(envCtx.binDir, "codex"), 0o755);
 
+        writeFileSync(
+          path.join(envCtx.binDir, "opencode"),
+          `#!${process.execPath}
+import http from "node:http";
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write("opencode v2.4.5\\n");
+  process.exit(0);
+}
+const expectedAuth = "Basic " + Buffer.from("opencode:" + (process.env.OPENCODE_PASSWORD || ""), "utf8").toString("base64");
+const sseClients = new Set();
+function emitSse(evt) {
+  const payload = "data: " + JSON.stringify(evt) + "\\n\\n";
+  for (const res of sseClients) {
+    if (!res.destroyed) res.write(payload);
+  }
+}
+function readJson(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const txt = Buffer.concat(chunks).toString("utf8").trim();
+      resolve(txt ? JSON.parse(txt) : {});
+    });
+  });
+}
+const ocSessionModels = new Map();
+let ocSessionSeq = 0;
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) {
+    res.statusCode = 401;
+    res.end("Unauthorized");
+    return;
+  }
+  const u = new URL(req.url, "http://127.0.0.1");
+  if (u.pathname === "/api/info") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+    return;
+  }
+  if (u.pathname === "/api/event") {
+    res.statusCode = 200;
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "oc_conn", type: "server.connected", data: { stream: "s1" } }) + "\\n\\n");
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: [{ id: "builtin", features: { server: true }, state: { status: "active" } }] }));
+    return;
+  }
+  if (u.pathname === "/api/provider") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: [
+        { id: "opencode-go", activation: "enabled", integrationID: "opencode" },
+      ],
+    }));
+    return;
+  }
+  if (u.pathname === "/api/model") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: [
+        { id: "glm-5", modelID: "glm-5", providerID: "opencode-go", name: "GLM 5", type: "chat", enabled: true, status: "active", variants: [{ id: "high" }], cost: [{ input: 1, output: 2 }] },
+      ],
+    }));
+    return;
+  }
+  if (u.pathname === "/api/experimental/usage/limits") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: {
+        go: {
+          rolling: { percent: 15, limited: false, resetsAt: 1797160332778 },
+        },
+        budgets: [],
+      },
+    }));
+    return;
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    const body = await readJson(req);
+    const sid = "ses_oc_native_" + String(++ocSessionSeq);
+    ocSessionModels.set(sid, body.model ?? { providerID: "opencode-go", id: "glm-5" });
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { id: sid, model: body.model, location: body.location } }));
+    return;
+  }
+  const promptMatch = /^\\/api\\/session\\/([^/]+)\\/prompt$/.exec(u.pathname);
+  if (req.method === "POST" && promptMatch) {
+    const sid = promptMatch[1];
+    const model = ocSessionModels.get(sid) ?? { providerID: "opencode-go", id: "glm-5" };
+    const msgId = "msg_oc_" + sid;
+    const inbId = "inb_oc_" + sid;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { id: inbId, sessionID: sid } }));
+    emitSse({ id: "e1_" + sid, type: "session.execution.started", data: { sessionID: sid } });
+    emitSse({ id: "e2_" + sid, type: "session.inbox.delivered", data: { sessionID: sid, inboxID: inbId } });
+    emitSse({
+      id: "e3_" + sid,
+      type: "session.step.started",
+      data: {
+        sessionID: sid,
+        assistantMessageID: msgId,
+        agent: "build",
+        model,
+        started: Date.now(),
+      },
+    });
+    emitSse({ id: "e4_" + sid, type: "session.text.ended", data: { sessionID: sid, assistantMessageID: msgId, ordinal: 0, text: "opencode-cost-ok" } });
+    emitSse({
+      id: "e5_" + sid,
+      type: "session.step.ended",
+      data: {
+        sessionID: sid,
+        assistantMessageID: msgId,
+        finish: "stop",
+        cost: 0.045,
+        tokens: { input: 20, output: 10, reasoning: 2, cache: { read: 3, write: 1 } },
+      },
+    });
+    emitSse({ id: "e6_" + sid, type: "session.execution.succeeded", data: { sessionID: sid } });
+    return;
+  }
+  res.statusCode = 404;
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + addr.port }) + "\\n");
+});
+function shutdownServer() {
+  for (const res of sseClients) {
+    if (!res.destroyed) res.end();
+  }
+  server.close(() => process.exit(0));
+  server.closeAllConnections();
+}
+process.stdin.on("end", shutdownServer);
+process.stdin.on("close", shutdownServer);
+process.stdin.resume();
+`,
+          "utf8",
+        );
+        chmodSync(path.join(envCtx.binDir, "opencode"), 0o755);
+
         const sdk = createStarClient({ env: envCtx.env, cwd: envCtx.repoDir });
 
         // Refresh quota before running sessions.
@@ -1331,6 +1687,31 @@ rl.on("line", (line) => {
             "TARGET_MISMATCH",
           );
 
+          // Dual-ID transcript not_found attributes missing sessionId vs missing turnId accurately.
+          const missingSessionWithTurnCli = await runSourceCliCommand({
+            args: ["transcript", "ses_missing_tx_404", "--turn", acpT1],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(missingSessionWithTurnCli.exitCode, 1);
+          const missingSessionWithTurnErr = JSON.parse(
+            missingSessionWithTurnCli.stderr,
+          );
+          assert.equal(missingSessionWithTurnErr.variant, "notFound");
+          assert.equal(missingSessionWithTurnErr.data.id, "ses_missing_tx_404");
+
+          const missingTurnWithSessionCli = await runSourceCliCommand({
+            args: ["transcript", acpSid, "--turn", "trn_missing_tx_404"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(missingTurnWithSessionCli.exitCode, 1);
+          const missingTurnWithSessionErr = JSON.parse(
+            missingTurnWithSessionCli.stderr,
+          );
+          assert.equal(missingTurnWithSessionErr.variant, "notFound");
+          assert.equal(missingTurnWithSessionErr.data.id, "trn_missing_tx_404");
+
           // 4. Entry command preserves unknown fields, nativePayload, gap, and large contentText; rejects seq "1".
           const nativeOtherIdx = fullTxData.items.find(
             (i: { readonly kind: string }) => i.kind === "native_other",
@@ -1404,6 +1785,36 @@ rl.on("line", (line) => {
           assert.equal(seqAsEntryCli.exitCode, 1);
           assert.equal(JSON.parse(seqAsEntryCli.stderr).variant, "notFound");
 
+          // Dual-ID entry not_found attributes missing sessionId vs missing entryId accurately.
+          const entryMissingSessionCli = await runSourceCliCommand({
+            args: [
+              "entry",
+              nativeOtherIdx.entryId,
+              "--session",
+              "ses_missing_ent_404",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(entryMissingSessionCli.exitCode, 1);
+          const entryMissingSessionErr = JSON.parse(
+            entryMissingSessionCli.stderr,
+          );
+          assert.equal(entryMissingSessionErr.variant, "notFound");
+          assert.equal(entryMissingSessionErr.data.id, "ses_missing_ent_404");
+
+          const entryMissingIdWithSessionCli = await runSourceCliCommand({
+            args: ["entry", "ent_missing_404", "--session", acpSid],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(entryMissingIdWithSessionCli.exitCode, 1);
+          const entryMissingIdWithSessionErr = JSON.parse(
+            entryMissingIdWithSessionCli.stderr,
+          );
+          assert.equal(entryMissingIdWithSessionErr.variant, "notFound");
+          assert.equal(entryMissingIdWithSessionErr.data.id, "ent_missing_404");
+
           // 5. Inline binary attachment delivery via CLI & SDK (both bytes & outputPath) vs external reference.
           const inlineAttIdx = fullTxData.items.find(
             (i) => i.attachment?.delivery === "inline_bytes",
@@ -1443,6 +1854,49 @@ rl.on("line", (line) => {
             readFileSync(outAttPath),
             binaryAttachmentBytes,
           );
+
+          // Dual-ID attachment not_found attributes missing sessionId vs missing attachmentId accurately.
+          const attMissingSessionOut = path.join(
+            envCtx.rootDir,
+            `missing-ses-${phaseLabel}.bin`,
+          );
+          const attMissingSessionCli = await runSourceCliCommand({
+            args: [
+              "attachment",
+              inlineAttId,
+              "--out",
+              attMissingSessionOut,
+              "--session",
+              "ses_missing_att_404",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(attMissingSessionCli.exitCode, 1);
+          const attMissingSessionErr = JSON.parse(attMissingSessionCli.stderr);
+          assert.equal(attMissingSessionErr.variant, "notFound");
+          assert.equal(attMissingSessionErr.data.id, "ses_missing_att_404");
+          assert.equal(existsSync(attMissingSessionOut), false);
+
+          const attMissingIdWithSessionCli = await runSourceCliCommand({
+            args: [
+              "attachment",
+              "att_missing_404",
+              "--out",
+              attMissingSessionOut,
+              "--session",
+              acpSid,
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(attMissingIdWithSessionCli.exitCode, 1);
+          const attMissingIdWithSessionErr = JSON.parse(
+            attMissingIdWithSessionCli.stderr,
+          );
+          assert.equal(attMissingIdWithSessionErr.variant, "notFound");
+          assert.equal(attMissingIdWithSessionErr.data.id, "att_missing_404");
+          assert.equal(existsSync(attMissingSessionOut), false);
 
           const extAttIdx = fullTxData.items.find(
             (i) => i.attachment?.delivery === "external_reference",
@@ -1711,6 +2165,68 @@ rl.on("line", (line) => {
           sessionId: codexSid,
         });
         assert.ok(abortedTx.items.length >= 4);
+
+        // D. OpenCode session producing structured UsageCost persisted in SQLite usage_ledger
+        // and read back verbatim by both `star ledger` and `sdk.getSessionLedger`.
+        const ocInvoke = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "opencode",
+            "--model",
+            "opencode-go/glm-5",
+            "--workspace",
+            "inherit",
+            "-p",
+            "opencode-cost-turn",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(ocInvoke.exitCode, 0, ocInvoke.stderr);
+        const ocSid = JSON.parse(ocInvoke.stdout).data.sessionId as string;
+        const ocTurnId = JSON.parse(ocInvoke.stdout).data.turnId as string;
+
+        const ocClose = await runSourceCliCommand({
+          args: ["close", ocSid],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(ocClose.exitCode, 0, ocClose.stderr);
+
+        const ocLedgerCli = await runSourceCliCommand({
+          args: ["ledger", ocSid],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(ocLedgerCli.exitCode, 0, ocLedgerCli.stderr);
+        const ocLedgerCliData = JSON.parse(ocLedgerCli.stdout).data;
+        const ocLedgerSdk = await sdk.getSessionLedger({ sessionId: ocSid });
+        assert.deepStrictEqual(ocLedgerCliData, ocLedgerSdk);
+        assert.equal(ocLedgerSdk.items.length, 1);
+        assert.equal(ocLedgerSdk.items[0]?.turnId, ocTurnId);
+        assert.equal(ocLedgerSdk.items[0]?.harness, "opencode");
+        assert.deepStrictEqual(ocLedgerSdk.items[0]?.cost, {
+          rawAmount: 0.045,
+          currency: "USD",
+          source: "harness_reported_estimate",
+        });
+        assert.equal(ocLedgerSdk.items[0]?.tokens?.inputTokens, 20);
+        assert.equal(ocLedgerSdk.items[0]?.tokens?.outputTokens, 10);
+        assert.equal(ocLedgerSdk.items[0]?.tokens?.reasoningOutputTokens, 2);
+        assert.equal(ocLedgerSdk.items[0]?.tokens?.cachedInputTokens, 3);
+        assert.equal(ocLedgerSdk.items[0]?.tokens?.cacheWriteInputTokens, 1);
+        assert.equal(ocLedgerSdk.items[0]?.tokens?.totalTokens, 36);
+
+        const ocLedgerText = await runSourceCliCommand({
+          args: ["ledger", ocSid, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(ocLedgerText.exitCode, 0, ocLedgerText.stderr);
+        assert.ok(
+          ocLedgerText.stdout.includes("0.045 USD (harness_reported_estimate)"),
+        );
       });
     },
   );

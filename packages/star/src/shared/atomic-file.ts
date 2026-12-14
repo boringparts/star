@@ -9,7 +9,6 @@ import {
   type Stats,
 } from "node:fs";
 import { open } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 
 export type AttachmentDeliveryErrorCategory =
@@ -90,26 +89,73 @@ function lstatSafe(targetPath: string): Stats | undefined {
   }
 }
 
-function resolveTrustBase(resolvedPath: string, baseCwd: string): string {
-  const parsedRoot = path.parse(resolvedPath).root;
-  const resolvedCwd = path.resolve(baseCwd);
-  let resolvedTmp: string;
+function isSystemRootAlias(cursor: string, parsedRoot: string): boolean {
+  if (process.platform !== "darwin") {
+    return false;
+  }
+  if (path.dirname(cursor) !== parsedRoot) {
+    return false;
+  }
+  const baseName = path.basename(cursor);
+  if (baseName !== "var" && baseName !== "tmp" && baseName !== "etc") {
+    return false;
+  }
   try {
-    resolvedTmp = realpathSync(path.resolve(tmpdir()));
+    return realpathSync(cursor) === path.join(parsedRoot, "private", baseName);
   } catch {
-    resolvedTmp = path.resolve(tmpdir());
+    return false;
   }
-  const rawTmp = path.resolve(tmpdir());
-  if (resolvedPath.startsWith(`${resolvedCwd}${path.sep}`)) {
-    return resolvedCwd;
+}
+
+function validateAncestorDirectories(
+  parentDir: string,
+  parsedRoot: string,
+): void {
+  if (parentDir === parsedRoot) {
+    return;
   }
-  if (resolvedPath.startsWith(`${rawTmp}${path.sep}`)) {
-    return rawTmp;
+  const relFromRoot = path.relative(parsedRoot, parentDir);
+  if (relFromRoot.length === 0 || path.isAbsolute(relFromRoot)) {
+    return;
   }
-  if (resolvedPath.startsWith(`${resolvedTmp}${path.sep}`)) {
-    return resolvedTmp;
+  let cursor = parsedRoot;
+  for (const seg of relFromRoot.split(path.sep)) {
+    if (seg.length === 0) {
+      continue;
+    }
+    cursor = path.join(cursor, seg);
+    let stat: Stats | undefined;
+    try {
+      stat = lstatSafe(cursor);
+    } catch (error) {
+      throw new AttachmentDeliveryError(
+        "invalid_argument",
+        "INVALID_OUTPUT_PATH",
+        `Cannot inspect attachment destination parent '${cursor}': ${formatErrorDetail(error)}`,
+        error,
+      );
+    }
+    if (stat === undefined) {
+      break;
+    }
+    if (stat.isSymbolicLink()) {
+      if (isSystemRootAlias(cursor, parsedRoot)) {
+        continue;
+      }
+      throw new AttachmentDeliveryError(
+        "invalid_argument",
+        "INVALID_OUTPUT_PATH",
+        `Attachment destination parent '${cursor}' must not traverse a symbolic link.`,
+      );
+    }
+    if (!stat.isDirectory()) {
+      throw new AttachmentDeliveryError(
+        "invalid_argument",
+        "INVALID_OUTPUT_PATH",
+        `Attachment destination parent '${cursor}' exists and is not a directory.`,
+      );
+    }
   }
-  return parsedRoot;
 }
 
 /**
@@ -154,49 +200,7 @@ export function validateAttachmentOutputPath(
   }
 
   const parentDir = path.dirname(resolvedPath);
-  const trustBase = resolveTrustBase(resolvedPath, baseCwd);
-
-  if (
-    parentDir !== trustBase &&
-    parentDir.startsWith(`${trustBase}${path.sep}`)
-  ) {
-    const relFromTrust = path.relative(trustBase, parentDir);
-    let cursor = trustBase;
-    for (const seg of relFromTrust.split(path.sep)) {
-      if (seg.length === 0) {
-        continue;
-      }
-      cursor = path.join(cursor, seg);
-      let stat: Stats | undefined;
-      try {
-        stat = lstatSafe(cursor);
-      } catch (error) {
-        throw new AttachmentDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Cannot inspect attachment destination parent '${cursor}': ${formatErrorDetail(error)}`,
-          error,
-        );
-      }
-      if (stat === undefined) {
-        break;
-      }
-      if (stat.isSymbolicLink()) {
-        throw new AttachmentDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Attachment destination parent '${cursor}' must not traverse a symbolic link.`,
-        );
-      }
-      if (!stat.isDirectory()) {
-        throw new AttachmentDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Attachment destination parent '${cursor}' exists and is not a directory.`,
-        );
-      }
-    }
-  }
+  validateAncestorDirectories(parentDir, parsedRoot);
 
   let parentStat: Stats | undefined;
   let existingStat: Stats | undefined;
@@ -300,41 +304,48 @@ function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
 export async function deliverSingleAttachmentToFile(
   options: DeliverSingleAttachmentToFileOptions,
 ): Promise<DeliverSingleAttachmentToFileResult> {
-  if (options.signal?.aborted) {
-    throw new AttachmentDeliveryError(
-      "aborted",
-      "OPERATION_ABORTED",
-      "Attachment delivery was aborted by the caller.",
-      options.signal.reason,
-    );
-  }
-
-  const { resolvedPath, parentDir } = validateAttachmentOutputPath(
-    options.outputPath,
-    options.cwd,
-  );
-  const normalizedExpectedSha = options.expectedSha256?.trim().toLowerCase();
-
+  const sourceStream =
+    options.bytes instanceof Uint8Array ? undefined : options.bytes;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let streamCompleted = false;
+  let streamCancelled = false;
   let createdParents: readonly string[] = [];
-  try {
-    createdParents = ensureMissingParentDirs(parentDir);
-  } catch (error) {
-    throw new AttachmentDeliveryError(
-      "invalid_argument",
-      "WRITE_FAILED",
-      `Failed to prepare destination directory '${parentDir}': ${formatErrorDetail(error)}`,
-      error,
-    );
-  }
-
-  const tempPath = path.join(
-    parentDir,
-    `.${path.basename(resolvedPath)}.tmp-${String(process.pid)}-${randomUUID()}`,
-  );
+  let tempPath: string | undefined;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   let committed = false;
 
   try {
+    if (options.signal?.aborted) {
+      throw new AttachmentDeliveryError(
+        "aborted",
+        "OPERATION_ABORTED",
+        "Attachment delivery was aborted by the caller.",
+        options.signal.reason,
+      );
+    }
+
+    const { resolvedPath, parentDir } = validateAttachmentOutputPath(
+      options.outputPath,
+      options.cwd,
+    );
+    const normalizedExpectedSha = options.expectedSha256?.trim().toLowerCase();
+
+    try {
+      createdParents = ensureMissingParentDirs(parentDir);
+    } catch (error) {
+      throw new AttachmentDeliveryError(
+        "invalid_argument",
+        "WRITE_FAILED",
+        `Failed to prepare destination directory '${parentDir}': ${formatErrorDetail(error)}`,
+        error,
+      );
+    }
+
+    tempPath = path.join(
+      parentDir,
+      `.${path.basename(resolvedPath)}.tmp-${String(process.pid)}-${randomUUID()}`,
+    );
+
     try {
       handle = await open(tempPath, "wx", 0o644);
     } catch (error) {
@@ -388,12 +399,13 @@ export async function deliverSingleAttachmentToFile(
           error,
         );
       }
-    } else {
-      const reader = options.bytes.getReader();
+    } else if (sourceStream !== undefined) {
+      reader = sourceStream.getReader();
       try {
         while (true) {
           if (options.signal?.aborted) {
             await reader.cancel().catch(() => {});
+            streamCancelled = true;
             throw new AttachmentDeliveryError(
               "aborted",
               "OPERATION_ABORTED",
@@ -406,6 +418,7 @@ export async function deliverSingleAttachmentToFile(
             chunk = await reader.read();
           } catch (error) {
             await reader.cancel().catch(() => {});
+            streamCancelled = true;
             if (isAbortLikeError(error, options.signal)) {
               throw new AttachmentDeliveryError(
                 "aborted",
@@ -422,6 +435,7 @@ export async function deliverSingleAttachmentToFile(
             );
           }
           if (chunk.done) {
+            streamCompleted = true;
             break;
           }
           if (chunk.value !== undefined && chunk.value.byteLength > 0) {
@@ -429,6 +443,7 @@ export async function deliverSingleAttachmentToFile(
               await writeChunk(chunk.value);
             } catch (error) {
               await reader.cancel().catch(() => {});
+              streamCancelled = true;
               if (error instanceof AttachmentDeliveryError) {
                 throw error;
               }
@@ -442,7 +457,16 @@ export async function deliverSingleAttachmentToFile(
           }
         }
       } finally {
-        reader.releaseLock();
+        if (!streamCompleted && !streamCancelled) {
+          await reader.cancel().catch(() => {});
+          streamCancelled = true;
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // Reader lock already released.
+        }
+        reader = undefined;
       }
     }
 
@@ -506,11 +530,28 @@ export async function deliverSingleAttachmentToFile(
     if (handle !== undefined) {
       await handle.close().catch(() => {});
     }
+    if (sourceStream !== undefined && !streamCompleted && !streamCancelled) {
+      if (reader !== undefined) {
+        await reader.cancel().catch(() => {});
+        try {
+          reader.releaseLock();
+        } catch {
+          // Reader lock already released.
+        }
+        reader = undefined;
+        streamCancelled = true;
+      } else if (!sourceStream.locked) {
+        await sourceStream.cancel().catch(() => {});
+        streamCancelled = true;
+      }
+    }
     if (!committed) {
-      try {
-        rmSync(tempPath, { force: true });
-      } catch {
-        // Best-effort temp cleanup.
+      if (tempPath !== undefined) {
+        try {
+          rmSync(tempPath, { force: true });
+        } catch {
+          // Best-effort temp cleanup.
+        }
       }
       cleanupEmptyCreatedDirs(createdParents);
     }

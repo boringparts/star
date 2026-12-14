@@ -2962,4 +2962,77 @@ void describe("Outbox storage and OutboxSyncer", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("does not persist Outbox syncer stopped as a Hub sync error when stop() aborts an in-flight batch", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-stop-clean-"));
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://127.0.0.1:20001";
+    try {
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-stop-clean",
+      });
+      try {
+        storage.acceptInvoke({
+          sessionId: "ses_stop_clean",
+          requestHash: "req_stop_clean",
+          requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+          effortSelection: "harness_default",
+          workspace: createWorkspace(dir),
+          prompt: "stop in flight",
+          archiveMode: "hub",
+          archiveHubUrl: hubA,
+        });
+
+        let requestStartedResolve!: () => void;
+        const requestStarted = new Promise<void>((resolve) => {
+          requestStartedResolve = resolve;
+        });
+
+        const syncer = new OutboxSyncer({
+          storage,
+          getArchiveConfig: () => ({
+            ok: true,
+            archiveMode: "hub",
+            archiveHubUrl: hubA,
+          }),
+          resolveHubAuth: () => ({ token: "tok-a", source: "ephemeral" }),
+          heartbeatIntervalMs: 60_000,
+          fetchImpl: (input, init) =>
+            new Promise<Response>((_resolve, reject) => {
+              requestStartedResolve();
+              const signal =
+                (input instanceof Request ? input.signal : undefined) ??
+                init?.signal ??
+                undefined;
+              const onAbort = () => {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                reject(err);
+              };
+              if (signal?.aborted) {
+                onAbort();
+                return;
+              }
+              signal?.addEventListener("abort", onAbort, { once: true });
+            }),
+        });
+
+        const flushPromise = syncer.flushOnce();
+        await requestStarted;
+        await syncer.stop();
+        await flushPromise;
+
+        const state = storage
+          .listHubSyncStates()
+          .find((h) => h.hubUrl === hubA);
+        assert.equal(state?.lastSyncError, undefined);
+      } finally {
+        storage.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
