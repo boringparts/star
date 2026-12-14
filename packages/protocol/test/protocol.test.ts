@@ -39,8 +39,12 @@ import {
   hubTurnDetailResponseSchema,
   isSafeRelativeExportPath,
   invokeRequestSchema,
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
   mergeNodeHarnesses,
+  milestoneControlEventSchema,
   milestoneEventSchema,
+  milestonesQuerySchema,
   nodeIdParamSchema,
   planTranscriptFinalFold,
   quotaSnapshotSchema,
@@ -1266,6 +1270,103 @@ void describe("@star/protocol domain contracts", () => {
         { harness: "mcode", status: "ready", observedAt: t0Utc },
         { harness: "opencode", status: "ready", observedAt: t1Offset },
       ],
+    );
+  });
+
+  void it("validates milestone query bounds, turnId scope, and control stream events", () => {
+    assert.equal(MAX_MILESTONES_TAIL, 1_000_000);
+    assert.equal(MAX_MILESTONE_AFTER_SEQ, Number.MAX_SAFE_INTEGER);
+
+    assert.deepStrictEqual(
+      milestonesQuerySchema.parse({
+        turnId: "trn_1",
+        tail: "1",
+        afterSeq: "0",
+        follow: "true",
+      }),
+      {
+        turnId: "trn_1",
+        tail: 1,
+        afterSeq: 0,
+        follow: "true",
+      },
+    );
+    assert.equal(
+      milestonesQuerySchema.parse({
+        tail: String(MAX_MILESTONES_TAIL),
+        afterSeq: String(MAX_MILESTONE_AFTER_SEQ),
+      }).tail,
+      MAX_MILESTONES_TAIL,
+    );
+
+    for (const badTail of [
+      "0",
+      "-1",
+      "1.5",
+      "abc",
+      "1000001",
+      "1000000000000000000000",
+    ]) {
+      assert.equal(
+        milestonesQuerySchema.safeParse({ tail: badTail }).success,
+        false,
+        `Expected tail=${badTail} to fail`,
+      );
+    }
+
+    for (const badAfterSeq of [
+      "-1",
+      "1.5",
+      "abc",
+      "9007199254740992",
+      "1000000000000000000000",
+    ]) {
+      assert.equal(
+        milestonesQuerySchema.safeParse({ afterSeq: badAfterSeq }).success,
+        false,
+        `Expected afterSeq=${badAfterSeq} to fail`,
+      );
+    }
+
+    for (const badTurnId of [".", "..", "trn/1"]) {
+      assert.equal(
+        milestonesQuerySchema.safeParse({ turnId: badTurnId }).success,
+        false,
+      );
+    }
+
+    assert.deepStrictEqual(
+      milestoneControlEventSchema.parse({
+        type: "daemon_stopping",
+        sessionId: "ses_1",
+        lastSeq: 12,
+        reason: "Daemon is shutting down.",
+      }),
+      {
+        type: "daemon_stopping",
+        sessionId: "ses_1",
+        lastSeq: 12,
+        reason: "Daemon is shutting down.",
+      },
+    );
+    assert.equal(
+      milestoneControlEventSchema.safeParse({
+        type: "turn_unknown",
+        sessionId: "ses_1",
+        turnId: "trn_1",
+        lastSeq: 0,
+        reason: "Turn state is unknown.",
+      }).success,
+      true,
+    );
+    assert.equal(
+      milestoneControlEventSchema.safeParse({
+        type: "daemon_stopping",
+        sessionId: "ses_1",
+        lastSeq: -1,
+        reason: "bad",
+      }).success,
+      false,
     );
   });
 });

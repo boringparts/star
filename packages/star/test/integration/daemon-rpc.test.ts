@@ -6,6 +6,7 @@ import net from "node:net";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { milestonesListResponseSchema } from "@star/protocol";
 import { hc } from "hono/client";
 
 import { createMcodeAdapter } from "../../src/adapters/acp-adapter.ts";
@@ -1291,6 +1292,223 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           path: "/v1/sessions/ses_missing_999/status",
         });
         assert.equal(missingStatusRes.status, 404);
+      });
+    },
+  );
+
+  void it(
+    "filters milestones by turnId before tail, auto-ends turn-scoped SSE, validates bounds, and emits daemon_stopping control frame on SIGTERM",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "turn-one-slow",
+              delayMs: 250,
+              resultText: "TURN_ONE_DONE",
+            },
+            {
+              matchPrompt: "turn-two-fast",
+              resultText: "TURN_TWO_DONE",
+            },
+          ],
+        });
+
+        const client = await envCtx.getDaemonClient();
+
+        // Create two sessions to test cross-session turn mismatch.
+        const sOtherRes = await client.v1.sessions.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          },
+        });
+        assert.equal(sOtherRes.status, 201);
+        const sOther = (await sOtherRes.json()).session;
+
+        // Start turn 1 on target session and subscribe to turn 1 via /v1/turns/:turnId/milestones?follow=true.
+        const inv1Res = await client.v1.sessions.invoke.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "turn-one-slow",
+          },
+        });
+        assert.equal(inv1Res.status, 201);
+        const inv1 = await inv1Res.json();
+
+        const turnSseRes = await client.v1.turns[":turnId"].milestones.$get({
+          param: { turnId: inv1.turn.turnId },
+          query: { follow: "true" },
+        });
+        assert.equal(turnSseRes.status, 200);
+        assert.ok(turnSseRes.body !== null);
+
+        const turn1StreamEvents: {
+          readonly sequence: number;
+          readonly turnId?: string;
+          readonly kind: string;
+          readonly turnStatus?: string;
+        }[] = [];
+        for await (const frame of parseSseStream(turnSseRes.body)) {
+          assert.equal(frame.event, "milestone");
+          turn1StreamEvents.push(
+            JSON.parse(frame.data) as {
+              readonly sequence: number;
+              readonly turnId?: string;
+              readonly kind: string;
+              readonly turnStatus?: string;
+            },
+          );
+        }
+        assert.ok(turn1StreamEvents.length >= 2);
+        assert.equal(
+          turn1StreamEvents.every((e) => e.turnId === inv1.turn.turnId),
+          true,
+        );
+        assert.equal(turn1StreamEvents.at(-1)?.kind, "turn.status_changed");
+        assert.equal(turn1StreamEvents.at(-1)?.turnStatus, "completed");
+
+        // Send turn 2 on the still-open session.
+        const send2Res = await client.v1.sessions[":sessionId"].turns.$post({
+          param: { sessionId: inv1.session.sessionId },
+          json: { prompt: "turn-two-fast" },
+        });
+        assert.equal(send2Res.status, 201);
+        const turn2 = (await send2Res.json()).turn;
+        await client.v1.turns.wait.$post({
+          json: { targets: [turn2.turnId], mode: "all", timeoutMs: 5000 },
+        });
+
+        // Querying T1 with tail=1 after T2 completed must return only T1's final milestone.
+        const t1Tail1 = await client.v1.sessions[":sessionId"].milestones.$get({
+          param: { sessionId: inv1.session.sessionId },
+          query: { turnId: inv1.turn.turnId, tail: "1", follow: "false" },
+        });
+        assert.equal(t1Tail1.status, 200);
+        const t1Tail1Body = milestonesListResponseSchema.parse(
+          await t1Tail1.json(),
+        );
+        assert.equal(t1Tail1Body.items.length, 1);
+        assert.equal(t1Tail1Body.items[0]?.turnId, inv1.turn.turnId);
+        assert.equal(t1Tail1Body.items[0]?.kind, "turn.status_changed");
+
+        // Cross-session turnId mismatch must return 409 TURN_SESSION_MISMATCH.
+        const mismatchRes = await rawUnixHttpRequest({
+          socketPath: envCtx.socketPath,
+          method: "GET",
+          path: `/v1/sessions/${sOther.sessionId}/milestones?turnId=${inv1.turn.turnId}`,
+        });
+        assert.equal(mismatchRes.status, 409);
+        assert.equal(
+          (JSON.parse(mismatchRes.body) as { readonly code: string }).code,
+          "TURN_SESSION_MISMATCH",
+        );
+
+        // Oversized tail and invalid afterSeq must return 400 VALIDATION_ERROR.
+        for (const badQuery of [
+          "tail=1000000000000000000000",
+          "tail=0",
+          "tail=1000001",
+          "afterSeq=-1",
+          "afterSeq=1000000000000000000000",
+        ]) {
+          const badRes = await rawUnixHttpRequest({
+            socketPath: envCtx.socketPath,
+            method: "GET",
+            path: `/v1/sessions/${inv1.session.sessionId}/milestones?${badQuery}`,
+          });
+          assert.equal(
+            badRes.status,
+            400,
+            `Expected 400 for query ${badQuery}, got ${String(badRes.status)}`,
+          );
+        }
+
+        // Open a session-level live follow on the now-idle open session, then SIGTERM the daemon.
+        const diag = await envCtx.readDiagnostics();
+        assert.ok(diag !== undefined);
+
+        const openFollowRes = await client.v1.sessions[
+          ":sessionId"
+        ].milestones.$get({
+          param: { sessionId: inv1.session.sessionId },
+          query: { follow: "true", tail: "2" },
+        });
+        assert.equal(openFollowRes.status, 200);
+        assert.ok(openFollowRes.body !== null);
+
+        const receivedFrames: {
+          readonly event: string | undefined;
+          readonly data: Record<string, unknown>;
+        }[] = [];
+
+        const readerPromise = (async () => {
+          for await (const frame of parseSseStream(openFollowRes.body!)) {
+            receivedFrames.push({
+              event: frame.event,
+              data: JSON.parse(frame.data) as Record<string, unknown>,
+            });
+          }
+        })();
+
+        // Wait until subscriber is registered before sending SIGTERM.
+        const subWaitDeadline = Date.now() + 3000;
+        while (Date.now() < subWaitDeadline) {
+          const d = await envCtx.readDiagnostics();
+          if ((d?.activeLogSubscribers ?? 0) >= 1) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+
+        const sigtermAt = Date.now();
+        process.kill(diag.pid, "SIGTERM");
+        await readerPromise;
+
+        // Daemon must exit promptly (not hung by open SSE stream).
+        const exitDeadline = Date.now() + 3000;
+        let alive = true;
+        while (Date.now() < exitDeadline) {
+          try {
+            process.kill(diag.pid, 0);
+            await new Promise((r) => setTimeout(r, 20));
+          } catch {
+            alive = false;
+            break;
+          }
+        }
+        assert.equal(alive, false, "Idle daemon must exit promptly on SIGTERM");
+        assert.ok(Date.now() - sigtermAt < 3000);
+
+        const controlFrame = receivedFrames.at(-1);
+        assert.equal(controlFrame?.event, "control");
+        assert.equal(controlFrame?.data.type, "daemon_stopping");
+        assert.equal(controlFrame?.data.sessionId, inv1.session.sessionId);
+        const milestoneFrames = receivedFrames.filter(
+          (f) => f.event === "milestone",
+        );
+        assert.equal(milestoneFrames.length, 2);
+        assert.equal(
+          controlFrame?.data.lastSeq,
+          milestoneFrames.at(-1)?.data.sequence,
+        );
       });
     },
   );

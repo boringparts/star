@@ -993,8 +993,15 @@ rl.on("line", (line) => {
             readonly sequence: number;
             readonly kind: string;
           }[] = [];
-          const unsubscribe = coordinator.subscribeMilestones(sid, (event) => {
-            liveEvents.push({ sequence: event.sequence, kind: event.kind });
+          let lastSeenSeq =
+            coordinator.getMilestones(sid, {})?.at(-1)?.sequence ?? 0;
+          const unsubscribe = coordinator.subscribeMilestoneWakeup(sid, () => {
+            for (const event of coordinator.getMilestones(sid, {
+              afterSeq: lastSeenSeq,
+            }) ?? []) {
+              liveEvents.push({ sequence: event.sequence, kind: event.kind });
+              lastSeenSeq = event.sequence;
+            }
           });
 
           const firstClose = await coordinator.closeSession(sid, {

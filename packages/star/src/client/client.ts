@@ -4,6 +4,11 @@ import {
   agentSessionSummaryStatusSchema,
   daemonErrorBodySchema,
   isManagedSubagentEnv,
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
+  milestoneControlEventSchema,
+  milestoneEventSchema,
+  milestonesListResponseSchema,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
   turnStatusResponseSchema,
@@ -13,6 +18,7 @@ import {
 import type { z } from "zod";
 
 import { ensureDaemonClient } from "../rpc/ensure-daemon.ts";
+import { parseSseStream } from "../rpc/sse.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
   GetSessionStatusInput,
@@ -20,11 +26,13 @@ import type {
   GetTurnStatusInput,
   ListSessionsInput,
   ListSessionsResponse,
+  MilestoneStreamFrame,
   RequestCallOptions,
   SessionStatusResponse,
   StarClient,
   StarClientOptions,
   StatusResult,
+  SubscribeMilestonesInput,
   TurnStatusResponse,
 } from "./types.ts";
 
@@ -107,8 +115,25 @@ function resolveListSessionsCwd(
   }
 }
 
-async function readHttpError(response: Response): Promise<StarClientError> {
-  const rawText = await response.text();
+async function readHttpError(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<StarClientError> {
+  let rawText: string;
+  try {
+    rawText = await response.text();
+  } catch (error) {
+    if (isAbortError(error, signal)) {
+      return createAbortedError(signal?.reason ?? error);
+    }
+    return new StarClientError({
+      category: "transport_failed",
+      code: "DAEMON_TRANSPORT_FAILED",
+      message: `Failed reading daemon error response: ${error instanceof Error ? error.message : String(error)}`,
+      cause: error,
+      retryable: true,
+    });
+  }
   let rawJson: unknown;
   try {
     rawJson = rawText.length > 0 ? JSON.parse(rawText) : undefined;
@@ -238,7 +263,7 @@ async function parseJsonContractResponse<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   if (response.status !== 200) {
-    throw await readHttpError(response);
+    throw await readHttpError(response, signal);
   }
 
   let rawText: string;
@@ -271,13 +296,27 @@ async function parseJsonContractResponse<T>(
     });
   }
 
-  const parsed = schema.safeParse(parsedJson);
+  return parseContractSchema(
+    schema,
+    parsedJson,
+    response.status,
+    "Daemon response did not match the expected contract schema.",
+  );
+}
+
+function parseContractSchema<T>(
+  schema: z.ZodType<T>,
+  value: unknown,
+  status: number,
+  message: string,
+): T {
+  const parsed = schema.safeParse(value);
   if (!parsed.success) {
     throw new StarClientError({
       category: "invalid_response",
       code: "INVALID_RESPONSE_SCHEMA",
-      status: response.status,
-      message: "Daemon response did not match the expected contract schema.",
+      status,
+      message,
       details: {
         issues: parsed.error.issues.map((issue) => ({
           path: issue.path.map(String),
@@ -287,8 +326,134 @@ async function parseJsonContractResponse<T>(
       retryable: false,
     });
   }
-
   return parsed.data;
+}
+
+function validateMilestoneSubscriptionInput(
+  input: SubscribeMilestonesInput,
+): void {
+  const hasId = input.id !== undefined;
+  const hasSessionId = input.sessionId !== undefined;
+  const hasTurnId = input.turnId !== undefined;
+  if (hasId && (hasSessionId || hasTurnId)) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "CONFLICTING_OPTIONS",
+      message: "Cannot combine 'id' with 'sessionId' or 'turnId'.",
+      retryable: false,
+    });
+  }
+  if (!hasId && !hasSessionId && !hasTurnId) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Provide 'sessionId', 'turnId', or 'id' to subscribeMilestones.",
+      retryable: false,
+    });
+  }
+  if (input.id !== undefined) {
+    validateUrlSafeIdentifier(input.id, "Target ID");
+  }
+  if (input.sessionId !== undefined) {
+    validateUrlSafeIdentifier(input.sessionId, "Session ID");
+  }
+  if (input.turnId !== undefined) {
+    validateUrlSafeIdentifier(input.turnId, "Turn ID");
+  }
+
+  if (
+    input.tail !== undefined &&
+    (typeof input.tail !== "number" ||
+      !Number.isSafeInteger(input.tail) ||
+      input.tail < 1 ||
+      input.tail > MAX_MILESTONES_TAIL)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Option 'tail' must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+      retryable: false,
+    });
+  }
+  if (
+    input.afterSeq !== undefined &&
+    (typeof input.afterSeq !== "number" ||
+      !Number.isSafeInteger(input.afterSeq) ||
+      input.afterSeq < 0 ||
+      input.afterSeq > MAX_MILESTONE_AFTER_SEQ)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Option 'afterSeq' must be a non-negative safe integer.",
+      retryable: false,
+    });
+  }
+}
+
+function parseMilestoneSseFrame(
+  frame: { readonly event: string | undefined; readonly data: string },
+  status: number,
+): MilestoneStreamFrame | undefined {
+  if (frame.event === "error") {
+    throw new StarClientError({
+      category: "invalid_response",
+      code: "STREAM_ERROR_FRAME",
+      status,
+      message:
+        frame.data.length > 0
+          ? frame.data
+          : "Daemon emitted an SSE error frame.",
+      retryable: false,
+    });
+  }
+  if (frame.data.length === 0) {
+    return undefined;
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(frame.data);
+  } catch (error) {
+    throw new StarClientError({
+      category: "invalid_response",
+      code: "INVALID_RESPONSE_JSON",
+      status,
+      message: "Daemon emitted malformed JSON on milestone stream.",
+      cause: error,
+      retryable: false,
+    });
+  }
+
+  if (frame.event === "control") {
+    return {
+      kind: "control",
+      control: parseContractSchema(
+        milestoneControlEventSchema,
+        parsedJson,
+        status,
+        "Daemon milestone control frame did not match contract schema.",
+      ),
+    };
+  }
+  if (frame.event !== undefined && frame.event !== "milestone") {
+    throw new StarClientError({
+      category: "invalid_response",
+      code: "UNEXPECTED_SSE_EVENT",
+      status,
+      message: `Unexpected SSE event '${frame.event}' on milestone stream.`,
+      retryable: false,
+    });
+  }
+  return {
+    kind: "milestone",
+    event: parseContractSchema(
+      milestoneEventSchema,
+      parsedJson,
+      status,
+      "Daemon milestone event did not match contract schema.",
+    ),
+  };
 }
 
 /**
@@ -363,15 +528,13 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     }
   };
 
-  const withRpcTransport = async <T>(
+  const fetchRaw = async (
     signal: AbortSignal | undefined,
     fn: (daemon: Awaited<ReturnType<typeof connect>>) => Promise<Response>,
-    schema: z.ZodType<T>,
-  ): Promise<T> => {
+  ): Promise<Response> => {
     const daemon = await connect(signal);
-    let response: Response;
     try {
-      response = await fn(daemon);
+      return await fn(daemon);
     } catch (error) {
       if (isStarClientError(error)) {
         throw error;
@@ -387,6 +550,14 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         retryable: true,
       });
     }
+  };
+
+  const withRpcTransport = async <T>(
+    signal: AbortSignal | undefined,
+    fn: (daemon: Awaited<ReturnType<typeof connect>>) => Promise<Response>,
+    schema: z.ZodType<T>,
+  ): Promise<T> => {
+    const response = await fetchRaw(signal, fn);
     return await parseJsonContractResponse(response, schema, signal);
   };
 
@@ -571,6 +742,147 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           });
         }
         throw error;
+      }
+    },
+
+    async *subscribeMilestones(
+      input: SubscribeMilestonesInput,
+      callOptions?: RequestCallOptions,
+    ): AsyncIterable<MilestoneStreamFrame> {
+      const signal = callOptions?.signal;
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(signal);
+      validateMilestoneSubscriptionInput(input);
+
+      const follow = input.follow === true;
+      const baseQuery = {
+        ...(input.tail !== undefined ? { tail: String(input.tail) } : {}),
+        ...(input.afterSeq !== undefined
+          ? { afterSeq: String(input.afterSeq) }
+          : {}),
+        follow: follow ? ("true" as const) : ("false" as const),
+      };
+      const reqOptions =
+        signal !== undefined ? { init: { signal } } : undefined;
+
+      let response: Response;
+      if (input.sessionId !== undefined) {
+        const sessionId = input.sessionId;
+        const turnId = input.turnId;
+        response = await fetchRaw(signal, (daemon) =>
+          daemon.v1.sessions[":sessionId"].milestones.$get(
+            {
+              param: { sessionId },
+              query: {
+                ...baseQuery,
+                ...(turnId !== undefined ? { turnId } : {}),
+              },
+            },
+            reqOptions,
+          ),
+        );
+      } else if (input.turnId !== undefined) {
+        const turnId = input.turnId;
+        response = await fetchRaw(signal, (daemon) =>
+          daemon.v1.turns[":turnId"].milestones.$get(
+            { param: { turnId }, query: baseQuery },
+            reqOptions,
+          ),
+        );
+      } else {
+        const targetId = input.id;
+        if (targetId.startsWith("trn_")) {
+          response = await fetchRaw(signal, (daemon) =>
+            daemon.v1.turns[":turnId"].milestones.$get(
+              { param: { turnId: targetId }, query: baseQuery },
+              reqOptions,
+            ),
+          );
+        } else {
+          response = await fetchRaw(signal, (daemon) =>
+            daemon.v1.sessions[":sessionId"].milestones.$get(
+              { param: { sessionId: targetId }, query: baseQuery },
+              reqOptions,
+            ),
+          );
+          if (response.status === 404) {
+            await response.body?.cancel().catch(() => {});
+            response = await fetchRaw(signal, (daemon) =>
+              daemon.v1.turns[":turnId"].milestones.$get(
+                { param: { turnId: targetId }, query: baseQuery },
+                reqOptions,
+              ),
+            );
+            if (response.status === 404) {
+              await response.body?.cancel().catch(() => {});
+              throw new StarClientError({
+                category: "not_found",
+                code: "TARGET_NOT_FOUND",
+                status: 404,
+                message: `No session or turn found for '${targetId}'.`,
+                retryable: false,
+              });
+            }
+          }
+        }
+      }
+
+      if (response.status !== 200) {
+        throw await readHttpError(response, signal);
+      }
+
+      if (!follow) {
+        const data = await parseJsonContractResponse(
+          response,
+          milestonesListResponseSchema,
+          signal,
+        );
+        for (const event of data.items) {
+          assertNotAborted(signal);
+          yield { kind: "milestone", event };
+        }
+        return;
+      }
+
+      const contentType =
+        response.headers.get("content-type")?.toLowerCase() ?? "";
+      if (
+        response.body === null ||
+        !contentType.includes("text/event-stream")
+      ) {
+        await response.body?.cancel().catch(() => {});
+        throw new StarClientError({
+          category: "invalid_response",
+          code: "INVALID_STREAM_RESPONSE",
+          status: response.status,
+          message:
+            "Daemon returned a non-SSE response for live milestone subscription.",
+          retryable: false,
+        });
+      }
+
+      try {
+        for await (const rawFrame of parseSseStream(response.body, signal)) {
+          const parsed = parseMilestoneSseFrame(rawFrame, response.status);
+          if (parsed !== undefined) {
+            yield parsed;
+          }
+        }
+        assertNotAborted(signal);
+      } catch (error) {
+        if (isStarClientError(error)) {
+          throw error;
+        }
+        if (isAbortError(error, signal)) {
+          throw createAbortedError(signal?.reason ?? error);
+        }
+        throw new StarClientError({
+          category: "transport_failed",
+          code: "DAEMON_TRANSPORT_FAILED",
+          message: `Milestone stream connection failed: ${error instanceof Error ? error.message : String(error)}`,
+          cause: error,
+          retryable: true,
+        });
       }
     },
   };

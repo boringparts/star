@@ -12,6 +12,8 @@ import {
   hubIngestAttachmentSchema,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
   milestoneEventSchema,
   milestoneKindSchema,
   observedTargetSchema,
@@ -734,6 +736,9 @@ export class StarStorage {
 
       CREATE INDEX IF NOT EXISTS idx_milestones_session_seq
         ON milestones (session_id, sequence);
+
+      CREATE INDEX IF NOT EXISTS idx_milestones_session_turn_seq
+        ON milestones (session_id, turn_id, sequence);
 
       CREATE TABLE IF NOT EXISTS usage_ledger (
         ledger_id TEXT PRIMARY KEY,
@@ -4132,11 +4137,58 @@ export class StarStorage {
       : this.#projectSession(asPlainRow(row));
   }
 
+  /** Reads lightweight session identity and lifecycle without fetching turns or transcript data. */
+  getSessionHeader(sessionId: string):
+    | {
+        readonly sessionId: string;
+        readonly lifecycle: AgentSessionLifecycle;
+      }
+    | undefined {
+    const raw = this.#db
+      .prepare(
+        "SELECT session_id, lifecycle FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    return {
+      sessionId: reqStr(row, "session_id"),
+      lifecycle: parseLifecycle(reqStr(row, "lifecycle")),
+    };
+  }
+
   getTurn(turnId: string): Turn | undefined {
     const row = this.#db
       .prepare("SELECT * FROM turns WHERE turn_id = ?")
       .get(turnId);
     return row === undefined ? undefined : this.#projectTurn(asPlainRow(row));
+  }
+
+  /** Reads lightweight turn identity, parent session, and status without loading prompt/result blobs. */
+  getTurnHeader(turnId: string):
+    | {
+        readonly turnId: string;
+        readonly sessionId: string;
+        readonly status: TurnStatus;
+      }
+    | undefined {
+    const raw = this.#db
+      .prepare(
+        "SELECT turn_id, session_id, status FROM turns WHERE turn_id = ?",
+      )
+      .get(turnId);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    const deferred = this.#pendingDeferredSettlements.get(turnId);
+    return {
+      turnId: reqStr(row, "turn_id"),
+      sessionId: reqStr(row, "session_id"),
+      status: deferred?.input.status ?? parseTurnStatus(reqStr(row, "status")),
+    };
   }
 
   getTurnsForIds(turnIds: readonly string[]): readonly Turn[] {
@@ -4318,30 +4370,57 @@ export class StarStorage {
 
   getMilestones(
     sessionId: string,
-    options: { readonly tail?: number; readonly afterSeq?: number },
+    options: {
+      readonly turnId?: string;
+      readonly tail?: number;
+      readonly afterSeq?: number;
+    },
   ): readonly MilestoneEvent[] {
-    if (options.afterSeq !== undefined) {
-      return this.#db
-        .prepare(
-          "SELECT * FROM milestones WHERE session_id = ? AND sequence > ? ORDER BY sequence ASC",
-        )
-        .all(sessionId, options.afterSeq)
-        .map((row) => this.#projectMilestone(asPlainRow(row)));
+    if (
+      options.tail !== undefined &&
+      (!Number.isSafeInteger(options.tail) ||
+        options.tail < 1 ||
+        options.tail > MAX_MILESTONES_TAIL)
+    ) {
+      throw new RangeError(
+        `tail must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+      );
     }
+    if (
+      options.afterSeq !== undefined &&
+      (!Number.isSafeInteger(options.afterSeq) ||
+        options.afterSeq < 0 ||
+        options.afterSeq > MAX_MILESTONE_AFTER_SEQ)
+    ) {
+      throw new RangeError("afterSeq must be a non-negative safe integer.");
+    }
+
+    const conditions = ["session_id = ?"];
+    const params: SQLInputValue[] = [sessionId];
+    if (options.turnId !== undefined) {
+      conditions.push("turn_id = ?");
+      params.push(options.turnId);
+    }
+    if (options.afterSeq !== undefined) {
+      conditions.push("sequence > ?");
+      params.push(options.afterSeq);
+    }
+    const whereClause = conditions.join(" AND ");
+
     if (options.tail !== undefined) {
       const rows = this.#db
         .prepare(
-          "SELECT * FROM milestones WHERE session_id = ? ORDER BY sequence DESC LIMIT ?",
+          `SELECT * FROM milestones WHERE ${whereClause} ORDER BY sequence DESC LIMIT ?`,
         )
-        .all(sessionId, options.tail)
+        .all(...params, options.tail)
         .map((row) => this.#projectMilestone(asPlainRow(row)));
       return rows.toReversed();
     }
     return this.#db
       .prepare(
-        "SELECT * FROM milestones WHERE session_id = ? ORDER BY sequence ASC",
+        `SELECT * FROM milestones WHERE ${whereClause} ORDER BY sequence ASC`,
       )
-      .all(sessionId)
+      .all(...params)
       .map((row) => this.#projectMilestone(asPlainRow(row)));
   }
 
