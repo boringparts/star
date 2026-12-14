@@ -1815,6 +1815,114 @@ void describe("S1 Real Hub Sync, Four-Harness Samples, and Capacity Protection",
               "Hub B must never receive Hub A's ingest token",
             );
 
+            // Wait for Hub A outbox backlog to finish draining completely (pendingCount === 0),
+            // then switch back to Hub B WITHOUT INGEST_TOKEN_A:
+            // retired Hub A and its closed/confirmed sessions must report authState="ok" without missing_token errors.
+            await waitFor(
+              async () => {
+                const doc = await runSourceCliCommand({
+                  args: ["doctor", "--no-refresh", "--json"],
+                  cwd: envCtx.repoDir,
+                  env: hubAEnv,
+                });
+                const d = parseStructuredData<{
+                  readonly diagnostics: {
+                    readonly outbox: {
+                      readonly hubs?: readonly {
+                        readonly hubUrl: string;
+                        readonly pendingCount: number;
+                      }[];
+                    };
+                  };
+                }>(doc.stdout).data.diagnostics;
+                const hA = d.outbox.hubs?.find(
+                  (h) => h.hubUrl === proxyA.proxyUrl,
+                );
+                return hA?.pendingCount === 0 ? true : undefined;
+              },
+              10_000,
+              "Hub A pendingCount reaches 0 before retiring",
+            );
+
+            await envCtx.stopDaemonGracefully();
+            const retiredDoctor = parseStructuredData<{
+              readonly diagnostics: {
+                readonly outbox: {
+                  readonly hubs?: readonly {
+                    readonly hubUrl: string;
+                    readonly isDefault?: boolean;
+                    readonly authState: string;
+                    readonly authAvailable?: boolean;
+                    readonly authSource?: string;
+                    readonly pendingCount: number;
+                    readonly lastSyncError?: string;
+                  }[];
+                };
+              };
+            }>(
+              (
+                await runSourceCliCommand({
+                  args: ["doctor", "--no-refresh", "--json"],
+                  cwd: envCtx.repoDir,
+                  env: hubBEnv,
+                })
+              ).stdout,
+            ).data.diagnostics;
+            const retiredHubADiag = retiredDoctor.outbox.hubs?.find(
+              (h) => h.hubUrl === proxyA.proxyUrl,
+            );
+            assert.equal(retiredHubADiag?.isDefault, false);
+            assert.equal(retiredHubADiag?.authAvailable, false);
+            assert.equal(retiredHubADiag?.authSource, "none");
+            assert.equal(retiredHubADiag?.authState, "ok");
+            assert.equal(retiredHubADiag?.pendingCount, 0);
+            assert.equal(retiredHubADiag?.lastSyncError, undefined);
+
+            const retiredCodexStatus = parseStructuredData<{
+              readonly archiveSync?: {
+                readonly state: string;
+                readonly authState?: string;
+                readonly pendingCount: number;
+                readonly lastSyncError?: string;
+              };
+            }>(
+              (
+                await runSourceCliCommand({
+                  args: ["status", sidCodex, "--json"],
+                  cwd: envCtx.repoDir,
+                  env: hubBEnv,
+                })
+              ).stdout,
+            ).data;
+            assert.equal(retiredCodexStatus.archiveSync?.state, "confirmed");
+            assert.equal(retiredCodexStatus.archiveSync?.authState, "ok");
+            assert.equal(retiredCodexStatus.archiveSync?.pendingCount, 0);
+            assert.equal(
+              retiredCodexStatus.archiveSync?.lastSyncError,
+              undefined,
+            );
+
+            // Confirm telemetry uploaded to Hub B also reflects Hub A as authState="ok" without missing_token.
+            const hubBNodeAfterRetire = await waitFor(
+              async () => {
+                const res = await hubBRead.api.v1.nodes[":nodeId"].$get({
+                  param: { nodeId: "node-s1-sync" },
+                });
+                if (res.status !== 200) return undefined;
+                const payload = (await res.json()) as HubNodeDetailResponse;
+                const hubAEntry = payload.diagnostics?.outbox.hubs?.find(
+                  (h) => h.hubUrl === proxyA.proxyUrl,
+                );
+                return hubAEntry?.pendingCount === 0 &&
+                  hubAEntry.authState === "ok"
+                  ? hubAEntry
+                  : undefined;
+              },
+              10_000,
+              "Hub B telemetry records retired Hub A with authState=ok",
+            );
+            assert.equal(hubBNodeAfterRetire.lastSyncError, undefined);
+
             // Phase 4: Wipe local SQLite DB completely and restart with same nodeId;
             // confirmed history on Hub A remains queryable and intact!
             await envCtx.stopDaemonGracefully();

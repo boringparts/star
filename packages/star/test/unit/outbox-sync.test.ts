@@ -139,6 +139,69 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.equal(normalized.code, "INVALID_HUB_URL");
     }
 
+    const secretSensitiveInputs: readonly {
+      readonly input: string;
+      readonly secrets: readonly string[];
+    }[] = [
+      {
+        input: "http://secret-user:secret-pass@127.0.0.1:4310",
+        secrets: ["secret-user", "secret-pass"],
+      },
+      {
+        input: "http://secret-only-user@127.0.0.1:4310",
+        secrets: ["secret-only-user"],
+      },
+      {
+        input: "http://127.0.0.1:4310?token=secret-query-tok",
+        secrets: ["secret-query-tok", "token="],
+      },
+      {
+        input: "http://127.0.0.1:4310#secret-frag-tok",
+        secrets: ["secret-frag-tok"],
+      },
+      {
+        input:
+          "ftp://u:secret-ftp-pass@127.0.0.1:4310?token=secret-ftp-q#secret-ftp-f",
+        secrets: ["secret-ftp-pass", "secret-ftp-q", "secret-ftp-f"],
+      },
+      {
+        input: "not a url?token=secret-unparsed-q#secret-unparsed-f",
+        secrets: ["secret-unparsed-q", "secret-unparsed-f"],
+      },
+      {
+        input: "http://u:secret-malformed-pass@[::1",
+        secrets: ["secret-malformed-pass"],
+      },
+      {
+        input: "secret-bare-token-accidentally-in-url",
+        secrets: ["secret-bare-token-accidentally-in-url"],
+      },
+    ];
+    for (const testCase of secretSensitiveInputs) {
+      const normalized = normalizeHubUrl(testCase.input);
+      assert.equal(normalized.ok, false);
+      if (!normalized.ok) {
+        for (const secret of testCase.secrets) {
+          assert.equal(
+            normalized.message.includes(secret),
+            false,
+            `normalizeHubUrl error must not echo '${secret}'`,
+          );
+        }
+      }
+      const archiveCfg = resolveArchiveConfig({ STAR_HUB_URL: testCase.input });
+      assert.equal(archiveCfg.ok, false);
+      if (!archiveCfg.ok) {
+        for (const secret of testCase.secrets) {
+          assert.equal(
+            archiveCfg.message.includes(secret),
+            false,
+            `resolveArchiveConfig error must not echo '${secret}'`,
+          );
+        }
+      }
+    }
+
     assert.deepStrictEqual(resolveArchiveConfig({}), {
       ok: true,
       archiveMode: "local_only",
@@ -1989,6 +2052,778 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(serialized.includes(tokenB), false);
       } finally {
         await coord2.shutdown();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("normalizes targetHubUrl at StarStorage entry points without duplicating hub_sync_state rows", () => {
+    const { dir, storage } = createTempStorage("node-normalize-storage");
+    try {
+      const canonicalHub = "http://hub-norm.test";
+      const unnormalizedHubA = "HTTP://HUB-NORM.test:80/";
+      const unnormalizedHubB = "  http://hub-norm.test///  ";
+
+      const accepted = storage.acceptInvoke({
+        sessionId: "ses_norm_1",
+        requestHash: "req_norm_1",
+        requestedTarget: { harness: "codex", model: "gpt-5.4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "normalize test",
+        archiveMode: "hub",
+        archiveHubUrl: unnormalizedHubA,
+      });
+      assert.equal(accepted.kind, "accepted");
+
+      storage.recordHubSyncError(unnormalizedHubA, "transient network error");
+      storage.recordHubTelemetrySynced(
+        unnormalizedHubB,
+        "2026-12-14T00:00:01.000Z",
+      );
+
+      const batch = storage.readPendingOutboxBatch({
+        targetHubUrl: unnormalizedHubB,
+      });
+      assert.ok(batch !== undefined);
+      assert.equal(batch.targetHubUrl, canonicalHub);
+      assert.ok(batch.sentRows.length > 0);
+
+      const sessionRow = batch.sentRows.find((r) => r.factKind === "session");
+      assert.ok(sessionRow !== undefined);
+      const conflictsMarked = storage.recordHubBatchConflicts({
+        targetHubUrl: unnormalizedHubA,
+        sentRows: [sessionRow],
+        conflicts: [
+          {
+            factKind: "session",
+            factId: sessionRow.factId,
+            existingFactHash: "other_hash",
+            incomingFactHash: sessionRow.factHash,
+          },
+        ],
+        errorMessage: "409 conflict on session",
+        syncedAt: "2026-12-14T00:00:02.000Z",
+      });
+      assert.equal(conflictsMarked, 1);
+
+      const remaining = batch.sentRows.filter((r) => r.factKind !== "session");
+      const acked = storage.applyHubBatchAck({
+        targetHubUrl: unnormalizedHubA,
+        sentRows: remaining,
+        ack: {
+          acked: remaining.map((r) => ({
+            factKind: r.factKind,
+            factId: r.factId,
+            factHash: r.factHash,
+          })),
+          unconfirmed: [],
+          conflicts: [],
+        },
+        syncedAt: "2026-12-14T00:00:03.000Z",
+      });
+      assert.equal(acked.deletedCount, remaining.length);
+
+      const states = storage.listHubSyncStates();
+      assert.equal(states.length, 1);
+      assert.equal(states[0]?.hubUrl, canonicalHub);
+      assert.equal(states[0]?.ackedCount, remaining.length);
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("does not mark retired hubs or closed confirmed sessions as missing_token when switching hubs without the old token", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-retired-hub-"));
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://127.0.0.1:19993";
+    const hubB = "http://127.0.0.1:19994";
+    const tokenB = "ephemeral-secret-b";
+    let retiredTurnId = "";
+
+    try {
+      // 1. Seed a closed, 100%-confirmed session on Hub A (pendingCount === 0),
+      //    plus simulate a stale missing_token row left on Hub A while it was default.
+      const storage1 = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-retired-hub",
+      });
+      try {
+        const accepted = storage1.acceptInvoke({
+          sessionId: "ses_retired_a",
+          requestHash: "req_retired_a",
+          requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+          effortSelection: "harness_default",
+          workspace: createWorkspace(dir),
+          prompt: "retired prompt",
+          archiveMode: "hub",
+          archiveHubUrl: hubA,
+        });
+        assert.equal(accepted.kind, "accepted");
+        if (accepted.kind !== "accepted") return;
+        retiredTurnId = accepted.turn.turnId;
+
+        storage1.settleTurn({
+          turnId: retiredTurnId,
+          status: "completed",
+          resultText: "done",
+          nativeContextRecoverable: true,
+        });
+        storage1.closeSession("ses_retired_a", "done");
+
+        const batch = storage1.readPendingOutboxBatch({ targetHubUrl: hubA });
+        assert.ok(batch !== undefined);
+        storage1.applyHubBatchAck({
+          targetHubUrl: hubA,
+          sentRows: batch.sentRows,
+          ack: {
+            acked: batch.sentRows.map((r) => ({
+              factKind: r.factKind,
+              factId: r.factId,
+              factHash: r.factHash,
+            })),
+            unconfirmed: [],
+            conflicts: [],
+          },
+          syncedAt: "2026-12-14T02:00:00.000Z",
+        });
+        assert.equal(storage1.listPendingHubUrls().length, 0);
+      } finally {
+        storage1.close();
+      }
+
+      // 2a. Restart on Hub B (with tokenB, NO tokenA) -> retired Hub A must report authState="ok" without error!
+      const storage2 = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-retired-hub",
+      });
+      const coordB = new DaemonCoordinator({
+        storage: storage2,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_TOKEN: tokenB,
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        const diagB = await coordB.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubADiag = diagB.outbox.hubs?.find((h) => h.hubUrl === hubA);
+        assert.ok(hubADiag !== undefined);
+        assert.equal(hubADiag.isDefault, false);
+        assert.equal(hubADiag.authAvailable, false);
+        assert.equal(hubADiag.authSource, "none");
+        assert.equal(hubADiag.authState, "ok");
+        assert.equal(hubADiag.pendingCount, 0);
+        assert.equal(hubADiag.lastSyncError, undefined);
+
+        const sesDetail = coordB.getSessionDetail("ses_retired_a");
+        assert.equal(sesDetail?.archiveSync.state, "confirmed");
+        assert.equal(sesDetail?.archiveSync.authState, "ok");
+        assert.equal(sesDetail?.archiveSync.pendingCount, 0);
+        assert.equal(sesDetail?.archiveSync.lastSyncError, undefined);
+
+        const turnDetail = coordB.getTurnDetail(retiredTurnId);
+        assert.equal(turnDetail?.archiveSync.state, "confirmed");
+        assert.equal(turnDetail?.archiveSync.authState, "ok");
+        assert.equal(turnDetail?.archiveSync.pendingCount, 0);
+        assert.equal(turnDetail?.archiveSync.lastSyncError, undefined);
+
+        // 2b. Even if Hub A previously had a stale missing_token row (e.g. from being default without a token),
+        //     switching to local_only or Hub B must not report missing_token or leak the pause error.
+        storage2.recordHubSyncError(
+          hubA,
+          `Missing ingest token for hub '${hubA}'; outbox sync is paused until credentials are provided.`,
+          { authState: "missing_token" },
+        );
+        const diagAfterStale = await coordB.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubAAfterStale = diagAfterStale.outbox.hubs?.find(
+          (h) => h.hubUrl === hubA,
+        );
+        assert.equal(hubAAfterStale?.authState, "ok");
+        assert.equal(hubAAfterStale?.authAvailable, false);
+        assert.equal(hubAAfterStale?.lastSyncError, undefined);
+        const sesAfterStale = coordB.getSessionDetail("ses_retired_a");
+        assert.equal(sesAfterStale?.archiveSync.state, "confirmed");
+        assert.equal(sesAfterStale?.archiveSync.authState, "ok");
+        assert.equal(sesAfterStale?.archiveSync.lastSyncError, undefined);
+      } finally {
+        await coordB.shutdown();
+      }
+
+      // 2c. Restart in local_only mode (no STAR_HUB_URL) with stale missing_token row on retired Hub A:
+      //     top-level outbox.lastSyncError must also not leak the retired missing_token error.
+      const storageLocal = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-retired-hub",
+      });
+      const coordLocal = new DaemonCoordinator({
+        storage: storageLocal,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        const diagLocal = await coordLocal.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        assert.equal(diagLocal.outbox.lastSyncError, undefined);
+        const hubALocal = diagLocal.outbox.hubs?.find((h) => h.hubUrl === hubA);
+        assert.equal(hubALocal?.authState, "ok");
+        assert.equal(hubALocal?.lastSyncError, undefined);
+      } finally {
+        await coordLocal.shutdown();
+      }
+
+      // 3. Contrast: If an OPEN session on Hub A still exists (even with pendingCount === 0),
+      //    Hub A still requires auth when switched to Hub B without tokenA.
+      const storageOpen = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-retired-hub",
+      });
+      const openAccepted = storageOpen.acceptInvoke({
+        sessionId: "ses_open_a",
+        requestHash: "req_open_a",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "open prompt",
+        archiveMode: "hub",
+        archiveHubUrl: hubA,
+      });
+      assert.equal(openAccepted.kind, "accepted");
+      if (openAccepted.kind !== "accepted") return;
+      storageOpen.settleTurn({
+        turnId: openAccepted.turn.turnId,
+        status: "completed",
+        resultText: "open turn 1 done",
+        nativeContextRecoverable: true,
+      });
+      const openBatch = storageOpen.readPendingOutboxBatch({
+        targetHubUrl: hubA,
+      });
+      assert.ok(openBatch !== undefined);
+      storageOpen.applyHubBatchAck({
+        targetHubUrl: hubA,
+        sentRows: openBatch.sentRows,
+        ack: {
+          acked: openBatch.sentRows.map((r) => ({
+            factKind: r.factKind,
+            factId: r.factId,
+            factHash: r.factHash,
+          })),
+          unconfirmed: [],
+          conflicts: [],
+        },
+        syncedAt: "2026-12-14T02:01:00.000Z",
+      });
+      assert.equal(storageOpen.listPendingHubUrls().length, 0);
+
+      const coordWithOpen = new DaemonCoordinator({
+        storage: storageOpen,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_TOKEN: tokenB,
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        const diagOpen = await coordWithOpen.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubADiagOpen = diagOpen.outbox.hubs?.find(
+          (h) => h.hubUrl === hubA,
+        );
+        assert.equal(hubADiagOpen?.authState, "missing_token");
+        assert.equal(hubADiagOpen?.authAvailable, false);
+        assert.ok(
+          hubADiagOpen?.lastSyncError?.includes("Missing ingest token"),
+        );
+
+        const openDetail = coordWithOpen.getSessionDetail("ses_open_a");
+        assert.equal(openDetail?.archiveSync.authState, "missing_token");
+        // Closed & confirmed historical session on the same hub still does not carry missing_token!
+        const closedDetail = coordWithOpen.getSessionDetail("ses_retired_a");
+        assert.equal(closedDetail?.archiveSync.state, "confirmed");
+        assert.equal(closedDetail?.archiveSync.authState, "ok");
+        assert.equal(closedDetail?.archiveSync.lastSyncError, undefined);
+      } finally {
+        await coordWithOpen.shutdown();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("clears stale missing_token state and error when valid auth is provided, while preserving real rejected and network errors until HTTP sync succeeds", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-clear-missing-token-"));
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://127.0.0.1:19995";
+    const hubB = "http://127.0.0.1:19996";
+    const tokenA = "restored-token-a";
+    const tokenB = "active-token-b";
+
+    try {
+      // 1. Create an open session on Hub A with Turn 1 confirmed (pendingCount === 0)
+      //    and seed hub_sync_state with missing_token + missing token error.
+      const storage1 = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-clear-missing",
+      });
+      let turnAId = "";
+      try {
+        const acceptedA = storage1.acceptInvoke({
+          sessionId: "ses_clear_a",
+          requestHash: "req_clear_a",
+          requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+          effortSelection: "harness_default",
+          workspace: createWorkspace(dir),
+          prompt: "turn 1 on A",
+          archiveMode: "hub",
+          archiveHubUrl: hubA,
+        });
+        assert.equal(acceptedA.kind, "accepted");
+        if (acceptedA.kind !== "accepted") return;
+        turnAId = acceptedA.turn.turnId;
+
+        storage1.settleTurn({
+          turnId: turnAId,
+          status: "completed",
+          resultText: "done",
+          nativeContextRecoverable: true,
+        });
+        const batch = storage1.readPendingOutboxBatch({ targetHubUrl: hubA });
+        assert.ok(batch !== undefined);
+        storage1.applyHubBatchAck({
+          targetHubUrl: hubA,
+          sentRows: batch.sentRows,
+          ack: {
+            acked: batch.sentRows.map((r) => ({
+              factKind: r.factKind,
+              factId: r.factId,
+              factHash: r.factHash,
+            })),
+            unconfirmed: [],
+            conflicts: [],
+          },
+          syncedAt: "2026-12-14T02:10:00.000Z",
+        });
+
+        storage1.recordHubSyncError(
+          hubA,
+          `Missing ingest token for hub '${hubA}'; outbox sync is paused until credentials are provided.`,
+          { authState: "missing_token" },
+        );
+      } finally {
+        storage1.close();
+      }
+
+      // 2. Start coordinator on Hub B (no tokenA yet) -> open session on Hub A reports missing_token.
+      //    Then provide tokenA via setEphemeralHubToken (with pendingCount === 0, no HTTP request will fire):
+      //    SQLite hub_sync_state, diagnostics, session detail, and turn detail must ALL clear missing_token immediately!
+      const storage2 = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-clear-missing",
+      });
+      const coord = new DaemonCoordinator({
+        storage: storage2,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_TOKEN: tokenB,
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        const beforeDiag = await coord.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubABefore = beforeDiag.outbox.hubs?.find(
+          (h) => h.hubUrl === hubA,
+        );
+        assert.equal(hubABefore?.authState, "missing_token");
+        assert.ok(hubABefore?.lastSyncError?.includes("Missing ingest token"));
+
+        coord.setEphemeralHubToken(hubA, tokenA);
+
+        const afterDiag = await coord.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubAAfter = afterDiag.outbox.hubs?.find((h) => h.hubUrl === hubA);
+        assert.equal(hubAAfter?.authState, "ok");
+        assert.equal(hubAAfter?.authAvailable, true);
+        assert.equal(hubAAfter?.authSource, "ephemeral");
+        assert.equal(hubAAfter?.lastSyncError, undefined);
+
+        const sesAfter = coord.getSessionDetail("ses_clear_a");
+        assert.equal(sesAfter?.archiveSync.authState, "ok");
+        assert.equal(sesAfter?.archiveSync.lastSyncError, undefined);
+
+        const turnAfter = coord.getTurnDetail(turnAId);
+        assert.equal(turnAfter?.archiveSync.authState, "ok");
+        assert.equal(turnAfter?.archiveSync.lastSyncError, undefined);
+
+        const rawStateAfter = storage2
+          .listHubSyncStates()
+          .find((h) => h.hubUrl === hubA);
+        assert.equal(rawStateAfter?.authState, "ok");
+        assert.equal(rawStateAfter?.lastSyncError, undefined);
+
+        // 3. Contrast: Genuine 401/403 'rejected' and network errors must NOT be cleared by setEphemeralHubToken alone.
+        storage2.recordHubSyncError(hubA, "Hub ingest HTTP 401: Unauthorized", {
+          authState: "rejected",
+        });
+        coord.setEphemeralHubToken(hubA, "updated-token-not-yet-synced");
+
+        const diagRejected = await coord.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubARejected = diagRejected.outbox.hubs?.find(
+          (h) => h.hubUrl === hubA,
+        );
+        assert.equal(hubARejected?.authState, "rejected");
+        assert.equal(hubARejected?.authAvailable, true);
+        assert.equal(
+          hubARejected?.lastSyncError,
+          "Hub ingest HTTP 401: Unauthorized",
+        );
+        const sesRejected = coord.getSessionDetail("ses_clear_a");
+        assert.equal(sesRejected?.archiveSync.authState, "rejected");
+        assert.equal(
+          sesRejected?.archiveSync.lastSyncError,
+          "Hub ingest HTTP 401: Unauthorized",
+        );
+
+        storage2.recordHubSyncError(hubA, "Hub sync failed: ECONNREFUSED", {
+          authState: "ok",
+        });
+        coord.setEphemeralHubToken(hubA, tokenA);
+        const diagNet = await coord.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubANet = diagNet.outbox.hubs?.find((h) => h.hubUrl === hubA);
+        assert.equal(hubANet?.authState, "ok");
+        assert.equal(hubANet?.lastSyncError, "Hub sync failed: ECONNREFUSED");
+        const sesNet = coord.getSessionDetail("ses_clear_a");
+        assert.equal(sesNet?.archiveSync.authState, "ok");
+        assert.equal(
+          sesNet?.archiveSync.lastSyncError,
+          "Hub sync failed: ECONNREFUSED",
+        );
+      } finally {
+        await coord.shutdown();
+      }
+
+      // 4. Dynamic resolvePersistedHubAuth returning a token without setEphemeralHubToken
+      //    must also immediately read as authState="ok" without missing-token error, while
+      //    preserving any 409 conflictError on outbox rows.
+      const storage3 = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-clear-missing",
+      });
+      storage3.recordHubSyncError(
+        hubA,
+        `Missing ingest token for hub '${hubA}'; outbox sync is paused until credentials are provided.`,
+        { authState: "missing_token" },
+      );
+      let dynamicPersistedToken: string | null = null;
+      const coordPersisted = new DaemonCoordinator({
+        storage: storage3,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_TOKEN: tokenB,
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+        resolvePersistedHubAuth: (url) =>
+          url === hubA && dynamicPersistedToken !== null
+            ? { token: dynamicPersistedToken, source: "persisted" }
+            : { token: null, source: "none" },
+      });
+      try {
+        dynamicPersistedToken = "persisted-token-a";
+        const diagPersisted = await coordPersisted.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubAPersisted = diagPersisted.outbox.hubs?.find(
+          (h) => h.hubUrl === hubA,
+        );
+        assert.equal(hubAPersisted?.authState, "ok");
+        assert.equal(hubAPersisted?.authAvailable, true);
+        assert.equal(hubAPersisted?.authSource, "persisted");
+        assert.equal(hubAPersisted?.lastSyncError, undefined);
+
+        const sesPersisted = coordPersisted.getSessionDetail("ses_clear_a");
+        assert.equal(sesPersisted?.archiveSync.authState, "ok");
+        assert.equal(sesPersisted?.archiveSync.lastSyncError, undefined);
+
+        // If an outbox row also has a 409 conflict_error, clearing missing_token must preserve it!
+        const sendConflict = storage3.acceptInvoke({
+          sessionId: "ses_clear_conflict",
+          requestHash: "req_clear_conflict",
+          requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+          effortSelection: "harness_default",
+          workspace: createWorkspace(dir),
+          prompt: "turn conflict",
+          archiveMode: "hub",
+          archiveHubUrl: hubA,
+        });
+        assert.equal(sendConflict.kind, "accepted");
+        const conflictBatch = storage3.readPendingOutboxBatch({
+          targetHubUrl: hubA,
+        });
+        assert.ok(
+          conflictBatch !== undefined && conflictBatch.sentRows.length > 0,
+        );
+        const targetRow = conflictBatch.sentRows[0]!;
+        storage3.recordHubBatchConflicts({
+          targetHubUrl: hubA,
+          sentRows: [targetRow],
+          conflicts: [
+            {
+              factKind: targetRow.factKind,
+              factId: targetRow.factId,
+              existingFactHash: "other_hash",
+              incomingFactHash: targetRow.factHash,
+            },
+          ],
+          errorMessage: "409 conflict message",
+          syncedAt: "2026-12-14T02:11:00.000Z",
+        });
+        storage3.recordHubSyncError(
+          hubA,
+          `Missing ingest token for hub '${hubA}'; outbox sync is paused until credentials are provided.`,
+          { authState: "missing_token" },
+        );
+        const diagConflict = await coordPersisted.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubAConflict = diagConflict.outbox.hubs?.find(
+          (h) => h.hubUrl === hubA,
+        );
+        assert.equal(hubAConflict?.authState, "ok");
+        assert.ok(hubAConflict?.lastSyncError?.includes("Hub 409 conflict"));
+      } finally {
+        await coordPersisted.shutdown();
+      }
+
+      // 5. Startup reconciliation & OutboxSyncer.notifyAuthUpdated() also clear stale missing_token in SQLite.
+      const dbPathStartup = path.join(dir, "star-startup.sqlite");
+      const storageStartup = new StarStorage({
+        dbPath: dbPathStartup,
+        stateDir: dir,
+        nodeId: "node-clear-missing",
+      });
+      storageStartup.recordHubSyncError(
+        hubA,
+        `Missing ingest token for hub '${hubA}'; outbox sync is paused until credentials are provided.`,
+        { authState: "missing_token" },
+      );
+      const coordStartup = new DaemonCoordinator({
+        storage: storageStartup,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_TOKEN: tokenA,
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        const rawStartup = storageStartup
+          .listHubSyncStates()
+          .find((h) => h.hubUrl === hubA);
+        assert.equal(rawStartup?.authState, "ok");
+        assert.equal(rawStartup?.lastSyncError, undefined);
+      } finally {
+        await coordStartup.shutdown();
+      }
+
+      const storageSyncer = new StarStorage({
+        dbPath: dbPathStartup,
+        stateDir: dir,
+        nodeId: "node-clear-missing",
+      });
+      try {
+        storageSyncer.recordHubSyncError(
+          hubA,
+          `Missing ingest token for hub '${hubA}'; outbox sync is paused until credentials are provided.`,
+          { authState: "missing_token" },
+        );
+        let syncerTokenA: string | null = null;
+        const syncer = new OutboxSyncer({
+          storage: storageSyncer,
+          getArchiveConfig: () => ({
+            ok: true,
+            archiveMode: "hub",
+            archiveHubUrl: hubB,
+          }),
+          resolveHubAuth: (url) =>
+            url === hubA && syncerTokenA !== null
+              ? { token: syncerTokenA, source: "ephemeral" }
+              : { token: null, source: "none" },
+          heartbeatIntervalMs: 60_000,
+        });
+        syncerTokenA = tokenA;
+        syncer.notifyAuthUpdated(hubA);
+        const stateAfterNotify = storageSyncer
+          .listHubSyncStates()
+          .find((h) => h.hubUrl === hubA);
+        assert.equal(stateAfterNotify?.authState, "ok");
+        assert.equal(stateAfterNotify?.lastSyncError, undefined);
+        await syncer.stop();
+      } finally {
+        storageSyncer.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("treats deferred disk-full writes on an empty outbox as requiring auth when token is absent", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-deferred-auth-"));
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://127.0.0.1:19997";
+    const hubB = "http://127.0.0.1:19998";
+    try {
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-deferred-auth",
+      });
+      const accepted = storage.acceptInvoke({
+        sessionId: "ses_def_a",
+        requestHash: "req_def_a",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "deferred test",
+        archiveMode: "hub",
+        archiveHubUrl: hubA,
+      });
+      assert.equal(accepted.kind, "accepted");
+      if (accepted.kind !== "accepted") return;
+
+      storage.settleTurn({
+        turnId: accepted.turn.turnId,
+        status: "completed",
+        resultText: "done",
+        nativeContextRecoverable: true,
+      });
+      storage.closeSession("ses_def_a", "done");
+
+      const batch = storage.readPendingOutboxBatch({ targetHubUrl: hubA });
+      assert.ok(batch !== undefined);
+      storage.applyHubBatchAck({
+        targetHubUrl: hubA,
+        sentRows: batch.sentRows,
+        ack: {
+          acked: batch.sentRows.map((r) => ({
+            factKind: r.factKind,
+            factId: r.factId,
+            factHash: r.factHash,
+          })),
+          unconfirmed: [],
+          conflicts: [],
+        },
+        syncedAt: "2026-12-14T02:20:00.000Z",
+      });
+      assert.equal(storage.listPendingHubUrls().length, 0);
+
+      // Force a SQLITE_FULL error on transcript_entries insert so #pendingDeferredGaps holds a deferred write for Hub A.
+      const trigDb = new DatabaseSync(dbPath);
+      try {
+        trigDb.exec(
+          "CREATE TRIGGER tr_def_gap_full BEFORE INSERT ON transcript_entries BEGIN SELECT RAISE(ABORT, 'SQLITE_FULL: database or disk is full'); END;",
+        );
+      } finally {
+        trigDb.close();
+      }
+      storage.appendTranscriptEntry({
+        sessionId: "ses_def_a",
+        turnId: accepted.turn.turnId,
+        source: "harness",
+        harness: "mcode",
+        kind: "assistant_message",
+        role: "final",
+        contentText: "deferred gap on full disk",
+        completeness: "complete",
+      });
+
+      const coord = new DaemonCoordinator({
+        storage,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_TOKEN: "tok-b",
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      try {
+        const diag = await coord.getDiagnostics({
+          cwd: dir,
+          refreshHarnesses: false,
+        });
+        const hubADiag = diag.outbox.hubs?.find((h) => h.hubUrl === hubA);
+        assert.equal(hubADiag?.pendingCount, 0);
+        assert.equal(hubADiag?.authState, "missing_token");
+        const sesDetail = coord.getSessionDetail("ses_def_a");
+        assert.equal(sesDetail?.archiveSync.state, "pending");
+        assert.equal(sesDetail?.archiveSync.authState, "missing_token");
+      } finally {
+        await coord.shutdown();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

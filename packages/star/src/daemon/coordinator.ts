@@ -15,7 +15,6 @@ import type {
   GcRequest,
   GcResponse,
   HarnessHealth,
-  HubOutboxAuthState,
   HubOutboxSyncStatus,
   InterruptResponse,
   InvokeRequest,
@@ -56,8 +55,10 @@ import type {
   HarnessStreamEvent,
 } from "../adapters/types.ts";
 import {
+  formatMissingHubTokenError,
   normalizeHubUrl,
   resolveArchiveConfig,
+  resolveEffectiveHubAuthStatus,
   type ResolvedArchiveConfig,
 } from "../shared/env.ts";
 import { resolveStarPaths } from "../shared/paths.ts";
@@ -448,9 +449,35 @@ export class DaemonCoordinator {
         });
       }
     });
+    this.#reconcileStaleMissingTokenStates(initialArchive);
     this.#syncer.start();
     if (options.enableBackgroundTelemetry === true) {
       this.startBackgroundTelemetry();
+    }
+  }
+
+  #reconcileStaleMissingTokenStates(archive: ResolvedArchiveConfig): void {
+    const defaultHubUrl =
+      archive.ok && archive.archiveMode === "hub"
+        ? archive.archiveHubUrl
+        : undefined;
+    for (const ctx of this.#storage.listHubSyncContexts()) {
+      if (ctx.status.authState !== "missing_token") {
+        continue;
+      }
+      const isDefault =
+        defaultHubUrl !== undefined && ctx.status.hubUrl === defaultHubUrl;
+      const requiresAuth =
+        isDefault ||
+        ctx.status.pendingCount > 0 ||
+        ctx.hasDeferred ||
+        ctx.hasOpenSession;
+      if (
+        this.resolveHubAuth(ctx.status.hubUrl).token !== null ||
+        !requiresAuth
+      ) {
+        this.#storage.clearMissingTokenState(ctx.status.hubUrl);
+      }
     }
   }
 
@@ -694,23 +721,35 @@ export class DaemonCoordinator {
         ? archive.archiveHubUrl
         : undefined;
     const hubMap = new Map<string, HubOutboxSyncStatus>();
-    for (const entry of this.#storage.listHubSyncStates()) {
+    let hasConflictError = false;
+    for (const ctx of this.#storage.listHubSyncContexts()) {
+      const entry = ctx.status;
+      const isDefault =
+        defaultHubUrl !== undefined && entry.hubUrl === defaultHubUrl;
       const auth = this.resolveHubAuth(entry.hubUrl);
       const authAvailable = auth.token !== null;
-      const effectiveAuthState: HubOutboxAuthState = !authAvailable
-        ? "missing_token"
-        : entry.authState === "missing_token"
-          ? "ok"
-          : entry.authState;
-      const effectiveError =
-        !authAvailable && entry.lastSyncError === undefined
-          ? `Missing ingest token for hub '${entry.hubUrl}'; outbox sync is paused until credentials are provided.`
-          : entry.lastSyncError;
+      const requiresAuth =
+        isDefault ||
+        entry.pendingCount > 0 ||
+        ctx.hasDeferred ||
+        ctx.hasOpenSession;
+      const resolvedAuth = resolveEffectiveHubAuthStatus({
+        hubUrl: entry.hubUrl,
+        storedAuthState: entry.authState,
+        storedHubError: ctx.hubSyncError,
+        authAvailable,
+        requiresAuth,
+      });
+
+      const effectiveError = ctx.conflictError ?? resolvedAuth.hubError;
+      if (ctx.conflictError !== undefined) {
+        hasConflictError = true;
+      }
+      const { lastSyncError: _ignoredLastSyncError, ...entryBase } = entry;
       hubMap.set(entry.hubUrl, {
-        ...entry,
-        isDefault:
-          defaultHubUrl !== undefined && entry.hubUrl === defaultHubUrl,
-        authState: effectiveAuthState,
+        ...entryBase,
+        isDefault,
+        authState: resolvedAuth.authState,
         authAvailable,
         authSource: auth.source,
         ...(effectiveError !== undefined
@@ -732,7 +771,7 @@ export class DaemonCoordinator {
         ackedCount: 0,
         ...(!authAvailable
           ? {
-              lastSyncError: `Missing ingest token for hub '${defaultHubUrl}'; outbox sync is paused until credentials are provided.`,
+              lastSyncError: formatMissingHubTokenError(defaultHubUrl),
             }
           : {}),
       });
@@ -758,10 +797,28 @@ export class DaemonCoordinator {
         : defaultHubUrl === undefined
           ? storageStats.outbox.lastSyncAt
           : undefined;
+    const resolveLocalModeLastSyncError = (): string | undefined => {
+      if (hasConflictError) {
+        return storageStats.outbox.lastSyncError;
+      }
+      let bestError: string | undefined;
+      let bestSyncAt = "";
+      for (const hub of hubs) {
+        if (hub.lastSyncError === undefined) {
+          continue;
+        }
+        const syncAt = hub.lastSyncAt ?? "";
+        if (bestError === undefined || syncAt > bestSyncAt) {
+          bestError = hub.lastSyncError;
+          bestSyncAt = syncAt;
+        }
+      }
+      return bestError;
+    };
     const scopedLastSyncError =
       defaultHubState !== undefined
         ? defaultHubState.lastSyncError
-        : storageStats.outbox.lastSyncError;
+        : resolveLocalModeLastSyncError();
     const lastSyncError = !archive.ok
       ? scopedLastSyncError !== undefined
         ? `${archive.message}; ${scopedLastSyncError}`
@@ -2630,12 +2687,7 @@ export class DaemonCoordinator {
     const auth = this.resolveHubAuth(session.archiveHubUrl);
     return this.#storage.getSessionArchiveSyncStatus(session.sessionId, {
       ...(turnId !== undefined ? { turnId } : {}),
-      ...(auth.token === null
-        ? {
-            authStateOverride: "missing_token" as const,
-            authErrorOverride: `Missing ingest token for hub '${session.archiveHubUrl}'; outbox sync is paused until credentials are provided.`,
-          }
-        : {}),
+      authAvailable: auth.token !== null,
     });
   }
 

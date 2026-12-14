@@ -1,3 +1,5 @@
+import type { HubOutboxAuthState } from "@star/protocol";
+
 const exactPollutionKeys = new Set([
   "STAR_MANAGED",
   "STAR_SESSION_ID",
@@ -83,7 +85,7 @@ export function normalizeHubUrl(raw: string): NormalizeHubUrlResult {
     return {
       ok: false,
       code: "INVALID_HUB_URL",
-      message: `Invalid Hub URL '${trimmed}': expected a valid http:// or https:// URL.`,
+      message: "Invalid Hub URL: expected a valid http:// or https:// URL.",
     };
   }
   if (
@@ -93,14 +95,16 @@ export function normalizeHubUrl(raw: string): NormalizeHubUrlResult {
     return {
       ok: false,
       code: "INVALID_HUB_URL",
-      message: `Invalid Hub URL '${trimmed}': only http:// and https:// URLs with a hostname are supported.`,
+      message:
+        "Invalid Hub URL: only http:// and https:// URLs with a hostname are supported.",
     };
   }
   if (parsed.username.length > 0 || parsed.password.length > 0) {
     return {
       ok: false,
       code: "INVALID_HUB_URL",
-      message: `Invalid Hub URL '${trimmed}': Hub URL must not include embedded credentials.`,
+      message:
+        "Invalid Hub URL: Hub URL must not include embedded credentials.",
     };
   }
   if (
@@ -112,7 +116,8 @@ export function normalizeHubUrl(raw: string): NormalizeHubUrlResult {
     return {
       ok: false,
       code: "INVALID_HUB_URL",
-      message: `Invalid Hub URL '${trimmed}': Hub base URL must not include a query string or fragment.`,
+      message:
+        "Invalid Hub URL: Hub base URL must not include a query string or fragment.",
     };
   }
   const normalizedPathname =
@@ -120,6 +125,44 @@ export function normalizeHubUrl(raw: string): NormalizeHubUrlResult {
   return {
     ok: true,
     hubUrl: `${parsed.origin}${normalizedPathname}`,
+  };
+}
+
+/** Formats the diagnostic error shown while outbox sync is paused for missing Hub credentials. */
+export function formatMissingHubTokenError(hubUrl: string): string {
+  return `Missing ingest token for hub '${hubUrl}'; outbox sync is paused until credentials are provided.`;
+}
+
+/**
+ * Resolves effective Hub auth state and non-conflict sync error from persisted
+ * `hub_sync_state`, runtime credential availability, and whether the target
+ * still requires active authorization.
+ */
+export function resolveEffectiveHubAuthStatus(options: {
+  readonly hubUrl: string;
+  readonly storedAuthState: HubOutboxAuthState;
+  readonly storedHubError: string | undefined;
+  readonly authAvailable: boolean;
+  readonly requiresAuth: boolean;
+}): {
+  readonly authState: HubOutboxAuthState;
+  readonly hubError: string | undefined;
+} {
+  if (!options.authAvailable && options.requiresAuth) {
+    return {
+      authState: "missing_token",
+      hubError: formatMissingHubTokenError(options.hubUrl),
+    };
+  }
+  if (options.storedAuthState === "missing_token") {
+    return {
+      authState: "ok",
+      hubError: undefined,
+    };
+  }
+  return {
+    authState: options.storedAuthState,
+    hubError: options.storedHubError,
   };
 }
 

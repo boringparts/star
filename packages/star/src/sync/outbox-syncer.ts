@@ -10,7 +10,11 @@ import {
 } from "@star/protocol";
 import { hc } from "hono/client";
 
-import { normalizeHubUrl, type ResolvedArchiveConfig } from "../shared/env.ts";
+import {
+  formatMissingHubTokenError,
+  normalizeHubUrl,
+  type ResolvedArchiveConfig,
+} from "../shared/env.ts";
 import type { OutboxBatchPayload, StarStorage } from "../storage/sqlite.ts";
 
 export type OutboxTelemetryPayload = {
@@ -210,9 +214,20 @@ export class OutboxSyncer {
       const key = canonicalizeHubKey(hubUrl);
       this.#retryStateByHub.delete(key);
       this.#missingTokenRecorded.delete(key);
+      if (this.#resolveNormalizedAuth(key).token !== null) {
+        this.#storage.clearMissingTokenState(key);
+      }
     } else {
       this.#retryStateByHub.clear();
       this.#missingTokenRecorded.clear();
+      for (const state of this.#storage.listHubSyncStates()) {
+        if (
+          state.authState === "missing_token" &&
+          this.#resolveNormalizedAuth(state.hubUrl).token !== null
+        ) {
+          this.#storage.clearMissingTokenState(state.hubUrl);
+        }
+      }
     }
     this.kick();
   }
@@ -327,7 +342,7 @@ export class OutboxSyncer {
     this.#missingTokenRecorded.add(targetHubUrl);
     this.#storage.recordHubSyncError(
       targetHubUrl,
-      `Missing ingest token for hub '${targetHubUrl}'; outbox sync is paused until credentials are provided.`,
+      formatMissingHubTokenError(targetHubUrl),
       { authState: "missing_token" },
     );
   }
@@ -394,6 +409,7 @@ export class OutboxSyncer {
         continue;
       }
       this.#missingTokenRecorded.delete(targetHubUrl);
+      this.#storage.clearMissingTokenState(targetHubUrl);
 
       if (options.respectBackoff) {
         const retry = this.#retryStateByHub.get(targetHubUrl);
@@ -422,6 +438,7 @@ export class OutboxSyncer {
         return;
       }
       this.#missingTokenRecorded.delete(targetHubUrl);
+      this.#storage.clearMissingTokenState(targetHubUrl);
 
       const batch = this.#storage.readPendingOutboxBatch({
         targetHubUrl,
