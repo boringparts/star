@@ -36,6 +36,15 @@ function parseStructuredData<T>(stdout: string): {
   };
 }
 
+function listManagedRepoBuckets(worktreesDir: string): readonly string[] {
+  if (!existsSync(worktreesDir)) {
+    return [];
+  }
+  return readdirSync(worktreesDir).filter(
+    (entry) => entry !== ".star-worktree-owner.json",
+  );
+}
+
 void describe("S1 dispatch receipts, target verification, and requestId recovery across SDK and CLI", () => {
   void it(
     "exposes createSession, sendTurn, and invoke on SDK with STAR_MANAGED protection, immediate receipts, and CLI parity",
@@ -881,7 +890,7 @@ void describe("S1 dispatch receipts, target verification, and requestId recovery
           [],
         );
         assert.equal(
-          existsSync(worktreesDir) ? readdirSync(worktreesDir).length : 0,
+          listManagedRepoBuckets(worktreesDir).length,
           0,
           "Failed worktree invoke must remove temporary empty worktree and empty parent dir",
         );
@@ -1457,7 +1466,7 @@ rl.on("line", (line) => {
             .items,
           [],
         );
-        const repoBuckets = readdirSync(worktreesDir);
+        const repoBuckets = listManagedRepoBuckets(worktreesDir);
         assert.equal(repoBuckets.length, 1);
         const wtDirs = readdirSync(path.join(worktreesDir, repoBuckets[0]!));
         assert.equal(wtDirs.length, 1);

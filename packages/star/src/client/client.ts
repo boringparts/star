@@ -276,6 +276,19 @@ async function readHttpError(response: Response): Promise<StarClientError> {
       });
     }
     if (
+      response.status === 409 &&
+      code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE"
+    ) {
+      return new StarClientError({
+        category: "node_conflict",
+        code,
+        status: response.status,
+        message,
+        retryable: false,
+        ...(details !== undefined ? { details } : {}),
+      });
+    }
+    if (
       response.status === 409 ||
       response.status === 422 ||
       response.status === 507

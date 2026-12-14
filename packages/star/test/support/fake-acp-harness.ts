@@ -35,6 +35,7 @@ export type FakeAcpTurnRule = {
   readonly hangUntilInterrupt?: boolean | undefined;
   readonly ignoreInterrupt?: boolean | undefined;
   readonly keepAliveOnStdinEof?: boolean | undefined;
+  readonly exitOnTurnFinishWhenStdinClosed?: boolean | undefined;
   readonly interruptDelayMs?: number | undefined;
   readonly raceCompleteOnInterrupt?: boolean | undefined;
   readonly failTurn?: {
@@ -295,6 +296,7 @@ let turnSeq = 0;
 const sessions = new Map();
 const activeCancels = new Map();
 let keepAliveOnEof = false;
+let stdinClosed = false;
 let keepAliveTimer;
 
 async function waitForFile(filePath, signal) {
@@ -306,6 +308,7 @@ async function waitForFile(filePath, signal) {
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("close", () => {
+  stdinClosed = true;
   if (!keepAliveOnEof) {
     process.exit(0);
   }
@@ -617,6 +620,10 @@ rl.on("line", (line) => {
           ...(rule.usage !== undefined ? { usage: rule.usage } : {}),
           ...(rule.resultMeta !== undefined ? { _meta: rule.resultMeta } : {}),
         });
+        if (stdinClosed && rule.exitOnTurnFinishWhenStdinClosed) {
+          if (keepAliveTimer) clearInterval(keepAliveTimer);
+          process.exit(0);
+        }
       } finally {
         activeCancels.delete(sid);
       }

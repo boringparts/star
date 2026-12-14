@@ -16,6 +16,7 @@ import {
   codexModelListResultSchema,
   codexThreadEnvelopeSchema,
   codexTurnStartResultSchema,
+  extractCodexTurnRecoveryOutcome,
   extractHarnessVersionFromUserAgent,
   isPlainRecord,
   mapCodexCompletedItem,
@@ -41,7 +42,9 @@ import type {
   HarnessAdapter,
   HarnessProbeOutcome,
   HarnessStreamEvent,
+  HarnessTurnDispatchInfo,
   HarnessTurnOutcome,
+  HarnessTurnRecoveryRequest,
   HarnessTurnRequest,
   HarnessWorkerEvictionResult,
   HarnessWorkerHandle,
@@ -547,11 +550,70 @@ export class CodexAdapter implements HarnessAdapter {
     }
   }
 
+  async recoverTurnOutcome(
+    request: HarnessTurnRecoveryRequest,
+  ): Promise<HarnessTurnOutcome | undefined> {
+    if (this.#shuttingDown) {
+      return undefined;
+    }
+    const command = resolveExecutableOnPath(
+      this.#commandName,
+      this.#daemonEnv.PATH,
+    );
+    if (command === undefined) {
+      return undefined;
+    }
+
+    const cwd =
+      resolveExistingDirectory(request.cwd) ??
+      resolveQuotaWorkingDirectory(this.#daemonEnv);
+    const client = new JsonRpcStdioClient({
+      command,
+      args: this.buildSpawnArgs(),
+      cwd,
+      env: buildManagedHarnessEnv(this.#daemonEnv),
+    });
+    this.#inflightQuotaClients.add(client);
+
+    try {
+      const init = await this.#initializeClient(client);
+      if (this.#shuttingDown) {
+        return undefined;
+      }
+      const rawThread = await client.request(
+        "thread/read",
+        {
+          threadId: request.nativeSessionId,
+          includeTurns: true,
+        },
+        5000,
+      );
+      if (this.#shuttingDown) {
+        return undefined;
+      }
+      return extractCodexTurnRecoveryOutcome(rawThread, {
+        nativeSessionId: request.nativeSessionId,
+        nativeTurnId: request.nativeTurnId,
+        turnSeq: request.turnSeq,
+        promptText: request.promptText,
+        harnessVersion: init.harnessVersion,
+      });
+    } catch {
+      return undefined;
+    } finally {
+      this.#inflightQuotaClients.delete(client);
+      await client.terminate();
+    }
+  }
+
   async runTurn(
     request: HarnessTurnRequest,
     onEvent: (event: HarnessStreamEvent) => void,
     onWorkerAttached?: (worker: HarnessWorkerHandle) => void,
-    onTurnDispatched?: (worker: HarnessWorkerHandle) => void,
+    onTurnDispatched?: (
+      worker: HarnessWorkerHandle,
+      dispatchInfo?: HarnessTurnDispatchInfo,
+    ) => void,
   ): Promise<HarnessTurnOutcome> {
     const command = resolveExecutableOnPath(
       this.#commandName,
@@ -1546,7 +1608,7 @@ export class CodexAdapter implements HarnessAdapter {
             if (!settled && activeTurnState.interruptRequested) {
               void this.#sendCodexInterrupt(worker, activeTurnState);
             }
-            onTurnDispatched?.(workerHandle);
+            onTurnDispatched?.(workerHandle, { nativeTurnId: started.turn.id });
           })
           .catch((error: unknown) => {
             finish({

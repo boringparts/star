@@ -85,6 +85,7 @@ export function computeInvokeRequestFingerprint(input: {
 export function buildIdempotencyConflictError(options: {
   readonly existingSessionId: string;
   readonly existingTurnId?: string | undefined;
+  readonly retentionNote?: string | undefined;
 }): {
   readonly status: 409;
   readonly body: {
@@ -98,8 +99,7 @@ export function buildIdempotencyConflictError(options: {
     status: 409,
     body: {
       code: "IDEMPOTENCY_CONFLICT",
-      message:
-        "A different request was already accepted with the same requestId.",
+      message: `A different request was already accepted with the same requestId.${options.retentionNote ?? ""}`,
       existingSessionId: options.existingSessionId,
       ...(options.existingTurnId !== undefined
         ? { existingTurnId: options.existingTurnId }
