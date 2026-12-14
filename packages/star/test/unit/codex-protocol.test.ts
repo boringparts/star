@@ -3,7 +3,9 @@ import { describe, it } from "node:test";
 
 import { CodexAdapter } from "../../src/adapters/codex-adapter.ts";
 import {
+  codexThreadReadResultSchema,
   extractCodexOmittedBytes,
+  extractCodexTurnRecoveryOutcome,
   mapCodexCompletedItem,
   parseCodexRateLimitsToSnapshot,
   sumTokenUsages,
@@ -233,5 +235,104 @@ void describe("Codex protocol & adapter spawn arg unit contracts", () => {
     assert.equal(snap.windows[0]?.windowKey, "1440m");
     assert.equal(snap.windows[0]?.usedPercent, 60);
     assert.equal(snap.windows[0]?.remainingPercent, 40);
+  });
+
+  void it("rejects unclosed Codex thread/read rollouts where completedAt is null or missing", () => {
+    const baseThread = {
+      id: "thr_unclosed",
+      cliVersion: "0.177.0",
+      modelProvider: "fake",
+      model: null,
+      reasoningEffort: null,
+    };
+
+    // Real codex 0.177.0 synthesizes status="interrupted", completedAt=null for in-flight or SIGKILLed rollouts.
+    assert.equal(
+      extractCodexTurnRecoveryOutcome(
+        {
+          thread: {
+            ...baseThread,
+            turns: [
+              {
+                id: "trn_sigkill",
+                status: "interrupted",
+                completedAt: null,
+                durationMs: null,
+                error: null,
+                items: [
+                  {
+                    id: "u1",
+                    type: "userMessage",
+                    content: [{ type: "text", text: "hi" }],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          nativeSessionId: "thr_unclosed",
+          nativeTurnId: "trn_sigkill",
+          turnSeq: 1,
+          promptText: "hi",
+        },
+      ),
+      undefined,
+    );
+
+    // Omitted completedAt must also be treated as unsettled.
+    assert.equal(
+      extractCodexTurnRecoveryOutcome(
+        {
+          thread: {
+            ...baseThread,
+            turns: [
+              {
+                id: "trn_no_ts",
+                status: "completed",
+                items: [
+                  {
+                    id: "a1",
+                    type: "agentMessage",
+                    phase: "final_answer",
+                    text: "partial",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          nativeSessionId: "thr_unclosed",
+          nativeTurnId: "trn_no_ts",
+          turnSeq: 1,
+        },
+      ),
+      undefined,
+    );
+
+    const parsed = codexThreadReadResultSchema.parse({
+      thread: {
+        ...baseThread,
+        turns: [
+          {
+            id: "trn_done",
+            status: "interrupted",
+            completedAt: 1_797_218_056,
+            durationMs: 9,
+            error: null,
+            items: [],
+          },
+        ],
+      },
+    });
+    assert.equal(parsed.thread.turns[0]?.completedAt, 1_797_218_056);
+
+    const settled = extractCodexTurnRecoveryOutcome(parsed, {
+      nativeSessionId: "thr_unclosed",
+      nativeTurnId: "trn_done",
+      turnSeq: 1,
+    });
+    assert.equal(settled?.status, "interrupted");
   });
 });
