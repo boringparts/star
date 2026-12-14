@@ -39,6 +39,7 @@ import {
   hubTurnDetailResponseSchema,
   isSafeRelativeExportPath,
   invokeRequestSchema,
+  mergeNodeHarnesses,
   milestoneEventSchema,
   nodeIdParamSchema,
   planTranscriptFinalFold,
@@ -797,11 +798,23 @@ void describe("@star/protocol domain contracts", () => {
       lastHeartbeatAt: now,
       catalogObservedAt: now,
       catalog: multiProviderCatalog,
+      harnesses: multiProviderCatalog.harnesses,
       quotaSnapshots: [],
       sessions: [session],
       sessionsCount: 1,
     });
     assert.equal(nodeDetail.sessionsCount, 1);
+    assert.equal(nodeDetail.harnesses.length, 1);
+    assert.equal(
+      hubNodeDetailResponseSchema.safeParse({
+        nodeId: "node-alpha",
+        lastHeartbeatAt: now,
+        quotaSnapshots: [],
+        sessions: [session],
+        sessionsCount: 1,
+      }).success,
+      false,
+    );
 
     const sessionDetail = hubSessionDetailResponseSchema.parse({
       session,
@@ -1136,5 +1149,123 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(exported.type, "string");
     assert.equal(typeof exported.pattern, "string");
     assert.equal(String(exported.pattern).includes("(?!"), false);
+  });
+
+  void it("merges catalog and diagnostics harness health across single-source, offset-normalized equal instants, newer instants, duplicates, and deterministic sorting", () => {
+    const t0Utc = "2026-12-13T10:00:00.000Z";
+    const t0Offset = "2026-12-13T18:00:00+08:00";
+    const t1Utc = "2026-12-13T10:01:00Z";
+    const t1Offset = "2026-12-13T18:01:00+08:00";
+
+    // Single source: diagnostics only or catalog only, sorted deterministically by harness.
+    assert.deepStrictEqual(
+      mergeNodeHarnesses(
+        [],
+        [
+          { harness: "opencode", status: "ready", observedAt: t0Utc },
+          { harness: "codex", status: "auth_failed", observedAt: t0Utc },
+        ],
+      ),
+      [
+        { harness: "codex", status: "auth_failed", observedAt: t0Utc },
+        { harness: "opencode", status: "ready", observedAt: t0Utc },
+      ],
+    );
+
+    assert.deepStrictEqual(
+      mergeNodeHarnesses(
+        [
+          { harness: "opencode", status: "ready", observedAt: t0Utc },
+          { harness: "agy", status: "not_found", observedAt: t0Utc },
+        ],
+        [],
+      ),
+      [
+        { harness: "agy", status: "not_found", observedAt: t0Utc },
+        { harness: "opencode", status: "ready", observedAt: t0Utc },
+      ],
+    );
+
+    // Same instant represented with +08:00 vs Z: diagnostics wins regardless of which side holds the offset.
+    const sameInstantCatalogOffset = mergeNodeHarnesses(
+      [
+        {
+          harness: "codex",
+          status: "ready",
+          version: "0.177.0",
+          observedAt: t0Offset,
+        },
+      ],
+      [
+        {
+          harness: "codex",
+          status: "protocol_error",
+          message: "diag won tie",
+          observedAt: t0Utc,
+        },
+      ],
+    );
+    assert.deepStrictEqual(sameInstantCatalogOffset, [
+      {
+        harness: "codex",
+        status: "protocol_error",
+        message: "diag won tie",
+        observedAt: t0Utc,
+      },
+    ]);
+
+    const sameInstantDiagOffset = mergeNodeHarnesses(
+      [
+        {
+          harness: "codex",
+          status: "ready",
+          version: "0.177.0",
+          observedAt: t0Utc,
+        },
+      ],
+      [
+        {
+          harness: "codex",
+          status: "protocol_error",
+          message: "diag won tie",
+          observedAt: t0Offset,
+        },
+      ],
+    );
+    assert.deepStrictEqual(sameInstantDiagOffset, [
+      {
+        harness: "codex",
+        status: "protocol_error",
+        message: "diag won tie",
+        observedAt: t0Offset,
+      },
+    ]);
+
+    // Newer observation instant wins across different offset formats and intra-source duplicates deduplicate.
+    const newerAndDeduped = mergeNodeHarnesses(
+      [
+        { harness: "opencode", status: "spawn_failed", observedAt: t0Utc },
+        { harness: "opencode", status: "ready", observedAt: t1Offset },
+        { harness: "codex", status: "ready", observedAt: t1Utc },
+        { harness: "mcode", status: "ready", observedAt: t0Utc },
+      ],
+      [
+        { harness: "codex", status: "auth_failed", observedAt: t0Offset },
+        { harness: "agy", status: "auth_failed", observedAt: t0Utc },
+      ],
+    );
+    assert.deepStrictEqual(
+      newerAndDeduped.map((entry) => ({
+        harness: entry.harness,
+        status: entry.status,
+        observedAt: entry.observedAt,
+      })),
+      [
+        { harness: "agy", status: "auth_failed", observedAt: t0Utc },
+        { harness: "codex", status: "ready", observedAt: t1Utc },
+        { harness: "mcode", status: "ready", observedAt: t0Utc },
+        { harness: "opencode", status: "ready", observedAt: t1Offset },
+      ],
+    );
   });
 });
