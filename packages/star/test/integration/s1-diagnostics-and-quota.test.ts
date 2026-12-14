@@ -1445,7 +1445,7 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
         );
         assert.equal(ocState1?.lastRefreshOutcome, "updated");
 
-        // 2b. Subsequent 401 on opencode -> lastRefreshOutcome="probe_failed" while preserving prior valid 18% watermark & observedAt in both snapshots and harnessStates!
+        // 2b. Subsequent 401 on opencode -> lastRefreshOutcome="probe_failed" in harnessStates without mutating/replacing valid snapshot!
         writeFileSync(opencodeModePath, "401\n", "utf8");
         const refreshedOc401 = await sdk.getQuota({
           refresh: true,
@@ -1454,25 +1454,18 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
         const ocSnapAfter401 = refreshedOc401.snapshots.find(
           (s) => s.harness === "opencode",
         );
-        assert.ok(ocSnapAfter401 !== undefined);
-        assert.equal(ocSnapAfter401.windows.length, 1);
-        assert.equal(ocSnapAfter401.windows[0]?.provider, "opencode-go");
-        assert.equal(ocSnapAfter401.windows[0]?.usedPercent, 18);
-        assert.equal(ocSnapAfter401.observedAt, ocSnap.observedAt);
-        assert.match(ocSnapAfter401.authError ?? "", /401/);
+        assert.deepStrictEqual(ocSnapAfter401, ocSnap);
 
         const ocStateAfter401 = refreshedOc401.harnessStates.find(
           (s) => s.harness === "opencode",
         );
         assert.equal(ocStateAfter401?.lastRefreshOutcome, "probe_failed");
         assert.match(ocStateAfter401?.lastRefreshError ?? "", /401/);
-        assert.match(ocStateAfter401?.authError ?? "", /401/);
-        assert.ok(ocStateAfter401?.authErrorObservedAt !== undefined);
         assert.equal(ocStateAfter401?.lastValidObservedAt, ocSnap.observedAt);
         assert.equal(ocStateAfter401?.lastValidWindows?.length, 1);
         assert.equal(ocStateAfter401?.lastValidWindows?.[0]?.usedPercent, 18);
 
-        // 2c. Subsequent 429 on codex -> lastRefreshOutcome="probe_failed" while preserving prior valid 25% watermark & observedAt in both snapshots and harnessStates!
+        // 2c. Subsequent 429 on codex -> lastRefreshOutcome="probe_failed" in harnessStates without mutating/replacing valid snapshot!
         writeFileSync(codexModePath, "rate_limited\n", "utf8");
         const refreshedCodex429 = await sdk.getQuota({
           refresh: true,
@@ -1481,19 +1474,13 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
         const codexSnapAfter429 = refreshedCodex429.snapshots.find(
           (s) => s.harness === "codex",
         );
-        assert.ok(codexSnapAfter429 !== undefined);
-        assert.equal(codexSnapAfter429.windows.length, 1);
-        assert.equal(codexSnapAfter429.windows[0]?.usedPercent, 25);
-        assert.equal(codexSnapAfter429.observedAt, codexSnap1.observedAt);
-        assert.match(codexSnapAfter429.rateLimitError ?? "", /429/);
+        assert.deepStrictEqual(codexSnapAfter429, codexSnap1);
 
         const codexStateAfter429 = refreshedCodex429.harnessStates.find(
           (s) => s.harness === "codex",
         );
         assert.equal(codexStateAfter429?.lastRefreshOutcome, "probe_failed");
         assert.match(codexStateAfter429?.lastRefreshError ?? "", /429/);
-        assert.match(codexStateAfter429?.rateLimitError ?? "", /429/);
-        assert.ok(codexStateAfter429?.rateLimitObservedAt !== undefined);
         assert.equal(
           codexStateAfter429?.lastValidObservedAt,
           codexSnap1.observedAt,
@@ -1503,7 +1490,7 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
           25,
         );
 
-        // 3. Cause codex quota probe to crash -> lastRefreshOutcome="probe_failed" while preserving prior valid snapshot & 429!
+        // 3. Cause codex quota probe to crash -> lastRefreshOutcome="probe_failed" while preserving prior valid snapshot!
         writeFileSync(codexModePath, "probe_failed\n", "utf8");
         const refreshed2 = await sdk.getQuota({
           refresh: true,
@@ -1512,10 +1499,7 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
         const codexSnap2 = refreshed2.snapshots.find(
           (s) => s.harness === "codex",
         );
-        assert.equal(codexSnap2?.snapshotId, codexSnapAfter429.snapshotId);
-        assert.equal(codexSnap2?.observedAt, codexSnap1.observedAt);
-        assert.equal(codexSnap2?.windows[0]?.usedPercent, 25);
-        assert.match(codexSnap2?.rateLimitError ?? "", /429/);
+        assert.deepStrictEqual(codexSnap2, codexSnap1);
 
         const codexState2 = refreshed2.harnessStates.find(
           (s) => s.harness === "codex",
@@ -1568,6 +1552,248 @@ void describe("S1 Diagnostics, Directory Isolation, and Quota Refresh Contracts"
         }
         await sdk.closeSession({ sessionId: okAfter429.session.sessionId });
         await sdk.gc({ idleMs: 0 });
+      },
+    );
+  });
+
+  void it("keeps Hub sync, heartbeats, and session archiving healthy with zero 409 conflicts across turn 429 and probe 401/429 failures", async (t) => {
+    await withIsolatedTestEnv(
+      t,
+      {
+        initGit: true,
+        installMcode: false,
+        installAgy: false,
+        extraEnv: {
+          STAR_DISABLE_AGY_QUOTA: "0",
+          STAR_HUB_SYNC_INTERVAL_MS: "80",
+        },
+      },
+      async (envCtx) => {
+        const rateLimitGatePath = path.join(envCtx.rootDir, "hit-429.gate");
+        const codexModePath = path.join(envCtx.rootDir, "codex-quota.mode");
+        const opencodeModePath = path.join(
+          envCtx.rootDir,
+          "opencode-quota.mode",
+        );
+        writeFileSync(rateLimitGatePath, "1\n", "utf8");
+        writeFileSync(codexModePath, "ok\n", "utf8");
+        writeFileSync(opencodeModePath, "ok\n", "utf8");
+
+        installDirAwareMcodeScript(envCtx.binDir, {
+          gateFilePath: rateLimitGatePath,
+        });
+        installQuotaCodexScript(envCtx.binDir, { modeFilePath: codexModePath });
+        installFakeOpenCodeGoScript(envCtx.binDir, {
+          modeFilePath: opencodeModePath,
+        });
+
+        const ingestToken = "tok_ingest_quota_hub_regression";
+        const readToken = "tok_read_quota_hub_regression";
+        const hub = await startTempHubProxy({
+          rootDir: envCtx.rootDir,
+          name: "quotahub",
+          ingestToken,
+          readToken,
+        });
+
+        try {
+          // 1. Bind temp Hub and sync healthy codex (25%) + opencode (18%) quota watermarks.
+          const sdk = createStarClient({
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          await sdk.configureNode({
+            hubUrl: hub.baseUrl,
+            ingestToken,
+          });
+          await sdk.startDaemon();
+
+          const initialQuota = await sdk.getQuota({ refresh: true });
+          const codexInitial = initialQuota.snapshots.find(
+            (s) => s.harness === "codex",
+          );
+          const ocInitial = initialQuota.snapshots.find(
+            (s) => s.harness === "opencode",
+          );
+          assert.ok(codexInitial !== undefined);
+          assert.equal(codexInitial.windows[0]?.usedPercent, 25);
+          assert.ok(ocInitial !== undefined);
+          assert.equal(ocInitial.windows[0]?.usedPercent, 18);
+
+          const hubKey = hub.baseUrl.replace(/\/+$/u, "");
+          const waitForHubSettled = async (
+            predicate?: (hubState: {
+              readonly hubUrl: string;
+              readonly ackedCount: number;
+              readonly lastHeartbeatAt?: string | undefined;
+              readonly lastSyncAt?: string | undefined;
+              readonly lastSyncError?: string | undefined;
+            }) => boolean,
+          ) => {
+            const deadline = Date.now() + 10_000;
+            while (Date.now() < deadline) {
+              const doc = await sdk.doctor({ refresh: false });
+              const diagnostics = doc.diagnostics;
+              const hubEntry = diagnostics?.outbox.hubs?.find(
+                (h) => h.hubUrl.replace(/\/+$/u, "") === hubKey,
+              );
+              if (
+                diagnostics !== undefined &&
+                hubEntry !== undefined &&
+                hubEntry.lastSyncError === undefined &&
+                diagnostics.outbox.pendingCount === 0 &&
+                (predicate === undefined || predicate(hubEntry))
+              ) {
+                return { diagnostics, hubEntry };
+              }
+              await new Promise((r) => setTimeout(r, 60));
+            }
+            const lastDoc = await sdk.doctor({ refresh: false });
+            assert.fail(
+              `Hub did not settle cleanly: ${JSON.stringify(lastDoc.diagnostics?.outbox)}`,
+            );
+          };
+
+          const settled1 = await waitForHubSettled((h) => h.ackedCount >= 2);
+          assert.equal(settled1.hubEntry.lastSyncError, undefined);
+          assert.equal(settled1.diagnostics.outbox.pendingCount, 0);
+
+          // 2. Trigger an archiveable business-turn 429 on mcode, plus 401/429 quota probe failures on opencode/codex.
+          const rateLimitedTurn = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "default-dir/model-root",
+              "--workspace",
+              "inherit",
+              "-p",
+              "hit-429-hub-regression",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(rateLimitedTurn.exitCode, 1);
+          const rateLimitedMeta = JSON.parse(rateLimitedTurn.stderr) as {
+            readonly data?: { readonly sessionId?: string };
+          };
+          const failedSessionId = rateLimitedMeta.data?.sessionId;
+
+          writeFileSync(opencodeModePath, "401\n", "utf8");
+          writeFileSync(codexModePath, "rate_limited\n", "utf8");
+          await sdk.getQuota({ refresh: true });
+
+          // 3. Wait for multiple Hub heartbeat ticks after the probe/turn errors; zero 409 conflicts must occur.
+          const baselineDoc = await waitForHubSettled();
+          let distinctHeartbeatTicks = 0;
+          let prevHeartbeatAt =
+            baselineDoc.hubEntry.lastHeartbeatAt ??
+            baselineDoc.hubEntry.lastSyncAt;
+          const heartbeatDeadline = Date.now() + 8000;
+          while (Date.now() < heartbeatDeadline && distinctHeartbeatTicks < 3) {
+            await new Promise((r) => setTimeout(r, 90));
+            const doc = await sdk.doctor({ refresh: false });
+            const hubEntry = doc.diagnostics?.outbox.hubs?.find(
+              (h) => h.hubUrl.replace(/\/+$/u, "") === hubKey,
+            );
+            assert.equal(
+              hubEntry?.lastSyncError,
+              undefined,
+              `Unexpected Hub sync error: ${hubEntry?.lastSyncError ?? ""}`,
+            );
+            assert.equal(doc.diagnostics?.outbox.pendingCount, 0);
+            const currHeartbeatAt =
+              hubEntry?.lastHeartbeatAt ?? hubEntry?.lastSyncAt;
+            if (
+              currHeartbeatAt !== undefined &&
+              currHeartbeatAt !== prevHeartbeatAt
+            ) {
+              prevHeartbeatAt = currHeartbeatAt;
+              distinctHeartbeatTicks += 1;
+            }
+          }
+          assert.ok(
+            distinctHeartbeatTicks >= 3,
+            `Expected >= 3 conflict-free Hub heartbeat ticks, observed ${String(distinctHeartbeatTicks)}`,
+          );
+
+          // 4. Create & archive a new mcode session after the 401/429 errors; it must archive cleanly into Hub.
+          rmSync(rateLimitGatePath, { force: true });
+          const archivedTurn = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "default-dir/model-root",
+            workspace: "inherit",
+            prompt: "archive-after-quota-errors",
+          });
+          assert.equal(archivedTurn.turn.status, "completed");
+
+          const settledAfterArchive = await waitForHubSettled();
+          assert.equal(settledAfterArchive.hubEntry.lastSyncError, undefined);
+          assert.equal(settledAfterArchive.diagnostics.outbox.pendingCount, 0);
+
+          const hubSessionRes = await fetch(
+            `${hub.baseUrl}/api/v1/sessions/${encodeURIComponent(archivedTurn.session.sessionId)}`,
+            { headers: { authorization: `Bearer ${readToken}` } },
+          );
+          assert.equal(hubSessionRes.status, 200);
+          const hubSessionJson = (await hubSessionRes.json()) as {
+            readonly session?: { readonly sessionId?: string };
+          };
+          assert.equal(
+            hubSessionJson.session?.sessionId,
+            archivedTurn.session.sessionId,
+          );
+
+          // 5. getQuota() must still retain prior valid watermarks and latest probe/turn errors without corruption.
+          const finalQuota = await sdk.getQuota({ refresh: false });
+          const finalCodexSnap = finalQuota.snapshots.find(
+            (s) => s.harness === "codex",
+          );
+          const finalOcSnap = finalQuota.snapshots.find(
+            (s) => s.harness === "opencode",
+          );
+          const finalMcodeSnap = finalQuota.snapshots.find(
+            (s) => s.harness === "mcode",
+          );
+          assert.deepStrictEqual(finalCodexSnap, codexInitial);
+          assert.deepStrictEqual(finalOcSnap, ocInitial);
+          assert.match(finalMcodeSnap?.rateLimitError ?? "", /429/);
+
+          const finalCodexState = finalQuota.harnessStates.find(
+            (s) => s.harness === "codex",
+          );
+          assert.equal(finalCodexState?.lastRefreshOutcome, "probe_failed");
+          assert.match(finalCodexState?.lastRefreshError ?? "", /429/);
+          assert.equal(
+            finalCodexState?.lastValidObservedAt,
+            codexInitial.observedAt,
+          );
+          assert.equal(finalCodexState?.lastValidWindows?.[0]?.usedPercent, 25);
+
+          const finalOcState = finalQuota.harnessStates.find(
+            (s) => s.harness === "opencode",
+          );
+          assert.equal(finalOcState?.lastRefreshOutcome, "probe_failed");
+          assert.match(finalOcState?.lastRefreshError ?? "", /401/);
+          assert.equal(finalOcState?.lastValidObservedAt, ocInitial.observedAt);
+          assert.equal(finalOcState?.lastValidWindows?.[0]?.usedPercent, 18);
+
+          const finalMcodeState = finalQuota.harnessStates.find(
+            (s) => s.harness === "mcode",
+          );
+          assert.match(finalMcodeState?.rateLimitError ?? "", /429/);
+          assert.ok(finalMcodeState?.rateLimitObservedAt !== undefined);
+
+          if (failedSessionId !== undefined) {
+            await sdk.closeSession({ sessionId: failedSessionId });
+          }
+          await sdk.closeSession({ sessionId: archivedTurn.session.sessionId });
+          await sdk.gc({ idleMs: 0 });
+        } finally {
+          await envCtx.stopDaemonGracefully();
+          await hub.stop();
+        }
       },
     );
   });

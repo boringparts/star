@@ -5941,31 +5941,15 @@ export class StarStorage {
     readonly harness?: string;
     readonly originScopes?: readonly QuotaSnapshotOriginScope[];
   }): readonly QuotaSnapshot[] {
-    const {
-      newestByHarness,
-      validByHarness,
-      rateLimitByHarness,
-      authErrByHarness,
-    } = this.#collectQuotaProjectionByHarness(options);
+    const { newestByHarness, validByHarness } =
+      this.#collectQuotaProjectionByHarness(options);
 
-    const projected: QuotaSnapshot[] = [];
+    // Preserve row immutability per snapshotId (never splice windows onto another row's ID).
+    const snapshots: QuotaSnapshot[] = [];
     for (const [harness, newest] of newestByHarness.entries()) {
-      const valid = validByHarness.get(harness);
-      const rateLimit = rateLimitByHarness.get(harness);
-      const auth = authErrByHarness.get(harness);
-      projected.push({
-        snapshotId: newest.snapshotId,
-        nodeId: newest.nodeId,
-        harness,
-        observedAt: valid !== undefined ? valid.observedAt : newest.observedAt,
-        ...(auth?.authError !== undefined ? { authError: auth.authError } : {}),
-        ...(rateLimit?.rateLimitError !== undefined
-          ? { rateLimitError: rateLimit.rateLimitError }
-          : {}),
-        windows: valid !== undefined ? valid.windows : newest.windows,
-      });
+      snapshots.push(validByHarness.get(harness) ?? newest);
     }
-    return projected;
+    return snapshots;
   }
 
   listHarnessQuotaStates(options?: {

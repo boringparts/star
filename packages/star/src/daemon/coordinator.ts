@@ -636,47 +636,38 @@ export class DaemonCoordinator {
           ? { promptTimeoutMs: options.acpPromptTimeoutMs }
           : {}),
         onBackgroundQuotaSnapshot: (snapshot) => {
-          if (
-            !this.#shuttingDown &&
-            (snapshot.windows.length > 0 ||
-              snapshot.rateLimitError !== undefined ||
-              snapshot.authError !== undefined)
-          ) {
+          if (this.#shuttingDown) {
+            return;
+          }
+          const hasProbeError =
+            snapshot.rateLimitError !== undefined ||
+            snapshot.authError !== undefined;
+          if (snapshot.windows.length > 0) {
             const saved = this.#saveQuotaSnapshotSafely(snapshot, {
               originScope: "node_probe",
             });
-            if (saved !== undefined) {
-              if (
-                snapshot.windows.length > 0 &&
-                snapshot.rateLimitError === undefined &&
-                snapshot.authError === undefined
-              ) {
-                this.#recordHarnessQuotaStateSafely({
-                  harness: snapshot.harness,
-                  lastRefreshAt: snapshot.observedAt,
-                  lastRefreshOutcome: "updated",
-                });
-              } else if (
-                snapshot.rateLimitError !== undefined ||
-                snapshot.authError !== undefined
-              ) {
-                this.#recordHarnessQuotaStateSafely({
-                  harness: snapshot.harness,
-                  lastRefreshAt: snapshot.observedAt,
-                  lastRefreshOutcome: "probe_failed",
-                  lastRefreshError:
-                    snapshot.rateLimitError ??
-                    snapshot.authError ??
-                    "Quota probe failed.",
-                });
-              } else {
-                this.#recordHarnessQuotaStateSafely({
-                  harness: snapshot.harness,
-                  lastRefreshAt: snapshot.observedAt,
-                  lastRefreshOutcome: "updated",
-                });
-              }
+            if (saved === undefined) {
+              return;
             }
+            if (!hasProbeError) {
+              this.#recordHarnessQuotaStateSafely({
+                harness: snapshot.harness,
+                lastRefreshAt: snapshot.observedAt,
+                lastRefreshOutcome: "updated",
+              });
+              return;
+            }
+          }
+          if (hasProbeError) {
+            this.#recordHarnessQuotaStateSafely({
+              harness: snapshot.harness,
+              lastRefreshAt: snapshot.observedAt,
+              lastRefreshOutcome: "probe_failed",
+              lastRefreshError:
+                snapshot.rateLimitError ??
+                snapshot.authError ??
+                "Quota probe failed.",
+            });
           }
         },
       }),
@@ -975,7 +966,12 @@ export class DaemonCoordinator {
           });
         }
       } else if (entry.outcome.status === "probe_failed") {
-        if (entry.outcome.snapshot !== undefined) {
+        // Probe failures without valid windows must only update harness_quota_state,
+        // avoiding empty `windows: []` rows in quota_snapshots and outbox.
+        if (
+          entry.outcome.snapshot !== undefined &&
+          entry.outcome.snapshot.windows.length > 0
+        ) {
           const saved = this.#saveQuotaSnapshotSafely(entry.outcome.snapshot, {
             originScope: "node_probe",
           });

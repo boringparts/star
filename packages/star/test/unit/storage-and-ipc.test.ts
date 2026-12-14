@@ -18,7 +18,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import { portableExportRecordSchema } from "@star/protocol";
+import { canonicalSha256, portableExportRecordSchema } from "@star/protocol";
 
 import { createDaemonApp } from "../../src/daemon/app.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
@@ -1824,19 +1824,93 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.equal(localTurnSnap.rateLimitError, "429 Too Many Requests");
 
       // Only the node_probe snapshot is queued for hub sync; local_only_turn is never enqueued or reported to hub telemetry.
+      const nodeProbeMcode = storage.getLatestQuotaSnapshots({
+        harness: "mcode",
+        originScopes: ["node_probe"],
+      });
+      assert.equal(nodeProbeMcode.length, 1);
+      assert.deepStrictEqual(nodeProbeMcode[0], validSnap);
       assert.equal(
-        storage.getLatestQuotaSnapshots({ originScopes: ["node_probe"] })[0]
-          ?.snapshotId,
-        validSnap.snapshotId,
+        canonicalSha256(nodeProbeMcode[0]),
+        canonicalSha256(validSnap),
       );
-      const projectedMcode = storage.getLatestQuotaSnapshots()[0];
-      assert.equal(projectedMcode?.snapshotId, localTurnSnap.snapshotId);
-      assert.equal(projectedMcode?.rateLimitError, "429 Too Many Requests");
-      assert.equal(projectedMcode?.observedAt, "2026-01-01T00:00:00.000Z");
-      assert.equal(projectedMcode?.windows.length, 1);
-      assert.equal(projectedMcode?.windows[0]?.usedPercent, 30);
 
-      // Recording no_data / probe_failed refresh outcomes in harness_quota_state preserves both lastValidWindows and 429 rateLimitError.
+      // Snapshot rows are immutable per snapshotId: validSnap is returned verbatim rather than rewriting localTurnSnap.snapshotId.
+      const projectedMcode = storage.getLatestQuotaSnapshots({
+        harness: "mcode",
+      })[0];
+      assert.deepStrictEqual(projectedMcode, validSnap);
+      assert.equal(canonicalSha256(projectedMcode), canonicalSha256(validSnap));
+
+      // Archiveable business-turn 429 snapshots after a valid node_probe snapshot must ALSO keep every snapshotId immutable in getLatestQuotaSnapshots() and outbox.
+      const codexValidSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "codex",
+          observedAt: "2026-01-01T00:02:00.000Z",
+          windows: [
+            {
+              scope: "account",
+              windowKey: "five_hour",
+              usedPercent: 25,
+              remainingPercent: 75,
+            },
+          ],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "node_probe",
+        },
+      );
+      const codexArchiveTurnSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "codex",
+          observedAt: "2026-01-01T00:06:00.000Z",
+          rateLimitError: "429 Too Many Requests",
+          windows: [],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "archiveable_turn",
+        },
+      );
+      const pendingBatch = storage.readPendingOutboxBatch({
+        targetHubUrl: "http://127.0.0.1:9999",
+      });
+      const outboxQuotaRows = (pendingBatch?.sentRows ?? []).filter(
+        (row) => row.factKind === "quota_snapshot",
+      );
+      assert.equal(
+        outboxQuotaRows.find((r) => r.factId === codexValidSnap.snapshotId)
+          ?.factHash,
+        canonicalSha256(codexValidSnap),
+      );
+      assert.equal(
+        outboxQuotaRows.find(
+          (r) => r.factId === codexArchiveTurnSnap.snapshotId,
+        )?.factHash,
+        canonicalSha256(codexArchiveTurnSnap),
+      );
+
+      // Telemetry (`originScopes: ["node_probe"]`) and unfiltered snapshot lookups MUST both return raw immutable codexValidSnap.
+      const codexTelemetry = storage.getLatestQuotaSnapshots({
+        harness: "codex",
+        originScopes: ["node_probe"],
+      })[0];
+      assert.deepStrictEqual(codexTelemetry, codexValidSnap);
+      assert.equal(
+        canonicalSha256(codexTelemetry),
+        canonicalSha256(codexValidSnap),
+      );
+      const codexUnfiltered = storage.getLatestQuotaSnapshots({
+        harness: "codex",
+      })[0];
+      assert.deepStrictEqual(codexUnfiltered, codexValidSnap);
+      assert.equal(
+        canonicalSha256(codexUnfiltered),
+        canonicalSha256(codexValidSnap),
+      );
+
+      // Recording no_data / probe_failed refresh outcomes in harness_quota_state preserves both lastValidWindows and 429 rateLimitError across scopes.
       storage.recordHarnessQuotaState({
         harness: "mcode",
         lastRefreshAt: "2026-01-01T00:10:00.000Z",
@@ -1846,7 +1920,7 @@ void describe("IPC endpoint and SQLite storage", () => {
         harness: "codex",
         lastRefreshAt: "2026-01-01T00:10:00.000Z",
         lastRefreshOutcome: "probe_failed",
-        lastRefreshError: "spawn ENOENT",
+        lastRefreshError: "429 Too Many Requests",
       });
 
       const states = storage.listHarnessQuotaStates({
@@ -1862,7 +1936,33 @@ void describe("IPC endpoint and SQLite storage", () => {
 
       const codexState = states.find((entry) => entry.harness === "codex");
       assert.equal(codexState?.lastRefreshOutcome, "probe_failed");
-      assert.equal(codexState?.lastRefreshError, "spawn ENOENT");
+      assert.equal(codexState?.lastRefreshError, "429 Too Many Requests");
+      assert.equal(codexState?.lastValidObservedAt, "2026-01-01T00:02:00.000Z");
+      assert.equal(codexState?.lastValidWindows?.[0]?.usedPercent, 25);
+      assert.equal(codexState?.rateLimitError, "429 Too Many Requests");
+      assert.equal(codexState?.rateLimitObservedAt, "2026-01-01T00:06:00.000Z");
+
+      // Error-only harness returns raw error snapshot verbatim when no valid watermark exists.
+      const opencodeAuthSnap = storage.saveQuotaSnapshot(
+        {
+          harness: "opencode",
+          observedAt: "2026-01-01T00:07:00.000Z",
+          authError: "401 Unauthorized",
+          windows: [],
+        },
+        {
+          targetHubUrl: "http://127.0.0.1:9999",
+          originScope: "local_only_turn",
+        },
+      );
+      const opencodeLatest = storage.getLatestQuotaSnapshots({
+        harness: "opencode",
+      })[0];
+      assert.deepStrictEqual(opencodeLatest, opencodeAuthSnap);
+      assert.equal(
+        canonicalSha256(opencodeLatest),
+        canonicalSha256(opencodeAuthSnap),
+      );
 
       // A newer healthy snapshot clears stale rateLimitError while keeping latest valid windows.
       storage.saveQuotaSnapshot({
