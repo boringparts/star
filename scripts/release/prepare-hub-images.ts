@@ -3,6 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
+  buildMultiArchOciIndex,
   computeWorktreeHash,
   HUB_CANDIDATES_MANIFEST_FILENAME,
   HUB_COMPOSE_RELATIVE_PATH,
@@ -16,14 +17,18 @@ import {
   sha256Digest,
   writeJsonAtomic,
   type HubCandidatesManifest,
+  type HubPlatform,
+  type HubPlatformCandidate,
   type VerifiedHubCandidates,
 } from "@star/tooling-config/hub-candidates";
 
 import {
+  assertDualPlatformBuildxBuilder,
   buildAndLoadNativeHubArchive,
   copyFileAtomic,
   defaultCommandRunner,
   detectDockerHostPlatform,
+  probeHubCandidateRuntime,
   type CommandRunner,
 } from "./oci-archive.ts";
 
@@ -86,9 +91,10 @@ async function resolveOptionalGitCommitSha(
 }
 
 /**
- * Prepares the native-platform Hub Docker candidate image, deterministic dual-compatible
- * `.oci.tar` archive, standalone `compose/compose.yaml` copy, and verified
- * `hub-candidates.json` manifest in the worktree-isolated release batch directory.
+ * Prepares the native-platform or dual-platform (`linux/amd64` + `linux/arm64`)
+ * Hub Docker candidate images, deterministic dual-compatible `.oci.tar` archives,
+ * standalone `compose/compose.yaml` copy, and verified `hub-candidates.json`
+ * manifest in the worktree-isolated release batch directory.
  */
 export async function prepareHubCandidates(
   options?: PrepareHubCandidatesOptions,
@@ -101,10 +107,23 @@ export async function prepareHubCandidates(
   const platformMode = resolveVerifyPlatformMode(
     options?.verifyPlatforms ?? env.STAR_VERIFY_PLATFORMS,
   );
+
+  let targetPlatforms: readonly HubPlatform[];
   if (platformMode === "dual") {
-    throw new Error(
-      "[UNSUPPORTED_PLATFORM_MODE] STAR_VERIFY_PLATFORMS=dual requires the dual-platform builder pipeline; only 'native' mode is supported here.",
-    );
+    await assertDualPlatformBuildxBuilder({
+      runCommand,
+      cwd: workspaceRoot,
+      env,
+    });
+    targetPlatforms = ["linux/amd64", "linux/arm64"];
+  } else {
+    targetPlatforms = [
+      await detectDockerHostPlatform({
+        runCommand,
+        cwd: workspaceRoot,
+        env,
+      }),
+    ];
   }
 
   const productVersion = await readHubServiceVersion(workspaceRoot);
@@ -114,30 +133,76 @@ export async function prepareHubCandidates(
     env,
   });
   const worktreeHash = computeWorktreeHash(workspaceRoot);
-  const nativePlatform = await detectDockerHostPlatform({
-    runCommand,
-    cwd: workspaceRoot,
-    env,
-  });
-  const archInfo = platformToExpectedArch(nativePlatform);
-  const localTag = `star-hub-candidate:${worktreeHash}-${archInfo.architecture}`;
-  const relativeArchivePath = `oci/star-hub-linux-${archInfo.architecture}.oci.tar`;
 
   const sourceComposePath = path.join(workspaceRoot, "compose.yaml");
   const targetComposePath = path.join(batchDir, HUB_COMPOSE_RELATIVE_PATH);
   await copyFileAtomic(sourceComposePath, targetComposePath);
   const composeSha256 = sha256Digest(await readFile(targetComposePath));
 
-  const candidate = await buildAndLoadNativeHubArchive({
-    workspaceRoot,
-    platform: nativePlatform,
-    localTag,
-    batchDir,
-    relativeArchivePath,
-    expectedOciLabels: EXPECTED_HUB_OCI_LABELS,
-    runCommand,
-    env,
-  });
+  const builtPlatforms: HubPlatformCandidate[] = [];
+  for (const targetPlatform of targetPlatforms) {
+    const archInfo = platformToExpectedArch(targetPlatform);
+    const localTag = `star-hub-candidate:${worktreeHash}-${archInfo.architecture}`;
+    const relativeArchivePath = `oci/star-hub-linux-${archInfo.architecture}.oci.tar`;
+
+    const candidate = await buildAndLoadNativeHubArchive({
+      workspaceRoot,
+      platform: targetPlatform,
+      localTag,
+      batchDir,
+      relativeArchivePath,
+      expectedOciLabels: EXPECTED_HUB_OCI_LABELS,
+      runCommand,
+      env,
+    });
+    builtPlatforms.push(candidate);
+  }
+
+  let multiArchIndex:
+    | {
+        readonly digest: string;
+        readonly byteLength: number;
+      }
+    | undefined;
+
+  if (platformMode === "dual") {
+    const [amd64Candidate, arm64Candidate] = builtPlatforms;
+    if (amd64Candidate === undefined || arm64Candidate === undefined) {
+      throw new Error(
+        "Dual-platform Hub candidate preparation must build both linux/amd64 and linux/arm64.",
+      );
+    }
+    if (amd64Candidate.imageId === arm64Candidate.imageId) {
+      throw new Error(
+        `[DUAL_PLATFORM_IMAGE_COLLISION] Dual-platform Hub build produced identical imageId '${amd64Candidate.imageId}' for both linux/amd64 and linux/arm64.`,
+      );
+    }
+    if (
+      amd64Candidate.platformManifestDigest ===
+      arm64Candidate.platformManifestDigest
+    ) {
+      throw new Error(
+        `[DUAL_PLATFORM_IMAGE_COLLISION] Dual-platform Hub build produced identical platformManifestDigest '${amd64Candidate.platformManifestDigest}' for both linux/amd64 and linux/arm64.`,
+      );
+    }
+
+    for (const candidate of builtPlatforms) {
+      await probeHubCandidateRuntime({
+        platform: candidate.platform,
+        localTag: candidate.localTag,
+        expectedNodeArch: candidate.expectedNodeArch,
+        cwd: workspaceRoot,
+        env,
+        runCommand,
+      });
+    }
+
+    const indexResult = buildMultiArchOciIndex(builtPlatforms);
+    multiArchIndex = {
+      digest: indexResult.digest,
+      byteLength: indexResult.byteLength,
+    };
+  }
 
   const gitCommitSha =
     options?.gitCommitSha ??
@@ -147,7 +212,7 @@ export async function prepareHubCandidates(
     schemaVersion: 1,
     createdAt: new Date().toISOString(),
     ...(gitCommitSha !== undefined ? { gitCommitSha } : {}),
-    platformMode: "native",
+    platformMode,
     productVersion,
     servicePackageName: HUB_SERVICE_PACKAGE_NAME,
     imageRepository: HUB_IMAGE_REPOSITORY,
@@ -155,7 +220,13 @@ export async function prepareHubCandidates(
       relativePath: HUB_COMPOSE_RELATIVE_PATH,
       sha256: composeSha256,
     },
-    platforms: [candidate],
+    ...(multiArchIndex !== undefined
+      ? {
+          multiArchIndexDigest: multiArchIndex.digest,
+          multiArchIndexByteLength: multiArchIndex.byteLength,
+        }
+      : {}),
+    platforms: builtPlatforms,
   };
 
   const manifestPath = path.join(batchDir, HUB_CANDIDATES_MANIFEST_FILENAME);
@@ -163,17 +234,26 @@ export async function prepareHubCandidates(
 
   const verified = await readVerifiedHubCandidates(batchDir, {
     expectedVersion: productVersion,
-    expectedPlatformMode: "native",
+    expectedPlatformMode: platformMode,
   });
 
+  const platformLines = verified.platforms.flatMap((candidate) => [
+    `  platform=${candidate.platform} (expectedNodeArch=${candidate.expectedNodeArch})`,
+    `    localTag=${candidate.localTag}`,
+    `    imageId=${candidate.imageId}`,
+    `    platformManifestDigest=${candidate.platformManifestDigest}`,
+    `    archiveSha256=${candidate.archiveSha256} (${String(candidate.archiveByteLength)} bytes)`,
+  ]);
   options?.stdout?.write(
     [
-      `Prepared native Hub candidate in ${verified.batchDir}`,
-      `  platform=${candidate.platform} (expectedNodeArch=${candidate.expectedNodeArch})`,
-      `  productVersion=${verified.productVersion} localTag=${candidate.localTag}`,
-      `  imageId=${candidate.imageId}`,
-      `  platformManifestDigest=${candidate.platformManifestDigest}`,
-      `  archiveSha256=${candidate.archiveSha256} (${String(candidate.archiveByteLength)} bytes)`,
+      `Prepared ${verified.platformMode} Hub candidates in ${verified.batchDir}`,
+      `  productVersion=${verified.productVersion}`,
+      ...(verified.multiArchIndexDigest !== undefined
+        ? [
+            `  multiArchIndexDigest=${verified.multiArchIndexDigest}${verified.multiArchIndexByteLength !== undefined ? ` (${String(verified.multiArchIndexByteLength)} bytes)` : ""}`,
+          ]
+        : []),
+      ...platformLines,
       `  composeSha256=${verified.compose.sha256}`,
     ].join("\n") + "\n",
   );

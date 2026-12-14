@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { HubPlatformCandidate } from "@star/tooling-config/hub-candidates";
+import type {
+  HubPlatformCandidate,
+  VerifiedHubCandidates,
+} from "@star/tooling-config/hub-candidates";
 
 import {
+  allocateDualHubInstanceCandidates,
   makeStandaloneComposeEnv,
+  verifyDualHubInstanceIdentities,
   verifyHubContainerIdentity,
   type HubDockerCommandRunner,
+  type HubRuntimeIdentityCheckResult,
 } from "./support/hub-compose.ts";
 
 function makeCandidate(
@@ -25,6 +31,30 @@ function makeCandidate(
     platformManifestDigest: `sha256:${"3".repeat(64)}`,
     platformManifestByteLength: 512,
     ...overrides,
+  };
+}
+
+function makeIdentity(
+  instanceName: "hubA" | "hubB",
+  candidate: HubPlatformCandidate,
+  observedNodeArch: string,
+): HubRuntimeIdentityCheckResult {
+  return {
+    instance: instanceName,
+    containerId: `${instanceName}-container`,
+    expectedImageId: candidate.imageId,
+    observedImageId: candidate.imageId,
+    expectedPlatform: candidate.platform,
+    expectedNodeArch: candidate.expectedNodeArch,
+    observedPlatform: "linux",
+    observedNodeArch,
+    expectedServiceName: "@star/api",
+    observedServiceName: "@star/api",
+    expectedServiceVersion: "0.1.0",
+    observedServiceVersion: "0.1.0",
+    platformManifestDigest: candidate.platformManifestDigest,
+    localTag: candidate.localTag,
+    verifiedAt: "2026-12-14T15:00:05.000Z",
   };
 }
 
@@ -280,5 +310,151 @@ void describe("Hub runtime identity and standalone compose verification", () => 
         process.env.STAR_HUB_READ_TOKEN = previousToken;
       }
     }
+  });
+
+  void it("allocates hubA=linux/amd64 and hubB=linux/arm64 in dual mode and verifies distinct runtime architectures", () => {
+    const amd64Candidate = makeCandidate({
+      platform: "linux/amd64",
+      architecture: "amd64",
+      expectedNodeArch: "x64",
+      relativeArchivePath: "oci/star-hub-linux-amd64.oci.tar",
+      localTag: "star-hub-candidate:abcdef0123456789-amd64",
+      imageId: `sha256:${"2".repeat(64)}`,
+      platformManifestDigest: `sha256:${"3".repeat(64)}`,
+    });
+    const arm64Candidate = makeCandidate({
+      platform: "linux/arm64",
+      architecture: "arm64",
+      expectedNodeArch: "arm64",
+      relativeArchivePath: "oci/star-hub-linux-arm64.oci.tar",
+      localTag: "star-hub-candidate:abcdef0123456789-arm64",
+      imageId: `sha256:${"4".repeat(64)}`,
+      platformManifestDigest: `sha256:${"5".repeat(64)}`,
+    });
+
+    const multiArchIndexDigest = `sha256:${"6".repeat(64)}`;
+    const verifiedDual: VerifiedHubCandidates = {
+      batchDir: "/tmp/star-batch",
+      manifestPath: "/tmp/star-batch/hub-candidates.json",
+      composePath: "/tmp/star-batch/compose/compose.yaml",
+      productVersion: "0.1.0",
+      platformMode: "dual",
+      compose: {
+        relativePath: "compose/compose.yaml",
+        sha256: `sha256:${"0".repeat(64)}`,
+      },
+      multiArchIndexDigest,
+      platforms: [
+        {
+          ...amd64Candidate,
+          archivePath: `/tmp/star-batch/${amd64Candidate.relativeArchivePath}`,
+        },
+        {
+          ...arm64Candidate,
+          archivePath: `/tmp/star-batch/${arm64Candidate.relativeArchivePath}`,
+        },
+      ],
+      manifest: {
+        schemaVersion: 1,
+        createdAt: "2026-12-14T15:00:00.000Z",
+        platformMode: "dual",
+        productVersion: "0.1.0",
+        servicePackageName: "@star/api",
+        imageRepository: "ghcr.io/boringparts/star-hub",
+        compose: {
+          relativePath: "compose/compose.yaml",
+          sha256: `sha256:${"0".repeat(64)}`,
+        },
+        multiArchIndexDigest,
+        platforms: [amd64Candidate, arm64Candidate],
+      },
+    };
+
+    const assigned = allocateDualHubInstanceCandidates(verifiedDual);
+    assert.equal(assigned.platformMode, "dual");
+    assert.equal(assigned.hubA.platform, "linux/amd64");
+    assert.equal(assigned.hubA.expectedNodeArch, "x64");
+    assert.equal(assigned.hubB.platform, "linux/arm64");
+    assert.equal(assigned.hubB.expectedNodeArch, "arm64");
+
+    const verifiedIdentities = verifyDualHubInstanceIdentities({
+      platformMode: "dual",
+      expectedProductVersion: "0.1.0",
+      hubA: {
+        candidate: assigned.hubA,
+        identity: makeIdentity("hubA", assigned.hubA, "x64"),
+      },
+      hubB: {
+        candidate: assigned.hubB,
+        identity: makeIdentity("hubB", assigned.hubB, "arm64"),
+      },
+    });
+    assert.equal(verifiedIdentities.hubA.observedNodeArch, "x64");
+    assert.equal(verifiedIdentities.hubB.observedNodeArch, "arm64");
+
+    // Negative 1: missing linux/arm64 candidate fails explicitly naming hubB and linux/arm64.
+    const missingArm64: VerifiedHubCandidates = {
+      ...verifiedDual,
+      platforms: [verifiedDual.platforms[0]!],
+      manifest: {
+        ...verifiedDual.manifest,
+        platforms: [amd64Candidate],
+      },
+    };
+    assert.throws(
+      () => allocateDualHubInstanceCandidates(missingArm64),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("hubB") &&
+        err.message.includes("linux/arm64"),
+    );
+
+    // Negative 2: both instances running x64 fails explicitly.
+    assert.throws(
+      () =>
+        verifyDualHubInstanceIdentities({
+          platformMode: "dual",
+          expectedProductVersion: "0.1.0",
+          hubA: {
+            candidate: amd64Candidate,
+            identity: makeIdentity("hubA", amd64Candidate, "x64"),
+          },
+          hubB: {
+            candidate: { ...amd64Candidate, localTag: "hubB-x64" },
+            identity: makeIdentity(
+              "hubB",
+              { ...amd64Candidate, localTag: "hubB-x64" },
+              "x64",
+            ),
+          },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("hubB") &&
+        err.message.includes("linux/arm64"),
+    );
+
+    // Negative 3: hubB assigned linux/arm64 but observed x64 at runtime fails explicitly.
+    assert.throws(
+      () =>
+        verifyDualHubInstanceIdentities({
+          platformMode: "dual",
+          expectedProductVersion: "0.1.0",
+          hubA: {
+            candidate: assigned.hubA,
+            identity: makeIdentity("hubA", assigned.hubA, "x64"),
+          },
+          hubB: {
+            candidate: assigned.hubB,
+            identity: makeIdentity("hubB", assigned.hubB, "x64"),
+          },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("hubB") &&
+        err.message.includes("linux/arm64") &&
+        err.message.includes("expected 'arm64'") &&
+        err.message.includes("observed 'x64'"),
+    );
   });
 });
