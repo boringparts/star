@@ -18,11 +18,13 @@
     "prepare:npm-tarballs": "node --conditions=source scripts/release/prepare-npm-tarballs.ts",
     "prepare:hub-images": "node --conditions=source scripts/release/prepare-hub-images.ts",
     "prepare:release-batch": "node --conditions=source scripts/release/prepare-release-batch.ts",
-    "test:release": "node --conditions=source --test --test-timeout=180000 --test-reporter=spec 'test/release/**/*.test.ts'"
+    "test:release": "node --conditions=source --test --test-timeout=180000 --test-reporter=spec 'test/release/**/*.test.ts'",
+    "release:verify-public": "node --conditions=source scripts/release/verify-public.ts"
   },
   "devDependencies": {
     "@boringparts/verule": "catalog:",
     "@changesets/cli": "catalog:",
+    "@star/e2e": "workspace:*",
     "@star/tooling-config": "workspace:*",
     "@types/node": "catalog:",
     "oxfmt": "catalog:",

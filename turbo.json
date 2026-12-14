@@ -110,6 +110,10 @@
         "REMOTE_CONTAINERS_IPC"
       ]
     },
+    "//#release:verify-public": {
+      "tags": ["work:release"],
+      "cache": false
+    },
     "//#dev": {
       "cache": false,
       "persistent": true,
@@ -121,11 +125,6 @@
       "app": {
         "dependencies": {
           "allow": ["app", "library"]
-        }
-      },
-      "library": {
-        "dependencies": {
-          "allow": ["library"]
         }
       },
       "native": {

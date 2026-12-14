@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
+import { gunzipSync } from "node:zlib";
 
 import { computeSha512Sri } from "@star/tooling-config/npm-candidates";
 
@@ -23,12 +25,94 @@ export type NpmRegistryFaultSpec = {
   readonly remainingHits?: number | undefined;
 };
 
+type ExtractedPackageMetadata = {
+  readonly bin?: unknown;
+  readonly dependencies?: unknown;
+  readonly optionalDependencies?: unknown;
+  readonly peerDependencies?: unknown;
+  readonly peerDependenciesMeta?: unknown;
+  readonly engines?: unknown;
+  readonly exports?: unknown;
+  readonly types?: unknown;
+  readonly typings?: unknown;
+};
+
 type StoredVersionRecord = {
   readonly version: string;
   readonly tarballBytes: Buffer;
   readonly integrity: string;
-  readonly shasum?: string | undefined;
+  readonly shasum: string;
+  readonly metadata: ExtractedPackageMetadata;
 };
+
+function extractPackageMetadataFromTarball(
+  tgzBytes: Buffer,
+): ExtractedPackageMetadata {
+  try {
+    const tar = gunzipSync(tgzBytes);
+    let offset = 0;
+    while (offset + 512 <= tar.byteLength) {
+      const header = tar.subarray(offset, offset + 512);
+      if (header.every((byte) => byte === 0)) {
+        break;
+      }
+      const rawName = header
+        .subarray(0, 100)
+        .toString("utf8")
+        .replace(/\0.*$/u, "");
+      const rawPrefix = header
+        .subarray(345, 500)
+        .toString("utf8")
+        .replace(/\0.*$/u, "");
+      const fullName = (
+        rawPrefix.length > 0 ? `${rawPrefix}/${rawName}` : rawName
+      ).replace(/^\.\//u, "");
+      const rawSize = header
+        .subarray(124, 136)
+        .toString("utf8")
+        .replace(/\0.*$/u, "")
+        .trim();
+      const size = rawSize.length > 0 ? Number.parseInt(rawSize, 8) : 0;
+      const safeSize = Number.isFinite(size) && size >= 0 ? size : 0;
+      const dataStart = offset + 512;
+      const dataEnd = Math.min(tar.byteLength, dataStart + safeSize);
+
+      if (fullName === "package/package.json") {
+        const parsed = JSON.parse(
+          tar.subarray(dataStart, dataEnd).toString("utf8"),
+        ) as unknown;
+        if (!isRecord(parsed)) {
+          return {};
+        }
+        return {
+          ...(parsed.bin !== undefined ? { bin: parsed.bin } : {}),
+          ...(parsed.dependencies !== undefined
+            ? { dependencies: parsed.dependencies }
+            : {}),
+          ...(parsed.optionalDependencies !== undefined
+            ? { optionalDependencies: parsed.optionalDependencies }
+            : {}),
+          ...(parsed.peerDependencies !== undefined
+            ? { peerDependencies: parsed.peerDependencies }
+            : {}),
+          ...(parsed.peerDependenciesMeta !== undefined
+            ? { peerDependenciesMeta: parsed.peerDependenciesMeta }
+            : {}),
+          ...(parsed.engines !== undefined ? { engines: parsed.engines } : {}),
+          ...(parsed.exports !== undefined ? { exports: parsed.exports } : {}),
+          ...(parsed.types !== undefined ? { types: parsed.types } : {}),
+          ...(parsed.typings !== undefined ? { typings: parsed.typings } : {}),
+        };
+      }
+
+      const paddedBlocks = Math.ceil(safeSize / 512) * 512;
+      offset = dataStart + paddedBlocks;
+    }
+  } catch {
+    // Non-tar/synthetic test payloads cleanly fall back to minimal metadata.
+  }
+  return {};
+}
 
 type StoredPackageState = {
   readonly name: string;
@@ -145,11 +229,15 @@ export class ControlledNpmRegistryServer {
     }
 
     const integrity = options.integrityOverride ?? computeSha512Sri(bytes);
+    const shasum = createHash("sha1").update(bytes).digest("hex");
+    const metadata = extractPackageMetadataFromTarball(bytes);
     const pkg = this.#getOrCreatePackage(options.name);
     pkg.versions.set(options.version, {
       version: options.version,
       tarballBytes: bytes,
       integrity,
+      shasum,
+      metadata,
     });
     if (options.distTags !== undefined) {
       for (const [tag, ver] of Object.entries(options.distTags)) {
@@ -367,8 +455,10 @@ export class ControlledNpmRegistryServer {
         versionsObj[ver] = {
           name: pkg.name,
           version: entry.version,
+          ...entry.metadata,
           dist: {
             integrity: entry.integrity,
+            shasum: entry.shasum,
             tarball: this.getTarballUrl(pkg.name, entry.version),
           },
         };
@@ -426,10 +516,14 @@ export class ControlledNpmRegistryServer {
         }
         const tarballBytes = Buffer.from(attachment.data, "base64");
         const integrity = computeSha512Sri(tarballBytes);
+        const shasum = createHash("sha1").update(tarballBytes).digest("hex");
+        const metadata = extractPackageMetadataFromTarball(tarballBytes);
         pkg.versions.set(ver, {
           version: ver,
           tarballBytes,
           integrity,
+          shasum,
+          metadata,
         });
       }
 
