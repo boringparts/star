@@ -162,17 +162,45 @@ const INTERNAL_NOISE_PATTERNS = [
 
 const INTERNAL_PACKAGE_LEAK_PATTERN = /@star\/[A-Za-z0-9._-]+/iu;
 
-const NEGATED_BREAKING_PATTERN =
-  /\b(?:no|non[-\s]?|not|without)\s+(?:breaking|incompatible)\b|\bbackwards?[-\s]+compatible\b/iu;
+const EXPLICIT_UPPERCASE_BREAKING_COLON_PATTERN =
+  /(?:\bBREAKING(?:[\s_-]+CHANGES?)?(?:\s*(?:\*\*|__))?\s*:|(?:\[|\()BREAKING(?:\]|\)))/u;
 
-const BREAKING_LINE_PATTERN =
-  /\bBREAKING(?:[\s_-]+CHANGES?)?\b|(?:\[breaking\]|\(breaking\))|^(?:breaking|incompatible)\s*:|\bincompatible\s+(?:with|change|changes|upgrade|upgrades|schema|protocol|format|api|release|version|minor|archive)\b/iu;
+const EXPLICIT_UPPERCASE_BREAKING_CHANGE_PATTERN =
+  /\bBREAKING[\s_-]+CHANGES?\b/u;
+
+const NEGATED_UPPERCASE_BREAKING_CHANGE_PATTERN =
+  /\b(?:(?:NO|NOT(?:\s+A)?|WITHOUT)\s+|NON[-\s]?)BREAKING[\s_-]+CHANGES?\b/gu;
+
+const CONVENTIONAL_BREAKING_PREFIX_PATTERN =
+  /^(?:\*\*|__)?[a-z][a-z0-9_-]*(?:\([^()\r\n]+\))?!\s*:/iu;
+
+const EXPLICIT_LINE_START_BREAKING_PATTERN =
+  /^(?:\*\*|__)?(?:breaking|incompatible)\s*:/iu;
+
+const NEGATED_BREAKING_PHRASE_PATTERN =
+  /\b(?:(?:no|not(?:\s+a)?|without)\s+|non[-\s]?)(?:backwards?[-\s]+incompatible|breaking|incompatible)(?:\s+changes?)?\b/giu;
+
+const BREAKING_PHRASE_PATTERN =
+  /\bbreaking[\s_-]+changes?\b|\bincompatible\s+(?:with|changes?|upgrades?|schema|protocol|format|api|release|version|minor|archive)\b|\bbackwards?[-\s]+incompatible\b|\b(?:not|no\s+longer)\s+backwards?[-\s]+compatible\b/iu;
+
+const NEGATED_HEADING_PATTERN =
+  /\b(?:(?:no|not(?:\s+a)?|without)\s+|non[-\s]?)(?:breaking|incompatible)\b/iu;
 
 const MIGRATION_FIELD_LINE_PATTERN =
   /^\s*(?:[-*]\s+)?(?:\*\*|__)?(impact|upgrade\s+order|migration(?:\s+(?:guidance|steps|requirements))?)(?::\s*(?:\*\*|__)|(?:\*\*|__)?\s*:)\s*(.*)$/iu;
 
 const MIGRATION_SUBHEADING_PATTERN =
   /^#{3,4}\s+(impact|upgrade\s+order|migration(?:\s+(?:guidance|steps|requirements))?)\s*:?\s*$/iu;
+
+type CodeFenceState = {
+  readonly char: "`" | "~";
+  readonly length: number;
+};
+
+type BufferedBulletLine = {
+  readonly text: string;
+  readonly inFence: boolean;
+};
 
 type ParsedSectionData = {
   readonly component: ComponentSpec;
@@ -197,18 +225,72 @@ function normalizeGuidanceText(
     typeof value === "string"
       ? value.trim()
       : value
-          .map((line) => line.trim())
-          .filter((line) => line.length > 0)
-          .join("\n");
+          .map((line) => line.trimEnd())
+          .join("\n")
+          .trim();
   return joined.length > 0 ? joined : undefined;
 }
 
 function sanitizePublicText(text: string): string {
   // Map internal API package references (including backticked forms and version suffixes)
-  // to the public container product label so internal package names never leak.
+  // to the public container product label while leaving subpath/internal names untouched.
   return text
-    .replace(/`@star\/api(?:@[^\s`]+)?`/gu, PUBLIC_API_LABEL)
-    .replace(/@star\/api(?:@[^\s,;.)\]]+)?/gu, PUBLIC_API_LABEL);
+    .replace(/`@star\/api(?:@[^\s`/]+)?`/gu, PUBLIC_API_LABEL)
+    .replace(
+      /@star\/api(?:@[^\s,;:.)\]'"!?/]+)?(?=$|[\s,;:.)\]'"!?])/gu,
+      PUBLIC_API_LABEL,
+    );
+}
+
+function matchFenceOpen(line: string): CodeFenceState | undefined {
+  const match = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
+  if (match === null) {
+    return undefined;
+  }
+  const marker = match[1]!;
+  const char: "`" | "~" = marker[0] === "~" ? "~" : "`";
+  const info = match[2]!;
+  // Per CommonMark, backtick fence info strings cannot contain backticks (inline code spans).
+  if (char === "`" && info.includes("`")) {
+    return undefined;
+  }
+  return { char, length: marker.length };
+}
+
+function isFenceClose(line: string, fence: CodeFenceState): boolean {
+  const match = /^\s*(`{3,}|~{3,})\s*$/u.exec(line);
+  if (match === null) {
+    return false;
+  }
+  const marker = match[1]!;
+  return marker[0] === fence.char && marker.length >= fence.length;
+}
+
+function stripCommitPrefix(text: string): string {
+  return text.replace(
+    /^(?:\[`?[0-9a-f]{7,40}`?\]\([^)]+\)|`?[0-9a-f]{7,40}`?):\s+/iu,
+    "",
+  );
+}
+
+function extractNonFencedLines(text: string): string[] {
+  const nonFenced: string[] = [];
+  let activeFence: CodeFenceState | undefined;
+  for (const line of text.split(/\r?\n/u)) {
+    if (activeFence !== undefined) {
+      if (isFenceClose(line, activeFence)) {
+        activeFence = undefined;
+      }
+      continue;
+    }
+    const opened = matchFenceOpen(line);
+    if (opened !== undefined) {
+      activeFence = opened;
+      continue;
+    }
+    nonFenced.push(line);
+  }
+  return nonFenced;
 }
 
 function isInternalNoiseLine(rawLine: string): boolean {
@@ -226,23 +308,49 @@ function isInternalNoiseLine(rawLine: string): boolean {
 }
 
 function isBreakingSignal(text: string): boolean {
-  if (NEGATED_BREAKING_PATTERN.test(text)) {
+  const nonFencedLines = extractNonFencedLines(text);
+  if (nonFencedLines.length === 0) {
     return false;
   }
-  return BREAKING_LINE_PATTERN.test(text);
+
+  for (const rawLine of nonFencedLines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (EXPLICIT_UPPERCASE_BREAKING_COLON_PATTERN.test(trimmed)) {
+      return true;
+    }
+    const strippedUpper = trimmed.replace(
+      NEGATED_UPPERCASE_BREAKING_CHANGE_PATTERN,
+      " ",
+    );
+    if (EXPLICIT_UPPERCASE_BREAKING_CHANGE_PATTERN.test(strippedUpper)) {
+      return true;
+    }
+
+    const withoutPrefix = stripCommitPrefix(
+      trimmed.replace(/^[-*]\s+/u, "").trim(),
+    );
+    if (
+      CONVENTIONAL_BREAKING_PREFIX_PATTERN.test(withoutPrefix) ||
+      EXPLICIT_LINE_START_BREAKING_PATTERN.test(withoutPrefix)
+    ) {
+      return true;
+    }
+  }
+
+  // Only suppress phrase-level breaking wording when explicit strong markers above are absent.
+  const withoutNegations = nonFencedLines
+    .join("\n")
+    .replace(NEGATED_BREAKING_PHRASE_PATTERN, " ");
+  return BREAKING_PHRASE_PATTERN.test(withoutNegations);
 }
 
 function normalizeDeduplicationKey(bulletText: string): string {
   // Strip optional leading commit prefix such as `abc1234:` or `[abc1234](...):`
   // so identical changesets deduplicate cleanly across components.
-  const withoutCommit = bulletText
-    .replace(
-      /^(?:\[`?[0-9a-f]{7,40}`?\]\([^)]+\)|`?[0-9a-f]{7,40}`?):\s+/iu,
-      "",
-    )
-    .replace(/\s+/gu, " ")
-    .trim();
-  return withoutCommit;
+  return stripCommitPrefix(bulletText).replace(/\s+/gu, " ").trim();
 }
 
 function extractVersionSection(
@@ -251,35 +359,43 @@ function extractVersionSection(
 ): string | undefined {
   const lines = markdown.split(/\r?\n/u);
   let capturing = false;
-  let inFence = false;
+  let activeFence: CodeFenceState | undefined;
   const captured: string[] = [];
 
   for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      inFence = !inFence;
+    if (activeFence !== undefined) {
+      if (isFenceClose(line, activeFence)) {
+        activeFence = undefined;
+      }
       if (capturing) {
         captured.push(line);
       }
       continue;
     }
 
-    if (!inFence) {
-      const h2Match = /^##(?!#)\s+(.+?)\s*$/u.exec(line);
-      if (h2Match !== null) {
-        const headingToken = h2Match[1]!.trim();
-        const isTarget =
-          headingToken === productVersion ||
-          headingToken === `v${productVersion}` ||
-          headingToken.startsWith(`${productVersion} `) ||
-          headingToken.startsWith(`v${productVersion} `);
-        if (capturing) {
-          break;
-        }
-        if (isTarget) {
-          capturing = true;
-          continue;
-        }
+    const openedFence = matchFenceOpen(line);
+    if (openedFence !== undefined) {
+      activeFence = openedFence;
+      if (capturing) {
+        captured.push(line);
+      }
+      continue;
+    }
+
+    const h2Match = /^##(?!#)\s+(.+?)\s*$/u.exec(line);
+    if (h2Match !== null) {
+      const headingToken = h2Match[1]!.trim();
+      const isTarget =
+        headingToken === productVersion ||
+        headingToken === `v${productVersion}` ||
+        headingToken.startsWith(`${productVersion} `) ||
+        headingToken.startsWith(`v${productVersion} `);
+      if (capturing) {
+        break;
+      }
+      if (isTarget) {
+        capturing = true;
+        continue;
       }
     }
 
@@ -302,6 +418,27 @@ function classifyGuidanceField(
     return "upgradeOrder";
   }
   return "migration";
+}
+
+function dedentBulletLine(line: string, indentWidth: number): string {
+  if (line.startsWith("\t")) {
+    return line.slice(1).trimEnd();
+  }
+  const leadingSpaces = /^ */u.exec(line)![0].length;
+  const stripCount = Math.min(leadingSpaces, indentWidth);
+  return line.slice(stripCount).trimEnd();
+}
+
+function trimBlankLineArray(lines: string[]): string[] {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start]!.trim().length === 0) {
+    start += 1;
+  }
+  while (end > start && lines[end - 1]!.trim().length === 0) {
+    end -= 1;
+  }
+  return lines.slice(start, end);
 }
 
 function parseComponentSection(
@@ -327,35 +464,129 @@ function parseComponentSection(
     | undefined;
   let activeGuidanceField: "impact" | "upgradeOrder" | "migration" | undefined;
   let skipUpdatedDependenciesBlock = false;
-  let inFence = false;
+  let activeFence: CodeFenceState | undefined;
   let hasBreaking = false;
 
-  let activeBulletLines: string[] | undefined;
+  let activeBulletLines: BufferedBulletLine[] | undefined;
+  let activeBulletIndentWidth = 2;
   let activeBulletBreaking = false;
+  let activeStandaloneFenceLines: string[] | undefined;
+  let activeStandaloneFenceBreaking = false;
+
+  const guidanceTarget = (
+    kind: "impact" | "upgradeOrder" | "migration",
+  ): string[] => {
+    if (kind === "impact") {
+      return impactLines;
+    }
+    if (kind === "upgradeOrder") {
+      return upgradeOrderLines;
+    }
+    return migrationLines;
+  };
+
+  const appendGuidanceLine = (
+    kind: "impact" | "upgradeOrder" | "migration",
+    line: string,
+    options?: { readonly inFence?: boolean },
+  ): void => {
+    const bucket = guidanceTarget(kind);
+    if (options?.inFence === true) {
+      bucket.push(sanitizePublicText(line).trimEnd());
+      return;
+    }
+    if (line.trim().length === 0) {
+      if (bucket.length > 0 && bucket[bucket.length - 1] !== "") {
+        bucket.push("");
+      }
+      return;
+    }
+    const cleaned = sanitizePublicText(line).trimEnd();
+    if (!isInternalNoiseLine(cleaned)) {
+      bucket.push(cleaned);
+    }
+  };
+
+  const findNextNonBlankLine = (fromIndex: number): string | undefined => {
+    for (let i = fromIndex + 1; i < lines.length; i += 1) {
+      const candidate = lines[i]!;
+      if (candidate.trim().length > 0) {
+        return candidate;
+      }
+    }
+    return undefined;
+  };
+
+  const flushStandaloneFence = (): void => {
+    if (activeStandaloneFenceLines === undefined) {
+      return;
+    }
+    const combinedText = activeStandaloneFenceLines
+      .map((line) => sanitizePublicText(line).trimEnd())
+      .join("\n");
+    activeStandaloneFenceLines = undefined;
+    const isBreakingItem =
+      activeStandaloneFenceBreaking || isBreakingSignal(combinedText);
+    activeStandaloneFenceBreaking = false;
+    if (isBreakingItem) {
+      hasBreaking = true;
+    }
+    entries.push({
+      key: normalizeDeduplicationKey(combinedText),
+      text: combinedText,
+      breaking: isBreakingItem,
+    });
+  };
 
   const flushActiveBullet = (): void => {
     if (activeBulletLines === undefined) {
       return;
     }
     const cleanedLines = activeBulletLines
-      .map((line) => sanitizePublicText(line))
-      .filter((line) => !isInternalNoiseLine(line));
+      .map((item) => ({
+        text: sanitizePublicText(item.text),
+        inFence: item.inFence,
+      }))
+      .filter((item) => item.inFence || !isInternalNoiseLine(item.text));
+    const indentWidth = activeBulletIndentWidth;
     activeBulletLines = undefined;
+    activeBulletIndentWidth = 2;
 
     if (cleanedLines.length === 0) {
       activeBulletBreaking = false;
       return;
     }
 
-    const firstLine = cleanedLines[0]!.replace(/^[-*]\s+/u, "").trim();
+    const firstLine = cleanedLines[0]!.text.replace(/^[-*]\s+/u, "").trim();
     if (firstLine.length === 0 || isInternalNoiseLine(firstLine)) {
       activeBulletBreaking = false;
       return;
     }
-    const restLines = cleanedLines.slice(1).map((line) => line.trimEnd());
+
+    const normalizedRest: string[] = [];
+    for (const item of cleanedLines.slice(1)) {
+      const dedented = dedentBulletLine(item.text, indentWidth);
+      if (!item.inFence && dedented.length === 0) {
+        if (
+          normalizedRest.length === 0 ||
+          normalizedRest[normalizedRest.length - 1] !== ""
+        ) {
+          normalizedRest.push("");
+        }
+      } else {
+        normalizedRest.push(dedented);
+      }
+    }
+    while (
+      normalizedRest.length > 0 &&
+      normalizedRest[normalizedRest.length - 1] === ""
+    ) {
+      normalizedRest.pop();
+    }
+
     const combinedText =
-      restLines.length > 0
-        ? `${firstLine}\n${restLines.join("\n")}`
+      normalizedRest.length > 0
+        ? `${firstLine}\n${normalizedRest.join("\n")}`
         : firstLine;
     const isBreakingItem =
       activeBulletBreaking || isBreakingSignal(combinedText);
@@ -370,97 +601,126 @@ function parseComponentSection(
     activeBulletBreaking = false;
   };
 
-  for (const rawLine of lines) {
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const rawLine = lines[lineIndex]!;
     const trimmed = rawLine.trim();
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      inFence = !inFence;
-      if (activeBulletLines !== undefined) {
-        activeBulletLines.push(rawLine);
+
+    if (activeFence !== undefined) {
+      if (isFenceClose(rawLine, activeFence)) {
+        activeFence = undefined;
+      }
+      if (currentGuidanceHeading !== undefined) {
+        appendGuidanceLine(currentGuidanceHeading, rawLine, { inFence: true });
+      } else if (activeGuidanceField !== undefined) {
+        appendGuidanceLine(
+          activeGuidanceField,
+          dedentBulletLine(rawLine, activeBulletIndentWidth),
+          { inFence: true },
+        );
+      } else if (skipUpdatedDependenciesBlock) {
+        // Skip code blocks inside ignored dependency-bump blocks.
+      } else if (activeBulletLines !== undefined) {
+        activeBulletLines.push({ text: rawLine, inFence: true });
+      } else if (activeStandaloneFenceLines !== undefined) {
+        activeStandaloneFenceLines.push(rawLine);
+        if (activeFence === undefined) {
+          flushStandaloneFence();
+        }
       }
       continue;
     }
 
-    if (!inFence) {
-      const guidanceSubheading = MIGRATION_SUBHEADING_PATTERN.exec(trimmed);
-      if (guidanceSubheading !== null) {
-        flushActiveBullet();
-        skipUpdatedDependenciesBlock = false;
-        activeGuidanceField = undefined;
-        currentGuidanceHeading = classifyGuidanceField(guidanceSubheading[1]!);
-        continue;
+    const openedFence = matchFenceOpen(rawLine);
+    if (openedFence !== undefined) {
+      activeFence = openedFence;
+      if (currentGuidanceHeading !== undefined) {
+        appendGuidanceLine(currentGuidanceHeading, rawLine, { inFence: true });
+      } else if (activeGuidanceField !== undefined) {
+        appendGuidanceLine(
+          activeGuidanceField,
+          dedentBulletLine(rawLine, activeBulletIndentWidth),
+          { inFence: true },
+        );
+      } else if (skipUpdatedDependenciesBlock) {
+        // Skip code blocks inside ignored dependency-bump blocks.
+      } else if (activeBulletLines !== undefined) {
+        activeBulletLines.push({ text: rawLine, inFence: true });
+      } else {
+        activeStandaloneFenceLines = [rawLine];
+        activeStandaloneFenceBreaking =
+          currentSectionKind === "major" || currentSectionKind === "breaking";
       }
+      continue;
+    }
 
-      const h3Match = /^###(?!#)\s+(.+?)\s*$/u.exec(trimmed);
-      if (h3Match !== null) {
-        flushActiveBullet();
-        skipUpdatedDependenciesBlock = false;
-        currentGuidanceHeading = undefined;
-        activeGuidanceField = undefined;
-        const sub = h3Match[1]!.trim().toLowerCase();
-        if (sub.includes("major")) {
-          currentSectionKind = "major";
-        } else if (sub.includes("breaking") || sub.includes("incompatible")) {
-          currentSectionKind = "breaking";
-        } else if (sub.includes("minor")) {
-          currentSectionKind = "minor";
-        } else if (sub.includes("patch")) {
-          currentSectionKind = "patch";
-        } else {
-          currentSectionKind = "other";
-        }
-        continue;
-      }
+    const guidanceSubheading = MIGRATION_SUBHEADING_PATTERN.exec(trimmed);
+    if (guidanceSubheading !== null) {
+      flushActiveBullet();
+      flushStandaloneFence();
+      skipUpdatedDependenciesBlock = false;
+      activeGuidanceField = undefined;
+      currentGuidanceHeading = classifyGuidanceField(guidanceSubheading[1]!);
+      continue;
+    }
 
-      if (trimmed.startsWith("#### ")) {
-        flushActiveBullet();
-        skipUpdatedDependenciesBlock = false;
-        currentGuidanceHeading = undefined;
-        activeGuidanceField = undefined;
-        continue;
+    const h3Match = /^###(?!#)\s+(.+?)\s*$/u.exec(trimmed);
+    if (h3Match !== null) {
+      flushActiveBullet();
+      flushStandaloneFence();
+      skipUpdatedDependenciesBlock = false;
+      currentGuidanceHeading = undefined;
+      activeGuidanceField = undefined;
+      const sub = h3Match[1]!.trim().toLowerCase();
+      if (sub.includes("major")) {
+        currentSectionKind = "major";
+      } else if (
+        (sub.includes("breaking") || sub.includes("incompatible")) &&
+        !NEGATED_HEADING_PATTERN.test(sub)
+      ) {
+        currentSectionKind = "breaking";
+      } else if (sub.includes("minor")) {
+        currentSectionKind = "minor";
+      } else if (sub.includes("patch")) {
+        currentSectionKind = "patch";
+      } else {
+        currentSectionKind = "other";
       }
+      continue;
+    }
+
+    if (/^####(?!#)\s+/u.test(trimmed)) {
+      flushActiveBullet();
+      flushStandaloneFence();
+      skipUpdatedDependenciesBlock = false;
+      currentGuidanceHeading = undefined;
+      activeGuidanceField = undefined;
+      continue;
     }
 
     if (currentGuidanceHeading !== undefined) {
-      if (trimmed.length === 0) {
-        continue;
-      }
-      const cleaned = sanitizePublicText(trimmed);
-      if (!isInternalNoiseLine(cleaned)) {
-        if (currentGuidanceHeading === "impact") {
-          impactLines.push(cleaned);
-        } else if (currentGuidanceHeading === "upgradeOrder") {
-          upgradeOrderLines.push(cleaned);
-        } else {
-          migrationLines.push(cleaned);
-        }
-      }
+      appendGuidanceLine(currentGuidanceHeading, rawLine);
       continue;
     }
 
-    const fieldMatch = !inFence
-      ? MIGRATION_FIELD_LINE_PATTERN.exec(rawLine)
-      : null;
+    const fieldMatch = MIGRATION_FIELD_LINE_PATTERN.exec(rawLine);
     if (fieldMatch !== null) {
       const targetField = classifyGuidanceField(fieldMatch[1]!);
-      const inlineValue = sanitizePublicText(fieldMatch[2]!.trim());
+      const inlineValue = fieldMatch[2]!.trim();
       activeGuidanceField = targetField;
-      if (inlineValue.length > 0 && !isInternalNoiseLine(inlineValue)) {
-        if (targetField === "impact") {
-          impactLines.push(inlineValue);
-        } else if (targetField === "upgradeOrder") {
-          upgradeOrderLines.push(inlineValue);
-        } else {
-          migrationLines.push(inlineValue);
-        }
+      if (inlineValue.length > 0) {
+        appendGuidanceLine(targetField, inlineValue);
       }
       continue;
     }
 
-    const isTopLevelBullet = !inFence && /^[-*]\s+/u.test(rawLine);
-    if (isTopLevelBullet) {
+    const topLevelBulletMatch = /^([-*]\s+)/u.exec(rawLine);
+    if (topLevelBulletMatch !== null) {
       flushActiveBullet();
+      flushStandaloneFence();
       activeGuidanceField = undefined;
-      const withoutMarker = rawLine.replace(/^[-*]\s+/u, "").trim();
+      const withoutMarker = rawLine
+        .slice(topLevelBulletMatch[1]!.length)
+        .trim();
       if (
         /^(?:\[?[0-9a-f]{7,40}\]?(?:\([^)]+\))?:?\s*)?updated dependencies\b/iu.test(
           withoutMarker,
@@ -473,7 +733,8 @@ function parseComponentSection(
       if (isInternalNoiseLine(rawLine)) {
         continue;
       }
-      activeBulletLines = [rawLine];
+      activeBulletIndentWidth = Math.max(2, topLevelBulletMatch[1]!.length);
+      activeBulletLines = [{ text: rawLine, inFence: false }];
       activeBulletBreaking =
         currentSectionKind === "major" ||
         currentSectionKind === "breaking" ||
@@ -491,29 +752,52 @@ function parseComponentSection(
       skipUpdatedDependenciesBlock = false;
     }
 
-    if (activeGuidanceField !== undefined && /^\s+\S/u.test(rawLine)) {
-      const cleaned = sanitizePublicText(trimmed);
-      if (!isInternalNoiseLine(cleaned)) {
-        if (activeGuidanceField === "impact") {
-          impactLines.push(cleaned);
-        } else if (activeGuidanceField === "upgradeOrder") {
-          upgradeOrderLines.push(cleaned);
-        } else {
-          migrationLines.push(cleaned);
+    if (activeGuidanceField !== undefined) {
+      if (trimmed.length === 0) {
+        const nextLine = findNextNonBlankLine(lineIndex);
+        if (
+          nextLine !== undefined &&
+          /^(?: {2,}|\t)\S/u.test(nextLine) &&
+          !MIGRATION_FIELD_LINE_PATTERN.test(nextLine) &&
+          !/^\s{0,3}#{1,6}(?:\s|$)/u.test(nextLine)
+        ) {
+          appendGuidanceLine(activeGuidanceField, "");
+          continue;
         }
+        activeGuidanceField = undefined;
+        flushActiveBullet();
+        continue;
       }
-      continue;
+      if (/^\s+\S/u.test(rawLine)) {
+        appendGuidanceLine(
+          activeGuidanceField,
+          dedentBulletLine(rawLine, activeBulletIndentWidth),
+        );
+        continue;
+      }
+      activeGuidanceField = undefined;
     }
 
     if (activeBulletLines !== undefined) {
       if (trimmed.length === 0) {
+        const nextLine = findNextNonBlankLine(lineIndex);
+        if (
+          nextLine !== undefined &&
+          /^(?: {2,}|\t)\S/u.test(nextLine) &&
+          !/^\s{0,3}#{1,6}(?:\s|$)/u.test(nextLine)
+        ) {
+          if (!MIGRATION_FIELD_LINE_PATTERN.test(nextLine)) {
+            activeBulletLines.push({ text: "", inFence: false });
+          }
+          continue;
+        }
         flushActiveBullet();
         activeGuidanceField = undefined;
         continue;
       }
       if (/^\s+/u.test(rawLine)) {
         if (!isInternalNoiseLine(rawLine)) {
-          activeBulletLines.push(rawLine);
+          activeBulletLines.push({ text: rawLine, inFence: false });
           if (isBreakingSignal(rawLine)) {
             activeBulletBreaking = true;
             hasBreaking = true;
@@ -546,21 +830,15 @@ function parseComponentSection(
   }
 
   flushActiveBullet();
-
-  if (
-    entries.length > 0 &&
-    (currentSectionKind === "major" || currentSectionKind === "breaking")
-  ) {
-    hasBreaking = true;
-  }
+  flushStandaloneFence();
 
   return {
     component,
     entries,
     hasBreaking,
-    impactLines,
-    upgradeOrderLines,
-    migrationLines,
+    impactLines: trimBlankLineArray(impactLines),
+    upgradeOrderLines: trimBlankLineArray(upgradeOrderLines),
+    migrationLines: trimBlankLineArray(migrationLines),
   };
 }
 
@@ -628,15 +906,13 @@ function mergeGuidanceParts(
   const seen = new Set<string>();
   const collected: string[] = [];
   for (const lines of parsedSections) {
-    for (const line of lines) {
-      const normalized = line.trim();
-      if (normalized.length > 0 && !seen.has(normalized)) {
-        seen.add(normalized);
-        collected.push(normalized);
-      }
+    const block = lines.join("\n").trim();
+    if (block.length > 0 && !seen.has(block)) {
+      seen.add(block);
+      collected.push(block);
     }
   }
-  return collected.length > 0 ? collected.join("\n") : undefined;
+  return collected.length > 0 ? collected.join("\n\n") : undefined;
 }
 
 function formatBullet(text: string): string {
@@ -644,9 +920,10 @@ function formatBullet(text: string): string {
   if (lines.length === 1) {
     return `- ${lines[0]!}`;
   }
-  return [`- ${lines[0]!}`, ...lines.slice(1).map((line) => `  ${line}`)].join(
-    "\n",
-  );
+  return [
+    `- ${lines[0]!}`,
+    ...lines.slice(1).map((line) => (line.length === 0 ? "" : `  ${line}`)),
+  ].join("\n");
 }
 
 /**
@@ -974,8 +1251,11 @@ export async function generateProductReleaseNotes(
     `- Pinned image: \`docker pull ${imageRepo}:${productVersion}\``,
     `- Track latest: \`docker pull ${imageRepo}:latest\``,
     `- Standalone \`compose.yaml\` for \`${tagName}\`: ${composeRawUrl}`,
+    "- Provide two distinct, non-empty bearer tokens (`STAR_HUB_INGEST_TOKEN` for node uploads and `STAR_HUB_READ_TOKEN` for read-only queries; Hub refuses to start if either is missing or identical):",
     "```bash",
     `curl -fsSLO ${composeRawUrl}`,
+    'export STAR_HUB_INGEST_TOKEN="$(openssl rand -hex 24)"',
+    'export STAR_HUB_READ_TOKEN="$(openssl rand -hex 24)"',
     `STAR_HUB_IMAGE=${imageRepo}:${productVersion} docker compose up -d`,
     "```",
     "",

@@ -360,6 +360,8 @@ async function verifyBatchPrecondition(options: {
       expectedProductVersion: options.expectedProductVersion,
       expectedPlatformMode: "dual",
       allowZeroVersion: false,
+      allowMissingNpmTarballs: true,
+      allowMissingHubArchives: true,
       inspectOciArchiveContents: options.inspectOciArchiveContents,
     });
   } catch (error) {
@@ -487,6 +489,30 @@ async function readAndValidateNpmReceipt(options: {
       preconditionMissing(
         `${label} entry for '${pkgName}' is missing tagUsed or remoteLatestTag.`,
         { receiptPath, packageName: pkgName },
+      );
+    }
+    if (!isStrictReleaseSemver(receiptPkg.remoteLatestTag)) {
+      preconditionMissing(
+        `${label} entry for '${pkgName}' has non-SemVer remoteLatestTag '${receiptPkg.remoteLatestTag}'.`,
+        {
+          receiptPath,
+          packageName: pkgName,
+          remoteLatestTag: receiptPkg.remoteLatestTag,
+        },
+      );
+    }
+    if (
+      compareStrictSemver(receiptPkg.remoteLatestTag, manifest.productVersion) <
+      0
+    ) {
+      receiptMismatch(
+        `${label} entry for '${pkgName}' has remoteLatestTag '${receiptPkg.remoteLatestTag}' below productVersion '${manifest.productVersion}'.`,
+        {
+          receiptPath,
+          packageName: pkgName,
+          productVersion: manifest.productVersion,
+          remoteLatestTag: receiptPkg.remoteLatestTag,
+        },
       );
     }
     if (!isIsoTimestamp(receiptPkg.verifiedAt)) {
@@ -681,7 +707,12 @@ async function readAndValidateGhcrReceipt(options: {
         { receiptPath, platform: platformName },
       );
     }
+    const expectedArchitecture =
+      platformName === "linux/arm64" ? "arm64" : "amd64";
     if (
+      receiptPlatform.os !== "linux" ||
+      receiptPlatform.architecture !== expectedArchitecture ||
+      receiptPlatform.architecture !== batchPlatform.architecture ||
       receiptPlatform.platformManifestDigest !==
         batchPlatform.platformManifestDigest ||
       receiptPlatform.imageId !== batchPlatform.imageId ||
@@ -689,10 +720,14 @@ async function readAndValidateGhcrReceipt(options: {
         batchPlatform.platformManifestByteLength
     ) {
       receiptMismatch(
-        `${label} platform '${platformName}' digests do not match release-batch.json.`,
+        `${label} platform '${platformName}' metadata or digests do not match release-batch.json.`,
         {
           receiptPath,
           platform: platformName,
+          expectedOs: "linux",
+          actualOs: receiptPlatform.os ?? null,
+          expectedArchitecture,
+          actualArchitecture: receiptPlatform.architecture ?? null,
           expectedManifestDigest: batchPlatform.platformManifestDigest,
           actualManifestDigest: receiptPlatform.platformManifestDigest ?? null,
           expectedImageId: batchPlatform.imageId,
@@ -826,12 +861,73 @@ async function readAndValidatePublicVerificationReceipt(options: {
         },
       );
     }
+    if (
+      !isNonEmptyString(pubPkg.latestDistTag) ||
+      !isStrictReleaseSemver(pubPkg.latestDistTag)
+    ) {
+      preconditionMissing(
+        `${label} npm package '${pkgName}' is missing strict SemVer latestDistTag ('${String(pubPkg.latestDistTag)}').`,
+        { receiptPath, packageName: pkgName },
+      );
+    }
+    if (
+      compareStrictSemver(pubPkg.latestDistTag, manifest.productVersion) < 0
+    ) {
+      receiptMismatch(
+        `${label} npm package '${pkgName}' latestDistTag '${pubPkg.latestDistTag}' regressed below productVersion '${manifest.productVersion}'.`,
+        {
+          receiptPath,
+          packageName: pkgName,
+          productVersion: manifest.productVersion,
+          latestDistTag: pubPkg.latestDistTag,
+        },
+      );
+    }
   }
 
+  if (
+    parsed.ociRepository !== undefined &&
+    parsed.ociRepository !== "boringparts/star-hub"
+  ) {
+    receiptMismatch(
+      `${label} ociRepository '${typeof parsed.ociRepository === "string" ? parsed.ociRepository : JSON.stringify(parsed.ociRepository)}' must be 'boringparts/star-hub'.`,
+      { receiptPath, ociRepository: parsed.ociRepository },
+    );
+  }
   if (!isRecord(parsed.oci) || !Array.isArray(parsed.oci.platforms)) {
     preconditionMissing(
       `${label} '${receiptPath}' is missing valid oci.platforms metadata.`,
       { receiptPath },
+    );
+  }
+  if (parsed.oci.repository !== "boringparts/star-hub") {
+    receiptMismatch(
+      `${label} oci.repository '${String(parsed.oci.repository)}' must be 'boringparts/star-hub'.`,
+      { receiptPath, ociRepository: parsed.oci.repository ?? null },
+    );
+  }
+  if (
+    !isNonEmptyString(parsed.oci.latestMatchedVersion) ||
+    !isStrictReleaseSemver(parsed.oci.latestMatchedVersion)
+  ) {
+    preconditionMissing(
+      `${label} '${receiptPath}' oci.latestMatchedVersion must be strict SemVer, got '${String(parsed.oci.latestMatchedVersion)}'.`,
+      { receiptPath },
+    );
+  }
+  if (
+    compareStrictSemver(
+      parsed.oci.latestMatchedVersion,
+      manifest.productVersion,
+    ) < 0
+  ) {
+    receiptMismatch(
+      `${label} oci.latestMatchedVersion '${parsed.oci.latestMatchedVersion}' regressed below productVersion '${manifest.productVersion}'.`,
+      {
+        receiptPath,
+        productVersion: manifest.productVersion,
+        latestMatchedVersion: parsed.oci.latestMatchedVersion,
+      },
     );
   }
   if (parsed.oci.indexDigest !== manifest.hub.multiArchIndexDigest) {
@@ -1421,6 +1517,7 @@ function assertExistingReleaseConsistent(options: {
   readonly release: GitHubReleaseRecord;
   readonly tagName: string;
   readonly gitCommitSha: string;
+  readonly composeSha256: string;
   readonly npmPackages: readonly ValidatedNpmPackageEvidence[];
   readonly multiArchIndexDigest: string;
   readonly platforms: readonly ValidatedGhcrPlatformEvidence[];
@@ -1429,6 +1526,7 @@ function assertExistingReleaseConsistent(options: {
     release,
     tagName,
     gitCommitSha,
+    composeSha256,
     npmPackages,
     multiArchIndexDigest,
     platforms,
@@ -1471,15 +1569,22 @@ function assertExistingReleaseConsistent(options: {
     readonly token: string;
   }> = [
     { label: "gitCommitSha", token: gitCommitSha },
+    { label: "compose.sha256", token: composeSha256 },
     ...npmPackages.map((pkg) => ({
       label: `${pkg.name} sha512Integrity`,
       token: pkg.sha512Integrity,
     })),
     { label: "GHCR multiArchIndexDigest", token: multiArchIndexDigest },
-    ...platforms.map((platform) => ({
-      label: `GHCR ${platform.platform} platformManifestDigest`,
-      token: platform.platformManifestDigest,
-    })),
+    ...platforms.flatMap((platform) => [
+      {
+        label: `GHCR ${platform.platform} platformManifestDigest`,
+        token: platform.platformManifestDigest,
+      },
+      {
+        label: `GHCR ${platform.platform} imageId`,
+        token: platform.imageId,
+      },
+    ]),
   ];
 
   const missingTokens = requiredTokens
@@ -1675,6 +1780,7 @@ export async function createProductRelease(
       release: existingRelease,
       tagName,
       gitCommitSha,
+      composeSha256: verifiedBatch.manifest.compose.sha256,
       npmPackages: npmValidated.validatedPackages,
       multiArchIndexDigest: ghcrValidated.multiArchIndexDigest,
       platforms: ghcrValidated.validatedPlatforms,

@@ -2289,11 +2289,28 @@ void describe("Public consumer release verification (controlled offline drills)"
       assert.equal(out, "");
       assert.ok(err.includes("Unknown argument: --unknown-flag"));
 
+      let forwardedOut = "";
+      let forwardedErr = "";
+      const forwardedBadArgsCode = await runVerifyPublicCli(
+        ["--", "--unknown-flag"],
+        {
+          stdout: new PassThrough().on("data", (c: Buffer) => {
+            forwardedOut += c.toString("utf8");
+          }),
+          stderr: new PassThrough().on("data", (c: Buffer) => {
+            forwardedErr += c.toString("utf8");
+          }),
+        },
+      );
+      assert.equal(forwardedBadArgsCode, 2);
+      assert.equal(forwardedOut, "");
+      assert.ok(forwardedErr.includes("Unknown argument: --unknown-flag"));
+      assert.ok(!forwardedErr.includes("Unknown argument: --\n"));
+
       const fixture = await createSyntheticDualBatchFixture();
       try {
         fixture.npmServer.deletePackage("@boringparts/star");
-        let failErr = "";
-        const failCode = await runVerifyPublicCli(
+        for (const cliArgs of [
           [
             "--batch-dir",
             fixture.batchDir,
@@ -2304,15 +2321,28 @@ void describe("Public consumer release verification (controlled offline drills)"
             "--platform-mode",
             "dual",
           ],
-          {
+          [
+            "--",
+            "--batch-dir",
+            fixture.batchDir,
+            "--npm-registry-url",
+            fixture.npmServer.url,
+            "--oci-registry-url",
+            fixture.ociServer.url,
+            "--platform-mode",
+            "dual",
+          ],
+        ] as const) {
+          let failErr = "";
+          const failCode = await runVerifyPublicCli(cliArgs, {
             stdout: new PassThrough(),
             stderr: new PassThrough().on("data", (c: Buffer) => {
               failErr += c.toString("utf8");
             }),
-          },
-        );
-        assert.equal(failCode, 1);
-        assert.ok(failErr.includes("[PUBLIC_NPM_MISSING]"));
+          });
+          assert.equal(failCode, 1);
+          assert.ok(failErr.includes("[PUBLIC_NPM_MISSING]"));
+        }
       } finally {
         await fixture.cleanup();
       }

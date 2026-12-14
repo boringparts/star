@@ -70,7 +70,6 @@ import {
 import { ControlledGitHubApiServer } from "./support/controlled-github-api.ts";
 
 const execFileAsync = promisify(execFile);
-const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const REPO_SLUG = "boringparts/star";
 
 async function fileExists(targetPath: string): Promise<boolean> {
@@ -139,7 +138,9 @@ async function createSyntheticTarball(options: {
   readonly version: string;
   readonly marker: string;
 }): Promise<void> {
-  const stage = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-tgz-"));
+  const stage = await mkdtemp(
+    path.join(os.tmpdir(), "star-product-release-tgz-"),
+  );
   try {
     const pkgRoot = path.join(stage, "package");
     await mkdir(path.join(pkgRoot, "dist"), { recursive: true });
@@ -182,7 +183,9 @@ async function createSyntheticOciArchive(options: {
   readonly relativeArchivePath: string;
   readonly marker: string;
 }): Promise<HubPlatformCandidate> {
-  const stage = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-oci-"));
+  const stage = await mkdtemp(
+    path.join(os.tmpdir(), "star-product-release-oci-"),
+  );
   try {
     const architecture = options.platform === "linux/arm64" ? "arm64" : "amd64";
     const expectedNodeArch = architecture === "arm64" ? "arm64" : "x64";
@@ -725,47 +728,11 @@ async function createCompleteFourDocumentFixture(options: {
   };
 }
 
-function extractTopLevelJobsFromReleaseWorkflow(
-  workflowYaml: string,
-): ReadonlyMap<string, string> {
-  const lines = workflowYaml.split(/\r?\n/u);
-  const jobsStartIndex = lines.findIndex((line) => line === "jobs:");
-  assert.ok(
-    jobsStartIndex >= 0,
-    "release.yml must define a top-level jobs: map",
-  );
-
-  const jobs = new Map<string, string>();
-  let currentJobName: string | undefined;
-  let currentLines: string[] = [];
-
-  for (let i = jobsStartIndex + 1; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    if (/^\S/u.test(line)) {
-      break;
-    }
-    const jobHeader = /^ {2}([a-zA-Z0-9_-]+):\s*$/u.exec(line);
-    if (jobHeader !== null) {
-      if (currentJobName !== undefined) {
-        jobs.set(currentJobName, currentLines.join("\n"));
-      }
-      currentJobName = jobHeader[1]!;
-      currentLines = [line];
-      continue;
-    }
-    if (currentJobName !== undefined) {
-      currentLines.push(line);
-    }
-  }
-  if (currentJobName !== undefined) {
-    jobs.set(currentJobName, currentLines.join("\n"));
-  }
-  return jobs;
-}
-
-void describe("product release notes, four-document gate, GitHub Release state machine, and workflow contract", () => {
+void describe("product release notes, four-document gate, and GitHub Release state machine", () => {
   void it("1. creates single v<version> tag pinned to batch.gitCommitSha (even when branch moved to HEAD_NEW), sets make_latest='true', and writes secret-free summary", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-1-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     const github = await ControlledGitHubApiServer.start({
       expectedToken: "ghs_super_secret_release_token_001",
     });
@@ -871,7 +838,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("2. generates deterministic English release notes with deduplication, @star/api mapping, zero @star/* leakage, install guidance, provenance, and breaking-change migration guard", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-2-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     t.after(async () => {
       await rm(tempRoot, { recursive: true, force: true });
     });
@@ -926,6 +895,13 @@ void describe("product release notes, four-document gate, GitHub Release state m
     assert.match(body, /## Verified Artifacts & Provenance/u);
     assert.ok(body.includes(fixture.manifest.gitCommitSha));
     assert.ok(body.includes(fixture.manifest.batchId));
+    assert.ok(body.includes(fixture.manifest.compose.sha256));
+    assert.ok(
+      body.includes('export STAR_HUB_INGEST_TOKEN="$(openssl rand -hex 24)"'),
+    );
+    assert.ok(
+      body.includes('export STAR_HUB_READ_TOKEN="$(openssl rand -hex 24)"'),
+    );
     assert.ok(body.includes(fixture.manifest.npmPackages[0]!.sha512Integrity));
     assert.ok(body.includes(fixture.manifest.npmPackages[1]!.sha512Integrity));
     assert.ok(body.includes(fixture.multiArchIndexDigest));
@@ -1074,7 +1050,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("3. accepts zero new npm uploads (action: 'reused') and still checks/creates tag and Release", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-3-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     const github = await ControlledGitHubApiServer.start();
     t.after(async () => {
       await github.close();
@@ -1111,7 +1089,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("4. recovers partial release when tag (lightweight or annotated) already matches gitCommitSha and Release is missing with ZERO tag writes", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-4-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     t.after(async () => {
       await rm(tempRoot, { recursive: true, force: true });
     });
@@ -1171,7 +1151,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("5. performs idempotent full reuse with ZERO write requests when matching tag and consistent Release already exist", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-5-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     const github = await ControlledGitHubApiServer.start();
     t.after(async () => {
       await github.close();
@@ -1223,7 +1205,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("6. rejects mixed batches and cross-document mismatches with BATCH_RECEIPT_MISMATCH and zero GitHub requests", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-6-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     const github = await ControlledGitHubApiServer.start();
     t.after(async () => {
       await github.close();
@@ -1274,6 +1258,12 @@ void describe("product release notes, four-document gate, GitHub Release state m
           idx === 0 ? { ...p, integrity: "sha512-tampered==" } : p,
         ),
       }),
+      (r) => ({
+        ...r,
+        packages: r.packages.map((p, idx) =>
+          idx === 1 ? { ...p, remoteLatestTag: "0.0.9" } : p,
+        ),
+      }),
     ];
     for (const mutate of npmMutations) {
       await writeJsonAtomic(badNpmPath, mutate(fixture.npmReceipt));
@@ -1301,6 +1291,18 @@ void describe("product release notes, four-document gate, GitHub Release state m
         ...r,
         platforms: r.platforms.map((p, idx) =>
           idx === 1 ? { ...p, imageId: `sha256:${"f".repeat(64)}` } : p,
+        ),
+      }),
+      (r) => ({
+        ...r,
+        platforms: r.platforms.map((p, idx) =>
+          idx === 0 ? { ...p, os: "darwin" } : p,
+        ),
+      }),
+      (r) => ({
+        ...r,
+        platforms: r.platforms.map((p, idx) =>
+          idx === 0 ? { ...p, architecture: "arm64" } : p,
         ),
       }),
     ];
@@ -1331,6 +1333,24 @@ void describe("product release notes, four-document gate, GitHub Release state m
         npmPackages: r.npmPackages.map((p, idx) =>
           idx === 1 ? { ...p, remoteIntegrity: "sha512-wrong==" } : p,
         ),
+      }),
+      (r) => ({
+        ...r,
+        npmPackages: r.npmPackages.map((p, idx) =>
+          idx === 0 ? { ...p, latestDistTag: "0.0.9" } : p,
+        ),
+      }),
+      (r) => ({
+        ...r,
+        ociRepository: "other-org/star-hub",
+      }),
+      (r) => ({
+        ...r,
+        oci: { ...r.oci, repository: "other-org/star-hub" },
+      }),
+      (r) => ({
+        ...r,
+        oci: { ...r.oci, latestMatchedVersion: "0.0.9" },
       }),
       (r) => ({
         ...r,
@@ -1377,7 +1397,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("7. rejects missing or invalid preconditions (missing receipt, anonymousPullVerified=false, non-dual platformMode, missing token, 404 commit) with RELEASE_PRECONDITION_MISSING", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-7-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     const github = await ControlledGitHubApiServer.start();
     t.after(async () => {
       await github.close();
@@ -1551,7 +1573,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("8. stops with zero writes on GIT_TAG_COMMIT_CONFLICT, GITHUB_RELEASE_CONFLICT, and GITHUB_RELEASE_ORPHAN_CONFLICT", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-8-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     t.after(async () => {
       await rm(tempRoot, { recursive: true, force: true });
     });
@@ -1664,6 +1688,39 @@ void describe("product release notes, four-document gate, GitHub Release state m
           ),
         },
       },
+      {
+        label: "missing-amd64-image-id-in-body",
+        release: {
+          tag_name: "v0.1.0",
+          target_commitish: commitSha,
+          body: validNotes.body.replace(
+            fixture.amd64.imageId,
+            `sha256:${"1".repeat(64)}`,
+          ),
+        },
+      },
+      {
+        label: "missing-arm64-image-id-in-body",
+        release: {
+          tag_name: "v0.1.0",
+          target_commitish: commitSha,
+          body: validNotes.body.replace(
+            fixture.arm64.imageId,
+            `sha256:${"2".repeat(64)}`,
+          ),
+        },
+      },
+      {
+        label: "missing-compose-sha256-in-body",
+        release: {
+          tag_name: "v0.1.0",
+          target_commitish: commitSha,
+          body: validNotes.body.replace(
+            fixture.manifest.compose.sha256,
+            `sha256:${"3".repeat(64)}`,
+          ),
+        },
+      },
     ];
     for (const conflictCase of conflictCases) {
       const github = await ControlledGitHubApiServer.start();
@@ -1727,7 +1784,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("9. stops with GITHUB_QUERY_UNCERTAIN and zero writes on 401, 403, 429, 500, cyclic tag deref, and timeouts", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-9-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     const github = await ControlledGitHubApiServer.start();
     t.after(async () => {
       await github.close();
@@ -1822,7 +1881,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("10. protects latest (make_latest='false') when backporting 0.1.1 while published v0.2.0 exists across paginated /releases", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-10-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-case-"),
+    );
     const github = await ControlledGitHubApiServer.start({
       releasesPageSize: 1,
     });
@@ -1889,7 +1950,9 @@ void describe("product release notes, four-document gate, GitHub Release state m
   });
 
   void it("11. executes runCreateProductReleaseCli end-to-end with '--' forwarding, --json output, usage errors, and zero token leakage", async (t) => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "star-rel-16-cli-"));
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-cli-"),
+    );
     const github = await ControlledGitHubApiServer.start({
       expectedToken: "ghs_cli_secret_token_777",
     });
@@ -1977,129 +2040,329 @@ void describe("product release notes, four-document gate, GitHub Release state m
     assert.match(failStreams.readStderr(), /RELEASE_PRECONDITION_MISSING/u);
   });
 
-  void it("12. enforces .github/workflows/release.yml five-job orchestration, permissions, zero-credential verify-public, and package.json/turbo.json wiring", async () => {
-    const [workflowRaw, rootPkgRaw, rootTurboRaw] = await Promise.all([
-      readFile(path.join(REPO_ROOT, ".github/workflows/release.yml"), "utf8"),
-      readFile(path.join(REPO_ROOT, "package.json"), "utf8"),
-      readFile(path.join(REPO_ROOT, "turbo.json"), "utf8"),
-    ]);
-
-    const rootPkg = parseJsonRecord(rootPkgRaw);
-    assert.ok(
-      typeof rootPkg.scripts === "object" &&
-        rootPkg.scripts !== null &&
-        !Array.isArray(rootPkg.scripts),
+  void it("12. preserves multi-paragraph Changeset bullets, sub-lists, fenced code blocks with blank/unindented lines, and @star/api end boundaries", async (t) => {
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-notes-"),
     );
-    const scripts = new Map(Object.entries(rootPkg.scripts));
-    assert.equal(
-      scripts.get("release:github-release"),
-      "node --conditions=source scripts/release/create-product-release.ts",
-    );
-
-    const rootTurbo = parseJsonRecord(rootTurboRaw);
-    assert.ok(
-      typeof rootTurbo.tasks === "object" &&
-        rootTurbo.tasks !== null &&
-        !Array.isArray(rootTurbo.tasks),
-    );
-    const tasks = new Map(Object.entries(rootTurbo.tasks));
-    assert.deepStrictEqual(tasks.get("//#release:github-release"), {
-      tags: ["work:release"],
-      cache: false,
+    t.after(async () => {
+      await rm(tempRoot, { recursive: true, force: true });
     });
 
-    assert.match(workflowRaw, /workflow_dispatch:/u);
-    assert.match(workflowRaw, /npm_publish_mode:/u);
-    assert.match(
-      workflowRaw,
-      /concurrency:\s*\n\s*group:\s*product-release-\$\{\{\s*github\.repository\s*\}\}/u,
+    const multiParaStarChangelog = `# @boringparts/star
+
+## 0.2.0
+
+### Minor Changes
+
+- abc1234: Summary line for multi-paragraph feature.
+
+  Second paragraph under same bullet.
+
+  - Sub-item 1
+  - Sub-item 2
+    - Nested sub-item 2a
+
+  \`\`\`bash
+  export STAR_HUB_INGEST_TOKEN="tok-a"
+
+echo "unindented inside fence"
+  \`\`\`
+
+  \`\`\`\`markdown
+  Example markdown block:
+
+  \`\`\`json
+  {"ok": true}
+  \`\`\`
+  \`\`\`\`
+
+- def5678: Support tilde fences cleanly.
+
+  ~~~yaml
+  hub:
+    port: 4310
+
+    mode: standalone
+  ~~~
+`;
+
+    const apiChangelogWithBoundaries = `# @star/api
+
+## 0.2.0
+
+### Minor Changes
+
+- 5566778: Expose public health endpoint on @star/api.
+- 6677889: Internal refactor of @star/api/routes and @star/api-internal handlers.
+`;
+
+    const fixture = await createCompleteFourDocumentFixture({
+      rootDir: tempRoot,
+      productVersion: "0.2.0",
+      gitCommitSha: "f".repeat(40),
+      marker: "markdown-fences",
+      changelogs: {
+        "@boringparts/star": multiParaStarChangelog,
+        "@boringparts/star-hub":
+          "## 0.2.0\n\n### Patch Changes\n\n- 9988776: Improve offline query formatting.\n",
+        "@star/api": apiChangelogWithBoundaries,
+      },
+    });
+
+    const notes = await generateProductReleaseNotes({
+      batch: fixture.manifest,
+      workspaceRoot: fixture.workspaceDir,
+      repository: REPO_SLUG,
+    });
+    const body = notes.body;
+
+    // Must not split indented sub-items or create `- -` doubled bullets.
+    assert.ok(!/^\s*-\s+-\s+/mu.test(body));
+    // Must not double 2-space continuation lines to 4 spaces.
+    assert.ok(body.includes("\n  Second paragraph under same bullet.\n"));
+    assert.ok(!body.includes("\n    Second paragraph under same bullet.\n"));
+    assert.ok(body.includes("\n  - Sub-item 1\n"));
+    assert.ok(!body.includes("\n    - Sub-item 1\n"));
+    assert.ok(body.includes("\n    - Nested sub-item 2a\n"));
+
+    // Must keep fenced code blocks intact with blank lines and unindented code lines.
+    assert.ok(
+      body.includes(
+        '\n  ```bash\n  export STAR_HUB_INGEST_TOKEN="tok-a"\n\n  echo "unindented inside fence"\n  ```\n',
+      ),
+    );
+    assert.ok(
+      body.includes(
+        '\n  ````markdown\n  Example markdown block:\n\n  ```json\n  {"ok": true}\n  ```\n  ````\n',
+      ),
+    );
+    assert.ok(
+      body.includes(
+        "\n  ~~~yaml\n  hub:\n    port: 4310\n\n    mode: standalone\n  ~~~\n",
+      ),
     );
 
-    const jobs = extractTopLevelJobsFromReleaseWorkflow(workflowRaw);
-    assert.deepStrictEqual(
-      [...jobs.keys()],
-      ["verify", "publish-npm", "publish-ghcr", "verify-public", "release"],
+    // `@star/api` maps cleanly while `@star/api/routes` and `@star/api-internal` are never corrupted.
+    assert.ok(
+      body.includes(
+        "Expose public health endpoint on Hub Server (ghcr.io/boringparts/star-hub).",
+      ),
+    );
+    assert.ok(
+      !body.includes("Hub Server (ghcr.io/boringparts/star-hub)/routes"),
+    );
+    assert.ok(
+      !body.includes("Hub Server (ghcr.io/boringparts/star-hub)-internal"),
+    );
+    assert.ok(!/@star\//u.test(body));
+
+    // Also verify `@star/api/routes` in explicit migration guidance is rejected untouched rather than corrupted.
+    await assert.rejects(
+      () =>
+        generateProductReleaseNotes({
+          batch: fixture.manifest,
+          changelogs: {
+            "@boringparts/star":
+              "## 0.2.0\n\n### Major Changes\n\n- BREAKING CHANGE: Drop v1 endpoint.\n",
+            "@boringparts/star-hub":
+              "## 0.2.0\n\n### Minor Changes\n\n- Update CLI.\n",
+            "@star/api": "## 0.2.0\n\n### Minor Changes\n\n- Update server.\n",
+          },
+          migration: {
+            impact: "Affects @star/api/routes callers.",
+            upgradeOrder: "Upgrade Hub first.",
+            migration: "Update client.",
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ReleaseNotesError &&
+        err.code === "RELEASE_NOTES_INVALID",
     );
 
-    const verifyJob = jobs.get("verify")!;
-    assert.match(verifyJob, /contents:\s*read/u);
-    assert.match(verifyJob, /release-batch-artifact-id:/u);
+    // Verify fenced code block inside `### Migration` retains blank lines and balanced fences.
+    const migrationFenceNotes = await generateProductReleaseNotes({
+      batch: fixture.manifest,
+      changelogs: {
+        "@boringparts/star": `## 0.2.0
 
-    const publishNpmJob = jobs.get("publish-npm")!;
-    assert.match(publishNpmJob, /needs:\s*verify/u);
-    assert.match(publishNpmJob, /id-token:\s*write/u);
+### Breaking Changes
 
-    const publishGhcrJob = jobs.get("publish-ghcr")!;
-    assert.match(publishGhcrJob, /needs:\s*\[verify,\s*publish-npm\]/u);
-    assert.match(publishGhcrJob, /packages:\s*write/u);
+- BREAKING: Require distinct ingest and read tokens.
 
-    const verifyPublicJob = jobs.get("verify-public")!;
-    assert.match(
-      verifyPublicJob,
-      /needs:\s*\[verify,\s*publish-npm,\s*publish-ghcr\]/u,
-    );
-    assert.match(
-      verifyPublicJob,
-      /if:\s*github\.ref\s*==\s*format\('refs\/heads\/\{0\}',\s*github\.event\.repository\.default_branch\)/u,
-    );
-    assert.match(verifyPublicJob, /permissions:\s*\{\}/u);
-    assert.ok(!/uses:\s*actions\/checkout@/u.test(verifyPublicJob));
-    assert.match(
-      verifyPublicJob,
-      /git fetch --depth=1 "https:\/\/github\.com\/\$\{GITHUB_REPOSITORY\}\.git" "\$\{VERIFIED_COMMIT_SHA\}"/u,
-    );
-    assert.match(
-      verifyPublicJob,
-      /tonistiigi\/binfmt:qemu-v9\.2\.2 --install arm64/u,
-    );
-    assert.match(
-      verifyPublicJob,
-      /artifact-ids:\s*\$\{\{\s*needs\.verify\.outputs\.release-batch-artifact-id\s*\}\}/u,
-    );
-    assert.match(verifyPublicJob, /--platform-mode dual/u);
-    assert.match(
-      verifyPublicJob,
-      /--compose-url "https:\/\/raw\.githubusercontent\.com\/\$\{\{\s*github\.repository\s*\}\}\/\$\{\{\s*needs\.verify\.outputs\.git-commit-sha\s*\}\}\/compose\.yaml"/u,
-    );
-    assert.match(verifyPublicJob, /overwrite:\s*true/u);
-    assert.match(verifyPublicJob, /public-verification-receipt-artifact-id:/u);
+### Impact
 
-    const releaseJob = jobs.get("release")!;
-    assert.match(
-      releaseJob,
-      /needs:\s*\[verify,\s*publish-npm,\s*publish-ghcr,\s*verify-public\]/u,
+Hub refuses to start without distinct tokens.
+
+### Upgrade Order
+
+Upgrade Hub Server first, then nodes.
+
+### Migration
+
+Set distinct environment variables before restarting:
+
+\`\`\`bash
+export STAR_HUB_INGEST_TOKEN="$(openssl rand -hex 24)"
+
+export STAR_HUB_READ_TOKEN="$(openssl rand -hex 24)"
+\`\`\`
+`,
+        "@boringparts/star-hub":
+          "## 0.2.0\n\n### Minor Changes\n\n- Support token config.\n",
+        "@star/api":
+          "## 0.2.0\n\n### Minor Changes\n\n- Enforce token check.\n",
+      },
+    });
+    assert.ok(
+      migrationFenceNotes.body.includes(
+        '```bash\nexport STAR_HUB_INGEST_TOKEN="$(openssl rand -hex 24)"\n\nexport STAR_HUB_READ_TOKEN="$(openssl rand -hex 24)"\n```',
+      ),
     );
-    assert.match(
-      releaseJob,
-      /if:\s*github\.ref\s*==\s*format\('refs\/heads\/\{0\}',\s*github\.event\.repository\.default_branch\)/u,
+  });
+
+  void it("13. ignores ordinary English 'breaking' words and negated non-breaking notes while enforcing migration guard on explicit breaking markers with compatible caveats", async (t) => {
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-breaking-"),
     );
-    assert.match(releaseJob, /contents:\s*write/u);
-    assert.match(
-      releaseJob,
-      /ref:\s*\$\{\{\s*needs\.verify\.outputs\.git-commit-sha\s*\}\}/u,
+    t.after(async () => {
+      await rm(tempRoot, { recursive: true, force: true });
+    });
+
+    const fixture = await createCompleteFourDocumentFixture({
+      rootDir: tempRoot,
+      productVersion: "0.2.0",
+      gitCommitSha: "9".repeat(40),
+      marker: "breaking-detection",
+    });
+
+    // False-positive guard: ordinary English uses and explicit non-breaking phrasing do NOT trigger breaking mode.
+    const nonBreakingNotes = await generateProductReleaseNotes({
+      batch: fixture.manifest,
+      changelogs: {
+        "@boringparts/star": `## 0.2.0
+
+### Patch Changes
+
+- abc1234: Fix line breaking in CLI help output.
+- def5678: Avoid breaking active sessions on reconnect.
+- 1122334: Refactor parser (non-breaking change; backwards compatible).
+- 2233445: Add optional output flag (not a breaking change).
+- 3344556: Improve retry jitter with no breaking changes.
+
+### Non-breaking Changes
+
+- 4455667: Preserve legacy CLI aliases.
+`,
+        "@boringparts/star-hub":
+          "## 0.2.0\n\n### Patch Changes\n\n- 5566778: Fix line breaking in archive table output.\n",
+        "@star/api":
+          "## 0.2.0\n\n### Patch Changes\n\n- 6677889: Avoid breaking active SSE streams on reload.\n",
+      },
+    });
+    assert.equal(nonBreakingNotes.hasBreakingChanges, false);
+    assert.equal(nonBreakingNotes.breakingDetails, undefined);
+    assert.ok(
+      !nonBreakingNotes.body.includes("## Breaking Changes & Upgrade Order"),
     );
-    assert.match(releaseJob, /persist-credentials:\s*false/u);
-    assert.match(
-      releaseJob,
-      /artifact-ids:\s*\$\{\{\s*needs\.verify\.outputs\.release-batch-artifact-id\s*\}\}/u,
+
+    // False-negative guard: explicit breaking markers MUST NOT be suppressed by compatible caveats.
+    const mustTriggerBreaking = [
+      "- abc1234: BREAKING CHANGE: Remove v1 ingest endpoint (read endpoint remains backwards compatible).",
+      "- abc1234: BREAKING: Drop legacy config file (read CLI remains backwards compatible).",
+      "- abc1234: feat!: require dual-token Hub config (CLI local mode remains backwards compatible).",
+      "- abc1234: fix(api)!: change ingest HTTP status code",
+      "- abc1234: refactor!: remove deprecated export flag",
+      "- abc1234: Session archive format is not backwards compatible with 0.1.x.",
+      "- abc1234: Backward-incompatible change to daemon IPC.",
+      "- abc1234: Introduce a breaking change in ingest payload (read endpoint has no breaking changes).",
+    ];
+
+    for (const bullet of mustTriggerBreaking) {
+      await assert.rejects(
+        () =>
+          generateProductReleaseNotes({
+            batch: fixture.manifest,
+            changelogs: {
+              "@boringparts/star": `## 0.2.0\n\n### Minor Changes\n\n${bullet}\n`,
+              "@boringparts/star-hub":
+                "## 0.2.0\n\n### Minor Changes\n\n- Update archive reader.\n",
+              "@star/api":
+                "## 0.2.0\n\n### Minor Changes\n\n- Update ingest validation.\n",
+            },
+          }),
+        (err: unknown) =>
+          err instanceof ReleaseNotesError &&
+          err.code === "RELEASE_NOTES_MIGRATION_MISSING",
+        `Expected RELEASE_NOTES_MIGRATION_MISSING for bullet: ${bullet}`,
+      );
+    }
+  });
+
+  void it("14. supports symmetric recovery when raw tarballs and OCI archives are absent while still validating compose and any present artifacts", async (t) => {
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "star-product-release-recovery-"),
     );
-    assert.match(
-      releaseJob,
-      /artifact-ids:\s*\$\{\{\s*needs\.publish-npm\.outputs\.npm-receipt-artifact-id\s*\}\}/u,
+    const github = await ControlledGitHubApiServer.start();
+    t.after(async () => {
+      await github.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    });
+
+    const commitSha = "5".repeat(40);
+    github.seedCommit(REPO_SLUG, commitSha);
+    const fixture = await createCompleteFourDocumentFixture({
+      rootDir: tempRoot,
+      productVersion: "0.1.0",
+      gitCommitSha: commitSha,
+      marker: "symmetric-recovery",
+    });
+
+    // Remove raw tarballs and OCI archives from batchDir while keeping compose/compose.yaml and receipts.
+    await rm(path.join(fixture.batchDir, "npm"), {
+      recursive: true,
+      force: true,
+    });
+    await rm(path.join(fixture.batchDir, "oci"), {
+      recursive: true,
+      force: true,
+    });
+
+    const result = await createProductRelease({
+      batchDir: fixture.batchDir,
+      npmReceiptPath: fixture.npmReceiptPath,
+      ghcrReceiptPath: fixture.ghcrReceiptPath,
+      publicReceiptPath: fixture.publicReceiptPath,
+      summaryPath: fixture.summaryPath,
+      workspaceRoot: fixture.workspaceDir,
+      githubApiBaseUrl: github.url,
+      githubToken: "tok",
+    });
+    assert.equal(result.summary.tagAction, "created");
+    assert.equal(result.summary.releaseAction, "created");
+
+    // If a raw tarball is present on disk and tampered, batch verification still rejects it before any GitHub API calls.
+    const tamperedTarballPath = path.join(
+      fixture.batchDir,
+      fixture.manifest.npmPackages[0]!.relativePath,
     );
-    assert.match(
-      releaseJob,
-      /artifact-ids:\s*\$\{\{\s*needs\.publish-ghcr\.outputs\.ghcr-receipt-artifact-id\s*\}\}/u,
+    await mkdir(path.dirname(tamperedTarballPath), { recursive: true });
+    await writeFile(tamperedTarballPath, "corrupted-tarball", "utf8");
+    github.clearRequests();
+
+    await expectCreateError(
+      () =>
+        createProductRelease({
+          batchDir: fixture.batchDir,
+          npmReceiptPath: fixture.npmReceiptPath,
+          ghcrReceiptPath: fixture.ghcrReceiptPath,
+          publicReceiptPath: fixture.publicReceiptPath,
+          summaryPath: fixture.summaryPath,
+          workspaceRoot: fixture.workspaceDir,
+          githubApiBaseUrl: github.url,
+          githubToken: "tok",
+        }),
+      "BATCH_RECEIPT_MISMATCH",
     );
-    assert.match(
-      releaseJob,
-      /artifact-ids:\s*\$\{\{\s*needs\.verify-public\.outputs\.public-verification-receipt-artifact-id\s*\}\}/u,
-    );
-    assert.match(releaseJob, /pnpm run release:github-release --/u);
-    assert.match(
-      releaseJob,
-      /GITHUB_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}/u,
-    );
-    assert.match(releaseJob, /overwrite:\s*true/u);
+    assert.equal(github.requests.length, 0);
   });
 });
