@@ -159,6 +159,7 @@ rl.on("line", (line) => {
     const state = {
       cwd: params.cwd || process.cwd(),
       effort: "medium",
+      history: [],
     };
     sessions.set(sid, state);
     writeSession(sid, state);
@@ -173,7 +174,9 @@ rl.on("line", (line) => {
     const sid = params.sessionId;
     let state = sessions.get(sid) || readSession(sid);
     if (!state) {
-      state = { cwd: params.cwd || process.cwd(), effort: "medium" };
+      state = { cwd: params.cwd || process.cwd(), effort: "medium", history: [] };
+    } else if (!Array.isArray(state.history)) {
+      state.history = [];
     }
     sessions.set(sid, state);
     reply(id, { configOptions: buildConfigOptions(state.effort) });
@@ -182,7 +185,7 @@ rl.on("line", (line) => {
 
   if (method === "session/set_config_option") {
     const sid = params.sessionId;
-    const state = sessions.get(sid) || readSession(sid) || { cwd: process.cwd(), effort: "medium" };
+    const state = sessions.get(sid) || readSession(sid) || { cwd: process.cwd(), effort: "medium", history: [] };
     if (params.configId === "thinkingEffort" || params.configId === "thought_level") {
       state.effort = params.value || state.effort;
     }
@@ -202,14 +205,25 @@ rl.on("line", (line) => {
 
   if (method === "session/prompt") {
     const sid = params.sessionId;
-    const state = sessions.get(sid) || readSession(sid) || { cwd: process.cwd(), effort: "medium" };
+    const state = sessions.get(sid) || readSession(sid) || { cwd: process.cwd(), effort: "medium", history: [] };
+    if (!Array.isArray(state.history)) {
+      state.history = [];
+    }
+    const priorHistory = [...state.history];
     sessions.set(sid, state);
     const prompt = Array.isArray(params.prompt)
       ? params.prompt.map((part) => (typeof part?.text === "string" ? part.text : "")).join("")
       : "";
     turnSeq += 1;
-    const turnTag = "t" + String(turnSeq);
+    const nextTurnNumber = Math.max(turnSeq, priorHistory.length + 1);
+    const turnTag = "t" + String(nextTurnNumber);
     const toolCallId = "tc-" + sid + "-" + turnTag;
+    const resumeMarker =
+      priorHistory.length > 0
+        ? " [resumed:" + String(priorHistory.length) + ":" + priorHistory.join("|") + "]"
+        : "";
+    state.history.push(prompt);
+    writeSession(sid, state);
 
     appendFileSync(
       path.join(state.cwd, "s4-fake-worktree.log"),
@@ -244,7 +258,7 @@ rl.on("line", (line) => {
         messageId: "msg-" + sid + "-" + turnTag,
         content: {
           type: "text",
-          text: "S4 ACP response (" + turnTag + "): " + prompt,
+          text: "S4 ACP response (" + turnTag + "): " + prompt + resumeMarker,
         },
       },
     });

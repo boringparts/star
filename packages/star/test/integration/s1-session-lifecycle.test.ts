@@ -651,6 +651,8 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         const otherGate2 = path.join(ctx.rootDir, "other-gate2.txt");
         const anyGate = path.join(ctx.rootDir, "any-gate.txt");
         const hangStartedFile = path.join(ctx.rootDir, "hang-started.txt");
+        const stopStartedFile = path.join(ctx.rootDir, "stop-started.txt");
+        const stopReleaseGate = path.join(ctx.rootDir, "stop-release-gate.txt");
         ctx.writeFakeConfig({
           harnessVersion: "0.8.8",
           authenticated: true,
@@ -705,7 +707,8 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             {
               matchPrompt: "stopping-delay",
               hangUntilInterrupt: true,
-              interruptDelayMs: 180,
+              turnStartedFile: stopStartedFile,
+              waitForFileBeforeInterruptReply: stopReleaseGate,
               updates: [
                 {
                   sessionUpdate: "agent_message_chunk",
@@ -863,7 +866,32 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         const stopTurnId = parseJsonData<{ readonly turnId: string }>(
           stopDet.stdout,
         ).data.turnId;
-        await new Promise((r) => setTimeout(r, 120));
+        const client = await ctx.getDaemonClient();
+        const deadlinePartial = Date.now() + 10_000;
+        let hasPartialChunk = false;
+        while (Date.now() < deadlinePartial) {
+          if (existsSync(stopStartedFile)) {
+            const partialPoll = await client.v1.sessions[
+              ":sessionId"
+            ].transcript.$get({
+              param: { sessionId: intSid },
+              query: { turnId: stopTurnId },
+            });
+            if (partialPoll.status === 200) {
+              const items = (await partialPoll.json()).items;
+              if (items.some((item) => item.kind === "assistant_message")) {
+                hasPartialChunk = true;
+                break;
+              }
+            }
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(
+          hasPartialChunk,
+          true,
+          "Expected partial assistant_message to reach daemon before interrupt",
+        );
         const reqStop = await runSourceCliCommand({
           args: ["interrupt", intSid],
           cwd: ctx.repoDir,
@@ -878,6 +906,7 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
         });
         assert.equal(sendWhileStopping.exitCode, 1);
 
+        writeFileSync(stopReleaseGate, "release\n", "utf8");
         const waitStop = await runSourceCliCommand({
           args: ["wait", stopTurnId],
           cwd: ctx.repoDir,
@@ -890,7 +919,6 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
           }>(waitStop.stdout).data.turns[0]?.status,
           "interrupted",
         );
-        const client = await ctx.getDaemonClient();
         const partialRes = await client.v1.sessions[
           ":sessionId"
         ].transcript.$get({

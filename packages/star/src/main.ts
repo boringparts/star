@@ -4334,12 +4334,22 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
     | undefined;
   try {
     if (isManagedSubagentEnv(runtime.env)) {
-      await runtime.write(
-        formatManagedSubagentCliFailure({
-          command: "star",
-          argv: runtime.argv,
-        }),
-      );
+      try {
+        await runtime.write(
+          formatManagedSubagentCliFailure({
+            command: "star",
+            argv: runtime.argv,
+          }),
+        );
+      } catch (error) {
+        if (
+          error instanceof CliWriteError &&
+          error.destination === "stdout" &&
+          isNodeBrokenPipe(error)
+        ) {
+          return 0;
+        }
+      }
       return 1;
     }
     const contract = createStarCliContract(runtime.identity);

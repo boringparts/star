@@ -922,12 +922,22 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
 export async function runCli(runtime: CliRuntime): Promise<number> {
   try {
     if (isManagedSubagentEnv(runtime.env)) {
-      await runtime.write(
-        formatManagedSubagentCliFailure({
-          command: "star-hub",
-          argv: runtime.argv,
-        }),
-      );
+      try {
+        await runtime.write(
+          formatManagedSubagentCliFailure({
+            command: "star-hub",
+            argv: runtime.argv,
+          }),
+        );
+      } catch (error) {
+        if (
+          error instanceof CliWriteError &&
+          error.destination === "stdout" &&
+          isNodeBrokenPipe(error)
+        ) {
+          return 0;
+        }
+      }
       return 1;
     }
     const contract = createStarHubCliContract(runtime.identity);

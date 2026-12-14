@@ -1051,6 +1051,7 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
         const parallelGate = path.join(envCtx.rootDir, "cli-parallel.gate");
         const pipeWaitGate = path.join(envCtx.rootDir, "cli-pipe-wait.gate");
         const pipeInvokeGate = path.join(envCtx.rootDir, "cli-pipe-inv.gate");
+        const pipeLogsGate = path.join(envCtx.rootDir, "cli-pipe-logs.gate");
         const multiGate = path.join(envCtx.rootDir, "cli-multi.gate");
 
         envCtx.writeFakeConfig({
@@ -1095,6 +1096,17 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
               matchPrompt: "cli-pipe-invoke",
               waitForFileBeforeTurnComplete: pipeInvokeGate,
               resultText: "CLI_PIPE_INVOKE_COMPLETED",
+            },
+            {
+              matchPrompt: "cli-pipe-logs",
+              updates: [
+                {
+                  sessionUpdate: "agent_thought_chunk",
+                  content: { type: "text", text: "first milestone" },
+                },
+              ],
+              waitForFileBeforeTurnComplete: pipeLogsGate,
+              resultText: "CLI_PIPE_LOGS_COMPLETED",
             },
             {
               matchPrompt: "cli-multi-target",
@@ -1453,6 +1465,39 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
         assert.equal(pipeInvDone.turn.status, "completed");
         assert.equal(pipeInvDone.turn.resultText, "CLI_PIPE_INVOKE_COMPLETED");
         await sdk.closeSession({ sessionId: pipeInvSession.sessionId });
+
+        const pipeLogsInv = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "cli-pipe-logs",
+        });
+        let logsStdout = "";
+        const pipeLogsChild = spawnSourceCli([
+          "logs",
+          pipeLogsInv.session.sessionId,
+          "--follow",
+        ]);
+        pipeLogsChild.child.stdout.on("data", (chunk: string) => {
+          logsStdout += chunk;
+        });
+        await waitForCondition(async () =>
+          logsStdout.includes("turn.accepted") ? true : undefined,
+        );
+        pipeLogsChild.child.stdout.destroy();
+        writeFileSync(pipeLogsGate, "go\n", "utf8");
+        const pipeLogsExit = await pipeLogsChild.closed;
+        assert.equal(pipeLogsExit.exitCode, 0, pipeLogsExit.stderr);
+        assert.equal(pipeLogsExit.stderr, "");
+        const pipeLogsDone = await sdk.waitForTurns({
+          ids: [pipeLogsInv.turn.turnId],
+        });
+        assert.equal(pipeLogsDone.turns[0]?.status, "completed");
+        assert.equal(
+          pipeLogsDone.turns[0]?.resultText,
+          "CLI_PIPE_LOGS_COMPLETED",
+        );
+        await sdk.closeSession({ sessionId: pipeLogsInv.session.sessionId });
 
         // 5. Multiple wait observers + milestone log subscriber disconnecting ->
         //    none interrupt the target turn; remaining observers & original turn settle completed.

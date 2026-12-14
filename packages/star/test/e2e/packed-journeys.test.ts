@@ -1140,6 +1140,29 @@ const restartedViaCli = JSON.parse(
 assert.equal(restartedViaCli.kind, "data");
 assert.equal(restartedViaCli.variant, "running");
 
+// F. Runtime dynamic STAR_MANAGED=1 toggle on an existing client instance rejects with zero side effects.
+const dynNeverExport = path.join(path.dirname(repoDir), "never-dyn-managed-export");
+process.env.STAR_MANAGED = "1";
+try {
+  for (const op of [
+    () => sdk.getDaemonStatus(),
+    () => sdk.stopDaemon(),
+    () => sdk.configureNode({ noHub: true }),
+    () => sdk.exportSession({ sessionId, outputDir: dynNeverExport }),
+  ]) {
+    await assert.rejects(
+      op,
+      (err) =>
+        isStarClientError(err) &&
+        err.category === "managed_forbidden" &&
+        err.code === "MANAGED_RECURSION_FORBIDDEN",
+    );
+  }
+  assert.equal(existsSync(dynNeverExport), false);
+} finally {
+  delete process.env.STAR_MANAGED;
+}
+
 process.stdout.write(JSON.stringify({ daemonPid: restartedViaCli.data.pid }) + "\\n");
 `,
           "utf8",

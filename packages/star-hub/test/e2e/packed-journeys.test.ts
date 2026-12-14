@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -9,6 +9,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -169,6 +170,57 @@ void test(
 
       const passed = await runJourneys({ mode: "packed", packedBin });
       assert.deepStrictEqual(passed, ["packed:hub-queries-and-export:passed"]);
+
+      // Artifact-level STAR_MANAGED=1 guard on packed `star-hub`: zero network hits, zero file writes.
+      let managedHttpHits = 0;
+      const trapServer = http.createServer((_req, res) => {
+        managedHttpHits += 1;
+        res.writeHead(500);
+        res.end();
+      });
+      await new Promise<void>((resolve) =>
+        trapServer.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const addr = trapServer.address();
+        assert.ok(addr !== null && typeof addr !== "string");
+        const trapUrl = `http://127.0.0.1:${String(addr.port)}`;
+        const untouchedExportDir = path.join(consumerDir, "never-hub-export");
+        for (const args of [
+          ["--help"],
+          ["--version"],
+          ["--schema"],
+          ["nodes"],
+          ["export", "--out", untouchedExportDir],
+        ]) {
+          const managedRes = spawnSync(packedBin, args, {
+            cwd: consumerDir,
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              STAR_MANAGED: "1",
+              STAR_HUB_URL: trapUrl,
+              STAR_HUB_READ_TOKEN: "tok_packed_managed",
+            },
+          });
+          assert.equal(
+            managedRes.status,
+            1,
+            `Expected packed star-hub STAR_MANAGED=1 exit 1 for ${args.join(" ")}`,
+          );
+          assert.equal(managedRes.stdout, "");
+          const errBody = JSON.parse(managedRes.stderr) as {
+            readonly variant: string;
+            readonly data: { readonly code: string };
+          };
+          assert.equal(errBody.variant, "managedForbidden");
+          assert.equal(errBody.data.code, "MANAGED_RECURSION_FORBIDDEN");
+        }
+        assert.equal(managedHttpHits, 0);
+        assert.equal(existsSync(untouchedExportDir), false);
+      } finally {
+        await new Promise<void>((resolve) => trapServer.close(() => resolve()));
+      }
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

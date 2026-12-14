@@ -18,6 +18,7 @@ import {
 } from "../../src/cli/text-helpers.ts";
 import {
   readHubHttpFailure,
+  redactHubFailure,
   resolveHubConnection,
 } from "../../src/rpc/hub-client.ts";
 
@@ -191,6 +192,41 @@ void describe("star-hub RPC contract and connection helpers", () => {
         assert.equal(viaEnv.failure.code, "INVALID_HUB_URL");
       }
     }
+
+    // Embedded credentials in Hub URL must be rejected without echoing credentials.
+    for (const embeddedUrl of [
+      "http://reader:super-secret-pass@127.0.0.1:4310",
+      "http://only-user@127.0.0.1:4310",
+    ]) {
+      const credsRes = resolveHubConnection({
+        hubUrl: embeddedUrl,
+        env: {},
+      });
+      assert.equal(credsRes.ok, false);
+      if (!credsRes.ok) {
+        assert.equal(credsRes.failure.code, "INVALID_HUB_URL");
+        assert.equal(
+          credsRes.failure.message.includes("super-secret-pass"),
+          false,
+        );
+        assert.equal(credsRes.failure.message.includes("only-user"), false);
+      }
+    }
+
+    // Read-token redaction strips Bearer token across single and multi-line fragments.
+    const secretToken = "hub_read_line1\nhub_read_line2";
+    const redacted = redactHubFailure(
+      {
+        kind: "failure",
+        code: "UNAUTHORIZED",
+        statusCode: 401,
+        message: `Header failed for Bearer ${secretToken} and fragment hub_read_line2`,
+      },
+      { authorization: `Bearer ${secretToken}` },
+    );
+    assert.equal(redacted.message.includes("hub_read_line1"), false);
+    assert.equal(redacted.message.includes("hub_read_line2"), false);
+    assert.match(redacted.message, /\[REDACTED\]/u);
   });
 
   void it("renders Hub-merged node detail harnesses directly without re-merging raw catalog or diagnostics snapshots", () => {

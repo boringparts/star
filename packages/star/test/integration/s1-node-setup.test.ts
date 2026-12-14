@@ -2154,6 +2154,47 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     assert.equal(iteratorReturned, true);
     assert.equal(existsSync(sb.stateDir), false);
 
+    // 1b. Unexpected stream error while reading --token-stdin maps to exit-1 INVALID_INGEST_TOKEN (never 70) and never leaks partial bytes.
+    const failingStdin: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        let count = 0;
+        return {
+          async next() {
+            count += 1;
+            if (count === 1) {
+              return { value: "secret_partial_chunk_", done: false };
+            }
+            throw new Error("simulated stdin EIO");
+          },
+          async return() {
+            return { value: undefined, done: true };
+          },
+        };
+      },
+    };
+    const streamErrRes = await executeSetupCommand(
+      {
+        cwd: sb.rootDir,
+        env: sb.env,
+        stdin: failingStdin,
+      },
+      {
+        hubUrl: "http://127.0.0.1:4360",
+        tokenStdin: true,
+        noHub: false,
+        authOnly: false,
+        apply: false,
+      },
+    );
+    assert.equal(streamErrRes.kind, "failure");
+    if (streamErrRes.kind === "failure") {
+      assert.equal(streamErrRes.code, "INVALID_INGEST_TOKEN");
+      assert.equal(
+        streamErrRes.message.includes("secret_partial_chunk_"),
+        false,
+      );
+    }
+
     // 2. Real CLI subprocess with open stdin pipe exits cleanly with exitCode 1 on SIGTERM (not hanging or 70).
     const cliEntry = path.join(packageRoot, "src", "cli.ts");
     const preloadPath = path.join(sb.rootDir, "stdin-ready-preload.mjs");

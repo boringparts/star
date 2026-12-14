@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import {
   hubDiagnosticsSchema,
@@ -42,9 +52,9 @@ import {
   parseModelsOutput,
   parseSendOutput,
   parseSessionStatusOutput,
-  parseWaitOutput,
   runCliSubprocess,
   stopStarDaemonCleanly,
+  waitForPidExit,
   waitForSessionsArchiveConfirmed,
   type IsolatedNodeContext,
 } from "./support/s4-cli-runner.ts";
@@ -54,9 +64,179 @@ import {
   type StartedS4HubCompose,
 } from "./support/s4-hub-compose.ts";
 
-void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed CLIs + export after SIGTERM restart", async () => {
+type InstalledStarClient = {
+  getDaemonStatus(): Promise<{
+    readonly running: boolean;
+    readonly pid?: number;
+    readonly nodeId?: string;
+    readonly config: {
+      readonly archiveMode: string;
+      readonly archiveHubUrl?: string;
+    };
+  }>;
+  startDaemon(): Promise<{
+    readonly running: boolean;
+    readonly pid?: number;
+    readonly nodeId?: string;
+    readonly config: {
+      readonly archiveMode: string;
+      readonly archiveHubUrl?: string;
+    };
+  }>;
+  restartDaemon(): Promise<{
+    readonly running: boolean;
+    readonly pid?: number;
+  }>;
+  doctor(input?: { readonly refresh?: boolean }): Promise<{
+    readonly ok: boolean;
+    readonly daemonRunning?: boolean;
+    readonly snapshotAvailable?: boolean;
+    readonly diagnostics?: { readonly pid: number };
+  }>;
+  createSession(input: {
+    readonly harness: string;
+    readonly model: string;
+    readonly workspace: "worktree" | "inherit";
+    readonly cwd?: string;
+    readonly localOnly?: boolean;
+  }): Promise<{
+    readonly session: { readonly sessionId: string };
+  }>;
+  invokeAndWait(input: {
+    readonly harness: string;
+    readonly model: string;
+    readonly workspace: "worktree" | "inherit";
+    readonly cwd?: string;
+    readonly prompt: string;
+    readonly localOnly?: boolean;
+  }): Promise<{
+    readonly session: {
+      readonly sessionId: string;
+      readonly summaryStatus: string;
+    };
+    readonly turn: { readonly turnId: string; readonly status: string };
+    readonly wait: { readonly satisfied: boolean };
+  }>;
+  waitForTurns(input: {
+    readonly ids: readonly string[];
+    readonly mode?: "all" | "any";
+  }): Promise<{
+    readonly satisfied: boolean;
+    readonly turns: readonly {
+      readonly turnId: string;
+      readonly status: string;
+      readonly hasTranscriptGap?: boolean;
+      readonly observedTarget?: { readonly nativeSessionId?: string };
+    }[];
+  }>;
+  getSessionStatus(input: { readonly sessionId: string }): Promise<{
+    readonly kind: "session";
+    readonly session: {
+      readonly sessionId: string;
+      readonly observedTarget?: { readonly nativeSessionId?: string };
+    };
+    readonly latestTurn?: {
+      readonly turnId: string;
+      readonly observedTarget?: { readonly nativeSessionId?: string };
+    };
+    readonly toolCallsCount: number;
+    readonly transcriptGapsCount: number;
+    readonly archiveSync?: {
+      readonly state: string;
+      readonly archiveMode: string;
+      readonly archiveHubUrl?: string;
+    };
+  }>;
+  getSessionTranscript(input: {
+    readonly sessionId: string;
+    readonly limit?: number;
+  }): Promise<{
+    readonly items: readonly {
+      readonly entryId: string;
+      readonly kind: string;
+      readonly turnId?: string;
+      readonly attachment?: { readonly attachmentId: string };
+    }[];
+  }>;
+  getTranscriptEntry(input: {
+    readonly entryId: string;
+    readonly sessionId?: string;
+  }): Promise<{
+    readonly entryId: string;
+    readonly kind: string;
+    readonly contentText?: string;
+  }>;
+  getAttachment(input: { readonly attachmentId: string }): Promise<{
+    readonly bytes: Uint8Array;
+    readonly sha256: string;
+  }>;
+  getSessionLedger(input: { readonly sessionId: string }): Promise<{
+    readonly items: readonly {
+      readonly turnId: string;
+      readonly totalTokens?: number;
+    }[];
+  }>;
+  listSessions(input?: {
+    readonly allRepos?: boolean;
+    readonly includeClosed?: boolean;
+  }): Promise<{
+    readonly items: readonly { readonly sessionId: string }[];
+  }>;
+  closeSession(input: {
+    readonly sessionId: string;
+    readonly keepWorktree?: boolean;
+  }): Promise<{
+    readonly session: { readonly lifecycle: string };
+    readonly worktreeRetained: boolean;
+  }>;
+};
+
+type InstalledStarSdkModule = {
+  readonly createStarClient: (options: {
+    readonly cwd?: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly stateDir?: string;
+    readonly socketPath?: string;
+  }) => InstalledStarClient;
+  readonly isStarClientError: (
+    error: unknown,
+  ) => error is Error & { readonly category: string; readonly code: string };
+};
+
+function asObjectRecord(
+  value: unknown,
+  label: string,
+): Record<string, unknown> {
+  assert.ok(
+    typeof value === "object" && value !== null && !Array.isArray(value),
+    `Expected object for ${label}`,
+  );
+  return value as Record<string, unknown>;
+}
+
+async function loadInstalledStarSdk(
+  installDir: string,
+): Promise<InstalledStarSdkModule> {
+  const resolver = createRequire(path.join(installDir, "package.json"));
+  const clientEntryPath = resolver.resolve("@star/star/client");
+  const resolvedInstall: unknown = await import(
+    pathToFileURL(clientEntryPath).href
+  );
+  const mod = asObjectRecord(resolvedInstall, "@star/star/client");
+  assert.equal(typeof mod.createStarClient, "function");
+  assert.equal(typeof mod.isStarClientError, "function");
+  return {
+    createStarClient:
+      mod.createStarClient as InstalledStarSdkModule["createStarClient"],
+    isStarClientError:
+      mod.isStarClientError as InstalledStarSdkModule["isStarClientError"],
+  };
+}
+
+void test("S4 unauthenticated release gate: Docker Hub + standalone CLI & SDK + lifecycle + export", async () => {
   let clis: InstalledS4Clis | undefined;
-  let hub: StartedS4HubCompose | undefined;
+  let hubA: StartedS4HubCompose | undefined;
+  let hubB: StartedS4HubCompose | undefined;
   let fakeBinDir: string | undefined;
   let nodeCtx: IsolatedNodeContext | undefined;
   let daemonPid: number | undefined;
@@ -64,22 +244,68 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
 
   try {
     clis = await prepareInstalledS4Clis("star-s4-e2e-clis-");
-    hub = await startIsolatedHubCompose({ mode: "e2e" });
+    hubA = await startIsolatedHubCompose({ mode: "e2e" });
+    hubB = await startIsolatedHubCompose({ mode: "e2e" });
     assert.ok(
-      hub.hubImageId.startsWith("sha256:"),
-      `Expected Hub Docker image SHA-256 digest, got '${hub.hubImageId}'`,
+      hubA.hubImageId.startsWith("sha256:"),
+      `Expected Hub Docker image SHA-256 digest, got '${hubA.hubImageId}'`,
     );
     fakeBinDir = await mkdtemp(path.join(tmpdir(), "star-s4-bins-"));
     await installFakeS4AcpBinaries(fakeBinDir);
+
+    // Start cold with no ambient Hub/node env vars so setup/restart/conflict flows stay authentic.
     nodeCtx = await createIsolatedNodeContext({
       mode: "fake",
-      hub,
+      hub: hubA,
       fakeBinDir,
+      initialHubMode: "unconfigured",
     });
-    const secrets = [hub.ingestToken, hub.readToken];
+    const inheritWorkDir = path.join(nodeCtx.rootDir, "inherit-cwd");
+    await mkdir(inheritWorkDir, { recursive: true });
+    const secrets = [
+      hubA.ingestToken,
+      hubA.readToken,
+      hubB.ingestToken,
+      hubB.readToken,
+    ];
+    const sdkModule = await loadInstalledStarSdk(clis.star.installDir);
+    const sdk = sdkModule.createStarClient({
+      cwd: nodeCtx.repoDir,
+      env: nodeCtx.starEnv,
+    });
 
-    // 1. Verify container identity, UID/GID 1001, PID 1, /data/hub.sqlite, /healthz, and token role separation.
-    const runtime = await hub.inspectRuntimeEvidence();
+    const runStarHub = async <T>(
+      targetHub: StartedS4HubCompose,
+      args: readonly string[],
+      label: string,
+      parser: (raw: unknown) => T,
+    ): Promise<T> => {
+      const result = await runCliSubprocess(
+        clis!.starHub.binPath,
+        [
+          ...args,
+          "--hub-url",
+          targetHub.baseUrl,
+          "--token",
+          targetHub.readToken,
+          "--json",
+        ],
+        {
+          cwd: clis!.starHub.installDir,
+          env: nodeCtx!.starHubEnv,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(
+        result.exitCode,
+        0,
+        `star-hub ${label} failed: ${result.stderr || result.stdout}`,
+      );
+      return parseCliDataEnvelope(result.stdout, `star-hub ${label}`, parser);
+    };
+
+    // 0. Container runtime evidence, /healthz, and token role isolation.
+    const runtime = await hubA.inspectRuntimeEvidence();
     assert.ok(
       runtime.idOutput.includes("uid=1001(app) gid=1001(nodejs)"),
       `Unexpected container UID/GID: ${runtime.idOutput}`,
@@ -89,73 +315,142 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     assert.equal(runtime.sqliteExists, true, runtime.dataDirListing);
     assert.equal(runtime.healthStatus, "healthy");
 
-    const healthzRes = await fetch(`${hub.baseUrl}/healthz`);
+    const healthzRes = await fetch(`${hubA.baseUrl}/healthz`);
     assert.equal(healthzRes.status, 200);
     assert.deepStrictEqual(await healthzRes.json(), { status: "ok" });
 
-    const unauthReadRes = await fetch(`${hub.baseUrl}/api/v1/nodes`);
+    const unauthReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`);
     assert.equal(unauthReadRes.status, 401);
-    const unauthIngestRes = await fetch(`${hub.baseUrl}/api/v1/ingest/batch`, {
+    const unauthIngestRes = await fetch(`${hubA.baseUrl}/api/v1/ingest/batch`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
     });
     assert.equal(unauthIngestRes.status, 401);
 
-    const ingestOnReadRes = await fetch(`${hub.baseUrl}/api/v1/nodes`, {
-      headers: { authorization: `Bearer ${hub.ingestToken}` },
+    const ingestOnReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`, {
+      headers: { authorization: `Bearer ${hubA.ingestToken}` },
     });
-    assert.equal(
-      ingestOnReadRes.status,
-      403,
-      "Ingest token must be forbidden on read endpoints (403)",
-    );
+    assert.equal(ingestOnReadRes.status, 403);
 
-    const readOnIngestRes = await fetch(`${hub.baseUrl}/api/v1/ingest/batch`, {
+    const readOnIngestRes = await fetch(`${hubA.baseUrl}/api/v1/ingest/batch`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${hub.readToken}`,
+        authorization: `Bearer ${hubA.readToken}`,
         "content-type": "application/json",
       },
       body: "{}",
     });
-    assert.equal(
-      readOnIngestRes.status,
-      403,
-      "Read token must be forbidden on ingest endpoints (403)",
-    );
+    assert.equal(readOnIngestRes.status, 403);
 
     const wrongTokenCli = await runCliSubprocess(
       clis.starHub.binPath,
-      ["nodes", "--hub-url", hub.baseUrl, "--token", hub.ingestToken, "--json"],
+      [
+        "nodes",
+        "--hub-url",
+        hubA.baseUrl,
+        "--token",
+        hubA.ingestToken,
+        "--json",
+      ],
       {
         cwd: clis.starHub.installDir,
         env: nodeCtx.starHubEnv,
         redactSecrets: secrets,
       },
     );
-    assert.notEqual(
-      wrongTokenCli.exitCode,
-      0,
-      "star-hub must reject ingest token with non-zero exit status",
-    );
+    assert.notEqual(wrongTokenCli.exitCode, 0);
 
-    // 2. Initialize standalone star daemon against ACP harness on PATH and confirm Hub catalog sync.
-    const doctorRes = await runCliSubprocess(
+    // 1. Cold-start passive checks must not launch daemon or create SQLite.
+    const coldCliStatus = await runCliSubprocess(
       clis.star.binPath,
-      ["doctor", "--json"],
+      ["daemon", "status", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(coldCliStatus.exitCode, 0, coldCliStatus.stderr);
+    const coldStatusPayload = parseCliDataEnvelope(
+      coldCliStatus.stdout,
+      "cold star daemon status",
+      (raw) => {
+        const obj = asObjectRecord(raw, "cold star daemon status");
+        return { running: obj.running };
+      },
+    );
+    assert.equal(coldStatusPayload.running, false);
+
+    const coldCliDoctor = await runCliSubprocess(
+      clis.star.binPath,
+      ["doctor", "--no-refresh", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(coldCliDoctor.exitCode, 0, coldCliDoctor.stderr);
+    const coldDoctorParsed = parseDoctorOutput(coldCliDoctor.stdout);
+    assert.equal(coldDoctorParsed.daemonRunning, false);
+    assert.equal(coldDoctorParsed.snapshotAvailable, false);
+
+    assert.equal((await sdk.getDaemonStatus()).running, false);
+    assert.equal((await sdk.doctor({ refresh: false })).daemonRunning, false);
+    assert.equal(existsSync(path.join(nodeCtx.stateDir, "star.sqlite")), false);
+
+    // 2. Non-interactive setup (cold save without starting daemon) -> startDaemon -> verify catalog.
+    const coldSetupRes = await runCliSubprocess(
+      clis.star.binPath,
+      [
+        "setup",
+        "--node-name",
+        nodeCtx.nodeId,
+        "--hub-url",
+        hubA.baseUrl,
+        "--token-stdin",
+        "--json",
+      ],
       {
         cwd: nodeCtx.repoDir,
         env: nodeCtx.starEnv,
+        stdin: `${hubA.ingestToken}\n`,
         redactSecrets: secrets,
       },
+    );
+    assert.equal(coldSetupRes.exitCode, 0, coldSetupRes.stderr);
+    assert.equal(coldSetupRes.stdout.includes(hubA.ingestToken), false);
+    const setupData = parseCliDataEnvelope(
+      coldSetupRes.stdout,
+      "cold star setup",
+      (raw) => {
+        const obj = asObjectRecord(raw, "cold star setup");
+        return {
+          saved: obj.saved,
+          daemonRunning: obj.daemonRunning,
+          archiveMode: obj.archiveMode,
+          archiveHubUrl: obj.archiveHubUrl,
+        };
+      },
+    );
+    assert.equal(setupData.saved, true);
+    assert.equal(setupData.daemonRunning, false);
+    assert.equal(setupData.archiveMode, "hub");
+    assert.equal(setupData.archiveHubUrl, hubA.baseUrl);
+    assert.equal(existsSync(path.join(nodeCtx.stateDir, "star.sqlite")), false);
+
+    const startedSdk = await sdk.startDaemon();
+    assert.equal(startedSdk.running, true);
+    assert.equal(startedSdk.nodeId, nodeCtx.nodeId);
+    assert.equal(startedSdk.config.archiveHubUrl, hubA.baseUrl);
+    daemonPid = startedSdk.pid;
+    assert.ok(daemonPid !== undefined);
+
+    const doctorRes = await runCliSubprocess(
+      clis.star.binPath,
+      ["doctor", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(doctorRes.exitCode, 0, doctorRes.stderr);
     const doctorData = parseDoctorOutput(doctorRes.stdout);
     assert.equal(doctorData.ok, true);
+    assert.ok(doctorData.diagnostics !== undefined);
     daemonPid = doctorData.diagnostics.pid;
     assert.equal(doctorData.diagnostics.nodeId, nodeCtx.nodeId);
-    assert.equal(doctorData.diagnostics.outbox.configuredHubUrl, hub.baseUrl);
+    assert.equal(doctorData.diagnostics.outbox.configuredHubUrl, hubA.baseUrl);
     const mcodeHealth = doctorData.diagnostics.harnesses.find(
       (item) => item.harness === "mcode",
     );
@@ -165,25 +460,69 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     const modelsRes = await runCliSubprocess(
       clis.star.binPath,
       ["models", "--refresh", "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        redactSecrets: secrets,
-      },
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(modelsRes.exitCode, 0, modelsRes.stderr);
     const modelsData = parseModelsOutput(modelsRes.stdout);
     assert.equal(modelsData.archiveMode, "hub");
-    assert.equal(modelsData.archiveHubUrl, hub.baseUrl);
-    const mcodeModel = modelsData.models.find(
-      (model) =>
-        model.harness === "mcode" &&
-        model.model === FAKE_S4_MODEL &&
-        model.provider === FAKE_S4_PROVIDER,
+    assert.equal(modelsData.archiveHubUrl, hubA.baseUrl);
+    assert.ok(
+      modelsData.models.some(
+        (m) =>
+          m.harness === "mcode" &&
+          m.model === FAKE_S4_MODEL &&
+          m.provider === FAKE_S4_PROVIDER,
+      ),
     );
-    assert.ok(mcodeModel !== undefined, `Expected ${FAKE_S4_MODEL} in catalog`);
 
-    // 3. Create a worktree session and drive two turns with tool calls, inline attachment bytes, and a gap sample.
+    // 3. Cross-terminal destination conflict rejection with zero session or worktree side effects.
+    const conflictEnv = {
+      ...nodeCtx.starEnv,
+      STAR_HUB_URL: hubB.baseUrl,
+      STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
+    };
+    const conflictCli = await runCliSubprocess(
+      clis.star.binPath,
+      [
+        "create",
+        "--harness",
+        "mcode",
+        "--model",
+        FAKE_S4_MODEL,
+        "--workspace",
+        "worktree",
+        "--cwd",
+        nodeCtx.repoDir,
+        "--json",
+      ],
+      { cwd: nodeCtx.repoDir, env: conflictEnv, redactSecrets: secrets },
+    );
+    assert.equal(conflictCli.exitCode, 1);
+
+    const conflictSdk = sdkModule.createStarClient({
+      cwd: nodeCtx.repoDir,
+      env: conflictEnv,
+    });
+    await assert.rejects(
+      () =>
+        conflictSdk.createSession({
+          harness: "mcode",
+          model: FAKE_S4_MODEL,
+          workspace: "worktree",
+          cwd: nodeCtx!.repoDir,
+        }),
+      (err) =>
+        sdkModule.isStarClientError(err) &&
+        err.category === "config_conflict" &&
+        err.code === "ARCHIVE_DESTINATION_CONFLICT",
+    );
+    assert.deepStrictEqual(
+      (await sdk.listSessions({ allRepos: true, includeClosed: true })).items,
+      [],
+    );
+    assert.deepStrictEqual(await readdir(nodeCtx.worktreesDir), []);
+
+    // 4. Cross CLI + installed SDK workflow: CLI create & send --detach -> SDK wait & inspect, plus SDK invokeAndWait -> CLI inspect.
     const createRes = await runCliSubprocess(
       clis.star.binPath,
       [
@@ -200,11 +539,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
         nodeCtx.repoDir,
         "--json",
       ],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        redactSecrets: secrets,
-      },
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(createRes.exitCode, 0, createRes.stderr);
     const created = parseCreateOutput(createRes.stdout);
@@ -218,98 +553,184 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     const send1Res = await runCliSubprocess(
       clis.star.binPath,
       ["send", sessionId, "-p", turn1Prompt, "--detach", "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        redactSecrets: secrets,
-      },
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(send1Res.exitCode, 0, send1Res.stderr);
     const send1 = parseSendOutput(send1Res.stdout, "star send turn 1");
-    assert.equal(send1.sessionId, sessionId);
     const turn1Id = send1.turnId;
 
-    const wait1Res = await runCliSubprocess(
+    const sdkWait1 = await sdk.waitForTurns({ ids: [turn1Id], mode: "all" });
+    assert.equal(sdkWait1.satisfied, true);
+    assert.equal(sdkWait1.turns[0]?.status, "completed");
+
+    const sdkStatus1 = await sdk.getSessionStatus({ sessionId });
+    assert.ok(sdkStatus1.toolCallsCount >= 1);
+    const observedNativeId = sdkStatus1.session.observedTarget?.nativeSessionId;
+    assert.ok(
+      observedNativeId !== undefined &&
+        observedNativeId.startsWith("native-s4-"),
+      `Expected nativeSessionId starting with native-s4-, got ${String(observedNativeId)}`,
+    );
+
+    const sdkTx1 = await sdk.getSessionTranscript({ sessionId, limit: 200 });
+    const attIndex1 = sdkTx1.items.find((i) => i.attachment !== undefined);
+    assert.ok(
+      attIndex1?.attachment !== undefined,
+      "Expected inline attachment via SDK",
+    );
+    const msgIndex1 = sdkTx1.items.find((i) => i.kind === "assistant_message");
+    assert.ok(msgIndex1 !== undefined);
+    const entry1Detail = await sdk.getTranscriptEntry({
+      entryId: msgIndex1.entryId,
+      sessionId,
+    });
+    assert.ok(entry1Detail.contentText?.includes("S4 ACP response"));
+    const sdkAtt = await sdk.getAttachment({
+      attachmentId: attIndex1.attachment.attachmentId,
+    });
+    assert.equal(
+      Buffer.compare(Buffer.from(sdkAtt.bytes), FAKE_S4_ATTACHMENT_BYTES),
+      0,
+    );
+    const sdkLedger1 = await sdk.getSessionLedger({ sessionId });
+    assert.ok(sdkLedger1.items.some((item) => item.turnId === turn1Id));
+
+    const sdkToCli = await sdk.invokeAndWait({
+      harness: "mcode",
+      model: FAKE_S4_MODEL,
+      workspace: "inherit",
+      cwd: inheritWorkDir,
+      prompt: "S4 SDK-to-CLI invoke",
+    });
+    assert.equal(sdkToCli.turn.status, "completed");
+    const sdkLogsCli = await runCliSubprocess(
       clis.star.binPath,
-      ["wait", "--all", turn1Id, "--json"],
+      ["logs", sdkToCli.session.sessionId, "--tail", "20", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(sdkLogsCli.exitCode, 0, sdkLogsCli.stderr);
+    const sdkCloseCli = await runCliSubprocess(
+      clis.star.binPath,
+      ["close", sdkToCli.session.sessionId, "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(sdkCloseCli.exitCode, 0, sdkCloseCli.stderr);
+
+    // 5. Safe restart: corrupt config refuses shutdown while old healthy PID survives -> repair -> restart -> resume native context on open session!
+    const configPath = path.join(nodeCtx.stateDir, "config.json");
+    await writeFile(configPath, "{broken-config", "utf8");
+
+    const corruptRestartCli = await runCliSubprocess(
+      clis.star.binPath,
+      ["daemon", "restart", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(corruptRestartCli.exitCode, 1);
+    assert.equal(
+      isPidAlive(daemonPid),
+      true,
+      "Healthy daemon must stay alive when restart rejects corrupt config",
+    );
+    await assert.rejects(
+      () => sdk.restartDaemon(),
+      (err) => sdkModule.isStarClientError(err),
+    );
+    assert.equal(isPidAlive(daemonPid), true);
+
+    const repairSetup = await runCliSubprocess(
+      clis.star.binPath,
+      ["setup", "--hub-url", hubA.baseUrl, "--token-stdin", "--json"],
       {
         cwd: nodeCtx.repoDir,
         env: nodeCtx.starEnv,
+        stdin: `${hubA.ingestToken}\n`,
         redactSecrets: secrets,
       },
     );
-    assert.equal(wait1Res.exitCode, 0, wait1Res.stderr);
-    const wait1 = parseWaitOutput(wait1Res.stdout, "star wait turn 1");
-    assert.equal(wait1.satisfied, true);
-    assert.equal(wait1.turns[0]?.status, "completed");
+    assert.equal(repairSetup.exitCode, 0, repairSetup.stderr);
+
+    const restartCli = await runCliSubprocess(
+      clis.star.binPath,
+      ["daemon", "restart", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(restartCli.exitCode, 0, restartCli.stderr);
+    const restartedData = parseCliDataEnvelope(
+      restartCli.stdout,
+      "star daemon restart",
+      (raw) => {
+        const obj = asObjectRecord(raw, "star daemon restart");
+        return {
+          running: obj.running,
+          pid: typeof obj.pid === "number" ? obj.pid : undefined,
+        };
+      },
+    );
+    assert.equal(restartedData.running, true);
+    assert.ok(
+      restartedData.pid !== undefined && restartedData.pid !== daemonPid,
+    );
+    assert.equal(await waitForPidExit(daemonPid, 5_000), true);
+    daemonPid = restartedData.pid;
 
     const turn2Prompt = "S4 ACP turn 2 [CONTROLLED_GAP]";
     const send2Res = await runCliSubprocess(
       clis.star.binPath,
       ["send", sessionId, "-p", turn2Prompt, "--detach", "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        redactSecrets: secrets,
-      },
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(send2Res.exitCode, 0, send2Res.stderr);
     const send2 = parseSendOutput(send2Res.stdout, "star send turn 2");
-    assert.equal(send2.sessionId, sessionId);
     const turn2Id = send2.turnId;
-    assert.notEqual(turn2Id, turn1Id);
 
-    const wait2Res = await runCliSubprocess(
-      clis.star.binPath,
-      ["wait", "--all", turn2Id, "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        redactSecrets: secrets,
-      },
-    );
-    assert.equal(wait2Res.exitCode, 0, wait2Res.stderr);
-    const wait2 = parseWaitOutput(wait2Res.stdout, "star wait turn 2");
-    assert.equal(wait2.satisfied, true);
-    assert.equal(wait2.turns[0]?.status, "completed");
-    assert.equal(wait2.turns[0]?.hasTranscriptGap, true);
+    const sdkWait2 = await sdk.waitForTurns({ ids: [turn2Id], mode: "all" });
+    assert.equal(sdkWait2.satisfied, true);
+    assert.equal(sdkWait2.turns[0]?.status, "completed");
+    assert.equal(sdkWait2.turns[0]?.hasTranscriptGap, true);
 
     const statusRes = await runCliSubprocess(
       clis.star.binPath,
       ["status", sessionId, "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        redactSecrets: secrets,
-      },
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(statusRes.exitCode, 0, statusRes.stderr);
     const sessionStatus = parseSessionStatusOutput(
       statusRes.stdout,
-      "star status",
+      "star status after restart",
     );
     assert.ok(sessionStatus.toolCallsCount >= 2);
     assert.ok(sessionStatus.transcriptGapsCount >= 1);
-    const observedNativeId =
-      sessionStatus.session.observedTarget?.nativeSessionId;
-    assert.ok(
-      observedNativeId !== undefined &&
-        observedNativeId.startsWith("native-s4-"),
-      `Expected nativeSessionId starting with native-s4-, got ${String(observedNativeId)}`,
+    assert.equal(
+      sessionStatus.session.observedTarget?.nativeSessionId,
+      observedNativeId,
     );
     assert.equal(
       sessionStatus.latestTurn?.observedTarget?.nativeSessionId,
       observedNativeId,
     );
 
+    // Confirm fake ACP session/resume preserved prior turn memory under the new daemon process.
+    const txAfterRestart = await sdk.getSessionTranscript({
+      sessionId,
+      limit: 200,
+    });
+    const turn2AssistantIdx = txAfterRestart.items.find(
+      (i) => i.turnId === turn2Id && i.kind === "assistant_message",
+    );
+    assert.ok(turn2AssistantIdx !== undefined);
+    const turn2AssistantDetail = await sdk.getTranscriptEntry({
+      entryId: turn2AssistantIdx.entryId,
+      sessionId,
+    });
+    assert.ok(
+      turn2AssistantDetail.contentText?.includes(`[resumed:1:${turn1Prompt}]`),
+      `Expected resumed native history in Turn 2 response, got: ${String(turn2AssistantDetail.contentText)}`,
+    );
+
     const logsRes = await runCliSubprocess(
       clis.star.binPath,
-      ["logs", sessionId, "--tail", "30", "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        redactSecrets: secrets,
-      },
+      ["logs", sessionId, "--tail", "40", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(logsRes.exitCode, 0, logsRes.stderr);
     const milestones = parseMilestoneLogEvents(logsRes.stdout, "star logs");
@@ -330,30 +751,349 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     const closeRes = await runCliSubprocess(
       clis.star.binPath,
       ["close", sessionId, "--keep-worktree", "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        redactSecrets: secrets,
-      },
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(closeRes.exitCode, 0, closeRes.stderr);
     const closedData = parseCloseOutput(closeRes.stdout, "star close");
     assert.equal(closedData.worktreeRetained, true);
 
-    // 4. Wait until Hub durably confirms all session facts & attachment bytes, then stop daemon & restart Hub container.
     await waitForSessionsArchiveConfirmed({
       starBinPath: clis.star.binPath,
       cwd: nodeCtx.repoDir,
       env: nodeCtx.starEnv,
-      sessionIds: [sessionId],
+      sessionIds: [sessionId, sdkToCli.session.sessionId],
       redactSecrets: secrets,
     });
+
+    // 6. Local-only canary isolation: stays exportable locally and never reaches Hub A or Hub B.
+    const canaryMarker = `CANARY-${randomBytes(6).toString("hex")}`;
+    const localCanary = await sdk.invokeAndWait({
+      harness: "mcode",
+      model: FAKE_S4_MODEL,
+      workspace: "inherit",
+      cwd: inheritWorkDir,
+      localOnly: true,
+      prompt: `local canary ${canaryMarker}`,
+    });
+    assert.equal(localCanary.turn.status, "completed");
+    const localCanaryStatus = await sdk.getSessionStatus({
+      sessionId: localCanary.session.sessionId,
+    });
+    assert.equal(localCanaryStatus.archiveSync?.archiveMode, "local_only");
+    assert.equal(localCanaryStatus.archiveSync?.state, "local_only");
+    await sdk.closeSession({ sessionId: localCanary.session.sessionId });
+
+    const localCanaryExportDir = path.join(
+      nodeCtx.rootDir,
+      "local-canary-export",
+    );
+    const localCanaryExport = await runCliSubprocess(
+      clis.star.binPath,
+      [
+        "export",
+        "--session",
+        localCanary.session.sessionId,
+        "--out",
+        localCanaryExportDir,
+        "--json",
+      ],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(localCanaryExport.exitCode, 0, localCanaryExport.stderr);
+    const canaryJsonl = await readFile(
+      path.join(localCanaryExportDir, "transcript.jsonl"),
+      "utf8",
+    );
+    assert.ok(canaryJsonl.includes(canaryMarker));
+
+    // 7. Hub switch (Hub A -> Hub B -> --no-hub) + paused Hub backlog recovery via --auth-only.
+    const switchHubB = await runCliSubprocess(
+      clis.star.binPath,
+      ["setup", "--hub-url", hubB.baseUrl, "--token-stdin", "--json"],
+      {
+        cwd: nodeCtx.repoDir,
+        env: nodeCtx.starEnv,
+        stdin: `${hubB.ingestToken}\n`,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(switchHubB.exitCode, 0, switchHubB.stderr);
+
+    const sesHubB = await sdk.invokeAndWait({
+      harness: "mcode",
+      model: FAKE_S4_MODEL,
+      workspace: "inherit",
+      cwd: inheritWorkDir,
+      prompt: "Hub B primary destination turn",
+    });
+    await sdk.closeSession({ sessionId: sesHubB.session.sessionId });
+    await waitForSessionsArchiveConfirmed({
+      starBinPath: clis.star.binPath,
+      cwd: nodeCtx.repoDir,
+      env: nodeCtx.starEnv,
+      sessionIds: [sesHubB.session.sessionId],
+      redactSecrets: secrets,
+    });
+
+    const noHubRes = await runCliSubprocess(
+      clis.star.binPath,
+      ["setup", "--no-hub", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(noHubRes.exitCode, 0, noHubRes.stderr);
+
+    // Restart while --no-hub so unreferenced Hub B credentials are pruned cleanly before simulating paused ephemeral backlog recovery.
+    const pruneRestart = await runCliSubprocess(
+      clis.star.binPath,
+      ["daemon", "restart", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(pruneRestart.exitCode, 0, pruneRestart.stderr);
+    const prunedPid = parseCliDataEnvelope(
+      pruneRestart.stdout,
+      "prune restart",
+      (raw) => {
+        const obj = asObjectRecord(raw, "prune restart");
+        return typeof obj.pid === "number" ? obj.pid : undefined;
+      },
+    );
+    assert.ok(prunedPid !== undefined);
+    daemonPid = prunedPid;
+
+    const pauseHubB = await hubB.stopGracefully(15);
+    assert.equal(pauseHubB.exitCode, 0);
+
+    const stopBeforeEphem = await runCliSubprocess(
+      clis.star.binPath,
+      ["daemon", "stop", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(stopBeforeEphem.exitCode, 0, stopBeforeEphem.stderr);
+    assert.equal(await waitForPidExit(daemonPid, 10_000), true);
+
+    const ephemHubBEnv = {
+      ...nodeCtx.starEnv,
+      STAR_NODE_NAME: nodeCtx.nodeId,
+      STAR_HUB_URL: hubB.baseUrl,
+      STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
+    };
+    const ephemClient = sdkModule.createStarClient({
+      cwd: nodeCtx.repoDir,
+      env: ephemHubBEnv,
+    });
+    const ephemRecoverySes = await ephemClient.invokeAndWait({
+      harness: "mcode",
+      model: FAKE_S4_MODEL,
+      workspace: "inherit",
+      cwd: inheritWorkDir,
+      prompt: "Hub B ephemeral recovery catch-up turn",
+    });
+    await ephemClient.closeSession({
+      sessionId: ephemRecoverySes.session.sessionId,
+    });
+
+    const stopAfterEphem = await runCliSubprocess(
+      clis.star.binPath,
+      ["daemon", "stop", "--json"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(stopAfterEphem.exitCode, 0, stopAfterEphem.stderr);
+
+    const missingTokStart = await sdk.startDaemon();
+    assert.equal(missingTokStart.running, true);
+    daemonPid = missingTokStart.pid;
+
+    const pausedDoc = parseDoctorOutput(
+      (
+        await runCliSubprocess(clis.star.binPath, ["doctor", "--json"], {
+          cwd: nodeCtx.repoDir,
+          env: nodeCtx.starEnv,
+          redactSecrets: secrets,
+        })
+      ).stdout,
+    );
+    assert.ok(
+      pausedDoc.diagnostics?.outbox.hubs?.some(
+        (h) => h.hubUrl === hubB!.baseUrl && h.authState === "missing_token",
+      ),
+      `Expected missing_token state for Hub B outbox backlog: ${JSON.stringify(pausedDoc.diagnostics?.outbox)}`,
+    );
+
+    await hubB.restart();
+    const authOnlyRes = await runCliSubprocess(
+      clis.star.binPath,
+      [
+        "setup",
+        "--hub-url",
+        hubB.baseUrl,
+        "--token-stdin",
+        "--auth-only",
+        "--json",
+      ],
+      {
+        cwd: nodeCtx.repoDir,
+        env: nodeCtx.starEnv,
+        stdin: `${hubB.ingestToken}\n`,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(authOnlyRes.exitCode, 0, authOnlyRes.stderr);
+    const authOnlyData = parseCliDataEnvelope(
+      authOnlyRes.stdout,
+      "star setup --auth-only",
+      (raw) => {
+        const obj = asObjectRecord(raw, "star setup --auth-only");
+        return {
+          appliedToDaemon: obj.appliedToDaemon,
+          archiveMode: obj.archiveMode,
+          archiveHubUrl: obj.archiveHubUrl,
+        };
+      },
+    );
+    assert.equal(authOnlyData.appliedToDaemon, true);
+    assert.equal(authOnlyData.archiveMode, "local_only");
+    assert.equal(authOnlyData.archiveHubUrl, undefined);
+
+    await waitForSessionsArchiveConfirmed({
+      starBinPath: clis.star.binPath,
+      cwd: nodeCtx.repoDir,
+      env: nodeCtx.starEnv,
+      sessionIds: [ephemRecoverySes.session.sessionId],
+      redactSecrets: secrets,
+    });
+
+    const hubASessionsCheck = await runStarHub(
+      hubA,
+      ["sessions", "--node", nodeCtx.nodeId],
+      "hubA sessions isolation",
+      (raw) => hubSessionsResponseSchema.parse(raw),
+    );
+    const hubBSessionsCheck = await runStarHub(
+      hubB,
+      ["sessions", "--node", nodeCtx.nodeId],
+      "hubB sessions verification",
+      (raw) => hubSessionsResponseSchema.parse(raw),
+    );
+    const hubASids = new Set(hubASessionsCheck.items.map((s) => s.sessionId));
+    const hubBSids = new Set(hubBSessionsCheck.items.map((s) => s.sessionId));
+    assert.equal(hubASids.has(sessionId), true);
+    assert.equal(hubASids.has(sesHubB.session.sessionId), false);
+    assert.equal(hubASids.has(localCanary.session.sessionId), false);
+    assert.equal(hubBSids.has(sesHubB.session.sessionId), true);
+    assert.equal(hubBSids.has(ephemRecoverySes.session.sessionId), true);
+    assert.equal(hubBSids.has(localCanary.session.sessionId), false);
+
+    // 8. Artifact-level STAR_MANAGED=1 checks on installed CLI, star-hub CLI, and SDK with zero side effects.
+    const untouchedManagedState = path.join(
+      nodeCtx.rootDir,
+      "never-managed-state",
+    );
+    const untouchedManagedSock = path.join(nodeCtx.rootDir, "nm.sock");
+    const untouchedManagedOut = path.join(
+      nodeCtx.rootDir,
+      "never-managed-export",
+    );
+    const managedStarEnv = {
+      ...nodeCtx.starEnv,
+      STAR_MANAGED: "1",
+      STAR_STATE_DIR: untouchedManagedState,
+      STAR_SOCKET_PATH: untouchedManagedSock,
+    };
+    for (const args of [
+      ["--help"],
+      ["daemon", "status"],
+      ["models"],
+      ["doctor"],
+      ["export", "--session", sessionId, "--out", untouchedManagedOut],
+    ]) {
+      const mRes = await runCliSubprocess(clis.star.binPath, args, {
+        cwd: nodeCtx.repoDir,
+        env: managedStarEnv,
+        redactSecrets: secrets,
+      });
+      assert.equal(mRes.exitCode, 1);
+      assert.equal(mRes.stdout, "");
+      assert.match(mRes.stderr, /MANAGED_RECURSION_FORBIDDEN/u);
+    }
+    assert.throws(
+      () =>
+        sdkModule.createStarClient({
+          cwd: nodeCtx!.repoDir,
+          env: managedStarEnv,
+          stateDir: untouchedManagedState,
+          socketPath: untouchedManagedSock,
+        }),
+      (err) =>
+        sdkModule.isStarClientError(err) &&
+        err.code === "MANAGED_RECURSION_FORBIDDEN",
+    );
+    const managedHubEnv = { ...nodeCtx.starHubEnv, STAR_MANAGED: "1" };
+    for (const args of [
+      ["--help"],
+      ["nodes", "--hub-url", hubA.baseUrl, "--token", hubA.readToken],
+      [
+        "export",
+        "--out",
+        untouchedManagedOut,
+        "--hub-url",
+        hubA.baseUrl,
+        "--token",
+        hubA.readToken,
+      ],
+    ]) {
+      const mhRes = await runCliSubprocess(clis.starHub.binPath, args, {
+        cwd: clis.starHub.installDir,
+        env: managedHubEnv,
+        redactSecrets: secrets,
+      });
+      assert.equal(mhRes.exitCode, 1);
+      assert.equal(mhRes.stdout, "");
+      assert.match(mhRes.stderr, /MANAGED_RECURSION_FORBIDDEN/u);
+    }
+    assert.equal(existsSync(untouchedManagedState), false);
+    assert.equal(existsSync(untouchedManagedOut), false);
+
+    // 9. Local vs Hub export parity, safe `star daemon stop`, Hub restart, full read queries, and offline moved check.
+    const localSessionExportDir = path.join(
+      nodeCtx.rootDir,
+      "local-session-export",
+    );
+    const localExportRes = await runCliSubprocess(
+      clis.star.binPath,
+      [
+        "export",
+        "--session",
+        sessionId,
+        "--out",
+        localSessionExportDir,
+        "--json",
+      ],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(localExportRes.exitCode, 0, localExportRes.stderr);
+    const localExportMeta = parseCliDataEnvelope(
+      localExportRes.stdout,
+      "local star export",
+      (raw) => {
+        const obj = asObjectRecord(raw, "local star export");
+        assert.ok(Array.isArray(obj.attachmentPaths));
+        return {
+          recordsCount: obj.recordsCount,
+          gapsCount: obj.gapsCount,
+          inlineAttachmentsDownloaded: obj.inlineAttachmentsDownloaded,
+          attachmentPaths: obj.attachmentPaths.filter(
+            (p): p is string => typeof p === "string",
+          ),
+        };
+      },
+    );
+    assert.equal(localExportMeta.inlineAttachmentsDownloaded, 1);
 
     const preCleanupCheck = await stopStarDaemonCleanly({
       starBinPath: clis.star.binPath,
       cwd: nodeCtx.repoDir,
       env: nodeCtx.starEnv,
-      knownPid: daemonPid,
+      ...(daemonPid !== undefined ? { knownPid: daemonPid } : {}),
       expectedRetainedWorktrees: [
         {
           worktreePath,
@@ -376,9 +1116,9 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     assert.equal(preCleanupCheck.keptWorktreesVerifiedOnDisk, true);
     assert.equal(preCleanupCheck.evictedPidsDead, true);
     assert.equal(preCleanupCheck.managedProcessesAfterGc, 0);
-    assert.equal(isPidAlive(daemonPid), false, "Node daemon must be exited");
+    assert.ok(daemonPid !== undefined && !isPidAlive(daemonPid));
 
-    const stopResult = await hub.stopGracefully(15);
+    const stopResult = await hubA.stopGracefully(15);
     assert.equal(stopResult.status, "exited");
     assert.equal(
       stopResult.exitCode,
@@ -386,34 +1126,10 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
       `Expected clean SIGTERM exit 0 from Hub container, got ${String(stopResult.exitCode)}`,
     );
     assert.equal(stopResult.oomKilled, false);
-
-    await hub.restart();
-
-    // 5. Query all four categories strictly via standalone star-hub CLI after node disconnect & Hub restart.
-    const hubAuthArgs = ["--hub-url", hub.baseUrl, "--token", hub.readToken];
-    const runStarHub = async <T>(
-      args: readonly string[],
-      label: string,
-      parser: (raw: unknown) => T,
-    ): Promise<T> => {
-      const result = await runCliSubprocess(
-        clis!.starHub.binPath,
-        [...args, ...hubAuthArgs, "--json"],
-        {
-          cwd: clis!.starHub.installDir,
-          env: nodeCtx!.starHubEnv,
-          redactSecrets: secrets,
-        },
-      );
-      assert.equal(
-        result.exitCode,
-        0,
-        `star-hub ${label} failed: ${result.stderr || result.stdout}`,
-      );
-      return parseCliDataEnvelope(result.stdout, `star-hub ${label}`, parser);
-    };
+    await hubA.restart();
 
     const nodesResp = await runStarHub(
+      hubA,
       ["nodes", "--node", nodeCtx.nodeId],
       "nodes",
       (raw) => hubNodesResponseSchema.parse(raw),
@@ -424,14 +1140,24 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     assert.ok(nodesResp.items[0].transcriptGapsCount >= 1);
 
     const nodeDetailResp = await runStarHub(
+      hubA,
       ["node", nodeCtx.nodeId],
       "node detail",
       (raw) => hubNodeDetailResponseSchema.parse(raw),
     );
     assert.equal(nodeDetailResp.nodeId, nodeCtx.nodeId);
-    assert.ok(nodeDetailResp.sessionsCount >= 1);
+    assert.ok(nodeDetailResp.sessionsCount >= 2);
+    assert.ok(
+      nodeDetailResp.harnesses.some(
+        (h) =>
+          h.harness === "mcode" &&
+          h.status === "ready" &&
+          h.version === FAKE_S4_HARNESS_VERSION,
+      ),
+    );
 
     const modelsResp = await runStarHub(
+      hubA,
       ["models", "--node", nodeCtx.nodeId, "--harness", "mcode"],
       "models",
       (raw) => hubModelsResponseSchema.parse(raw),
@@ -446,6 +1172,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     );
 
     const sessionsResp = await runStarHub(
+      hubA,
       ["sessions", "--node", nodeCtx.nodeId],
       "sessions",
       (raw) => hubSessionsResponseSchema.parse(raw),
@@ -453,6 +1180,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     assert.ok(sessionsResp.items.some((item) => item.sessionId === sessionId));
 
     const sessionDetail = await runStarHub(
+      hubA,
       ["session", sessionId, "--limit", "500"],
       "session detail",
       (raw) => hubSessionDetailResponseSchema.parse(raw),
@@ -463,12 +1191,14 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     assert.ok(sessionDetail.usageLedger.length >= 2);
 
     const turn1Detail = await runStarHub(
+      hubA,
       ["turn", turn1Id],
       "turn 1 detail",
       (raw) => hubTurnDetailResponseSchema.parse(raw),
     );
     assert.equal(turn1Detail.turn.turnId, turn1Id);
     const turn2Detail = await runStarHub(
+      hubA,
       ["turn", turn2Id],
       "turn 2 detail",
       (raw) => hubTurnDetailResponseSchema.parse(raw),
@@ -485,12 +1215,12 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     const attachmentIndex = sessionDetail.transcriptEntries.find(
       (entry) => entry.kind === "attachment",
     );
-    assert.ok(assistantIndex !== undefined, "Missing assistant_message entry");
-    assert.ok(gapIndex !== undefined, "Missing controlled gap entry");
-    assert.ok(attachmentIndex !== undefined, "Missing inline attachment entry");
-    assert.ok(attachmentIndex.attachment !== undefined);
+    assert.ok(assistantIndex !== undefined);
+    assert.ok(gapIndex !== undefined);
+    assert.ok(attachmentIndex?.attachment !== undefined);
 
     const assistantEntry = await runStarHub(
+      hubA,
       ["entry", assistantIndex.entryId],
       "assistant entry",
       (raw) => transcriptRecordSchema.parse(raw),
@@ -498,6 +1228,7 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     assert.ok(assistantEntry.contentText?.includes("S4 ACP response"));
 
     const gapEntry = await runStarHub(
+      hubA,
       ["entry", gapIndex.entryId],
       "gap entry",
       (raw) => transcriptRecordSchema.parse(raw),
@@ -512,7 +1243,10 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
         attachmentIndex.attachment.attachmentId,
         "--out",
         downloadedAttPath,
-        ...hubAuthArgs,
+        "--hub-url",
+        hubA.baseUrl,
+        "--token",
+        hubA.readToken,
         "--json",
       ],
       {
@@ -534,18 +1268,18 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
     assert.equal(Buffer.compare(dlBytes, FAKE_S4_ATTACHMENT_BYTES), 0);
 
     const diagnosticsResp = await runStarHub(
+      hubA,
       ["diagnostics"],
       "diagnostics",
       (raw) => hubDiagnosticsSchema.parse(raw),
     );
-    assert.ok(diagnosticsResp.storage.sessionsCount >= 1);
-    assert.ok(diagnosticsResp.storage.turnsCount >= 2);
+    assert.ok(diagnosticsResp.storage.sessionsCount >= 2);
+    assert.ok(diagnosticsResp.storage.turnsCount >= 3);
     assert.ok(diagnosticsResp.storage.transcriptGapsCount >= 1);
     assert.ok(
       diagnosticsResp.nodes.some((item) => item.nodeId === nodeCtx!.nodeId),
     );
 
-    // 6. Export bundle via standalone star-hub, move to a new path, and verify offline integrity.
     const exportDir = path.join(nodeCtx.rootDir, "export-initial");
     const movedExportDir = path.join(nodeCtx.rootDir, "export-relocated");
     const exportRes = await runCliSubprocess(
@@ -558,7 +1292,10 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
         nodeCtx.nodeId,
         "--session",
         sessionId,
-        ...hubAuthArgs,
+        "--hub-url",
+        hubA.baseUrl,
+        "--token",
+        hubA.readToken,
         "--json",
       ],
       {
@@ -572,8 +1309,8 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
       exportRes.stdout,
       "star-hub export",
     );
-    assert.ok(exportSummary.recordsCount > 0);
-    assert.ok(exportSummary.gapsCount >= 1);
+    assert.equal(exportSummary.recordsCount, localExportMeta.recordsCount);
+    assert.equal(exportSummary.gapsCount, localExportMeta.gapsCount);
     assert.equal(exportSummary.inlineAttachmentsDownloaded, 1);
 
     const verifiedExport = await moveAndVerifyOfflineExport({
@@ -593,10 +1330,18 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
           record.contentText?.includes("S4 ACP response"),
       ),
     );
+
+    const localExportAttBytes = await readFile(
+      path.join(localSessionExportDir, localExportMeta.attachmentPaths[0]!),
+    );
+    assert.equal(
+      Buffer.compare(localExportAttBytes, FAKE_S4_ATTACHMENT_BYTES),
+      0,
+    );
   } catch (error) {
-    if (hub !== undefined && !failureCaptured) {
+    if (hubA !== undefined && !failureCaptured) {
       failureCaptured = true;
-      const diagnostics = await hub
+      const diagnostics = await hubA
         .captureDiagnostics(
           error instanceof Error ? error.message : String(error),
         )
@@ -620,7 +1365,8 @@ void test("S4 unauthenticated release gate: Docker Hub + dual standalone packed 
         () => undefined,
       );
     }
-    await hub?.cleanup().catch(() => undefined);
+    await hubB?.cleanup().catch(() => undefined);
+    await hubA?.cleanup().catch(() => undefined);
     await clis?.cleanup().catch(() => undefined);
   }
 });

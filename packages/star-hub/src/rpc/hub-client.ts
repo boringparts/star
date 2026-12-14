@@ -79,7 +79,8 @@ export function resolveHubConnection(options: {
       failure: {
         kind: "failure",
         code: "INVALID_HUB_URL",
-        message: `Invalid Hub URL '${rawUrl}'. Provide a valid http:// or https:// URL via --hub-url or STAR_HUB_URL.`,
+        message:
+          "Invalid Hub URL. Provide a valid http:// or https:// URL via --hub-url or STAR_HUB_URL.",
       },
     };
   }
@@ -93,7 +94,20 @@ export function resolveHubConnection(options: {
       failure: {
         kind: "failure",
         code: "INVALID_HUB_URL",
-        message: `Invalid Hub URL '${rawUrl}'. Only http:// and https:// URLs with a host are supported.`,
+        message:
+          "Invalid Hub URL. Only http:// and https:// URLs with a host are supported.",
+      },
+    };
+  }
+
+  if (parsedUrl.username.length > 0 || parsedUrl.password.length > 0) {
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        code: "INVALID_HUB_URL",
+        message:
+          "Invalid Hub URL. Hub URL must not include embedded credentials.",
       },
     };
   }
@@ -109,7 +123,8 @@ export function resolveHubConnection(options: {
       failure: {
         kind: "failure",
         code: "INVALID_HUB_URL",
-        message: `Invalid Hub URL '${rawUrl}'. Hub base URL must not include a query string (?...) or fragment (#...).`,
+        message:
+          "Invalid Hub URL. Hub base URL must not include a query string (?...) or fragment (#...).",
       },
     };
   }
@@ -130,6 +145,62 @@ export function resolveHubConnection(options: {
     baseUrl: normalizedUrl,
     headers,
     client: hc<HubApi>(normalizedUrl),
+  };
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/**
+ * Strips any active Hub read token (and its non-empty line substrings) from a
+ * diagnostic message so low-level HTTP/header/server errors never echo credentials.
+ */
+export function redactHubToken(
+  text: string,
+  token: string | undefined,
+): string {
+  if (text.length === 0 || token === undefined || token.length === 0) {
+    return text;
+  }
+  const candidates = new Set<string>();
+  const addCandidate = (value: string): void => {
+    if (value.length > 0) {
+      candidates.add(value);
+    }
+  };
+  addCandidate(token);
+  addCandidate(token.trim());
+  addCandidate(token.replace(/\r\n/gu, "\n"));
+  for (const line of token.split(/\r\n|\r|\n/u)) {
+    addCandidate(line);
+    addCandidate(line.trim());
+  }
+  const ordered = [...candidates].toSorted((a, b) => b.length - a.length);
+  if (ordered.length === 0) {
+    return text;
+  }
+  const pattern = new RegExp(ordered.map(escapeRegExp).join("|"), "gu");
+  return text.replace(pattern, "[REDACTED]");
+}
+
+/** Redacts the active bearer token from a structured `HubConnectionFailure`, if present. */
+export function redactHubFailure(
+  failure: HubConnectionFailure,
+  headers: Readonly<Record<string, string>>,
+): HubConnectionFailure {
+  const auth = headers.authorization;
+  if (auth === undefined || !auth.startsWith("Bearer ")) {
+    return failure;
+  }
+  const token = auth.slice("Bearer ".length);
+  const redactedMessage = redactHubToken(failure.message, token);
+  if (redactedMessage === failure.message) {
+    return failure;
+  }
+  return {
+    ...failure,
+    message: redactedMessage,
   };
 }
 

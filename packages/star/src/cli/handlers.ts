@@ -1054,10 +1054,53 @@ export async function readTokenFromStdin(
     }
   };
 
-  while (true) {
-    const step = await nextOrAbort();
-    if (step.aborted) {
-      stopStdinStream(stdin, iterator);
+  try {
+    while (true) {
+      const step = await nextOrAbort();
+      if (step.aborted) {
+        stopStdinStream(stdin, iterator);
+        return {
+          ok: false,
+          category: "aborted",
+          code: "OPERATION_ABORTED",
+          message: "Reading ingest token from stdin was aborted.",
+        };
+      }
+      if (step.result.done) {
+        break;
+      }
+      const chunk = step.result.value;
+      if (typeof chunk === "string") {
+        totalBytes += Buffer.byteLength(chunk, "utf8");
+        if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+          stopStdinStream(stdin, iterator);
+          return {
+            ok: false,
+            category: "invalid_argument",
+            code: "INVALID_INGEST_TOKEN",
+            message: "Ingest token read from stdin exceeds maximum length.",
+          };
+        }
+        raw += chunk;
+      } else {
+        totalBytes += chunk.byteLength;
+        if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+          stopStdinStream(stdin, iterator);
+          return {
+            ok: false,
+            category: "invalid_argument",
+            code: "INVALID_INGEST_TOKEN",
+            message: "Ingest token read from stdin exceeds maximum length.",
+          };
+        }
+        raw += decoder.decode(chunk, { stream: true });
+      }
+    }
+    raw += decoder.decode();
+    return parseIngestTokenFromStdin(raw);
+  } catch {
+    stopStdinStream(stdin, iterator);
+    if (signal?.aborted) {
       return {
         ok: false,
         category: "aborted",
@@ -1065,38 +1108,13 @@ export async function readTokenFromStdin(
         message: "Reading ingest token from stdin was aborted.",
       };
     }
-    if (step.result.done) {
-      break;
-    }
-    const chunk = step.result.value;
-    if (typeof chunk === "string") {
-      totalBytes += Buffer.byteLength(chunk, "utf8");
-      if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
-        stopStdinStream(stdin, iterator);
-        return {
-          ok: false,
-          category: "invalid_argument",
-          code: "INVALID_INGEST_TOKEN",
-          message: "Ingest token read from stdin exceeds maximum length.",
-        };
-      }
-      raw += chunk;
-    } else {
-      totalBytes += chunk.byteLength;
-      if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
-        stopStdinStream(stdin, iterator);
-        return {
-          ok: false,
-          category: "invalid_argument",
-          code: "INVALID_INGEST_TOKEN",
-          message: "Ingest token read from stdin exceeds maximum length.",
-        };
-      }
-      raw += decoder.decode(chunk, { stream: true });
-    }
+    return {
+      ok: false,
+      category: "invalid_argument",
+      code: "INVALID_INGEST_TOKEN",
+      message: "Failed reading ingest token from stdin.",
+    };
   }
-  raw += decoder.decode();
-  return parseIngestTokenFromStdin(raw);
 }
 
 export type SetupCommandResult =

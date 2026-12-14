@@ -35,6 +35,7 @@ import {
   isAbortError,
   mapHubRequestException,
   readHubHttpFailure,
+  redactHubFailure,
   resolveHubConnection,
   type HubCliDependencies,
   type HubClient,
@@ -90,14 +91,20 @@ async function withHubRequest<T>(
   }
 
   try {
-    return await run({
+    const result = await run({
       client: conn.client,
       baseUrl: conn.baseUrl,
       headers: conn.headers,
       signal: deps.signal,
     });
+    return result.kind === "failure"
+      ? redactHubFailure(result, conn.headers)
+      : result;
   } catch (error) {
-    return mapHubRequestException(error, conn.baseUrl, deps.signal);
+    return redactHubFailure(
+      mapHubRequestException(error, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
   }
 }
 
@@ -603,7 +610,10 @@ export async function executeAttachmentCommand(
       },
     };
   } catch (error) {
-    return mapAttachmentDeliveryFailure(error, conn.baseUrl, deps.signal);
+    return redactHubFailure(
+      mapAttachmentDeliveryFailure(error, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
   }
 }
 
@@ -699,15 +709,21 @@ export async function executeExportCommand(
       requestInit(conn.headers, deps.signal),
     );
   } catch (error) {
-    return mapHubRequestException(error, conn.baseUrl, deps.signal);
+    return redactHubFailure(
+      mapHubRequestException(error, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
   }
 
   if (exportResponse.status !== 200) {
-    return readHubHttpFailure(exportResponse, conn.baseUrl, deps.signal);
+    return redactHubFailure(
+      await readHubHttpFailure(exportResponse, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
   }
   if (deps.signal?.aborted) {
     await exportResponse.body?.cancel().catch(() => {});
-    return createAbortedFailure(conn.baseUrl);
+    return redactHubFailure(createAbortedFailure(conn.baseUrl), conn.headers);
   }
   const mediaType = exportResponse.headers
     .get("content-type")
@@ -724,12 +740,15 @@ export async function executeExportCommand(
       mediaType !== undefined && mediaType.length > 0
         ? `unexpected Content-Type '${mediaType}'`
         : "missing Content-Type";
-    return {
-      kind: "failure",
-      code: "INVALID_RESPONSE",
-      statusCode: 200,
-      message: `Hub at '${conn.baseUrl}' returned ${contentTypeDetail} for NDJSON export.`,
-    };
+    return redactHubFailure(
+      {
+        kind: "failure",
+        code: "INVALID_RESPONSE",
+        statusCode: 200,
+        message: `Hub at '${conn.baseUrl}' returned ${contentTypeDetail} for NDJSON export.`,
+      },
+      conn.headers,
+    );
   }
   if (exportResponse.body === null) {
     return {
@@ -772,6 +791,9 @@ export async function executeExportCommand(
       },
     };
   } catch (error) {
-    return mapExportDeliveryFailure(error, conn.baseUrl, deps.signal);
+    return redactHubFailure(
+      mapExportDeliveryFailure(error, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
   }
 }

@@ -60,7 +60,7 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-const ACP_CONTROL_RPC_TIMEOUT_MS = 20_000;
+const ACP_CONTROL_RPC_TIMEOUT_MS = 45_000;
 const ACP_DISPATCH_ACK_TIMEOUT_MS = 15_000;
 const ACP_PROMPT_RPC_TIMEOUT_MS = 60 * 60 * 1000;
 const AGY_USAGE_TIMEOUT_MS = 20_000;

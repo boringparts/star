@@ -1398,7 +1398,7 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         fakeConfig: {
           harnessVersion: "0.8.8",
           authenticated: true,
-          quotaDelayMs: 1200,
+          quotaDelayMs: 3500,
           quotaWindows: [
             {
               scope: "pool",
@@ -1432,7 +1432,21 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         },
       },
       async (envCtx) => {
-        // 1. Create a local_only session cleanly & measure non-blocking latency against 1200ms quota probe.
+        // 1. Start daemon first so cold boot doesn't skew latency, then run slow quota refresh concurrently with `create`.
+        const daemonStart = await runSourceCliCommand({
+          args: ["daemon", "start", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(daemonStart.exitCode, 0, daemonStart.stderr);
+
+        const quotaStart = Date.now();
+        const quotaRefreshPromise = runSourceCliCommand({
+          args: ["quota", "--refresh", "--json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+
         const createStart = Date.now();
         const created = await runSourceCliCommand({
           args: [
@@ -1450,20 +1464,21 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         const createElapsedMs = Date.now() - createStart;
         assert.equal(created.exitCode, 0, created.stderr);
         assert.ok(
-          createElapsedMs < 1100,
+          createElapsedMs < 2500,
           `create unexpectedly waited on quota probe (${String(createElapsedMs)}ms)`,
         );
         const createdSid = parseStructuredData<{ readonly sessionId: string }>(
           created.stdout,
         ).data.sessionId;
 
-        // 2. Refresh quota explicitly for agy windows, trigger a 429 rate-limit snapshot on mcode, and inspect JSON/text outputs.
-        const quotaRefreshRes = await runSourceCliCommand({
-          args: ["quota", "--refresh", "--json"],
-          cwd: envCtx.repoDir,
-          env: envCtx.env,
-        });
+        // 2. Await the concurrent quota refresh, trigger a 429 rate-limit snapshot on mcode, and inspect JSON/text outputs.
+        const quotaRefreshRes = await quotaRefreshPromise;
+        const quotaElapsedMs = Date.now() - quotaStart;
         assert.equal(quotaRefreshRes.exitCode, 0, quotaRefreshRes.stderr);
+        assert.ok(
+          quotaElapsedMs >= 3000,
+          `expected slow quota refresh duration >= 3000ms, got ${String(quotaElapsedMs)}ms`,
+        );
 
         const rateLimitRes = await runSourceCliCommand({
           args: [
