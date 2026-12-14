@@ -19,6 +19,7 @@ import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
+  buildIsolatedPathWithoutHarnesses,
   sanitizeIsolatedBaseEnv,
   withPackageTempDir,
 } from "../support/codex-test-env.ts";
@@ -2353,6 +2354,499 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           );
           assert.equal(closed.ok, true);
         } finally {
+          await coordinator.shutdown();
+        }
+      });
+    },
+  );
+
+  void it(
+    "protects workspace during OpenCode delayed /prompt ACK, 503 ambiguity, and persistent SSE disconnect while settling explicit 400 as failed",
+    { timeout: 30_000 },
+    async () => {
+      await withPackageTempDir("oc-06-dispatch-uncertain-", async (tmpDir) => {
+        const binDir = path.join(tmpDir, "bin");
+        const repoDir = path.join(tmpDir, "repo");
+        const stateDir = path.join(tmpDir, "star-state");
+        const worktreesDir = path.join(tmpDir, "worktrees");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(repoDir, { recursive: true });
+        mkdirSync(stateDir, { recursive: true });
+        mkdirSync(worktreesDir, { recursive: true });
+
+        execFileSync("git", ["init", "-q"], { cwd: repoDir });
+        execFileSync("git", ["config", "user.email", "t@star.local"], {
+          cwd: repoDir,
+        });
+        execFileSync("git", ["config", "user.name", "Star Test"], {
+          cwd: repoDir,
+        });
+        writeFileSync(path.join(repoDir, "README.md"), "# oc 06\n", "utf8");
+        execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+        execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+        const promptLogPath = path.join(tmpDir, "oc-prompts.log");
+        const releasePromptGate = path.join(tmpDir, "release-prompt.gate");
+        const dropSseGate = path.join(tmpDir, "block-sse.gate");
+
+        writeMockOpenCodeBinary(
+          binDir,
+          `${mockOpenCodeServerPreamble}
+const promptLogPath = ${JSON.stringify(promptLogPath)};
+const releasePromptGate = ${JSON.stringify(releasePromptGate)};
+const dropSseGate = ${JSON.stringify(dropSseGate)};
+
+let sesSeq = 0;
+let sseConn = 0;
+const sessions = new Map();
+
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) {
+    res.statusCode = 401;
+    return res.end();
+  }
+  const u = new URL(req.url, "http://127.0.0.1");
+  if (u.pathname === "/api/info") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+  }
+  if (u.pathname === "/api/event") {
+    if (fs.existsSync(dropSseGate)) {
+      res.statusCode = 503;
+      return res.end("SSE temporarily unavailable");
+    }
+    sseConn += 1;
+    res.statusCode = 200;
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "e_conn_" + sseConn, type: "server.connected", data: { stream: "s" + sseConn } }) + "\\n\\n");
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [{ id: "b", state: { status: "active" } }] }));
+  }
+  if (u.pathname === "/api/provider") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [{ id: "star-one", activation: "enabled" }] }));
+  }
+  if (u.pathname === "/api/model") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({
+      data: [
+        { id: "same/id", modelID: "same/id", providerID: "star-one", name: "S1", type: "chat", enabled: true, status: "active", variants: [{ id: "high" }], cost: [] },
+      ],
+    }));
+  }
+  if (u.pathname === "/api/experimental/usage/limits") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: null }));
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    const body = await readJson(req);
+    const sid = "ses_oc06_" + (++sesSeq);
+    const dir = body.location?.directory || ${JSON.stringify(repoDir)};
+    sessions.set(sid, { id: sid, dir, model: body.model, outcome: null, messages: [] });
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: { id: sid, model: body.model, location: { directory: dir } } }));
+  }
+  const sesGetMatch = /^\\/api\\/session\\/([^/]+)$/.exec(u.pathname);
+  if (req.method === "GET" && sesGetMatch) {
+    const s = sessions.get(decodeURIComponent(sesGetMatch[1]));
+    if (!s) {
+      res.statusCode = 404;
+      return res.end(JSON.stringify({ error: "not found" }));
+    }
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: { id: s.id, model: s.model, outcome: s.outcome } }));
+  }
+  const msgGetMatch = /^\\/api\\/session\\/([^/]+)\\/message$/.exec(u.pathname);
+  if (req.method === "GET" && msgGetMatch) {
+    const s = sessions.get(decodeURIComponent(msgGetMatch[1]));
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: s ? s.messages : [] }));
+  }
+  const promptMatch = /^\\/api\\/session\\/([^/]+)\\/prompt$/.exec(u.pathname);
+  if (req.method === "POST" && promptMatch) {
+    const sid = decodeURIComponent(promptMatch[1]);
+    const s = sessions.get(sid);
+    const body = await readJson(req);
+    fs.appendFileSync(promptLogPath, body.text + "\\n", "utf8");
+
+    if (body.text === "explicit-400") {
+      res.statusCode = 400;
+      res.setHeader("content-type", "application/json");
+      return res.end(JSON.stringify({ error: "Invalid prompt payload" }));
+    }
+
+    if (body.text === "503-ambiguous") {
+      s.outcome = "running";
+      const ambigFile = s.dir + "/oc-503-progress.txt";
+      fs.appendFileSync(ambigFile, "tick-1\\n", "utf8");
+      res.statusCode = 503;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: "Upstream proxy 503" }));
+      let c = 1;
+      const iv = setInterval(() => {
+        c += 1;
+        fs.appendFileSync(ambigFile, "tick-" + c + "\\n", "utf8");
+        if (c >= 6) {
+          clearInterval(iv);
+          s.outcome = "succeeded";
+          emitSse({
+            id: "e_503_text",
+            type: "session.text.ended",
+            data: {
+              sessionID: sid,
+              assistantMessageID: "msg_503",
+              ordinal: 0,
+              text: "Recovered past 503 ambiguity",
+            },
+          });
+          emitSse({
+            id: "e_503_done",
+            type: "session.execution.succeeded",
+            data: { sessionID: sid },
+          });
+        }
+      }, 25);
+      return;
+    }
+
+    if (body.text === "delay-ack-and-write") {
+      const progressFile = s.dir + "/oc-progress.txt";
+      let count = 0;
+      s.outcome = "running";
+      const iv = setInterval(() => {
+        count += 1;
+        fs.appendFileSync(progressFile, "oc-" + count + "\\n", "utf8");
+        if (fs.existsSync(releasePromptGate)) {
+          clearInterval(iv);
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ data: { id: "inb_late_1", sessionID: sid } }));
+          s.outcome = "succeeded";
+          emitSse({
+            id: "e_txt_late",
+            type: "session.text.ended",
+            data: {
+              sessionID: sid,
+              assistantMessageID: "msg_late",
+              ordinal: 0,
+              text: "OpenCode late ACK completed",
+            },
+          });
+          emitSse({
+            id: "e_done_late",
+            type: "session.execution.succeeded",
+            data: { sessionID: sid },
+          });
+        }
+      }, 25);
+      return;
+    }
+
+    if (body.text === "sse-disconnect-write") {
+      s.outcome = "running";
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: { id: "inb_sse_1", sessionID: sid } }));
+      emitSse({ id: "e_sse_start", type: "session.execution.started", data: { sessionID: sid } });
+      emitSse({ id: "e_sse_deliv", type: "session.inbox.delivered", data: { sessionID: sid, inboxID: "inb_sse_1" } });
+
+      // Block subsequent /api/event reconnects and sever all open SSE streams while writing files!
+      fs.writeFileSync(dropSseGate, "blocked\\n", "utf8");
+      for (const clientRes of sseClients) {
+        clientRes.destroy(new Error("forced persistent sse drop"));
+      }
+      const sseFile = s.dir + "/oc-sse-progress.txt";
+      let k = 0;
+      const iv = setInterval(() => {
+        k += 1;
+        fs.appendFileSync(sseFile, "sse-" + k + "\\n", "utf8");
+        if (!fs.existsSync(dropSseGate)) {
+          clearInterval(iv);
+          s.messages.push({
+            id: "msg_sse_recon",
+            type: "assistant",
+            model: s.model,
+            content: [{ type: "text", text: "OpenCode SSE reconnected completion" }],
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 5, output: 3, reasoning: 0, cache: { read: 0, write: 0 } },
+          });
+          s.outcome = "succeeded";
+          emitSse({
+            id: "e_sse_recon_txt",
+            type: "session.text.ended",
+            data: {
+              sessionID: sid,
+              assistantMessageID: "msg_sse_recon",
+              ordinal: 0,
+              text: "OpenCode SSE reconnected completion",
+            },
+          });
+          emitSse({
+            id: "e_sse_recon_done",
+            type: "session.execution.succeeded",
+            data: { sessionID: sid },
+          });
+        }
+      }, 25);
+      return;
+    }
+  }
+  res.statusCode = 404;
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + server.address().port }) + "\\n");
+});
+process.stdin.resume();
+process.stdin.on("end", () => { server.closeAllConnections(); server.close(() => process.exit(0)); });
+`,
+        );
+
+        const daemonEnv = sanitizeIsolatedBaseEnv(process.env, {
+          PATH: buildIsolatedPathWithoutHarnesses(
+            `${binDir}:${process.env.PATH ?? ""}`,
+            new Set(["agy", "codex", "mcode"]),
+            tmpDir,
+          ),
+          HOME: tmpDir,
+          STAR_STATE_DIR: stateDir,
+          STAR_WORKTREES_DIR: worktreesDir,
+          STAR_DISPATCH_ACK_TIMEOUT_MS: "250",
+          STAR_SSE_DISCONNECT_GRACE_MS: "250",
+        });
+
+        const storage = new StarStorage({
+          dbPath: path.join(stateDir, "star.sqlite"),
+          stateDir,
+          nodeId: "node-oc-06",
+        });
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv,
+          dbInitMs: 1,
+        });
+
+        try {
+          // 1. Explicit pre-execution HTTP 400 -> settles normally as `failed`.
+          const rejInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "explicit-400",
+          });
+          assert.equal(rejInv.ok, true);
+          if (!rejInv.ok) return;
+          const waitRej = await coordinator.waitForTurns({
+            targets: [rejInv.body.turn.turnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitRej.ok, true);
+          if (!waitRej.ok) return;
+          assert.equal(waitRej.body.satisfied, true);
+          assert.equal(waitRej.body.turns[0]?.status, "failed");
+          assert.deepStrictEqual(waitRej.body.unknownTurnIds, []);
+
+          // 2. Delayed POST /prompt ACK in isolated worktree -> `unknown`, protects file/worktree, settles ONCE on late response + SSE.
+          const delayedInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "worktree",
+            cwd: repoDir,
+            prompt: "delay-ack-and-write",
+          });
+          assert.equal(delayedInv.ok, true);
+          if (!delayedInv.ok) return;
+          const delayedSessionId = delayedInv.body.session.sessionId;
+          const delayedTurnId = delayedInv.body.turn.turnId;
+          const wtPath = delayedInv.body.session.workspace.worktreePath!;
+
+          const waitUnk = await coordinator.waitForTurns({
+            targets: [delayedTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitUnk.ok, true);
+          if (!waitUnk.ok) return;
+          assert.equal(waitUnk.body.satisfied, false);
+          assert.deepStrictEqual(waitUnk.body.unknownTurnIds, [delayedTurnId]);
+          const own1 = storage.getTurnOwnership(delayedTurnId);
+          assert.ok(own1?.workerPid !== undefined && own1.workerPid > 0);
+          assert.equal(own1?.dispatchState, "uncertain");
+          assert.equal(own1?.unknownReason, "dispatch_ack_timeout");
+
+          const ocProg = path.join(wtPath, "oc-progress.txt");
+          while (!existsSync(ocProg)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const snap1 = readFileSync(ocProg, "utf8");
+          let snap2 = snap1;
+          const dl = Date.now() + 1000;
+          while (snap2 === snap1 && Date.now() < dl) {
+            await new Promise((r) => setTimeout(r, 25));
+            snap2 = readFileSync(ocProg, "utf8");
+          }
+          assert.notEqual(snap2, snap1);
+
+          const sendBlocked = await coordinator.sendTurn(delayedSessionId, {
+            prompt: "must-block",
+          });
+          assert.equal(sendBlocked.ok, false);
+          const closeBlocked = await coordinator.closeSession(delayedSessionId);
+          assert.equal(closeBlocked.ok, false);
+          const gcHold = await coordinator.runGc();
+          assert.equal(gcHold.removedWorktreePaths.includes(wtPath), false);
+
+          writeFileSync(releasePromptGate, "go\n", "utf8");
+          const settleDl = Date.now() + 3000;
+          while (Date.now() < settleDl) {
+            const d = await coordinator.getTurnStatusLive(delayedTurnId);
+            if (d?.turn.status === "completed") break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const waitSettled = await coordinator.waitForTurns({
+            targets: [delayedTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitSettled.ok, true);
+          if (!waitSettled.ok) return;
+          assert.equal(waitSettled.body.satisfied, true);
+          assert.equal(
+            waitSettled.body.turns[0]?.resultText,
+            "OpenCode late ACK completed",
+          );
+          assert.equal(waitSettled.body.turns[0]?.hasTranscriptGap, true);
+          assert.equal(
+            storage
+              .getMilestones(delayedSessionId, {})
+              .filter(
+                (m) =>
+                  m.turnId === delayedTurnId &&
+                  m.kind === "turn.status_changed" &&
+                  m.turnStatus === "completed",
+              ).length,
+            1,
+          );
+          assert.equal(
+            readFileSync(promptLogPath, "utf8")
+              .trim()
+              .split("\n")
+              .filter((p) => p === "delay-ack-and-write").length,
+            1,
+          );
+          await coordinator.closeSession(delayedSessionId, {
+            keepWorktree: true,
+          });
+
+          // 3. Persistent SSE disconnect -> `unknown` (`adapter_stream_disconnected`), protects files, settles ONCE on reconnect.
+          const sseInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "sse-disconnect-write",
+          });
+          assert.equal(sseInv.ok, true);
+          if (!sseInv.ok) return;
+          const sseTurnId = sseInv.body.turn.turnId;
+          const waitSseUnk = await coordinator.waitForTurns({
+            targets: [sseTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitSseUnk.ok, true);
+          if (!waitSseUnk.ok) return;
+          assert.equal(waitSseUnk.body.satisfied, false);
+          assert.deepStrictEqual(waitSseUnk.body.unknownTurnIds, [sseTurnId]);
+          assert.equal(
+            storage.getTurnOwnership(sseTurnId)?.unknownReason,
+            "adapter_stream_disconnected",
+          );
+
+          const sseFile = path.join(repoDir, "oc-sse-progress.txt");
+          while (!existsSync(sseFile)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const s1 = readFileSync(sseFile, "utf8");
+          let s2 = s1;
+          const dl2 = Date.now() + 1000;
+          while (s2 === s1 && Date.now() < dl2) {
+            await new Promise((r) => setTimeout(r, 25));
+            s2 = readFileSync(sseFile, "utf8");
+          }
+          assert.notEqual(s2, s1);
+
+          // Allow SSE reconnect and reconcile to succeed cleanly!
+          const { unlinkSync } = await import("node:fs");
+          unlinkSync(dropSseGate);
+          const reconDl = Date.now() + 4000;
+          while (Date.now() < reconDl) {
+            const d = await coordinator.getTurnStatusLive(sseTurnId);
+            if (d?.turn.status === "completed") break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const waitSseDone = await coordinator.waitForTurns({
+            targets: [sseTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitSseDone.ok, true);
+          if (!waitSseDone.ok) return;
+          assert.equal(waitSseDone.body.satisfied, true);
+          assert.equal(
+            waitSseDone.body.turns[0]?.resultText,
+            "OpenCode SSE reconnected completion",
+          );
+          assert.equal(waitSseDone.body.turns[0]?.hasTranscriptGap, true);
+
+          // 4. HTTP 503 ambiguous /prompt response while server still runs -> enters `unknown`, recovers via SSE!
+          const ambigInv = await coordinator.invoke({
+            harness: "opencode",
+            model: "star-one/same/id",
+            workspace: "inherit",
+            cwd: repoDir,
+            prompt: "503-ambiguous",
+          });
+          assert.equal(ambigInv.ok, true);
+          if (!ambigInv.ok) return;
+          const ambigTurnId = ambigInv.body.turn.turnId;
+          const waitAmbig = await coordinator.waitForTurns({
+            targets: [ambigTurnId],
+            mode: "all",
+            timeoutMs: 5000,
+          });
+          assert.equal(waitAmbig.ok, true);
+          if (!waitAmbig.ok) return;
+          assert.equal(waitAmbig.body.satisfied, false);
+          assert.deepStrictEqual(waitAmbig.body.unknownTurnIds, [ambigTurnId]);
+          const ambigDl = Date.now() + 3000;
+          while (Date.now() < ambigDl) {
+            const d = await coordinator.getTurnStatusLive(ambigTurnId);
+            if (d?.turn.status === "completed") break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const finalAmbig = await coordinator.getTurnStatusLive(ambigTurnId);
+          assert.equal(finalAmbig?.turn.status, "completed");
+          assert.equal(
+            finalAmbig?.turn.resultText,
+            "Recovered past 503 ambiguity",
+          );
+          assert.equal(
+            readFileSync(promptLogPath, "utf8")
+              .trim()
+              .split("\n")
+              .filter((p) => p === "503-ambiguous").length,
+            1,
+          );
+        } finally {
+          writeFileSync(releasePromptGate, "go\n", "utf8");
           await coordinator.shutdown();
         }
       });

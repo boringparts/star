@@ -12,9 +12,12 @@ import type {
   ToolCallStatus,
   TranscriptCompleteness,
   TurnError,
+  TurnUnknownReason,
 } from "@star/protocol";
 import { z } from "zod";
 
+import { parsePositiveIntEnv } from "../shared/env.ts";
+import { isProcessGroupAlive } from "../shared/process.ts";
 import {
   buildManagedHarnessEnv,
   resolveExecutableOnPath,
@@ -65,6 +68,8 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_CATALOG_SETTLE_TIMEOUT_MS = 20_000;
+const DEFAULT_DISPATCH_ACK_TIMEOUT_MS = 15_000;
+const DEFAULT_SSE_DISCONNECT_GRACE_MS = 2_000;
 const PROCESS_EXIT_GRACE_MS = 3000;
 const STDERR_TAIL_LIMIT = 8192;
 
@@ -105,6 +110,8 @@ export type OpenCodeAdapterOptions = {
   readonly daemonEnv: Readonly<Record<string, string | undefined>>;
   readonly commandName?: string | undefined;
   readonly catalogSettleTimeoutMs?: number | undefined;
+  readonly dispatchAckTimeoutMs?: number | undefined;
+  readonly sseDisconnectGraceMs?: number | undefined;
 };
 
 type CachedWorkspaceCatalog = {
@@ -143,8 +150,19 @@ type ActiveOpenCodeTurn = {
   interruptRequested: boolean;
   interruptCascadePromise: Promise<void> | undefined;
   interruptCascadePending: boolean;
+  dispatchUncertain: boolean;
+  unknownReason: TurnUnknownReason | undefined;
+  unknownDetail: string | undefined;
+  ackTimer: ReturnType<typeof setTimeout> | undefined;
+  sseDisconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  promptAbortController: AbortController | undefined;
   resultText: string | undefined;
   observedTarget: ObservedTarget;
+  readonly reportDispatched: () => void;
+  readonly markDispatchUncertain: (
+    reason: TurnUnknownReason,
+    detail: string,
+  ) => void;
   finish: (outcome: HarnessTurnOutcome) => void;
 };
 
@@ -160,19 +178,6 @@ function normalizeWorkspaceDir(cwd: string): string {
     return realpathSync(resolved);
   } catch {
     return resolved;
-  }
-}
-
-function isProcessGroupAlive(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (error) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error
-        ? (error as { readonly code?: unknown }).code
-        : undefined;
-    return code !== "ESRCH";
   }
 }
 
@@ -240,6 +245,7 @@ class OpenCodeServerLease {
   readonly isMemoryDb: boolean;
   readonly openSessionIds = new Set<string>();
   readonly activeTurnIds = new Set<string>();
+  readonly preDispatchInterruptTurnIds = new Set<string>();
   readonly activeTurnsByTurnId = new Map<string, ActiveOpenCodeTurn>();
   readonly ownedNativeSessionIds = new Set<string>();
   readonly childToRootSessionId = new Map<string, string>();
@@ -266,6 +272,7 @@ class OpenCodeServerLease {
   readonly #onSseDisconnected: () => void;
   readonly #onSseReconnected: () => Promise<void>;
   readonly #onExitCallback: () => void;
+  readonly #sseReconnectAttemptTimeoutMs: number;
 
   private constructor(options: {
     readonly workerId: string;
@@ -276,6 +283,7 @@ class OpenCodeServerLease {
     readonly child: ChildProcess;
     readonly pgid: number | undefined;
     readonly isMemoryDb: boolean;
+    readonly sseReconnectAttemptTimeoutMs: number;
     readonly onCatalogEvent: (dir: string | undefined) => void;
     readonly onEventPayload: (
       envelope: z.output<typeof rawSseEnvelopeSchema>,
@@ -292,6 +300,7 @@ class OpenCodeServerLease {
     this.child = options.child;
     this.pgid = options.pgid;
     this.isMemoryDb = options.isMemoryDb;
+    this.#sseReconnectAttemptTimeoutMs = options.sseReconnectAttemptTimeoutMs;
     this.#onCatalogEvent = options.onCatalogEvent;
     this.#onEventPayload = options.onEventPayload;
     this.#onSseDisconnected = options.onSseDisconnected;
@@ -332,6 +341,7 @@ class OpenCodeServerLease {
     readonly harnessVersion: string;
     readonly cwd: string;
     readonly daemonEnv: Readonly<Record<string, string | undefined>>;
+    readonly sseReconnectAttemptTimeoutMs: number;
     readonly onCatalogEvent: (dir: string | undefined) => void;
     readonly onEventPayload: (
       envelope: z.output<typeof rawSseEnvelopeSchema>,
@@ -455,6 +465,7 @@ class OpenCodeServerLease {
       child,
       pgid,
       isMemoryDb,
+      sseReconnectAttemptTimeoutMs: options.sseReconnectAttemptTimeoutMs,
       onCatalogEvent: options.onCatalogEvent,
       onEventPayload: options.onEventPayload,
       onSseDisconnected: options.onSseDisconnected,
@@ -560,14 +571,37 @@ class OpenCodeServerLease {
 
     void (async () => {
       while (this.#isAlive && !this.terminating) {
-        try {
-          const res = await fetch(`${this.baseUrl}/api/event`, {
-            headers: {
-              authorization: this.authHeader,
-              accept: "text/event-stream",
-            },
-            signal: this.#sseController.signal,
+        const attemptController = new AbortController();
+        const forwardAbort = () => attemptController.abort();
+        if (this.#sseController.signal.aborted) {
+          attemptController.abort();
+        } else {
+          this.#sseController.signal.addEventListener("abort", forwardAbort, {
+            once: true,
           });
+        }
+        try {
+          let attemptConnectTimer: ReturnType<typeof setTimeout> | undefined =
+            this.#sseConnectedOnce
+              ? setTimeout(() => {
+                  attemptController.abort();
+                }, this.#sseReconnectAttemptTimeoutMs)
+              : undefined;
+          let res: Response;
+          try {
+            res = await fetch(`${this.baseUrl}/api/event`, {
+              headers: {
+                authorization: this.authHeader,
+                accept: "text/event-stream",
+              },
+              signal: attemptController.signal,
+            });
+          } finally {
+            if (attemptConnectTimer !== undefined) {
+              clearTimeout(attemptConnectTimer);
+              attemptConnectTimer = undefined;
+            }
+          }
           if (!res.ok || res.body === null) {
             throw new OpenCodeHttpError(
               res.status,
@@ -595,7 +629,7 @@ class OpenCodeServerLease {
             this.#onSseDisconnected();
           }
         } catch (error) {
-          if (this.terminating || !this.#isAlive || isAbortError(error)) {
+          if (this.terminating || !this.#isAlive) {
             initialConnectedReject?.(
               error instanceof Error ? error : new Error(String(error)),
             );
@@ -603,6 +637,13 @@ class OpenCodeServerLease {
             break;
           }
           if (!this.#sseConnectedOnce) {
+            if (isAbortError(error)) {
+              initialConnectedReject?.(
+                error instanceof Error ? error : new Error(String(error)),
+              );
+              initialConnectedReject = undefined;
+              break;
+            }
             initialConnectedReject?.(
               error instanceof Error ? error : new Error(String(error)),
             );
@@ -610,6 +651,8 @@ class OpenCodeServerLease {
             break;
           }
           this.#onSseDisconnected();
+        } finally {
+          this.#sseController.signal.removeEventListener("abort", forwardAbort);
         }
 
         if (this.#isAlive && !this.terminating) {
@@ -679,16 +722,25 @@ class OpenCodeServerLease {
       readonly method?: "GET" | "POST" | "DELETE" | "PATCH" | "PUT";
       readonly query?: URLSearchParams;
       readonly body?: unknown;
-      readonly timeoutMs?: number;
+      readonly timeoutMs?: number | null;
+      readonly signal?: AbortSignal;
     },
   ): Promise<Response> {
     const queryStr = init?.query?.toString();
     const url = `${this.baseUrl}${apiPath}${queryStr !== undefined && queryStr.length > 0 ? `?${queryStr}` : ""}`;
     const controller = new AbortController();
-    const timer = setTimeout(
-      () => controller.abort(),
-      init?.timeoutMs ?? 15_000,
-    );
+    const onExternalAbort = () => controller.abort();
+    if (init?.signal !== undefined) {
+      if (init.signal.aborted) {
+        controller.abort();
+      } else {
+        init.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    const timer =
+      init?.timeoutMs === null
+        ? undefined
+        : setTimeout(() => controller.abort(), init?.timeoutMs ?? 15_000);
     try {
       const res = await fetch(url, {
         method: init?.method ?? "GET",
@@ -712,7 +764,10 @@ class OpenCodeServerLease {
       }
       return res;
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      init?.signal?.removeEventListener("abort", onExternalAbort);
     }
   }
 
@@ -734,11 +789,19 @@ class OpenCodeServerLease {
     body: unknown,
     schema: TSchema,
     query?: URLSearchParams,
+    options?: {
+      readonly timeoutMs?: number | null;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<z.output<TSchema>> {
     const res = await this.requestRaw(apiPath, {
       method: "POST",
       ...(query !== undefined ? { query } : {}),
       body,
+      ...(options?.timeoutMs !== undefined
+        ? { timeoutMs: options.timeoutMs }
+        : {}),
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     });
     const json: unknown = await res.json();
     return schema.parse(json);
@@ -848,6 +911,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
   readonly #daemonEnv: Readonly<Record<string, string | undefined>>;
   readonly #commandName: string;
   readonly #catalogSettleTimeoutMs: number;
+  readonly #dispatchAckTimeoutMs: number;
+  readonly #sseDisconnectGraceMs: number;
 
   #residentLease: OpenCodeServerLease | undefined;
   #spawnInFlight: Promise<OpenCodeServerLease> | undefined;
@@ -869,6 +934,24 @@ export class OpenCodeAdapter implements HarnessAdapter {
     this.#commandName = options.commandName ?? "opencode";
     this.#catalogSettleTimeoutMs =
       options.catalogSettleTimeoutMs ?? DEFAULT_CATALOG_SETTLE_TIMEOUT_MS;
+    this.#dispatchAckTimeoutMs =
+      options.dispatchAckTimeoutMs !== undefined &&
+      Number.isSafeInteger(options.dispatchAckTimeoutMs) &&
+      options.dispatchAckTimeoutMs > 0
+        ? options.dispatchAckTimeoutMs
+        : parsePositiveIntEnv(
+            options.daemonEnv.STAR_DISPATCH_ACK_TIMEOUT_MS,
+            DEFAULT_DISPATCH_ACK_TIMEOUT_MS,
+          );
+    this.#sseDisconnectGraceMs =
+      options.sseDisconnectGraceMs !== undefined &&
+      Number.isSafeInteger(options.sseDisconnectGraceMs) &&
+      options.sseDisconnectGraceMs > 0
+        ? options.sseDisconnectGraceMs
+        : parsePositiveIntEnv(
+            options.daemonEnv.STAR_SSE_DISCONNECT_GRACE_MS,
+            DEFAULT_SSE_DISCONNECT_GRACE_MS,
+          );
   }
 
   getCatalogRevision(): number {
@@ -1013,6 +1096,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
           harnessVersion: preflight.version,
           cwd: resolvePooledWorkerCwd(this.#daemonEnv, cwd),
           daemonEnv: this.#daemonEnv,
+          sseReconnectAttemptTimeoutMs: Math.max(
+            250,
+            Math.min(10_000, this.#sseDisconnectGraceMs),
+          ),
           onCatalogEvent: (dir) => {
             this.#catalogRevision += 1;
             if (dir === undefined) {
@@ -1092,12 +1179,33 @@ export class OpenCodeAdapter implements HarnessAdapter {
       if (lease.exitInfo !== undefined) {
         this.#lastLeaseTermination = lease.exitInfo;
       }
+      const groupStillAlive =
+        !this.#shuttingDown &&
+        process.platform !== "win32" &&
+        isProcessGroupAlive(lease.pgid);
       for (const turn of active) {
         this.#closeDanglingTools(turn, "failed", "unknown");
         const recoverable = lease.isMemoryDb
           ? false
           : turn.request.nativeSessionId !== undefined ||
             turn.hasStreamedTranscript;
+        if (groupStillAlive) {
+          const msg = `OpenCode server exited unexpectedly while worker process group child processes remain active (pgid=${String(lease.pgid)})${detail}.`;
+          turn.markDispatchUncertain("adapter_stream_disconnected", msg);
+          turn.finish({
+            status: "unknown",
+            unknownReason: "adapter_stream_disconnected",
+            unknownDetail: msg,
+            observedTarget: turn.observedTarget,
+            error: {
+              code: "process_crashed",
+              message: msg,
+            },
+            nativeContextRecoverable: recoverable,
+            hasTranscriptGap: true,
+          });
+          continue;
+        }
         turn.finish({
           status: "lost",
           observedTarget: turn.observedTarget,
@@ -1464,20 +1572,30 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
   #markActiveTurnTranscriptGaps(lease: OpenCodeServerLease): void {
     for (const turn of lease.activeTurnsByTurnId.values()) {
-      if (turn.hasTranscriptGap) {
-        continue;
+      if (!turn.hasTranscriptGap) {
+        turn.hasTranscriptGap = true;
+        turn.hasStreamedTranscript = true;
+        turn.onEvent({
+          kind: "transcript_item",
+          harnessVersion: lease.harnessVersion,
+          itemKind: "gap",
+          role: "gap",
+          observedAt: new Date().toISOString(),
+          completeness: "missing_gap",
+          summary: "OpenCode SSE event stream disconnected during active turn.",
+        });
       }
-      turn.hasTranscriptGap = true;
-      turn.hasStreamedTranscript = true;
-      turn.onEvent({
-        kind: "transcript_item",
-        harnessVersion: lease.harnessVersion,
-        itemKind: "gap",
-        role: "gap",
-        observedAt: new Date().toISOString(),
-        completeness: "missing_gap",
-        summary: "OpenCode SSE event stream disconnected during active turn.",
-      });
+      if (turn.sseDisconnectTimer === undefined) {
+        turn.sseDisconnectTimer = setTimeout(() => {
+          turn.sseDisconnectTimer = undefined;
+          if (lease.activeTurnsByTurnId.get(turn.request.turnId) === turn) {
+            turn.markDispatchUncertain(
+              "adapter_stream_disconnected",
+              "OpenCode SSE event stream disconnected and could not be re-established within grace window.",
+            );
+          }
+        }, this.#sseDisconnectGraceMs);
+      }
     }
   }
 
@@ -1489,6 +1607,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
     const turns = [...lease.activeTurnsByTurnId.values()];
     for (const turn of turns) {
+      if (turn.sseDisconnectTimer !== undefined) {
+        clearTimeout(turn.sseDisconnectTimer);
+        turn.sseDisconnectTimer = undefined;
+      }
       if (!isTurnStillActive(turn)) {
         continue;
       }
@@ -1636,6 +1758,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
                 !turn.activeTools.has(toolCallId) &&
                 !turn.settledToolIds.has(toolCallId)
               ) {
+                turn.executionStarted = true;
+                turn.reportDispatched();
                 turn.activeTools.set(toolCallId, { toolName, nativeItemId });
                 turn.hasStreamedTranscript = true;
                 turn.onEvent({
@@ -1785,6 +1909,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
           continue;
         }
         if (isTurnTerminal) {
+          turn.reportDispatched();
           if (outcome === "succeeded") {
             this.#closeDanglingTools(turn, "completed", "unknown");
             turn.finish({
@@ -1965,6 +2090,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       if (inboxID !== undefined && inboxID === turn.inboxID) {
         turn.inboxDelivered = true;
         turn.executionStarted = true;
+        turn.reportDispatched();
       } else if (turn.interruptRequested) {
         void lease
           .requestRaw(
@@ -2001,11 +2127,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
     if (envelope.type === "session.execution.started") {
       turn.executionStarted = true;
+      turn.reportDispatched();
       return;
     }
 
     if (envelope.type === "session.step.started") {
       turn.executionStarted = true;
+      turn.reportDispatched();
       const assistantMessageID =
         typeof data.assistantMessageID === "string"
           ? data.assistantMessageID
@@ -2074,6 +2202,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
         ordinal !== undefined &&
         delta !== undefined
       ) {
+        turn.executionStarted = true;
+        turn.reportDispatched();
         const isReasoning = envelope.type === "session.reasoning.delta";
         const kindTag = isReasoning ? "reasoning" : "text";
         turn.hasStreamedTranscript = true;
@@ -2105,6 +2235,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
         typeof data.ordinal === "number" ? data.ordinal : undefined;
       const text = typeof data.text === "string" ? data.text : "";
       if (assistantMessageID !== undefined && ordinal !== undefined) {
+        turn.executionStarted = true;
+        turn.reportDispatched();
         const isReasoning = envelope.type === "session.reasoning.ended";
         const kindTag = isReasoning ? "reasoning" : "text";
         const nativeItemId = `${assistantMessageID}:${kindTag}:${String(ordinal)}`;
@@ -2217,6 +2349,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
       const nativeItemId =
         existingMeta?.nativeItemId ??
         `${assistantMessageID}:tool:${toolCallId}`;
+      turn.executionStarted = true;
+      turn.reportDispatched();
       turn.activeTools.set(toolCallId, { toolName, nativeItemId });
       turn.hasStreamedTranscript = true;
       turn.onEvent({
@@ -2660,6 +2794,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
       return await new Promise<HarnessTurnOutcome>((resolve) => {
         let settled = false;
+        let dispatchReported = false;
+        const reportDispatched = () => {
+          if (dispatchReported) {
+            return;
+          }
+          dispatchReported = true;
+          onTurnDispatched?.(workerHandle);
+        };
         const turnState: ActiveOpenCodeTurn = {
           request,
           onEvent,
@@ -2677,16 +2819,50 @@ export class OpenCodeAdapter implements HarnessAdapter {
           executionStarted: false,
           hasStreamedTranscript: false,
           hasTranscriptGap: false,
-          interruptRequested: false,
+          interruptRequested: lease.preDispatchInterruptTurnIds.delete(
+            request.turnId,
+          ),
           interruptCascadePromise: undefined,
           interruptCascadePending: false,
+          dispatchUncertain: false,
+          unknownReason: undefined,
+          unknownDetail: undefined,
+          ackTimer: undefined,
+          sseDisconnectTimer: undefined,
+          promptAbortController: new AbortController(),
           resultText: undefined,
           observedTarget: initialObserved,
+          reportDispatched,
+          markDispatchUncertain: (reason, detail) => {
+            if (settled) {
+              return;
+            }
+            turnState.dispatchUncertain = true;
+            turnState.hasTranscriptGap = true;
+            turnState.hasStreamedTranscript = true;
+            turnState.unknownReason ??= reason;
+            turnState.unknownDetail ??= detail;
+            onEvent({
+              kind: "dispatch_uncertain",
+              reason,
+              detail,
+              observedAt: new Date().toISOString(),
+            });
+          },
           finish: (outcome) => {
             if (settled) {
               return;
             }
             settled = true;
+            if (turnState.ackTimer !== undefined) {
+              clearTimeout(turnState.ackTimer);
+              turnState.ackTimer = undefined;
+            }
+            if (turnState.sseDisconnectTimer !== undefined) {
+              clearTimeout(turnState.sseDisconnectTimer);
+              turnState.sseDisconnectTimer = undefined;
+            }
+            turnState.promptAbortController?.abort();
             lease.activeTurnsByTurnId.delete(request.turnId);
             resolve(outcome);
           },
@@ -2708,49 +2884,151 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
         lease.activeTurnsByTurnId.set(request.turnId, turnState);
 
+        turnState.ackTimer = setTimeout(() => {
+          turnState.ackTimer = undefined;
+          if (
+            !settled &&
+            !turnState.promptPosted &&
+            !turnState.executionStarted &&
+            !turnState.inboxDelivered
+          ) {
+            turnState.markDispatchUncertain(
+              "dispatch_ack_timeout",
+              "Timed out waiting for OpenCode prompt acknowledgement; keeping turn under observation.",
+            );
+          }
+        }, this.#dispatchAckTimeoutMs);
+
         void lease
           .postJson(
             `/api/session/${encodeURIComponent(nativeSessionId)}/prompt`,
             { text: request.prompt },
             openCodePromptResponseSchema,
+            undefined,
+            {
+              timeoutMs: null,
+              signal: turnState.promptAbortController!.signal,
+            },
           )
           .then((promptRes) => {
+            if (turnState.ackTimer !== undefined) {
+              clearTimeout(turnState.ackTimer);
+              turnState.ackTimer = undefined;
+            }
+            if (settled) {
+              return;
+            }
             turnState.inboxID = promptRes.data.id;
             turnState.promptPosted = true;
-            onTurnDispatched?.(workerHandle);
-            if (turnState.interruptRequested && !settled) {
+            turnState.reportDispatched();
+            if (turnState.interruptRequested) {
               void this.#performInterruptCascade(lease, turnState);
             }
           })
-          .catch((error: unknown) => {
+          .catch(async (error: unknown) => {
+            if (turnState.ackTimer !== undefined) {
+              clearTimeout(turnState.ackTimer);
+              turnState.ackTimer = undefined;
+            }
+            if (settled) {
+              return;
+            }
             if (
               !lease.isAlive ||
               lease.terminating ||
               lease.child.exitCode !== null
             ) {
-              // Let #handleLeaseExit wait for process group exit and settle as `lost`.
+              // Let #handleLeaseExit inspect process group and settle cleanly.
               return;
             }
+
+            const message =
+              error instanceof Error ? error.message : String(error);
+            const isHttpError = error instanceof OpenCodeHttpError;
+            const isExplicitClientReject =
+              isHttpError && error.status >= 400 && error.status < 500;
             const errCode: TurnError["code"] =
-              error instanceof OpenCodeHttpError && error.status === 404
+              isHttpError && error.status === 404
                 ? "not_found"
-                : error instanceof OpenCodeHttpError &&
-                    (error.status === 401 || error.status === 403)
+                : isHttpError && (error.status === 401 || error.status === 403)
                   ? "auth_failed"
-                  : error instanceof OpenCodeHttpError && error.status === 429
+                  : isHttpError && error.status === 429
                     ? "rate_limited"
                     : "harness_error";
-            const is404 =
-              error instanceof OpenCodeHttpError && error.status === 404;
-            turnState.finish({
-              status: "failed",
-              observedTarget: turnState.observedTarget,
-              error: {
-                code: errCode,
-                message: error instanceof Error ? error.message : String(error),
-              },
-              nativeContextRecoverable: is404 ? false : resumedFromNative,
-            });
+            const is404 = isHttpError && error.status === 404;
+
+            if (
+              isExplicitClientReject &&
+              !turnState.executionStarted &&
+              !turnState.inboxDelivered &&
+              !turnState.hasStreamedTranscript &&
+              !turnState.dispatchUncertain
+            ) {
+              turnState.finish({
+                status: "failed",
+                observedTarget: turnState.observedTarget,
+                error: {
+                  code: errCode,
+                  message,
+                },
+                nativeContextRecoverable: is404 ? false : resumedFromNative,
+              });
+              return;
+            }
+
+            // Explicit HTTP 500 with zero active session execution/inbox confirms prompt never queued.
+            if (
+              isHttpError &&
+              error.status === 500 &&
+              !turnState.executionStarted &&
+              !turnState.inboxDelivered &&
+              !turnState.hasStreamedTranscript &&
+              !turnState.dispatchUncertain
+            ) {
+              try {
+                const [sesCheck, inboxCheck] = await Promise.all([
+                  lease.getJson(
+                    `/api/session/${encodeURIComponent(nativeSessionId)}`,
+                    openCodeSessionResponseSchema,
+                  ),
+                  lease.getJson(
+                    `/api/session/${encodeURIComponent(nativeSessionId)}/inbox`,
+                    openCodeInboxListResponseSchema,
+                  ),
+                ]);
+                if (
+                  !settled &&
+                  !turnState.executionStarted &&
+                  !turnState.inboxDelivered &&
+                  sesCheck.data.outcome === null &&
+                  inboxCheck.data.length === 0
+                ) {
+                  turnState.finish({
+                    status: "failed",
+                    observedTarget: turnState.observedTarget,
+                    error: {
+                      code: errCode,
+                      message,
+                    },
+                    nativeContextRecoverable: resumedFromNative,
+                  });
+                  return;
+                }
+              } catch {
+                // Probe failed while server stays alive: fall through to uncertain protection.
+              }
+            }
+
+            if (settled) {
+              return;
+            }
+            const reason: TurnUnknownReason =
+              isAbortError(error) || (isHttpError && error.status === 504)
+                ? "dispatch_ack_timeout"
+                : "adapter_stream_disconnected";
+            turnState.markDispatchUncertain(reason, message);
+            // If session outcome already turned terminal while probing/SSE dropped, reconcile once.
+            void this.#reconcileActiveTurnsAfterReconnect(lease);
           });
       });
     } catch (error) {
@@ -2772,6 +3050,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         nativeContextRecoverable: recoverable,
       };
     } finally {
+      lease.preDispatchInterruptTurnIds.delete(request.turnId);
       lease.activeTurnsByTurnId.delete(request.turnId);
       lease.activeTurnIds.delete(request.turnId);
       lease.releaseBorrow();
@@ -2968,6 +3247,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
     const turn = lease.activeTurnsByTurnId.get(turnId);
     if (turn === undefined) {
+      if (lease.activeTurnIds.has(turnId)) {
+        lease.preDispatchInterruptTurnIds.add(turnId);
+      }
       return;
     }
     turn.interruptRequested = true;

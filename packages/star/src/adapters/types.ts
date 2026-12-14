@@ -11,6 +11,7 @@ import type {
   TranscriptEntryKind,
   TranscriptEntryRole,
   TurnError,
+  TurnUnknownReason,
   UsageCost,
 } from "@star/protocol";
 
@@ -124,19 +125,36 @@ export type HarnessStreamEvent =
       readonly snapshot: Omit<QuotaSnapshot, "snapshotId" | "nodeId">;
     }
   | {
+      readonly kind: "dispatch_uncertain";
+      readonly reason: TurnUnknownReason;
+      readonly detail: string;
+      readonly observedAt?: string | undefined;
+    }
+  | {
       readonly kind: "trace";
       readonly phase: string;
       readonly detail?: string | undefined;
     };
 
-export type HarnessTurnOutcome = {
-  readonly status: "completed" | "interrupted" | "failed" | "lost";
-  readonly observedTarget?: ObservedTarget | undefined;
-  readonly resultText?: string | undefined;
-  readonly error?: TurnError | undefined;
-  readonly nativeContextRecoverable: boolean;
-  readonly hasTranscriptGap?: boolean | undefined;
-};
+export type HarnessTurnOutcome =
+  | {
+      readonly status: "completed" | "interrupted" | "failed" | "lost";
+      readonly observedTarget?: ObservedTarget | undefined;
+      readonly resultText?: string | undefined;
+      readonly error?: TurnError | undefined;
+      readonly nativeContextRecoverable: boolean;
+      readonly hasTranscriptGap?: boolean | undefined;
+    }
+  | {
+      readonly status: "unknown";
+      readonly unknownReason: TurnUnknownReason;
+      readonly unknownDetail: string;
+      readonly observedTarget?: ObservedTarget | undefined;
+      readonly resultText?: string | undefined;
+      readonly error?: TurnError | undefined;
+      readonly nativeContextRecoverable: boolean;
+      readonly hasTranscriptGap?: boolean | undefined;
+    };
 
 export type HarnessTurnRecoveryRequest = {
   readonly sessionId: string;
@@ -150,6 +168,7 @@ export type HarnessTurnRecoveryRequest = {
 
 export type HarnessTurnDispatchInfo = {
   readonly nativeTurnId?: string | undefined;
+  readonly confirmDispatch?: boolean | undefined;
 };
 
 export type HarnessAdapter = {

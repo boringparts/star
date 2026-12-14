@@ -7,8 +7,11 @@ import type {
   ObservedTarget,
   QuotaSnapshot,
   TurnError,
+  TurnUnknownReason,
 } from "@star/protocol";
 
+import { parsePositiveIntEnv } from "../shared/env.ts";
+import { isProcessGroupAlive } from "../shared/process.ts";
 import {
   ACP_PROTOCOL_VERSION,
   acpSessionCreateOrLoadResultSchema,
@@ -46,6 +49,7 @@ import type {
   HarnessAdapter,
   HarnessProbeOutcome,
   HarnessStreamEvent,
+  HarnessTurnDispatchInfo,
   HarnessTurnOutcome,
   HarnessTurnRequest,
   HarnessWorkerEvictionResult,
@@ -72,6 +76,7 @@ export type AcpAdapterOptions = {
     | undefined;
   readonly quotaRefreshIntervalMs?: number | undefined;
   readonly sessionRestoreMethod?: "resume" | "load" | undefined;
+  readonly promptTimeoutMs?: number | undefined;
 };
 
 type CachedAcpSessionState = {
@@ -200,6 +205,7 @@ export class AcpAdapter implements HarnessAdapter {
     | undefined;
   readonly #quotaRefreshIntervalMs: number;
   readonly #sessionRestoreMethod: "resume" | "load";
+  readonly #promptTimeoutMs: number;
   readonly #workerMeta = new WeakMap<PooledWorker, WorkerMetadata>();
   readonly #initByClient = new WeakMap<JsonRpcStdioClient, AcpInitializeInfo>();
   readonly #latestWorkerBySession = new Map<string, PooledWorker>();
@@ -224,6 +230,15 @@ export class AcpAdapter implements HarnessAdapter {
     this.#quotaRefreshIntervalMs =
       options.quotaRefreshIntervalMs ?? DEFAULT_QUOTA_REFRESH_INTERVAL_MS;
     this.#sessionRestoreMethod = options.sessionRestoreMethod ?? "resume";
+    this.#promptTimeoutMs =
+      options.promptTimeoutMs !== undefined &&
+      Number.isSafeInteger(options.promptTimeoutMs) &&
+      options.promptTimeoutMs > 0
+        ? options.promptTimeoutMs
+        : parsePositiveIntEnv(
+            options.daemonEnv.STAR_ACP_PROMPT_TIMEOUT_MS,
+            ACP_PROMPT_RPC_TIMEOUT_MS,
+          );
 
     if (this.#flavor === "agy") {
       this.#appDataDir = validateRelativeSubdirName(
@@ -708,7 +723,10 @@ export class AcpAdapter implements HarnessAdapter {
     request: HarnessTurnRequest,
     onEvent: (event: HarnessStreamEvent) => void,
     onWorkerAttached?: (worker: HarnessWorkerHandle) => void,
-    onTurnDispatched?: (worker: HarnessWorkerHandle) => void,
+    onTurnDispatched?: (
+      worker: HarnessWorkerHandle,
+      dispatchInfo?: HarnessTurnDispatchInfo,
+    ) => void,
   ): Promise<HarnessTurnOutcome> {
     const command = resolveExecutableOnPath(
       this.#commandName,
@@ -883,6 +901,36 @@ export class AcpAdapter implements HarnessAdapter {
       let updatedConfigOptions: readonly AcpConfigOption[] | undefined;
       let currentTargetNativeSessionId: string | undefined =
         sessionState?.nativeSessionId ?? request.nativeSessionId;
+      let dispatchReported = false;
+      let dispatchUncertain = false;
+      let unknownReason: TurnUnknownReason | undefined;
+      let unknownDetail: string | undefined;
+
+      const reportDispatched = () => {
+        if (dispatchReported) {
+          return;
+        }
+        dispatchReported = true;
+        onTurnDispatched?.(workerHandle);
+      };
+
+      const markDispatchUncertain = (
+        reason: TurnUnknownReason,
+        detail: string,
+      ) => {
+        if (activeTurnState.settled) {
+          return;
+        }
+        dispatchUncertain = true;
+        unknownReason ??= reason;
+        unknownDetail ??= detail;
+        onEvent({
+          kind: "dispatch_uncertain",
+          reason,
+          detail,
+          observedAt: new Date().toISOString(),
+        });
+      };
 
       const offNotif = worker.client.onNotification((notif) => {
         if (notif.method !== "session/update" || activeTurnState.settled) {
@@ -913,6 +961,7 @@ export class AcpAdapter implements HarnessAdapter {
           // Strictly ignore notifications arriving before `session/prompt` starts (e.g. resume replay).
           return;
         }
+        reportDispatched();
         if (mapped.gapDetected === true) {
           hasTranscriptGap = true;
         }
@@ -1266,17 +1315,31 @@ export class AcpAdapter implements HarnessAdapter {
             return resolved.observedTarget;
           };
 
+          let offProtocolError: () => void = () => {};
+          let offExit: () => void = () => {};
+
           const settleOnce = (res: HarnessTurnOutcome) => {
             if (innerSettled) {
               return;
             }
             innerSettled = true;
             activeTurnState.settled = true;
+            offProtocolError();
             offExit();
             resolve(res);
           };
 
-          const offExit = worker.client.onExit(() => {
+          offProtocolError = worker.client.onProtocolError((protocolError) => {
+            if (innerSettled) {
+              return;
+            }
+            markDispatchUncertain(
+              "adapter_stream_disconnected",
+              protocolError.message,
+            );
+          });
+
+          offExit = worker.client.onExit(() => {
             closeDanglingTools("failed", "unknown");
             const observed = extractAcpObservedTarget({
               requestedTarget: request.target,
@@ -1286,13 +1349,41 @@ export class AcpAdapter implements HarnessAdapter {
               harnessVersion,
               nativeSessionId: turnNativeSessionId,
             }).observedTarget;
+            const liveChildGroup =
+              !this.#shuttingDown &&
+              process.platform !== "win32" &&
+              isProcessGroupAlive(worker.client.pgid);
+            const message = liveChildGroup
+              ? `Managed ${this.#commandName} ACP process exited unexpectedly while worker process group child processes remain active.`
+              : `Managed ${this.#commandName} ACP process exited unexpectedly before settling turn.`;
+            if (liveChildGroup || dispatchUncertain) {
+              if (liveChildGroup) {
+                markDispatchUncertain("adapter_stream_disconnected", message);
+              }
+              void worker.client.terminate().then(() => {
+                settleOnce({
+                  status: "unknown",
+                  unknownReason: unknownReason ?? "adapter_stream_disconnected",
+                  unknownDetail: unknownDetail ?? message,
+                  observedTarget: observed,
+                  error: {
+                    code: "process_crashed",
+                    message,
+                  },
+                  nativeContextRecoverable:
+                    request.nativeSessionId !== undefined,
+                  hasTranscriptGap: true,
+                });
+              });
+              return;
+            }
             void worker.client.terminate().then(() => {
               settleOnce({
                 status: "lost",
                 observedTarget: observed,
                 error: {
                   code: "process_crashed",
-                  message: `Managed ${this.#commandName} ACP process exited unexpectedly before settling turn.`,
+                  message,
                 },
                 nativeContextRecoverable: request.nativeSessionId !== undefined,
                 hasTranscriptGap: true,
@@ -1306,9 +1397,18 @@ export class AcpAdapter implements HarnessAdapter {
               sessionId: turnNativeSessionId,
               prompt: [{ type: "text", text: request.prompt }],
             },
-            ACP_PROMPT_RPC_TIMEOUT_MS,
+            {
+              timeoutMs: this.#promptTimeoutMs,
+              keepPendingOnTimeout: true,
+              onTimeout: (timeoutError) => {
+                markDispatchUncertain(
+                  "dispatch_ack_timeout",
+                  timeoutError.message,
+                );
+              },
+            },
           );
-          onTurnDispatched?.(workerHandle);
+          onTurnDispatched?.(workerHandle, { confirmDispatch: false });
           if (activeTurnState.interruptRequested) {
             activeTurnState.sendCancel();
           }
@@ -1318,6 +1418,7 @@ export class AcpAdapter implements HarnessAdapter {
               if (innerSettled) {
                 return;
               }
+              reportDispatched();
               const observed = emitDivergenceAndFinalTarget(rawResult);
               const resultRec = isPlainRecord(rawResult) ? rawResult : {};
               const stopReason = nonEmptyTrimmed(resultRec.stopReason);
@@ -1395,34 +1496,8 @@ export class AcpAdapter implements HarnessAdapter {
               const wasCancelled =
                 activeTurnState.interruptRequested &&
                 (/cancel/iu.test(message) || rpcCode === -32800);
-              if (
-                !wasCancelled &&
-                ((error instanceof JsonRpcProtocolError &&
-                  error.code === "PROCESS_EXITED") ||
-                  !worker.client.isAlive)
-              ) {
-                closeDanglingTools("failed", "unknown");
-                void worker.client.terminate().then(() => {
-                  settleOnce({
-                    status: "lost",
-                    observedTarget: observed,
-                    error: {
-                      code: "process_crashed",
-                      message: `Managed ${this.#commandName} ACP process exited unexpectedly before settling turn.`,
-                    },
-                    nativeContextRecoverable:
-                      request.nativeSessionId !== undefined,
-                    hasTranscriptGap: true,
-                  });
-                });
-                return;
-              }
-              closeDanglingTools(
-                wasCancelled ? "interrupted" : "failed",
-                wasCancelled ? "partial_interrupted" : "unknown",
-              );
-
               if (wasCancelled) {
+                closeDanglingTools("interrupted", "partial_interrupted");
                 settleOnce({
                   status: "interrupted",
                   observedTarget: observed,
@@ -1436,36 +1511,86 @@ export class AcpAdapter implements HarnessAdapter {
                 return;
               }
 
-              const mappedCode: TurnError["code"] =
-                errCode === "auth_failed"
-                  ? "auth_failed"
-                  : errCode === "rate_limited"
-                    ? "rate_limited"
-                    : errCode === "not_found"
-                      ? "not_found"
-                      : "harness_error";
-              const promptRecoverable =
-                rpcCode !== -32002 &&
-                !(
-                  mappedCode === "auth_failed" &&
-                  request.nativeSessionId === undefined &&
-                  !hasStreamedTranscript
-                );
-              settleOnce({
-                status: "failed",
-                observedTarget: observed,
-                error: {
-                  code: mappedCode,
-                  message,
-                  ...(rpcCode !== undefined
-                    ? { detail: `rpcCode=${String(rpcCode)}` }
+              // Explicit JSON-RPC error from the prompt request confirms failure without orphan work.
+              if (
+                error instanceof JsonRpcProtocolError &&
+                error.code === "RPC_ERROR"
+              ) {
+                closeDanglingTools("failed", "unknown");
+                const mappedCode: TurnError["code"] =
+                  errCode === "auth_failed"
+                    ? "auth_failed"
+                    : errCode === "rate_limited"
+                      ? "rate_limited"
+                      : errCode === "not_found"
+                        ? "not_found"
+                        : "harness_error";
+                const promptRecoverable =
+                  rpcCode !== -32002 &&
+                  !(
+                    mappedCode === "auth_failed" &&
+                    request.nativeSessionId === undefined &&
+                    !hasStreamedTranscript
+                  );
+                settleOnce({
+                  status: "failed",
+                  observedTarget: observed,
+                  error: {
+                    code: mappedCode,
+                    message,
+                    ...(rpcCode !== undefined
+                      ? { detail: `rpcCode=${String(rpcCode)}` }
+                      : {}),
+                  },
+                  nativeContextRecoverable: promptRecoverable,
+                  ...(hasStreamedTranscript || hasTranscriptGap
+                    ? { hasTranscriptGap: true }
                     : {}),
-                },
-                nativeContextRecoverable: promptRecoverable,
-                ...(hasStreamedTranscript || hasTranscriptGap
-                  ? { hasTranscriptGap: true }
-                  : {}),
-              });
+                });
+                return;
+              }
+
+              // Proven not written to child stdin before exit/spawn failure -> settle as failed.
+              if (
+                error instanceof JsonRpcProtocolError &&
+                error.requestWritten === false &&
+                !hasStreamedTranscript &&
+                !isProcessGroupAlive(worker.client.pgid)
+              ) {
+                closeDanglingTools("failed", "unknown");
+                settleOnce({
+                  status: "failed",
+                  observedTarget: observed,
+                  error: {
+                    code: "harness_error",
+                    message,
+                  },
+                  nativeContextRecoverable:
+                    request.nativeSessionId !== undefined ||
+                    sessionState!.promptEverDispatched,
+                });
+                return;
+              }
+
+              const isTimeout =
+                error instanceof JsonRpcProtocolError &&
+                error.code === "REQUEST_TIMEOUT";
+              if (
+                isTimeout ||
+                (error instanceof JsonRpcProtocolError &&
+                  error.code === "PROTOCOL_ERROR") ||
+                worker.client.isAlive
+              ) {
+                markDispatchUncertain(
+                  isTimeout
+                    ? "dispatch_ack_timeout"
+                    : "adapter_stream_disconnected",
+                  message,
+                );
+                return;
+              }
+
+              // Worker exited after prompt write: let `offExit` evaluate -pgid liveness & settle.
             });
         });
 

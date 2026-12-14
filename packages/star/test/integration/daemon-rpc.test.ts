@@ -12,6 +12,7 @@ import {
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import { hc } from "hono/client";
@@ -1842,6 +1843,421 @@ rl.on("line", (line) => {
         });
         assert.equal(missingStatusRes.status, 404);
       });
+    },
+  );
+
+  void it(
+    "protects dispatch-uncertain turns end-to-end across CLI invoke/wait/status/send/close/kill/gc/logs and legacy missing worker_pid",
+    { timeout: 30_000 },
+    async (t) => {
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_DISPATCH_ACK_TIMEOUT_MS: "250",
+          },
+        },
+        async (envCtx) => {
+          const releaseGatePath = path.join(envCtx.rootDir, "cli-release.gate");
+          const promptLogPath = path.join(envCtx.rootDir, "cli-turn-start.log");
+          const mockCodexBin = path.join(envCtx.binDir, "codex");
+
+          writeFileSync(
+            mockCodexBin,
+            `#!${process.execPath} --disable-warning=ExperimentalWarning
+import { appendFileSync, existsSync } from "node:fs";
+import path from "node:path";
+import { createInterface } from "node:readline";
+
+const releaseGatePath = ${JSON.stringify(releaseGatePath)};
+const promptLogPath = ${JSON.stringify(promptLogPath)};
+if (process.argv.slice(2).includes("--version")) {
+  process.stdout.write("codex-cli 0.177.0\\n");
+  process.exit(0);
+}
+let thr = 0;
+let trn = 0;
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    return reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome: process.env.CODEX_HOME });
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "account/read") return reply(msg.id, { account: null, requiresOpenaiAuth: false });
+  if (msg.method === "config/read") return reply(msg.id, { config: { model_provider: "mock" }, origins: {} });
+  if (msg.method === "model/list") {
+    return reply(msg.id, {
+      data: [{
+        id: "m1",
+        model: "mock-model",
+        displayName: "Mock Model",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+        defaultReasoningEffort: "low",
+      }],
+      nextCursor: null,
+    });
+  }
+  if (msg.method === "thread/start") {
+    thr += 1;
+    return reply(msg.id, {
+      thread: { id: "thr_cli_" + process.pid + "_" + thr, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: "low",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+  }
+  if (msg.method === "turn/start") {
+    trn += 1;
+    const turnId = "trn_cli_" + process.pid + "_" + trn;
+    const tid = msg.params.threadId;
+    const cwd = msg.params.cwd;
+    const text = msg.params.input?.[0]?.text ?? "";
+    appendFileSync(promptLogPath, text + "\\n", "utf8");
+    const file = path.join(cwd, "cli-progress.txt");
+    let count = 0;
+    const iv = setInterval(() => {
+      count += 1;
+      appendFileSync(file, text + "-" + count + "\\n", "utf8");
+      if (text === "delay-cli-ack" && existsSync(releaseGatePath)) {
+        clearInterval(iv);
+        reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+        notify("turn/started", { threadId: tid, turn: { id: turnId, items: [], status: "inProgress" } });
+        notify("item/completed", {
+          threadId: tid,
+          turnId,
+          item: { id: "msg_cli", type: "agentMessage", text: "CLI late ACK completed", phase: "final_answer" },
+        });
+        notify("turn/completed", {
+          threadId: tid,
+          turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+        });
+      }
+    }, 25);
+  }
+});
+`,
+            "utf8",
+          );
+          chmodSync(mockCodexBin, 0o755);
+
+          const cliPrefix = [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            path.join(packageRoot, "src", "cli.ts"),
+          ];
+          const runCli = async (args: readonly string[]) =>
+            spawnCliProcess({
+              executable: process.execPath,
+              prefix: cliPrefix,
+              args: [...args, "--json"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+
+          // 1. CLI invoke --detach starts turn; omit turn/start ACK so it enters unknown.
+          const invRes = await runCli([
+            "invoke",
+            "--harness",
+            "codex",
+            "--model",
+            "mock-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "delay-cli-ack",
+            "--detach",
+          ]);
+          assert.equal(invRes.exitCode, 0, invRes.stderr);
+          const invData = JSON.parse(invRes.stdout) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly turnId: string;
+              readonly workspace: { readonly worktreePath: string };
+            };
+          };
+          const sessionId = invData.data.sessionId;
+          const turnId = invData.data.turnId;
+          const wtPath = invData.data.workspace.worktreePath;
+
+          // CLI wait returns promptly with exitCode=1, satisfied=false, unknownTurnIds=[turnId].
+          const waitUnk = await runCli(["wait", turnId]);
+          assert.equal(waitUnk.exitCode, 1);
+          const waitUnkPayload = JSON.parse(waitUnk.stderr) as {
+            readonly data: {
+              readonly satisfied: boolean;
+              readonly unknownTurnIds: readonly string[];
+              readonly turns: readonly { readonly status: string }[];
+            };
+          };
+          assert.equal(waitUnkPayload.data.satisfied, false);
+          assert.deepStrictEqual(waitUnkPayload.data.unknownTurnIds, [turnId]);
+          assert.equal(waitUnkPayload.data.turns[0]?.status, "unknown");
+
+          // CLI status reports unknown, and workspace file keeps updating while protected.
+          const statusUnk = await runCli(["status", sessionId]);
+          assert.equal(statusUnk.exitCode, 0, statusUnk.stderr);
+          const statusUnkData = JSON.parse(statusUnk.stdout) as {
+            readonly data: {
+              readonly unknownReason?: string;
+              readonly latestTurn?: { readonly status: string };
+            };
+          };
+          assert.equal(statusUnkData.data.latestTurn?.status, "unknown");
+          assert.equal(
+            statusUnkData.data.unknownReason,
+            "dispatch_ack_timeout",
+          );
+
+          const progressFile = path.join(wtPath, "cli-progress.txt");
+          while (!existsSync(progressFile)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const s1 = readFileSync(progressFile, "utf8");
+          let s2 = s1;
+          const writeDl = Date.now() + 1000;
+          while (s2 === s1 && Date.now() < writeDl) {
+            await new Promise((r) => setTimeout(r, 25));
+            s2 = readFileSync(progressFile, "utf8");
+          }
+          assert.notEqual(s2, s1);
+
+          // Follow-up send, normal close, and gc must refuse/retain while unknown.
+          const sendBlocked = await runCli([
+            "send",
+            sessionId,
+            "-p",
+            "blocked-cli",
+          ]);
+          assert.notEqual(sendBlocked.exitCode, 0);
+          const closeBlocked = await runCli(["close", sessionId]);
+          assert.notEqual(closeBlocked.exitCode, 0);
+          const gcHold = await runCli(["gc"]);
+          assert.equal(gcHold.exitCode, 0, gcHold.stderr);
+          assert.equal(existsSync(wtPath), true);
+
+          // Release late ACK + completion -> settles ONCE cleanly without re-dispatch.
+          writeFileSync(releaseGatePath, "go\n", "utf8");
+          const settleDl = Date.now() + 3000;
+          while (Date.now() < settleDl) {
+            const st = await runCli(["status", turnId]);
+            if (st.exitCode === 0) {
+              const parsed = JSON.parse(st.stdout) as {
+                readonly data: { readonly turn?: { readonly status: string } };
+              };
+              if (parsed.data.turn?.status === "completed") break;
+            }
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const waitDone = await runCli(["wait", turnId]);
+          assert.equal(waitDone.exitCode, 0, waitDone.stderr);
+          const waitDonePayload = JSON.parse(waitDone.stdout) as {
+            readonly data: {
+              readonly satisfied: boolean;
+              readonly unknownTurnIds: readonly string[];
+              readonly turns: readonly {
+                readonly status: string;
+                readonly resultText?: string;
+                readonly hasTranscriptGap?: boolean;
+              }[];
+            };
+          };
+          assert.equal(waitDonePayload.data.satisfied, true);
+          assert.deepStrictEqual(waitDonePayload.data.unknownTurnIds, []);
+          assert.equal(
+            waitDonePayload.data.turns[0]?.resultText,
+            "CLI late ACK completed",
+          );
+          assert.equal(waitDonePayload.data.turns[0]?.hasTranscriptGap, true);
+
+          const logsRes = await runCli(["logs", sessionId, "--tail", "50"]);
+          assert.equal(logsRes.exitCode, 0, logsRes.stderr);
+          const completedLogs = logsRes.stdout
+            .trim()
+            .split(/\r?\n/u)
+            .filter(Boolean)
+            .map(
+              (line) =>
+                JSON.parse(line) as {
+                  readonly kind: string;
+                  readonly data?: {
+                    readonly kind?: string;
+                    readonly turnId?: string;
+                    readonly turnStatus?: string;
+                    readonly completeness?: string;
+                  };
+                },
+            )
+            .filter(
+              (rec) =>
+                rec.kind === "record" &&
+                rec.data?.turnId === turnId &&
+                rec.data?.kind === "turn.status_changed" &&
+                rec.data?.turnStatus === "completed",
+            );
+          assert.equal(completedLogs.length, 1);
+          assert.equal(completedLogs[0]?.data?.completeness, "missing_gap");
+          assert.equal(
+            readFileSync(promptLogPath, "utf8")
+              .trim()
+              .split("\n")
+              .filter((p) => p === "delay-cli-ack").length,
+            1,
+          );
+
+          const closeClean = await runCli([
+            "close",
+            sessionId,
+            "--keep-worktree",
+          ]);
+          assert.equal(closeClean.exitCode, 0, closeClean.stderr);
+
+          // 2. Unknown turn terminated explicitly via `star kill` -> `aborted`.
+          const invKill = await runCli([
+            "invoke",
+            "--harness",
+            "codex",
+            "--model",
+            "mock-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "kill-unknown",
+            "--detach",
+          ]);
+          assert.equal(invKill.exitCode, 0, invKill.stderr);
+          const killInvData = JSON.parse(invKill.stdout) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly turnId: string;
+            };
+          };
+          const waitKillUnk = await runCli(["wait", killInvData.data.turnId]);
+          assert.equal(waitKillUnk.exitCode, 1);
+          const killed = await runCli(["kill", killInvData.data.sessionId]);
+          assert.equal(killed.exitCode, 0, killed.stderr);
+          const killedPayload = JSON.parse(killed.stdout) as {
+            readonly data: {
+              readonly session: { readonly lifecycle: string };
+            };
+          };
+          assert.equal(killedPayload.data.session.lifecycle, "aborted");
+
+          // 3. Historical turn row missing worker_pid must stay `unknown` on restart and refuse fabricated stopped conclusions.
+          const legInv = await runCli([
+            "invoke",
+            "--harness",
+            "codex",
+            "--model",
+            "mock-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "legacy-missing-pid",
+            "--detach",
+          ]);
+          assert.equal(legInv.exitCode, 0, legInv.stderr);
+          const legInvData = JSON.parse(legInv.stdout) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly turnId: string;
+            };
+          };
+          const waitLegUnk = await runCli(["wait", legInvData.data.turnId]);
+          assert.equal(waitLegUnk.exitCode, 1);
+
+          await envCtx.stopDaemonGracefully();
+          const db = new DatabaseSync(
+            path.join(envCtx.stateDir, "star.sqlite"),
+          );
+          let stalePid: number | undefined;
+          let stalePgid: number | undefined;
+          try {
+            const row = db
+              .prepare(
+                "SELECT worker_pid, worker_pgid FROM turns WHERE turn_id = ?",
+              )
+              .get(legInvData.data.turnId) as
+              | {
+                  readonly worker_pid?: number | null;
+                  readonly worker_pgid?: number | null;
+                }
+              | undefined;
+            stalePid =
+              typeof row?.worker_pid === "number" ? row.worker_pid : undefined;
+            stalePgid =
+              typeof row?.worker_pgid === "number"
+                ? row.worker_pgid
+                : undefined;
+            db.prepare(
+              `UPDATE turns SET
+                worker_pid = NULL,
+                worker_pgid = NULL,
+                worker_started_at = NULL,
+                worker_start_ticks = NULL,
+                status = 'unknown',
+                dispatch_state = 'uncertain'
+               WHERE turn_id = ?`,
+            ).run(legInvData.data.turnId);
+          } finally {
+            db.close();
+          }
+          if (
+            stalePgid !== undefined &&
+            stalePgid > 1 &&
+            stalePgid !== process.pid
+          ) {
+            try {
+              process.kill(-stalePgid, "SIGKILL");
+            } catch {
+              // Ignore exited process group.
+            }
+          }
+          if (
+            stalePid !== undefined &&
+            stalePid > 1 &&
+            stalePid !== process.pid
+          ) {
+            await waitForPidExit(stalePid, 2000);
+          }
+
+          const legacyStatus = await runCli([
+            "status",
+            legInvData.data.sessionId,
+          ]);
+          assert.equal(legacyStatus.exitCode, 0, legacyStatus.stderr);
+          const legacyData = JSON.parse(legacyStatus.stdout) as {
+            readonly data: {
+              readonly latestTurn?: { readonly status: string };
+            };
+          };
+          assert.equal(legacyData.data.latestTurn?.status, "unknown");
+
+          const legacyForceClose = await runCli([
+            "close",
+            legInvData.data.sessionId,
+            "--force",
+          ]);
+          assert.notEqual(
+            legacyForceClose.exitCode,
+            0,
+            "Must refuse forced close when missing worker_pid prevents confirming stop",
+          );
+        },
+      );
     },
   );
 });

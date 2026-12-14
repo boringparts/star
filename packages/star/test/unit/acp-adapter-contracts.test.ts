@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -27,7 +28,10 @@ import type {
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { ensureDaemonClient } from "../../src/rpc/ensure-daemon.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
-import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
+import {
+  buildIsolatedPathWithoutHarnesses,
+  sanitizeIsolatedBaseEnv,
+} from "../support/codex-test-env.ts";
 
 const tempDirs: string[] = [];
 
@@ -2061,4 +2065,422 @@ void describe("acp-adapter contracts", () => {
       await adapterErr.shutdown();
     }
   });
+
+  void it(
+    "protects workspace during ACP session/prompt timeout, corrupt stdout, and live -pgid tool exit",
+    {
+      timeout: 30_000,
+    },
+    async () => {
+      const dir = createTempDir("acp-dispatch-uncertain-");
+      const binDir = path.join(dir, "bin");
+      const stateDir = path.join(dir, "state");
+      const worktreesDir = path.join(dir, "worktrees");
+      const repoDir = path.join(dir, "repo");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      mkdirSync(worktreesDir, { recursive: true });
+      mkdirSync(repoDir, { recursive: true });
+
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "t@star.local"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["config", "user.name", "Star Test"], {
+        cwd: repoDir,
+      });
+      writeFileSync(path.join(repoDir, "README.md"), "# acp 06\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+      const promptLogPath = path.join(dir, "acp-prompt.log");
+      const releaseGatePath = path.join(dir, "release-acp.gate");
+      const corruptStopPath = path.join(dir, "stop-corrupt.gate");
+      const grandchildPidPath = path.join(dir, "acp-gc.pid");
+      const grandchildGatePath = path.join(dir, "acp-gc.gate");
+
+      writeExecutableScript(
+        path.join(binDir, "mcode"),
+        `#!${process.execPath}
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("mcode 0.8.8\\n");
+  process.exit(0);
+}
+
+const promptLogPath = ${JSON.stringify(promptLogPath)};
+const releaseGatePath = ${JSON.stringify(releaseGatePath)};
+const corruptStopPath = ${JSON.stringify(corruptStopPath)};
+const grandchildPidPath = ${JSON.stringify(grandchildPidPath)};
+const grandchildGatePath = ${JSON.stringify(grandchildGatePath)};
+
+let seq = 0;
+const cwds = new Map();
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mcode", version: "0.8.8" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    const sid = "mcode_sess_" + String(++seq);
+    cwds.set(sid, msg.params.cwd);
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        configOptions: [{
+          id: "model",
+          category: "model",
+          type: "select",
+          currentValue: "custom_provider:star-local/star-local",
+          options: [{ value: "custom_provider:star-local/star-local", name: "star-local" }],
+        }],
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+    return;
+  }
+  if (msg.method === "session/close") {
+    cwds.delete(msg.params.sessionId);
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const cwd = cwds.get(sid);
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    appendFileSync(promptLogPath, text + "\\n", "utf8");
+
+    if (text === "explicit-reject") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Explicit ACP rejection" } });
+      return;
+    }
+
+    if (text === "corrupt-stdout") {
+      const f = path.join(cwd, "acp-corrupt.txt");
+      let i = 0;
+      const iv = setInterval(() => {
+        i += 1;
+        appendFileSync(f, "corrupt-" + i + "\\n", "utf8");
+        if (existsSync(corruptStopPath)) {
+          clearInterval(iv);
+        }
+      }, 25);
+      process.stdout.write("<<<NOT_JSON_RPC_LINE>>>\\n");
+      return;
+    }
+
+    if (text === "crash-with-live-tool") {
+      const toolTarget = path.join(cwd, "acp-tool.txt");
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          "const fs = require('fs'); let i = 0; const iv = setInterval(() => { i += 1; fs.appendFileSync(process.argv[1], 'tick:' + i + ';'); if (fs.existsSync(process.argv[2])) { clearInterval(iv); process.exit(0); } }, 25);",
+          toolTarget,
+          grandchildGatePath,
+        ],
+        { stdio: "ignore" },
+      );
+      writeFileSync(grandchildPidPath, String(child.pid), "utf8");
+      setTimeout(() => process.exit(1), 80);
+      return;
+    }
+
+    const progressFile = path.join(cwd, "acp-progress.txt");
+    let count = 0;
+    const writer = setInterval(() => {
+      count += 1;
+      appendFileSync(progressFile, "write-" + count + "\\n", "utf8");
+      if (existsSync(releaseGatePath)) {
+        clearInterval(writer);
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "msg_acp_late",
+              content: { type: "text", text: "ACP late completion settled cleanly" },
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { stopReason: "end_turn" },
+        });
+      }
+    }, 25);
+  }
+});
+`,
+      );
+
+      const env = sanitizeIsolatedBaseEnv(process.env, {
+        HOME: dir,
+        MINIMAX_DATA_DIR: path.join(dir, "minimax-data"),
+        CODEX_HOME: path.join(dir, "codex-home"),
+        STAR_STATE_DIR: stateDir,
+        STAR_WORKTREES_DIR: worktreesDir,
+        STAR_ACP_PROMPT_TIMEOUT_MS: "250",
+        PATH: buildIsolatedPathWithoutHarnesses(
+          `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          new Set(["agy", "codex", "opencode"]),
+          dir,
+        ),
+      });
+
+      const storage = new StarStorage({
+        dbPath: path.join(stateDir, "star.sqlite"),
+        stateDir,
+        nodeId: "node-acp-06",
+      });
+      const coordinator = new DaemonCoordinator({
+        storage,
+        daemonEnv: env,
+        dbInitMs: 1,
+      });
+
+      try {
+        // 1. Explicit pre-execution RPC error -> settles as `failed`.
+        const rejected = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "explicit-reject",
+        });
+        assert.equal(rejected.ok, true);
+        if (!rejected.ok) return;
+        const waitRej = await coordinator.waitForTurns({
+          targets: [rejected.body.turn.turnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitRej.ok, true);
+        if (!waitRej.ok) return;
+        assert.equal(waitRej.body.satisfied, true);
+        assert.equal(waitRej.body.turns[0]?.status, "failed");
+        assert.deepStrictEqual(waitRej.body.unknownTurnIds, []);
+
+        // 2. Delayed session/prompt response beyond STAR_ACP_PROMPT_TIMEOUT_MS while writing file:
+        // enters `unknown`, keeps worktree protected, settles ONCE on late reply without retry.
+        const delayedInv = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "worktree",
+          cwd: repoDir,
+          prompt: "delay-prompt-and-write",
+        });
+        assert.equal(delayedInv.ok, true);
+        if (!delayedInv.ok) return;
+        const delayedSessionId = delayedInv.body.session.sessionId;
+        const delayedTurnId = delayedInv.body.turn.turnId;
+        const wtPath = delayedInv.body.session.workspace.worktreePath!;
+
+        const waitUnk = await coordinator.waitForTurns({
+          targets: [delayedTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitUnk.ok, true);
+        if (!waitUnk.ok) return;
+        assert.equal(waitUnk.body.satisfied, false);
+        assert.deepStrictEqual(waitUnk.body.unknownTurnIds, [delayedTurnId]);
+        assert.equal(waitUnk.body.turns[0]?.status, "unknown");
+
+        const ownership = storage.getTurnOwnership(delayedTurnId);
+        assert.ok(
+          ownership?.workerPid !== undefined && ownership.workerPid > 0,
+        );
+        assert.equal(ownership?.dispatchState, "uncertain");
+        assert.equal(ownership?.unknownReason, "dispatch_ack_timeout");
+
+        const progressPath = path.join(wtPath, "acp-progress.txt");
+        while (!existsSync(progressPath)) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const snap1 = readFileSync(progressPath, "utf8");
+        let snap2 = snap1;
+        const writeDeadline = Date.now() + 1000;
+        while (snap2 === snap1 && Date.now() < writeDeadline) {
+          await new Promise((r) => setTimeout(r, 25));
+          snap2 = readFileSync(progressPath, "utf8");
+        }
+        assert.notEqual(snap2, snap1);
+
+        const sendBlocked = await coordinator.sendTurn(delayedSessionId, {
+          prompt: "blocked-while-unknown",
+        });
+        assert.equal(sendBlocked.ok, false);
+        if (!sendBlocked.ok) {
+          assert.equal(sendBlocked.error.status, 409);
+        }
+
+        const closeBlocked = await coordinator.closeSession(delayedSessionId);
+        assert.equal(closeBlocked.ok, false);
+        if (!closeBlocked.ok) {
+          assert.equal(closeBlocked.error.status, 409);
+        }
+
+        const gcRetained = await coordinator.runGc();
+        assert.equal(gcRetained.removedWorktreePaths.includes(wtPath), false);
+        assert.equal(existsSync(wtPath), true);
+
+        writeFileSync(releaseGatePath, "release\n", "utf8");
+        const lateDeadline = Date.now() + 3000;
+        while (Date.now() < lateDeadline) {
+          const d = await coordinator.getTurnStatusLive(delayedTurnId);
+          if (d?.turn.status === "completed") {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const waitSettled = await coordinator.waitForTurns({
+          targets: [delayedTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitSettled.ok, true);
+        if (!waitSettled.ok) return;
+        assert.equal(waitSettled.body.satisfied, true);
+        assert.equal(
+          waitSettled.body.turns[0]?.resultText,
+          "ACP late completion settled cleanly",
+        );
+        assert.equal(waitSettled.body.turns[0]?.hasTranscriptGap, true);
+        assert.equal(
+          storage
+            .getMilestones(delayedSessionId, {})
+            .filter(
+              (m) =>
+                m.turnId === delayedTurnId &&
+                m.kind === "turn.status_changed" &&
+                m.turnStatus === "completed",
+            ).length,
+          1,
+        );
+        const sentPrompts = readFileSync(promptLogPath, "utf8")
+          .trim()
+          .split("\n");
+        assert.equal(
+          sentPrompts.filter((p) => p === "delay-prompt-and-write").length,
+          1,
+        );
+        await coordinator.closeSession(delayedSessionId, {
+          keepWorktree: true,
+        });
+
+        // 3. Corrupt stdout while worker remains alive -> enters `unknown` (`adapter_stream_disconnected`).
+        const corruptInv = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "corrupt-stdout",
+        });
+        assert.equal(corruptInv.ok, true);
+        if (!corruptInv.ok) return;
+        const corruptTurnId = corruptInv.body.turn.turnId;
+        const waitCorrupt = await coordinator.waitForTurns({
+          targets: [corruptTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitCorrupt.ok, true);
+        if (!waitCorrupt.ok) return;
+        assert.equal(waitCorrupt.body.satisfied, false);
+        assert.deepStrictEqual(waitCorrupt.body.unknownTurnIds, [
+          corruptTurnId,
+        ]);
+        assert.equal(
+          storage.getTurnOwnership(corruptTurnId)?.unknownReason,
+          "adapter_stream_disconnected",
+        );
+        writeFileSync(corruptStopPath, "stop\n", "utf8");
+        const forceClosedCorrupt = await coordinator.closeSession(
+          corruptInv.body.session.sessionId,
+          { force: true },
+        );
+        assert.equal(forceClosedCorrupt.ok, true);
+
+        // 4. Worker crash with live grandchild in -pgid -> stays `unknown` until grandchild exits, then `lost`.
+        const gcInv = await coordinator.invoke({
+          harness: "mcode",
+          model: "custom_provider:star-local/star-local",
+          workspace: "inherit",
+          cwd: repoDir,
+          prompt: "crash-with-live-tool",
+        });
+        assert.equal(gcInv.ok, true);
+        if (!gcInv.ok) return;
+        const gcTurnId = gcInv.body.turn.turnId;
+        const waitGc = await coordinator.waitForTurns({
+          targets: [gcTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitGc.ok, true);
+        if (!waitGc.ok) return;
+        assert.equal(waitGc.body.satisfied, false);
+        assert.deepStrictEqual(waitGc.body.unknownTurnIds, [gcTurnId]);
+
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(
+          (await coordinator.getTurnStatusLive(gcTurnId))?.turn.status,
+          "unknown",
+        );
+        const gcPid = Number(readFileSync(grandchildPidPath, "utf8").trim());
+        assert.doesNotThrow(() => process.kill(gcPid, 0));
+
+        writeFileSync(grandchildGatePath, "stop\n", "utf8");
+        const gcDeadline = Date.now() + 5000;
+        while (Date.now() < gcDeadline && isPidAlive(gcPid)) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const waitAfterGc = await coordinator.waitForTurns({
+          targets: [gcTurnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitAfterGc.ok, true);
+        if (!waitAfterGc.ok) return;
+        assert.equal(waitAfterGc.body.satisfied, true);
+        assert.equal(waitAfterGc.body.turns[0]?.status, "lost");
+      } finally {
+        writeFileSync(releaseGatePath, "release\n", "utf8");
+        writeFileSync(corruptStopPath, "stop\n", "utf8");
+        writeFileSync(grandchildGatePath, "stop\n", "utf8");
+        await coordinator.shutdown();
+      }
+    },
+  );
 });

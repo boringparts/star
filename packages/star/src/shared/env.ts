@@ -118,3 +118,21 @@ export function resolveArchiveConfig(
     archiveHubUrl: `${parsed.origin}${normalizedPathname}${parsed.search}`,
   };
 }
+
+/**
+ * Parses a positive integer environment override with bounds checking.
+ */
+export function parsePositiveIntEnv(
+  raw: string | undefined,
+  fallback: number,
+  min = 1,
+): number {
+  if (raw === undefined || raw.trim().length === 0) {
+    return fallback;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min) {
+    return fallback;
+  }
+  return parsed;
+}

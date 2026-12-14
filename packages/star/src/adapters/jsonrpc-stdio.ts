@@ -30,7 +30,14 @@ export type JsonRpcSpawnOptions = {
 type PendingRequest = {
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  writeDelivered: boolean;
+};
+
+export type JsonRpcRequestOptions = {
+  readonly timeoutMs?: number | undefined;
+  readonly keepPendingOnTimeout?: boolean | undefined;
+  readonly onTimeout?: ((error: JsonRpcProtocolError) => void) | undefined;
 };
 
 const maxStderrRingBytes = 65_536;
@@ -44,19 +51,30 @@ export class JsonRpcProtocolError extends Error {
     | "SPAWN_FAILED"
     | "PROTOCOL_ERROR"
     | "PROCESS_EXITED"
-    | "RPC_ERROR";
+    | "RPC_ERROR"
+    | "REQUEST_TIMEOUT";
   readonly rpcCode?: number;
+  readonly requestWritten?: boolean | undefined;
 
   constructor(
-    code: "SPAWN_FAILED" | "PROTOCOL_ERROR" | "PROCESS_EXITED" | "RPC_ERROR",
+    code:
+      | "SPAWN_FAILED"
+      | "PROTOCOL_ERROR"
+      | "PROCESS_EXITED"
+      | "RPC_ERROR"
+      | "REQUEST_TIMEOUT",
     message: string,
     rpcCode?: number,
+    requestWritten?: boolean,
   ) {
     super(message);
     this.name = "JsonRpcProtocolError";
     this.code = code;
     if (rpcCode !== undefined) {
       this.rpcCode = rpcCode;
+    }
+    if (requestWritten !== undefined) {
+      this.requestWritten = requestWritten;
     }
   }
 }
@@ -81,6 +99,9 @@ export class JsonRpcStdioClient {
       readonly signal: NodeJS.Signals | null;
     }) => void
   >();
+  readonly #protocolErrorListeners = new Set<
+    (error: JsonRpcProtocolError) => void
+  >();
   readonly pgid: number | undefined;
 
   #nextId = 1;
@@ -89,6 +110,8 @@ export class JsonRpcStdioClient {
   #lineQueue: string[] = [];
   #drainPromise: Promise<void> | undefined;
   #closed = false;
+  #exitDispatched = false;
+  #leaderExitFallbackTimer: ReturnType<typeof setTimeout> | undefined;
   #spawnError: Error | undefined;
   #exitInfo:
     | { readonly code: number | null; readonly signal: NodeJS.Signals | null }
@@ -124,14 +147,53 @@ export class JsonRpcStdioClient {
       this.#handleStdoutChunk(chunk);
     });
 
+    const finalizeExit = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      resolveClose: () => void,
+    ) => {
+      if (this.#leaderExitFallbackTimer !== undefined) {
+        clearTimeout(this.#leaderExitFallbackTimer);
+        this.#leaderExitFallbackTimer = undefined;
+      }
+      if (this.#exitDispatched) {
+        resolveClose();
+        return;
+      }
+      this.#exitDispatched = true;
+      this.#closed = true;
+      this.#exitInfo = { code, signal };
+      this.#rejectAllPending(
+        new JsonRpcProtocolError(
+          "PROCESS_EXITED",
+          `Child process exited (code=${String(code)}, signal=${String(signal)})${this.#stderrRing ? `: ${this.#stderrRing.trim()}` : ""}`,
+        ),
+      );
+      for (const listener of this.#exitListeners) {
+        try {
+          listener({ code, signal });
+        } catch {
+          // Ignore listener errors during process exit teardown.
+        }
+      }
+      resolveClose();
+    };
+
     this.#closePromise = new Promise((resolve) => {
       this.#child.once("error", (error) => {
+        if (this.#leaderExitFallbackTimer !== undefined) {
+          clearTimeout(this.#leaderExitFallbackTimer);
+          this.#leaderExitFallbackTimer = undefined;
+        }
         this.#spawnError = error;
         this.#closed = true;
+        this.#exitDispatched = true;
         this.#rejectAllPending(
           new JsonRpcProtocolError(
             "SPAWN_FAILED",
             `Failed to spawn child process: ${error.message}`,
+            undefined,
+            false,
           ),
         );
         void (this.#drainPromise ?? Promise.resolve())
@@ -141,27 +203,33 @@ export class JsonRpcStdioClient {
           });
       });
 
+      this.#child.once("exit", (code, signal) => {
+        // Wait briefly for `close` so buffered stdout drains before rejecting pending calls;
+        // if an orphan descendant keeps stdout/stderr open, surface exit after 200ms.
+        if (!this.#closed && this.#leaderExitFallbackTimer === undefined) {
+          this.#leaderExitFallbackTimer = setTimeout(() => {
+            this.#leaderExitFallbackTimer = undefined;
+            void (async () => {
+              if (this.#drainPromise !== undefined) {
+                await this.#drainPromise.catch(() => {});
+              }
+              finalizeExit(code, signal, resolve);
+            })();
+          }, 200);
+          this.#leaderExitFallbackTimer.unref();
+        }
+      });
+
       this.#child.once("close", (code, signal) => {
+        if (this.#leaderExitFallbackTimer !== undefined) {
+          clearTimeout(this.#leaderExitFallbackTimer);
+          this.#leaderExitFallbackTimer = undefined;
+        }
         void (async () => {
           if (this.#drainPromise !== undefined) {
             await this.#drainPromise.catch(() => {});
           }
-          this.#closed = true;
-          this.#exitInfo = { code, signal };
-          this.#rejectAllPending(
-            new JsonRpcProtocolError(
-              "PROCESS_EXITED",
-              `Child process exited (code=${String(code)}, signal=${String(signal)})${this.#stderrRing ? `: ${this.#stderrRing.trim()}` : ""}`,
-            ),
-          );
-          for (const listener of this.#exitListeners) {
-            try {
-              listener({ code, signal });
-            } catch {
-              // Ignore listener errors during process exit teardown.
-            }
-          }
-          resolve();
+          finalizeExit(code, signal, resolve);
         })();
       });
     });
@@ -172,7 +240,12 @@ export class JsonRpcStdioClient {
   }
 
   get isAlive(): boolean {
-    return !this.#closed && this.#spawnError === undefined;
+    return (
+      !this.#closed &&
+      this.#spawnError === undefined &&
+      this.#child.exitCode === null &&
+      this.#child.signalCode === null
+    );
   }
 
   get stderrTail(): string {
@@ -221,18 +294,45 @@ export class JsonRpcStdioClient {
     };
   }
 
+  onProtocolError(listener: (error: JsonRpcProtocolError) => void): () => void {
+    this.#protocolErrorListeners.add(listener);
+    return () => {
+      this.#protocolErrorListeners.delete(listener);
+    };
+  }
+
   async request(
     method: string,
     params: unknown,
-    timeoutMs = 15_000,
+    timeoutOrOptions: number | JsonRpcRequestOptions = 15_000,
   ): Promise<unknown> {
+    const options =
+      typeof timeoutOrOptions === "number"
+        ? { timeoutMs: timeoutOrOptions }
+        : timeoutOrOptions;
+    const timeoutMs = options.timeoutMs ?? 15_000;
+    const keepPendingOnTimeout = options.keepPendingOnTimeout === true;
+
     if (this.#spawnError !== undefined) {
-      throw new JsonRpcProtocolError("SPAWN_FAILED", this.#spawnError.message);
+      throw new JsonRpcProtocolError(
+        "SPAWN_FAILED",
+        this.#spawnError.message,
+        undefined,
+        false,
+      );
     }
-    if (this.#closed) {
+    if (
+      this.#closed ||
+      this.#child.exitCode !== null ||
+      this.#child.signalCode !== null ||
+      this.#child.stdin.destroyed ||
+      this.#child.stdin.writableEnded
+    ) {
       throw new JsonRpcProtocolError(
         "PROCESS_EXITED",
         "Cannot send JSON-RPC request to exited process.",
+        undefined,
+        false,
       );
     }
 
@@ -245,40 +345,67 @@ export class JsonRpcStdioClient {
     const payload = `${JSON.stringify(envelope)}\n`;
 
     return await new Promise<unknown>((resolve, reject) => {
-      const rejectWriteFailure = (message: string): void => {
+      const rejectWriteFailure = (
+        message: string,
+        requestWritten: boolean,
+      ): void => {
         const pending = this.#pending.get(id);
         if (pending !== undefined) {
-          clearTimeout(pending.timer);
+          if (pending.timer !== undefined) {
+            clearTimeout(pending.timer);
+          }
           this.#pending.delete(id);
-          pending.reject(new JsonRpcProtocolError("PROCESS_EXITED", message));
+          pending.reject(
+            new JsonRpcProtocolError(
+              "PROCESS_EXITED",
+              message,
+              undefined,
+              requestWritten,
+            ),
+          );
         }
       };
 
       const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        reject(
-          new JsonRpcProtocolError(
-            "PROTOCOL_ERROR",
-            `JSON-RPC request ${method} timed out after ${String(timeoutMs)}ms`,
-          ),
+        const pending = this.#pending.get(id);
+        if (pending === undefined) {
+          return;
+        }
+        pending.timer = undefined;
+        const timeoutError = new JsonRpcProtocolError(
+          "REQUEST_TIMEOUT",
+          `JSON-RPC request ${method} timed out after ${String(timeoutMs)}ms`,
+          undefined,
+          pending.writeDelivered,
         );
+        if (keepPendingOnTimeout) {
+          options.onTimeout?.(timeoutError);
+          return;
+        }
+        this.#pending.delete(id);
+        reject(timeoutError);
       }, timeoutMs);
 
-      this.#pending.set(id, {
+      const pendingEntry: PendingRequest = {
         resolve,
         reject,
         timer,
-      });
+        writeDelivered: false,
+      };
+      this.#pending.set(id, pendingEntry);
 
       try {
         this.#child.stdin.write(payload, (error) => {
           if (error !== undefined && error !== null) {
-            rejectWriteFailure(error.message);
+            rejectWriteFailure(error.message, pendingEntry.writeDelivered);
+          } else {
+            pendingEntry.writeDelivered = true;
           }
         });
       } catch (error) {
         rejectWriteFailure(
           error instanceof Error ? error.message : String(error),
+          false,
         );
       }
     });
@@ -426,12 +553,18 @@ export class JsonRpcStdioClient {
     try {
       message = JSON.parse(line) as unknown;
     } catch {
-      this.#rejectAllPending(
-        new JsonRpcProtocolError(
-          "PROTOCOL_ERROR",
-          `Invalid JSON-RPC line from child stdout: ${line.slice(0, 120)}`,
-        ),
+      const protocolError = new JsonRpcProtocolError(
+        "PROTOCOL_ERROR",
+        `Invalid JSON-RPC line from child stdout: ${line.slice(0, 120)}`,
       );
+      this.#rejectAllPending(protocolError);
+      for (const listener of this.#protocolErrorListeners) {
+        try {
+          listener(protocolError);
+        } catch {
+          // Isolate protocol error listener failures.
+        }
+      }
       return false;
     }
 
@@ -477,7 +610,9 @@ export class JsonRpcStdioClient {
       if (pending === undefined) {
         return false;
       }
-      clearTimeout(pending.timer);
+      if (pending.timer !== undefined) {
+        clearTimeout(pending.timer);
+      }
       this.#pending.delete(message.id);
 
       if (isObjectRecord(message.error)) {
@@ -489,7 +624,14 @@ export class JsonRpcStdioClient {
           typeof message.error.code === "number"
             ? message.error.code
             : undefined;
-        pending.reject(new JsonRpcProtocolError("RPC_ERROR", msg, codeNum));
+        pending.reject(
+          new JsonRpcProtocolError(
+            "RPC_ERROR",
+            msg,
+            codeNum,
+            pending.writeDelivered,
+          ),
+        );
       } else {
         pending.resolve(message.result);
       }
@@ -509,9 +651,21 @@ export class JsonRpcStdioClient {
 
   #rejectAllPending(error: Error): void {
     for (const [id, pending] of this.#pending) {
-      clearTimeout(pending.timer);
+      if (pending.timer !== undefined) {
+        clearTimeout(pending.timer);
+      }
       this.#pending.delete(id);
-      pending.reject(error);
+      const contextualError =
+        error instanceof JsonRpcProtocolError &&
+        error.requestWritten === undefined
+          ? new JsonRpcProtocolError(
+              error.code,
+              error.message,
+              error.rpcCode,
+              pending.writeDelivered,
+            )
+          : error;
+      pending.reject(contextualError);
     }
   }
 }
