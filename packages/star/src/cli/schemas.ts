@@ -7,6 +7,8 @@ import {
   catalogModelSchema,
   daemonDiagnosticsSchema,
   daemonStatusResultSchema,
+  daemonStopBlockerSchema,
+  daemonStopResultSchema,
   effortSchema,
   effortSelectionSchema,
   entryIdSchema,
@@ -293,7 +295,13 @@ export const daemonStatusInputSchema = z.object({});
 
 export const daemonStartInputSchema = z.object({});
 
+export const daemonStopInputSchema = z.object({});
+
+export const daemonRestartInputSchema = z.object({});
+
 export const daemonStatusOutputSchema = daemonStatusResultSchema;
+
+export const daemonStopOutputSchema = daemonStopResultSchema;
 
 export const daemonFailurePayloadSchema = cliFailurePayloadSchema.extend({
   pid: z.number().int().positive().optional(),
@@ -303,7 +311,9 @@ export const daemonFailurePayloadSchema = cliFailurePayloadSchema.extend({
   expectedProtocolVersion: z.number().int().optional(),
   ipcEndpoint: z.string().min(1).optional(),
   ownerIpcEndpoint: z.string().min(1).optional(),
+  configPath: z.string().min(1).optional(),
   recommendedAction: z.string().min(1).optional(),
+  blockingTurns: z.array(daemonStopBlockerSchema).optional(),
 });
 
 export const setupInputSchema = z.object({

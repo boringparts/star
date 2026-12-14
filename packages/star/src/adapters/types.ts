@@ -205,6 +205,10 @@ export type HarnessAdapter = {
   closeSession?(sessionId: string): Promise<void>;
   evictIdleWorkers?(maxIdleMs?: number): Promise<HarnessWorkerEvictionResult>;
   getWorkerPoolStats?(): HarnessWorkerPoolStats;
+  getManagedProcessTargets?(): readonly {
+    readonly pid: number;
+    readonly pgid?: number | undefined;
+  }[];
   getCatalogRevision?(): number;
   isCatalogMonitored?(): boolean;
   shutdown?(): Promise<void>;

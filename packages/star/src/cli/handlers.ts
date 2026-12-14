@@ -6,6 +6,7 @@ import {
   type ArchiveMode,
   type DaemonDiagnostics,
   type DaemonStatusResult,
+  type DaemonStopResult,
   type GcResponse,
   type InterruptResponse,
   type QuotaResponse,
@@ -822,26 +823,31 @@ export async function executeQuotaCommand(
   return await res.json();
 }
 
+export type DaemonCommandFailure = {
+  readonly kind: "failure";
+  readonly category: StarClientErrorCategory;
+  readonly code: string;
+  readonly message: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+};
+
 export type DaemonCommandResult =
   | { readonly kind: "ok"; readonly status: DaemonStatusResult }
-  | {
-      readonly kind: "failure";
-      readonly category: StarClientErrorCategory;
-      readonly code: string;
-      readonly message: string;
-      readonly details?: Readonly<Record<string, unknown>>;
-    };
+  | DaemonCommandFailure;
 
-async function runDaemonLifecycleSdkCall(
+export type DaemonStopCommandResult =
+  | { readonly kind: "ok"; readonly result: DaemonStopResult }
+  | DaemonCommandFailure;
+
+async function runDaemonLifecycleSdkCall<T>(
   deps: StarCliDependencies,
-  fn: (
-    client: ReturnType<typeof createStarClient>,
-  ) => Promise<DaemonStatusResult>,
-): Promise<DaemonCommandResult> {
+  fn: (client: ReturnType<typeof createStarClient>) => Promise<T>,
+  wrapOk: (value: T) => DaemonCommandResult | DaemonStopCommandResult,
+): Promise<DaemonCommandResult | DaemonStopCommandResult> {
   try {
     const client = createStarClient({ cwd: deps.cwd, env: deps.env });
-    const status = await fn(client);
-    return { kind: "ok", status };
+    const value = await fn(client);
+    return wrapOk(value);
   } catch (error) {
     if (isStarClientError(error)) {
       return {
@@ -859,21 +865,53 @@ async function runDaemonLifecycleSdkCall(
 export async function executeDaemonStatusCommand(
   deps: StarCliDependencies,
 ): Promise<DaemonCommandResult> {
-  return await runDaemonLifecycleSdkCall(deps, (client) =>
-    client.getDaemonStatus(
-      deps.signal !== undefined ? { signal: deps.signal } : undefined,
-    ),
-  );
+  return (await runDaemonLifecycleSdkCall(
+    deps,
+    (client) =>
+      client.getDaemonStatus(
+        deps.signal !== undefined ? { signal: deps.signal } : undefined,
+      ),
+    (status) => ({ kind: "ok", status }),
+  )) as DaemonCommandResult;
 }
 
 export async function executeDaemonStartCommand(
   deps: StarCliDependencies,
 ): Promise<DaemonCommandResult> {
-  return await runDaemonLifecycleSdkCall(deps, (client) =>
-    client.startDaemon(
-      deps.signal !== undefined ? { signal: deps.signal } : undefined,
-    ),
-  );
+  return (await runDaemonLifecycleSdkCall(
+    deps,
+    (client) =>
+      client.startDaemon(
+        deps.signal !== undefined ? { signal: deps.signal } : undefined,
+      ),
+    (status) => ({ kind: "ok", status }),
+  )) as DaemonCommandResult;
+}
+
+export async function executeDaemonStopCommand(
+  deps: StarCliDependencies,
+): Promise<DaemonStopCommandResult> {
+  return (await runDaemonLifecycleSdkCall(
+    deps,
+    (client) =>
+      client.stopDaemon(
+        deps.signal !== undefined ? { signal: deps.signal } : undefined,
+      ),
+    (result) => ({ kind: "ok", result }),
+  )) as DaemonStopCommandResult;
+}
+
+export async function executeDaemonRestartCommand(
+  deps: StarCliDependencies,
+): Promise<DaemonCommandResult> {
+  return (await runDaemonLifecycleSdkCall(
+    deps,
+    (client) =>
+      client.restartDaemon(
+        deps.signal !== undefined ? { signal: deps.signal } : undefined,
+      ),
+    (status) => ({ kind: "ok", status }),
+  )) as DaemonCommandResult;
 }
 
 const MAX_STDIN_TOKEN_BYTES = 16 * 1024;

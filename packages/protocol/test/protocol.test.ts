@@ -19,9 +19,15 @@ import {
   createSessionRequestSchema,
   createSessionResponseSchema,
   daemonDiagnosticsSchema,
+  daemonErrorBodySchema,
   daemonHealthResponseSchema,
   daemonOwnerRecordSchema,
   daemonStatusResultSchema,
+  daemonStopBlockerReasonSchema,
+  daemonStopBlockerSchema,
+  daemonStopHttpResponseSchema,
+  daemonStopResultSchema,
+  ignoredLegacyUnknownTurnSchema,
   deriveAgentSessionSummary,
   executionTargetSchema,
   gcRequestSchema,
@@ -1530,6 +1536,62 @@ void describe("@star/protocol domain contracts", () => {
       configuredHubUrls: [],
     });
     assert.equal(setupRes.saved, true);
+
+    const stopBlocker = daemonStopBlockerSchema.parse({
+      sessionId: "sess_abc123",
+      turnId: "turn_001",
+      status: "unknown",
+      ownerDaemonInstanceId: "dmn_0123456789abcdef",
+      reason: daemonStopBlockerReasonSchema.parse("legacy_unknown_may_affect"),
+      detail:
+        "Legacy unknown turn process overlaps current daemon managed process group.",
+      workerPid: 4242,
+      workerPgid: 4242,
+    });
+    assert.equal(stopBlocker.reason, "legacy_unknown_may_affect");
+
+    const ignoredLegacy = ignoredLegacyUnknownTurnSchema.parse({
+      sessionId: "sess_def456",
+      turnId: "turn_002",
+      status: "unknown",
+      ownerDaemonInstanceId: "dmn_previous00000001",
+      workerPid: 9001,
+      workerPgid: 9001,
+    });
+    assert.equal(ignoredLegacy.status, "unknown");
+
+    const stopHttpRes = daemonStopHttpResponseSchema.parse({
+      stopping: true,
+      pid: 4242,
+      daemonInstanceId: "dmn_0123456789abcdef",
+      nodeId: "devbox-9f3a1c",
+      ignoredLegacyUnknownTurnIds: ["turn_002"],
+      ignoredLegacyUnknownTurns: [ignoredLegacy],
+    });
+    assert.equal(stopHttpRes.stopping, true);
+
+    const stopResult = daemonStopResultSchema.parse({
+      stopped: true,
+      alreadyStopped: false,
+      pid: 4242,
+      daemonInstanceId: "dmn_0123456789abcdef",
+      nodeId: "devbox-9f3a1c",
+      stateDir: "/tmp/state",
+      stateDirRealpath: "/tmp/state",
+      stateDirRealpathHash: "0123456789abcdef0123456789abcdef",
+      ipcEndpoint: "/tmp/star-1000/d-123.sock",
+      ownerSocketPath: "/tmp/star-1000/own-123.sock",
+      ignoredLegacyUnknownTurnIds: ["turn_002"],
+      ignoredLegacyUnknownTurns: [ignoredLegacy],
+    });
+    assert.equal(stopResult.stopped, true);
+
+    const stopBlockedError = daemonErrorBodySchema.parse({
+      code: "DAEMON_STOP_BLOCKED_UNKNOWN_TURNS",
+      message: "Cannot stop daemon while unknown turns cannot be proven safe.",
+      blockingTurns: [stopBlocker],
+    });
+    assert.equal(stopBlockedError.blockingTurns?.length, 1);
   });
 
   void it("assembles portable export records, normalizes attachments, merges observed targets, detects gaps, and streams NDJSON", async () => {

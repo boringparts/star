@@ -17,6 +17,8 @@ import {
   isTerminalTurnStatus,
   type AgentSession,
   type DaemonStatusResult,
+  type DaemonStopBlocker,
+  type DaemonStopResult,
   type ExecutionTarget,
   type ObservedTarget,
   type SessionArchiveSyncStatus,
@@ -32,8 +34,10 @@ import {
   executeAttachmentCommand,
   executeCloseCommand,
   executeCreateCommand,
+  executeDaemonRestartCommand,
   executeDaemonStartCommand,
   executeDaemonStatusCommand,
+  executeDaemonStopCommand,
   executeDoctorCommand,
   executeEntryCommand,
   executeExportCommand,
@@ -74,9 +78,12 @@ import {
   createInputSchema,
   createOutputSchema,
   daemonFailurePayloadSchema,
+  daemonRestartInputSchema,
   daemonStartInputSchema,
   daemonStatusInputSchema,
   daemonStatusOutputSchema,
+  daemonStopInputSchema,
+  daemonStopOutputSchema,
   doctorInputSchema,
   doctorOutputSchema,
   entryInputSchema,
@@ -309,10 +316,15 @@ function buildDaemonFailurePayload(failure: {
     typeof details.ownerIpcEndpoint === "string"
       ? details.ownerIpcEndpoint
       : undefined;
+  const configPath =
+    typeof details.configPath === "string" ? details.configPath : undefined;
   const recommendedAction =
     typeof details.recommendedAction === "string"
       ? details.recommendedAction
       : undefined;
+  const blockingTurns = Array.isArray(details.blockingTurns)
+    ? (details.blockingTurns as DaemonStopBlocker[])
+    : undefined;
 
   return {
     code: failure.code,
@@ -326,8 +338,38 @@ function buildDaemonFailurePayload(failure: {
       : {}),
     ...(ipcEndpoint !== undefined ? { ipcEndpoint } : {}),
     ...(ownerIpcEndpoint !== undefined ? { ownerIpcEndpoint } : {}),
+    ...(configPath !== undefined ? { configPath } : {}),
     ...(recommendedAction !== undefined ? { recommendedAction } : {}),
+    ...(blockingTurns !== undefined ? { blockingTurns } : {}),
   };
+}
+
+function formatDaemonFailureText(payload: {
+  readonly code: string;
+  readonly message: string;
+  readonly recommendedAction?: string | undefined;
+  readonly blockingTurns?: readonly DaemonStopBlocker[] | undefined;
+}) {
+  const headline = formatFailureTextString(payload);
+  if (
+    payload.blockingTurns === undefined ||
+    payload.blockingTurns.length === 0
+  ) {
+    return text.line(headline);
+  }
+  const lines: [string, ...string[]] = [headline];
+  for (const blocker of payload.blockingTurns) {
+    const reasonPart =
+      blocker.reason !== undefined ? ` reason=${blocker.reason}` : "";
+    const detailPart =
+      blocker.detail !== undefined
+        ? ` detail=${toSingleSafeLine(blocker.detail, blocker.detail)}`
+        : "";
+    lines.push(
+      `Blocker: session=${blocker.sessionId} turn=${blocker.turnId} status=${blocker.status}${reasonPart}${detailPart}`,
+    );
+  }
+  return text.lines(lines);
 }
 
 function classifyDaemonFailureVariant(failure: {
@@ -338,6 +380,8 @@ function classifyDaemonFailureVariant(failure: {
   | "protocolIncompatible"
   | "addressInUse"
   | "nodeConflict"
+  | "configConflict"
+  | "blocked"
   | "unresponsive"
   | "rejected" {
   if (failure.category === "managed_forbidden") {
@@ -355,6 +399,16 @@ function classifyDaemonFailureVariant(failure: {
   if (failure.category === "node_conflict") {
     return "nodeConflict";
   }
+  if (failure.category === "config_conflict") {
+    return "configConflict";
+  }
+  if (
+    failure.code === "DAEMON_STOP_BLOCKED_ACTIVE_TURNS" ||
+    failure.code === "DAEMON_STOP_BLOCKED_UNKNOWN_TURNS" ||
+    failure.code === "DAEMON_SHUTTING_DOWN"
+  ) {
+    return "blocked";
+  }
   if (
     failure.code === "DAEMON_UNRESPONSIVE" ||
     failure.category === "transport_failed"
@@ -371,6 +425,8 @@ function mapDaemonCommandFailure<
   TNodeConflict,
   TProtocolIncompatible,
   TRejected,
+  TBlocked = TRejected,
+  TConfigConflict = TRejected,
 >(
   failure: Extract<DaemonCommandResult, { readonly kind: "failure" }>,
   outcome: {
@@ -391,6 +447,12 @@ function mapDaemonCommandFailure<
       readonly protocolIncompatible: (
         p: ReturnType<typeof buildDaemonFailurePayload>,
       ) => TProtocolIncompatible;
+      readonly blocked?: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TBlocked;
+      readonly configConflict?: (
+        p: ReturnType<typeof buildDaemonFailurePayload>,
+      ) => TConfigConflict;
       readonly rejected: (
         p: ReturnType<typeof buildDaemonFailurePayload>,
       ) => TRejected;
@@ -402,6 +464,8 @@ function mapDaemonCommandFailure<
   | TAddressInUse
   | TNodeConflict
   | TProtocolIncompatible
+  | TBlocked
+  | TConfigConflict
   | TRejected {
   const variant = classifyDaemonFailureVariant(failure);
   if (variant === "managedForbidden") {
@@ -419,6 +483,16 @@ function mapDaemonCommandFailure<
   }
   if (variant === "nodeConflict") {
     return outcome.failure.nodeConflict(payload);
+  }
+  if (variant === "configConflict") {
+    return outcome.failure.configConflict !== undefined
+      ? outcome.failure.configConflict(payload)
+      : outcome.failure.rejected(payload);
+  }
+  if (variant === "blocked") {
+    return outcome.failure.blocked !== undefined
+      ? outcome.failure.blocked(payload)
+      : outcome.failure.rejected(payload);
   }
   if (variant === "unresponsive") {
     return outcome.failure.unresponsive(payload);
@@ -579,10 +653,37 @@ function formatDaemonStatusText(payload: DaemonStatusResult) {
       `Runtime: startedAt=${payload.runtime.startedAt} openSessions=${String(payload.runtime.openSessionsCount)} activeTurns=${String(payload.runtime.activeTurnsCount)} unknownTurns=${String(payload.runtime.unknownTurnsCount)} subscribers=${String(payload.runtime.activeLogSubscribers)} workers=${String(payload.runtime.managedWorkersCount)}`,
     );
     for (const blocker of payload.runtime.stopBlockers) {
+      const reasonPart =
+        blocker.reason !== undefined ? ` reason=${blocker.reason}` : "";
+      const detailPart =
+        blocker.detail !== undefined
+          ? ` detail=${toSingleSafeLine(blocker.detail, blocker.detail)}`
+          : "";
       lines.push(
-        `StopBlocker: session=${blocker.sessionId} turn=${blocker.turnId} status=${blocker.status}`,
+        `StopBlocker: session=${blocker.sessionId} turn=${blocker.turnId} status=${blocker.status}${reasonPart}${detailPart}`,
       );
     }
+  }
+  return text.lines(lines);
+}
+
+function formatDaemonStopResultText(payload: DaemonStopResult) {
+  if (payload.alreadyStopped) {
+    return text.lines([
+      "Daemon: already stopped",
+      `Node: ${payload.nodeId ?? "(uninitialized)"}`,
+      `StateDir: ${payload.stateDirRealpath}`,
+    ]);
+  }
+  const lines: [string, ...string[]] = [
+    `Daemon: stopped pid=${String(payload.pid ?? "unknown")} instance=${payload.daemonInstanceId ?? "unknown"}`,
+    `Node: ${payload.nodeId ?? "unknown"}`,
+    `StateDir: ${payload.stateDirRealpath}`,
+  ];
+  if (payload.ignoredLegacyUnknownTurns.length > 0) {
+    lines.push(
+      `IgnoredLegacyUnknownTurns: ${String(payload.ignoredLegacyUnknownTurns.length)} (${payload.ignoredLegacyUnknownTurnIds.join(", ")})`,
+    );
   }
   return text.lines(lines);
 }
@@ -3631,7 +3732,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
         kind: "commandGroup",
         parent: "star",
         name: "daemon",
-        description: "Inspect and start the local node daemon.",
+        description:
+          "Inspect, start, safely stop, and restart the local node daemon.",
       },
 
       ...define.command("daemonStatus")({
@@ -3819,6 +3921,225 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
                 failures: {
                   managedForbidden: formatFailureTextLine,
+                  unresponsive: formatFailureTextLine,
+                  addressInUse: formatFailureTextLine,
+                  nodeConflict: formatFailureTextLine,
+                  protocolIncompatible: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("daemonStop")({
+        kind: "command",
+        parent: "daemon",
+        name: "stop",
+        description:
+          "Safely stop the local node daemon (or confirm it is already stopped) without killing active or unclear turns.",
+        input: daemonStopInputSchema,
+        outputs: (mode) => {
+          const failureDefinitions = {
+            managedForbidden: {
+              description:
+                "Nested daemon stop from a managed sub-agent is forbidden",
+              exitCode: 1,
+              schema: cliFailurePayloadSchema,
+            },
+            blocked: {
+              description:
+                "Stop was refused because active turns or unclear/overlapping unknown turns remain",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            unresponsive: {
+              description:
+                "Daemon connection timed out or transport failed while stopping",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            addressInUse: {
+              description:
+                "Configured endpoint is occupied by another node or unrelated process",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            nodeConflict: {
+              description:
+                "State directory is managed on another endpoint or node identity conflicts",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            protocolIncompatible: {
+              description:
+                "Running daemon uses an incompatible local communication protocol",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            rejected: {
+              description: "Daemon stop failed",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+          } as const;
+
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                stopped: {
+                  description: "Local daemon is stopped",
+                  exitCode: 0,
+                  schema: daemonStopOutputSchema,
+                },
+                alreadyStopped: {
+                  description: "Local daemon was already stopped",
+                  exitCode: 0,
+                  schema: daemonStopOutputSchema,
+                },
+              },
+            },
+            failures: failureDefinitions,
+            handler: async ({ dependencies, outcome }) => {
+              const res = await executeDaemonStopCommand(dependencies);
+              if (res.kind === "failure") {
+                return mapDaemonCommandFailure(res, outcome);
+              }
+              return res.result.alreadyStopped
+                ? outcome.data.alreadyStopped(res.result)
+                : outcome.data.stopped(res.result);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  stopped: formatDaemonStopResultText,
+                  alreadyStopped: formatDaemonStopResultText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  blocked: formatDaemonFailureText,
+                  unresponsive: formatFailureTextLine,
+                  addressInUse: formatFailureTextLine,
+                  nodeConflict: formatFailureTextLine,
+                  protocolIncompatible: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("daemonRestart")({
+        kind: "command",
+        parent: "daemon",
+        name: "restart",
+        description:
+          "Safely stop and restart the local node daemon (pre-validating on-disk configuration before stopping a running daemon).",
+        input: daemonRestartInputSchema,
+        outputs: (mode) => {
+          const failureDefinitions = {
+            managedForbidden: {
+              description:
+                "Nested daemon restart from a managed sub-agent is forbidden",
+              exitCode: 1,
+              schema: cliFailurePayloadSchema,
+            },
+            blocked: {
+              description:
+                "Restart was refused before stopping because active or unclear/overlapping unknown turns remain",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            configConflict: {
+              description:
+                "On-disk config.json is invalid or corrupt; running daemon was left untouched",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            unresponsive: {
+              description:
+                "Daemon connection timed out or failed to become ready",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            addressInUse: {
+              description:
+                "Configured endpoint is occupied by another node or unrelated process",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            nodeConflict: {
+              description:
+                "State directory is managed on another endpoint or node identity conflicts",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            protocolIncompatible: {
+              description:
+                "Running daemon uses an incompatible local communication protocol",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+            rejected: {
+              description: "Daemon restart failed",
+              exitCode: 1,
+              schema: daemonFailurePayloadSchema,
+            },
+          } as const;
+
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                running: {
+                  description: "Local daemon restarted and ready for requests",
+                  exitCode: 0,
+                  schema: daemonStatusOutputSchema,
+                },
+              },
+            },
+            failures: failureDefinitions,
+            handler: async ({ dependencies, outcome }) => {
+              const res = await executeDaemonRestartCommand(dependencies);
+              if (res.kind === "failure") {
+                return mapDaemonCommandFailure(res, outcome);
+              }
+              return outcome.data.running(res.status);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  running: formatDaemonStatusText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  blocked: formatDaemonFailureText,
+                  configConflict: formatDaemonFailureText,
                   unresponsive: formatFailureTextLine,
                   addressInUse: formatFailureTextLine,
                   nodeConflict: formatFailureTextLine,

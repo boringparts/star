@@ -278,12 +278,20 @@ function streamMilestonesSse(
   });
 }
 
+export type DaemonAppHooks = {
+  readonly onStopAccepted?: (() => void) | undefined;
+  readonly onShutdownRequested?: (() => void) | undefined;
+};
+
 /**
  * Constructs the chained Hono application for the local node `daemon` IPC API.
  * All routes validate payloads and return explicit literal HTTP status codes so
  * `hc<DaemonApi>` enforces exact client contracts at compile time.
  */
-export function createDaemonApp(coordinator: DaemonCoordinator) {
+export function createDaemonApp(
+  coordinator: DaemonCoordinator,
+  hooks?: DaemonAppHooks,
+) {
   return new Hono()
     .get("/healthz", (c) =>
       c.json(
@@ -301,6 +309,16 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       ),
     )
     .get("/v1/daemon/status", (c) => c.json(coordinator.getDaemonStatus(), 200))
+    .post("/v1/daemon/stop", async (c) => {
+      const outcome = await coordinator.requestControlledStop();
+      if (!outcome.ok) {
+        return c.json(outcome.error.body, outcome.error.status);
+      }
+      hooks?.onStopAccepted?.();
+      const response = c.json(outcome.body, 200);
+      hooks?.onShutdownRequested?.();
+      return response;
+    })
     .post(
       "/v1/config/apply",
       zValidator("json", configApplyRequestSchema),
@@ -308,7 +326,9 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         const body = c.req.valid("json");
         const outcome = coordinator.applyPersistedConfig(body);
         if (!outcome.ok) {
-          return c.json(outcome.error.body, outcome.error.status);
+          return outcome.error.status === 503
+            ? c.json(outcome.error.body, 503)
+            : c.json(outcome.error.body, 409);
         }
         return c.json(outcome.body, 200);
       },
@@ -378,6 +398,8 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
               return c.json(outcome.error.body, 409);
             case 422:
               return c.json(outcome.error.body, 422);
+            case 503:
+              return c.json(outcome.error.body, 503);
             case 507:
               return c.json(outcome.error.body, 507);
             case 404:
@@ -415,6 +437,8 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
               return c.json(outcome.error.body, 409);
             case 422:
               return c.json(outcome.error.body, 422);
+            case 503:
+              return c.json(outcome.error.body, 503);
             case 507:
               return c.json(outcome.error.body, 507);
             case 404:
@@ -450,6 +474,8 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
               return c.json(outcome.error.body, 409);
             case 422:
               return c.json(outcome.error.body, 422);
+            case 503:
+              return c.json(outcome.error.body, 503);
             case 507:
               return c.json(outcome.error.body, 507);
             case 404:
@@ -726,9 +752,18 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         const body = c.req.valid("json");
         const outcome = await coordinator.closeSession(sessionId, body);
         if (!outcome.ok) {
-          return outcome.error.status === 404
-            ? c.json(outcome.error.body, 404)
-            : c.json(outcome.error.body, 409);
+          switch (outcome.error.status) {
+            case 404:
+              return c.json(outcome.error.body, 404);
+            case 409:
+              return c.json(outcome.error.body, 409);
+            case 422:
+              return c.json(outcome.error.body, 422);
+            case 503:
+              return c.json(outcome.error.body, 503);
+            case 507:
+              return c.json(outcome.error.body, 507);
+          }
         }
         return c.json(outcome.body, 200);
       },
@@ -737,7 +772,18 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       const body = c.req.valid("json");
       const outcome = await coordinator.runGcOutcome(body);
       if (!outcome.ok) {
-        return c.json(outcome.error.body, 409);
+        switch (outcome.error.status) {
+          case 404:
+            return c.json(outcome.error.body, 404);
+          case 409:
+            return c.json(outcome.error.body, 409);
+          case 422:
+            return c.json(outcome.error.body, 422);
+          case 503:
+            return c.json(outcome.error.body, 503);
+          case 507:
+            return c.json(outcome.error.body, 507);
+        }
       }
       return c.json(outcome.body, 200);
     })
