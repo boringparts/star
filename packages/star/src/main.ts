@@ -190,6 +190,9 @@ function formatSessionArchiveSyncSummary(
       "session-wide",
       `count=${String(sync.pendingCount)}`,
       `bytes=${String(sync.pendingBytes)}`,
+      ...(sync.authState !== undefined && sync.authState !== "ok"
+        ? [`auth=${sync.authState}`]
+        : []),
       ...(nodeContact !== undefined
         ? [`nodeLastContactAt=${nodeContact}`]
         : []),
@@ -2325,6 +2328,27 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       `Storage: dbBytes=${String(diagnostics.storage.dbBytes)} blobBytes=${String(diagnostics.storage.blobBytes)}${diskAvail} capacityBlocked=${String(diagnostics.storage.capacityBlocked)} gaps=${String(diagnostics.transcriptGapsCount)}`,
                       `Outbox:${outboxHub} pendingCount=${String(diagnostics.outbox.pendingCount)} pendingBytes=${String(diagnostics.outbox.pendingBytes)} ackedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
                     ];
+                    for (const hub of diagnostics.outbox.hubs ?? []) {
+                      const rolePart =
+                        hub.isDefault === true
+                          ? " default=true"
+                          : " default=false";
+                      const factAckPart =
+                        hub.lastFactAckAt !== undefined
+                          ? ` lastFactAckAt=${hub.lastFactAckAt}`
+                          : "";
+                      const heartbeatPart =
+                        hub.lastHeartbeatAt !== undefined
+                          ? ` lastHeartbeatAt=${hub.lastHeartbeatAt}`
+                          : "";
+                      const hubErrPart =
+                        hub.lastSyncError !== undefined
+                          ? ` lastSyncError=${toSingleSafeLine(hub.lastSyncError, hub.lastSyncError)}`
+                          : "";
+                      lines.push(
+                        `OutboxHub: url=${hub.hubUrl}${rolePart} auth=${hub.authState} pendingCount=${String(hub.pendingCount)} pendingBytes=${String(hub.pendingBytes)} ackedCount=${String(hub.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
+                      );
+                    }
                     for (const proc of diagnostics.workerPool
                       .managedProcesses) {
                       lines.push(
