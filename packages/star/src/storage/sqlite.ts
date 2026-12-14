@@ -68,6 +68,8 @@ import {
 } from "@star/protocol";
 import { z } from "zod";
 
+import { canonicalizePath, findManagedWorktreeRoot } from "../shared/paths.ts";
+
 export type StarStorageOptions = {
   readonly dbPath: string;
   readonly stateDir: string;
@@ -84,6 +86,7 @@ export type AcceptInvokeInput = {
   readonly requestedTarget: ExecutionTarget;
   readonly effortSelection: EffortSelection;
   readonly workspace: Workspace;
+  readonly inheritedWorktreePath?: string;
   readonly prompt: string;
   readonly archiveMode: ArchiveMode;
   readonly archiveHubUrl?: string;
@@ -120,6 +123,7 @@ export type AcceptCreateInput = {
   readonly requestedTarget: ExecutionTarget;
   readonly effortSelection: EffortSelection;
   readonly workspace: Workspace;
+  readonly inheritedWorktreePath?: string;
   readonly archiveMode: ArchiveMode;
   readonly archiveHubUrl?: string;
 };
@@ -546,6 +550,10 @@ export class StarStorage {
     return this.#nodeId;
   }
 
+  get stateDir(): string {
+    return this.#stateDir;
+  }
+
   setOnOutboxEnqueued(listener: (() => void) | undefined): void {
     this.#onOutboxEnqueued = listener;
   }
@@ -804,6 +812,10 @@ export class StarStorage {
     this.#ensureColumn("outbox", "session_id", "TEXT");
     this.#ensureColumn("outbox", "conflict_error", "TEXT");
     this.#ensureColumn("turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn("sessions", "inherited_worktree_path", "TEXT");
+    this.#db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_sessions_inherited_worktree ON sessions (inherited_worktree_path)",
+    );
   }
 
   #ensureColumn(table: string, column: string, definition: string): void {
@@ -1947,6 +1959,7 @@ export class StarStorage {
     readonly requestedTarget: ExecutionTarget;
     readonly effortSelection: EffortSelection;
     readonly workspace: Workspace;
+    readonly inheritedWorktreePath?: string;
     readonly archiveMode: ArchiveMode;
     readonly archiveHubUrl?: string;
     readonly turnSeqCounter: number;
@@ -1958,12 +1971,12 @@ export class StarStorage {
         `INSERT INTO sessions (
           session_id, node_id, lifecycle, harness, model, effort, effort_selection,
           workspace_mode, requested_cwd, effective_cwd, repo_root, repo_relative_cwd,
-          worktree_path, base_commit, head_commit, dirty_json,
+          worktree_path, inherited_worktree_path, base_commit, head_commit, dirty_json,
           keep_worktree, worktree_retained, preserved_git_ref,
           archive_mode, archive_hub_url, native_context_recoverable,
           turn_seq_counter, transcript_seq_counter, milestone_seq_counter,
           created_at, updated_at
-        ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?)`,
+        ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?)`,
       )
       .run(
         options.sessionId,
@@ -1978,6 +1991,7 @@ export class StarStorage {
         options.workspace.repoRoot ?? null,
         options.workspace.repoRelativeCwd ?? null,
         options.workspace.worktreePath ?? null,
+        options.inheritedWorktreePath ?? null,
         options.workspace.baseCommit ?? null,
         options.workspace.headCommit ?? null,
         options.workspace.dirty !== undefined
@@ -2115,6 +2129,9 @@ export class StarStorage {
         requestedTarget: input.requestedTarget,
         effortSelection: input.effortSelection,
         workspace: input.workspace,
+        ...(input.inheritedWorktreePath !== undefined
+          ? { inheritedWorktreePath: input.inheritedWorktreePath }
+          : {}),
         archiveMode: input.archiveMode,
         ...(input.archiveHubUrl !== undefined
           ? { archiveHubUrl: input.archiveHubUrl }
@@ -2313,6 +2330,9 @@ export class StarStorage {
         requestedTarget: input.requestedTarget,
         effortSelection: input.effortSelection,
         workspace: input.workspace,
+        ...(input.inheritedWorktreePath !== undefined
+          ? { inheritedWorktreePath: input.inheritedWorktreePath }
+          : {}),
         archiveMode: input.archiveMode,
         ...(input.archiveHubUrl !== undefined
           ? { archiveHubUrl: input.archiveHubUrl }
@@ -3968,6 +3988,128 @@ export class StarStorage {
       )
       .all()
       .map((row) => this.#projectSession(asPlainRow(row)));
+  }
+
+  isKnownWorktreePath(candidatePath: string): boolean {
+    const targetCanonical = canonicalizePath(candidatePath);
+    const rows = this.#db
+      .prepare(
+        "SELECT worktree_path FROM sessions WHERE worktree_path IS NOT NULL",
+      )
+      .all();
+    for (const row of rows) {
+      const worktreePath = optStr(asPlainRow(row), "worktree_path");
+      if (
+        worktreePath !== undefined &&
+        canonicalizePath(worktreePath) === targetCanonical
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getSessionInheritedWorktreePath(
+    sessionId: string,
+    worktreesDir: string,
+  ): string | undefined {
+    const row = this.#db
+      .prepare(
+        "SELECT workspace_mode, effective_cwd, inherited_worktree_path FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (row === undefined) {
+      return undefined;
+    }
+    const plain = asPlainRow(row);
+    if (optStr(plain, "workspace_mode") !== "inherit") {
+      return undefined;
+    }
+    const stored = optStr(plain, "inherited_worktree_path");
+    if (stored !== undefined) {
+      return canonicalizePath(stored);
+    }
+    const effectiveCwd = optStr(plain, "effective_cwd");
+    return effectiveCwd !== undefined
+      ? findManagedWorktreeRoot(effectiveCwd, worktreesDir)
+      : undefined;
+  }
+
+  findWorktreeOwnerSession(worktreePath: string): AgentSession | undefined {
+    const targetCanonical = canonicalizePath(worktreePath);
+    const fastRow = this.#db
+      .prepare(
+        "SELECT * FROM sessions WHERE workspace_mode = 'worktree' AND worktree_path IN (?, ?) ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(worktreePath, targetCanonical);
+    if (fastRow !== undefined) {
+      return this.#projectSession(asPlainRow(fastRow));
+    }
+    const rows = this.#db
+      .prepare(
+        "SELECT * FROM sessions WHERE workspace_mode = 'worktree' AND worktree_path IS NOT NULL ORDER BY created_at DESC",
+      )
+      .all();
+    for (const row of rows) {
+      const plain = asPlainRow(row);
+      const rowWt = optStr(plain, "worktree_path");
+      if (rowWt !== undefined && canonicalizePath(rowWt) === targetCanonical) {
+        return this.#projectSession(plain);
+      }
+    }
+    return undefined;
+  }
+
+  listActiveWorktreeUsers(options: {
+    readonly worktreePath: string;
+    readonly worktreesDir: string;
+    readonly excludeSessionId?: string;
+  }): readonly AgentSession[] {
+    const targetCanonical = canonicalizePath(options.worktreePath);
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE lifecycle = 'open'
+            OR EXISTS (
+              SELECT 1 FROM turns
+              WHERE turns.session_id = sessions.session_id
+                AND turns.status IN ('running', 'stopping', 'unknown')
+            )
+         ORDER BY created_at ASC`,
+      )
+      .all();
+    const matches: AgentSession[] = [];
+    for (const rawRow of rows) {
+      const plain = asPlainRow(rawRow);
+      const sessionId = reqStr(plain, "session_id");
+      if (sessionId === options.excludeSessionId) {
+        continue;
+      }
+      const rowWt = optStr(plain, "worktree_path");
+      const rowInherited = optStr(plain, "inherited_worktree_path");
+      const matchesDirect =
+        (rowWt !== undefined && canonicalizePath(rowWt) === targetCanonical) ||
+        (rowInherited !== undefined &&
+          canonicalizePath(rowInherited) === targetCanonical);
+      if (matchesDirect) {
+        matches.push(this.#projectSession(plain));
+        continue;
+      }
+      if (
+        optStr(plain, "workspace_mode") === "inherit" &&
+        rowInherited === undefined
+      ) {
+        const effectiveCwd = optStr(plain, "effective_cwd");
+        if (
+          effectiveCwd !== undefined &&
+          findManagedWorktreeRoot(effectiveCwd, options.worktreesDir) ===
+            targetCanonical
+        ) {
+          matches.push(this.#projectSession(plain));
+        }
+      }
+    }
+    return matches;
   }
 
   getAllSessionIds(): readonly string[] {

@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
+import { sanitizeIsolatedBaseEnv } from "../support/codex-test-env.ts";
 
 void describe("IPC endpoint and SQLite storage", () => {
   void it("produces short Unix socket paths even for deeply nested state dirs", () => {
@@ -40,6 +41,41 @@ void describe("IPC endpoint and SQLite storage", () => {
         ),
       /96/u,
     );
+  });
+
+  void it("strips host STAR_WORKTREES_DIR, STAR_STATE_DIR, and STAR_SOCKET_PATH in sanitizeIsolatedBaseEnv before applying overrides", () => {
+    const cleaned = sanitizeIsolatedBaseEnv({
+      PATH: "/usr/bin",
+      STAR_WORKTREES_DIR: "/host/leaked-worktrees",
+      STAR_STATE_DIR: "/host/leaked-state",
+      STAR_SOCKET_PATH: "/host/leaked.sock",
+      STAR_HUB_URL: "http://host-hub.local",
+      STAR_MANAGED: "1",
+      STAR_FAKE_ACP_CONFIG: "/host/fake.json",
+    });
+    assert.equal(cleaned.PATH, "/usr/bin");
+    assert.equal(cleaned.STAR_WORKTREES_DIR, undefined);
+    assert.equal(cleaned.STAR_STATE_DIR, undefined);
+    assert.equal(cleaned.STAR_SOCKET_PATH, undefined);
+    assert.equal(cleaned.STAR_HUB_URL, undefined);
+    assert.equal(cleaned.STAR_MANAGED, undefined);
+    assert.equal(cleaned.STAR_FAKE_ACP_CONFIG, undefined);
+
+    const withOverrides = sanitizeIsolatedBaseEnv(
+      {
+        STAR_WORKTREES_DIR: "/host/leaked-worktrees",
+        STAR_STATE_DIR: "/host/leaked-state",
+        STAR_SOCKET_PATH: "/host/leaked.sock",
+      },
+      {
+        STAR_WORKTREES_DIR: "/override/worktrees",
+        STAR_STATE_DIR: "/override/state",
+        STAR_SOCKET_PATH: "/override/d.sock",
+      },
+    );
+    assert.equal(withOverrides.STAR_WORKTREES_DIR, "/override/worktrees");
+    assert.equal(withOverrides.STAR_STATE_DIR, "/override/state");
+    assert.equal(withOverrides.STAR_SOCKET_PATH, "/override/d.sock");
   });
 
   void it("persists invoke idempotency, folds equivalent deltas, keeps mismatches & independent calls, and reconciles on restart", () => {
