@@ -877,19 +877,20 @@ export async function executeDaemonStartCommand(
 
 const MAX_STDIN_TOKEN_BYTES = 16 * 1024;
 
+function invokeOptionalControl(target: object, method: string): void {
+  const fn: unknown = Reflect.get(target, method);
+  if (typeof fn === "function") {
+    Reflect.apply(fn, target, []);
+  }
+}
+
 function stopStdinStream(
   stdin: AsyncIterable<string | Uint8Array>,
   iterator: AsyncIterator<string | Uint8Array>,
 ): void {
-  if ("pause" in stdin && typeof stdin.pause === "function") {
-    (stdin as { readonly pause: () => void }).pause();
-  }
-  if ("destroy" in stdin && typeof stdin.destroy === "function") {
-    (stdin as { readonly destroy: () => void }).destroy();
-  }
-  if ("unref" in stdin && typeof stdin.unref === "function") {
-    (stdin as { readonly unref: () => void }).unref();
-  }
+  invokeOptionalControl(stdin, "pause");
+  invokeOptionalControl(stdin, "destroy");
+  invokeOptionalControl(stdin, "unref");
   void iterator.return?.().catch(() => {});
 }
 

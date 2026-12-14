@@ -1,11 +1,5 @@
 import assert from "node:assert/strict";
-import {
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -3037,7 +3031,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
   });
 
   void it("hot-applies persisted config via POST /v1/config/apply, preserves in-memory config on 409 corrupt, and prunes retired hubs post-drain", async () => {
-    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "star-coord-apply-")));
+    const dir = realpathSync(
+      mkdtempSync(path.join(tmpdir(), "star-coord-apply-")),
+    );
     const dbPath = path.join(dir, "star.sqlite");
 
     let srvA: ReturnType<typeof createServer> | undefined;
@@ -3284,7 +3280,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
   });
 
   void it("clears ephemeral env default on clearEphemeralDefault while retaining ephemeral token for existing backlog", async () => {
-    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "star-coord-ephem-")));
+    const dir = realpathSync(
+      mkdtempSync(path.join(tmpdir(), "star-coord-ephem-")),
+    );
     const dbPath = path.join(dir, "star.sqlite");
     const hubA = "http://hub-ephemeral.test:4310";
     let coord: DaemonCoordinator | undefined;
@@ -3427,9 +3425,11 @@ void describe("Outbox storage and OutboxSyncer", () => {
       mkdtempSync(path.join(tmpdir(), "star-coord-backoff-")),
     );
     const dbPath = path.join(dir, "star.sqlite");
-    let rejectWithError = true;
-    let attemptCount = 0;
-    let ackedSession = false;
+    const serverState = {
+      rejectWithError: true,
+      attemptCount: 0,
+      ackedSession: false,
+    };
     let srv: ReturnType<typeof createServer> | undefined;
     let coord: DaemonCoordinator | undefined;
     try {
@@ -3438,8 +3438,8 @@ void describe("Outbox storage and OutboxSyncer", () => {
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
           if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
-            attemptCount += 1;
-            if (rejectWithError) {
+            serverState.attemptCount += 1;
+            if (serverState.rejectWithError) {
               res.writeHead(503, { "content-type": "text/plain" });
               res.end("temporarily unavailable");
               return;
@@ -3448,7 +3448,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
               JSON.parse(Buffer.concat(chunks).toString("utf8")),
             );
             if (body.sessions.length > 0) {
-              ackedSession = true;
+              serverState.ackedSession = true;
             }
             const ack = hubIngestBatchAckSchema.parse({
               acked: [
@@ -3524,15 +3524,15 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
 
       const waitDeadline = Date.now() + 8000;
-      while (attemptCount < 5 && Date.now() < waitDeadline) {
+      while (serverState.attemptCount < 5 && Date.now() < waitDeadline) {
         await new Promise((r) => setTimeout(r, 30));
       }
       assert.ok(
-        attemptCount >= 5,
-        `Expected >= 5 failed attempts, got ${String(attemptCount)}`,
+        serverState.attemptCount >= 5,
+        `Expected >= 5 failed attempts, got ${String(serverState.attemptCount)}`,
       );
 
-      rejectWithError = false;
+      serverState.rejectWithError = false;
       const app = createDaemonApp(coord);
       const applyRes = await app.request("/v1/config/apply", {
         method: "POST",
@@ -3546,11 +3546,11 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.equal(applyRes.status, 200);
 
       const syncDeadline = Date.now() + 600;
-      while (!ackedSession && Date.now() < syncDeadline) {
+      while (!serverState.ackedSession && Date.now() < syncDeadline) {
         await new Promise((r) => setTimeout(r, 20));
       }
       assert.equal(
-        ackedSession,
+        serverState.ackedSession,
         true,
         "Expected same-token --auth-only apply to clear backoff and deliver immediately",
       );

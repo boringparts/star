@@ -422,7 +422,8 @@ export async function executeConfigureNode(options: {
     const shouldPrune = !op.authOnly && (op.noHub || op.hubUrl !== undefined);
     const diskLostPriorState = existingDisk.kind !== "ok";
     const preserveInMemoryDefaultHub =
-      diskLostPriorState && (op.authOnly || (!op.noHub && op.hubUrl === undefined));
+      diskLostPriorState &&
+      (op.authOnly || (!op.noHub && op.hubUrl === undefined));
     const applied = await applyRunningDaemonConfig({
       env: options.env,
       status,

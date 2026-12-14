@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -13,6 +12,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
@@ -22,12 +22,12 @@ import { createInterface } from "node:readline";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { executeSetupCommand } from "../../src/cli/handlers.ts";
 import {
   createStarClient,
   isStarClientError,
   type StarClientErrorCategory,
 } from "../../src/client/index.ts";
-import { executeSetupCommand } from "../../src/cli/handlers.ts";
 import {
   ensureNodeIdentityAnchor,
   readNodeConfig,
@@ -1417,7 +1417,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     assert.equal(readFileSync(externalTarget, "utf8"), externalBody);
 
     // 2. config.json as dangling symlink -> treated as corrupt (never missing), write refused, target not created.
-    rmSync(configPath);
+    unlinkSync(configPath);
     const danglingTarget = path.join(sb.rootDir, "dangling-target.json");
     symlinkSync(danglingTarget, configPath);
     await expectStarError(client.configureNode({ noHub: true }), {
@@ -1427,7 +1427,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     assert.equal(lstatSync(configPath).isSymbolicLink(), true);
 
     // 3. config.json as a directory -> EISDIR / non-regular write blocked with StarClientError and exit code 1.
-    rmSync(configPath);
+    unlinkSync(configPath);
     mkdirSync(configPath);
     await expectStarError(client.configureNode({ noHub: true }), {
       category: "config_conflict",
@@ -1482,7 +1482,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       env: sb.env,
     });
     assert.equal(cliAnchorSym.exitCode, 1);
-    rmSync(anchorPath);
+    unlinkSync(anchorPath);
 
     // 6. daemon.endpoint as symlink -> daemon refuses to follow or overwrite external file.
     const victimEndpointFile = path.join(sb.rootDir, "victim-endpoint.txt");
@@ -1729,11 +1729,30 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         if (res.status !== 200) {
           return undefined;
         }
-        return (await res.json()) as {
-          readonly session: {
-            readonly lifecycle: string;
-            readonly workspace: { readonly worktreeRetained: boolean };
-          };
+        const raw: unknown = await res.json();
+        if (
+          typeof raw !== "object" ||
+          raw === null ||
+          !("session" in raw) ||
+          typeof raw.session !== "object" ||
+          raw.session === null ||
+          !("lifecycle" in raw.session) ||
+          typeof raw.session.lifecycle !== "string" ||
+          !("workspace" in raw.session) ||
+          typeof raw.session.workspace !== "object" ||
+          raw.session.workspace === null ||
+          !("worktreeRetained" in raw.session.workspace) ||
+          typeof raw.session.workspace.worktreeRetained !== "boolean"
+        ) {
+          throw new Error("Unexpected Hub session detail payload");
+        }
+        return {
+          session: {
+            lifecycle: raw.session.lifecycle,
+            workspace: {
+              worktreeRetained: raw.session.workspace.worktreeRetained,
+            },
+          },
         };
       };
 
@@ -1742,7 +1761,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         async () => {
           const detail = await fetchHubSession(hubA.baseUrl, readA);
           return detail?.session.lifecycle === "closed" &&
-            detail.session.workspace.worktreeRetained === true
+            detail.session.workspace.worktreeRetained
             ? detail
             : undefined;
         },
@@ -2123,11 +2142,29 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
     // 2. Real CLI subprocess with open stdin pipe exits cleanly with exitCode 1 on SIGTERM (not hanging or 70).
     const cliEntry = path.join(packageRoot, "src", "cli.ts");
+    const preloadPath = path.join(sb.rootDir, "stdin-ready-preload.mjs");
+    writeFileSync(
+      preloadPath,
+      [
+        'import fs from "node:fs";',
+        'process.stdin.once("newListener", (event) => {',
+        '  if (event === "readable" || event === "data") {',
+        "    setImmediate(() => {",
+        '      fs.writeSync(3, "ready\\n");',
+        "    });",
+        "  }",
+        "});",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
     const child = spawn(
       process.execPath,
       [
         "--disable-warning=ExperimentalWarning",
         "--conditions=source",
+        "--import",
+        preloadPath,
         cliEntry,
         "setup",
         "--hub-url",
@@ -2137,7 +2174,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       {
         cwd: sb.rootDir,
         env: sb.env,
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe", "pipe"],
       },
     );
     let stdout = "";
@@ -2151,6 +2188,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       stderr += chunk;
     });
 
+    const readyPipe = child.stdio[3];
     const exitResult = await new Promise<{
       readonly code: number | null;
       readonly signal: NodeJS.Signals | null;
@@ -2158,10 +2196,18 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       const killer = setTimeout(() => {
         child.kill("SIGKILL");
         reject(new Error("CLI subprocess hung on stdin read after SIGTERM"));
-      }, 5000);
-      setTimeout(() => {
-        child.kill("SIGTERM");
-      }, 150);
+      }, 10_000);
+      let readyBuf = "";
+      let signaled = false;
+      readyPipe?.on("data", (chunk: unknown) => {
+        readyBuf += Buffer.isBuffer(chunk)
+          ? chunk.toString("utf8")
+          : String(chunk);
+        if (!signaled && readyBuf.includes("ready")) {
+          signaled = true;
+          child.kill("SIGTERM");
+        }
+      });
       child.once("error", (err) => {
         clearTimeout(killer);
         reject(err);

@@ -366,7 +366,10 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
       readonly kind: "corrupt";
       readonly filePath: string;
       readonly error: string;
-      readonly corruptReason: Exclude<NodeFileCorruptReason, "node_id_conflict">;
+      readonly corruptReason: Exclude<
+        NodeFileCorruptReason,
+        "node_id_conflict"
+      >;
     } {
   let lstat;
   try {
@@ -607,11 +610,7 @@ export function ensureNodeIdentityAnchor(
     nodeId,
     initializedAt: new Date().toISOString(),
   });
-  writeJsonFile0600Atomic(
-    existing.anchorPath,
-    initial,
-    "node identity anchor",
-  );
+  writeJsonFile0600Atomic(existing.anchorPath, initial, "node identity anchor");
   return readNodeIdentityAnchor(stateDirRealpath);
 }
 

@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1655,7 +1656,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.equal(lstatSync(cfgLink).isSymbolicLink(), true);
       assert.equal(readFileSync(extConfig, "utf8"), extBody);
 
-      rmSync(cfgLink);
+      unlinkSync(cfgLink);
       const danglingCfgTarget = path.join(dir, "dangling-cfg.json");
       symlinkSync(danglingCfgTarget, cfgLink);
       assert.equal(readNodeConfig(symDir).kind, "corrupt");
@@ -1672,7 +1673,10 @@ void describe("IPC endpoint and SQLite storage", () => {
       const anchorLink = path.join(symDir, "node-identity.json");
       symlinkSync(path.join(dir, "dangling-anchor.json"), anchorLink);
       assert.equal(readNodeIdentityAnchor(symDir).kind, "corrupt");
-      assert.equal(ensureNodeIdentityAnchor(symDir, "node-sym").kind, "corrupt");
+      assert.equal(
+        ensureNodeIdentityAnchor(symDir, "node-sym").kind,
+        "corrupt",
+      );
       assert.equal(existsSync(path.join(dir, "dangling-anchor.json")), false);
 
       // Read-only owner directory (0o500) must not have write permissions restored by writeNodeConfigAtomic.
