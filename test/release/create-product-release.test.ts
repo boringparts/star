@@ -915,6 +915,12 @@ void describe("product release notes, four-document gate, and GitHub Release sta
     assert.ok(body.includes(fixture.amd64.imageId));
     assert.ok(body.includes(fixture.arm64.platformManifestDigest));
     assert.ok(body.includes(fixture.arm64.imageId));
+    assert.ok(
+      body.includes(
+        "follow the **Breaking Changes & Upgrade Order** guidance in the target release notes before upgrading nodes or Hub instances.",
+      ),
+    );
+    assert.ok(!body.includes("guidance above"));
 
     // Missing changelog section -> RELEASE_NOTES_MISSING.
     await assert.rejects(
@@ -1028,6 +1034,11 @@ void describe("product release notes, four-document gate, and GitHub Release sta
     assert.match(inlineBreakingNotes.body, /### Impact/u);
     assert.match(inlineBreakingNotes.body, /### Upgrade Order/u);
     assert.match(inlineBreakingNotes.body, /### Migration Requirements/u);
+    assert.ok(
+      inlineBreakingNotes.body.includes(
+        "follow the **Breaking Changes & Upgrade Order** guidance above before upgrading nodes or Hub instances.",
+      ),
+    );
     assert.ok(!/@star\//u.test(inlineBreakingNotes.body));
 
     // Also verify createProductRelease propagates RELEASE_NOTES_MIGRATION_MISSING with ZERO writes.

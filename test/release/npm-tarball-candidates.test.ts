@@ -312,12 +312,14 @@ void describe("npm tarball candidate preparation and verification", () => {
       const versionMismatchDir = path.join(tempRoot, "version-mismatch");
       const { manifest: versionManifest } =
         await copyPreparedBatchInto(versionMismatchDir);
+      const mismatchedVersion =
+        versionManifest.productVersion === "9.9.9" ? "8.8.8" : "9.9.9";
       await expectNpmCandidateError(
         () =>
           readVerifiedNpmCandidate(
             versionMismatchDir,
             "@boringparts/star",
-            "9.9.9",
+            mismatchedVersion,
           ),
         "CANDIDATE_VERSION_MISMATCH",
       );
@@ -328,7 +330,7 @@ void describe("npm tarball candidate preparation and verification", () => {
             ...versionManifest,
             packages: versionManifest.packages.map((pkg) =>
               pkg.name === "@boringparts/star"
-                ? { ...pkg, version: "0.1.0" }
+                ? { ...pkg, version: mismatchedVersion }
                 : pkg,
             ),
           },

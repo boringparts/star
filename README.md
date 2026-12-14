@@ -137,7 +137,7 @@ export STAR_HUB_READ_TOKEN="$(openssl rand -hex 24)"
 docker compose up -d
 ```
 
-- By default, `compose.yaml` binds `127.0.0.1:4310` (`STAR_HUB_BIND_HOST` / `STAR_HUB_PORT`), persists SQLite storage at `/data/hub.sqlite` (`STAR_HUB_DB_PATH`) on the named Docker volume `hub_data`, and pulls `ghcr.io/boringparts/star-hub:latest` (override via `STAR_HUB_IMAGE`).
+- By default, `compose.yaml` binds `127.0.0.1:4310` (`STAR_HUB_BIND_HOST` / `STAR_HUB_PORT`), persists archive data at `/data/hub.sqlite` (`STAR_HUB_DB_PATH`) on the named Docker volume `hub_data`, and pulls `ghcr.io/boringparts/star-hub:latest` (override via `STAR_HUB_IMAGE`).
 
 3. Verify the Hub health check (`/healthz` returns HTTP `200` with `{"status":"ok"}`):
 

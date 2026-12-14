@@ -883,10 +883,24 @@ void describe("product release plan and Changesets synchronization", () => {
   void it("rejects invalid public package metadata with PUBLIC_MANIFEST_INVALID", async () => {
     const workspace = await createIsolatedWorkspace();
     try {
-      await updateJsonFile(
-        path.join(workspace.rootDir, "packages/star/package.json"),
-        (manifest) => ({ ...manifest, license: "ISC" }),
+      const starManifestPath = path.join(
+        workspace.rootDir,
+        "packages/star/package.json",
       );
+      const starHubManifestPath = path.join(
+        workspace.rootDir,
+        "packages/star-hub/package.json",
+      );
+      const baselineStarManifest = await readFile(starManifestPath, "utf8");
+      const baselineStarHubManifest = await readFile(
+        starHubManifestPath,
+        "utf8",
+      );
+
+      await updateJsonFile(starManifestPath, (manifest) => ({
+        ...manifest,
+        license: "ISC",
+      }));
       await expectReleasePlanError(
         () =>
           resolveProductReleasePlan({
@@ -897,14 +911,11 @@ void describe("product release plan and Changesets synchronization", () => {
         /license/u,
       );
 
-      await cp(
-        path.join(REPO_ROOT, "packages/star/package.json"),
-        path.join(workspace.rootDir, "packages/star/package.json"),
-      );
-      await updateJsonFile(
-        path.join(workspace.rootDir, "packages/star-hub/package.json"),
-        (manifest) => ({ ...manifest, engines: { node: ">=20.0.0" } }),
-      );
+      await writeFile(starManifestPath, baselineStarManifest, "utf8");
+      await updateJsonFile(starHubManifestPath, (manifest) => ({
+        ...manifest,
+        engines: { node: ">=20.0.0" },
+      }));
       await expectReleasePlanError(
         () =>
           resolveProductReleasePlan({
@@ -915,14 +926,11 @@ void describe("product release plan and Changesets synchronization", () => {
         /engines\.node/u,
       );
 
-      await cp(
-        path.join(REPO_ROOT, "packages/star-hub/package.json"),
-        path.join(workspace.rootDir, "packages/star-hub/package.json"),
-      );
-      await updateJsonFile(
-        path.join(workspace.rootDir, "packages/star/package.json"),
-        (manifest) => ({ ...manifest, bin: { wrong: "./dist/cli.js" } }),
-      );
+      await writeFile(starHubManifestPath, baselineStarHubManifest, "utf8");
+      await updateJsonFile(starManifestPath, (manifest) => ({
+        ...manifest,
+        bin: { wrong: "./dist/cli.js" },
+      }));
       await expectReleasePlanError(
         () =>
           resolveProductReleasePlan({
@@ -933,17 +941,11 @@ void describe("product release plan and Changesets synchronization", () => {
         /bin\.star/u,
       );
 
-      await cp(
-        path.join(REPO_ROOT, "packages/star/package.json"),
-        path.join(workspace.rootDir, "packages/star/package.json"),
-      );
-      await updateJsonFile(
-        path.join(workspace.rootDir, "packages/star-hub/package.json"),
-        (manifest) => ({
-          ...manifest,
-          publishConfig: { access: "restricted" },
-        }),
-      );
+      await writeFile(starManifestPath, baselineStarManifest, "utf8");
+      await updateJsonFile(starHubManifestPath, (manifest) => ({
+        ...manifest,
+        publishConfig: { access: "restricted" },
+      }));
       await expectReleasePlanError(
         () =>
           resolveProductReleasePlan({

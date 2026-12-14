@@ -1297,6 +1297,10 @@ export async function generateProductReleaseNotes(
   sections.push(changeBlocks.join("\n"));
 
   const minorSeries = `${String(parsedSemver.major)}.${String(parsedSemver.minor)}.x`;
+  const upgradeGuidanceLocation =
+    breakingDetails !== undefined
+      ? "guidance above"
+      : "guidance in the target release notes";
   const installSection = [
     "## Installation & Deployment",
     "",
@@ -1324,7 +1328,7 @@ export async function generateProductReleaseNotes(
     "",
     "### Compatibility",
     `- \`@boringparts/star\`, \`@boringparts/star-hub\`, and \`${imageRepo}\` share synchronized version \`${productVersion}\` from the same verified commit and can be installed or upgraded independently.`,
-    `- Within the \`${minorSeries}\` minor series, patch updates remain backwards compatible. For \`0.x\` cross-minor upgrades carrying breaking changes, follow the **Breaking Changes & Upgrade Order** guidance above before upgrading nodes or Hub instances.`,
+    `- Within the \`${minorSeries}\` minor series, patch updates remain backwards compatible. For \`0.x\` cross-minor upgrades carrying breaking changes, follow the **Breaking Changes & Upgrade Order** ${upgradeGuidanceLocation} before upgrading nodes or Hub instances.`,
   ].join("\n");
   sections.push(installSection);
 
