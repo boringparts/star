@@ -17,10 +17,10 @@ import { z } from "zod";
 import {
   normalizeHubUrl,
   resolveArchiveConfig,
-  type NormalizedHubUrlResult,
+  type NormalizeHubUrlResult,
 } from "./env.ts";
 
-export { normalizeHubUrl, type NormalizedHubUrlResult };
+export { normalizeHubUrl, type NormalizeHubUrlResult };
 
 export const nodeIdentityAnchorSchema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -54,11 +54,11 @@ export const persistedNodeConfigSchema = z
           path: ["hubs", url],
           message: normalized.message,
         });
-      } else if (normalized.url !== url) {
+      } else if (normalized.hubUrl !== url) {
         ctx.addIssue({
           code: "custom",
           path: ["hubs", url],
-          message: `Hub key '${url}' must be canonicalized as '${normalized.url}'.`,
+          message: `Hub key '${url}' must be canonicalized as '${normalized.hubUrl}'.`,
         });
       }
     }
@@ -71,11 +71,11 @@ export const persistedNodeConfigSchema = z
           message: normalized.message,
         });
       } else {
-        if (normalized.url !== cfg.defaultHubUrl) {
+        if (normalized.hubUrl !== cfg.defaultHubUrl) {
           ctx.addIssue({
             code: "custom",
             path: ["defaultHubUrl"],
-            message: `defaultHubUrl '${cfg.defaultHubUrl}' must be canonicalized as '${normalized.url}'.`,
+            message: `defaultHubUrl '${cfg.defaultHubUrl}' must be canonicalized as '${normalized.hubUrl}'.`,
           });
         }
         const cred = cfg.hubs[cfg.defaultHubUrl];
@@ -160,7 +160,7 @@ export function computePersistedConfigDigest(
   config: PersistedNodeConfig,
 ): string {
   const hubFingerprints: Record<string, string> = {};
-  for (const url of Object.keys(config.hubs).sort()) {
+  for (const url of Object.keys(config.hubs).toSorted()) {
     const entry = config.hubs[url];
     if (entry !== undefined) {
       hubFingerprints[url] = fingerprintToken(entry.ingestToken);

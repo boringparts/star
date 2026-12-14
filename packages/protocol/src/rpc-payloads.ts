@@ -5,7 +5,10 @@ import {
   harnessHealthSchema,
   rawCatalogSchema,
 } from "./catalog.ts";
-import { daemonDiagnosticsSchema } from "./diagnostics.ts";
+import {
+  daemonDiagnosticsSchema,
+  hubOutboxAuthStateSchema,
+} from "./diagnostics.ts";
 import {
   attachmentIdSchema,
   entryIdSchema,
@@ -84,6 +87,7 @@ export type CreateSessionRequest = z.output<typeof createSessionRequestSchema>;
 export const createSessionResponseSchema = z.object({
   session: agentSessionSchema,
   idempotentReplay: z.boolean(),
+  reused: z.boolean().optional(),
 });
 export type CreateSessionResponse = z.output<
   typeof createSessionResponseSchema
@@ -110,6 +114,7 @@ export const invokeResponseSchema = z.object({
   session: agentSessionSchema,
   turn: turnSchema,
   idempotentReplay: z.boolean(),
+  reused: z.boolean().optional(),
 });
 export type InvokeResponse = z.output<typeof invokeResponseSchema>;
 
@@ -247,8 +252,11 @@ export const sessionArchiveSyncStatusSchema = z.object({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   state: z.enum(["local_only", "pending", "confirmed"]),
+  authState: hubOutboxAuthStateSchema.optional(),
   pendingCount: z.number().int().nonnegative(),
   pendingBytes: z.number().int().nonnegative(),
+  lastFactAckAt: isoTimestampSchema.optional(),
+  lastHeartbeatAt: isoTimestampSchema.optional(),
   lastSyncAt: isoTimestampSchema.optional(),
   lastNodeContactAt: isoTimestampSchema.optional(),
   lastSyncError: z.string().min(1).optional(),

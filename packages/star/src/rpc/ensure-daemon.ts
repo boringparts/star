@@ -662,12 +662,10 @@ async function fetchRichDaemonStatus(options: {
     const client = hc<DaemonApi>("http://star.local", {
       fetch: options.ipcFetch,
     });
-    let res: Response;
-    try {
-      res = await client.v1.daemon.status.$get(undefined, {
+    const res = await (() =>
+      client.v1.daemon.status.$get(undefined, {
         init: { signal: controller.signal },
-      });
-    } catch (error) {
+      }))().catch((error: unknown) => {
       if (options.signal?.aborted) {
         throw toAbortError(options.signal.reason);
       }
@@ -703,7 +701,7 @@ async function fetchRichDaemonStatus(options: {
         cause: error,
         retryable: true,
       });
-    }
+    });
 
     if (res.status === 404) {
       // Lightweight test stubs that only serve /healthz return HTTP 404 here.

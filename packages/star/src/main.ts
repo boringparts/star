@@ -200,6 +200,9 @@ function formatSessionArchiveSyncSummary(
       "session-wide",
       `count=${String(sync.pendingCount)}`,
       `bytes=${String(sync.pendingBytes)}`,
+      ...(sync.authState !== undefined && sync.authState !== "ok"
+        ? [`auth=${sync.authState}`]
+        : []),
       ...(nodeContact !== undefined
         ? [`nodeLastContactAt=${nodeContact}`]
         : []),
@@ -377,18 +380,19 @@ function mapDaemonCommandFailure<
     });
   }
   const payload = buildDaemonFailurePayload(failure);
-  switch (variant) {
-    case "protocolIncompatible":
-      return outcome.failure.protocolIncompatible(payload);
-    case "addressInUse":
-      return outcome.failure.addressInUse(payload);
-    case "nodeConflict":
-      return outcome.failure.nodeConflict(payload);
-    case "unresponsive":
-      return outcome.failure.unresponsive(payload);
-    case "rejected":
-      return outcome.failure.rejected(payload);
+  if (variant === "protocolIncompatible") {
+    return outcome.failure.protocolIncompatible(payload);
   }
+  if (variant === "addressInUse") {
+    return outcome.failure.addressInUse(payload);
+  }
+  if (variant === "nodeConflict") {
+    return outcome.failure.nodeConflict(payload);
+  }
+  if (variant === "unresponsive") {
+    return outcome.failure.unresponsive(payload);
+  }
+  return outcome.failure.rejected(payload);
 }
 
 function formatDaemonStatusText(payload: DaemonStatusResult) {
@@ -551,6 +555,7 @@ function presentInvokeOrSendResult<
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
         readonly idempotentReplay: boolean;
+        readonly reused: boolean;
       }) => TAccepted;
       completed: (p: {
         readonly sessionId: string;
@@ -565,6 +570,7 @@ function presentInvokeOrSendResult<
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
         readonly idempotentReplay: boolean;
+        readonly reused: boolean;
       }) => TCompleted;
     };
     readonly failure: {
@@ -647,6 +653,7 @@ function presentInvokeOrSendResult<
         ? { archiveHubUrl: result.session.archiveHubUrl }
         : {}),
       idempotentReplay: result.idempotentReplay,
+      reused: result.idempotentReplay,
     });
   }
 
@@ -672,6 +679,7 @@ function presentInvokeOrSendResult<
         ? { archiveHubUrl: result.session.archiveHubUrl }
         : {}),
       idempotentReplay: result.idempotentReplay,
+      reused: result.idempotentReplay,
     });
   }
 
@@ -971,6 +979,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   : {}),
                 turnCount: res.session.turnCount,
                 idempotentReplay: res.idempotentReplay,
+                reused: res.idempotentReplay,
               });
             },
           });
@@ -2468,6 +2477,27 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       `Storage: dbBytes=${String(diagnostics.storage.dbBytes)} blobBytes=${String(diagnostics.storage.blobBytes)}${diskAvail} capacityBlocked=${String(diagnostics.storage.capacityBlocked)} gaps=${String(diagnostics.transcriptGapsCount)}`,
                       `Outbox:${outboxHub} pendingCount=${String(diagnostics.outbox.pendingCount)} pendingBytes=${String(diagnostics.outbox.pendingBytes)} ackedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
                     ];
+                    for (const hub of diagnostics.outbox.hubs ?? []) {
+                      const rolePart =
+                        hub.isDefault === true
+                          ? " default=true"
+                          : " default=false";
+                      const factAckPart =
+                        hub.lastFactAckAt !== undefined
+                          ? ` lastFactAckAt=${hub.lastFactAckAt}`
+                          : "";
+                      const heartbeatPart =
+                        hub.lastHeartbeatAt !== undefined
+                          ? ` lastHeartbeatAt=${hub.lastHeartbeatAt}`
+                          : "";
+                      const hubErrPart =
+                        hub.lastSyncError !== undefined
+                          ? ` lastSyncError=${toSingleSafeLine(hub.lastSyncError, hub.lastSyncError)}`
+                          : "";
+                      lines.push(
+                        `OutboxHub: url=${hub.hubUrl}${rolePart} auth=${hub.authState} pendingCount=${String(hub.pendingCount)} pendingBytes=${String(hub.pendingBytes)} ackedCount=${String(hub.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
+                      );
+                    }
                     for (const proc of diagnostics.workerPool
                       .managedProcesses) {
                       lines.push(

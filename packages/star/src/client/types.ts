@@ -114,6 +114,54 @@ export type GetStatusInput = {
 /** Discriminated union returned by `StarClient.getStatus`. */
 export type StatusResult = SessionStatusResponse | TurnStatusResponse;
 
+/** Input for creating an unstarted agent session with an explicit target and workspace. */
+export type CreateSessionInput = {
+  readonly harness: HarnessId;
+  readonly model: string;
+  readonly effort?: string;
+  readonly workspace: WorkspaceMode;
+  readonly cwd?: string;
+  readonly requestId?: string;
+};
+
+/** Receipt returned immediately after durable session creation or idempotent replay. */
+export type CreateSessionResult = {
+  readonly session: AgentSession;
+  readonly reused: boolean;
+};
+
+/** Input for dispatching a prompt turn to an existing open agent session. */
+export type SendTurnInput = {
+  readonly sessionId: SessionId;
+  readonly prompt: string;
+  readonly requestId?: string;
+};
+
+/** Receipt returned immediately after durable turn acceptance or idempotent replay. */
+export type SendTurnResult = {
+  readonly session: AgentSession;
+  readonly turn: Turn;
+  readonly reused: boolean;
+};
+
+/** Input for atomically creating a session and dispatching its first turn. */
+export type InvokeInput = {
+  readonly harness: HarnessId;
+  readonly model: string;
+  readonly effort?: string;
+  readonly workspace: WorkspaceMode;
+  readonly cwd?: string;
+  readonly prompt: string;
+  readonly requestId?: string;
+};
+
+/** Receipt returned immediately after atomic session and first-turn acceptance or idempotent replay. */
+export type InvokeResult = {
+  readonly session: AgentSession;
+  readonly turn: Turn;
+  readonly reused: boolean;
+};
+
 /**
  * Typed Node.js client for interacting with the local `star` node daemon
  * over IPC without spawning a shell or bypassing daemon rules.
@@ -144,4 +192,19 @@ export interface StarClient {
 
   /** Starts the local node daemon (or returns the active compatible daemon identity). */
   startDaemon(options?: RequestCallOptions): Promise<DaemonStatusResult>;
+
+  createSession(
+    input: CreateSessionInput,
+    options?: RequestCallOptions,
+  ): Promise<CreateSessionResult>;
+
+  sendTurn(
+    input: SendTurnInput,
+    options?: RequestCallOptions,
+  ): Promise<SendTurnResult>;
+
+  invoke(
+    input: InvokeInput,
+    options?: RequestCallOptions,
+  ): Promise<InvokeResult>;
 }
