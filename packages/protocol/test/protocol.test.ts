@@ -511,8 +511,10 @@ void describe("@star/protocol domain contracts", () => {
         updatedAt: now,
       },
       idempotentReplay: false,
+      reused: false,
     });
     assert.equal(createdRes.session.summaryStatus, "created");
+    assert.equal(createdRes.reused, false);
 
     const sendOk = sendTurnRequestSchema.parse({
       prompt: "continue work",
@@ -534,7 +536,22 @@ void describe("@star/protocol domain contracts", () => {
       false,
     );
 
-    assert.equal(typeof sendTurnResponseSchema.parse, "function");
+    const sentRes = sendTurnResponseSchema.parse({
+      session: createdRes.session,
+      turn: {
+        turnId: "trn_s1",
+        sessionId: "ses_c1",
+        turnSeq: 1,
+        status: "running",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        hasTranscriptGap: false,
+        startedAt: now,
+      },
+      idempotentReplay: true,
+      reused: true,
+    });
+    assert.equal(sentRes.reused, true);
 
     const closeParsed = closeRequestSchema.parse({
       force: true,
