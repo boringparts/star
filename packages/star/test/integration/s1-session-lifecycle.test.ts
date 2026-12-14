@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
+import { resolveStarPaths } from "../../src/shared/paths.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
   packageRoot,
   runSourceCliCommand,
@@ -31,6 +34,15 @@ function git(cwd: string, ...args: readonly string[]): string {
     cwd,
     encoding: "utf8",
   }).trim();
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, and GC", () => {
@@ -1645,6 +1657,15 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
     { timeout: 90_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (ctx) => {
+        // Claim ownership of this node's worktrees root first (as any node does on first worktree/gc use),
+        // then simulate orphan worktrees left behind by an interrupted creation in that owned root.
+        const initGc = await runSourceCliCommand({
+          args: ["gc", "--idle-ms", "0"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(initGc.exitCode, 0, initGc.stderr);
+
         // 1. ME-4: Orphan worktrees (not recorded in SQLite) -> clean orphan removed + ref preserved; dirty orphan retained.
         const orphanGroupDir = path.join(
           ctx.stateDir,
@@ -2004,6 +2025,467 @@ void describe("S1 full session lifecycle, worktree isolation, interrupt/wait, an
             cwd: ctx.repoDir,
             env: clearedEnv,
           });
+        }
+      });
+    },
+  );
+
+  void it(
+    "auto-reverifies surviving workers through CLI queries/rejections and protects missing-PID unknown turns & worktrees",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        const orphanStartedFile = path.join(ctx.rootDir, "cli-orphan.started");
+        const orphanGateFile = path.join(ctx.rootDir, "cli-orphan.gate");
+
+        ctx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "cli-survive-then-exit",
+              turnStartedFile: orphanStartedFile,
+              waitForFileBeforeTurnComplete: orphanGateFile,
+              keepAliveOnStdinEof: true,
+              exitOnTurnFinishWhenStdinClosed: true,
+              resultText: "SURVIVOR_FINISHED",
+            },
+            {
+              matchPrompt: "cli-fast-complete",
+              resultText: "FAST_OK",
+            },
+          ],
+        });
+
+        const completedInv = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "cli-fast-complete",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(completedInv.exitCode, 0, completedInv.stderr);
+        const completedTurnId = parseJsonData<{ readonly turnId: string }>(
+          completedInv.stdout,
+        ).data.turnId;
+
+        const createRes = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(createRes.exitCode, 0, createRes.stderr);
+        const session1 = parseJsonData<{
+          readonly sessionId: string;
+          readonly workspace: { readonly worktreePath?: string };
+        }>(createRes.stdout).data;
+        const wt1 = session1.workspace.worktreePath!;
+        assert.equal(existsSync(wt1), true);
+
+        const detachRes = await runSourceCliCommand({
+          args: [
+            "send",
+            session1.sessionId,
+            "--detach",
+            "-p",
+            "cli-survive-then-exit",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(detachRes.exitCode, 0, detachRes.stderr);
+        const unknownTurnId = parseJsonData<{ readonly turnId: string }>(
+          detachRes.stdout,
+        ).data.turnId;
+
+        while (!existsSync(orphanStartedFile)) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        let orphanPid: number | undefined;
+        const workerDeadline = Date.now() + 4000;
+        while (Date.now() < workerDeadline) {
+          const diag1 = await ctx.readDiagnostics();
+          orphanPid = diag1?.workerPool.managedProcesses.find(
+            (w) => w.activeSessions > 0,
+          )?.pid;
+          if (orphanPid !== undefined) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(typeof orphanPid, "number");
+
+        await ctx.killDaemonForcefully();
+        assert.equal(isPidAlive(orphanPid!), true);
+
+        // Phase 1: survivor still alive -> CLI surfaces `unknown` + readable reason and blocks mutations & GC.
+        const stUnknownText = await runSourceCliCommand({
+          args: ["status", session1.sessionId, "--output", "text"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(stUnknownText.exitCode, 0, stUnknownText.stderr);
+        assert.match(stUnknownText.stdout, /status|unknown/);
+        assert.match(stUnknownText.stdout, /Unknown Reason:/);
+
+        const stUnknownJson = await runSourceCliCommand({
+          args: ["status", session1.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(stUnknownJson.exitCode, 0, stUnknownJson.stderr);
+        const stData = parseJsonData<{
+          readonly latestTurn?: { readonly status: string };
+          readonly unknownReason?: string;
+          readonly unknownDetail?: string;
+        }>(stUnknownJson.stdout).data;
+        assert.equal(stData.latestTurn?.status, "unknown");
+        assert.equal(stData.unknownReason, "daemon_restarted");
+        assert.equal((stData.unknownDetail ?? "").length > 0, true);
+
+        const listUnknown = await runSourceCliCommand({
+          args: ["list"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(listUnknown.exitCode, 0, listUnknown.stderr);
+        const listed1 = parseJsonData<{
+          readonly items: readonly {
+            readonly sessionId: string;
+            readonly summaryStatus: string;
+            readonly latestTurnStatus?: string;
+          }[];
+        }>(listUnknown.stdout).data.items.find(
+          (item) => item.sessionId === session1.sessionId,
+        );
+        assert.equal(listed1?.summaryStatus, "unknown");
+        assert.equal(listed1?.latestTurnStatus, "unknown");
+
+        const waitUnknown = await runSourceCliCommand({
+          args: ["wait", session1.sessionId, "--output", "text"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+          waitTimeoutMs: 5000,
+        });
+        assert.equal(waitUnknown.exitCode, 1);
+        assert.match(waitUnknown.stderr, /UnverifiedTargets:/);
+        assert.match(waitUnknown.stderr, new RegExp(unknownTurnId));
+
+        const waitAny = await runSourceCliCommand({
+          args: ["wait", "--any", completedTurnId, unknownTurnId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+          waitTimeoutMs: 5000,
+        });
+        assert.equal(waitAny.exitCode, 0, waitAny.stderr);
+        assert.equal(
+          parseJsonData<{ readonly satisfied: boolean }>(waitAny.stdout).data
+            .satisfied,
+          true,
+        );
+
+        const waitAll = await runSourceCliCommand({
+          args: ["wait", "--all", completedTurnId, unknownTurnId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+          waitTimeoutMs: 5000,
+        });
+        assert.equal(waitAll.exitCode, 1);
+        const waitAllData = parseJsonFailure<{
+          readonly satisfied: boolean;
+          readonly unknownTurnIds: readonly string[];
+          readonly unknownReasons?: Readonly<Record<string, string>>;
+        }>(waitAll.stderr).data;
+        assert.equal(waitAllData.satisfied, false);
+        assert.deepEqual(waitAllData.unknownTurnIds, [unknownTurnId]);
+        assert.equal(
+          (waitAllData.unknownReasons?.[unknownTurnId] ?? "").length > 0,
+          true,
+        );
+
+        const sendBlocked = await runSourceCliCommand({
+          args: ["send", session1.sessionId, "-p", "cli-fast-complete"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(sendBlocked.exitCode, 1);
+        assert.equal(
+          parseJsonFailure<{ readonly code: string }>(sendBlocked.stderr).data
+            .code,
+          "ACTIVE_TURN_RUNNING",
+        );
+
+        const closeBlocked = await runSourceCliCommand({
+          args: ["close", session1.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeBlocked.exitCode, 1);
+        assert.equal(
+          parseJsonFailure<{ readonly code: string }>(closeBlocked.stderr).data
+            .code,
+          "ACTIVE_TURN_RUNNING",
+        );
+        assert.equal(existsSync(wt1), true);
+
+        const gcBlocked = await runSourceCliCommand({
+          args: ["gc", "--idle-ms", "0"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(gcBlocked.exitCode, 0, gcBlocked.stderr);
+        const gcBlockedData = parseJsonData<{
+          readonly removedWorktreePaths: readonly string[];
+          readonly retainedWorktreePaths: readonly string[];
+        }>(gcBlocked.stdout).data;
+        assert.equal(gcBlockedData.removedWorktreePaths.includes(wt1), false);
+        assert.equal(existsSync(wt1), true);
+
+        // Phase 2: survivor exits later -> next CLI calls converge unknown -> lost WITHOUT daemon restart.
+        writeFileSync(orphanGateFile, "release\n", "utf8");
+        const exitDeadline = Date.now() + 5000;
+        while (Date.now() < exitDeadline && isPidAlive(orphanPid!)) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(isPidAlive(orphanPid!), false);
+
+        const stLost = await runSourceCliCommand({
+          args: ["status", session1.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(stLost.exitCode, 0, stLost.stderr);
+        const stLostData = parseJsonData<{
+          readonly session: { readonly summaryStatus: string };
+          readonly latestTurn?: { readonly status: string };
+          readonly unknownReason?: string;
+        }>(stLost.stdout).data;
+        assert.equal(stLostData.latestTurn?.status, "lost");
+        assert.equal(stLostData.session.summaryStatus, "lost");
+        assert.equal(stLostData.unknownReason, undefined);
+
+        const listLost = await runSourceCliCommand({
+          args: ["list"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(listLost.exitCode, 0, listLost.stderr);
+        const listedLost = parseJsonData<{
+          readonly items: readonly {
+            readonly sessionId: string;
+            readonly summaryStatus: string;
+            readonly latestTurnStatus?: string;
+          }[];
+        }>(listLost.stdout).data.items.find(
+          (item) => item.sessionId === session1.sessionId,
+        );
+        assert.equal(listedLost?.summaryStatus, "lost");
+        assert.equal(listedLost?.latestTurnStatus, "lost");
+
+        const waitLost = await runSourceCliCommand({
+          args: ["wait", session1.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+          waitTimeoutMs: 5000,
+        });
+        assert.equal(waitLost.exitCode, 0, waitLost.stderr);
+        const waitLostData = parseJsonData<{
+          readonly satisfied: boolean;
+          readonly unknownTurnIds: readonly string[];
+          readonly turns: readonly { readonly status: string }[];
+        }>(waitLost.stdout).data;
+        assert.equal(waitLostData.satisfied, true);
+        assert.deepEqual(waitLostData.unknownTurnIds, []);
+        assert.equal(waitLostData.turns[0]?.status, "lost");
+
+        const closeAfterLost = await runSourceCliCommand({
+          args: ["close", session1.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(closeAfterLost.exitCode, 0, closeAfterLost.stderr);
+        assert.equal(existsSync(wt1), false);
+
+        // Phase 3: missing worker_pid preserves `unknown`, retains worktree across `close --force` and `gc`,
+        // and never duplicates gaps/milestones across repeated re-verifications.
+        const invMissing = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "cli-fast-complete",
+          ],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(invMissing.exitCode, 0, invMissing.stderr);
+        const invMissingData = parseJsonData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly workspace: { readonly worktreePath?: string };
+        }>(invMissing.stdout).data;
+        const wt2 = invMissingData.workspace.worktreePath!;
+        assert.equal(existsSync(wt2), true);
+
+        await ctx.stopDaemonGracefully();
+
+        const paths = resolveStarPaths(ctx.env, ctx.rootDir);
+        const rawDb = new DatabaseSync(paths.dbPath);
+        rawDb
+          .prepare(
+            `UPDATE turns SET
+              status = 'running',
+              ended_at = NULL,
+              result_blob_hash = NULL,
+              error_json = NULL,
+              worker_pid = NULL,
+              worker_pgid = NULL,
+              worker_start_ticks = NULL,
+              dispatch_state = 'uncertain',
+              unknown_reason = 'dispatch_ack_timeout'
+             WHERE turn_id = ?`,
+          )
+          .run(invMissingData.turnId);
+        rawDb.close();
+
+        const stMissingTurn = await runSourceCliCommand({
+          args: ["status", invMissingData.turnId, "--output", "text"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(stMissingTurn.exitCode, 0, stMissingTurn.stderr);
+        assert.match(stMissingTurn.stdout, /status=unknown/);
+        assert.match(stMissingTurn.stdout, /Unknown Reason:/);
+
+        const stMissingJson = await runSourceCliCommand({
+          args: ["status", invMissingData.turnId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(stMissingJson.exitCode, 0, stMissingJson.stderr);
+        const stMissingData = parseJsonData<{
+          readonly turn: { readonly status: string };
+          readonly unknownReason?: string;
+          readonly unknownDetail?: string;
+        }>(stMissingJson.stdout).data;
+        assert.equal(stMissingData.turn.status, "unknown");
+        assert.equal(stMissingData.unknownReason, "dispatch_ack_timeout");
+        assert.match(stMissingData.unknownDetail ?? "", /worker process ID/i);
+
+        const waitMissing = await runSourceCliCommand({
+          args: ["wait", invMissingData.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+          waitTimeoutMs: 5000,
+        });
+        assert.equal(waitMissing.exitCode, 1);
+
+        const sendMissing = await runSourceCliCommand({
+          args: ["send", invMissingData.sessionId, "-p", "cli-fast-complete"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(sendMissing.exitCode, 1);
+
+        const forceCloseMissing = await runSourceCliCommand({
+          args: ["close", invMissingData.sessionId, "--force"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(forceCloseMissing.exitCode, 1);
+        assert.equal(
+          parseJsonFailure<{ readonly code: string }>(forceCloseMissing.stderr)
+            .data.code,
+          "ACTIVE_TURN_UNCONFIRMED",
+        );
+        assert.equal(existsSync(wt2), true);
+
+        const gcMissing = await runSourceCliCommand({
+          args: ["gc", "--idle-ms", "0"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(gcMissing.exitCode, 0, gcMissing.stderr);
+        assert.equal(existsSync(wt2), true);
+
+        await ctx.stopDaemonGracefully();
+
+        const verifyStorage = new StarStorage({
+          dbPath: paths.dbPath,
+          stateDir: paths.stateDir,
+          nodeId: "verify-node",
+          minFreeDiskBytes: 0,
+        });
+        try {
+          const ownership = verifyStorage.getTurnOwnership(
+            invMissingData.turnId,
+          );
+          assert.equal(ownership?.dispatchState, "uncertain");
+          assert.equal(ownership?.unknownReason, "dispatch_ack_timeout");
+          assert.equal(
+            (ownership?.ownerDaemonInstanceId ?? "").startsWith("dmn_"),
+            true,
+          );
+
+          const completedOwnership =
+            verifyStorage.getTurnOwnership(completedTurnId);
+          assert.equal(completedOwnership?.dispatchState, "confirmed");
+          assert.equal(
+            (completedOwnership?.ownerDaemonInstanceId ?? "").startsWith(
+              "dmn_",
+            ),
+            true,
+          );
+
+          const repeated = verifyStorage.reverifyTurn(invMissingData.turnId);
+          assert.equal(repeated?.changed, false);
+          assert.equal(repeated?.turn.status, "unknown");
+
+          const detail = verifyStorage.getSessionDetail(
+            invMissingData.sessionId,
+          );
+          const gapCount =
+            detail?.transcriptEntries.filter((e) => e.kind === "gap").length ??
+            0;
+          assert.equal(gapCount, 1);
+
+          const lostGapCount =
+            verifyStorage
+              .getSessionDetail(session1.sessionId)
+              ?.transcriptEntries.filter((e) => e.kind === "gap").length ?? 0;
+          assert.equal(lostGapCount, 1);
+        } finally {
+          verifyStorage.close();
         }
       });
     },

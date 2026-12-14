@@ -8,6 +8,7 @@ export type FakeAcpModelConfig = {
   readonly supportedEfforts?: readonly string[] | undefined;
   readonly defaultEffort?: string | undefined;
   readonly enabled?: boolean | undefined;
+  readonly requiredFile?: string | undefined;
 };
 
 export type FakeAcpQuotaWindow = {
@@ -34,6 +35,7 @@ export type FakeAcpTurnRule = {
   readonly hangUntilInterrupt?: boolean | undefined;
   readonly ignoreInterrupt?: boolean | undefined;
   readonly keepAliveOnStdinEof?: boolean | undefined;
+  readonly exitOnTurnFinishWhenStdinClosed?: boolean | undefined;
   readonly interruptDelayMs?: number | undefined;
   readonly raceCompleteOnInterrupt?: boolean | undefined;
   readonly failTurn?: {
@@ -57,6 +59,7 @@ export type FakeAcpTurnRule = {
 export type FakeAcpConfig = {
   readonly harnessVersion?: string | undefined;
   readonly recordEnvPath?: string | undefined;
+  readonly turnExecLogPath?: string | undefined;
   readonly versionExitCode?: number | undefined;
   readonly versionStderr?: string | undefined;
   readonly acpExitCode?: number | undefined;
@@ -81,7 +84,7 @@ function buildFakeAcpScript(
   defaultConfigPath: string,
 ): string {
   return `#!${process.execPath}
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
@@ -153,9 +156,15 @@ function deleteSessionEntry(filePath, sid) {
   rmSync(sessionEntryPath(filePath, sid), { force: true });
 }
 
-function buildConfigOptions(cfg, currentModel, currentEffort, overrideProvider) {
+function buildConfigOptions(cfg, currentModel, currentEffort, overrideProvider, sessionCwd) {
   const rawModels = Array.isArray(cfg.models) ? cfg.models : [];
-  const models = rawModels.filter((m) => m.enabled !== false);
+  const models = rawModels.filter((m) => {
+    if (m.enabled === false) return false;
+    if (m.requiredFile && sessionCwd) {
+      return existsSync(path.join(sessionCwd, m.requiredFile));
+    }
+    return true;
+  });
   const effectiveModel = currentModel || models[0]?.model || "acme/shared-model";
   const optList = models.map((m) => {
     const isTarget = m.model === effectiveModel;
@@ -287,6 +296,7 @@ let turnSeq = 0;
 const sessions = new Map();
 const activeCancels = new Map();
 let keepAliveOnEof = false;
+let stdinClosed = false;
 let keepAliveTimer;
 
 async function waitForFile(filePath, signal) {
@@ -298,6 +308,7 @@ async function waitForFile(filePath, signal) {
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("close", () => {
+  stdinClosed = true;
   if (!keepAliveOnEof) {
     process.exit(0);
   }
@@ -346,10 +357,16 @@ rl.on("line", (line) => {
     }
     sessionSeq += 1;
     const sessionId = "nat_" + COMMAND_NAME + "_" + String(process.pid) + "_" + String(sessionSeq);
-    const model = cfg.models?.[0]?.model;
-    const effort = cfg.models?.[0]?.defaultEffort;
+    const sessionCwd = msg.params?.cwd || process.cwd();
+    const visibleModels = (Array.isArray(cfg.models) ? cfg.models : []).filter((m) => {
+      if (m.enabled === false) return false;
+      if (m.requiredFile) return existsSync(path.join(sessionCwd, m.requiredFile));
+      return true;
+    });
+    const model = visibleModels[0]?.model;
+    const effort = visibleModels[0]?.defaultEffort;
     const state = {
-      cwd: msg.params?.cwd || process.cwd(),
+      cwd: sessionCwd,
       model,
       effort,
       history: [],
@@ -360,7 +377,7 @@ rl.on("line", (line) => {
     }
     reply(msg.id, {
       sessionId,
-      configOptions: buildConfigOptions(cfg, model, effort),
+      configOptions: buildConfigOptions(cfg, model, effort, undefined, sessionCwd),
     });
     return;
   }
@@ -401,7 +418,7 @@ rl.on("line", (line) => {
       });
     }
     reply(msg.id, {
-      configOptions: buildConfigOptions(cfg, state.model, state.effort),
+      configOptions: buildConfigOptions(cfg, state.model, state.effort, undefined, state.cwd),
     });
     return;
   }
@@ -429,7 +446,7 @@ rl.on("line", (line) => {
       state.effort = msg.params.value;
     }
     reply(msg.id, {
-      configOptions: buildConfigOptions(cfg, state.model, state.effort),
+      configOptions: buildConfigOptions(cfg, state.model, state.effort, undefined, state.cwd),
     });
     return;
   }
@@ -456,6 +473,10 @@ rl.on("line", (line) => {
     const prompt = Array.isArray(msg.params?.prompt)
       ? msg.params.prompt.map((p) => (typeof p?.text === "string" ? p.text : "")).join("")
       : "";
+    if (cfg.turnExecLogPath) {
+      mkdirSync(path.dirname(cfg.turnExecLogPath), { recursive: true });
+      appendFileSync(cfg.turnExecLogPath, JSON.stringify({ sessionId: sid, prompt }) + "\\n", "utf8");
+    }
     const state = sessions.get(sid) || { cwd: process.cwd(), history: [] };
     sessions.set(sid, state);
 
@@ -599,6 +620,10 @@ rl.on("line", (line) => {
           ...(rule.usage !== undefined ? { usage: rule.usage } : {}),
           ...(rule.resultMeta !== undefined ? { _meta: rule.resultMeta } : {}),
         });
+        if (stdinClosed && rule.exitOnTurnFinishWhenStdinClosed) {
+          if (keepAliveTimer) clearInterval(keepAliveTimer);
+          process.exit(0);
+        }
       } finally {
         activeCancels.delete(sid);
       }
