@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -1072,6 +1080,548 @@ void describe("S1 daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         const closedBody = await closeRes.json();
         assert.equal(closedBody.session.lifecycle, "closed");
         assert.equal(closedBody.session.summaryStatus, "closed");
+      });
+    },
+  );
+
+  void it(
+    "auto-reverifies unknown turns on startup and targeted queries/rejections without misclassifying active daemon turns or duplicating gaps",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const orphanGate = path.join(envCtx.rootDir, "orphan-finish.gate");
+        const activeGate = path.join(envCtx.rootDir, "active-finish.gate");
+        const orphanStartedFile = path.join(envCtx.rootDir, "orphan.started");
+        const activeStartedFile = path.join(envCtx.rootDir, "active.started");
+
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "survive-then-exit",
+              turnStartedFile: orphanStartedFile,
+              waitForFileBeforeTurnComplete: orphanGate,
+              keepAliveOnStdinEof: true,
+              exitOnTurnFinishWhenStdinClosed: true,
+              resultText: "orphan-finished",
+            },
+            {
+              matchPrompt: "active-on-daemon2",
+              turnStartedFile: activeStartedFile,
+              waitForFileBeforeTurnComplete: activeGate,
+              resultText: "ACTIVE_OK",
+            },
+            {
+              matchPrompt: "followup-after-lost",
+              resultText: "FOLLOWUP_OK",
+            },
+          ],
+        });
+
+        // Turn 1 (mcode): survives daemon 1 SIGKILL -> becomes unknown on daemon 2 startup.
+        const client1 = await envCtx.getDaemonClient();
+        const createdRes = await client1.v1.sessions.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+            cwd: envCtx.repoDir,
+          },
+        });
+        assert.equal(createdRes.status, 201);
+        const createdSession = (await createdRes.json()).session;
+        const wtPath = createdSession.workspace.worktreePath!;
+        assert.equal(existsSync(wtPath), true);
+
+        const send1Res = await client1.v1.sessions[":sessionId"].turns.$post({
+          param: { sessionId: createdSession.sessionId },
+          json: { prompt: "survive-then-exit" },
+        });
+        assert.equal(send1Res.status, 201);
+        const send1 = await send1Res.json();
+
+        const orphanPid = await waitForManagedWorkerPid(() =>
+          envCtx.readDiagnostics(),
+        );
+        while (!existsSync(orphanStartedFile)) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+
+        // Crash daemon 1 forcefully while mcode worker survives.
+        await envCtx.killDaemonForcefully();
+        assert.equal(isPidAlive(orphanPid), true);
+
+        try {
+          const client2 = await envCtx.getDaemonClient();
+
+          // Start an unrelated active turn on daemon 2 to ensure targeted re-verification NEVER touches active daemon turns.
+          const activeInvRes = await client2.v1.sessions.invoke.$post({
+            json: {
+              harness: "mcode",
+              model: "acme/shared-model",
+              workspace: "inherit",
+              cwd: envCtx.repoDir,
+              prompt: "active-on-daemon2",
+            },
+          });
+          assert.equal(activeInvRes.status, 201);
+          const activeInv = await activeInvRes.json();
+          while (!existsSync(activeStartedFile)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+
+          // While orphan worker is alive: status, list, wait, send, close, gc keep unknown and explain why.
+          const statusWhileAlive = await client2.v1.sessions[":sessionId"].$get(
+            {
+              param: { sessionId: createdSession.sessionId },
+            },
+          );
+          assert.equal(statusWhileAlive.status, 200);
+          const detailAlive = await statusWhileAlive.json();
+          assert.equal(detailAlive.session.summaryStatus, "unknown");
+          assert.equal(detailAlive.latestTurn?.status, "unknown");
+          assert.ok(
+            detailAlive.unknownDetail !== undefined &&
+              detailAlive.unknownDetail.length > 0,
+            "Expected status response to explain why turn remains unknown",
+          );
+          assert.equal(
+            detailAlive.transcriptEntries.filter((e) => e.kind === "gap")
+              .length,
+            1,
+          );
+
+          // Repeated wait + list + send + close while alive must NOT duplicate gaps or affect active daemon 2 turn.
+          const waitAliveRes = await client2.v1.turns.wait.$post({
+            json: {
+              targets: [send1.turn.turnId],
+              mode: "all",
+              timeoutMs: 5000,
+            },
+          });
+          assert.equal(waitAliveRes.status, 200);
+          const waitAlive = await waitAliveRes.json();
+          assert.equal(waitAlive.satisfied, false);
+          assert.deepStrictEqual(waitAlive.unknownTurnIds, [send1.turn.turnId]);
+          assert.ok(
+            waitAlive.unknownReasons?.[send1.turn.turnId] !== undefined,
+            "Expected wait response to report reason for unknown turn",
+          );
+
+          const sendBlockedRes = await client2.v1.sessions[
+            ":sessionId"
+          ].turns.$post({
+            param: { sessionId: createdSession.sessionId },
+            json: { prompt: "followup-after-lost" },
+          });
+          assert.equal(sendBlockedRes.status, 409);
+
+          const closeBlockedRes = await client2.v1.sessions[
+            ":sessionId"
+          ].close.$post({
+            param: { sessionId: createdSession.sessionId },
+            json: {},
+          });
+          assert.equal(closeBlockedRes.status, 409);
+
+          // Interrupt on unknown does NOT send a stop signal (worker stays alive!).
+          const intUnknownRes = await client2.v1.turns[
+            ":turnId"
+          ].interrupt.$post({
+            param: { turnId: send1.turn.turnId },
+          });
+          assert.equal(intUnknownRes.status, 200);
+          assert.equal((await intUnknownRes.json()).status, "unknown");
+          assert.equal(isPidAlive(orphanPid), true);
+
+          // Active daemon 2 turn must STILL be running (never misclassified as unknown/lost)!
+          const activeStatusRes = await client2.v1.turns[":turnId"].$get({
+            param: { turnId: activeInv.turn.turnId },
+          });
+          assert.equal(activeStatusRes.status, 200);
+          assert.equal((await activeStatusRes.json()).turn.status, "running");
+
+          // Daemon 2 crashes and daemon 3 starts while orphan is STILL alive -> startup checks existing unknown without duplicating gaps!
+          writeFileSync(activeGate, "finish-active\n", "utf8");
+          const waitActiveRes = await client2.v1.turns.wait.$post({
+            json: {
+              targets: [activeInv.turn.turnId],
+              mode: "all",
+              timeoutMs: 5000,
+            },
+          });
+          assert.equal(waitActiveRes.status, 200);
+          if (waitActiveRes.status !== 200) {
+            throw new Error("Expected 200 from waitActiveRes");
+          }
+          assert.equal(
+            (await waitActiveRes.json()).turns[0]?.status,
+            "completed",
+          );
+
+          await envCtx.killDaemonForcefully();
+          const client3 = await envCtx.getDaemonClient();
+          const afterDaemon3Res = await client3.v1.sessions[":sessionId"].$get({
+            param: { sessionId: createdSession.sessionId },
+          });
+          assert.equal(afterDaemon3Res.status, 200);
+          if (afterDaemon3Res.status !== 200) {
+            throw new Error("Expected 200 from afterDaemon3Res");
+          }
+          const afterDaemon3Detail = await afterDaemon3Res.json();
+          assert.equal(afterDaemon3Detail.latestTurn?.status, "unknown");
+          assert.equal(
+            afterDaemon3Detail.transcriptEntries.filter((e) => e.kind === "gap")
+              .length,
+            1,
+          );
+
+          // Now orphan worker finishes on its own and exits cleanly (NO daemon restart!).
+          writeFileSync(orphanGate, "finish-orphan\n", "utf8");
+          await waitForPidExit(orphanPid, 5000);
+          assert.equal(isPidAlive(orphanPid), false);
+
+          // Querying status on running daemon 3 auto-reverifies and converges unknown -> lost without restart!
+          const statusConvergedRes = await client3.v1.sessions[
+            ":sessionId"
+          ].$get({
+            param: { sessionId: createdSession.sessionId },
+          });
+          assert.equal(statusConvergedRes.status, 200);
+          const convergedDetail = await statusConvergedRes.json();
+          assert.equal(convergedDetail.session.summaryStatus, "lost");
+          assert.equal(convergedDetail.latestTurn?.status, "lost");
+          assert.equal(
+            convergedDetail.transcriptEntries.filter((e) => e.kind === "gap")
+              .length,
+            1,
+          );
+
+          // Wait now returns satisfied=true for converged lost turn, and normal close reclaims clean worktree!
+          const waitConvergedRes = await client3.v1.turns.wait.$post({
+            json: {
+              targets: [send1.turn.turnId],
+              mode: "all",
+              timeoutMs: 5000,
+            },
+          });
+          assert.equal(waitConvergedRes.status, 200);
+          if (waitConvergedRes.status !== 200) {
+            throw new Error("Expected 200 from waitConvergedRes");
+          }
+          const waitConverged = await waitConvergedRes.json();
+          assert.equal(waitConverged.satisfied, true);
+          assert.deepStrictEqual(waitConverged.unknownTurnIds, []);
+          assert.equal(waitConverged.turns[0]?.status, "lost");
+
+          const closeConverged = await client3.v1.sessions[
+            ":sessionId"
+          ].close.$post({
+            param: { sessionId: createdSession.sessionId },
+            json: {},
+          });
+          assert.equal(closeConverged.status, 200);
+          const closeBody = await closeConverged.json();
+          assert.equal(closeBody.session.lifecycle, "closed");
+          assert.equal(closeBody.worktreeRetained, false);
+          assert.equal(existsSync(wtPath), false);
+
+          // Close the active inherit session cleanly too.
+          await client3.v1.sessions[":sessionId"].close.$post({
+            param: { sessionId: activeInv.session.sessionId },
+            json: {},
+          });
+        } finally {
+          killProcessOrGroup(orphanPid);
+          await waitForPidExit(orphanPid, 2000);
+        }
+      });
+
+      // Scenario B: Codex worker survives crash -> stays unknown without calling thread/read while alive,
+      // finishes rollout & exits -> runtime recovery settles as `completed`, and SIGKILLed rollout (completedAt: null) converges to `lost`!
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const codexGate = path.join(envCtx.rootDir, "codex-finish.gate");
+        const codexStarted = path.join(envCtx.rootDir, "codex.started");
+        const threadReadLog = path.join(envCtx.rootDir, "thread-read.log");
+        const rolloutsDir = path.join(envCtx.rootDir, "codex-rollouts");
+        mkdirSync(rolloutsDir, { recursive: true });
+        const mockCodexBin = path.join(envCtx.binDir, "codex");
+
+        writeFileSync(
+          mockCodexBin,
+          `#!${process.execPath} --disable-warning=ExperimentalWarning
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { createInterface } from "node:readline";
+const rolloutsDir = ${JSON.stringify(rolloutsDir)};
+const threadReadLog = ${JSON.stringify(threadReadLog)};
+mkdirSync(rolloutsDir, { recursive: true });
+let thrSeq = 0;
+let trnSeq = 0;
+let activeTurnRunning = false;
+let keepAliveTimer;
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+function loadThread(tid) {
+  const p = path.join(rolloutsDir, tid + ".json");
+  return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : undefined;
+}
+function saveThread(tid, thread) {
+  writeFileSync(path.join(rolloutsDir, tid + ".json"), JSON.stringify(thread), "utf8");
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => {
+  if (activeTurnRunning) {
+    if (!keepAliveTimer) keepAliveTimer = setInterval(() => {}, 10_000);
+    return;
+  }
+  process.exit(0);
+});
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.method === "initialize") {
+    reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome: rolloutsDir });
+    return;
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "account/read") {
+    reply(msg.id, { account: null, requiresOpenaiAuth: false });
+    return;
+  }
+  if (msg.method === "config/read") {
+    reply(msg.id, { config: { model_provider: "mock" } });
+    return;
+  }
+  if (msg.method === "model/list") {
+    reply(msg.id, {
+      data: [{
+        id: "m1",
+        model: "mock-codex",
+        displayName: "Mock Codex",
+        hidden: false,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+        defaultReasoningEffort: "low",
+      }],
+      nextCursor: null,
+    });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    thrSeq += 1;
+    const tid = "thr_surv_" + String(process.pid) + "_" + String(thrSeq);
+    saveThread(tid, { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock", turns: [] });
+    reply(msg.id, {
+      thread: { id: tid, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: null,
+      approvalPolicy: "never",
+      sandbox: { type: "dangerFullAccess" },
+    });
+    return;
+  }
+  if (msg.method === "thread/read") {
+    appendFileSync(threadReadLog, msg.params.threadId + "\\n", "utf8");
+    const thread = loadThread(msg.params.threadId);
+    if (!thread) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "not found" } }) + "\\n");
+      return;
+    }
+    reply(msg.id, { thread });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    activeTurnRunning = true;
+    trnSeq += 1;
+    const tid = msg.params.threadId;
+    const turnId = "trn_surv_" + String(process.pid) + "_" + String(trnSeq);
+    const promptText = msg.params.input?.[0]?.text ?? "";
+    const thread = loadThread(tid);
+    thread.turns.push({
+      id: turnId,
+      // Real codex 0.177.0 reconstructs unfinished rollouts as interrupted with completedAt: null.
+      status: promptText === "sigkill-unclosed-rollout" ? "interrupted" : "inProgress",
+      completedAt: null,
+      durationMs: null,
+      items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: promptText }] }],
+    });
+    saveThread(tid, thread);
+    reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+    notify("turn/started", { threadId: tid, turn: { id: turnId, items: [], status: "inProgress" } });
+    void (async () => {
+      writeFileSync(${JSON.stringify(codexStarted)}, String(process.pid), "utf8");
+      if (promptText === "sigkill-unclosed-rollout") {
+        // Stay alive until externally SIGKILLed without ever writing completedAt.
+        return;
+      }
+      // Simulate real background execution that already wrote completed status while a worker/tool still holds execution open,
+      // OR wait for gate before exiting cleanly.
+      while (!existsSync(${JSON.stringify(codexGate)})) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const updated = loadThread(tid);
+      const tObj = updated.turns.find((x) => x.id === turnId);
+      tObj.status = "completed";
+      tObj.completedAt = Math.floor(Date.now() / 1000);
+      tObj.durationMs = 25;
+      tObj.items.push({ id: "a1", type: "agentMessage", phase: "final_answer", text: "CODEX_RECOVERED_AFTER_CRASH" });
+      saveThread(tid, updated);
+      if (keepAliveTimer) clearInterval(keepAliveTimer);
+      process.exit(0);
+    })();
+  }
+});
+`,
+          "utf8",
+        );
+        chmodSync(mockCodexBin, 0o755);
+
+        const client1 = await envCtx.getDaemonClient();
+        const invRes = await client1.v1.sessions.invoke.$post({
+          json: {
+            harness: "codex",
+            model: "mock-codex",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "survive-codex-crash",
+          },
+        });
+        assert.equal(invRes.status, 201);
+        const accepted = await invRes.json();
+
+        while (!existsSync(codexStarted)) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const codexPid = Number.parseInt(
+          readFileSync(codexStarted, "utf8").trim(),
+          10,
+        );
+        assert.ok(isPidAlive(codexPid));
+
+        await envCtx.killDaemonForcefully();
+        assert.equal(isPidAlive(codexPid), true);
+
+        try {
+          const client2 = await envCtx.getDaemonClient();
+          const detail1Res = await client2.v1.turns[":turnId"].$get({
+            param: { turnId: accepted.turn.turnId },
+          });
+          assert.equal(detail1Res.status, 200);
+          if (detail1Res.status !== 200) {
+            throw new Error("Expected 200 from detail1Res");
+          }
+          const detail1 = await detail1Res.json();
+          assert.equal(detail1.turn.status, "unknown");
+          assert.equal(
+            existsSync(threadReadLog),
+            false,
+            "Must NOT spawn temporary codex app-server for thread/read while worker is still alive",
+          );
+
+          // Let Codex worker finish rollout and exit on its own.
+          writeFileSync(codexGate, "go\n", "utf8");
+          await waitForPidExit(codexPid, 5000);
+
+          // Next status query recovers reliable `completed` outcome from Codex rollout!
+          const detail2Res = await client2.v1.turns[":turnId"].$get({
+            param: { turnId: accepted.turn.turnId },
+          });
+          assert.equal(detail2Res.status, 200);
+          if (detail2Res.status !== 200) {
+            throw new Error("Expected 200 from detail2Res");
+          }
+          const detail2 = await detail2Res.json();
+          assert.equal(detail2.turn.status, "completed");
+          assert.equal(detail2.turn.resultText, "CODEX_RECOVERED_AFTER_CRASH");
+          assert.equal(detail2.session.summaryStatus, "idle");
+          assert.equal(detail2.session.nativeContextRecoverable, true);
+          assert.equal(existsSync(threadReadLog), true);
+
+          await client2.v1.sessions[":sessionId"].close.$post({
+            param: { sessionId: accepted.session.sessionId },
+            json: {},
+          });
+        } finally {
+          killProcessOrGroup(codexPid);
+          await waitForPidExit(codexPid, 2000);
+        }
+
+        // Scenario C: Codex worker crashes via SIGKILL leaving `{ status: "interrupted", completedAt: null }` on disk ->
+        // startup/runtime recovery MUST converge to `lost` (not `interrupted`)!
+        rmSync(codexStarted, { force: true });
+        rmSync(threadReadLog, { force: true });
+        const clientSigkill1 = await envCtx.getDaemonClient();
+        const invKillRes = await clientSigkill1.v1.sessions.invoke.$post({
+          json: {
+            harness: "codex",
+            model: "mock-codex",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "sigkill-unclosed-rollout",
+          },
+        });
+        assert.equal(invKillRes.status, 201);
+        const acceptedKill = await invKillRes.json();
+
+        while (!existsSync(codexStarted)) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const killCodexPid = Number.parseInt(
+          readFileSync(codexStarted, "utf8").trim(),
+          10,
+        );
+        assert.ok(isPidAlive(killCodexPid));
+
+        await envCtx.killDaemonForcefully();
+        // While codex is STILL alive with status="interrupted", completedAt: null -> daemon2 keeps unknown & skips thread/read!
+        const clientSigkill2 = await envCtx.getDaemonClient();
+        const whileAliveRes = await clientSigkill2.v1.turns[":turnId"].$get({
+          param: { turnId: acceptedKill.turn.turnId },
+        });
+        assert.equal(whileAliveRes.status, 200);
+        if (whileAliveRes.status !== 200) {
+          throw new Error("Expected 200 from whileAliveRes");
+        }
+        assert.equal((await whileAliveRes.json()).turn.status, "unknown");
+        assert.equal(existsSync(threadReadLog), false);
+
+        // Now SIGKILL codex mid-turn -> next status check reads thread/read (completedAt: null -> undefined) and converges to `lost`!
+        killProcessOrGroup(killCodexPid);
+        await waitForPidExit(killCodexPid, 5000);
+
+        const afterKillRes = await clientSigkill2.v1.turns[":turnId"].$get({
+          param: { turnId: acceptedKill.turn.turnId },
+        });
+        assert.equal(afterKillRes.status, 200);
+        if (afterKillRes.status !== 200) {
+          throw new Error("Expected 200 from afterKillRes");
+        }
+        const afterKillDetail = await afterKillRes.json();
+        assert.equal(afterKillDetail.turn.status, "lost");
+        assert.equal(afterKillDetail.turn.error?.code, "process_crashed");
+        assert.equal(afterKillDetail.session.summaryStatus, "lost");
+        assert.equal(existsSync(threadReadLog), true);
+
+        await clientSigkill2.v1.sessions[":sessionId"].close.$post({
+          param: { sessionId: acceptedKill.session.sessionId },
+          json: {},
+        });
       });
     },
   );

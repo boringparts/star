@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +15,12 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  canonicalizePath,
+  findManagedWorktreeRoot,
+} from "../../src/shared/paths.ts";
+import {
+  ensureWorktreesDirOwnership,
+  inspectWorktreesDirOwnership,
   inspectWorkspaceLiveState,
   parsePorcelainStatusZ,
   prepareWorkspace,
@@ -295,7 +302,47 @@ void describe("External Git worktree manager", () => {
       });
       assert.equal(rBlocked.worktreeRetained, true);
       assert.equal(rBlocked.preservedGitRef, undefined);
+      assert.equal(rBlocked.retentionReason, "ref_preservation_failed");
+      assert.ok(
+        rBlocked.retentionDetail?.includes(sCommit.workspace.worktreePath!),
+      );
       assert.equal(existsSync(sCommit.workspace.worktreePath!), true);
+
+      // Corrupted `.git` pointer in clean worktree must trigger git_inspection_failed (not deletion!)
+      const sCorruptGit = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_corrupt_git",
+        worktreesDir,
+      });
+      assert.equal(sCorruptGit.ok, true);
+      if (!sCorruptGit.ok) return;
+      const corruptWtPath = sCorruptGit.workspace.worktreePath!;
+      writeFileSync(
+        path.join(corruptWtPath, "saved.txt"),
+        "keep-on-corrupt-git\n",
+        "utf8",
+      );
+      writeFileSync(
+        path.join(corruptWtPath, ".git"),
+        "gitdir: /nonexistent/invalid/gitdir\n",
+        "utf8",
+      );
+      const liveCorrupt = await inspectWorkspaceLiveState(
+        sCorruptGit.workspace,
+      );
+      assert.equal(liveCorrupt.liveGitChecked, false);
+      const rCorrupt = await reclaimWorktreeIfSafe({
+        sessionId: "ses_corrupt_git",
+        workspace: sCorruptGit.workspace,
+      });
+      assert.equal(rCorrupt.worktreeRetained, true);
+      assert.equal(rCorrupt.retentionReason, "git_inspection_failed");
+      assert.ok(rCorrupt.retentionDetail?.includes(corruptWtPath));
+      assert.equal(
+        readFileSync(path.join(corruptWtPath, "saved.txt"), "utf8"),
+        "keep-on-corrupt-git\n",
+      );
 
       // Unblock ref creation and reclaim again
       chmodSync(sessionsRefFile, 0o644);
@@ -397,6 +444,239 @@ void describe("External Git worktree manager", () => {
 
       assert.equal(sweep.removedPaths.includes(racedPath), false);
       assert.equal(existsSync(racedPath), true);
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  void it("enforces worktreesDir ownership markers, resolves symlink aliases, rejects corrupt/foreign dirs, and upgrades legacy DB-matched dirs", async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), "star-wt-owner-"));
+    try {
+      const repoDir = initGitRepo(rootDir);
+      const stateA = path.join(rootDir, "state-a");
+      const stateAAlias = path.join(rootDir, "state-a-alias");
+      const stateB = path.join(rootDir, "state-b");
+      const worktreesReal = path.join(rootDir, "worktrees-real");
+      const worktreesAlias = path.join(rootDir, "worktrees-alias");
+      mkdirSync(stateA, { recursive: true });
+      mkdirSync(stateB, { recursive: true });
+      mkdirSync(worktreesReal, { recursive: true });
+      symlinkSync(stateA, stateAAlias);
+      symlinkSync(worktreesReal, worktreesAlias);
+
+      // Node A claims empty directory.
+      const prepA = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_owner_a",
+        worktreesDir: worktreesReal,
+        ownership: { stateDir: stateA, nodeId: "node-a" },
+      });
+      assert.equal(prepA.ok, true);
+      if (!prepA.ok) return;
+
+      // Node A via symlink aliases for both stateDir and worktreesDir succeeds.
+      const aliasOwned = ensureWorktreesDirOwnership({
+        worktreesDir: worktreesAlias,
+        ownership: { stateDir: stateAAlias, nodeId: "node-a" },
+      });
+      assert.equal(aliasOwned.ok, true);
+
+      // Node B via direct path and symlink alias is rejected and never sweeps Node A's worktree.
+      const prepB = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_owner_b",
+        worktreesDir: worktreesAlias,
+        ownership: { stateDir: stateB, nodeId: "node-b" },
+      });
+      assert.equal(prepB.ok, false);
+      if (!prepB.ok) {
+        assert.equal(prepB.code, "WORKTREES_DIR_OWNED_BY_OTHER_NODE");
+      }
+
+      const sweepB = await reclaimOrphanWorktrees({
+        worktreesDir: worktreesAlias,
+        ownership: { stateDir: stateB, nodeId: "node-b" },
+        isTrackedSession: () => false,
+      });
+      assert.deepStrictEqual(sweepB.removedPaths, []);
+      assert.equal(existsSync(prepA.workspace.worktreePath!), true);
+
+      // Legacy directory without marker: unknown dirs rejected, known DB dirs upgraded cleanly.
+      const legacyWtDir = path.join(rootDir, "legacy-worktrees");
+      const legacyPrep = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_legacy_1",
+        worktreesDir: legacyWtDir,
+      });
+      assert.equal(legacyPrep.ok, true);
+      if (!legacyPrep.ok) return;
+      const legacyPath = legacyPrep.workspace.worktreePath!;
+
+      const rejectedLegacy = ensureWorktreesDirOwnership({
+        worktreesDir: legacyWtDir,
+        ownership: {
+          stateDir: stateB,
+          nodeId: "node-b",
+          isKnownSessionWorktreePath: () => false,
+        },
+      });
+      assert.equal(rejectedLegacy.ok, false);
+      assert.equal(existsSync(legacyPath), true);
+
+      const upgradedLegacy = ensureWorktreesDirOwnership({
+        worktreesDir: legacyWtDir,
+        ownership: {
+          stateDir: stateA,
+          nodeId: "node-a",
+          isKnownSessionWorktreePath: (candidate) =>
+            candidate === path.resolve(legacyPath),
+        },
+      });
+      assert.equal(upgradedLegacy.ok, true);
+      assert.equal(
+        existsSync(path.join(legacyWtDir, ".star-worktree-owner.json")),
+        true,
+      );
+
+      // Corrupt marker is rejected without overwriting or deleting existing worktrees.
+      writeFileSync(
+        path.join(legacyWtDir, ".star-worktree-owner.json"),
+        "{not-json",
+        "utf8",
+      );
+      const corruptCheck = inspectWorktreesDirOwnership({
+        worktreesDir: legacyWtDir,
+        ownership: { stateDir: stateA, nodeId: "node-a" },
+      });
+      assert.equal(corruptCheck.status, "conflict");
+      if (corruptCheck.status === "conflict") {
+        assert.equal(corruptCheck.code, "WORKTREES_DIR_OWNED_BY_OTHER_NODE");
+      }
+      assert.equal(existsSync(legacyPath), true);
+
+      // findManagedWorktreeRoot resolves root, subdirs, and symlink aliases, and ignores buckets or external dirs.
+      const subDir = path.join(prepA.workspace.worktreePath!, "nested", "pkg");
+      mkdirSync(subDir, { recursive: true });
+      const aliasWtA = path.join(rootDir, "alias-wt-a");
+      symlinkSync(prepA.workspace.worktreePath!, aliasWtA);
+      const expectedRootA = path.resolve(prepA.workspace.worktreePath!);
+
+      assert.equal(
+        findManagedWorktreeRoot(prepA.workspace.worktreePath!, worktreesReal),
+        expectedRootA,
+      );
+      assert.equal(
+        findManagedWorktreeRoot(subDir, worktreesAlias),
+        expectedRootA,
+      );
+      assert.equal(
+        findManagedWorktreeRoot(aliasWtA, worktreesAlias),
+        expectedRootA,
+      );
+      assert.equal(
+        findManagedWorktreeRoot(
+          path.dirname(prepA.workspace.worktreePath!),
+          worktreesReal,
+        ),
+        undefined,
+      );
+      assert.equal(findManagedWorktreeRoot(repoDir, worktreesReal), undefined);
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  void it("resolves dangling symlinks in canonicalizePath and returns structured rejections for symlink loops or uncreatable paths", async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), "star-wt-dangling-"));
+    try {
+      const repoDir = initGitRepo(rootDir);
+      const stateA = path.join(rootDir, "state-a");
+      const stateB = path.join(rootDir, "state-b");
+      mkdirSync(stateA, { recursive: true });
+      mkdirSync(stateB, { recursive: true });
+
+      const uncreatedTarget = path.join(rootDir, "uncreated-target-wt");
+      const aliasOne = path.join(rootDir, "wt-alias-1");
+      const aliasTwo = path.join(rootDir, "wt-alias-2");
+      const nestedDir = path.join(rootDir, "nested");
+      mkdirSync(nestedDir, { recursive: true });
+      const relativeAlias = path.join(nestedDir, "rel-alias");
+      symlinkSync(uncreatedTarget, aliasOne);
+      symlinkSync("./uncreated-target-wt", aliasTwo);
+      symlinkSync("../uncreated-target-wt", relativeAlias);
+
+      const expectedTarget = canonicalizePath(uncreatedTarget);
+      assert.equal(canonicalizePath(aliasOne), expectedTarget);
+      assert.equal(canonicalizePath(aliasTwo), expectedTarget);
+      assert.equal(canonicalizePath(relativeAlias), expectedTarget);
+      assert.equal(
+        canonicalizePath(path.join(aliasOne, "bucket", "ses_1")),
+        path.join(expectedTarget, "bucket", "ses_1"),
+      );
+
+      // Multi-hop symlink chain to uncreated target also resolves cleanly.
+      const hopOne = path.join(rootDir, "hop-1");
+      symlinkSync(relativeAlias, hopOne);
+      assert.equal(canonicalizePath(hopOne), expectedTarget);
+
+      // Claim via dangling symlink creates target dir and blocks second node using another alias.
+      const prepA = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_dangling_a",
+        worktreesDir: aliasOne,
+        ownership: { stateDir: stateA, nodeId: "node-a" },
+      });
+      assert.equal(prepA.ok, true);
+      assert.equal(existsSync(uncreatedTarget), true);
+      assert.equal(
+        existsSync(path.join(uncreatedTarget, ".star-worktree-owner.json")),
+        true,
+      );
+
+      const rejectedB = ensureWorktreesDirOwnership({
+        worktreesDir: aliasTwo,
+        ownership: { stateDir: stateB, nodeId: "node-b" },
+      });
+      assert.equal(rejectedB.ok, false);
+      if (!rejectedB.ok) {
+        assert.equal(rejectedB.code, "WORKTREES_DIR_OWNED_BY_OTHER_NODE");
+      }
+
+      // Symlink loop does not hang or throw; ownership check returns structured conflict.
+      const loopA = path.join(rootDir, "loop-a");
+      const loopB = path.join(rootDir, "loop-b");
+      symlinkSync(loopB, loopA);
+      symlinkSync(loopA, loopB);
+      assert.equal(typeof canonicalizePath(loopA), "string");
+
+      for (const badWorktreesDir of [
+        loopA,
+        path.join(loopA, "nested"),
+        (() => {
+          const regularFile = path.join(rootDir, "regular-file");
+          writeFileSync(regularFile, "not-a-dir\n", "utf8");
+          return path.join(regularFile, "wt");
+        })(),
+      ]) {
+        const inspected = inspectWorktreesDirOwnership({
+          worktreesDir: badWorktreesDir,
+          ownership: { stateDir: stateA, nodeId: "node-a" },
+        });
+        assert.equal(inspected.status, "conflict");
+
+        const ensured = ensureWorktreesDirOwnership({
+          worktreesDir: badWorktreesDir,
+          ownership: { stateDir: stateA, nodeId: "node-a" },
+        });
+        assert.equal(ensured.ok, false);
+        if (!ensured.ok) {
+          assert.equal(ensured.code, "WORKTREES_DIR_OWNED_BY_OTHER_NODE");
+        }
+      }
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
     }

@@ -662,6 +662,7 @@ async function runDaemon(): Promise<void> {
       dbPath: paths.dbPath,
       stateDir: realStateDir,
       nodeId: preferredNodeId,
+      daemonInstanceId,
       ...(minFreeDiskBytes !== undefined ? { minFreeDiskBytes } : {}),
     });
 
@@ -689,7 +690,6 @@ async function runDaemon(): Promise<void> {
         ? initialDiskConfig
         : ensurePersistedNodeId(realStateDir, storage.nodeId);
 
-    storage.reconcileInflightTurnsOnStartup();
     const dbInitMs = Number((performance.now() - dbStart).toFixed(2));
 
     let persistedDefaultHubUrl: string | null = null;
@@ -730,10 +730,6 @@ async function runDaemon(): Promise<void> {
       startedAt,
       shuttingDown: false,
     };
-    writeJsonFileAtomic0600(paths.ownerRecordPath, ownerRecord);
-    ownerRecordWritten = true;
-    writeFileSync(paths.endpointRecordPath, `${paths.ipcEndpoint}\n`, "utf8");
-
     for (const sock of pendingOwnerProbes) {
       writeOwnerRecordToSocket(sock);
     }
@@ -741,6 +737,15 @@ async function runDaemon(): Promise<void> {
 
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
+    await coordinator.reconcileTurnsOnStartup();
+    if (shuttingDown) {
+      readyResolve();
+      return;
+    }
+
+    writeJsonFileAtomic0600(paths.ownerRecordPath, ownerRecord);
+    ownerRecordWritten = true;
+    writeFileSync(paths.endpointRecordPath, `${paths.ipcEndpoint}\n`, "utf8");
     readyResolve();
   } catch (error) {
     reportFatalStartupError(daemonEnv, {

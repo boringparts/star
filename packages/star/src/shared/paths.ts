@@ -9,6 +9,111 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+const maxSymlinkHops = 40;
+
+function getFsErrorCode(error: unknown): string | undefined {
+  return typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+function splitRelativeSegments(relPath: string): string[] {
+  return relPath.split(/[\\/]+/u).filter((segment) => segment.length > 0);
+}
+
+/**
+ * Resolves `targetPath` to its canonical physical path by inspecting symlinks
+ * segment-by-segment with `lstatSync` / `readlinkSync` (bounded by a finite hop
+ * depth to prevent `ELOOP`), resolving symlinks to not-yet-created targets.
+ */
+export function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const parsed = path.parse(resolved);
+  let current = parsed.root;
+  const remaining = splitRelativeSegments(resolved.slice(parsed.root.length));
+  let hops = 0;
+
+  while (remaining.length > 0) {
+    const segment = remaining.shift()!;
+    if (segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      current = path.dirname(current);
+      continue;
+    }
+
+    const candidate = path.join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(candidate);
+    } catch (error) {
+      const code = getFsErrorCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return path.resolve(candidate, ...remaining);
+      }
+      return resolved;
+    }
+
+    if (stat.isSymbolicLink()) {
+      hops += 1;
+      if (hops > maxSymlinkHops) {
+        return resolved;
+      }
+      let rawLink: string;
+      try {
+        rawLink = readlinkSync(candidate);
+      } catch {
+        return resolved;
+      }
+      if (path.isAbsolute(rawLink)) {
+        const parsedLink = path.parse(rawLink);
+        current = parsedLink.root;
+        remaining.unshift(
+          ...splitRelativeSegments(rawLink.slice(parsedLink.root.length)),
+        );
+      } else {
+        remaining.unshift(...splitRelativeSegments(rawLink));
+      }
+      continue;
+    }
+
+    current = candidate;
+  }
+
+  return current;
+}
+
+/**
+ * Resolves the managed worktree root (`<realWorktreesDir>/<repoBucket>/<sessionId>`)
+ * when `targetCwd` points to that worktree root, any subdirectory inside it, or a
+ * symlink alias into it; returns `undefined` for ordinary external directories.
+ */
+export function findManagedWorktreeRoot(
+  targetCwd: string,
+  worktreesDir: string,
+): string | undefined {
+  const realTarget = canonicalizePath(targetCwd);
+  const realWorktreesDir = canonicalizePath(worktreesDir);
+  const rel = path.relative(realWorktreesDir, realTarget);
+  if (
+    rel.length === 0 ||
+    rel === "." ||
+    rel.startsWith("..") ||
+    path.isAbsolute(rel)
+  ) {
+    return undefined;
+  }
+  const segments = rel.split(path.sep).filter((segment) => segment.length > 0);
+  if (segments.length < 2) {
+    return undefined;
+  }
+  return path.join(realWorktreesDir, segments[0]!, segments[1]!);
+}
+
 /** Validates that `cwd` exists on disk and is a directory. */
 export function resolveExistingDirectory(cwd: string): string | undefined {
   const resolved = path.resolve(cwd);
@@ -19,8 +124,6 @@ export function resolveExistingDirectory(cwd: string): string | undefined {
     return undefined;
   }
 }
-
-const maxSymlinkHops = 40;
 
 /**
  * Resolves the canonical realpath of `targetPath` without creating any directories

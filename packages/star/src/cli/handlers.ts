@@ -18,6 +18,7 @@ import {
   type Turn,
   type TurnStatusResponse,
   type WaitResponse,
+  type WorktreeRetentionReason,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -842,6 +843,9 @@ export async function executeCloseCommand(
       readonly kind: "closed";
       readonly session: AgentSession;
       readonly worktreeRetained: boolean;
+      readonly worktreePath?: string;
+      readonly worktreeRetainedReason?: WorktreeRetentionReason;
+      readonly worktreeRetainedDetail?: string;
       readonly preservedGitRef?: string;
     }
   | { readonly kind: "not_found"; readonly message: string }
@@ -880,6 +884,15 @@ export async function executeCloseCommand(
     kind: "closed",
     session: receipt.session,
     worktreeRetained: receipt.worktreeRetained,
+    ...(receipt.worktreePath !== undefined
+      ? { worktreePath: receipt.worktreePath }
+      : {}),
+    ...(receipt.worktreeRetainedReason !== undefined
+      ? { worktreeRetainedReason: receipt.worktreeRetainedReason }
+      : {}),
+    ...(receipt.worktreeRetainedDetail !== undefined
+      ? { worktreeRetainedDetail: receipt.worktreeRetainedDetail }
+      : {}),
     ...(receipt.preservedGitRef !== undefined
       ? { preservedGitRef: receipt.preservedGitRef }
       : {}),
@@ -889,14 +902,26 @@ export async function executeCloseCommand(
 export async function executeGcCommand(
   deps: StarCliDependencies,
   input: { readonly idleMs?: string | undefined },
-): Promise<GcResponse> {
+): Promise<
+  | ({ readonly kind: "cleaned" } & GcResponse)
+  | {
+      readonly kind: "conflict";
+      readonly code: string;
+      readonly message: string;
+    }
+> {
   const client = await connectDaemon(deps);
   const idleWorkerMaxAgeMs =
     input.idleMs !== undefined ? Number.parseInt(input.idleMs, 10) : undefined;
   const res = await client.v1.gc.$post({
     json: idleWorkerMaxAgeMs !== undefined ? { idleWorkerMaxAgeMs } : {},
   });
-  return await res.json();
+  if (res.status === 409) {
+    const err = await res.json();
+    return { kind: "conflict", code: err.code, message: err.message };
+  }
+  const body = await res.json();
+  return { kind: "cleaned", ...body };
 }
 
 export async function executeDoctorCommand(

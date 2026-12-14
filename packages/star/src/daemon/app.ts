@@ -439,8 +439,11 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
     )
     .post("/v1/gc", zValidator("json", gcRequestSchema), async (c) => {
       const body = c.req.valid("json");
-      const result = await coordinator.runGc(body);
-      return c.json(result, 200);
+      const outcome = await coordinator.runGcOutcome(body);
+      if (!outcome.ok) {
+        return c.json(outcome.error.body, 409);
+      }
+      return c.json(outcome.body, 200);
     })
     .get(
       "/v1/sessions/:sessionId/transcript",
