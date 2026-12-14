@@ -18,10 +18,39 @@ import { fileURLToPath } from "node:url";
 
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
+  type IsolatedTestEnv,
   packageRoot,
   runSourceCliCommand,
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
+
+async function waitForActiveWaiterTurnId(
+  envCtx: IsolatedTestEnv,
+  timeoutMs = 10_000,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(envCtx.socketPath)) {
+      try {
+        const daemonClient = await envCtx.getDaemonClient();
+        const res = await daemonClient.v1.turns.waiters.$get();
+        if (res.status === 200) {
+          const payload = await res.json();
+          const first = payload.turnIds[0];
+          if (first !== undefined) {
+            return first;
+          }
+        }
+      } catch {
+        // Retry until the daemon endpoint and active waiter are ready.
+      }
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(
+    `Timed out after ${String(timeoutMs)}ms waiting for active turn waiter`,
+  );
+}
 
 function parseStructuredData<T>(stdout: string): {
   readonly schemaVersion: string;
@@ -785,43 +814,41 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
         });
 
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort("SIGINT"), 180);
-        try {
-          const res = await runSourceCliCommand({
-            args: [
-              "invoke",
-              "--harness",
-              "mcode",
-              "--model",
-              "acme/shared-model",
-              "--workspace",
-              "inherit",
-              "-p",
-              "hang-foreground",
-            ],
-            cwd: envCtx.repoDir,
-            env: envCtx.env,
-            signal: controller.signal,
-          });
-          assert.equal(res.exitCode, 1);
-          const failure = JSON.parse(res.stderr) as {
-            readonly data: {
-              readonly sessionId: string;
-              readonly turnId: string;
-              readonly status: string;
-            };
+        const resPromise = runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "hang-foreground",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          signal: controller.signal,
+        });
+        await waitForActiveWaiterTurnId(envCtx);
+        controller.abort("SIGINT");
+        const res = await resPromise;
+        assert.equal(res.exitCode, 1);
+        const failure = JSON.parse(res.stderr) as {
+          readonly data: {
+            readonly sessionId: string;
+            readonly turnId: string;
+            readonly status: string;
           };
-          assert.equal(failure.data.status, "interrupted");
+        };
+        assert.equal(failure.data.status, "interrupted");
 
-          const closeRes = await runSourceCliCommand({
-            args: ["close", failure.data.sessionId],
-            cwd: envCtx.repoDir,
-            env: envCtx.env,
-          });
-          assert.equal(closeRes.exitCode, 0);
-        } finally {
-          clearTimeout(timer);
-        }
+        const closeRes = await runSourceCliCommand({
+          args: ["close", failure.data.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closeRes.exitCode, 0);
       });
     },
   );
@@ -1250,102 +1277,110 @@ void describe("S1 star CLI commands, managed guard, diagnostics, and tracing", (
 
         // 2. Post-interrupt wait also spans multiple wait windows while status is `stopping` -> waits for `interrupted`.
         const abortCtrl = new AbortController();
-        const abortTimer = setTimeout(() => abortCtrl.abort("SIGINT"), 80);
-        try {
-          const intRes = await runSourceCliCommand({
-            args: [
-              "invoke",
-              "--harness",
-              "mcode",
-              "--model",
-              "acme/shared-model",
-              "--workspace",
-              "inherit",
-              "-p",
-              "multi-window-slow-interrupt",
-            ],
+        const intPromise = runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "multi-window-slow-interrupt",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          signal: abortCtrl.signal,
+          waitTimeoutMs: 50,
+        });
+        await waitForActiveWaiterTurnId(envCtx);
+        abortCtrl.abort("SIGINT");
+        const intRes = await intPromise;
+        assert.equal(intRes.exitCode, 1);
+        const intData = JSON.parse(intRes.stderr) as {
+          readonly data: {
+            readonly sessionId: string;
+            readonly status: string;
+          };
+        };
+        assert.equal(intData.data.status, "interrupted");
+
+        for (const sid of [longData.sessionId, intData.data.sessionId]) {
+          const closed = await runSourceCliCommand({
+            args: ["close", sid],
             cwd: envCtx.repoDir,
             env: envCtx.env,
-            signal: abortCtrl.signal,
-            waitTimeoutMs: 50,
           });
-          assert.equal(intRes.exitCode, 1);
-          const intData = JSON.parse(intRes.stderr) as {
-            readonly data: {
-              readonly sessionId: string;
-              readonly status: string;
-            };
-          };
-          assert.equal(intData.data.status, "interrupted");
-
-          for (const sid of [longData.sessionId, intData.data.sessionId]) {
-            const closed = await runSourceCliCommand({
-              args: ["close", sid],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(closed.exitCode, 0, closed.stderr);
-          }
-
-          // 3. Second cancel signal (`settleSignal`) exits post-interrupt wait cleanly while turn is `stopping`.
-          const firstSig = new AbortController();
-          const secondSig = new AbortController();
-          const t1 = setTimeout(() => firstSig.abort("SIGINT"), 60);
-          const t2 = setTimeout(() => secondSig.abort("SIGINT"), 160);
-          try {
-            const secondRes = await runSourceCliCommand({
-              args: [
-                "invoke",
-                "--harness",
-                "mcode",
-                "--model",
-                "acme/shared-model",
-                "--workspace",
-                "inherit",
-                "-p",
-                "multi-window-second-signal",
-              ],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-              signal: firstSig.signal,
-              settleSignal: secondSig.signal,
-              waitTimeoutMs: 40,
-            });
-            assert.equal(secondRes.exitCode, 1);
-            const secondErr = JSON.parse(secondRes.stderr) as {
-              readonly data: {
-                readonly sessionId: string;
-                readonly turnId: string;
-                readonly status: string;
-              };
-            };
-            assert.equal(secondErr.data.status, "stopping");
-
-            // Wait for background turn to finish interrupting, then close cleanly.
-            const daemonClient = await envCtx.getDaemonClient();
-            const waited = await daemonClient.v1.turns.wait.$post({
-              json: {
-                targets: [secondErr.data.turnId],
-                mode: "all",
-                timeoutMs: 5000,
-              },
-            });
-            assert.equal(waited.status, 200);
-            assert.equal((await waited.json()).turns[0]?.status, "interrupted");
-
-            const closedSecond = await runSourceCliCommand({
-              args: ["close", secondErr.data.sessionId],
-              cwd: envCtx.repoDir,
-              env: envCtx.env,
-            });
-            assert.equal(closedSecond.exitCode, 0, closedSecond.stderr);
-          } finally {
-            clearTimeout(t1);
-            clearTimeout(t2);
-          }
-        } finally {
-          clearTimeout(abortTimer);
+          assert.equal(closed.exitCode, 0, closed.stderr);
         }
+
+        // 3. Second cancel signal (`settleSignal`) exits post-interrupt wait cleanly while turn is `stopping`.
+        const firstSig = new AbortController();
+        const secondSig = new AbortController();
+        const daemonClient = await envCtx.getDaemonClient();
+        const secondPromise = runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "multi-window-second-signal",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          signal: firstSig.signal,
+          settleSignal: secondSig.signal,
+          waitTimeoutMs: 40,
+        });
+        const slowTurnId = await waitForActiveWaiterTurnId(envCtx);
+        firstSig.abort("SIGINT");
+        const stopDeadline = Date.now() + 5000;
+        while (Date.now() < stopDeadline) {
+          const stRes = await daemonClient.v1.turns[":turnId"].status.$get({
+            param: { turnId: slowTurnId },
+          });
+          if (
+            stRes.status === 200 &&
+            (await stRes.json()).turn.status === "stopping"
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        secondSig.abort("SIGINT");
+        const secondRes = await secondPromise;
+        assert.equal(secondRes.exitCode, 1);
+        const secondErr = JSON.parse(secondRes.stderr) as {
+          readonly data: {
+            readonly sessionId: string;
+            readonly turnId: string;
+            readonly status: string;
+          };
+        };
+        assert.equal(secondErr.data.status, "stopping");
+
+        // Wait for background turn to finish interrupting, then close cleanly.
+        const waited = await daemonClient.v1.turns.wait.$post({
+          json: {
+            targets: [secondErr.data.turnId],
+            mode: "all",
+            timeoutMs: 5000,
+          },
+        });
+        assert.equal(waited.status, 200);
+        assert.equal((await waited.json()).turns[0]?.status, "interrupted");
+
+        const closedSecond = await runSourceCliCommand({
+          args: ["close", secondErr.data.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closedSecond.exitCode, 0, closedSecond.stderr);
       });
     },
   );

@@ -1297,7 +1297,7 @@ export class DaemonCoordinator {
   #notifyTurnWaiters(turnId: string): void {
     const waiters = this.#turnWaiters.get(turnId);
     if (waiters !== undefined) {
-      for (const waiter of [...waiters]) {
+      for (const waiter of Array.from(waiters)) {
         waiter.check();
       }
     }
@@ -5508,7 +5508,7 @@ export class DaemonCoordinator {
     await this.#pool.shutdownAll();
     await this.#syncer.stop();
     if (this.#activeTurnWaits.size > 0) {
-      await Promise.allSettled([...this.#activeTurnWaits]);
+      await Promise.allSettled(this.#activeTurnWaits);
     }
     this.#storage.close();
   }

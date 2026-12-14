@@ -1187,7 +1187,9 @@ rl.on("line", (line) => {
     { timeout: 15_000 },
     async () => {
       const makeCoord = (suffix: string) => {
-        const rootDir = mkdtempSync(path.join(tmpdir(), `star-sm-wait-${suffix}-`));
+        const rootDir = mkdtempSync(
+          path.join(tmpdir(), `star-sm-wait-${suffix}-`),
+        );
         const stateDir = path.join(rootDir, "state");
         const worktreesDir = path.join(rootDir, "worktrees");
         mkdirSync(stateDir, { recursive: true });

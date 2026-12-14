@@ -405,6 +405,7 @@ export type GcInput = {
 /** Input for waiting until all or any pinned session/turn targets reach a terminal state. */
 export type WaitForTurnsInput = {
   /** One or more turn IDs (`trn_*`) or session IDs (`ses_*`, pinned to latest turn on acceptance). */
+  // oxlint-disable-next-line typescript/no-duplicate-type-constituents -- Keep both SessionId and TurnId explicit in the public input contract.
   readonly ids: readonly (SessionId | TurnId)[];
   /** Completion rule across targets (`"all"` waits for all targets; `"any"` returns when any settles). */
   readonly mode?: "all" | "any";

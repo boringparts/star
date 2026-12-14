@@ -17,7 +17,6 @@ import { createStarClient, isStarClientError } from "@star/star";
 import { createStarClient as createStarClientFromSubpath } from "@star/star/client";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
-
 import {
   packageRoot,
   runSourceCliCommand,
