@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -14,6 +14,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  packageRoot,
   runSourceCliCommand,
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
@@ -309,6 +310,19 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           assert.deepStrictEqual(waitUnknownErr.data.unknownTurnIds, [
             orphanData.turnId,
           ]);
+
+          const statusUnknown = await runSourceCliCommand({
+            args: ["status", orphanData.turnId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(statusUnknown.exitCode, 0, statusUnknown.stderr);
+          const statusUnknownData = parseJsonStdout<{
+            readonly turn: { readonly status: string };
+            readonly unknownReason?: string;
+          }>(statusUnknown.stdout).data;
+          assert.equal(statusUnknownData.turn.status, "unknown");
+          assert.equal(statusUnknownData.unknownReason, "daemon_restarted");
         } finally {
           try {
             process.kill(-orphanPid, "SIGKILL");
@@ -327,11 +341,25 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
               return true;
             }
           });
-          await runSourceCliCommand({
-            args: ["close", orphanData.sessionId, "--force"],
+          // Re-checking `status` after worker exit settles `unknown` -> `lost`, unblocking non-forced `close`.
+          const statusAfterExit = await runSourceCliCommand({
+            args: ["status", orphanData.turnId],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
+          assert.equal(statusAfterExit.exitCode, 0, statusAfterExit.stderr);
+          assert.equal(
+            parseJsonStdout<{ readonly turn: { readonly status: string } }>(
+              statusAfterExit.stdout,
+            ).data.turn.status,
+            "lost",
+          );
+          const closeResolved = await runSourceCliCommand({
+            args: ["close", orphanData.sessionId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closeResolved.exitCode, 0, closeResolved.stderr);
         }
       });
     },
@@ -1132,6 +1160,945 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           );
         } finally {
           rmSync(exportDir, { recursive: true, force: true });
+        }
+      });
+    },
+  );
+
+  void it(
+    "aligns logs tail/control-frame help, status enums, interrupt target matching, archive env conflicts, and foreground-to-detach request-id replay",
+    { timeout: 90_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        // 1. `logs --help` reports max 1,000,000 + `turn_unknown`/`lastSeq`, and `--tail 600` executes cleanly.
+        const logsHelp = await runSourceCliCommand({
+          args: ["logs", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(logsHelp.exitCode, 0);
+        assert.doesNotMatch(logsHelp.stdout, /\bmax\s+500\b/iu);
+        assert.match(logsHelp.stdout, /1,000,000/u);
+        assert.match(logsHelp.stdout, /turn_unknown/u);
+        assert.match(logsHelp.stdout, /lastSeq/u);
+
+        // `transcript --help` points to `star entry` and `star attachment` without leaking internals.
+        const transcriptHelp = await runSourceCliCommand({
+          args: ["transcript", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(transcriptHelp.exitCode, 0);
+        assert.match(transcriptHelp.stdout, /star entry <entryId>/u);
+        assert.match(
+          transcriptHelp.stdout,
+          /star attachment <attachmentId> --out <file>/u,
+        );
+        assert.doesNotMatch(
+          transcriptHelp.stdout,
+          /(sqlite|daemon|hono|ipc|outbox)/iu,
+        );
+
+        // `setup --help` documents `--no-hub` retaining credentials only for open sessions / pending archive uploads and pruning unreferenced retired hubs.
+        const setupHelp = await runSourceCliCommand({
+          args: ["setup", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(setupHelp.exitCode, 0);
+        assert.match(setupHelp.stdout, /--no-hub/u);
+        assert.match(setupHelp.stdout, /open sessions/iu);
+        assert.match(setupHelp.stdout, /pending Hub archive uploads/iu);
+        assert.match(setupHelp.stdout, /prun/iu);
+
+        // 2. `status --help` omits `queued` and matches `--schema=wire:structured` status enum, plus `unknown` resolution docs.
+        const statusHelp = await runSourceCliCommand({
+          args: ["status", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusHelp.exitCode, 0);
+        assert.doesNotMatch(statusHelp.stdout, /\bqueued\b/iu);
+        assert.match(statusHelp.stdout, /nativeContextRecoverable/u);
+        assert.match(statusHelp.stdout, /unknownReason/u);
+        assert.match(statusHelp.stdout, /close <sessionId> --force|star kill/u);
+
+        const statusWireRes = await runSourceCliCommand({
+          args: ["status", "--schema=wire:structured"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusWireRes.exitCode, 0);
+        const statusWire = JSON.parse(statusWireRes.stdout) as {
+          readonly wire: {
+            readonly data: {
+              readonly session: {
+                readonly properties: {
+                  readonly data: {
+                    readonly properties: {
+                      readonly latestTurn: {
+                        readonly properties: {
+                          readonly status: { readonly enum: readonly string[] };
+                        };
+                      };
+                    };
+                  };
+                };
+              };
+              readonly turn: {
+                readonly properties: {
+                  readonly data: {
+                    readonly properties: {
+                      readonly turn: {
+                        readonly properties: {
+                          readonly status: { readonly enum: readonly string[] };
+                        };
+                      };
+                    };
+                  };
+                };
+              };
+            };
+          };
+        };
+        const turnStatusEnum =
+          statusWire.wire.data.turn.properties.data.properties.turn.properties
+            .status.enum;
+        const sessionLatestStatusEnum =
+          statusWire.wire.data.session.properties.data.properties.latestTurn
+            .properties.status.enum;
+        assert.deepStrictEqual(turnStatusEnum, sessionLatestStatusEnum);
+        assert.equal(turnStatusEnum.includes("queued"), false);
+        for (const statusValue of turnStatusEnum) {
+          assert.match(
+            statusHelp.stdout,
+            new RegExp(`\\b${statusValue}\\b`, "u"),
+            `status --help must include wire status '${statusValue}'`,
+          );
+        }
+
+        // 3. `interrupt --help` and `--schema=input` allow same turnId with `--turn` and document no workspace rollback + context check.
+        const interruptHelp = await runSourceCliCommand({
+          args: ["interrupt", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(interruptHelp.exitCode, 0);
+        assert.doesNotMatch(
+          interruptHelp.stdout,
+          /rejected when positional|passing a turn ID rejects `--turn`/iu,
+        );
+        assert.match(interruptHelp.stdout, /TARGET_MISMATCH/u);
+        assert.match(interruptHelp.stdout, /roll back/iu);
+        assert.match(interruptHelp.stdout, /nativeContextRecoverable/u);
+
+        const interruptInputRes = await runSourceCliCommand({
+          args: ["interrupt", "--schema=input"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(interruptInputRes.exitCode, 0);
+        const interruptInputDoc = JSON.parse(interruptInputRes.stdout) as {
+          readonly fields: readonly {
+            readonly key: string;
+            readonly description: string;
+          }[];
+          readonly input: {
+            readonly inputSchema: {
+              readonly properties: {
+                readonly turn: { readonly description: string };
+              };
+            };
+          };
+        };
+        const turnFieldDesc =
+          interruptInputDoc.fields.find((f) => f.key === "turn")?.description ??
+          "";
+        const turnSchemaDesc =
+          interruptInputDoc.input.inputSchema.properties.turn.description;
+        assert.doesNotMatch(turnFieldDesc, /rejected when positional/iu);
+        assert.match(turnFieldDesc, /TARGET_MISMATCH/u);
+        assert.doesNotMatch(turnSchemaDesc, /rejected when positional/iu);
+        assert.match(turnSchemaDesc, /TARGET_MISMATCH/u);
+
+        // 4. Root, create, invoke, send help remove "Transient Hub overrides" and document precedence & fingerprint tuples.
+        const rootHelp = await runSourceCliCommand({
+          args: ["--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(rootHelp.exitCode, 0);
+        assert.doesNotMatch(rootHelp.stdout, /Transient Hub overrides/iu);
+        assert.match(rootHelp.stdout, /defaultHubUrl/u);
+        assert.match(rootHelp.stdout, /ARCHIVE_DESTINATION_CONFLICT/u);
+        assert.match(rootHelp.stdout, /INCOMPLETE_HUB_ENV_PAIR/u);
+        assert.match(rootHelp.stdout, /--local-only/u);
+
+        const sendHelp = await runSourceCliCommand({
+          args: ["send", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(sendHelp.exitCode, 0);
+        assert.match(sendHelp.stdout, /nativeContextRecoverable/u);
+        assert.match(sendHelp.stdout, /CONTEXT_UNRECOVERABLE/u);
+        assert.match(sendHelp.stdout, /roll back/iu);
+        assert.match(sendHelp.stdout, /--detach/u);
+
+        const slowStarted = path.join(envCtx.rootDir, "parity-slow.started");
+        const slowRelease = path.join(envCtx.rootDir, "parity-slow.gate");
+        const liveStarted = path.join(envCtx.rootDir, "parity-live.started");
+        const liveRelease = path.join(envCtx.rootDir, "parity-live.gate");
+
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "fg-invoke-replay",
+              resultText: "invoke-done",
+            },
+            {
+              matchPrompt: "fg-send-replay",
+              resultText: "send-done",
+            },
+            {
+              matchPrompt: "fg-send-lost-output",
+              turnStartedFile: liveStarted,
+              waitForFileBeforeTurnComplete: liveRelease,
+              resultText: "live-send-done",
+            },
+            {
+              matchPrompt: "interrupt-partial-work",
+              turnStartedFile: slowStarted,
+              ignoreInterrupt: true,
+              waitForFileBeforeTurnComplete: slowRelease,
+              writeFile: {
+                relativePath: "partial-work.txt",
+                content: "partial-output\n",
+              },
+              resultText: "partial-done",
+            },
+            {
+              matchPrompt: "unrecoverable-turn",
+              failTurn: {
+                message: "fatal context loss",
+                nativeContextRecoverable: false,
+              },
+            },
+          ],
+        });
+
+        // 5. Runtime parity: `logs --tail 600` is accepted (not capped at 500), while `1000001` fails validation.
+        const logSessionRes = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(logSessionRes.exitCode, 0, logSessionRes.stderr);
+        const logSessionId = parseJsonStdout<{ readonly sessionId: string }>(
+          logSessionRes.stdout,
+        ).data.sessionId;
+
+        const logs600 = await runSourceCliCommand({
+          args: ["logs", logSessionId, "--tail", "600"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(logs600.exitCode, 0, logs600.stderr);
+
+        const logsOverMax = await runSourceCliCommand({
+          args: ["logs", logSessionId, "--tail", "1000001"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(logsOverMax.exitCode, 2);
+
+        await runSourceCliCommand({
+          args: ["close", logSessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+
+        // 6. Runtime parity: foreground `invoke` (without `--detach`) followed by `--detach` replay with same `--request-id`
+        // succeeds even after advancing `HEAD`, while changing `--local-only` causes `IDEMPOTENCY_CONFLICT`.
+        const fgInvoke = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "fg-invoke-replay",
+            "--request-id",
+            "req-fg-invoke-1",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(fgInvoke.exitCode, 0, fgInvoke.stderr);
+        const fgInvokeData = parseJsonStdout<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly status: string;
+          readonly reused: boolean;
+        }>(fgInvoke.stdout).data;
+        assert.equal(fgInvokeData.status, "completed");
+        assert.equal(fgInvokeData.reused, false);
+
+        writeFileSync(
+          path.join(envCtx.repoDir, "head-advance.txt"),
+          "new-head\n",
+          "utf8",
+        );
+        execFileSync("git", ["add", "head-advance.txt"], {
+          cwd: envCtx.repoDir,
+        });
+        execFileSync("git", ["commit", "-q", "-m", "advance HEAD"], {
+          cwd: envCtx.repoDir,
+        });
+
+        const detachInvokeReplay = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "fg-invoke-replay",
+            "--request-id",
+            "req-fg-invoke-1",
+            "--detach",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(detachInvokeReplay.exitCode, 0, detachInvokeReplay.stderr);
+        const detachInvokeReplayParsed = parseJsonStdout<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly status: string;
+          readonly idempotentReplay: boolean;
+          readonly reused: boolean;
+        }>(detachInvokeReplay.stdout);
+        assert.equal(detachInvokeReplayParsed.variant, "accepted");
+        assert.equal(
+          detachInvokeReplayParsed.data.sessionId,
+          fgInvokeData.sessionId,
+        );
+        assert.equal(detachInvokeReplayParsed.data.turnId, fgInvokeData.turnId);
+        assert.equal(detachInvokeReplayParsed.data.status, "completed");
+        assert.equal(detachInvokeReplayParsed.data.idempotentReplay, true);
+        assert.equal(detachInvokeReplayParsed.data.reused, true);
+
+        const localOnlyConflict = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "fg-invoke-replay",
+            "--request-id",
+            "req-fg-invoke-1",
+            "--local-only",
+            "--detach",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(localOnlyConflict.exitCode, 1);
+        assert.equal(
+          parseJsonStderr<{ readonly code: string }>(localOnlyConflict.stderr)
+            .data.code,
+          "IDEMPOTENCY_CONFLICT",
+        );
+
+        // Foreground `send` -> `--detach` replay with same `--request-id` (both completed and lost-stdout in-flight cases).
+        const fgSend = await runSourceCliCommand({
+          args: [
+            "send",
+            fgInvokeData.sessionId,
+            "-p",
+            "fg-send-replay",
+            "--request-id",
+            "req-fg-send-1",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(fgSend.exitCode, 0, fgSend.stderr);
+        const fgSendData = parseJsonStdout<{
+          readonly turnId: string;
+          readonly status: string;
+        }>(fgSend.stdout).data;
+        assert.equal(fgSendData.status, "completed");
+
+        const detachSendReplay = await runSourceCliCommand({
+          args: [
+            "send",
+            fgInvokeData.sessionId,
+            "-p",
+            "fg-send-replay",
+            "--request-id",
+            "req-fg-send-1",
+            "--detach",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(detachSendReplay.exitCode, 0, detachSendReplay.stderr);
+        const detachSendReplayParsed = parseJsonStdout<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly status: string;
+          readonly idempotentReplay: boolean;
+          readonly reused: boolean;
+        }>(detachSendReplay.stdout);
+        assert.equal(detachSendReplayParsed.variant, "accepted");
+        assert.equal(
+          detachSendReplayParsed.data.sessionId,
+          fgInvokeData.sessionId,
+        );
+        assert.equal(detachSendReplayParsed.data.turnId, fgSendData.turnId);
+        assert.equal(detachSendReplayParsed.data.reused, true);
+        assert.equal(detachSendReplayParsed.data.idempotentReplay, true);
+
+        // Simulate foreground `send` process dying via SIGKILL before printing receipt -> `--detach` replay recovers running turnId cleanly.
+        const cliEntry = path.join(packageRoot, "src", "cli.ts");
+        const lostChild = spawn(
+          process.execPath,
+          [
+            "--conditions=source",
+            cliEntry,
+            "send",
+            fgInvokeData.sessionId,
+            "-p",
+            "fg-send-lost-output",
+            "--request-id",
+            "req-fg-send-lost-1",
+          ],
+          {
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let recoveredLiveTurnId: string | undefined;
+        try {
+          await waitForValue(() =>
+            existsSync(liveStarted) ? true : undefined,
+          );
+          lostChild.kill("SIGKILL");
+          await new Promise<void>((resolve) => {
+            lostChild.once("close", () => resolve());
+          });
+
+          const recoveredLiveSend = await runSourceCliCommand({
+            args: [
+              "send",
+              fgInvokeData.sessionId,
+              "-p",
+              "fg-send-lost-output",
+              "--request-id",
+              "req-fg-send-lost-1",
+              "--detach",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(recoveredLiveSend.exitCode, 0, recoveredLiveSend.stderr);
+          const recoveredParsed = parseJsonStdout<{
+            readonly sessionId: string;
+            readonly turnId: string;
+            readonly status: string;
+            readonly reused: boolean;
+            readonly idempotentReplay: boolean;
+          }>(recoveredLiveSend.stdout);
+          assert.equal(recoveredParsed.variant, "accepted");
+          assert.equal(recoveredParsed.data.sessionId, fgInvokeData.sessionId);
+          assert.equal(recoveredParsed.data.status, "running");
+          assert.equal(recoveredParsed.data.reused, true);
+          assert.equal(recoveredParsed.data.idempotentReplay, true);
+          recoveredLiveTurnId = recoveredParsed.data.turnId;
+        } finally {
+          writeFileSync(liveRelease, "go\n", "utf8");
+          if (recoveredLiveTurnId !== undefined) {
+            await runSourceCliCommand({
+              args: ["wait", recoveredLiveTurnId],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+          }
+        }
+
+        // 7. Runtime parity: `interrupt <turnId> --turn <sameTurnId>` succeeds, `--turn <mismatch>` returns `TARGET_MISMATCH`,
+        // and interruption does not roll back partial workspace edits.
+        const partialInvoke = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+            "-p",
+            "interrupt-partial-work",
+            "--detach",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(partialInvoke.exitCode, 0, partialInvoke.stderr);
+        const partialData = parseJsonStdout<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly workspace: { readonly worktreePath?: string };
+        }>(partialInvoke.stdout).data;
+
+        await waitForValue(() =>
+          existsSync(slowStarted) &&
+          existsSync(
+            path.join(partialData.workspace.worktreePath!, "partial-work.txt"),
+          )
+            ? true
+            : undefined,
+        );
+
+        const sameTurnInterrupt = await runSourceCliCommand({
+          args: ["interrupt", partialData.turnId, "--turn", partialData.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(sameTurnInterrupt.exitCode, 0, sameTurnInterrupt.stderr);
+        const sameTurnInterruptData = parseJsonStdout<{
+          readonly turnId: string;
+          readonly status: string;
+        }>(sameTurnInterrupt.stdout).data;
+        assert.equal(sameTurnInterruptData.turnId, partialData.turnId);
+        assert.equal(sameTurnInterruptData.status, "stopping");
+
+        const mismatchTurnInterrupt = await runSourceCliCommand({
+          args: [
+            "interrupt",
+            partialData.turnId,
+            "--turn",
+            fgInvokeData.turnId,
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(mismatchTurnInterrupt.exitCode, 1);
+        const mismatchErr = parseJsonStderr<{ readonly code: string }>(
+          mismatchTurnInterrupt.stderr,
+        );
+        assert.equal(mismatchErr.variant, "conflict");
+        assert.equal(mismatchErr.data.code, "TARGET_MISMATCH");
+
+        writeFileSync(slowRelease, "go\n", "utf8");
+        const partialWait = await runSourceCliCommand({
+          args: ["wait", partialData.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(partialWait.exitCode, 0, partialWait.stderr);
+        assert.equal(
+          readFileSync(
+            path.join(partialData.workspace.worktreePath!, "partial-work.txt"),
+            "utf8",
+          ),
+          "partial-output\n",
+        );
+
+        await runSourceCliCommand({
+          args: ["close", fgInvokeData.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        await runSourceCliCommand({
+          args: ["close", partialData.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+
+        // 8. Runtime parity: `nativeContextRecoverable === false` blocks follow-up `send` with `CONTEXT_UNRECOVERABLE`.
+        const unrecInvoke = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "unrecoverable-turn",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(unrecInvoke.exitCode, 1);
+        const unrecSessionId = parseJsonStderr<{ readonly sessionId: string }>(
+          unrecInvoke.stderr,
+        ).data.sessionId;
+
+        const unrecStatus = await runSourceCliCommand({
+          args: ["status", unrecSessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(unrecStatus.exitCode, 0, unrecStatus.stderr);
+        assert.equal(
+          parseJsonStdout<{
+            readonly session: {
+              readonly lifecycle: string;
+              readonly nativeContextRecoverable: boolean;
+            };
+          }>(unrecStatus.stdout).data.session.nativeContextRecoverable,
+          false,
+        );
+
+        const blockedSend = await runSourceCliCommand({
+          args: ["send", unrecSessionId, "-p", "follow-up"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(blockedSend.exitCode, 1);
+        const blockedSendErr = parseJsonStderr<{ readonly code: string }>(
+          blockedSend.stderr,
+        );
+        assert.equal(blockedSendErr.variant, "conflict");
+        assert.equal(blockedSendErr.data.code, "CONTEXT_UNRECOVERABLE");
+
+        await runSourceCliCommand({
+          args: ["close", unrecSessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+
+        // 9. Runtime parity: incomplete / conflicting caller Hub env vars trigger `INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`.
+        const unpairedUrl = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: {
+            ...envCtx.env,
+            STAR_HUB_URL: "http://127.0.0.1:4410",
+          },
+        });
+        assert.equal(unpairedUrl.exitCode, 1);
+        const unpairedUrlErr = parseJsonStderr<{ readonly code: string }>(
+          unpairedUrl.stderr,
+        );
+        assert.equal(unpairedUrlErr.variant, "conflict");
+        assert.equal(unpairedUrlErr.data.code, "INCOMPLETE_HUB_ENV_PAIR");
+
+        const unpairedToken = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: {
+            ...envCtx.env,
+            STAR_HUB_INGEST_TOKEN: "tok_only_123",
+          },
+        });
+        assert.equal(unpairedToken.exitCode, 1);
+        const unpairedTokenErr = parseJsonStderr<{ readonly code: string }>(
+          unpairedToken.stderr,
+        );
+        assert.equal(unpairedTokenErr.variant, "conflict");
+        assert.equal(unpairedTokenErr.data.code, "INCOMPLETE_HUB_ENV_PAIR");
+
+        const callerVsLocalDaemon = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: {
+            ...envCtx.env,
+            STAR_HUB_URL: "http://127.0.0.1:4410",
+            STAR_HUB_INGEST_TOKEN: "tok_pair_123",
+          },
+        });
+        assert.equal(callerVsLocalDaemon.exitCode, 1);
+        const callerVsLocalErr = parseJsonStderr<{ readonly code: string }>(
+          callerVsLocalDaemon.stderr,
+        );
+        assert.equal(callerVsLocalErr.variant, "conflict");
+        assert.equal(
+          callerVsLocalErr.data.code,
+          "ARCHIVE_DESTINATION_CONFLICT",
+        );
+
+        // Ephemeral-env daemon vs omitted or mismatched caller env, and persisted `defaultHubUrl` precedence.
+        const ephStateDir = path.join(envCtx.rootDir, "eph-archive-state");
+        const ephSockDir = mkdtempSync(path.join(tmpdir(), "ea-"));
+        const ephSocketPath = path.join(ephSockDir, "d.sock");
+        const ephBaseEnv = {
+          ...envCtx.env,
+          STAR_STATE_DIR: ephStateDir,
+          STAR_SOCKET_PATH: ephSocketPath,
+        };
+        const ephHubEnv = {
+          ...ephBaseEnv,
+          STAR_HUB_URL: "http://127.0.0.1:4420",
+          STAR_HUB_INGEST_TOKEN: "tok_eph_4420",
+        };
+        try {
+          const ephDaemonStart = await runSourceCliCommand({
+            args: ["daemon", "start"],
+            cwd: envCtx.repoDir,
+            env: ephHubEnv,
+          });
+          assert.equal(ephDaemonStart.exitCode, 0, ephDaemonStart.stderr);
+          assert.equal(
+            parseJsonStdout<{
+              readonly config: {
+                readonly effectiveSource: string;
+                readonly archiveHubUrl?: string;
+              };
+            }>(ephDaemonStart.stdout).data.config.effectiveSource,
+            "ephemeral_env",
+          );
+
+          // Caller omits env against ephemeral-env daemon -> ARCHIVE_DESTINATION_CONFLICT.
+          const omittedEnvConflict = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+            cwd: envCtx.repoDir,
+            env: ephBaseEnv,
+          });
+          assert.equal(omittedEnvConflict.exitCode, 1);
+          assert.equal(
+            parseJsonStderr<{ readonly code: string }>(
+              omittedEnvConflict.stderr,
+            ).data.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+
+          // Caller sets mismatched Hub URL against ephemeral-env daemon -> ARCHIVE_DESTINATION_CONFLICT.
+          const mismatchedHubConflict = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+            cwd: envCtx.repoDir,
+            env: {
+              ...ephBaseEnv,
+              STAR_HUB_URL: "http://127.0.0.1:4499",
+              STAR_HUB_INGEST_TOKEN: "tok_eph_4420",
+            },
+          });
+          assert.equal(mismatchedHubConflict.exitCode, 1);
+          assert.equal(
+            parseJsonStderr<{ readonly code: string }>(
+              mismatchedHubConflict.stderr,
+            ).data.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+
+          // `--local-only` overrides archival conflicts on that session.
+          const ephLocalOnly = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--local-only",
+            ],
+            cwd: envCtx.repoDir,
+            env: ephBaseEnv,
+          });
+          assert.equal(ephLocalOnly.exitCode, 0, ephLocalOnly.stderr);
+          const ephLocalOnlyData = parseJsonStdout<{
+            readonly sessionId: string;
+            readonly archiveMode: string;
+          }>(ephLocalOnly.stdout).data;
+          assert.equal(ephLocalOnlyData.archiveMode, "local_only");
+          await runSourceCliCommand({
+            args: ["close", ephLocalOnlyData.sessionId],
+            cwd: envCtx.repoDir,
+            env: ephBaseEnv,
+          });
+
+          // Persisted `defaultHubUrl` takes precedence over daemon env vars and overrides ephemeral_env.
+          const setupPersisted = await runSourceCliCommand({
+            args: [
+              "setup",
+              "--hub-url",
+              "http://127.0.0.1:4425",
+              "--token-stdin",
+            ],
+            cwd: envCtx.repoDir,
+            env: ephHubEnv,
+            stdin: "tok_persisted_4425\n",
+          });
+          assert.equal(setupPersisted.exitCode, 0, setupPersisted.stderr);
+          const setupPersistedData = parseJsonStdout<{
+            readonly effectiveSource: string;
+            readonly archiveHubUrl?: string;
+          }>(setupPersisted.stdout).data;
+          assert.equal(setupPersistedData.effectiveSource, "persisted");
+          assert.equal(
+            setupPersistedData.archiveHubUrl,
+            "http://127.0.0.1:4425",
+          );
+
+          const persistedCreate = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+            cwd: envCtx.repoDir,
+            env: ephBaseEnv,
+          });
+          assert.equal(persistedCreate.exitCode, 0, persistedCreate.stderr);
+          const persistedCreateData = parseJsonStdout<{
+            readonly sessionId: string;
+            readonly archiveMode: string;
+            readonly archiveHubUrl?: string;
+          }>(persistedCreate.stdout).data;
+          assert.equal(persistedCreateData.archiveMode, "hub");
+          assert.equal(
+            persistedCreateData.archiveHubUrl,
+            "http://127.0.0.1:4425",
+          );
+
+          // Caller env targeting the old ephemeral Hub conflicts with persisted Hub.
+          const callerVsPersisted = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+            cwd: envCtx.repoDir,
+            env: ephHubEnv,
+          });
+          assert.equal(callerVsPersisted.exitCode, 1);
+          assert.equal(
+            parseJsonStderr<{ readonly code: string }>(callerVsPersisted.stderr)
+              .data.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+
+          await runSourceCliCommand({
+            args: ["close", persistedCreateData.sessionId],
+            cwd: envCtx.repoDir,
+            env: ephBaseEnv,
+          });
+
+          // `setup --no-hub` retains credentials still referenced by pending outbox (`4425`) and prunes unreferenced retired hubs (`4426`).
+          const setupUnusedHub = await runSourceCliCommand({
+            args: [
+              "setup",
+              "--hub-url",
+              "http://127.0.0.1:4426",
+              "--token-stdin",
+            ],
+            cwd: envCtx.repoDir,
+            env: ephBaseEnv,
+            stdin: "tok_unused_4426\n",
+          });
+          assert.equal(setupUnusedHub.exitCode, 0, setupUnusedHub.stderr);
+          const setupNoHubPrune = await runSourceCliCommand({
+            args: ["setup", "--no-hub"],
+            cwd: envCtx.repoDir,
+            env: ephBaseEnv,
+          });
+          assert.equal(setupNoHubPrune.exitCode, 0, setupNoHubPrune.stderr);
+          const setupNoHubData = parseJsonStdout<{
+            readonly archiveMode: string;
+            readonly configuredHubUrls: readonly string[];
+            readonly prunedHubUrls?: readonly string[];
+          }>(setupNoHubPrune.stdout).data;
+          assert.equal(setupNoHubData.archiveMode, "local_only");
+          assert.equal(
+            setupNoHubData.configuredHubUrls.includes("http://127.0.0.1:4425"),
+            true,
+          );
+          assert.equal(
+            setupNoHubData.prunedHubUrls?.includes("http://127.0.0.1:4426"),
+            true,
+          );
+
+          await runSourceCliCommand({
+            args: ["daemon", "stop"],
+            cwd: envCtx.repoDir,
+            env: ephBaseEnv,
+          });
+        } finally {
+          rmSync(ephSockDir, { recursive: true, force: true });
         }
       });
     },

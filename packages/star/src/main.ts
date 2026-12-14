@@ -15,6 +15,7 @@ import {
   formatManagedSubagentCliFailure,
   isManagedSubagentEnv,
   isTerminalTurnStatus,
+  MAX_MILESTONES_TAIL,
   type AgentSession,
   type DaemonStatusResult,
   type DaemonStopBlocker,
@@ -1149,7 +1150,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "  Strictly passive commands (`doctor --no-refresh`, `daemon status`, `daemon stop`, and `setup`) never start a stopped daemon (`setup` hot-applies only when a daemon is already running). All other subcommands connect to or auto-start the local node daemon.",
           "",
           "Environment & output:",
-          "  Node path/identity overrides: `STAR_STATE_DIR`, `STAR_WORKTREES_DIR`, `STAR_SOCKET_PATH`, `STAR_NODE_NAME`. Transient Hub overrides: `STAR_HUB_URL` paired with `STAR_HUB_INGEST_TOKEN`.",
+          "  Node path/identity overrides: `STAR_STATE_DIR`, `STAR_WORKTREES_DIR`, `STAR_SOCKET_PATH`, `STAR_NODE_NAME`.",
+          "  Archive precedence & env: persisted `config.json` `defaultHubUrl` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
           "  Pass `--json` before `--` (alias for `--output=json`, cannot be combined with `--output`) or `--output text` for human-readable output; `--schema` inspects full structured contracts.",
         ]),
       },
@@ -1271,13 +1273,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--request-id",
             placeholder: "id",
             description:
-              "Optional idempotency key retained across restarts, close, and gc (replays must match canonical arguments).",
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, localOnly}.",
           },
           localOnly: {
             kind: "flag",
             longOption: "--local-only",
             description:
-              "Keep this session strictly local on the node without uploading to any Hub (overrides Hub config/env).",
+              "Sole per-session switch to keep this session strictly local (`local_only`), overriding persisted/env Hub settings and archival conflicts.",
           },
         },
         helpSupplement: text.lines([
@@ -1285,11 +1287,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
           "",
           "Archive destination & configuration:",
-          "  Binds an immutable archive destination at creation: configured Hub or `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN`, unless `--local-only` overrides to `local_only`. Later `star setup` changes never alter existing sessions.",
-          "  Fails if `STAR_HUB_READ_TOKEN` is paired with `STAR_HUB_URL` without `--local-only`, or if node config has unapplied/corrupt settings.",
+          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted `config.json` `defaultHubUrl` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured.",
+          "  Caller env vars never override a running daemon or persisted Hub: they must be paired and match the running daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), and also fail on `STAR_HUB_READ_TOKEN` misuse or unapplied/corrupt config. `--local-only` is the sole per-session switch for `local_only`.",
           "",
           "Idempotency & boundary:",
-          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`; mismatched canonical arguments fail with conflict. Rejected under `STAR_MANAGED`.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, localOnly}` (excluding Git `HEAD` and caller env). Replays matching that tuple return the existing session (`reused: true`), whereas cross-operation reuse or mismatched tuple arguments fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
           {
@@ -1455,23 +1457,24 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--detach",
             description:
-              "Return immediately after durable acceptance (`sessionId`, `turnId`) instead of waiting for completion.",
+              "Return immediately after durable dispatch acceptance (`sessionId`, `turnId`) instead of waiting for completion; excluded from `--request-id` fingerprint.",
           },
           requestId: {
             kind: "valueOption",
             longOption: "--request-id",
             placeholder: "id",
             description:
-              "Optional idempotency key canonically scoped to {sessionId, prompt}.",
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {sessionId, prompt} (excludes --detach).",
           },
         },
         helpSupplement: text.lines([
-          "Behavior & lifecycle:",
-          "  Reuses the session's fixed execution target, workspace, and archive destination. Rejects closed sessions or concurrent active turns.",
-          "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed`. With `--detach`, exits 0 on durable acceptance (`sessionId`, `turnId`); retrieve outcome via `star wait <turnId>` or `star status <turnId>`.",
+          "Behavior, context & workspace:",
+          "  Reuses the session's fixed execution target, workspace, and archive destination. Rejects closed sessions (`SESSION_CLOSED`) or concurrent active/unknown turns (`ACTIVE_TURN_RUNNING`).",
+          "  Follow-up turns (after turn 1) require the session to remain `open` with `nativeContextRecoverable: true` (verify via `star status <sessionId>`); otherwise `send` fails with `CONTEXT_UNRECOVERABLE`—harvest workspace deliverables and start a new session instead. Interrupts or abnormal settlements (`interrupted`, `failed`, `lost`) never roll back partial files already written to the workspace.",
+          "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed`. With `--detach`, exits 0 on durable dispatch acceptance (`sessionId`, `turnId`); retrieve outcome via `star wait <turnId>` or `star status <turnId>`.",
           "",
           "Idempotency & boundary:",
-          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`; replays with mismatched `{sessionId, prompt}` fail with conflict. Rejected under `STAR_MANAGED`.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{sessionId, prompt}` (excluding `--detach`). If a foreground `send` loses its receipt before recording `turnId`, replaying the same `sessionId`, `--prompt`, and `--request-id` WITH `--detach` safely returns the existing `{sessionId, turnId, status}` (`reused: true`) without re-dispatching; mismatched `{sessionId, prompt}` or cross-operation reuse fails with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
         ]),
         input: sendInputSchema,
         outputs: (mode) => {
@@ -1621,30 +1624,30 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--detach",
             description:
-              "Return immediately after durable acceptance (`sessionId`, `turnId`) instead of waiting for completion.",
+              "Return immediately after durable dispatch acceptance (`sessionId`, `turnId`) instead of waiting for completion; excluded from `--request-id` fingerprint.",
           },
           requestId: {
             kind: "valueOption",
             longOption: "--request-id",
             placeholder: "id",
             description:
-              "Optional idempotency key retained across restarts, close, and gc (replays must match canonical arguments).",
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, prompt, localOnly} (excludes --detach and HEAD).",
           },
           localOnly: {
             kind: "flag",
             longOption: "--local-only",
             description:
-              "Keep this session strictly local on the node without uploading to any Hub (overrides Hub config/env).",
+              "Sole per-session switch to keep this session strictly local (`local_only`), overriding persisted/env Hub settings and archival conflicts.",
           },
         },
         helpSupplement: text.lines([
           "Workspace & archive destination:",
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
-          "  Binds an immutable archive destination at creation (configured Hub or `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN`, unless `--local-only` sets `local_only`; refuses `STAR_HUB_READ_TOKEN` without `--local-only` or corrupt/unapplied config). Later `star setup` changes never alter existing sessions.",
+          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted `config.json` `defaultHubUrl` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. Caller env vars never override a running daemon or persisted Hub: they must be paired and match the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), and also fail on `STAR_HUB_READ_TOKEN` misuse or unapplied/corrupt config; `--local-only` is the sole per-session switch for `local_only`.",
           "",
           "Acceptance vs completion & idempotency:",
-          "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed` (failing on non-completed settlement or local abort signal). With `--detach`, exits 0 on durable acceptance (`sessionId`, `turnId`); retrieve settlement via `star wait <turnId>` or `star status <turnId>`.",
-          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`; replays reject mismatched canonical dispatch arguments with conflict. Rejected under `STAR_MANAGED`.",
+          "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed` (failing on non-completed settlement or local abort signal). With `--detach`, exits 0 on durable dispatch acceptance (`sessionId`, `turnId`); retrieve settlement via `star wait <turnId>` or `star status <turnId>`.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, prompt, localOnly}` (excluding `--detach`, Git `HEAD`, and caller env). If a foreground `invoke` loses its receipt, replaying the exact same `--request-id` and canonical tuple WITH `--detach` safely retrieves the existing `{sessionId, turnId, status}` (`reused: true`) without starting a duplicate turn; mismatched tuple fields or cross-operation reuse fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
           {
@@ -1785,13 +1788,16 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--turn",
             placeholder: "turnId",
             description:
-              "Explicit turn ID when targeting a session ID (rejected when positional ID is already a turn ID).",
+              "Explicit turn ID (when positional ID is a session ID, must belong to that session; when positional ID is a turn ID, must match it or fail with TARGET_MISMATCH).",
           },
         },
         helpSupplement: text.lines([
           "Target resolution & confirmation:",
-          "  Passing a session ID without `--turn` targets that session's latest turn (fails if the session has no turns); passing a turn ID rejects `--turn` or mismatching IDs.",
-          "  Exit 0 with status `stopping` confirms interrupt acceptance, NOT that the worker process has stopped yet. Confirm terminal settlement via `star wait <id>` or `star status <id>` before closing, editing, or assuming execution has ended. Rejected under `STAR_MANAGED`.",
+          "  Passing a session ID without `--turn` targets its active or latest turn (fails with `NO_ACTIVE_TURN` if the session has no turns); passing `--turn` with a session ID requires the turn to belong to that session (`TURN_SESSION_MISMATCH`). Passing a positional turn ID with `--turn` succeeds when both identify the same turn and fails with conflict (`TARGET_MISMATCH`) otherwise.",
+          "  Exit 0 with status `stopping` confirms interrupt acceptance, NOT that the worker process has stopped yet. Confirm terminal settlement via `star wait <id>` or `star status <id>` before closing, editing, or assuming execution has ended.",
+          "",
+          "Workspace & follow-up safety:",
+          "  Interrupting or abnormally settling a turn does NOT roll back partial file changes already written in the workspace (`worktree` or `inherit`). Before sending a follow-up `star send`, verify via `star status <sessionId>` that `lifecycle` is `open` and `nativeContextRecoverable` is `true` (otherwise harvest workspace deliverables and start a new session). Rejected under `STAR_MANAGED`.",
         ]),
         input: interruptInputSchema,
         outputs: (mode) => {
@@ -1930,7 +1936,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Starts the local node daemon on demand if stopped.",
           "Target pinning: passing a session ID resolves to that session's latest turn when polling starts and remains pinned to that turn ID; a session with no turns fails with conflict (NO_TURNS_IN_SESSION).",
           "Completion semantics: exit code 0 (satisfied: true) means the stop condition was met because target turn(s) reached any terminal status (completed, failed, interrupted, or lost) — it does not guarantee task success; always inspect turns[].status.",
-          "Exit code 1 (unsettled) is returned when a blocking target remains in 'unknown' status (stop not yet confirmed), waiting times out, or the daemon shuts down.",
+          "Unknown turns & resolution: turns enter 'unknown' when execution state cannot be confirmed (`daemon_restarted`, `dispatch_ack_timeout`, `adapter_stream_disconnected`) while the worker may still be alive or unverified. Exit code 1 (unsettled, `blockedByUnknown: true`) returns `unknownTurnIds` and `unknownReasons` when `--all` includes an `unknown` turn (or `--any` has no terminal/pending turn left), or when waiting times out or the daemon shuts down. Calling `wait` or `status` re-verifies worker liveness and settles `unknown` turns automatically (to a recovered terminal outcome or `lost`) once the worker process and group have exited; inspect `star status <id>` (`unknownReason`/`unknownDetail`), or run `star close <sessionId> --force` / `star kill <sessionId>` to stop a verified single-session worker and settle the turn as `lost` (refusing with `ACTIVE_TURN_UNCONFIRMED` or `SHARED_WORKER_FORCE_CLOSE_REFUSED` if stop cannot be confirmed or the worker is shared).",
         ]),
         examples: [
           { input: { targets: ["ses_example", "trn_example"] } },
@@ -2124,8 +2130,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Inspect the status and result of a session or turn by ID.",
         helpSupplement: text.lines([
           "Lookup scope:",
-          "  Passing a session ID returns the session record plus its latest turn summary (if any); passing a turn ID returns that specific turn alongside its parent session summary.",
-          "  Reports turn settlement status (`queued`, `running`, `stopping`, `completed`, `failed`, `interrupted`, `lost`, `unknown`) and any `targetDivergence`. Auto-starts the local node daemon if stopped.",
+          "  Passing a session ID returns the session record (including `lifecycle` and `nativeContextRecoverable`) plus its latest turn summary (if any); passing a turn ID returns that specific turn alongside its parent session summary.",
+          "  Reports turn status (`running`, `stopping`, `unknown`, `completed`, `interrupted`, `failed`, `lost`) and any `targetDivergence`. Auto-starts the local node daemon if stopped.",
+          "",
+          "Unknown turn inspection & resolution:",
+          "  A turn enters `unknown` (`unknownReason`: `daemon_restarted`, `dispatch_ack_timeout`, or `adapter_stream_disconnected`, with diagnostic `unknownDetail`) when worker exit or stream completion could not be confirmed. Querying `status` re-verifies the recorded worker process/group and automatically settles `unknown` to a recovered terminal state or `lost` once exited; if still `unknown`, inspect `unknownReason`/`unknownDetail` (and `star daemon status` for live stop blockers), wait for or stop a single-session worker via `star close <sessionId> --force` / `star kill <sessionId>` (marks the turn `lost` and session `aborted`, or refuses with `ACTIVE_TURN_UNCONFIRMED` / `SHARED_WORKER_FORCE_CLOSE_REFUSED`), or confirm process exit and re-query `status`.",
         ]),
         fields: {
           id: {
@@ -2477,8 +2486,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Read structured milestone summaries for a session or turn, or stream live milestones.",
         helpSupplement: text.lines([
           "Replay & streaming:",
-          "  Replays up to `--tail` recent milestones (default 50, max 500) unless `--after-seq` is given. Passing a turn ID scopes milestones to that turn.",
-          "  With `--follow`, streams live milestone records as line-delimited JSON (or formatted text with `--output text`) until the target ends or the daemon emits `daemon_stopping` with a resume `lastSeq`. Auto-starts the local node daemon if stopped.",
+          `  Replays up to \`--tail\` recent milestones (default 50, max ${MAX_MILESTONES_TAIL.toLocaleString("en-US")}) unless \`--after-seq\` is given. Passing a turn ID scopes milestones to that turn.`,
+          "  With `--follow`, streams live milestone records as line-delimited JSON (or formatted text with `--output text`) until the target ends, the daemon emits `daemon_stopping`, or (when following a turn ID) the turn becomes `unknown` and emits `turn_unknown`—both control frames carry a resume `lastSeq` (pass via `--after-seq`). Auto-starts the local node daemon if stopped.",
         ]),
         fields: {
           id: {
@@ -2490,8 +2499,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "valueOption",
             longOption: "--tail",
             placeholder: "n",
-            description:
-              "Number of most recent milestones to replay (defaults to 50 unless --after-seq is set).",
+            description: `Number of most recent milestones to replay (1..${MAX_MILESTONES_TAIL.toLocaleString("en-US")}, defaults to 50 unless --after-seq is set).`,
           },
           afterSeq: {
             kind: "valueOption",
@@ -2505,7 +2513,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--follow",
             shortAlias: "-f",
             description:
-              "Stream live milestone updates until the target session or turn ends.",
+              "Stream live milestone updates until the target session or turn ends (or emits a `daemon_stopping` or `turn_unknown` control frame with `lastSeq`).",
           },
         },
         input: logsInputSchema,
@@ -2661,6 +2669,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Local transcript scope:",
           "  Returns ordered local transcript entry summaries, tool-call links, and any detected gaps recorded on this node for a session or turn (combine a session ID with `--turn` to filter to one turn).",
+          "  Follow up with `star entry <entryId>` for full entry content and payloads, or `star attachment <attachmentId> --out <file>` to extract locally retained inline attachments.",
           "  Connects to or auto-starts the local node service on demand and does not download remote Hub history.",
         ]),
         fields: {
@@ -4368,7 +4377,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Passive node configuration:",
           "  Atomically updates node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
-          "  `--no-hub` clears the default Hub for NEW sessions while preserving each existing session's immutable archive destination and stored Hub credentials.",
+          "  `--no-hub` clears the default Hub for NEW sessions (and suppresses startup env defaults on a running daemon) while preserving each existing session's immutable archive destination; when hot-applied to a running daemon, it retains stored credentials only for Hubs still needed by open sessions, retained worktrees, or pending Hub archive uploads and prunes unreferenced retired Hub credentials.",
           "  `--apply` validates on-disk config.json and applies it if a daemon is running (validating silently on disk when stopped). Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
@@ -4421,7 +4430,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--no-hub",
             description:
-              "Clear the default archive hub so new sessions remain local while existing sessions retain credentials.",
+              "Clear the default archive hub for new sessions, retaining credentials only where still needed by open sessions or pending Hub archive uploads and pruning unreferenced retired credentials when hot-applied.",
           },
           authOnly: {
             kind: "flag",
