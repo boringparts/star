@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "format:check": "oxfmt --list-different --no-error-on-unmatched-pattern *.json pnpm-workspace.yaml pnpm-lock.yaml compose.yaml *.config.ts .gitignore .vscode .github .changeset/config.json .devcontainer resources scripts test",
-    "format:write": "oxfmt --write --no-error-on-unmatched-pattern *.json pnpm-workspace.yaml pnpm-lock.yaml compose.yaml *.config.ts .gitignore .vscode .github .changeset/config.json .devcontainer resources scripts test",
+    "format:check": "oxfmt --list-different --no-error-on-unmatched-pattern *.json pnpm-workspace.yaml pnpm-lock.yaml compose.yaml *.config.ts .gitignore .vscode .github .changeset/config.json .devcontainer resources scripts skills test",
+    "format:write": "oxfmt --write --no-error-on-unmatched-pattern *.json pnpm-workspace.yaml pnpm-lock.yaml compose.yaml *.config.ts .gitignore .vscode .github .changeset/config.json .devcontainer resources scripts skills test",
     "lint": "oxlint --quiet --format=unix --no-error-on-unmatched-pattern *.config.ts scripts test",
     "lint:fix": "oxlint --format=unix --no-error-on-unmatched-pattern *.config.ts scripts test --fix",
     "typecheck": "tsc --build --noEmit --pretty false",

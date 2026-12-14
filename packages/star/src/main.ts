@@ -15,6 +15,7 @@ import {
   formatManagedSubagentCliFailure,
   isManagedSubagentEnv,
   isTerminalTurnStatus,
+  MAX_MILESTONES_TAIL,
   type AgentSession,
   type DaemonStatusResult,
   type DaemonStopBlocker,
@@ -1106,6 +1107,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         constraints: "Constraints",
         schema: "Contract Discovery",
         examples: "Examples",
+        supplement: "Notes",
       },
       wording: {
         commandPlaceholder: "command",
@@ -1140,6 +1142,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: identity.commandName,
         description:
           "Dispatch and manage local agent sessions across coding harnesses.",
+        helpSupplement: text.lines([
+          "Managed caller boundary:",
+          "  STAR_MANAGED=1 (or active managed session identity) rejects all `star` CLI commands, queries, and discovery flags before touching state (`MANAGED_RECURSION_FORBIDDEN`, exit 1). Managed sub-agents cannot call `star` recursively and must report back to the outer caller.",
+          "",
+          "Daemon activation:",
+          "  Strictly passive commands (`doctor --no-refresh`, `daemon status`, `daemon stop`, and `setup`) never start a stopped daemon (`setup` hot-applies only when a daemon is already running). All other subcommands connect to or auto-start the local node daemon.",
+          "",
+          "Environment & output:",
+          "  Node path/identity overrides: `STAR_STATE_DIR`, `STAR_WORKTREES_DIR`, `STAR_SOCKET_PATH`, `STAR_NODE_NAME`.",
+          "  Archive precedence & env: persisted `config.json` `defaultHubUrl` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
+          "  Pass `--json` before `--` (alias for `--output=json`, cannot be combined with `--output`) or `--output text` for human-readable output; `--schema` inspects full structured contracts.",
+        ]),
       },
 
       ...define.command("models")({
@@ -1148,6 +1162,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "models",
         description:
           "List native models and supported efforts discovered on this node.",
+        helpSupplement: text.lines([
+          "Behavior:",
+          "  Uses the cached directory-scoped model catalog by default (`--no-refresh` / default); pass `--refresh` to re-probe local harness binaries.",
+          "  Connects to or auto-starts the local node daemon on demand and fails cleanly under `STAR_MANAGED`.",
+        ]),
         fields: {
           cwd: {
             kind: "valueOption",
@@ -1233,33 +1252,66 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--effort",
             placeholder: "effort",
             description:
-              "Optional explicit reasoning effort; omit to use the harness default.",
+              "Optional explicit reasoning effort from `star models`; omit to let the harness apply its default.",
           },
           workspace: {
             kind: "valueOption",
             longOption: "--workspace",
             placeholder: "mode",
-            description: "Workspace isolation mode (worktree or inherit).",
+            description:
+              "Workspace isolation mode ('worktree' checks out committed HEAD without uncommitted changes; 'inherit' runs in-place and is never deleted).",
           },
           cwd: {
             kind: "valueOption",
             longOption: "--cwd",
             placeholder: "dir",
-            description: "Working directory for the session.",
+            description:
+              "Working directory for the session (defaults to current directory; 'worktree' requires a Git repo whose HEAD contains any relative subdir).",
           },
           requestId: {
             kind: "valueOption",
             longOption: "--request-id",
             placeholder: "id",
-            description: "Optional idempotency request identifier.",
+            description:
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, localOnly}.",
           },
           localOnly: {
             kind: "flag",
             longOption: "--local-only",
             description:
-              "Keep this session strictly local on the node without uploading to any Hub.",
+              "Sole per-session switch to keep this session strictly local (`local_only`), overriding persisted/env Hub settings and archival conflicts.",
           },
         },
+        helpSupplement: text.lines([
+          "Workspace:",
+          "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
+          "",
+          "Archive destination & configuration:",
+          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted `config.json` `defaultHubUrl` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured.",
+          "  Caller env vars never override a running daemon or persisted Hub: they must be paired and match the running daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), and also fail on `STAR_HUB_READ_TOKEN` misuse or unapplied/corrupt config. `--local-only` is the sole per-session switch for `local_only`.",
+          "",
+          "Idempotency & boundary:",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, localOnly}` (excluding Git `HEAD` and caller env). Replays matching that tuple return the existing session (`reused: true`), whereas cross-operation reuse or mismatched tuple arguments fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
+        ]),
+        examples: [
+          {
+            input: {
+              harness: "codex",
+              model: "gpt-5.3-codex",
+              workspace: "worktree",
+              cwd: ".",
+              requestId: "req-task-01",
+            },
+          },
+          {
+            input: {
+              harness: "agy",
+              model: "gemini-2.5-pro",
+              workspace: "inherit",
+              localOnly: true,
+            },
+          },
+        ],
         input: createInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({
@@ -1391,7 +1443,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
           id: {
             kind: "positional",
             placeholder: "sessionId",
-            description: "Session ID.",
+            description:
+              "Open session ID (reuses its fixed target, workspace, and archive destination).",
           },
           prompt: {
             kind: "valueOption",
@@ -1404,15 +1457,25 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--detach",
             description:
-              "Return immediately after durable acceptance with sessionId and turnId.",
+              "Return immediately after durable dispatch acceptance (`sessionId`, `turnId`) instead of waiting for completion; excluded from `--request-id` fingerprint.",
           },
           requestId: {
             kind: "valueOption",
             longOption: "--request-id",
             placeholder: "id",
-            description: "Optional idempotency request identifier.",
+            description:
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {sessionId, prompt} (excludes --detach).",
           },
         },
+        helpSupplement: text.lines([
+          "Behavior, context & workspace:",
+          "  Reuses the session's fixed execution target, workspace, and archive destination. Rejects closed sessions (`SESSION_CLOSED`) or concurrent active/unknown turns (`ACTIVE_TURN_RUNNING`).",
+          "  Follow-up turns (after turn 1) require the session to remain `open` with `nativeContextRecoverable: true` (verify via `star status <sessionId>`); otherwise `send` fails with `CONTEXT_UNRECOVERABLE`—harvest workspace deliverables and start a new session instead. Interrupts or abnormal settlements (`interrupted`, `failed`, `lost`) never roll back partial files already written to the workspace.",
+          "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed`. With `--detach`, exits 0 on durable dispatch acceptance (`sessionId`, `turnId`); retrieve outcome via `star wait <turnId>` or `star status <turnId>`.",
+          "",
+          "Idempotency & boundary:",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{sessionId, prompt}` (excluding `--detach`). If a foreground `send` loses its receipt before recording `turnId`, replaying the same `sessionId`, `--prompt`, and `--request-id` WITH `--detach` safely returns the existing `{sessionId, turnId, status}` (`reused: true`) without re-dispatching; mismatched `{sessionId, prompt}` or cross-operation reuse fails with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
+        ]),
         input: sendInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({
@@ -1433,6 +1496,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
             },
             failures: {
+              managedForbidden: {
+                description:
+                  "Nested send from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
               conflict: {
                 description:
                   "Idempotency conflict, active turn, closed session, or unrecoverable context",
@@ -1478,6 +1547,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   completed: (payload) => buildCompletedTurnText(payload),
                 },
                 failures: {
+                  managedForbidden: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Managed recursion forbidden.",
+                      ),
+                    ),
                   conflict: (payload) =>
                     text.line(
                       toSingleSafeLine(payload.message, "Turn conflict."),
@@ -1521,19 +1597,21 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--effort",
             placeholder: "effort",
             description:
-              "Optional explicit reasoning effort; omit to use the harness default.",
+              "Optional explicit reasoning effort from `star models`; omit to let the harness apply its default.",
           },
           workspace: {
             kind: "valueOption",
             longOption: "--workspace",
             placeholder: "mode",
-            description: "Workspace isolation mode (worktree or inherit).",
+            description:
+              "Workspace isolation mode ('worktree' checks out committed HEAD without uncommitted changes; 'inherit' runs in-place and is never deleted).",
           },
           cwd: {
             kind: "valueOption",
             longOption: "--cwd",
             placeholder: "dir",
-            description: "Working directory for the session.",
+            description:
+              "Working directory for the session (defaults to current directory; 'worktree' requires a Git repo whose HEAD contains any relative subdir).",
           },
           prompt: {
             kind: "valueOption",
@@ -1546,21 +1624,53 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--detach",
             description:
-              "Return immediately after durable acceptance with sessionId and turnId.",
+              "Return immediately after durable dispatch acceptance (`sessionId`, `turnId`) instead of waiting for completion; excluded from `--request-id` fingerprint.",
           },
           requestId: {
             kind: "valueOption",
             longOption: "--request-id",
             placeholder: "id",
-            description: "Optional idempotency request identifier.",
+            description:
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, prompt, localOnly} (excludes --detach and HEAD).",
           },
           localOnly: {
             kind: "flag",
             longOption: "--local-only",
             description:
-              "Keep this session strictly local on the node without uploading to any Hub.",
+              "Sole per-session switch to keep this session strictly local (`local_only`), overriding persisted/env Hub settings and archival conflicts.",
           },
         },
+        helpSupplement: text.lines([
+          "Workspace & archive destination:",
+          "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
+          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted `config.json` `defaultHubUrl` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. Caller env vars never override a running daemon or persisted Hub: they must be paired and match the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), and also fail on `STAR_HUB_READ_TOKEN` misuse or unapplied/corrupt config; `--local-only` is the sole per-session switch for `local_only`.",
+          "",
+          "Acceptance vs completion & idempotency:",
+          "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed` (failing on non-completed settlement or local abort signal). With `--detach`, exits 0 on durable dispatch acceptance (`sessionId`, `turnId`); retrieve settlement via `star wait <turnId>` or `star status <turnId>`.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, prompt, localOnly}` (excluding `--detach`, Git `HEAD`, and caller env). If a foreground `invoke` loses its receipt, replaying the exact same `--request-id` and canonical tuple WITH `--detach` safely retrieves the existing `{sessionId, turnId, status}` (`reused: true`) without starting a duplicate turn; mismatched tuple fields or cross-operation reuse fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
+        ]),
+        examples: [
+          {
+            input: {
+              harness: "codex",
+              model: "gpt-5.3-codex",
+              workspace: "worktree",
+              cwd: ".",
+              prompt: "Fix failing unit tests",
+              detach: true,
+              requestId: "req-invoke-01",
+            },
+          },
+          {
+            input: {
+              harness: "agy",
+              model: "gemini-2.5-pro",
+              workspace: "inherit",
+              prompt: "Summarize repository layout",
+              localOnly: true,
+            },
+          },
+        ],
         input: invokeInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({
@@ -1670,15 +1780,25 @@ function createStarCliContract(identity: CliCommandIdentity) {
           id: {
             kind: "positional",
             placeholder: "id",
-            description: "Session ID or turn ID.",
+            description:
+              "Session ID (targets its latest turn when `--turn` is omitted) or direct turn ID.",
           },
           turn: {
             kind: "valueOption",
             longOption: "--turn",
             placeholder: "turnId",
-            description: "Optional explicit turn ID to interrupt.",
+            description:
+              "Explicit turn ID (when positional ID is a session ID, must belong to that session; when positional ID is a turn ID, must match it or fail with TARGET_MISMATCH).",
           },
         },
+        helpSupplement: text.lines([
+          "Target resolution & confirmation:",
+          "  Passing a session ID without `--turn` targets its active or latest turn (fails with `NO_ACTIVE_TURN` if the session has no turns); passing `--turn` with a session ID requires the turn to belong to that session (`TURN_SESSION_MISMATCH`). Passing a positional turn ID with `--turn` succeeds when both identify the same turn and fails with conflict (`TARGET_MISMATCH`) otherwise.",
+          "  Exit 0 with status `stopping` confirms interrupt acceptance, NOT that the worker process has stopped yet. Confirm terminal settlement via `star wait <id>` or `star status <id>` before closing, editing, or assuming execution has ended.",
+          "",
+          "Workspace & follow-up safety:",
+          "  Interrupting or abnormally settling a turn does NOT roll back partial file changes already written in the workspace (`worktree` or `inherit`). Before sending a follow-up `star send`, verify via `star status <sessionId>` that `lifecycle` is `open` and `nativeContextRecoverable` is `true` (otherwise harvest workspace deliverables and start a new session). Rejected under `STAR_MANAGED`.",
+        ]),
         input: interruptInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({
@@ -1812,11 +1932,22 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "wait",
         description:
           "Wait until all or any specified session or turn targets settle.",
+        helpSupplement: text.lines([
+          "Starts the local node daemon on demand if stopped.",
+          "Target pinning: passing a session ID resolves to that session's latest turn when polling starts and remains pinned to that turn ID; a session with no turns fails with conflict (NO_TURNS_IN_SESSION).",
+          "Completion semantics: exit code 0 (satisfied: true) means the stop condition was met because target turn(s) reached any terminal status (completed, failed, interrupted, or lost) — it does not guarantee task success; always inspect turns[].status.",
+          "Unknown turns & resolution: turns enter 'unknown' when execution state cannot be confirmed (`daemon_restarted`, `dispatch_ack_timeout`, `adapter_stream_disconnected`) while the worker may still be alive or unverified. Exit code 1 (unsettled, `blockedByUnknown: true`) returns `unknownTurnIds` and `unknownReasons` when `--all` includes an `unknown` turn (or `--any` has no terminal/pending turn left), or when waiting times out or the daemon shuts down. Calling `wait` or `status` re-verifies worker liveness and settles `unknown` turns automatically (to a recovered terminal outcome or `lost`) once the worker process and group have exited; inspect `star status <id>` (`unknownReason`/`unknownDetail`), or run `star close <sessionId> --force` / `star kill <sessionId>` to stop a verified single-session worker and settle the turn as `lost` (refusing with `ACTIVE_TURN_UNCONFIRMED` or `SHARED_WORKER_FORCE_CLOSE_REFUSED` if stop cannot be confirmed or the worker is shared).",
+        ]),
+        examples: [
+          { input: { targets: ["ses_example", "trn_example"] } },
+          { input: { any: true, targets: ["trn_first", "trn_second"] } },
+        ],
         fields: {
           all: {
             kind: "flag",
             longOption: "--all",
-            description: "Wait until all specified targets settle (default).",
+            description:
+              "Wait until all specified targets settle (default behavior when neither --all nor --any is passed).",
           },
           any: {
             kind: "flag",
@@ -1825,7 +1956,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           },
           targets: {
             kind: "variadicPositional",
-            placeholder: "id...",
+            placeholder: "id",
             description: "One or more session IDs or turn IDs.",
           },
         },
@@ -1837,7 +1968,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
               kind: "data",
               variants: {
                 waited: {
-                  description: "Wait condition satisfied",
+                  description:
+                    "Wait condition satisfied (targeted turn(s) reached completed, failed, interrupted, or lost; check turns[].status)",
                   exitCode: 0,
                   schema: waitOutputSchema,
                 },
@@ -1851,13 +1983,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Wait target session exists but has no turns to wait for",
+                  "Wait target session exists but has no turns to wait for (NO_TURNS_IN_SESSION)",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
               unsettled: {
                 description:
-                  "Wait condition could not be satisfied due to unknown or incomplete targets",
+                  "Wait condition unsatisfied: target blocked in 'unknown' status, timed out, or daemon shutting down",
                 exitCode: 1,
                 schema: waitOutputSchema,
               },
@@ -1996,6 +2128,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "status",
         description:
           "Inspect the status and result of a session or turn by ID.",
+        helpSupplement: text.lines([
+          "Lookup scope:",
+          "  Passing a session ID returns the session record (including `lifecycle` and `nativeContextRecoverable`) plus its latest turn summary (if any); passing a turn ID returns that specific turn alongside its parent session summary.",
+          "  Reports turn status (`running`, `stopping`, `unknown`, `completed`, `interrupted`, `failed`, `lost`) and any `targetDivergence`. Auto-starts the local node daemon if stopped.",
+          "",
+          "Unknown turn inspection & resolution:",
+          "  A turn enters `unknown` (`unknownReason`: `daemon_restarted`, `dispatch_ack_timeout`, or `adapter_stream_disconnected`, with diagnostic `unknownDetail`) when worker exit or stream completion could not be confirmed. Querying `status` re-verifies the recorded worker process/group and automatically settles `unknown` to a recovered terminal state or `lost` once exited; if still `unknown`, inspect `unknownReason`/`unknownDetail` (and `star daemon status` for live stop blockers), wait for or stop a single-session worker via `star close <sessionId> --force` / `star kill <sessionId>` (marks the turn `lost` and session `aborted`, or refuses with `ACTIVE_TURN_UNCONFIRMED` / `SHARED_WORKER_FORCE_CLOSE_REFUSED`), or confirm process exit and re-query `status`.",
+        ]),
         fields: {
           id: {
             kind: "positional",
@@ -2198,6 +2338,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "list",
         description:
           "List active agent sessions for the current repository (or across repositories).",
+        helpSupplement: text.lines([
+          "Filtering & daemon:",
+          "  Defaults to open sessions belonging to `--cwd`'s main repository (or the current directory). Use `--include-closed` to include closed/aborted sessions, `--all-repos` for all repositories, or `--all` for both.",
+          "  Connects to or auto-starts the local node daemon on demand.",
+        ]),
         fields: {
           cwd: {
             kind: "valueOption",
@@ -2339,6 +2484,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "logs",
         description:
           "Read structured milestone summaries for a session or turn, or stream live milestones.",
+        helpSupplement: text.lines([
+          "Replay & streaming:",
+          `  Replays up to \`--tail\` recent milestones (default 50, max ${MAX_MILESTONES_TAIL.toLocaleString("en-US")}) unless \`--after-seq\` is given. Passing a turn ID scopes milestones to that turn.`,
+          "  With `--follow`, streams live milestone records as line-delimited JSON (or formatted text with `--output text`) until the target ends, the daemon emits `daemon_stopping`, or (when following a turn ID) the turn becomes `unknown` and emits `turn_unknown`—both control frames carry a resume `lastSeq` (pass via `--after-seq`). Auto-starts the local node daemon if stopped.",
+        ]),
         fields: {
           id: {
             kind: "positional",
@@ -2349,8 +2499,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "valueOption",
             longOption: "--tail",
             placeholder: "n",
-            description:
-              "Number of most recent milestones to replay (defaults to 50 unless --after-seq is set).",
+            description: `Number of most recent milestones to replay (1..${MAX_MILESTONES_TAIL.toLocaleString("en-US")}, defaults to 50 unless --after-seq is set).`,
           },
           afterSeq: {
             kind: "valueOption",
@@ -2364,7 +2513,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--follow",
             shortAlias: "-f",
             description:
-              "Stream live milestone updates until the target session or turn ends.",
+              "Stream live milestone updates until the target session or turn ends (or emits a `daemon_stopping` or `turn_unknown` control frame with `lastSeq`).",
           },
         },
         input: logsInputSchema,
@@ -2517,6 +2666,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "transcript",
         description:
           "Inspect the ordered local transcript index and tool call links for a session or turn.",
+        helpSupplement: text.lines([
+          "Local transcript scope:",
+          "  Returns ordered local transcript entry summaries, tool-call links, and any detected gaps recorded on this node for a session or turn (combine a session ID with `--turn` to filter to one turn).",
+          "  Follow up with `star entry <entryId>` for full entry content and payloads, or `star attachment <attachmentId> --out <file>` to extract locally retained inline attachments.",
+          "  Connects to or auto-starts the local node service on demand and does not download remote Hub history.",
+        ]),
         fields: {
           id: {
             kind: "positional",
@@ -2641,6 +2796,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "entry",
         description:
           "Inspect a single local transcript entry with its stored content, origin metadata, and native payload.",
+        helpSupplement: text.lines([
+          "Local inspection:",
+          "  Retrieves one locally stored transcript record including full content, origin metadata, and any preserved raw payload.",
+          "  Pass `--session` to enforce ownership against a specific session. Connects to or auto-starts the local node service on demand.",
+        ]),
         fields: {
           entryId: {
             kind: "positional",
@@ -2761,6 +2921,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "attachment",
         description:
           "Write a locally retained attachment to a file with byte-length and SHA-256 verification.",
+        helpSupplement: text.lines([
+          "Delivery & references:",
+          "  Writes locally stored inline attachment bytes to `--out` after verifying byte length and SHA-256 digest.",
+          "  Attachments recorded only as `external_reference` cannot be materialized locally and fail with structured reference metadata. Connects to or auto-starts the local node service on demand.",
+        ]),
         fields: {
           attachmentId: {
             kind: "positional",
@@ -2909,6 +3074,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "ledger",
         description:
           "Inspect the sparse per-turn usage ledger for a local session without fabricating missing values.",
+        helpSupplement: text.lines([
+          "Sparse accounting:",
+          "  Reports directly observed token, cost, duration, and linked quota snapshots stored on this node per turn; unavailable metrics remain omitted rather than estimated or interpolated.",
+          "  Connects to or auto-starts the local node service on demand.",
+        ]),
         fields: {
           sessionId: {
             kind: "positional",
@@ -3005,25 +3175,49 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "export",
         description:
           "Export a local session's transcript and inline attachments into a portable offline directory.",
+        helpSupplement: text.lines([
+          "Export scope & target directory:",
+          "  Exports a single local session from this node to `--out` (`transcript.jsonl` + inline files under `attachments/`). Empty sessions with 0 recorded entries succeed (`recordsCount: 0, gapsCount: 0, complete: true`).",
+          "  On success, atomically replaces only `transcript.jsonl` and `attachments/` inside `--out` while preserving any unrelated sibling files. Symbolic links in the destination path or exported entries are rejected without modifying targets.",
+          "",
+          "External references & --strict limits:",
+          "  `external_reference` attachments are kept as metadata references in `transcript.jsonl` without writing files under `attachments/`.",
+          "  `--strict` checks only the locally exported records and turns for gaps or incomplete outcomes (an empty 0-record session passes `--strict`). Passing `--strict` does NOT prove Hub archive synchronization is complete.",
+        ]),
+        examples: [
+          {
+            input: {
+              session: "ses_01",
+              out: "./session-export",
+            },
+          },
+          {
+            input: {
+              session: "ses_01",
+              out: "./session-export",
+              strict: true,
+            },
+          },
+        ],
         fields: {
           session: {
             kind: "valueOption",
             longOption: "--session",
             placeholder: "sessionId",
-            description: "Session ID to export.",
+            description: "Local session ID to export.",
           },
           out: {
             kind: "valueOption",
             longOption: "--out",
             placeholder: "dir",
             description:
-              "Output directory for transcript.jsonl and attachments.",
+              "Output directory where transcript.jsonl and attachments/ are written (unrelated files preserved; symlinks rejected).",
           },
           strict: {
             kind: "flag",
             longOption: "--strict",
             description:
-              "Fail if any exported record or turn indicates a transcript gap or incomplete outcome.",
+              "Fail if locally exported records/turns have transcript gaps or incomplete outcomes (does not verify Hub upload completeness).",
           },
         },
         input: exportInputSchema,
@@ -3149,6 +3343,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
               "Retain the session's isolated worktree even if clean or containing ignored files only.",
           },
         },
+        helpSupplement: text.lines([
+          "Workspace retention & safety:",
+          "  Active turns block non-forced close; `--force` (equivalent to `star kill`) requests force-stop first and refuses cleanly if the worker is shared or stop cannot be confirmed.",
+          "  `inherit` workspaces are never modified or deleted. Dirty `worktree` directories (uncommitted or non-ignored untracked changes) are retained and reported automatically; clean/ignored-only worktrees are removed while preserving unbranched commits under `refs/star/sessions/<sessionId>`.",
+          "  Local transcripts, sparse usage ledger entries, and `--request-id` receipts remain preserved on the node after closing. Rejected under `STAR_MANAGED`.",
+        ]),
         input: closeInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({
@@ -3298,6 +3498,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
               "Retain the session's isolated worktree even if clean or containing ignored files only.",
           },
         },
+        helpSupplement: text.lines([
+          "Workspace retention & safety:",
+          "  Equivalent to `star close --force`. Attempts to force-stop active execution first and refuses cleanly (retaining session and worktree) if the worker is shared or stop cannot be confirmed.",
+          "  `inherit` workspaces are never deleted. Dirty `worktree` directories are retained and reported; clean/ignored-only worktrees are removed while preserving unbranched commits under `refs/star/sessions/<sessionId>`. Local transcripts and `--request-id` receipts remain preserved. Rejected under `STAR_MANAGED`.",
+        ]),
         input: killInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({
@@ -3444,6 +3649,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
               "Override idle worker eviction threshold in milliseconds.",
           },
         },
+        helpSupplement: text.lines([
+          "Reclamation boundaries:",
+          "  Only closed or orphaned worktrees that are safe to remove are reclaimed; active sessions, `inherit` workspaces, and dirty worktrees with uncommitted or non-ignored untracked changes are never deleted.",
+          "  Unbranched commits inside reclaimed worktrees are preserved under `refs/star/sessions/<sessionId>`, and node `--request-id` receipts and local session transcripts remain intact. Rejected under `STAR_MANAGED` or worktree ownership conflicts.",
+        ]),
         input: gcInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({
@@ -3580,6 +3790,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "quota",
         description:
           "Inspect latest native quota snapshots reported by local harnesses.",
+        helpSupplement: text.lines([
+          "Behavior:",
+          "  Reads locally recorded quota snapshots by default (`--refresh` defaults to false, unlike `star doctor`); pass `--refresh` to re-probe harness quota endpoints before returning.",
+          "  Connects to or auto-starts the local node daemon on demand; harnesses without native quota support leave missing metrics omitted.",
+        ]),
         fields: {
           refresh: {
             kind: "flag",
@@ -3646,19 +3861,25 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "doctor",
         description:
-          "Read-only node diagnostics covering harnesses, worker pool, timings, storage, and archive sync.",
+          "Inspect node diagnostics covering harnesses, worker pool, storage, config, and archive sync (probes harnesses by default; --no-refresh is strictly passive).",
+        helpSupplement: text.lines([
+          "Default mode (--refresh): starts the local node daemon if stopped, actively probes local harness binaries in --cwd, and updates the directory-scoped cached diagnostics snapshot.",
+          "Passive mode (--no-refresh): strictly passive and never starts a stopped daemon or probes harnesses; when stopped, inspects only on-disk config, permissions, worktree ownership, and any cached snapshot for --cwd.",
+        ]),
         fields: {
           cwd: {
             kind: "valueOption",
             longOption: "--cwd",
             placeholder: "dir",
-            description: "Working directory used when probing harnesses.",
+            description:
+              "Working directory used when probing harnesses (defaults to current working directory).",
           },
           refresh: {
             kind: "flag",
             longOption: "--refresh",
             negatedLongOption: "--no-refresh",
-            description: "Re-probe local harness binaries during diagnostics.",
+            description:
+              "Start the daemon if stopped and actively re-probe local harnesses; pass --no-refresh for strictly passive diagnostics.",
           },
         },
         input: doctorInputSchema,
@@ -3712,6 +3933,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "daemon",
         description:
           "Inspect, start, safely stop, and restart the local node daemon.",
+        helpSupplement: text.lines([
+          "Lifecycle rules:",
+          "  `daemon status` and `daemon stop` are strictly passive and never start a stopped daemon. `daemon stop` refuses when active or unclear turns remain.",
+          "  `daemon restart` pre-validates on-disk `config.json` and active/unclear blockers before stopping a running daemon. All `daemon` subcommands are blocked under `STAR_MANAGED`.",
+        ]),
       },
 
       ...define.command("daemonStatus")({
@@ -3720,6 +3946,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "status",
         description:
           "Passively inspect the local node daemon status and configuration without starting it.",
+        helpSupplement: text.lines([
+          "Strictly passive: never starts a stopped daemon, probes harnesses, or cleans foreign files. Reports running state, compatibility, and any active stop blockers.",
+        ]),
         input: daemonStatusInputSchema,
         outputs: (mode) => {
           const failureDefinitions = {
@@ -3822,6 +4051,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "start",
         description:
           "Start the local node daemon or return the active compatible daemon identity.",
+        helpSupplement: text.lines([
+          "Starts the daemon for the active node state directory if stopped, or returns the already-running compatible daemon; fails cleanly on corrupt config or foreign directory ownership.",
+        ]),
         input: daemonStartInputSchema,
         outputs: (mode) => {
           const failureDefinitions = {
@@ -3917,6 +4149,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "stop",
         description:
           "Safely stop the local node daemon (or confirm it is already stopped) without killing active or unclear turns.",
+        helpSupplement: text.lines([
+          "Strictly passive when stopped (`alreadyStopped`, exit 0). Refuses (`blocked`, exit 1) while running, stopping, or live/unclear unknown turns remain so active work is never forcibly terminated.",
+        ]),
         input: daemonStopInputSchema,
         outputs: (mode) => {
           const failureDefinitions = {
@@ -4027,6 +4262,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "restart",
         description:
           "Safely stop and restart the local node daemon (pre-validating on-disk configuration before stopping a running daemon).",
+        helpSupplement: text.lines([
+          "When running, validates on-disk config.json and checks active/unclear turn blockers BEFORE stopping (leaving the healthy daemon running if either check fails). When already stopped, starts a fresh daemon if config is valid.",
+        ]),
         input: daemonRestartInputSchema,
         outputs: (mode) => {
           const failureDefinitions = {
@@ -4136,6 +4374,37 @@ function createStarCliContract(identity: CliCommandIdentity) {
         name: "setup",
         description:
           "Save, validate, or hot-apply non-interactive node settings.",
+        helpSupplement: text.lines([
+          "Passive node configuration:",
+          "  Atomically updates node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
+          "  `--no-hub` clears the default Hub for NEW sessions (and suppresses startup env defaults on a running daemon) while preserving each existing session's immutable archive destination; when hot-applied to a running daemon, it retains stored credentials only for Hubs still needed by open sessions, retained worktrees, or pending Hub archive uploads and prunes unreferenced retired Hub credentials.",
+          "  `--apply` validates on-disk config.json and applies it if a daemon is running (validating silently on disk when stopped). Rejected under `STAR_MANAGED`.",
+        ]),
+        examples: [
+          {
+            input: {
+              hubUrl: "https://hub.example.com",
+              tokenStdin: true,
+            },
+          },
+          {
+            input: {
+              authOnly: true,
+              hubUrl: "https://hub.example.com",
+              tokenStdin: true,
+            },
+          },
+          {
+            input: {
+              noHub: true,
+            },
+          },
+          {
+            input: {
+              apply: true,
+            },
+          },
+        ],
         fields: {
           nodeName: {
             kind: "valueOption",
@@ -4161,7 +4430,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--no-hub",
             description:
-              "Clear the default archive hub so new sessions remain local while existing sessions retain credentials.",
+              "Clear the default archive hub for new sessions, retaining credentials only where still needed by open sessions or pending Hub archive uploads and pruning unreferenced retired credentials when hot-applied.",
           },
           authOnly: {
             kind: "flag",
