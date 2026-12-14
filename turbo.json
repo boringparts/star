@@ -58,6 +58,10 @@
       "outputs": [],
       "tags": ["quality:light"]
     },
+    "//#test:release": {
+      "tags": ["quality:heavy"],
+      "cache": false
+    },
     "//#dev": {
       "cache": false,
       "persistent": true,

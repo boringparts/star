@@ -14,6 +14,7 @@
     "fix": "node --conditions=source scripts/task-gates.ts fix",
     "boundaries": "turbo boundaries",
     "verule": "verule check",
+    "test:release": "node --conditions=source --test --test-timeout=180000 --test-reporter=spec 'test/release/**/*.test.ts'",
     "dev": "turbo run dev",
     "publication:pack": "turbo run build && changeset pack --out-dir .changeset/packed",
     "publication:publish": "changeset publish --from-pack-dir .changeset/packed"
