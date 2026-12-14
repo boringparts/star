@@ -229,6 +229,10 @@ export const gcInputSchema = z.object({
   idleMs: z
     .string()
     .regex(/^\d+$/u, "Must be a non-negative integer.")
+    .refine((value) => {
+      const parsed = Number(value);
+      return Number.isSafeInteger(parsed) && parsed >= 0;
+    }, "Must be a non-negative safe integer.")
     .optional(),
 });
 

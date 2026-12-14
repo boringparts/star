@@ -16,6 +16,7 @@ import type {
   GcResponse,
   HarnessHealth,
   HubOutboxSyncStatus,
+  InterruptRequest,
   InterruptResponse,
   InvokeRequest,
   InvokeResponse,
@@ -73,7 +74,6 @@ import {
   findManagedWorktreeRoot,
   resolveStarPaths,
 } from "../shared/paths.ts";
-import { readLinuxProcessStartTicks } from "../storage/process-liveness.ts";
 import {
   inspectWorkerProcessExecution,
   isDiskFullError,
@@ -170,12 +170,6 @@ async function terminateProcessGroupWithConfirmation(options: {
   if (pid === undefined || pid <= 0 || pid === process.pid) {
     return false;
   }
-  if (
-    process.platform !== "win32" &&
-    (pgid === undefined || pgid <= 0 || pgid === process.pid)
-  ) {
-    return false;
-  }
 
   const initialAssessment = inspectWorkerProcessExecution({
     pid,
@@ -193,8 +187,7 @@ async function terminateProcessGroupWithConfirmation(options: {
     return false;
   }
 
-  const signalMainPid = initialAssessment.reason === "worker_process_alive";
-  const sendSignal = (sig: NodeJS.Signals) => {
+  const sendSignal = (sig: NodeJS.Signals, signalMainPid: boolean) => {
     if (process.platform !== "win32" && pgid !== undefined && pgid > 0) {
       try {
         process.kill(-pgid, sig);
@@ -226,12 +219,27 @@ async function terminateProcessGroupWithConfirmation(options: {
     return isConfirmedStopped();
   };
 
-  sendSignal("SIGTERM");
+  sendSignal("SIGTERM", initialAssessment.reason === "worker_process_alive");
   if (await waitUntilExited(600)) {
     return true;
   }
-  sendSignal("SIGKILL");
-  return waitUntilExited(800);
+  // Re-verify process identity right before SIGKILL so OS PID reuse mid-exit is never signaled.
+  const preKillAssessment = inspectWorkerProcessExecution({
+    pid,
+    pgid,
+    startTicks,
+  });
+  if (preKillAssessment.state === "stopped") {
+    return true;
+  }
+  if (
+    preKillAssessment.reason !== "worker_process_alive" &&
+    preKillAssessment.reason !== "worker_group_alive"
+  ) {
+    return false;
+  }
+  sendSignal("SIGKILL", preKillAssessment.reason === "worker_process_alive");
+  return await waitUntilExited(800);
 }
 
 function buildWaitBody(
@@ -1720,6 +1728,53 @@ export class DaemonCoordinator {
       }
     }
     return updated;
+  }
+
+  async #refuseIfSharedWorker(options: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly pid: number | undefined;
+    readonly pgid: number | undefined;
+    readonly messagePrefix: string;
+  }): Promise<
+    { readonly ok: false; readonly error: CoordinatorHttpError } | undefined
+  > {
+    if (options.pid === undefined && options.pgid === undefined) {
+      return undefined;
+    }
+    let sharedDbTurns = this.#storage.listOtherNonTerminalTurnsForWorkerProcess(
+      options.turnId,
+      options.pid,
+      options.pgid,
+    );
+    const unknownTurnIds = sharedDbTurns
+      .filter((item) => item.status === "unknown")
+      .map((item) => item.turnId);
+    if (unknownTurnIds.length > 0) {
+      // Re-verify associated unknown rows before refusing force-close so dead
+      // predecessors whose numeric PID was reused by the OS do not block.
+      await this.reverifyUnknownTurns(unknownTurnIds);
+      sharedDbTurns = this.#storage.listOtherNonTerminalTurnsForWorkerProcess(
+        options.turnId,
+        options.pid,
+        options.pgid,
+      );
+    }
+    if (sharedDbTurns.length === 0) {
+      return undefined;
+    }
+    return {
+      ok: false,
+      error: {
+        status: 409,
+        body: {
+          code: "SHARED_WORKER_FORCE_CLOSE_REFUSED",
+          message: `${options.messagePrefix} ${sharedDbTurns.map((item) => item.turnId).join(", ")}; retaining session and worktree.`,
+          existingSessionId: options.sessionId,
+          existingTurnId: options.turnId,
+        },
+      },
+    };
   }
 
   /**
@@ -3910,6 +3965,181 @@ export class DaemonCoordinator {
     };
   }
 
+  async interrupt(request: InterruptRequest): Promise<
+    | { readonly ok: true; readonly body: InterruptResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 400 | CoordinatorHttpError["status"];
+          readonly body: CoordinatorHttpError["body"];
+        };
+      }
+  > {
+    if (
+      request.id !== undefined &&
+      request.sessionId !== undefined &&
+      request.id !== request.sessionId
+    ) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: "INVALID_ARGUMENT",
+            message: "Cannot combine differing 'id' and 'sessionId' values.",
+          },
+        },
+      };
+    }
+
+    if (
+      request.id === undefined &&
+      request.sessionId === undefined &&
+      request.turnId === undefined
+    ) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: "INVALID_ARGUMENT",
+            message: "Specify 'id', 'sessionId', or 'turnId'.",
+          },
+        },
+      };
+    }
+
+    // When turnId is paired with sessionId or generic id, verify both exist and match in the kernel.
+    if (request.turnId !== undefined) {
+      let matchedSession: AgentSession | undefined;
+      let matchedTurn: Turn | undefined;
+
+      if (request.sessionId !== undefined) {
+        matchedSession = this.#storage.getSession(request.sessionId);
+        if (matchedSession === undefined) {
+          return {
+            ok: false,
+            error: {
+              status: 404,
+              body: {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${request.sessionId}' not found.`,
+              },
+            },
+          };
+        }
+      } else if (request.id !== undefined) {
+        matchedSession = this.#storage.getSession(request.id);
+        matchedTurn =
+          matchedSession === undefined
+            ? this.#storage.getTurn(request.id)
+            : undefined;
+        if (matchedSession === undefined && matchedTurn === undefined) {
+          return {
+            ok: false,
+            error: {
+              status: 404,
+              body: {
+                code: "TURN_OR_SESSION_NOT_FOUND",
+                message: `No turn or session found for '${request.id}'.`,
+              },
+            },
+          };
+        }
+      }
+
+      if (matchedSession !== undefined || matchedTurn !== undefined) {
+        const turn = this.#storage.getTurn(request.turnId);
+        if (turn === undefined) {
+          return {
+            ok: false,
+            error: {
+              status: 404,
+              body: {
+                code: "TURN_NOT_FOUND",
+                message: `Turn '${request.turnId}' not found.`,
+              },
+            },
+          };
+        }
+        if (
+          matchedSession !== undefined &&
+          turn.sessionId !== matchedSession.sessionId
+        ) {
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              body: {
+                code: "TURN_SESSION_MISMATCH",
+                message: `Turn '${turn.turnId}' belongs to session '${turn.sessionId}', not '${matchedSession.sessionId}'.`,
+                existingSessionId: matchedSession.sessionId,
+              },
+            },
+          };
+        }
+        if (matchedTurn !== undefined && matchedTurn.turnId !== turn.turnId) {
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              body: {
+                code: "TARGET_MISMATCH",
+                message: `Target turn '${matchedTurn.turnId}' does not match turn '${turn.turnId}'.`,
+                existingTurnId: turn.turnId,
+              },
+            },
+          };
+        }
+      }
+      return this.interruptTurn(request.turnId);
+    }
+
+    if (request.sessionId !== undefined) {
+      return this.interruptSession(request.sessionId);
+    }
+
+    return this.interruptByTarget(request.id ?? "");
+  }
+
+  async interruptSession(
+    sessionId: string,
+  ): Promise<
+    | { readonly ok: true; readonly body: InterruptResponse }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    const session = this.#storage.getSession(sessionId);
+    if (session === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
+    }
+    const activeTurn = this.#storage.getActiveTurnForSession(session.sessionId);
+    const pinnedTurn =
+      activeTurn ?? this.#storage.getLatestTurnForSession(session.sessionId);
+    if (pinnedTurn === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          body: {
+            code: "NO_ACTIVE_TURN",
+            message: `Session '${session.sessionId}' has no turns to interrupt.`,
+            existingSessionId: session.sessionId,
+          },
+        },
+      };
+    }
+    return this.interruptTurn(pinnedTurn.turnId);
+  }
+
   async interruptByTarget(
     targetId: string,
   ): Promise<
@@ -3933,23 +4163,7 @@ export class DaemonCoordinator {
         },
       };
     }
-    const activeTurn = this.#storage.getActiveTurnForSession(session.sessionId);
-    const pinnedTurn =
-      activeTurn ?? this.#storage.getLatestTurnForSession(session.sessionId);
-    if (pinnedTurn === undefined) {
-      return {
-        ok: false,
-        error: {
-          status: 409,
-          body: {
-            code: "NO_ACTIVE_TURN",
-            message: `Session '${session.sessionId}' has no turns to interrupt.`,
-            existingSessionId: session.sessionId,
-          },
-        },
-      };
-    }
-    return this.interruptTurn(pinnedTurn.turnId);
+    return this.interruptSession(session.sessionId);
   }
 
   async interruptTurn(
@@ -3996,8 +4210,19 @@ export class DaemonCoordinator {
       };
     }
 
-    this.#pendingInterruptTurnIds.add(turnId);
     const updated = this.#storage.markTurnStopping(turnId) ?? before;
+    if (isTerminalTurnStatus(updated.status) || updated.status === "unknown") {
+      return {
+        ok: true,
+        body: {
+          turnId: updated.turnId,
+          sessionId: updated.sessionId,
+          status: updated.status,
+        },
+      };
+    }
+
+    this.#pendingInterruptTurnIds.add(turnId);
     if (before.status === "running" && updated.status === "stopping") {
       this.#notifySessionMilestones(updated.sessionId);
     }
@@ -4214,6 +4439,19 @@ export class DaemonCoordinator {
                 const ownership = this.#storage.getTurnOwnership(
                   activeTurn.turnId,
                 );
+                const sharedRefusal =
+                  ownership !== undefined
+                    ? await this.#refuseIfSharedWorker({
+                        sessionId,
+                        turnId: activeTurn.turnId,
+                        pid: ownership.workerPid,
+                        pgid: ownership.workerPgid,
+                        messagePrefix: `Cannot force-close session '${sessionId}' because unconfirmed turn '${activeTurn.turnId}' shares worker process PID ${String(ownership.workerPid ?? "unknown")} with turn(s):`,
+                      })
+                    : undefined;
+                if (sharedRefusal !== undefined) {
+                  return sharedRefusal;
+                }
                 const stopped = await terminateProcessGroupWithConfirmation({
                   pid: ownership?.workerPid,
                   pgid: ownership?.workerPgid,
@@ -4255,27 +4493,97 @@ export class DaemonCoordinator {
                   afterGentle !== undefined &&
                   !isTerminalTurnStatus(afterGentle.status)
                 ) {
-                  const worker = this.#pool.findWorkerForActiveTurn(
-                    activeTurn.turnId,
-                  );
                   const proc = this.#storage.getTurnWorkerProcess(
                     activeTurn.turnId,
                   );
-                  if (worker !== undefined) {
-                    await worker.client.terminate();
+                  const sharedRefusal =
+                    proc !== undefined
+                      ? await this.#refuseIfSharedWorker({
+                          sessionId,
+                          turnId: activeTurn.turnId,
+                          pid: proc.pid,
+                          pgid: proc.pgid,
+                          messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
+                        })
+                      : undefined;
+                  if (sharedRefusal !== undefined) {
+                    return sharedRefusal;
                   }
-                  const pid = worker?.client.pid ?? proc?.pid;
-                  const pgid = worker?.client.pgid ?? proc?.pgid;
-                  const startTicks =
-                    proc?.startTicks ??
-                    (worker !== undefined && pid !== undefined
-                      ? readLinuxProcessStartTicks(pid)
-                      : undefined);
-                  const stopped = await terminateProcessGroupWithConfirmation({
-                    pid,
-                    pgid,
-                    startTicks,
-                  });
+
+                  const adapter = this.#adapters.get(
+                    activeTurn.requestedTarget.harness,
+                  );
+                  let stopped = false;
+                  if (adapter?.forceStopTurnWorker !== undefined) {
+                    const stopOutcome = await adapter.forceStopTurnWorker(
+                      activeTurn.turnId,
+                    );
+                    if (stopOutcome.kind === "shared_refused") {
+                      const blockingSummary =
+                        stopOutcome.blockingTurnIds.length > 0
+                          ? `turn(s) ${stopOutcome.blockingTurnIds.join(", ")}`
+                          : "a concurrent worker borrow";
+                      return {
+                        ok: false,
+                        error: {
+                          status: 409,
+                          body: {
+                            code: "SHARED_WORKER_FORCE_CLOSE_REFUSED",
+                            message: `Cannot force-close session '${sessionId}' because the worker hosting turn '${activeTurn.turnId}' is shared with ${blockingSummary}; retaining session and worktree.`,
+                            existingSessionId: sessionId,
+                            existingTurnId: activeTurn.turnId,
+                          },
+                        },
+                      };
+                    }
+                    if (stopOutcome.kind === "stopped") {
+                      stopped = stopOutcome.confirmed;
+                      const latestProc =
+                        this.#storage.getTurnWorkerProcess(activeTurn.turnId) ??
+                        proc;
+                      if (!stopped && latestProc !== undefined) {
+                        const fallbackRefusal =
+                          await this.#refuseIfSharedWorker({
+                            sessionId,
+                            turnId: activeTurn.turnId,
+                            pid: latestProc.pid,
+                            pgid: latestProc.pgid,
+                            messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
+                          });
+                        if (fallbackRefusal !== undefined) {
+                          return fallbackRefusal;
+                        }
+                        stopped = await terminateProcessGroupWithConfirmation({
+                          pid: latestProc.pid,
+                          pgid: latestProc.pgid,
+                          startTicks: latestProc.startTicks,
+                        });
+                      }
+                    }
+                  } else {
+                    const poolStop =
+                      await this.#pool.tryClaimAndTerminateForTurn(
+                        activeTurn.turnId,
+                      );
+                    if (poolStop.kind === "shared_refused") {
+                      return {
+                        ok: false,
+                        error: {
+                          status: 409,
+                          body: {
+                            code: "SHARED_WORKER_FORCE_CLOSE_REFUSED",
+                            message: `Cannot force-close session '${sessionId}' because the worker hosting turn '${activeTurn.turnId}' is shared with turn(s) ${poolStop.blockingTurnIds.join(", ")}; retaining session and worktree.`,
+                            existingSessionId: sessionId,
+                            existingTurnId: activeTurn.turnId,
+                          },
+                        },
+                      };
+                    }
+                    if (poolStop.kind === "stopped") {
+                      stopped = poolStop.confirmed;
+                    }
+                  }
+
                   const postKillInflight =
                     this.#inflightTurnPromiseByTurnId.get(activeTurn.turnId);
                   if (postKillInflight !== undefined) {
@@ -4285,13 +4593,35 @@ export class DaemonCoordinator {
                     ]);
                   }
                   afterGentle = this.#storage.getTurn(activeTurn.turnId);
+                  const latestProc =
+                    this.#storage.getTurnWorkerProcess(activeTurn.turnId) ??
+                    proc;
                   if (
-                    (!stopped &&
-                      afterGentle !== undefined &&
-                      !isTerminalTurnStatus(afterGentle.status)) ||
-                    (afterGentle !== undefined &&
-                      !isTerminalTurnStatus(afterGentle.status) &&
-                      !stopped)
+                    afterGentle !== undefined &&
+                    !isTerminalTurnStatus(afterGentle.status) &&
+                    !stopped &&
+                    latestProc !== undefined
+                  ) {
+                    const fallbackRefusal = await this.#refuseIfSharedWorker({
+                      sessionId,
+                      turnId: activeTurn.turnId,
+                      pid: latestProc.pid,
+                      pgid: latestProc.pgid,
+                      messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
+                    });
+                    if (fallbackRefusal !== undefined) {
+                      return fallbackRefusal;
+                    }
+                    stopped = await terminateProcessGroupWithConfirmation({
+                      pid: latestProc.pid,
+                      pgid: latestProc.pgid,
+                      startTicks: latestProc.startTicks,
+                    });
+                  }
+                  if (
+                    afterGentle !== undefined &&
+                    !isTerminalTurnStatus(afterGentle.status) &&
+                    !stopped
                   ) {
                     return {
                       ok: false,

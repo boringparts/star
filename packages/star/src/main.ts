@@ -13,6 +13,7 @@ import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
 import {
   formatManagedSubagentCliFailure,
   isManagedSubagentEnv,
+  isTerminalTurnStatus,
   type AgentSession,
   type ExecutionTarget,
   type ObservedTarget,
@@ -1095,12 +1096,24 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
+              managedForbidden: {
+                description:
+                  "Nested interrupt from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Interrupt request failed due to invalid input, unexpected response, or local node transport error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
             },
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeInterruptCommand(dependencies, input);
               if (res.kind === "not_found") {
                 return outcome.failure.notFound({
-                  id: input.turn ?? input.id,
+                  id: res.id,
                   message: res.message,
                 });
               }
@@ -1111,6 +1124,19 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   ...(res.sessionId !== undefined
                     ? { sessionId: res.sessionId }
                     : {}),
+                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
                 });
               }
               return outcome.data.interrupted(res.result);
@@ -1129,10 +1155,21 @@ function createStarCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
-                  interrupted: (payload) =>
-                    text.line(
+                  interrupted: (payload) => {
+                    if (payload.status === "stopping") {
+                      return text.line(
+                        `Interrupt accepted (stopping): turn ${payload.turnId} (session ${payload.sessionId}, status=stopping).`,
+                      );
+                    }
+                    if (isTerminalTurnStatus(payload.status)) {
+                      return text.line(
+                        `Turn ${payload.turnId} (session ${payload.sessionId}) stopped: status=${payload.status}.`,
+                      );
+                    }
+                    return text.line(
                       `Turn ${payload.turnId} (session ${payload.sessionId}): status=${payload.status}`,
-                    ),
+                    );
+                  },
                 },
                 failures: {
                   notFound: (payload) =>
@@ -1140,6 +1177,20 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   conflict: (payload) =>
                     text.line(
                       toSingleSafeLine(payload.message, "Interrupt conflict."),
+                    ),
+                  managedForbidden: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Managed recursion forbidden.",
+                      ),
+                    ),
+                  requestFailed: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Interrupt request failed.",
+                      ),
                     ),
                 },
               }),
@@ -1849,7 +1900,19 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Session has an active or unconfirmed turn that has not stopped",
+                  "Session cannot be closed because an active turn is running or shares a worker",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested close from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Close request failed due to invalid input, unexpected response, or local node transport error",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
@@ -1868,6 +1931,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   message: res.message,
                   sessionId: input.id,
                   ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
                 });
               }
               return outcome.data.closed({
@@ -1911,6 +1986,20 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       toSingleSafeLine(
                         payload.message,
                         "Active turn conflict.",
+                      ),
+                    ),
+                  managedForbidden: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Managed recursion forbidden.",
+                      ),
+                    ),
+                  requestFailed: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Close request failed.",
                       ),
                     ),
                 },
@@ -1960,7 +2049,19 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Execution could not be confirmed stopped; session and worktree retained",
+                  "Force-close was refused because execution is shared or could not be confirmed stopped; session and worktree retained",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested kill from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Kill request failed due to invalid input, unexpected response, or local node transport error",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
@@ -1983,6 +2084,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   message: res.message,
                   sessionId: input.id,
                   ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
                 });
               }
               return outcome.data.closed({
@@ -2028,6 +2141,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         "Active turn conflict.",
                       ),
                     ),
+                  managedForbidden: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Managed recursion forbidden.",
+                      ),
+                    ),
+                  requestFailed: (payload) =>
+                    text.line(
+                      toSingleSafeLine(payload.message, "Kill request failed."),
+                    ),
                 },
               }),
             },
@@ -2070,11 +2194,35 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
+              managedForbidden: {
+                description:
+                  "Nested garbage collection from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "GC request failed due to invalid input, unexpected response, or local node transport error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
             },
             handler: async ({ input, dependencies, outcome }) => {
               const result = await executeGcCommand(dependencies, input);
               if (result.kind === "conflict") {
                 return outcome.failure.conflict({
+                  code: result.code,
+                  message: result.message,
+                });
+              }
+              if (result.kind === "failure") {
+                if (result.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: result.code,
+                    message: result.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
                   code: result.code,
                   message: result.message,
                 });
@@ -2137,6 +2285,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   conflict: (payload) =>
                     text.line(
                       toSingleSafeLine(payload.message, "GC rejected."),
+                    ),
+                  managedForbidden: (payload) =>
+                    text.line(
+                      toSingleSafeLine(
+                        payload.message,
+                        "Managed recursion forbidden.",
+                      ),
+                    ),
+                  requestFailed: (payload) =>
+                    text.line(
+                      toSingleSafeLine(payload.message, "GC request failed."),
                     ),
                 },
               }),

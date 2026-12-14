@@ -261,7 +261,11 @@ void test(
   createStarClient as createFromRoot,
   isStarClientError,
   StarClientError,
+  type CloseReceipt,
+  type CloseSessionResponse,
   type CreateSessionResult,
+  type GcResponse,
+  type InterruptResponse,
   type InvokeResult,
   type ListSessionsResponse,
   type MilestoneControlEvent,
@@ -271,6 +275,7 @@ void test(
   type StarClient,
   type SubscribeMilestonesInput,
   type TurnStatusResponse,
+  type WorktreeRetentionReason,
 } from "@star/star";
 import { createStarClient } from "@star/star/client";
 
@@ -318,8 +323,22 @@ async function exerciseTypes(): Promise<void> {
       const ts: TurnStatusResponse = await client.getTurnStatus({
         turnId: ss.latestTurn.turnId,
       });
+      const ir: InterruptResponse = await client.interrupt({
+        sessionId: first.sessionId,
+        turnId: ss.latestTurn.turnId,
+      });
       void ts.turn.status;
+      void ir.status;
     }
+    const closed: CloseSessionResponse = await client.closeSession({
+      sessionId: first.sessionId,
+      force: false,
+      keepWorktree: true,
+    });
+    const receipt: CloseReceipt = closed;
+    const retainedReason: WorktreeRetentionReason | undefined =
+      receipt.worktreeRetainedReason;
+    void retainedReason;
     const subOpts: SubscribeMilestonesInput = {
       sessionId: first.sessionId,
       afterSeq: 0,
@@ -341,6 +360,8 @@ async function exerciseTypes(): Promise<void> {
   for await (const frame of rootClient.subscribeMilestones({ turnId: "trn_1" })) {
     void frame.kind;
   }
+  const gcSummary: GcResponse = await client.gc({ idleMs: 0 });
+  void gcSummary.evictedWorkerCount;
   try {
     await client.getStatus({ id: "ses_check" });
   } catch (error) {
@@ -355,6 +376,8 @@ void exerciseTypes;
 
 // @ts-expect-error limit must be a number, not a string
 void client.listSessions({ allRepos: true, limit: "10" });
+// @ts-expect-error idleMs must be a number, not a string
+void client.gc({ idleMs: "0" });
 // @ts-expect-error sendTurn forbids overriding target model or harness
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
 // @ts-expect-error createSession requires valid workspace mode
@@ -523,7 +546,13 @@ const idleStatus = await sdk.getStatus({ id: sessionId });
 assert.equal(idleStatus.kind, "session");
 assert.equal(idleStatus.session.summaryStatus, "idle");
 
-execFileSync(packedBin, ["close", sessionId], { cwd: repoDir, encoding: "utf8" });
+const closedReceipt = await sdk.closeSession({ sessionId });
+assert.equal(closedReceipt.session.lifecycle, "closed");
+assert.equal(closedReceipt.worktreeRetained, false);
+assert.equal(closedReceipt.worktreeRetainedReason, undefined);
+
+const gcReceipt = await sdk.gc({ idleMs: 0 });
+assert.equal(typeof gcReceipt.evictedWorkerCount, "number");
 
 const closedTurn = await sdk.getStatus({ id: turnId });
 assert.equal(closedTurn.kind, "turn");
@@ -618,6 +647,14 @@ await assert.rejects(
 await assert.rejects(
   () => sdk.getStatus({ id: "ses_nonexistent" }),
   (err) => isStarClientError(err) && err.category === "not_found",
+);
+await assert.rejects(
+  () => sdk.interrupt({ id: "nosuchsession", turnId }),
+  (err) => isStarClientError(err) && err.category === "not_found" && err.code === "TURN_OR_SESSION_NOT_FOUND",
+);
+await assert.rejects(
+  () => sdk.interrupt({ sessionId: "nosuchsession", turnId }),
+  (err) => isStarClientError(err) && err.category === "not_found" && err.code === "SESSION_NOT_FOUND",
 );
 
 const diagRes = JSON.parse(

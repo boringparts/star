@@ -1084,4 +1084,101 @@ rl.on("line", (line) => {
       }
     },
   );
+
+  void it(
+    "prevents evictIdleWorkers from killing a second idle worker that is reused while an earlier worker terminates",
+    { timeout: 30_000 },
+    async () => {
+      const pool = new StdioWorkerPool();
+      const makeSlowExitScript = (delayOnEndMs: number) =>
+        `process.stdin.resume(); process.stdin.on("end", () => setTimeout(() => process.exit(0), ${String(delayOnEndMs)}));`;
+
+      let w1:
+        | Awaited<ReturnType<StdioWorkerPool["acquireWorker"]>>["worker"]
+        | undefined;
+      let w2:
+        | Awaited<ReturnType<StdioWorkerPool["acquireWorker"]>>["worker"]
+        | undefined;
+      try {
+        // Spawn two separate idle workers for the same non-multiplexed harness (`codex`).
+        const a1 = await pool.acquireWorker({
+          harness: "codex",
+          sessionId: "ses_gc_race_1",
+          turnId: "trn_gc_race_1",
+          spawnWorker: async () => ({
+            client: new JsonRpcStdioClient({
+              command: process.execPath,
+              args: ["-e", makeSlowExitScript(320)],
+              cwd: process.cwd(),
+              env: {},
+            }),
+          }),
+        });
+        const a2 = await pool.acquireWorker({
+          harness: "codex",
+          sessionId: "ses_gc_race_2",
+          turnId: "trn_gc_race_2",
+          spawnWorker: async () => ({
+            client: new JsonRpcStdioClient({
+              command: process.execPath,
+              args: ["-e", makeSlowExitScript(20)],
+              cwd: process.cwd(),
+              env: {},
+            }),
+          }),
+        });
+        w1 = a1.worker;
+        w2 = a2.worker;
+        assert.notEqual(w1.workerId, w2.workerId);
+        const w1Pid = w1.client.pid!;
+        const w2Pid = w2.client.pid!;
+
+        // Both workers now have activeTurnIds.size === 0 and an expired idleSince for maxIdleMs: 0.
+        pool.finishTurn(w1, "trn_gc_race_1");
+        pool.finishTurn(w2, "trn_gc_race_2");
+        assert.equal(w1.client.isAlive, true);
+        assert.equal(w2.client.isAlive, true);
+
+        // Start GC eviction with maxIdleMs: 0; w1 takes ~320ms to terminate.
+        const gcPromise = pool.evictIdleWorkers({
+          harness: "codex",
+          maxIdleMs: 0,
+        });
+
+        // While gc is awaiting w1 termination (~40ms in), reuse an available idle worker (w2).
+        await new Promise((r) => setTimeout(r, 40));
+        const reused = await pool.acquireWorker({
+          harness: "codex",
+          sessionId: "ses_gc_race_reuse",
+          turnId: "trn_gc_race_reuse",
+          spawnWorker: async () => ({
+            client: new JsonRpcStdioClient({
+              command: process.execPath,
+              args: ["-e", makeSlowExitScript(20)],
+              cwd: process.cwd(),
+              env: {},
+            }),
+          }),
+        });
+        assert.equal(reused.worker.workerId, w2.workerId);
+        assert.equal(reused.cacheHit, true);
+
+        const gcRes = await gcPromise;
+        // w1 must be evicted, while reused w2 MUST NOT be terminated out from under trn_gc_race_reuse!
+        assert.equal(gcRes.evictedCount, 1);
+        assert.deepStrictEqual(gcRes.evictedPids, [w1Pid]);
+        assert.equal(w1.client.isAlive, false);
+        assert.equal(w2.client.isAlive, true);
+        assert.notEqual(
+          pool.findWorkerForActiveTurn("trn_gc_race_reuse"),
+          undefined,
+        );
+        assert.equal(w2.client.pid, w2Pid);
+
+        pool.finishTurn(reused.worker, "trn_gc_race_reuse");
+      } finally {
+        await pool.shutdownAll();
+      }
+    },
+  );
 });

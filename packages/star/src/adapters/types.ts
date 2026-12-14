@@ -138,6 +138,14 @@ export type HarnessTurnOutcome = {
   readonly hasTranscriptGap?: boolean | undefined;
 };
 
+export type ForceStopTurnWorkerResult =
+  | { readonly kind: "not_found" }
+  | {
+      readonly kind: "shared_refused";
+      readonly blockingTurnIds: readonly string[];
+    }
+  | { readonly kind: "stopped"; readonly confirmed: boolean };
+
 export type HarnessTurnRecoveryRequest = {
   readonly sessionId: string;
   readonly turnId: string;
@@ -174,6 +182,7 @@ export type HarnessAdapter = {
     request: HarnessTurnRecoveryRequest,
   ): Promise<HarnessTurnOutcome | undefined>;
   interruptTurn(turnId: string): Promise<void>;
+  forceStopTurnWorker?(turnId: string): Promise<ForceStopTurnWorkerResult>;
   closeSession?(sessionId: string): Promise<void>;
   evictIdleWorkers?(maxIdleMs?: number): Promise<HarnessWorkerEvictionResult>;
   getWorkerPoolStats?(): HarnessWorkerPoolStats;

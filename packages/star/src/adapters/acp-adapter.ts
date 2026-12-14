@@ -1527,6 +1527,10 @@ export class AcpAdapter implements HarnessAdapter {
     state.sendCancel();
   }
 
+  async forceStopTurnWorker(turnId: string) {
+    return await this.#pool.tryClaimAndTerminateForTurn(turnId);
+  }
+
   async closeSession(sessionId: string): Promise<void> {
     const worker = this.#latestWorkerBySession.get(sessionId);
     this.#latestWorkerIdBySession.delete(sessionId);

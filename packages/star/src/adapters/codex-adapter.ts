@@ -1664,6 +1664,10 @@ export class CodexAdapter implements HarnessAdapter {
     await this.#sendCodexInterrupt(worker, state);
   }
 
+  async forceStopTurnWorker(turnId: string) {
+    return await this.#pool.tryClaimAndTerminateForTurn(turnId);
+  }
+
   async closeSession(sessionId: string): Promise<void> {
     this.#latestWorkerIdBySession.delete(sessionId);
     const worker = this.#latestWorkerBySession.get(sessionId);
