@@ -1181,4 +1181,176 @@ rl.on("line", (line) => {
       }
     },
   );
+
+  void it(
+    "returns immediately from waitForTurns on pre-aborted signals and drains active waiters cleanly on beginControlledShutdown and shutdown without post-close SQLite errors",
+    { timeout: 15_000 },
+    async () => {
+      const makeCoord = (suffix: string) => {
+        const rootDir = mkdtempSync(
+          path.join(tmpdir(), `star-sm-wait-${suffix}-`),
+        );
+        const stateDir = path.join(rootDir, "state");
+        const worktreesDir = path.join(rootDir, "worktrees");
+        mkdirSync(stateDir, { recursive: true });
+        mkdirSync(worktreesDir, { recursive: true });
+        const storage = new StarStorage({
+          dbPath: path.join(stateDir, "star.sqlite"),
+          stateDir,
+          nodeId: `node-wait-${suffix}`,
+          minFreeDiskBytes: 0,
+        });
+        const accepted = storage.acceptInvoke({
+          requestId: `req-wait-${suffix}`,
+          requestHash: `hash-wait-${suffix}`,
+          requestedTarget: { harness: "mcode", model: "acme/m1" },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "inherit",
+            requestedCwd: rootDir,
+            effectiveCwd: rootDir,
+            keepWorktree: false,
+            worktreeRetained: false,
+          },
+          prompt: "long running turn",
+          archiveMode: "local_only",
+        });
+        assert.equal(accepted.kind, "accepted");
+        if (accepted.kind !== "accepted") {
+          throw new Error("Expected accepted invoke");
+        }
+        const coordinator = new DaemonCoordinator({
+          storage,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: stateDir,
+            STAR_STATE_DIR: stateDir,
+            STAR_WORKTREES_DIR: worktreesDir,
+          }),
+          dbInitMs: 1,
+        });
+        return {
+          rootDir,
+          coordinator,
+          turnId: accepted.turn.turnId,
+        };
+      };
+
+      const unhandledRejections: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandledRejections.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandled);
+
+      const case1 = makeCoord("preabort");
+      const case2 = makeCoord("shutdown");
+      try {
+        // 1. Pre-aborted signal returns snapshot immediately with zero lingering waiters.
+        const preAborted = new AbortController();
+        preAborted.abort("already-aborted");
+        const preStart = Date.now();
+        const preRes = await case1.coordinator.waitForTurns(
+          { targets: [case1.turnId], mode: "all", timeoutMs: 10_000 },
+          preAborted.signal,
+        );
+        assert.ok(
+          Date.now() - preStart < 1000,
+          "Pre-aborted waitForTurns must return immediately instead of waiting for timeoutMs",
+        );
+        assert.equal(preRes.ok, true);
+        if (preRes.ok) {
+          assert.equal(preRes.body.satisfied, false);
+          assert.equal(preRes.body.timedOut, false);
+          assert.deepStrictEqual(preRes.body.pendingTurnIds, [case1.turnId]);
+        }
+        assert.deepStrictEqual(case1.coordinator.getActiveWaiterTurnIds(), []);
+
+        // 2. Active waiter drains immediately when beginControlledShutdown() starts, and subsequent waitForTurns while shutting down returns immediately.
+        const waitDrainPromise = case1.coordinator.waitForTurns({
+          targets: [case1.turnId],
+          mode: "all",
+          timeoutMs: 10_000,
+        });
+        const drainDeadline = Date.now() + 2000;
+        while (
+          !case1.coordinator.getActiveWaiterTurnIds().includes(case1.turnId) &&
+          Date.now() < drainDeadline
+        ) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.deepStrictEqual(case1.coordinator.getActiveWaiterTurnIds(), [
+          case1.turnId,
+        ]);
+
+        const drainStart = Date.now();
+        await case1.coordinator.beginControlledShutdown();
+        const drainRes = await waitDrainPromise;
+        assert.ok(
+          Date.now() - drainStart < 1000,
+          "beginControlledShutdown must immediately wake active turn waiters",
+        );
+        assert.equal(drainRes.ok, true);
+        if (drainRes.ok) {
+          assert.equal(drainRes.body.satisfied, false);
+          assert.equal(drainRes.body.timedOut, false);
+          assert.deepStrictEqual(drainRes.body.pendingTurnIds, [case1.turnId]);
+        }
+        assert.deepStrictEqual(case1.coordinator.getActiveWaiterTurnIds(), []);
+
+        const postBeginStart = Date.now();
+        const postBeginRes = await case1.coordinator.waitForTurns({
+          targets: [case1.turnId],
+          mode: "all",
+          timeoutMs: 10_000,
+        });
+        assert.ok(Date.now() - postBeginStart < 1000);
+        assert.equal(postBeginRes.ok, true);
+        if (postBeginRes.ok) {
+          assert.equal(postBeginRes.body.satisfied, false);
+          assert.equal(postBeginRes.body.timedOut, false);
+        }
+        assert.deepStrictEqual(case1.coordinator.getActiveWaiterTurnIds(), []);
+        await case1.coordinator.shutdown();
+
+        // 3. Active waiter drains before storage closes in shutdown() with zero post-close SQLite errors.
+        const waitShutdownPromise = case2.coordinator.waitForTurns({
+          targets: [case2.turnId],
+          mode: "all",
+          timeoutMs: 10_000,
+        });
+        const sdDeadline = Date.now() + 2000;
+        while (
+          !case2.coordinator.getActiveWaiterTurnIds().includes(case2.turnId) &&
+          Date.now() < sdDeadline
+        ) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.deepStrictEqual(case2.coordinator.getActiveWaiterTurnIds(), [
+          case2.turnId,
+        ]);
+
+        const sdStart = Date.now();
+        await case2.coordinator.shutdown();
+        const sdRes = await waitShutdownPromise;
+        assert.ok(
+          Date.now() - sdStart < 1000,
+          "shutdown() must drain active turn waiters promptly before closing storage",
+        );
+        assert.equal(sdRes.ok, true);
+        if (sdRes.ok) {
+          assert.equal(sdRes.body.satisfied, false);
+          assert.equal(sdRes.body.timedOut, false);
+          assert.deepStrictEqual(sdRes.body.pendingTurnIds, [case2.turnId]);
+        }
+        assert.deepStrictEqual(case2.coordinator.getActiveWaiterTurnIds(), []);
+        await new Promise((r) => setTimeout(r, 50));
+        assert.deepStrictEqual(unhandledRejections, []);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+        await case1.coordinator.shutdown().catch(() => {});
+        await case2.coordinator.shutdown().catch(() => {});
+        rmSync(case1.rootDir, { recursive: true, force: true });
+        rmSync(case2.rootDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

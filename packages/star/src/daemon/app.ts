@@ -543,7 +543,16 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
         const body = c.req.valid("json");
         const outcome = await coordinator.waitForTurns(body, c.req.raw.signal);
         if (!outcome.ok) {
-          return c.json(outcome.error.body, 404);
+          switch (outcome.error.status) {
+            case 409:
+              return c.json(outcome.error.body, 409);
+            case 422:
+              return c.json(outcome.error.body, 422);
+            case 507:
+              return c.json(outcome.error.body, 507);
+            default:
+              return c.json(outcome.error.body, 404);
+          }
         }
         return c.json(outcome.body, 200);
       },

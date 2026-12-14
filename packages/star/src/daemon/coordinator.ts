@@ -252,8 +252,24 @@ async function terminateProcessGroupWithConfirmation(options: {
   return await waitUntilExited(800);
 }
 
+function isWaitBlockedByUnknown(state: {
+  readonly satisfied: boolean;
+  readonly mode: "all" | "any";
+  readonly unknownTurnIds: readonly string[];
+  readonly hasPendingRunning: boolean;
+}): boolean {
+  if (state.satisfied || state.unknownTurnIds.length === 0) {
+    return false;
+  }
+  if (state.mode === "all") {
+    return true;
+  }
+  return !state.hasPendingRunning;
+}
+
 function buildWaitBody(
   state: WaitResponse & { readonly hasPendingRunning: boolean },
+  timedOut = false,
 ): WaitResponse {
   return {
     satisfied: state.satisfied,
@@ -264,18 +280,21 @@ function buildWaitBody(
       ? { unknownReasons: state.unknownReasons }
       : {}),
     pendingTurnIds: state.pendingTurnIds,
+    blockedByUnknown: state.blockedByUnknown,
+    timedOut,
   };
 }
 
 function shouldReturnWaitImmediately(
   state: WaitResponse & { readonly hasPendingRunning: boolean },
 ): boolean {
-  return (
-    state.satisfied ||
-    !state.hasPendingRunning ||
-    (!state.satisfied && state.unknownTurnIds.length > 0)
-  );
+  return state.satisfied || state.blockedByUnknown || !state.hasPendingRunning;
 }
+
+type TurnWaiter = {
+  readonly check: () => void;
+  readonly forceFinish: () => void;
+};
 
 type RecordedToolInputState = {
   readonly entryId: string;
@@ -399,7 +418,8 @@ export class DaemonCoordinator {
     readonly wake: () => void;
     readonly done: Promise<void>;
   }>();
-  readonly #turnWaiters = new Map<string, Set<() => void>>();
+  readonly #turnWaiters = new Map<string, Set<TurnWaiter>>();
+  readonly #activeTurnWaits = new Set<Promise<void>>();
   readonly #pendingInterruptTurnIds = new Set<string>();
   readonly #inflightTurnPromises = new Set<Promise<void>>();
   readonly #inflightTurnPromiseByTurnId = new Map<string, Promise<void>>();
@@ -1301,9 +1321,21 @@ export class DaemonCoordinator {
   #notifyTurnWaiters(turnId: string): void {
     const waiters = this.#turnWaiters.get(turnId);
     if (waiters !== undefined) {
-      for (const wake of waiters) {
-        wake();
+      for (const waiter of Array.from(waiters)) {
+        waiter.check();
       }
+    }
+  }
+
+  #forceFinishTurnWaiters(): void {
+    const waitersToFinish = new Set<TurnWaiter>();
+    for (const waiters of this.#turnWaiters.values()) {
+      for (const waiter of waiters) {
+        waitersToFinish.add(waiter);
+      }
+    }
+    for (const waiter of waitersToFinish) {
+      waiter.forceFinish();
     }
   }
 
@@ -4425,34 +4457,52 @@ export class DaemonCoordinator {
       }
     };
     for (const target of input.targets) {
-      const directTurn = this.#storage.getTurn(target);
+      const directTurn = this.#storage.getTurnHeader(target);
       if (directTurn !== undefined) {
         addResolved(directTurn.turnId);
         continue;
       }
-      const sessionDetail = this.#storage.getSessionDetail(target);
-      if (sessionDetail?.latestTurn !== undefined) {
-        addResolved(sessionDetail.latestTurn.turnId);
-        continue;
+      const sessionHeader = this.#storage.getSessionHeader(target);
+      if (sessionHeader !== undefined) {
+        const latestTurn = this.#storage.getLatestTurnForSession(
+          sessionHeader.sessionId,
+        );
+        if (latestTurn !== undefined) {
+          addResolved(latestTurn.turnId);
+          continue;
+        }
+        return {
+          ok: false,
+          error: {
+            status: 409,
+            body: {
+              code: "NO_TURNS_IN_SESSION",
+              message: `Session '${sessionHeader.sessionId}' has no turns to wait for.`,
+              existingSessionId: sessionHeader.sessionId,
+            },
+          },
+        };
       }
       return {
         ok: false,
         error: {
           status: 404,
-          body: {
-            code: "TURN_OR_SESSION_NOT_FOUND",
-            message: `No turn found for target '${target}'.`,
-          },
+          body: target.startsWith("ses_")
+            ? {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${target}' not found.`,
+              }
+            : target.startsWith("trn_")
+              ? {
+                  code: "TURN_NOT_FOUND",
+                  message: `Turn '${target}' not found.`,
+                }
+              : {
+                  code: "TURN_OR_SESSION_NOT_FOUND",
+                  message: `No turn or session found for target '${target}'.`,
+                },
         },
       };
-    }
-
-    const initialUnknownIds = this.#storage
-      .getTurnsForIds(resolvedTurnIds)
-      .filter((t) => t.status === "unknown")
-      .map((t) => t.turnId);
-    if (initialUnknownIds.length > 0) {
-      await this.reverifyUnknownTurns(initialUnknownIds);
     }
 
     const evaluate = (): WaitResponse & {
@@ -4476,11 +4526,18 @@ export class DaemonCoordinator {
       const pendingTurnIds = turns
         .filter((t) => t.status === "running" || t.status === "stopping")
         .map((t) => t.turnId);
+      const hasPendingRunning = pendingTurnIds.length > 0;
 
       const satisfied =
         input.mode === "all"
           ? terminalCount === turns.length
           : terminalCount > 0;
+      const blockedByUnknown = isWaitBlockedByUnknown({
+        satisfied,
+        mode: input.mode,
+        unknownTurnIds,
+        hasPendingRunning,
+      });
 
       return {
         satisfied,
@@ -4489,68 +4546,160 @@ export class DaemonCoordinator {
         unknownTurnIds,
         ...(Object.keys(unknownReasons).length > 0 ? { unknownReasons } : {}),
         pendingTurnIds,
-        hasPendingRunning: pendingTurnIds.length > 0,
+        blockedByUnknown,
+        timedOut: false,
+        hasPendingRunning,
       };
     };
 
-    const initial = evaluate();
-    if (shouldReturnWaitImmediately(initial)) {
-      return {
-        ok: true,
-        body: buildWaitBody(initial),
-      };
-    }
+    const reverifiedUnknownIds = new Set<string>();
+    const deadline = Date.now() + (input.timeoutMs ?? 60_000);
 
-    const timeoutMs = input.timeoutMs ?? 60_000;
-    await new Promise<void>((resolve) => {
-      let done = false;
-      const cleanups: (() => void)[] = [];
-
-      const finish = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", finish);
-        for (const fn of cleanups) {
-          fn();
-        }
-        resolve();
-      };
-
-      const check = () => {
-        const state = evaluate();
-        if (shouldReturnWaitImmediately(state)) {
-          finish();
-        }
-      };
-
-      const timer = setTimeout(finish, timeoutMs);
-      signal?.addEventListener("abort", finish, { once: true });
-
-      for (const turnId of resolvedTurnIds) {
-        let set = this.#turnWaiters.get(turnId);
-        if (set === undefined) {
-          set = new Set();
-          this.#turnWaiters.set(turnId, set);
-        }
-        set.add(check);
-        cleanups.push(() => {
-          set.delete(check);
-          if (set.size === 0) {
-            this.#turnWaiters.delete(turnId);
-          }
-        });
-      }
-
-      // Re-check after registering listeners to eliminate missed wakeups.
-      check();
+    let resolveWaitTracking!: () => void;
+    const trackedWait = new Promise<void>((resolve) => {
+      resolveWaitTracking = resolve;
     });
+    this.#activeTurnWaits.add(trackedWait);
 
-    const finalState = evaluate();
-    return {
-      ok: true,
-      body: buildWaitBody(finalState),
-    };
+    try {
+      while (true) {
+        if (signal?.aborted || this.#shuttingDown) {
+          return {
+            ok: true,
+            body: buildWaitBody(evaluate(), false),
+          };
+        }
+
+        const unverifiedUnknowns = this.#storage
+          .getTurnsForIds(resolvedTurnIds)
+          .filter(
+            (t) =>
+              t.status === "unknown" && !reverifiedUnknownIds.has(t.turnId),
+          )
+          .map((t) => t.turnId);
+        if (unverifiedUnknowns.length > 0) {
+          for (const id of unverifiedUnknowns) {
+            reverifiedUnknownIds.add(id);
+          }
+          await this.reverifyUnknownTurns(unverifiedUnknowns);
+        }
+
+        const currentState = evaluate();
+        if (shouldReturnWaitImmediately(currentState)) {
+          return {
+            ok: true,
+            body: buildWaitBody(currentState, false),
+          };
+        }
+
+        if (signal?.aborted || this.#shuttingDown) {
+          return {
+            ok: true,
+            body: buildWaitBody(currentState, false),
+          };
+        }
+
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          return {
+            ok: true,
+            body: buildWaitBody(currentState, true),
+          };
+        }
+
+        let didTimeout = false;
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const cleanups: (() => void)[] = [];
+
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", finish);
+            for (const fn of cleanups) {
+              fn();
+            }
+            resolve();
+          };
+
+          const check = () => {
+            if (signal?.aborted || this.#shuttingDown) {
+              finish();
+              return;
+            }
+            const state = evaluate();
+            if (shouldReturnWaitImmediately(state)) {
+              finish();
+            }
+          };
+
+          const timer = setTimeout(() => {
+            didTimeout = true;
+            finish();
+          }, remainingMs);
+          timer.unref();
+          signal?.addEventListener("abort", finish, { once: true });
+
+          const waiter: TurnWaiter = {
+            check,
+            forceFinish: finish,
+          };
+
+          for (const turnId of resolvedTurnIds) {
+            let set = this.#turnWaiters.get(turnId);
+            if (set === undefined) {
+              set = new Set();
+              this.#turnWaiters.set(turnId, set);
+            }
+            set.add(waiter);
+            cleanups.push(() => {
+              set.delete(waiter);
+              if (set.size === 0) {
+                this.#turnWaiters.delete(turnId);
+              }
+            });
+          }
+
+          if (signal?.aborted || this.#shuttingDown) {
+            finish();
+            return;
+          }
+
+          // Re-check after registering listeners to eliminate missed wakeups.
+          check();
+        });
+
+        if (signal?.aborted || this.#shuttingDown) {
+          return {
+            ok: true,
+            body: buildWaitBody(evaluate(), false),
+          };
+        }
+
+        if (didTimeout) {
+          const afterTimeout = evaluate();
+          const hasUnverifiedUnknown = afterTimeout.unknownTurnIds.some(
+            (id) => !reverifiedUnknownIds.has(id),
+          );
+          if (!hasUnverifiedUnknown) {
+            if (shouldReturnWaitImmediately(afterTimeout)) {
+              return {
+                ok: true,
+                body: buildWaitBody(afterTimeout, false),
+              };
+            }
+            return {
+              ok: true,
+              body: buildWaitBody(afterTimeout, true),
+            };
+          }
+        }
+      }
+    } finally {
+      this.#activeTurnWaits.delete(trackedWait);
+      resolveWaitTracking();
+    }
   }
 
   async interrupt(request: InterruptRequest): Promise<
@@ -4913,8 +5062,8 @@ export class DaemonCoordinator {
 
   /**
    * Transitions the coordinator into controlled shutdown, wakes all open
-   * milestone subscribers so they emit `daemon_stopping` with `lastSeq`, and
-   * waits up to `drainTimeoutMs` for streams to flush and close.
+   * milestone subscribers and active turn waiters so they flush and return
+   * cleanly, and waits up to `drainTimeoutMs` for them to finish.
    */
   async beginControlledShutdown(drainTimeoutMs = 1000): Promise<void> {
     this.#shuttingDown = true;
@@ -4927,11 +5076,16 @@ export class DaemonCoordinator {
         wake();
       }
     }
-    if (pendingStreams.length === 0) {
+    this.#forceFinishTurnWaiters();
+    const pendingWaits = [...this.#activeTurnWaits];
+    if (pendingStreams.length === 0 && pendingWaits.length === 0) {
       return;
     }
     await Promise.race([
-      Promise.allSettled(pendingStreams.map((entry) => entry.done)),
+      Promise.allSettled([
+        ...pendingStreams.map((entry) => entry.done),
+        ...pendingWaits,
+      ]),
       new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, drainTimeoutMs);
         timer.unref();
@@ -5594,11 +5748,7 @@ export class DaemonCoordinator {
     }
     this.#milestoneWakeups.clear();
     this.#activeMilestoneStreams.clear();
-    for (const waiters of this.#turnWaiters.values()) {
-      for (const wake of waiters) {
-        wake();
-      }
-    }
+    this.#forceFinishTurnWaiters();
     this.#turnWaiters.clear();
     await Promise.all(
       [...this.#adapters.values()].map(async (adapter) => {
@@ -5614,6 +5764,9 @@ export class DaemonCoordinator {
     }
     await this.#pool.shutdownAll();
     await this.#syncer.stop();
+    if (this.#activeTurnWaits.size > 0) {
+      await Promise.allSettled(this.#activeTurnWaits);
+    }
     this.#storage.close();
   }
 }

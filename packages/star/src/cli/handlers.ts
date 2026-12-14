@@ -39,82 +39,6 @@ export type StarCliDependencies = {
   readonly waitTimeoutMs?: number;
 };
 
-function isAbortError(error: unknown): boolean {
-  if (error instanceof Error && error.name === "AbortError") {
-    return true;
-  }
-  return false;
-}
-
-async function fetchLatestSession(
-  client: DaemonClient,
-  sessionId: string,
-  fallbackSession: AgentSession,
-): Promise<AgentSession> {
-  const res = await client.v1.sessions[":sessionId"].$get({
-    param: { sessionId },
-  });
-  return res.status === 200 ? (await res.json()).session : fallbackSession;
-}
-
-async function waitForTurnSettlement(options: {
-  readonly client: DaemonClient;
-  readonly turnId: string;
-  readonly fallbackTurn: Turn;
-  readonly pollTimeoutMs: number;
-  readonly signal?: AbortSignal | undefined;
-}): Promise<
-  | { readonly kind: "settled"; readonly turn: Turn }
-  | { readonly kind: "aborted" }
-> {
-  const timeoutMs = Math.min(
-    Math.max(Math.trunc(options.pollTimeoutMs), 1),
-    300_000,
-  );
-  while (true) {
-    if (options.signal?.aborted) {
-      return { kind: "aborted" };
-    }
-    try {
-      const waitRes = await options.client.v1.turns.wait.$post(
-        {
-          json: {
-            targets: [options.turnId],
-            mode: "all",
-            timeoutMs,
-          },
-        },
-        options.signal !== undefined
-          ? { init: { signal: options.signal } }
-          : undefined,
-      );
-      if (waitRes.status !== 200) {
-        const turnRes = await options.client.v1.turns[":turnId"].$get({
-          param: { turnId: options.turnId },
-        });
-        if (turnRes.status === 200) {
-          return { kind: "settled", turn: (await turnRes.json()).turn };
-        }
-        return { kind: "settled", turn: options.fallbackTurn };
-      }
-
-      const waited = await waitRes.json();
-      const latestTurn = waited.turns[0] ?? options.fallbackTurn;
-      if (waited.satisfied || waited.unknownTurnIds.length > 0) {
-        return { kind: "settled", turn: latestTurn };
-      }
-      if (latestTurn.status !== "running" && latestTurn.status !== "stopping") {
-        return { kind: "settled", turn: latestTurn };
-      }
-    } catch (error) {
-      if (isAbortError(error) || options.signal?.aborted) {
-        return { kind: "aborted" };
-      }
-      throw error;
-    }
-  }
-}
-
 export async function connectDaemon(
   deps: StarCliDependencies,
 ): Promise<DaemonClient> {
@@ -181,93 +105,37 @@ function mapClientErrorToRejection(error: StarClientError): RejectionResult {
   };
 }
 
-async function awaitDispatchedTurn(options: {
-  readonly deps: StarCliDependencies;
-  readonly client: DaemonClient;
-  readonly session: AgentSession;
-  readonly turn: Turn;
-  readonly idempotentReplay: boolean;
-  readonly detach: boolean;
-}): Promise<InvokeCommandResult> {
-  const { deps, client, session, turn, idempotentReplay, detach } = options;
-  if (detach) {
+export type AbortedCommandResult = {
+  readonly kind: "aborted";
+  readonly code: string;
+  readonly message: string;
+  readonly sessionId?: string;
+  readonly turnId?: string;
+};
+
+function mapClientErrorToDispatchFailure(
+  error: StarClientError,
+): RejectionResult | AbortedCommandResult {
+  if (error.category === "aborted") {
+    const existingSessionId =
+      typeof error.details?.existingSessionId === "string"
+        ? error.details.existingSessionId
+        : undefined;
+    const existingTurnId =
+      typeof error.details?.existingTurnId === "string"
+        ? error.details.existingTurnId
+        : undefined;
     return {
-      kind: "accepted_detached",
-      session,
-      turn,
-      idempotentReplay,
+      kind: "aborted",
+      code: error.code,
+      message: error.message,
+      ...(existingSessionId !== undefined
+        ? { sessionId: existingSessionId }
+        : {}),
+      ...(existingTurnId !== undefined ? { turnId: existingTurnId } : {}),
     };
   }
-
-  const firstWait = await waitForTurnSettlement({
-    client,
-    turnId: turn.turnId,
-    fallbackTurn: turn,
-    pollTimeoutMs: deps.waitTimeoutMs ?? 120_000,
-    signal: deps.signal,
-  });
-
-  if (firstWait.kind === "settled") {
-    const latestSession = await fetchLatestSession(
-      client,
-      session.sessionId,
-      session,
-    );
-    if (firstWait.turn.status === "completed") {
-      return {
-        kind: "completed",
-        session: latestSession,
-        turn: firstWait.turn,
-        idempotentReplay,
-      };
-    }
-    return {
-      kind: "turn_not_completed",
-      session: latestSession,
-      turn: firstWait.turn,
-    };
-  }
-
-  // Only explicit AbortSignal (SIGINT/SIGTERM) interrupts this exact turnId.
-  await client.v1.turns[":turnId"].interrupt.$post({
-    param: { turnId: turn.turnId },
-  });
-  const settleWait = await waitForTurnSettlement({
-    client,
-    turnId: turn.turnId,
-    fallbackTurn: turn,
-    pollTimeoutMs: deps.waitTimeoutMs ?? 15_000,
-    signal: deps.settleSignal,
-  });
-
-  let settledTurn: Turn;
-  if (settleWait.kind === "settled") {
-    settledTurn = settleWait.turn;
-  } else {
-    const turnRes = await client.v1.turns[":turnId"].$get({
-      param: { turnId: turn.turnId },
-    });
-    settledTurn = turnRes.status === 200 ? (await turnRes.json()).turn : turn;
-  }
-  const latestSession = await fetchLatestSession(
-    client,
-    session.sessionId,
-    session,
-  );
-
-  if (settledTurn.status === "completed") {
-    return {
-      kind: "completed",
-      session: latestSession,
-      turn: settledTurn,
-      idempotentReplay,
-    };
-  }
-  return {
-    kind: "turn_not_completed",
-    session: latestSession,
-    turn: settledTurn,
-  };
+  return mapClientErrorToRejection(error);
 }
 
 export type CreateCommandResult =
@@ -331,11 +199,62 @@ export type InvokeCommandResult =
       readonly idempotentReplay: boolean;
     }
   | RejectionResult
+  | AbortedCommandResult
   | {
       readonly kind: "turn_not_completed";
       readonly session: AgentSession;
       readonly turn: Turn;
     };
+
+async function runDispatchCommand(options: {
+  readonly deps: StarCliDependencies;
+  readonly detach: boolean;
+  readonly onDetach: (client: ReturnType<typeof createStarClient>) => Promise<{
+    readonly session: AgentSession;
+    readonly turn: Turn;
+    readonly reused: boolean;
+  }>;
+  readonly onWait: (client: ReturnType<typeof createStarClient>) => Promise<{
+    readonly session: AgentSession;
+    readonly turn: Turn;
+    readonly reused: boolean;
+  }>;
+}): Promise<InvokeCommandResult> {
+  try {
+    const client = createStarClient({
+      cwd: options.deps.cwd,
+      env: options.deps.env,
+    });
+    if (options.detach) {
+      const accepted = await options.onDetach(client);
+      return {
+        kind: "accepted_detached",
+        session: accepted.session,
+        turn: accepted.turn,
+        idempotentReplay: accepted.reused,
+      };
+    }
+    const settled = await options.onWait(client);
+    if (settled.turn.status === "completed") {
+      return {
+        kind: "completed",
+        session: settled.session,
+        turn: settled.turn,
+        idempotentReplay: settled.reused,
+      };
+    }
+    return {
+      kind: "turn_not_completed",
+      session: settled.session,
+      turn: settled.turn,
+    };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return mapClientErrorToDispatchFailure(error);
+    }
+    throw error;
+  }
+}
 
 export async function executeSendCommand(
   deps: StarCliDependencies,
@@ -346,51 +265,35 @@ export async function executeSendCommand(
     readonly requestId?: string | undefined;
   },
 ): Promise<InvokeCommandResult> {
-  let accepted: {
-    readonly session: AgentSession;
-    readonly turn: Turn;
-    readonly reused: boolean;
+  const payload = {
+    sessionId: input.id,
+    prompt: input.prompt,
+    ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
   };
-  try {
-    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
-    const acceptOptions =
-      input.detach && deps.signal !== undefined
-        ? { signal: deps.signal }
-        : undefined;
-    accepted = await client.sendTurn(
-      {
-        sessionId: input.id,
-        prompt: input.prompt,
-        ...(input.requestId !== undefined
-          ? { requestId: input.requestId }
-          : {}),
-      },
-      acceptOptions,
-    );
-  } catch (error) {
-    if (isStarClientError(error)) {
-      return mapClientErrorToRejection(error);
-    }
-    throw error;
-  }
-
-  if (input.detach) {
-    return {
-      kind: "accepted_detached",
-      session: accepted.session,
-      turn: accepted.turn,
-      idempotentReplay: accepted.reused,
-    };
-  }
-
-  const daemonClient = await connectDaemon(deps);
-  return awaitDispatchedTurn({
+  return await runDispatchCommand({
     deps,
-    client: daemonClient,
-    session: accepted.session,
-    turn: accepted.turn,
-    idempotentReplay: accepted.reused,
-    detach: false,
+    detach: input.detach,
+    onDetach: (client) =>
+      client.sendTurn(
+        payload,
+        deps.signal !== undefined ? { signal: deps.signal } : undefined,
+      ),
+    onWait: (client) =>
+      client.sendTurnAndWait(
+        {
+          ...payload,
+          interruptOnAbort: true,
+          ...(deps.waitTimeoutMs !== undefined
+            ? { pollSliceMs: deps.waitTimeoutMs }
+            : {}),
+        },
+        {
+          ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
+          ...(deps.settleSignal !== undefined
+            ? { settleSignal: deps.settleSignal }
+            : {}),
+        },
+      ),
   });
 }
 
@@ -407,55 +310,39 @@ export async function executeInvokeCommand(
     readonly requestId?: string | undefined;
   },
 ): Promise<InvokeCommandResult> {
-  let accepted: {
-    readonly session: AgentSession;
-    readonly turn: Turn;
-    readonly reused: boolean;
+  const payload = {
+    harness: input.harness,
+    model: input.model,
+    ...(input.effort !== undefined ? { effort: input.effort } : {}),
+    workspace: input.workspace,
+    ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+    prompt: input.prompt,
+    ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
   };
-  try {
-    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
-    const acceptOptions =
-      input.detach && deps.signal !== undefined
-        ? { signal: deps.signal }
-        : undefined;
-    accepted = await client.invoke(
-      {
-        harness: input.harness,
-        model: input.model,
-        ...(input.effort !== undefined ? { effort: input.effort } : {}),
-        workspace: input.workspace,
-        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
-        prompt: input.prompt,
-        ...(input.requestId !== undefined
-          ? { requestId: input.requestId }
-          : {}),
-      },
-      acceptOptions,
-    );
-  } catch (error) {
-    if (isStarClientError(error)) {
-      return mapClientErrorToRejection(error);
-    }
-    throw error;
-  }
-
-  if (input.detach) {
-    return {
-      kind: "accepted_detached",
-      session: accepted.session,
-      turn: accepted.turn,
-      idempotentReplay: accepted.reused,
-    };
-  }
-
-  const daemonClient = await connectDaemon(deps);
-  return awaitDispatchedTurn({
+  return await runDispatchCommand({
     deps,
-    client: daemonClient,
-    session: accepted.session,
-    turn: accepted.turn,
-    idempotentReplay: accepted.reused,
-    detach: false,
+    detach: input.detach,
+    onDetach: (client) =>
+      client.invoke(
+        payload,
+        deps.signal !== undefined ? { signal: deps.signal } : undefined,
+      ),
+    onWait: (client) =>
+      client.invokeAndWait(
+        {
+          ...payload,
+          interruptOnAbort: true,
+          ...(deps.waitTimeoutMs !== undefined
+            ? { pollSliceMs: deps.waitTimeoutMs }
+            : {}),
+        },
+        {
+          ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
+          ...(deps.settleSignal !== undefined
+            ? { settleSignal: deps.settleSignal }
+            : {}),
+        },
+      ),
   });
 }
 
@@ -685,6 +572,28 @@ export async function executeInterruptCommand(
   }
 }
 
+export type WaitCommandResult =
+  | { readonly kind: "satisfied"; readonly result: WaitResponse }
+  | { readonly kind: "unsettled"; readonly result: WaitResponse }
+  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "conflict";
+      readonly code: string;
+      readonly message: string;
+      readonly sessionId?: string;
+    }
+  | {
+      readonly kind: "aborted";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
 export async function executeWaitCommand(
   deps: StarCliDependencies,
   input: {
@@ -692,92 +601,54 @@ export async function executeWaitCommand(
     readonly any: boolean;
     readonly targets: readonly string[];
   },
-): Promise<
-  | { readonly kind: "satisfied"; readonly result: WaitResponse }
-  | { readonly kind: "unsettled"; readonly result: WaitResponse }
-  | { readonly kind: "not_found"; readonly message: string }
-> {
-  const client = await connectDaemon(deps);
-  const mode = input.any ? ("any" as const) : ("all" as const);
-  const overallDeadline =
-    deps.waitTimeoutMs !== undefined
-      ? Date.now() + deps.waitTimeoutMs
-      : undefined;
-  let currentTargets: readonly string[] = input.targets;
-  let lastResult: WaitResponse | undefined;
-
-  while (true) {
-    if (deps.signal?.aborted) {
-      return lastResult !== undefined
-        ? { kind: "unsettled", result: lastResult }
-        : {
-            kind: "unsettled",
-            result: {
-              satisfied: false,
-              mode,
-              turns: [],
-              unknownTurnIds: [],
-              pendingTurnIds: [],
-            },
-          };
+): Promise<WaitCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const mode = input.any ? ("any" as const) : ("all" as const);
+    const result = await client.waitForTurns(
+      {
+        ids: input.targets,
+        mode,
+        ...(deps.waitTimeoutMs !== undefined
+          ? { timeoutMs: deps.waitTimeoutMs }
+          : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return result.satisfied
+      ? { kind: "satisfied", result }
+      : { kind: "unsettled", result };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", message: error.message };
+      }
+      if (error.category === "state_conflict") {
+        const existingSessionId = error.details?.["existingSessionId"];
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+          ...(typeof existingSessionId === "string"
+            ? { sessionId: existingSessionId }
+            : {}),
+        };
+      }
+      if (error.category === "aborted") {
+        return {
+          kind: "aborted",
+          code: error.code,
+          message: error.message,
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
     }
-
-    const sliceTimeoutMs =
-      overallDeadline !== undefined
-        ? Math.max(1, Math.min(30_000, overallDeadline - Date.now()))
-        : 30_000;
-
-    try {
-      const res = await client.v1.turns.wait.$post(
-        {
-          json: {
-            targets: [...currentTargets],
-            mode,
-            timeoutMs: sliceTimeoutMs,
-          },
-        },
-        deps.signal !== undefined
-          ? { init: { signal: deps.signal } }
-          : undefined,
-      );
-      if (res.status === 404) {
-        const err = await res.json();
-        return { kind: "not_found", message: err.message };
-      }
-
-      const body = await res.json();
-      lastResult = body;
-      if (body.turns.length > 0) {
-        // Pin resolved turnIds after the first response so follow-up sends never alter waited targets.
-        currentTargets = body.turns.map((turn) => turn.turnId);
-      }
-
-      if (body.satisfied) {
-        return { kind: "satisfied", result: body };
-      }
-      if (body.unknownTurnIds.length > 0 || body.pendingTurnIds.length === 0) {
-        return { kind: "unsettled", result: body };
-      }
-      if (overallDeadline !== undefined && Date.now() >= overallDeadline) {
-        return { kind: "unsettled", result: body };
-      }
-    } catch (error) {
-      if (isAbortError(error) || deps.signal?.aborted) {
-        return lastResult !== undefined
-          ? { kind: "unsettled", result: lastResult }
-          : {
-              kind: "unsettled",
-              result: {
-                satisfied: false,
-                mode,
-                turns: [],
-                unknownTurnIds: [],
-                pendingTurnIds: [],
-              },
-            };
-      }
-      throw error;
-    }
+    throw error;
   }
 }
 
