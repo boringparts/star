@@ -29,19 +29,23 @@ import {
 
 import type { CliCommandIdentity } from "./cli-command-identity.ts";
 import {
+  executeAttachmentCommand,
   executeCloseCommand,
   executeCreateCommand,
   executeDaemonStartCommand,
   executeDaemonStatusCommand,
   executeDoctorCommand,
+  executeEntryCommand,
   executeGcCommand,
   executeInterruptCommand,
   executeInvokeCommand,
+  executeLedgerCommand,
   executeListCommand,
   executeQuotaCommand,
   executeSendCommand,
   executeSetupCommand,
   executeStatusCommand,
+  executeTranscriptCommand,
   executeWaitCommand,
   fetchModelsCatalog,
   streamSessionMilestones,
@@ -52,6 +56,16 @@ import {
 } from "./cli/handlers.ts";
 import { normalizeCliArgv } from "./cli/normalize-argv.ts";
 import {
+  presentLocalAttachmentFailureText,
+  presentLocalAttachmentText,
+  presentLocalEntryText,
+  presentLocalLedgerText,
+  presentLocalTranscriptText,
+} from "./cli/presenters.ts";
+import {
+  attachmentFailurePayloadSchema,
+  attachmentInputSchema,
+  attachmentOutputSchema,
   cliFailurePayloadSchema,
   closeInputSchema,
   closeOutputSchema,
@@ -63,6 +77,8 @@ import {
   daemonStatusOutputSchema,
   doctorInputSchema,
   doctorOutputSchema,
+  entryInputSchema,
+  entryOutputSchema,
   gcInputSchema,
   gcOutputSchema,
   interruptInputSchema,
@@ -71,6 +87,8 @@ import {
   invokeCompletedOutputSchema,
   invokeInputSchema,
   killInputSchema,
+  ledgerInputSchema,
+  ledgerOutputSchema,
   listInputSchema,
   listOutputSchema,
   logsInputSchema,
@@ -87,6 +105,8 @@ import {
   setupInputSchema,
   setupOutputSchema,
   statusInputSchema,
+  transcriptInputSchema,
+  transcriptOutputSchema,
   turnStatusOutputSchema,
   waitInputSchema,
   waitOutputSchema,
@@ -2196,6 +2216,494 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   requestFailed: formatFailureTextLine,
                 },
                 terminal: () => text.silent,
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("transcript")({
+        kind: "command",
+        parent: "star",
+        name: "transcript",
+        description:
+          "Inspect the ordered local transcript index and tool call links for a session or turn.",
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          turn: {
+            kind: "valueOption",
+            longOption: "--turn",
+            placeholder: "turnId",
+            description:
+              "Filter transcript entries and tool calls to a specific turn within the session.",
+          },
+        },
+        input: transcriptInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                transcript: {
+                  description:
+                    "Ordered transcript index entries and tool call links",
+                  exitCode: 0,
+                  schema: transcriptOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "No session or turn matched the target",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "Turn identifier does not match the target session",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested transcript inspection from a managed sub-agent is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Transcript lookup failed due to invalid input, unexpected response, or local node error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTranscriptCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id:
+                    res.code === "SESSION_NOT_FOUND" ||
+                    res.code === "TARGET_NOT_FOUND"
+                      ? input.id
+                      : (input.turn ?? input.id),
+                  message: res.message,
+                });
+              }
+              if (res.kind === "conflict") {
+                return outcome.failure.conflict({
+                  code: res.code,
+                  message: res.message,
+                  ...(res.sessionId !== undefined
+                    ? { sessionId: res.sessionId }
+                    : {}),
+                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              return outcome.data.transcript(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  transcript: presentLocalTranscriptText,
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  conflict: formatFailureTextLine,
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("entry")({
+        kind: "command",
+        parent: "star",
+        name: "entry",
+        description:
+          "Inspect a single local transcript entry with its stored content, origin metadata, and native payload.",
+        fields: {
+          entryId: {
+            kind: "positional",
+            placeholder: "entryId",
+            description: "Transcript entry ID.",
+          },
+          session: {
+            kind: "valueOption",
+            longOption: "--session",
+            placeholder: "sessionId",
+            description: "Optional session ID to verify entry ownership.",
+          },
+        },
+        input: entryInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                entry: {
+                  description: "Full transcript entry record",
+                  exitCode: 0,
+                  schema: entryOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "No transcript entry matched the given ID",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              conflict: {
+                description: "Transcript entry belongs to a different session",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested entry inspection from a managed sub-agent is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Entry lookup failed due to invalid input, unexpected response, or local node error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeEntryCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id:
+                    res.code === "SESSION_NOT_FOUND" &&
+                    input.session !== undefined
+                      ? input.session
+                      : input.entryId,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "conflict") {
+                return outcome.failure.conflict({
+                  code: res.code,
+                  message: res.message,
+                  ...(res.sessionId !== undefined
+                    ? { sessionId: res.sessionId }
+                    : {}),
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              return outcome.data.entry(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  entry: presentLocalEntryText,
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  conflict: formatFailureTextLine,
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("attachment")({
+        kind: "command",
+        parent: "star",
+        name: "attachment",
+        description:
+          "Write a locally retained attachment to a file with byte-length and SHA-256 verification.",
+        fields: {
+          attachmentId: {
+            kind: "positional",
+            placeholder: "attachmentId",
+            description: "Attachment ID.",
+          },
+          out: {
+            kind: "valueOption",
+            longOption: "--out",
+            placeholder: "file",
+            description: "Destination file path for the attachment bytes.",
+          },
+          session: {
+            kind: "valueOption",
+            longOption: "--session",
+            placeholder: "sessionId",
+            description: "Optional session ID to verify attachment ownership.",
+          },
+        },
+        input: attachmentInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                downloaded: {
+                  description:
+                    "Verified locally retained attachment written to disk",
+                  exitCode: 0,
+                  schema: attachmentOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "No attachment matched the given ID",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              externalReference: {
+                description:
+                  "Attachment only has an external reference without locally retained bytes",
+                exitCode: 1,
+                schema: attachmentFailurePayloadSchema,
+              },
+              conflict: {
+                description: "Attachment belongs to a different session",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested attachment retrieval from a managed sub-agent is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Attachment delivery failed due to invalid destination, checksum mismatch, or local node error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeAttachmentCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id:
+                    res.code === "SESSION_NOT_FOUND" &&
+                    input.session !== undefined
+                      ? input.session
+                      : input.attachmentId,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "external_reference") {
+                return outcome.failure.externalReference({
+                  code: res.code,
+                  message: res.message,
+                  ...(res.reason !== undefined ? { reason: res.reason } : {}),
+                  ...(res.attachment !== undefined
+                    ? { attachment: res.attachment }
+                    : {}),
+                  ...(res.sessionId !== undefined
+                    ? { sessionId: res.sessionId }
+                    : {}),
+                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                });
+              }
+              if (res.kind === "conflict") {
+                return outcome.failure.conflict({
+                  code: res.code,
+                  message: res.message,
+                  ...(res.sessionId !== undefined
+                    ? { sessionId: res.sessionId }
+                    : {}),
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              return outcome.data.downloaded(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  downloaded: presentLocalAttachmentText,
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  externalReference: presentLocalAttachmentFailureText,
+                  conflict: formatFailureTextLine,
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ledger")({
+        kind: "command",
+        parent: "star",
+        name: "ledger",
+        description:
+          "Inspect the sparse per-turn usage ledger for a local session without fabricating missing values.",
+        fields: {
+          sessionId: {
+            kind: "positional",
+            placeholder: "sessionId",
+            description: "Session ID.",
+          },
+        },
+        input: ledgerInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                ledger: {
+                  description:
+                    "Sparse per-turn usage ledger and linked quota snapshots",
+                  exitCode: 0,
+                  schema: ledgerOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "No session matched the given ID",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested usage ledger inspection from a managed sub-agent is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Usage ledger lookup failed due to invalid input, unexpected response, or local node error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeLedgerCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id: input.sessionId,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              return outcome.data.ledger(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  ledger: presentLocalLedgerText,
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
+                },
               }),
             },
           };

@@ -465,6 +465,9 @@ export class OutboxSyncer {
         return;
       }
       if (outcome.kind === "transient_error") {
+        if (this.#stopped || this.#stopController.signal.aborted) {
+          return;
+        }
         this.#recordFailure(
           targetHubUrl,
           outcome.message,
@@ -643,7 +646,7 @@ export class OutboxSyncer {
       }
       return { kind: "ok", ack: ackParsed.data };
     } catch (error) {
-      if (this.#stopController.signal.aborted) {
+      if (this.#stopped || this.#stopController.signal.aborted) {
         return { kind: "stopped" };
       }
       return {

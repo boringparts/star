@@ -3063,7 +3063,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
                 ...body.attachments.map((a) => ({
                   factKind: "attachment" as const,
                   factId: a.attachmentId,
-                  factHash: a.factHash,
+                  factHash: a.sha256 ?? a.attachmentId,
                 })),
                 ...body.sessions.map((s) => ({
                   factKind: "session" as const,
@@ -3077,7 +3077,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
                 })),
                 ...body.transcriptEntries.map((e) => ({
                   factKind: "transcript_entry" as const,
-                  factId: e.record.entryId,
+                  factId: e.entry.entryId,
                   factHash: e.factHash,
                 })),
                 ...body.toolCalls.map((tc) => ({
@@ -3092,13 +3092,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
                 })),
                 ...body.usageLedger.map((u) => ({
                   factKind: "usage_ledger" as const,
-                  factId: u.entry.usageId,
+                  factId: u.entry.ledgerId,
                   factHash: u.factHash,
                 })),
                 ...body.quotaSnapshots.map((q) => ({
                   factKind: "quota_snapshot" as const,
-                  factId: q.snapshot.snapshotId,
-                  factHash: q.factHash,
+                  factId: q.snapshotId,
+                  factHash: q.snapshotId,
                 })),
               ],
               unconfirmed: [],
@@ -3252,9 +3252,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
       assert.equal(resRestore.status, 200);
 
-      const closeOut = await coord.closeSession("ses_open_a", {
-        reason: "done",
-      });
+      const closeOut = await coord.closeSession("ses_open_a");
       assert.equal(closeOut.ok, true);
 
       const deadline = Date.now() + 5000;
@@ -3351,6 +3349,79 @@ void describe("Outbox storage and OutboxSyncer", () => {
       if (coord !== undefined) {
         await coord.shutdown();
       }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("does not persist Outbox syncer stopped as a Hub sync error when stop() aborts an in-flight batch", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-stop-clean-"));
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://127.0.0.1:20001";
+    try {
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-stop-clean",
+      });
+      try {
+        storage.acceptInvoke({
+          sessionId: "ses_stop_clean",
+          requestHash: "req_stop_clean",
+          requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+          effortSelection: "harness_default",
+          workspace: createWorkspace(dir),
+          prompt: "stop in flight",
+          archiveMode: "hub",
+          archiveHubUrl: hubA,
+        });
+
+        let requestStartedResolve!: () => void;
+        const requestStarted = new Promise<void>((resolve) => {
+          requestStartedResolve = resolve;
+        });
+
+        const syncer = new OutboxSyncer({
+          storage,
+          getArchiveConfig: () => ({
+            ok: true,
+            archiveMode: "hub",
+            archiveHubUrl: hubA,
+          }),
+          resolveHubAuth: () => ({ token: "tok-a", source: "ephemeral" }),
+          heartbeatIntervalMs: 60_000,
+          fetchImpl: (input, init) =>
+            new Promise<Response>((_resolve, reject) => {
+              requestStartedResolve();
+              const signal =
+                (input instanceof Request ? input.signal : undefined) ??
+                init?.signal ??
+                undefined;
+              const onAbort = () => {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                reject(err);
+              };
+              if (signal?.aborted) {
+                onAbort();
+                return;
+              }
+              signal?.addEventListener("abort", onAbort, { once: true });
+            }),
+        });
+
+        const flushPromise = syncer.flushOnce();
+        await requestStarted;
+        await syncer.stop();
+        await flushPromise;
+
+        const state = storage
+          .listHubSyncStates()
+          .find((h) => h.hubUrl === hubA);
+        assert.equal(state?.lastSyncError, undefined);
+      } finally {
+        storage.close();
+      }
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

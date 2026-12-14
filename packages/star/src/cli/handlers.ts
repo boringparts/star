@@ -1,6 +1,7 @@
 import path from "node:path";
 
 import {
+  transcriptAttachmentRefSchema,
   type AgentSession,
   type ArchiveMode,
   type DaemonDiagnostics,
@@ -10,7 +11,11 @@ import {
   type QuotaResponse,
   type RawCatalog,
   type SessionArchiveSyncStatus,
+  type SessionLedgerResponse,
   type SessionStatusResponse,
+  type SessionTranscriptResponse,
+  type TranscriptAttachmentRef,
+  type TranscriptRecord,
   type Turn,
   type TurnStatusResponse,
   type WaitResponse,
@@ -1126,6 +1131,318 @@ export async function executeSetupCommand(
         code: error.code,
         message: error.message,
         ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    throw error;
+  }
+}
+
+export type TranscriptCommandResult =
+  | { readonly kind: "ok"; readonly data: SessionTranscriptResponse }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly code: string;
+      readonly message: string;
+      readonly sessionId?: string;
+      readonly turnId?: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeTranscriptCommand(
+  deps: StarCliDependencies,
+  input: { readonly id: string; readonly turn?: string | undefined },
+): Promise<TranscriptCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const data = await client.getTranscript(
+      {
+        id: input.id,
+        ...(input.turn !== undefined ? { turnId: input.turn } : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "ok", data };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", code: error.code, message: error.message };
+      }
+      if (
+        error.category === "state_conflict" ||
+        error.code === "TARGET_MISMATCH"
+      ) {
+        const existingSessionId =
+          typeof error.details?.existingSessionId === "string"
+            ? error.details.existingSessionId
+            : undefined;
+        const existingTurnId =
+          typeof error.details?.existingTurnId === "string"
+            ? error.details.existingTurnId
+            : undefined;
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+          ...(existingSessionId !== undefined
+            ? { sessionId: existingSessionId }
+            : {}),
+          ...(existingTurnId !== undefined ? { turnId: existingTurnId } : {}),
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+export type EntryCommandResult =
+  | { readonly kind: "ok"; readonly data: TranscriptRecord }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly code: string;
+      readonly message: string;
+      readonly sessionId?: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeEntryCommand(
+  deps: StarCliDependencies,
+  input: { readonly entryId: string; readonly session?: string | undefined },
+): Promise<EntryCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const data = await client.getTranscriptEntry(
+      {
+        entryId: input.entryId,
+        ...(input.session !== undefined ? { sessionId: input.session } : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "ok", data };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", code: error.code, message: error.message };
+      }
+      if (error.category === "state_conflict") {
+        const existingSessionId =
+          typeof error.details?.existingSessionId === "string"
+            ? error.details.existingSessionId
+            : undefined;
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+          ...(existingSessionId !== undefined
+            ? { sessionId: existingSessionId }
+            : {}),
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+export type AttachmentCommandResult =
+  | {
+      readonly kind: "ok";
+      readonly data: {
+        readonly attachmentId: string;
+        readonly outPath: string;
+        readonly byteLength: number;
+        readonly sha256: string;
+        readonly mediaType?: string;
+        readonly originalName?: string;
+      };
+    }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "external_reference";
+      readonly code: string;
+      readonly message: string;
+      readonly reason?: string;
+      readonly attachment?: TranscriptAttachmentRef;
+      readonly sessionId?: string;
+      readonly turnId?: string;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly code: string;
+      readonly message: string;
+      readonly sessionId?: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeAttachmentCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly attachmentId: string;
+    readonly out: string;
+    readonly session?: string | undefined;
+  },
+): Promise<AttachmentCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const delivered = await client.getAttachment(
+      {
+        attachmentId: input.attachmentId,
+        ...(input.session !== undefined ? { sessionId: input.session } : {}),
+        outputPath: input.out,
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return {
+      kind: "ok",
+      data: {
+        attachmentId: delivered.attachmentId,
+        outPath: delivered.outputPath,
+        byteLength: delivered.byteLength,
+        sha256: delivered.sha256,
+        ...(delivered.mediaType !== undefined
+          ? { mediaType: delivered.mediaType }
+          : {}),
+        ...(delivered.originalName !== undefined
+          ? { originalName: delivered.originalName }
+          : {}),
+      },
+    };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", code: error.code, message: error.message };
+      }
+      if (
+        error.category === "state_conflict" &&
+        (error.code === "EXTERNAL_REFERENCE_ONLY" ||
+          error.code === "ATTACHMENT_BYTES_MISSING")
+      ) {
+        const parsedAttachment = transcriptAttachmentRefSchema.safeParse(
+          error.details?.attachment,
+        );
+        const reason =
+          typeof error.details?.reason === "string"
+            ? error.details.reason
+            : undefined;
+        const sessionId =
+          typeof error.details?.sessionId === "string"
+            ? error.details.sessionId
+            : undefined;
+        const turnId =
+          typeof error.details?.turnId === "string"
+            ? error.details.turnId
+            : undefined;
+        return {
+          kind: "external_reference",
+          code: error.code,
+          message: error.message,
+          ...(reason !== undefined ? { reason } : {}),
+          ...(parsedAttachment.success
+            ? { attachment: parsedAttachment.data }
+            : {}),
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(turnId !== undefined ? { turnId } : {}),
+        };
+      }
+      if (error.category === "state_conflict") {
+        const existingSessionId =
+          typeof error.details?.existingSessionId === "string"
+            ? error.details.existingSessionId
+            : undefined;
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+          ...(existingSessionId !== undefined
+            ? { sessionId: existingSessionId }
+            : {}),
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+export type LedgerCommandResult =
+  | { readonly kind: "ok"; readonly data: SessionLedgerResponse }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeLedgerCommand(
+  deps: StarCliDependencies,
+  input: { readonly sessionId: string },
+): Promise<LedgerCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const data = await client.getSessionLedger(
+      { sessionId: input.sessionId },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "ok", data };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", code: error.code, message: error.message };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
       };
     }
     throw error;

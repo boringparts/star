@@ -1713,8 +1713,9 @@ export async function applyRunningDaemonConfig(options: {
           retryable: false,
         });
       }
+      const statusCode: number = res.status;
       throw new DaemonRpcError({
-        category: res.status === 400 ? "invalid_argument" : "state_conflict",
+        category: statusCode === 400 ? "invalid_argument" : "state_conflict",
         code: code ?? "CONFIG_APPLY_FAILED",
         message,
         details: { status: res.status },

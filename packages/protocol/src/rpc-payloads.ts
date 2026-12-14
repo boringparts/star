@@ -49,6 +49,7 @@ import {
   transcriptAttachmentRefSchema,
   transcriptEntryIndexSchema,
   transcriptRecordSchema,
+  transcriptToolCallSchema,
 } from "./transcript.ts";
 import { quotaSnapshotSchema, usageLedgerEntrySchema } from "./usage.ts";
 import {
@@ -77,6 +78,10 @@ export const daemonErrorBodySchema = z.object({
   message: z.string().min(1),
   existingSessionId: sessionIdSchema.optional(),
   existingTurnId: turnIdSchema.optional(),
+  sessionId: sessionIdSchema.optional(),
+  turnId: turnIdSchema.optional(),
+  reason: z.string().min(1).optional(),
+  attachment: transcriptAttachmentRefSchema.optional(),
 });
 export type DaemonErrorBody = z.output<typeof daemonErrorBodySchema>;
 
@@ -353,10 +358,11 @@ export type SessionTranscriptQuery = z.output<
 
 export const sessionTranscriptResponseSchema = z.object({
   sessionId: sessionIdSchema,
+  turnId: turnIdSchema.optional(),
   items: z.array(transcriptEntryIndexSchema),
   uniqueBlobCount: z.number().int().nonnegative(),
   totalBlobBytes: z.number().int().nonnegative(),
-  toolCalls: z.array(toolCallSchema),
+  toolCalls: z.array(transcriptToolCallSchema),
 });
 export type SessionTranscriptResponse = z.output<
   typeof sessionTranscriptResponseSchema
@@ -365,6 +371,7 @@ export type SessionTranscriptResponse = z.output<
 export const sessionLedgerResponseSchema = z.object({
   sessionId: sessionIdSchema,
   items: z.array(usageLedgerEntrySchema),
+  quotaSnapshots: z.array(quotaSnapshotSchema).default([]),
 });
 export type SessionLedgerResponse = z.output<
   typeof sessionLedgerResponseSchema
