@@ -4,6 +4,11 @@ import type {
   AgentSessionSummaryStatus,
   ArchiveMode,
   CloseReceipt,
+  DaemonConfigState,
+  DaemonConfigSummary,
+  DaemonRuntimeSummary,
+  DaemonStatusResult,
+  DaemonStopBlocker,
   EffortSelection,
   ExecutionTarget,
   GcResponse,
@@ -37,6 +42,11 @@ export type {
   AgentSessionSummaryStatus,
   ArchiveMode,
   CloseReceipt,
+  DaemonConfigState,
+  DaemonConfigSummary,
+  DaemonRuntimeSummary,
+  DaemonStatusResult,
+  DaemonStopBlocker,
   EffortSelection,
   ExecutionTarget,
   GcResponse,
@@ -261,6 +271,12 @@ export interface StarClient {
     input: GetStatusInput,
     options?: RequestCallOptions,
   ): Promise<StatusResult>;
+
+  /** Passively inspects daemon status, node identity, and effective config without starting a daemon. */
+  getDaemonStatus(options?: RequestCallOptions): Promise<DaemonStatusResult>;
+
+  /** Starts the local node daemon (or returns the active compatible daemon identity). */
+  startDaemon(options?: RequestCallOptions): Promise<DaemonStatusResult>;
 
   interrupt(
     input: InterruptInput,

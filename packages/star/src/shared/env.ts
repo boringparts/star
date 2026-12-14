@@ -176,7 +176,7 @@ export type ResolvedArchiveConfig =
     }
   | {
       readonly ok: false;
-      readonly code: "INVALID_HUB_URL";
+      readonly code: "INVALID_HUB_URL" | "NODE_CONFIG_CORRUPT";
       readonly message: string;
     };
 

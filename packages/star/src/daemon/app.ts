@@ -8,6 +8,7 @@ import {
   interruptRequestSchema,
   invokeRequestSchema,
   isTerminalTurnStatus,
+  LOCAL_IPC_PROTOCOL_VERSION,
   milestonesQuerySchema,
   modelsQuerySchema,
   quotaQuerySchema,
@@ -261,26 +262,22 @@ function streamMilestonesSse(
  */
 export function createDaemonApp(coordinator: DaemonCoordinator) {
   return new Hono()
-    .get("/healthz", (c) => {
-      if (coordinator.isShuttingDown) {
-        return c.json(
-          {
-            status: "shutting_down" as const,
-            pid: process.pid,
-            nodeId: coordinator.nodeId,
-          },
-          503,
-        );
-      }
-      return c.json(
+    .get("/healthz", (c) =>
+      c.json(
         {
           status: "ok" as const,
+          protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
           pid: process.pid,
           nodeId: coordinator.nodeId,
+          daemonInstanceId: coordinator.daemonInstanceId,
+          stateDirRealpathHash: coordinator.stateDirRealpathHash,
+          shuttingDown: coordinator.isShuttingDown,
+          configState: coordinator.configState,
         },
         200,
-      );
-    })
+      ),
+    )
+    .get("/v1/daemon/status", (c) => c.json(coordinator.getDaemonStatus(), 200))
     .get("/diagnostics", async (c) => {
       const diagnostics = await coordinator.getDiagnostics();
       return c.json(diagnostics, 200);

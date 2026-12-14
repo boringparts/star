@@ -264,6 +264,7 @@ void test(
   type CloseReceipt,
   type CloseSessionResponse,
   type CreateSessionResult,
+  type DaemonStatusResult,
   type GcResponse,
   type InterruptResponse,
   type InvokeResult,
@@ -284,6 +285,14 @@ const rootClient: StarClient = createFromRoot({ cwd: "/tmp" });
 
 async function exerciseTypes(): Promise<void> {
   const controller = new AbortController();
+  const initialDaemon: DaemonStatusResult = await client.getDaemonStatus({
+    signal: controller.signal,
+  });
+  void initialDaemon.running;
+  const startedDaemon: DaemonStatusResult = await rootClient.startDaemon({
+    signal: controller.signal,
+  });
+  void startedDaemon.nodeId;
   const created: CreateSessionResult = await client.createSession(
     {
       harness: "mcode",
@@ -519,8 +528,25 @@ for (const args of [["--help"], ["--version"], ["--schema"], ["list"], ["status"
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 
-// B. Coexistence: CLI creates & runs session, SDK creates/dispatches/replays & queries same daemon node over IPC.
+// B. Coexistence: CLI daemon status/start + SDK startDaemon/getDaemonStatus + create/dispatch/replay over IPC.
 const sdk = createStarClient({ cwd: repoDir });
+const stoppedCliStatus = JSON.parse(
+  execFileSync(packedBin, ["daemon", "status"], { cwd: repoDir, encoding: "utf8" }),
+);
+assert.equal(stoppedCliStatus.variant, "notRunning");
+assert.equal(stoppedCliStatus.data.running, false);
+
+const startedSdkDaemon = await sdk.startDaemon();
+assert.equal(startedSdkDaemon.running, true);
+assert.equal(startedSdkDaemon.nodeId, "packed-consumer-node");
+
+const runningCliStatus = JSON.parse(
+  execFileSync(packedBin, ["daemon", "status"], { cwd: repoDir, encoding: "utf8" }),
+);
+assert.equal(runningCliStatus.variant, "running");
+assert.equal(runningCliStatus.data.pid, startedSdkDaemon.pid);
+assert.equal(runningCliStatus.data.daemonInstanceId, startedSdkDaemon.daemonInstanceId);
+
 assert.deepStrictEqual((await sdk.listSessions()).items, []);
 
 const createdJson = JSON.parse(

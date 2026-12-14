@@ -14,6 +14,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
+import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
 import {
   createStarClient,
   isStarClientError,
@@ -23,6 +24,7 @@ import {
 } from "@star/star/client";
 import { z } from "zod";
 
+import { resolveStarPaths } from "../../src/shared/paths.ts";
 import {
   packageRoot,
   runSourceCliCommand,
@@ -199,6 +201,11 @@ void describe("S1 ordered milestones SDK and CLI journeys", () => {
         | "drop_mid_stream"
         | "sse_error_json" = "err_500";
       const stubSocket = path.join(sockDir, "stub.sock");
+      const stubStateDir = path.join(rootDir, "stub-state");
+      const stubStateHash = resolveStarPaths(
+        { STAR_STATE_DIR: stubStateDir, STAR_SOCKET_PATH: stubSocket },
+        rootDir,
+      ).stateDirRealpathHash;
       const server = http.createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://star.local");
         if (url.pathname === "/healthz") {
@@ -206,8 +213,11 @@ void describe("S1 ordered milestones SDK and CLI journeys", () => {
           res.end(
             JSON.stringify({
               status: "ok",
+              protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
               pid: process.pid,
               nodeId: "stub-node",
+              daemonInstanceId: "dmn_milestones_stub",
+              stateDirRealpathHash: stubStateHash,
             }),
           );
           return;
@@ -275,7 +285,8 @@ void describe("S1 ordered milestones SDK and CLI journeys", () => {
         env: {
           ...process.env,
           STAR_MANAGED: undefined,
-          STAR_STATE_DIR: path.join(rootDir, "stub-state"),
+          STAR_NODE_NAME: undefined,
+          STAR_STATE_DIR: stubStateDir,
           STAR_SOCKET_PATH: stubSocket,
         },
         cwd: rootDir,

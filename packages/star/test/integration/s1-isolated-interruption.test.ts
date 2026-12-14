@@ -1497,7 +1497,7 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
           const storage = new StarStorage({
             dbPath,
             stateDir,
-            nodeId: "test-unknown-identity-node",
+            nodeId: envCtx.env.STAR_NODE_NAME ?? "test-node",
           });
           let sesRecycledId: string;
           let sesNoIdentityId: string;
@@ -1619,7 +1619,7 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
             const storage2 = new StarStorage({
               dbPath,
               stateDir,
-              nodeId: "test-unknown-identity-node",
+              nodeId: envCtx.env.STAR_NODE_NAME ?? "test-node",
             });
             let sesShared1Id: string;
             try {
@@ -1790,7 +1790,7 @@ void describe("S1 isolated interruption, close, kill, and gc via SDK and CLI", (
           const storage = new StarStorage({
             dbPath,
             stateDir,
-            nodeId: "test-stale-unknown-reverify-node",
+            nodeId: envCtx.env.STAR_NODE_NAME ?? "test-node",
           });
           try {
             const createStaleForRunning = storage.acceptInvoke({
