@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -7,6 +14,8 @@ import { describe, it } from "node:test";
 
 import type { HubApi } from "@star/api/rpc";
 import {
+  configApplyResponseSchema,
+  hubIngestBatchAckSchema,
   hubIngestBatchRequestSchema,
   type HubIngestBatchAck,
   type HubIngestBatchRequest,
@@ -14,8 +23,13 @@ import {
 } from "@star/protocol";
 import { hc } from "hono/client";
 
+import { createDaemonApp } from "../../src/daemon/app.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { normalizeHubUrl, resolveArchiveConfig } from "../../src/shared/env.ts";
+import {
+  readNodeConfig,
+  writeNodeConfigAtomic,
+} from "../../src/shared/node-config.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import { OutboxSyncer } from "../../src/sync/outbox-syncer.ts";
 
@@ -2959,6 +2973,384 @@ void describe("Outbox storage and OutboxSyncer", () => {
         await coord.shutdown();
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("does not record shutdown abort as hub_sync_state.last_sync_error when OutboxSyncer stops mid-request", async () => {
+    const { dir, storage } = createTempStorage("node-stop-abort");
+    try {
+      const hubUrl = "http://hub-stop-abort.test";
+      const created = storage.acceptInvoke({
+        sessionId: "ses_stop_abort",
+        requestHash: "req_stop_abort",
+        requestedTarget: { harness: "codex", model: "gpt-5.4" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "in flight at stop",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(created.kind, "accepted");
+
+      let requestStartedResolve!: () => void;
+      const requestStarted = new Promise<void>((resolve) => {
+        requestStartedResolve = resolve;
+      });
+
+      const syncer = new OutboxSyncer({
+        storage,
+        getArchiveConfig: () => ({
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: hubUrl,
+        }),
+        resolveHubAuth: () => ({ token: "tok-stop", source: "persisted" }),
+        fetchImpl: (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            requestStartedResolve();
+            const signal = init?.signal;
+            if (signal?.aborted) {
+              reject(signal.reason ?? new Error("aborted"));
+              return;
+            }
+            signal?.addEventListener(
+              "abort",
+              () => reject(signal.reason ?? new Error("aborted")),
+              { once: true },
+            );
+          }),
+      });
+
+      const flushPromise = syncer.flushOnce();
+      await requestStarted;
+      await syncer.stop();
+      await flushPromise;
+
+      const states = storage.listHubSyncStates();
+      const hubState = states.find((s) => s.hubUrl === hubUrl);
+      assert.equal(hubState?.lastSyncError, undefined);
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("hot-applies persisted config via POST /v1/config/apply, preserves in-memory config on 409 corrupt, and prunes retired hubs post-drain", async () => {
+    const baseTmp = "/tmp/star-node-client-tmp/t12";
+    mkdirSync(baseTmp, { recursive: true });
+    const dir = realpathSync(mkdtempSync(path.join(baseTmp, "coord-apply-")));
+    const dbPath = path.join(dir, "star.sqlite");
+
+    let srvA: ReturnType<typeof createServer> | undefined;
+    let coord: DaemonCoordinator | undefined;
+    try {
+      const serverA = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
+            const body = hubIngestBatchRequestSchema.parse(
+              JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            );
+            const ack = hubIngestBatchAckSchema.parse({
+              acked: [
+                ...body.blobs.map((b) => ({
+                  factKind: "blob" as const,
+                  factId: b.blobHash,
+                  factHash: b.blobHash,
+                })),
+                ...body.attachments.map((a) => ({
+                  factKind: "attachment" as const,
+                  factId: a.attachmentId,
+                  factHash: a.factHash,
+                })),
+                ...body.sessions.map((s) => ({
+                  factKind: "session" as const,
+                  factId: s.session.sessionId,
+                  factHash: s.factHash,
+                })),
+                ...body.turns.map((t) => ({
+                  factKind: "turn" as const,
+                  factId: t.turn.turnId,
+                  factHash: t.factHash,
+                })),
+                ...body.transcriptEntries.map((e) => ({
+                  factKind: "transcript_entry" as const,
+                  factId: e.record.entryId,
+                  factHash: e.factHash,
+                })),
+                ...body.toolCalls.map((tc) => ({
+                  factKind: "tool_call" as const,
+                  factId: tc.toolCall.toolCallId,
+                  factHash: tc.factHash,
+                })),
+                ...body.milestones.map((m) => ({
+                  factKind: "milestone" as const,
+                  factId: m.milestone.milestoneId,
+                  factHash: m.factHash,
+                })),
+                ...body.usageLedger.map((u) => ({
+                  factKind: "usage_ledger" as const,
+                  factId: u.entry.usageId,
+                  factHash: u.factHash,
+                })),
+                ...body.quotaSnapshots.map((q) => ({
+                  factKind: "quota_snapshot" as const,
+                  factId: q.snapshot.snapshotId,
+                  factHash: q.factHash,
+                })),
+              ],
+              unconfirmed: [],
+              conflicts: [],
+            });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(ack));
+            return;
+          }
+          res.writeHead(404).end();
+        });
+      });
+      srvA = serverA;
+      await new Promise<void>((resolve) => {
+        serverA.listen(0, "127.0.0.1", resolve);
+      });
+      const addrA = serverA.address();
+      if (addrA === null || typeof addrA === "string") {
+        throw new Error("Expected numeric port for test hub");
+      }
+      const hubA = `http://127.0.0.1:${String(addrA.port)}`;
+      const hubB = "http://127.0.0.1:65439";
+
+      writeNodeConfigAtomic(dir, {
+        schemaVersion: 1,
+        nodeId: "node-apply-unit",
+        defaultHubUrl: hubA,
+        hubs: {
+          [hubA]: {
+            ingestToken: "tok_a_initial",
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-apply-unit",
+      });
+      coord = new DaemonCoordinator({
+        storage,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      const app = createDaemonApp(coord);
+
+      // Pause/avoid immediate delivery before closing by stopping/waiting? Actually session sA is OPEN, so even if batch A is acked, sA remains open!
+      const createdA = storage.acceptCreate({
+        sessionId: "ses_open_a",
+        requestHash: "req_open_a",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        archiveMode: "hub",
+        archiveHubUrl: hubA,
+      });
+      assert.equal(createdA.kind, "accepted");
+
+      // Switch default Hub A -> B on disk and hot-apply via HTTP IPC route.
+      const savedSwitch = writeNodeConfigAtomic(dir, {
+        schemaVersion: 1,
+        nodeId: "node-apply-unit",
+        defaultHubUrl: hubB,
+        hubs: {
+          [hubA]: {
+            ingestToken: "tok_a_initial",
+            updatedAt: new Date().toISOString(),
+          },
+          [hubB]: {
+            ingestToken: "tok_b_new",
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+
+      const resSwitch = await app.request("/v1/config/apply", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pruneUnreferencedHubs: true }),
+      });
+      assert.equal(resSwitch.status, 200);
+      const applyBody = configApplyResponseSchema.parse(await resSwitch.json());
+      assert.equal(applyBody.archiveMode, "hub");
+      assert.equal(applyBody.archiveHubUrl, hubB);
+      assert.equal(applyBody.configDigest, savedSwitch.digest);
+      assert.deepStrictEqual(applyBody.prunedHubUrls, []);
+      assert.ok(applyBody.configuredHubUrls.includes(hubA));
+      assert.ok(applyBody.configuredHubUrls.includes(hubB));
+
+      const snapshot = coord.getEffectiveArchiveSnapshot();
+      assert.equal(snapshot.archiveMode, "hub");
+      assert.equal(snapshot.archiveHubUrl, hubB);
+      assert.equal(snapshot.effectiveSource, "persisted");
+      assert.deepStrictEqual(coord.resolveHubAuth(hubA), {
+        token: "tok_a_initial",
+        source: "persisted",
+      });
+
+      // Corrupt config.json on disk -> 409 NODE_CONFIG_CORRUPT, preserving healthy Hub B in memory & corrupt file on disk.
+      writeFileSync(savedSwitch.configPath, "{ broken json", "utf8");
+      const resCorrupt = await app.request("/v1/config/apply", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(resCorrupt.status, 409);
+      const errRaw: unknown = await resCorrupt.json();
+      assert.equal(
+        typeof errRaw === "object" &&
+          errRaw !== null &&
+          "code" in errRaw &&
+          errRaw.code === "NODE_CONFIG_CORRUPT",
+        true,
+      );
+      assert.deepStrictEqual(coord.getArchiveConfig(), {
+        ok: true,
+        archiveMode: "hub",
+        archiveHubUrl: hubB,
+      });
+
+      // Restore valid disk config, close ses_open_a, wait for outbox drain to hubA -> hubA credential is pruned automatically.
+      writeNodeConfigAtomic(dir, {
+        schemaVersion: 1,
+        nodeId: "node-apply-unit",
+        defaultHubUrl: hubB,
+        hubs: {
+          [hubA]: {
+            ingestToken: "tok_a_initial",
+            updatedAt: new Date().toISOString(),
+          },
+          [hubB]: {
+            ingestToken: "tok_b_new",
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+      const resRestore = await app.request("/v1/config/apply", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(resRestore.status, 200);
+
+      const closeOut = await coord.closeSession("ses_open_a", {
+        reason: "done",
+      });
+      assert.equal(closeOut.ok, true);
+
+      const deadline = Date.now() + 5000;
+      let pruned = false;
+      while (Date.now() < deadline) {
+        const disk = readNodeConfig(dir, { expectedNodeId: "node-apply-unit" });
+        if (disk.kind === "ok" && disk.config.hubs[hubA] === undefined) {
+          pruned = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(
+        pruned,
+        true,
+        "Expected retired hub A to be pruned after session close + outbox drain",
+      );
+    } finally {
+      if (coord !== undefined) {
+        await coord.shutdown();
+      }
+      await new Promise<void>((resolve) => {
+        if (srvA !== undefined) {
+          srvA.close(() => resolve());
+        } else {
+          resolve();
+        }
+      });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("clears ephemeral env default on clearEphemeralDefault while retaining ephemeral token for existing backlog", async () => {
+    const baseTmp = "/tmp/star-node-client-tmp/t12";
+    mkdirSync(baseTmp, { recursive: true });
+    const dir = realpathSync(mkdtempSync(path.join(baseTmp, "coord-ephem-")));
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://hub-ephemeral.test:4310";
+    let coord: DaemonCoordinator | undefined;
+    try {
+      writeNodeConfigAtomic(dir, {
+        schemaVersion: 1,
+        nodeId: "node-ephem-clear",
+        defaultHubUrl: null,
+        hubs: {},
+        updatedAt: new Date().toISOString(),
+      });
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-ephem-clear",
+      });
+      coord = new DaemonCoordinator({
+        storage,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_TOKEN: "tok_ephem_a",
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+      assert.deepStrictEqual(coord.getArchiveConfig(), {
+        ok: true,
+        archiveMode: "hub",
+        archiveHubUrl: hubA,
+      });
+
+      const app = createDaemonApp(coord);
+      const res = await app.request("/v1/config/apply", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          clearEphemeralDefault: true,
+          pruneUnreferencedHubs: true,
+        }),
+      });
+      assert.equal(res.status, 200);
+      const parsed = configApplyResponseSchema.parse(await res.json());
+      assert.equal(parsed.archiveMode, "local_only");
+      assert.equal(parsed.effectiveSource, "none");
+      assert.deepStrictEqual(coord.getArchiveConfig(), {
+        ok: true,
+        archiveMode: "local_only",
+      });
+      assert.deepStrictEqual(coord.resolveHubAuth(hubA), {
+        token: "tok_ephem_a",
+        source: "ephemeral",
+      });
+    } finally {
+      if (coord !== undefined) {
+        await coord.shutdown();
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });

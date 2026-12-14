@@ -22,13 +22,16 @@ import {
   isStarClientError,
   StarClientError,
   type MilestoneStreamFrame,
+  type NodeSetupResult,
   type StarClientErrorCategory,
 } from "../client/index.ts";
 import { ensureDaemonClient, type DaemonClient } from "../rpc/ensure-daemon.ts";
+import { parseIngestTokenFromStdin } from "../shared/node-config.ts";
 
 export type StarCliDependencies = {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly stdin?: string | AsyncIterable<string | Uint8Array>;
   readonly signal?: AbortSignal;
   readonly settleSignal?: AbortSignal;
   readonly waitTimeoutMs?: number;
@@ -994,4 +997,137 @@ export async function executeDaemonStartCommand(
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     ),
   );
+}
+
+const MAX_STDIN_TOKEN_BYTES = 16 * 1024;
+
+export async function readTokenFromStdin(
+  stdin: string | AsyncIterable<string | Uint8Array> | undefined,
+): Promise<
+  | { readonly ok: true; readonly token: string }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_INGEST_TOKEN";
+      readonly message: string;
+    }
+> {
+  if (stdin === undefined) {
+    return {
+      ok: false,
+      code: "INVALID_INGEST_TOKEN",
+      message: "No stdin stream available to read ingest token.",
+    };
+  }
+  if (typeof stdin === "string") {
+    if (Buffer.byteLength(stdin, "utf8") > MAX_STDIN_TOKEN_BYTES) {
+      return {
+        ok: false,
+        code: "INVALID_INGEST_TOKEN",
+        message: "Ingest token read from stdin exceeds maximum length.",
+      };
+    }
+    return parseIngestTokenFromStdin(stdin);
+  }
+  if (
+    "isTTY" in stdin &&
+    (stdin as { readonly isTTY?: unknown }).isTTY === true
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_INGEST_TOKEN",
+      message:
+        "Ingest token must be piped via stdin when --token-stdin is specified; interactive prompting is not supported.",
+    };
+  }
+
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let raw = "";
+  for await (const chunk of stdin) {
+    if (typeof chunk === "string") {
+      totalBytes += Buffer.byteLength(chunk, "utf8");
+      if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+        return {
+          ok: false,
+          code: "INVALID_INGEST_TOKEN",
+          message: "Ingest token read from stdin exceeds maximum length.",
+        };
+      }
+      raw += chunk;
+    } else {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+        return {
+          ok: false,
+          code: "INVALID_INGEST_TOKEN",
+          message: "Ingest token read from stdin exceeds maximum length.",
+        };
+      }
+      raw += decoder.decode(chunk, { stream: true });
+    }
+  }
+  raw += decoder.decode();
+  return parseIngestTokenFromStdin(raw);
+}
+
+export type SetupCommandResult =
+  | { readonly kind: "ok"; readonly result: NodeSetupResult }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+      readonly details?: Readonly<Record<string, unknown>>;
+    };
+
+export async function executeSetupCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly nodeName?: string | undefined;
+    readonly hubUrl?: string | undefined;
+    readonly tokenStdin: boolean;
+    readonly noHub: boolean;
+    readonly authOnly: boolean;
+    readonly apply: boolean;
+  },
+): Promise<SetupCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    let ingestToken: string | undefined;
+    if (input.tokenStdin) {
+      const tokenRes = await readTokenFromStdin(deps.stdin);
+      if (!tokenRes.ok) {
+        return {
+          kind: "failure",
+          category: "invalid_argument",
+          code: tokenRes.code,
+          message: tokenRes.message,
+        };
+      }
+      ingestToken = tokenRes.token;
+    }
+    const result = await client.configureNode(
+      {
+        ...(input.nodeName !== undefined ? { nodeName: input.nodeName } : {}),
+        ...(input.hubUrl !== undefined ? { hubUrl: input.hubUrl } : {}),
+        ...(ingestToken !== undefined ? { ingestToken } : {}),
+        noHub: input.noHub,
+        authOnly: input.authOnly,
+        applyOnly: input.apply,
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "ok", result };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    throw error;
+  }
 }

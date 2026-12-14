@@ -40,12 +40,14 @@ import {
   executeListCommand,
   executeQuotaCommand,
   executeSendCommand,
+  executeSetupCommand,
   executeStatusCommand,
   executeWaitCommand,
   fetchModelsCatalog,
   streamSessionMilestones,
   type DaemonCommandResult,
   type InvokeCommandResult,
+  type SetupCommandResult,
   type StarCliDependencies,
 } from "./cli/handlers.ts";
 import { normalizeCliArgv } from "./cli/normalize-argv.ts";
@@ -81,13 +83,16 @@ import {
   quotaOutputSchema,
   sendInputSchema,
   sessionStatusOutputSchema,
+  setupFailurePayloadSchema,
+  setupInputSchema,
+  setupOutputSchema,
   statusInputSchema,
   turnStatusOutputSchema,
   waitInputSchema,
   waitOutputSchema,
 } from "./cli/schemas.ts";
 import { toSafeTextLines, toSingleSafeLine } from "./cli/text-helpers.ts";
-import { isStarClientError } from "./client/index.ts";
+import { isStarClientError, type NodeSetupResult } from "./client/index.ts";
 import { DaemonRpcError } from "./rpc/ensure-daemon.ts";
 
 function formatObservedTargetLabel(observed: ObservedTarget): string {
@@ -395,6 +400,110 @@ function mapDaemonCommandFailure<
     return outcome.failure.unresponsive(payload);
   }
   return outcome.failure.rejected(payload);
+}
+
+function buildSetupFailurePayload(failure: {
+  readonly code: string;
+  readonly message: string;
+  readonly details?: Readonly<Record<string, unknown>> | undefined;
+}) {
+  const base = buildDaemonFailurePayload(failure);
+  const details = failure.details ?? {};
+  return {
+    ...base,
+    ...(typeof details.saved === "boolean" ? { saved: details.saved } : {}),
+    ...(typeof details.appliedToDaemon === "boolean"
+      ? { appliedToDaemon: details.appliedToDaemon }
+      : {}),
+    ...(typeof details.configPath === "string"
+      ? { configPath: details.configPath }
+      : {}),
+    ...(typeof details.configDigest === "string"
+      ? { configDigest: details.configDigest }
+      : {}),
+    ...(typeof details.currentNodeId === "string"
+      ? { currentNodeId: details.currentNodeId }
+      : {}),
+    ...(typeof details.requestedNodeId === "string"
+      ? { requestedNodeId: details.requestedNodeId }
+      : {}),
+  };
+}
+
+function mapSetupCommandFailure<
+  TManaged,
+  TNodeConflict,
+  TConfigConflict,
+  TUnresponsive,
+  TRejected,
+>(
+  failure: Extract<SetupCommandResult, { readonly kind: "failure" }>,
+  outcome: {
+    readonly failure: {
+      readonly managedForbidden: (p: {
+        readonly code: string;
+        readonly message: string;
+      }) => TManaged;
+      readonly nodeConflict: (
+        p: ReturnType<typeof buildSetupFailurePayload>,
+      ) => TNodeConflict;
+      readonly configConflict: (
+        p: ReturnType<typeof buildSetupFailurePayload>,
+      ) => TConfigConflict;
+      readonly unresponsive: (
+        p: ReturnType<typeof buildSetupFailurePayload>,
+      ) => TUnresponsive;
+      readonly rejected: (
+        p: ReturnType<typeof buildSetupFailurePayload>,
+      ) => TRejected;
+    };
+  },
+): TManaged | TNodeConflict | TConfigConflict | TUnresponsive | TRejected {
+  if (failure.category === "managed_forbidden") {
+    return outcome.failure.managedForbidden({
+      code: failure.code,
+      message: failure.message,
+    });
+  }
+  const payload = buildSetupFailurePayload(failure);
+  if (failure.category === "node_conflict") {
+    return outcome.failure.nodeConflict(payload);
+  }
+  if (failure.category === "config_conflict") {
+    return outcome.failure.configConflict(payload);
+  }
+  if (failure.category === "transport_failed") {
+    return outcome.failure.unresponsive(payload);
+  }
+  return outcome.failure.rejected(payload);
+}
+
+function formatSetupResultText(result: NodeSetupResult) {
+  const archiveSummary =
+    result.archiveMode === "hub"
+      ? `hub (${result.archiveHubUrl ?? "configured"})`
+      : "local_only";
+  const lines: [string, ...string[]] = [
+    `Node setup ${result.action} (archive=${archiveSummary}, source=${result.effectiveSource}).`,
+    `Config: ${result.configPath} (saved=${String(result.saved)}, applied=${String(result.appliedToDaemon)})`,
+  ];
+  if (result.nodeId !== undefined) {
+    lines.push(`Node ID: ${result.nodeId}`);
+  } else if (result.preConfiguredNodeId !== undefined) {
+    lines.push(`Pre-configured Node ID: ${result.preConfiguredNodeId}`);
+  }
+  lines.push(
+    result.daemonRunning
+      ? `Daemon: running (pid=${String(result.pid ?? "")})`
+      : "Daemon: not running (not started)",
+  );
+  lines.push(
+    `Configured Hubs (${String(result.configuredHubUrls.length)}): ${result.configuredHubUrls.join(", ") || "none"}`,
+  );
+  if ((result.prunedHubUrls?.length ?? 0) > 0) {
+    lines.push(`Pruned Retired Hubs: ${result.prunedHubUrls!.join(", ")}`);
+  }
+  return text.lines(lines);
 }
 
 function formatDaemonStatusText(payload: DaemonStatusResult) {
@@ -712,6 +821,7 @@ export type CliRuntime = {
   readonly argv: readonly string[];
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly stdin?: string | AsyncIterable<string | Uint8Array>;
   readonly signal?: AbortSignal;
   readonly settleSignal?: AbortSignal;
   readonly waitTimeoutMs?: number;
@@ -741,7 +851,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
         choices: "{usage} (choices: {choices})",
         default: "{usage} (default: {value})",
         choicesAndDefault: "{usage} (choices: {choices}, default: {value})",
+        countAtLeast: "Specify at least {min} of {fields}.",
         countAtMost: "Specify at most {max} of {fields}.",
+        effects: "{left}; {right}",
+        whenOnMatch: "When {facts}, {onMatch}.",
+        require: "require {fields}",
+        forbid: "forbid {fields}",
         list: "{left}, {right}",
         facts: "{left} and {right}",
         present: "{field}",
@@ -2976,6 +3091,183 @@ function createStarCliContract(identity: CliCommandIdentity) {
           };
         },
       }),
+
+      ...define.command("setup")({
+        kind: "command",
+        parent: "star",
+        name: "setup",
+        description:
+          "Save, validate, or hot-apply non-interactive node settings.",
+        fields: {
+          nodeName: {
+            kind: "valueOption",
+            longOption: "--node-name",
+            placeholder: "name",
+            description:
+              "Pre-configure node identity before initialization (refused if already initialized with a different identifier).",
+          },
+          hubUrl: {
+            kind: "valueOption",
+            longOption: "--hub-url",
+            placeholder: "url",
+            description:
+              "Target archive hub URL (must be paired with --token-stdin).",
+          },
+          tokenStdin: {
+            kind: "flag",
+            longOption: "--token-stdin",
+            description:
+              "Read the ingest token non-interactively from piped stdin without echoing secrets.",
+          },
+          noHub: {
+            kind: "flag",
+            longOption: "--no-hub",
+            description:
+              "Clear the default archive hub so new sessions remain local while existing sessions retain credentials.",
+          },
+          authOnly: {
+            kind: "flag",
+            longOption: "--auth-only",
+            description:
+              "Update credentials for --hub-url without changing the default archive hub.",
+          },
+          apply: {
+            kind: "flag",
+            longOption: "--apply",
+            description:
+              "Validate the on-disk config.json and hot-reload it into a running daemon without starting one.",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "count",
+            fields: [
+              "nodeName",
+              "hubUrl",
+              "tokenStdin",
+              "noHub",
+              "authOnly",
+              "apply",
+            ],
+            min: 1,
+          },
+          {
+            kind: "when",
+            all: [{ kind: "present", field: "hubUrl" }],
+            onMatch: { require: ["tokenStdin"] },
+          },
+          {
+            kind: "when",
+            all: [{ kind: "present", field: "tokenStdin" }],
+            onMatch: { require: ["hubUrl"] },
+          },
+          {
+            kind: "when",
+            all: [{ kind: "present", field: "authOnly" }],
+            onMatch: { require: ["hubUrl", "tokenStdin"] },
+          },
+          {
+            kind: "when",
+            all: [{ kind: "present", field: "noHub" }],
+            onMatch: { forbid: ["hubUrl", "tokenStdin", "authOnly"] },
+          },
+          {
+            kind: "when",
+            all: [{ kind: "present", field: "apply" }],
+            onMatch: {
+              forbid: ["nodeName", "hubUrl", "tokenStdin", "noHub", "authOnly"],
+            },
+          },
+        ],
+        input: setupInputSchema,
+        outputs: (mode) => {
+          const failureDefinitions = {
+            managedForbidden: {
+              description: "Managed subagent callers are blocked",
+              exitCode: 1,
+              schema: cliFailurePayloadSchema,
+            },
+            nodeConflict: {
+              description: "Node identity is already initialized or conflicts",
+              exitCode: 1,
+              schema: setupFailurePayloadSchema,
+            },
+            configConflict: {
+              description:
+                "Node configuration file is corrupt or missing on disk",
+              exitCode: 1,
+              schema: setupFailurePayloadSchema,
+            },
+            unresponsive: {
+              description:
+                "Configuration was saved or checked but live reload communication failed",
+              exitCode: 1,
+              schema: setupFailurePayloadSchema,
+            },
+            rejected: {
+              description: "Invalid node name, hub URL, or ingest token",
+              exitCode: 1,
+              schema: setupFailurePayloadSchema,
+            },
+          } as const;
+
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                configured: {
+                  description:
+                    "Node configuration was validated and saved atomically",
+                  exitCode: 0,
+                  schema: setupOutputSchema,
+                },
+                applied: {
+                  description:
+                    "On-disk configuration was validated and applied to running daemon if active",
+                  exitCode: 0,
+                  schema: setupOutputSchema,
+                },
+              },
+            },
+            failures: failureDefinitions,
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeSetupCommand(dependencies, input);
+              if (res.kind === "failure") {
+                return mapSetupCommandFailure(res, outcome);
+              }
+              return res.result.action === "applied"
+                ? outcome.data.applied(res.result)
+                : outcome.data.configured(res.result);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              json: execution.structured({
+                description: "Alias of structured JSON output",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  configured: formatSetupResultText,
+                  applied: formatSetupResultText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  nodeConflict: formatFailureTextLine,
+                  configConflict: formatFailureTextLine,
+                  unresponsive: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
     },
   });
 }
@@ -3011,6 +3303,7 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
     const dependencies: StarCliDependencies = {
       cwd: runtime.cwd,
       env: runtime.env,
+      ...(runtime.stdin !== undefined ? { stdin: runtime.stdin } : {}),
       ...(runtime.signal !== undefined ? { signal: runtime.signal } : {}),
       ...(runtime.settleSignal !== undefined
         ? { settleSignal: runtime.settleSignal }

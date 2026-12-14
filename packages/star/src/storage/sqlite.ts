@@ -5582,6 +5582,39 @@ export class StarStorage {
   }
 
   /**
+   * Returns whether `targetHubUrl` still has any open Hub-archived session,
+   * queued outbox item, or deferred write requiring its credentials.
+   */
+  isHubReferencedByOpenSessionOrOutbox(targetHubUrl: string): boolean {
+    const canonical = canonicalizeRequiredHubUrl(targetHubUrl);
+    if (this.#getDeferredHubUrls().has(canonical)) {
+      return true;
+    }
+    const openSession = this.#db
+      .prepare(
+        `SELECT 1 AS present
+         FROM sessions
+         WHERE archive_mode = 'hub'
+           AND archive_hub_url = ?
+           AND lifecycle = 'open'
+         LIMIT 1`,
+      )
+      .get(canonical);
+    if (openSession !== undefined) {
+      return true;
+    }
+    const pendingOutbox = this.#db
+      .prepare(
+        `SELECT 1 AS present
+         FROM outbox
+         WHERE target_hub_url = ?
+         LIMIT 1`,
+      )
+      .get(canonical);
+    return pendingOutbox !== undefined;
+  }
+
+  /**
    * Lists per-hub outbox backlog, acknowledgement timestamps, heartbeat contact time,
    * auth state, latest sync/conflict errors, and open-session/deferred-write flags
    * strictly isolated by `target_hub_url`.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,9 +19,11 @@ import {
   ensureNodeIdentityAnchor,
   ensurePersistedNodeId,
   generateDefaultNodeId,
+  parseIngestTokenFromStdin,
   readNodeConfig,
   readNodeIdentityAnchor,
   validateNodeNameEnv,
+  writeNodeConfigAtomic,
 } from "../../src/shared/node-config.ts";
 import {
   canonicalizePath,
@@ -1554,6 +1557,76 @@ void describe("IPC endpoint and SQLite storage", () => {
       );
 
       storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("validates stdin ingest tokens without echoing secrets and tightens state dir/config permissions on save", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-token-cfg-"));
+    try {
+      assert.deepStrictEqual(parseIngestTokenFromStdin("tok_secret_1\n"), {
+        ok: true,
+        token: "tok_secret_1",
+      });
+      assert.deepStrictEqual(parseIngestTokenFromStdin("tok_secret_2\r\n"), {
+        ok: true,
+        token: "tok_secret_2",
+      });
+      assert.deepStrictEqual(parseIngestTokenFromStdin("tok_secret_3"), {
+        ok: true,
+        token: "tok_secret_3",
+      });
+
+      const invalidCases = [
+        { input: "", secret: "" },
+        { input: "\n", secret: "" },
+        { input: "\r\n", secret: "" },
+        { input: "   \n", secret: "" },
+        { input: "secret_multi\n\n", secret: "secret_multi" },
+        { input: "secret_a\nsecret_b\n", secret: "secret_a" },
+        { input: "secret_with space", secret: "secret_with" },
+        { input: "secret_with\ttab", secret: "secret_with" },
+        { input: "secret_with\x00nul", secret: "secret_with" },
+        { input: "secret_with\rcr", secret: "secret_with" },
+      ];
+      for (const tc of invalidCases) {
+        const res = parseIngestTokenFromStdin(tc.input);
+        assert.equal(
+          res.ok,
+          false,
+          `Expected failure for stdin token case: ${JSON.stringify(tc.input)}`,
+        );
+        if (!res.ok) {
+          assert.equal(res.code, "INVALID_INGEST_TOKEN");
+          if (tc.secret.length > 0) {
+            assert.equal(
+              res.message.includes(tc.secret),
+              false,
+              `Token error message leaked secret fragment: ${res.message}`,
+            );
+          }
+        }
+      }
+
+      // Broad existing stateDir permissions (0o755) must be tightened to 0o700,
+      // and config.json written atomically with 0o600 permissions.
+      const stateDir = path.join(dir, "state");
+      mkdirSync(stateDir, { mode: 0o755 });
+      chmodSync(stateDir, 0o755);
+      const saved = writeNodeConfigAtomic(stateDir, {
+        schemaVersion: 1,
+        defaultHubUrl: "http://127.0.0.1:4310",
+        hubs: {
+          "http://127.0.0.1:4310": {
+            ingestToken: "tok_secret_1",
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      });
+      assert.equal(statSync(stateDir).mode & 0o077, 0);
+      assert.equal(statSync(saved.configPath).mode & 0o777, 0o600);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

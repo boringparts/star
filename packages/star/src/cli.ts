@@ -32,6 +32,7 @@ try {
     argv: process.argv,
     cwd: process.cwd(),
     env: process.env,
+    stdin: process.stdin,
     signal: controller.signal,
     settleSignal: settleController.signal,
     write: nodeCliOutput({ stdout: process.stdout, stderr: process.stderr }),

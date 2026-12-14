@@ -29,8 +29,80 @@ export const nodeIdentityAnchorSchema = z.strictObject({
 });
 export type NodeIdentityAnchor = z.output<typeof nodeIdentityAnchorSchema>;
 
+const TOKEN_INVALID_CHAR_RE = /[\s\p{Cc}]/u;
+
+export function isValidIngestToken(token: string): boolean {
+  return token.length > 0 && !TOKEN_INVALID_CHAR_RE.test(token);
+}
+
+export type IngestTokenValidationResult =
+  | { readonly ok: true; readonly token: string }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_INGEST_TOKEN";
+      readonly message: string;
+    };
+
+/**
+ * Validates an ingest token without echoing raw token content or fragments.
+ */
+export function validateIngestToken(
+  token: string,
+): IngestTokenValidationResult {
+  if (token.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_INGEST_TOKEN",
+      message: "Ingest token must not be empty.",
+    };
+  }
+  if (TOKEN_INVALID_CHAR_RE.test(token)) {
+    return {
+      ok: false,
+      code: "INVALID_INGEST_TOKEN",
+      message:
+        "Ingest token must be a single non-empty token without whitespace, newlines, or control characters.",
+    };
+  }
+  return { ok: true, token };
+}
+
+/**
+ * Extracts and validates an ingest token from stdin input, stripping at most one
+ * trailing newline (`\n` or `\r\n`) while rejecting empty, multiline, or whitespace-bearing inputs.
+ */
+export function parseIngestTokenFromStdin(
+  raw: string,
+): IngestTokenValidationResult {
+  const normalized = raw.replace(/\r?\n$/u, "");
+  if (normalized.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_INGEST_TOKEN",
+      message: "Ingest token read from stdin must not be empty.",
+    };
+  }
+  return validateIngestToken(normalized);
+}
+
+export interface EffectiveArchiveSnapshot {
+  readonly nodeId: string;
+  readonly daemonInstanceId: string;
+  readonly configState: "ok" | "corrupt";
+  readonly configError?: string;
+  readonly configPath: string;
+  readonly configDigest?: string;
+  readonly archiveMode: "local_only" | "hub";
+  readonly archiveHubUrl?: string;
+  readonly effectiveSource: "persisted" | "ephemeral_env" | "none";
+  readonly configuredHubUrls: readonly string[];
+}
+
 export const persistedHubCredentialSchema = z.strictObject({
-  ingestToken: z.string().min(1),
+  ingestToken: z.string().min(1).refine(isValidIngestToken, {
+    message:
+      "Ingest token must not contain whitespace, newlines, or control characters.",
+  }),
   updatedAt: z.string().min(1),
 });
 export type PersistedHubCredential = z.output<
@@ -99,6 +171,29 @@ export type NodeNameEnvValidation =
       readonly message: string;
     };
 
+export type NodeIdValidationResult =
+  | { readonly ok: true; readonly nodeId: string }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_NODE_NAME";
+      readonly message: string;
+    };
+
+/**
+ * Validates an explicit node identifier string against `nodeIdSchema`.
+ */
+export function validateNodeIdFormat(raw: string): NodeIdValidationResult {
+  const parsed = nodeIdSchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      code: "INVALID_NODE_NAME",
+      message: `Invalid node name '${raw}': ${parsed.error.issues[0]?.message ?? "invalid node identifier."}`,
+    };
+  }
+  return { ok: true, nodeId: parsed.data };
+}
+
 /**
  * Validates optional `STAR_NODE_NAME` from caller/daemon environment.
  * Unset or empty `""` means unspecified; any non-empty value must satisfy `nodeIdSchema`.
@@ -110,15 +205,15 @@ export function validateNodeNameEnv(
   if (raw === undefined || raw === "") {
     return { ok: true, nodeName: undefined };
   }
-  const parsed = nodeIdSchema.safeParse(raw);
-  if (!parsed.success) {
+  const validated = validateNodeIdFormat(raw);
+  if (!validated.ok) {
     return {
       ok: false,
       code: "INVALID_NODE_NAME",
-      message: `Invalid STAR_NODE_NAME '${raw}': ${parsed.error.issues[0]?.message ?? "invalid node identifier."}`,
+      message: validated.message.replace("node name", "STAR_NODE_NAME"),
     };
   }
-  return { ok: true, nodeName: parsed.data };
+  return { ok: true, nodeName: validated.nodeId };
 }
 
 /**
@@ -289,6 +384,9 @@ function readStrictJsonFile<TSchema extends z.ZodType>(options: {
 function writeJsonFile0600Atomic(filePath: string, value: unknown): void {
   const dir = path.dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    chmodSync(dir, 0o700);
+  }
   const base = path.basename(filePath);
   const tempPath = path.join(
     dir,
@@ -479,7 +577,7 @@ export function ensurePersistedNodeId(
 export function summarizeDaemonConfig(options: {
   readonly stateDirRealpath: string;
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly loadedDigest?: string;
+  readonly loadedDigest?: string | null;
   readonly expectedNodeId?: string;
 }): DaemonConfigSummary {
   const disk = readNodeConfig(
@@ -511,7 +609,9 @@ export function summarizeDaemonConfig(options: {
     options.loadedDigest !== undefined &&
     (disk.kind === "ok"
       ? disk.digest !== options.loadedDigest
-      : disk.kind === "corrupt");
+      : disk.kind === "corrupt"
+        ? true
+        : options.loadedDigest !== null);
 
   return {
     configPath: disk.configPath,

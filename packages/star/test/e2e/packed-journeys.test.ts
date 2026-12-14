@@ -265,12 +265,16 @@ void test(
   type CloseSessionResponse,
   type CreateSessionResult,
   type DaemonStatusResult,
+  type EffectiveArchiveSource,
   type GcResponse,
   type InterruptResponse,
   type InvokeResult,
   type ListSessionsResponse,
   type MilestoneControlEvent,
   type MilestoneStreamFrame,
+  type NodeSetupAction,
+  type NodeSetupInput,
+  type NodeSetupResult,
   type SendTurnResult,
   type SessionStatusResponse,
   type StarClient,
@@ -293,6 +297,17 @@ async function exerciseTypes(): Promise<void> {
     signal: controller.signal,
   });
   void startedDaemon.nodeId;
+  const setupInput: NodeSetupInput = {
+    hubUrl: "http://127.0.0.1:4310",
+    ingestToken: "tok_typecheck",
+  };
+  const setupResult: NodeSetupResult = await client.configureNode(setupInput, {
+    signal: controller.signal,
+  });
+  const setupAction: NodeSetupAction = setupResult.action;
+  const setupSource: EffectiveArchiveSource = setupResult.effectiveSource;
+  void setupAction;
+  void setupSource;
   const created: CreateSessionResult = await client.createSession(
     {
       harness: "mcode",
@@ -686,6 +701,48 @@ await assert.rejects(
 const diagRes = JSON.parse(
   execFileSync(packedBin, ["doctor", "--json"], { cwd: repoDir, encoding: "utf8" }),
 );
+
+// D. Packed star setup & sdk.configureNode runtime parity (cold stdin save + hot no-hub switch + apply).
+const coldSetupDir = path.join(path.dirname(process.env.UNTOUCHED_STATE_DIR), "packed-cold-setup");
+const coldSetupSocket = path.join(path.dirname(process.env.UNTOUCHED_SOCKET_PATH), "pcs.sock");
+const coldSetupRes = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["setup", "--node-name", "packed-cold-node", "--hub-url", "http://127.0.0.1:4391", "--token-stdin", "--json"],
+    {
+      cwd: repoDir,
+      encoding: "utf8",
+      input: "tok_packed_cold\\n",
+      env: {
+        ...process.env,
+        STAR_STATE_DIR: coldSetupDir,
+        STAR_SOCKET_PATH: coldSetupSocket,
+      },
+    },
+  ),
+);
+assert.equal(coldSetupRes.kind, "data");
+assert.equal(coldSetupRes.data.saved, true);
+assert.equal(coldSetupRes.data.daemonRunning, false);
+assert.equal(coldSetupRes.data.preConfiguredNodeId, "packed-cold-node");
+assert.equal(coldSetupRes.data.archiveHubUrl, "http://127.0.0.1:4391");
+assert.equal(fs.existsSync(path.join(coldSetupDir, "star.sqlite")), false);
+
+const hotSdkHub = await sdk.configureNode({
+  hubUrl: "http://127.0.0.1:4392",
+  ingestToken: "tok_packed_hot",
+});
+assert.equal(hotSdkHub.saved, true);
+assert.equal(hotSdkHub.appliedToDaemon, true);
+assert.equal(hotSdkHub.daemonRunning, true);
+assert.equal(hotSdkHub.archiveHubUrl, "http://127.0.0.1:4392");
+
+const hotCliNoHub = JSON.parse(
+  execFileSync(packedBin, ["setup", "--no-hub", "--json"], { cwd: repoDir, encoding: "utf8" }),
+);
+assert.equal(hotCliNoHub.data.appliedToDaemon, true);
+assert.equal(hotCliNoHub.data.archiveMode, "local_only");
+
 process.stdout.write(JSON.stringify({ daemonPid: diagRes.data.diagnostics.pid }) + "\\n");
 `,
           "utf8",

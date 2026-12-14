@@ -7,6 +7,7 @@ import {
 } from "./catalog.ts";
 import {
   daemonDiagnosticsSchema,
+  effectiveArchiveSourceSchema,
   hubOutboxAuthStateSchema,
 } from "./diagnostics.ts";
 import {
@@ -705,3 +706,47 @@ export const hubExportRecordSchema = z.looseObject({
   usageLedger: z.array(usageLedgerEntrySchema).optional(),
 });
 export type HubExportRecord = z.output<typeof hubExportRecordSchema>;
+
+export const configApplyRequestSchema = z.strictObject({
+  preserveHubUrls: z.array(z.string().min(1)).optional(),
+  pruneUnreferencedHubs: z.boolean().optional(),
+  clearEphemeralDefault: z.boolean().optional(),
+});
+export type ConfigApplyRequest = z.output<typeof configApplyRequestSchema>;
+
+export const configApplyResponseSchema = z.strictObject({
+  applied: z.literal(true),
+  nodeId: nodeIdSchema,
+  daemonInstanceId: z.string().min(1),
+  pid: z.number().int().positive(),
+  configPath: z.string().min(1),
+  configDigest: z.string().min(1),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  effectiveSource: effectiveArchiveSourceSchema,
+  configuredHubUrls: z.array(z.string().min(1)),
+  prunedHubUrls: z.array(z.string().min(1)),
+});
+export type ConfigApplyResponse = z.output<typeof configApplyResponseSchema>;
+
+export const nodeSetupActionSchema = z.enum(["configured", "applied"]);
+export type NodeSetupAction = z.output<typeof nodeSetupActionSchema>;
+
+export const nodeSetupResultSchema = z.strictObject({
+  action: nodeSetupActionSchema,
+  saved: z.boolean(),
+  appliedToDaemon: z.boolean(),
+  daemonRunning: z.boolean(),
+  nodeId: nodeIdSchema.optional(),
+  preConfiguredNodeId: nodeIdSchema.optional(),
+  daemonInstanceId: z.string().min(1).optional(),
+  pid: z.number().int().positive().optional(),
+  configPath: z.string().min(1),
+  configDigest: z.string().min(1),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  effectiveSource: effectiveArchiveSourceSchema,
+  configuredHubUrls: z.array(z.string().min(1)),
+  prunedHubUrls: z.array(z.string().min(1)).optional(),
+});
+export type NodeSetupResult = z.output<typeof nodeSetupResultSchema>;

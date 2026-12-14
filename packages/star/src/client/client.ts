@@ -35,6 +35,7 @@ import {
   probeDaemonStatus,
 } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
+import { executeConfigureNode } from "./configure-node.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
   CloseSessionInput,
@@ -54,6 +55,8 @@ import type {
   ListSessionsInput,
   ListSessionsResponse,
   MilestoneStreamFrame,
+  NodeSetupInput,
+  NodeSetupResult,
   RequestCallOptions,
   SendTurnInput,
   SendTurnResult,
@@ -312,7 +315,16 @@ async function readHttpError(
         ...(details !== undefined ? { details } : {}),
       });
     }
-    if (response.status === 422 && code === "INVALID_HUB_URL") {
+    if (
+      (response.status === 422 || response.status === 409) &&
+      (code === "INVALID_HUB_URL" ||
+        code === "NODE_CONFIG_CORRUPT" ||
+        code === "NODE_CONFIG_MISSING" ||
+        code === "UNAPPLIED_NODE_CONFIG" ||
+        code === "ARCHIVE_DESTINATION_CONFLICT" ||
+        code === "INCOMPLETE_HUB_ENV_PAIR" ||
+        code === "HUB_READ_TOKEN_CANNOT_ARCHIVE")
+    ) {
       return new StarClientError({
         category: "config_conflict",
         code,
@@ -324,7 +336,9 @@ async function readHttpError(
     }
     if (
       response.status === 409 &&
-      code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE"
+      (code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
+        code === "NODE_ALREADY_INITIALIZED" ||
+        code === "NODE_IDENTITY_CONFLICT")
     ) {
       return new StarClientError({
         category: "node_conflict",
@@ -981,6 +995,21 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       } catch (error) {
         throw mapDaemonConnectError(error, callOptions?.signal);
       }
+    },
+
+    async configureNode(
+      input: NodeSetupInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<NodeSetupResult> {
+      const effectiveEnv = resolveEffectiveEnv();
+      assertNotManagedCaller(effectiveEnv);
+      assertNotAborted(callOptions?.signal);
+      return await executeConfigureNode({
+        input,
+        env: effectiveEnv,
+        callOptions,
+        mapRpcError: mapDaemonConnectError,
+      });
     },
 
     async interrupt(

@@ -18,6 +18,7 @@ import {
   milestoneEventSchema,
   modelSchema,
   nodeIdSchema,
+  nodeSetupResultSchema,
   observedTargetSchema,
   quotaResponseSchema,
   requestIdSchema,
@@ -295,4 +296,24 @@ export const daemonFailurePayloadSchema = cliFailurePayloadSchema.extend({
   ipcEndpoint: z.string().min(1).optional(),
   ownerIpcEndpoint: z.string().min(1).optional(),
   recommendedAction: z.string().min(1).optional(),
+});
+
+export const setupInputSchema = z.object({
+  nodeName: z.string().min(1).optional(),
+  hubUrl: z.string().min(1).optional(),
+  tokenStdin: z.boolean().default(false),
+  noHub: z.boolean().default(false),
+  authOnly: z.boolean().default(false),
+  apply: z.boolean().default(false),
+});
+
+export const setupOutputSchema = nodeSetupResultSchema;
+
+export const setupFailurePayloadSchema = daemonFailurePayloadSchema.extend({
+  saved: z.boolean().optional(),
+  appliedToDaemon: z.boolean().optional(),
+  configPath: z.string().min(1).optional(),
+  configDigest: z.string().min(1).optional(),
+  currentNodeId: nodeIdSchema.optional(),
+  requestedNodeId: nodeIdSchema.optional(),
 });

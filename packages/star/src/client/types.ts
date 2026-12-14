@@ -9,6 +9,7 @@ import type {
   DaemonRuntimeSummary,
   DaemonStatusResult,
   DaemonStopBlocker,
+  EffectiveArchiveSource,
   EffortSelection,
   ExecutionTarget,
   GcResponse,
@@ -18,6 +19,8 @@ import type {
   MilestoneControlType,
   MilestoneEvent,
   MilestoneKind,
+  NodeSetupAction,
+  NodeSetupResult,
   ObservedTarget,
   RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
@@ -47,6 +50,7 @@ export type {
   DaemonRuntimeSummary,
   DaemonStatusResult,
   DaemonStopBlocker,
+  EffectiveArchiveSource,
   EffortSelection,
   ExecutionTarget,
   GcResponse,
@@ -56,6 +60,8 @@ export type {
   MilestoneControlType,
   MilestoneEvent,
   MilestoneKind,
+  NodeSetupAction,
+  NodeSetupResult,
   ObservedTarget,
   RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
@@ -247,6 +253,22 @@ export type GcInput = {
   readonly idleMs?: number | undefined;
 };
 
+/** Input for non-interactively configuring node settings or applying manual disk edits. */
+export type NodeSetupInput = {
+  /** Pre-sets `nodeId` before node initialization (refused if already initialized with a different `nodeId`). */
+  readonly nodeName?: string | undefined;
+  /** Archive Hub URL (must pair with `ingestToken`; incompatible with `noHub` or `applyOnly`). */
+  readonly hubUrl?: string | undefined;
+  /** Ingest bearer token for `hubUrl` (must pair with `hubUrl`; never persisted from process env). */
+  readonly ingestToken?: string | undefined;
+  /** Clears `defaultHubUrl` (`local_only` default) while retaining credentials needed for existing open sessions or pending outbox delivery. */
+  readonly noHub?: boolean | undefined;
+  /** Adds or updates credentials for `hubUrl` in `hubs` without changing `defaultHubUrl`. */
+  readonly authOnly?: boolean | undefined;
+  /** Validates existing `${stateDir}/config.json` on disk and hot-applies it if the daemon is running. */
+  readonly applyOnly?: boolean | undefined;
+};
+
 /**
  * Typed Node.js client for interacting with the local `star` node daemon
  * over IPC without spawning a shell or bypassing daemon rules.
@@ -277,6 +299,12 @@ export interface StarClient {
 
   /** Starts the local node daemon (or returns the active compatible daemon identity). */
   startDaemon(options?: RequestCallOptions): Promise<DaemonStatusResult>;
+
+  /** Non-interactively validates, persists, and live-applies node configuration without starting the daemon. */
+  configureNode(
+    input: NodeSetupInput,
+    options?: RequestCallOptions,
+  ): Promise<NodeSetupResult>;
 
   interrupt(
     input: InterruptInput,

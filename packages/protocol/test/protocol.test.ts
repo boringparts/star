@@ -13,6 +13,8 @@ import {
   canonicalizeValue,
   canDispatchTurn,
   closeRequestSchema,
+  configApplyRequestSchema,
+  configApplyResponseSchema,
   createSessionRequestSchema,
   createSessionResponseSchema,
   daemonDiagnosticsSchema,
@@ -51,6 +53,7 @@ import {
   milestonesQuerySchema,
   nodeIdParamSchema,
   nodeIdSchema,
+  nodeSetupResultSchema,
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   rawCatalogSchema,
@@ -1466,5 +1469,44 @@ void describe("@star/protocol domain contracts", () => {
       },
     });
     assert.equal(stoppedStatus.running, false);
+
+    const applyReq = configApplyRequestSchema.parse({
+      preserveHubUrls: ["http://127.0.0.1:4310"],
+      pruneUnreferencedHubs: true,
+      clearEphemeralDefault: false,
+    });
+    assert.equal(applyReq.pruneUnreferencedHubs, true);
+    assert.equal(
+      configApplyRequestSchema.safeParse({ extraField: 1 }).success,
+      false,
+    );
+
+    const applyRes = configApplyResponseSchema.parse({
+      applied: true,
+      nodeId: "devbox-9f3a1c",
+      daemonInstanceId: "dmn_0123456789abcdef",
+      pid: 4242,
+      configPath: "/tmp/state/config.json",
+      configDigest: "0123456789abcdef",
+      archiveMode: "hub",
+      archiveHubUrl: "http://127.0.0.1:4310",
+      effectiveSource: "persisted",
+      configuredHubUrls: ["http://127.0.0.1:4310"],
+      prunedHubUrls: [],
+    });
+    assert.equal(applyRes.applied, true);
+
+    const setupRes = nodeSetupResultSchema.parse({
+      action: "configured",
+      saved: true,
+      appliedToDaemon: false,
+      daemonRunning: false,
+      configPath: "/tmp/state/config.json",
+      configDigest: "0123456789abcdef",
+      archiveMode: "local_only",
+      effectiveSource: "none",
+      configuredHubUrls: [],
+    });
+    assert.equal(setupRes.saved, true);
   });
 });

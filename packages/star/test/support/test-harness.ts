@@ -307,6 +307,7 @@ export async function runSourceCliCommand(options: {
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly stdin?: string | AsyncIterable<string | Uint8Array>;
   readonly signal?: AbortSignal;
   readonly settleSignal?: AbortSignal;
   readonly waitTimeoutMs?: number;
@@ -332,6 +333,7 @@ export async function runSourceCliCommand(options: {
     argv: ["node", identity.commandName, ...options.args],
     cwd: options.cwd,
     env: options.env,
+    ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.settleSignal !== undefined
       ? { settleSignal: options.settleSignal }
@@ -355,6 +357,7 @@ export function spawnCliProcess(options: {
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly stdin?: string;
 }): Promise<{
   readonly exitCode: number;
   readonly stdout: string;
@@ -367,9 +370,16 @@ export function spawnCliProcess(options: {
       {
         cwd: options.cwd,
         env: { ...options.env },
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [
+          options.stdin !== undefined ? "pipe" : "ignore",
+          "pipe",
+          "pipe",
+        ],
       },
     );
+    if (options.stdin !== undefined && child.stdin !== null) {
+      child.stdin.end(options.stdin, "utf8");
+    }
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");
