@@ -18,7 +18,11 @@ import {
   sessionIdSchema,
   turnIdSchema,
 } from "./identifiers.ts";
-import { milestoneEventSchema } from "./milestone.ts";
+import {
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
+  milestoneEventSchema,
+} from "./milestone.ts";
 import {
   agentSessionLifecycleSchema,
   agentSessionSchema,
@@ -197,15 +201,30 @@ export const interruptResponseSchema = z.object({
 export type InterruptResponse = z.output<typeof interruptResponseSchema>;
 
 export const milestonesQuerySchema = z.object({
+  turnId: turnIdSchema.optional(),
   tail: z
     .string()
     .regex(/^[1-9]\d*$/u, "tail must be a positive integer.")
     .transform(Number)
+    .refine(
+      (value) =>
+        Number.isSafeInteger(value) &&
+        value >= 1 &&
+        value <= MAX_MILESTONES_TAIL,
+      `tail must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+    )
     .optional(),
   afterSeq: z
     .string()
     .regex(/^\d+$/u, "afterSeq must be a non-negative integer.")
     .transform(Number)
+    .refine(
+      (value) =>
+        Number.isSafeInteger(value) &&
+        value >= 0 &&
+        value <= MAX_MILESTONE_AFTER_SEQ,
+      "afterSeq must be a non-negative safe integer.",
+    )
     .optional(),
   follow: z.enum(["true", "false"]).optional(),
 });

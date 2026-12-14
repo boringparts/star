@@ -8,6 +8,7 @@ import {
   entryIdParamSchema,
   gcRequestSchema,
   invokeRequestSchema,
+  isTerminalTurnStatus,
   milestonesQuerySchema,
   modelsQuerySchema,
   quotaQuerySchema,
@@ -18,9 +19,11 @@ import {
   sessionTranscriptQuerySchema,
   turnIdParamSchema,
   waitRequestSchema,
+  type MilestoneControlEvent,
   type MilestoneEvent,
+  type MilestonesQuery,
 } from "@star/protocol";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 
 import type { DaemonCoordinator } from "./coordinator.ts";
@@ -44,6 +47,233 @@ function createAttachmentByteStream(
   });
 }
 
+function buildMilestonesQueryOptions(
+  turnId: string | undefined,
+  query: MilestonesQuery,
+) {
+  return {
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(query.afterSeq !== undefined ? { afterSeq: query.afterSeq } : {}),
+    ...(query.tail !== undefined ? { tail: query.tail } : {}),
+  };
+}
+
+function streamMilestonesSse(
+  c: Context,
+  coordinator: DaemonCoordinator,
+  options: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly query: MilestonesQuery;
+  },
+): Response {
+  const { sessionId, turnId, query } = options;
+  const initialQuery = buildMilestonesQueryOptions(turnId, query);
+
+  return streamSSE(c, async (stream) => {
+    let closed = false;
+    let pendingWakeup = false;
+    let wakeResolve: (() => void) | undefined;
+    let resolveStreamDone!: () => void;
+    const streamDone = new Promise<void>((resolve) => {
+      resolveStreamDone = resolve;
+    });
+
+    const isDisconnected = (): boolean =>
+      closed || stream.aborted || stream.closed || c.req.raw.signal.aborted;
+
+    const wake = () => {
+      pendingWakeup = true;
+      if (wakeResolve !== undefined) {
+        const fn = wakeResolve;
+        wakeResolve = undefined;
+        fn();
+      }
+    };
+
+    const onAbort = () => {
+      closed = true;
+      wake();
+    };
+    let unregister: (() => void) | undefined;
+
+    let cursorSeq = query.afterSeq ?? 0;
+
+    const writeBatch = async (
+      items: readonly MilestoneEvent[],
+    ): Promise<boolean> => {
+      for (const item of items) {
+        if (isDisconnected()) {
+          return false;
+        }
+        if (item.sequence <= cursorSeq) {
+          continue;
+        }
+        await stream.writeSSE({
+          id: String(item.sequence),
+          event: "milestone",
+          data: JSON.stringify(item),
+        });
+        cursorSeq = item.sequence;
+      }
+      return !isDisconnected();
+    };
+
+    const drainRemaining = async (): Promise<boolean> => {
+      const batch =
+        coordinator.getMilestones(sessionId, {
+          ...(turnId !== undefined ? { turnId } : {}),
+          afterSeq: cursorSeq,
+        }) ?? [];
+      return await writeBatch(batch);
+    };
+
+    const emitControl = async (
+      type: MilestoneControlEvent["type"],
+      reason: string,
+    ): Promise<void> => {
+      if (isDisconnected()) {
+        return;
+      }
+      const payload: MilestoneControlEvent = {
+        type,
+        sessionId,
+        ...(turnId !== undefined ? { turnId } : {}),
+        lastSeq: cursorSeq,
+        reason,
+      };
+      await stream.writeSSE({
+        event: "control",
+        data: JSON.stringify(payload),
+      });
+    };
+
+    try {
+      // Register the stream wakeup BEFORE reading initial milestones so writes
+      // committed concurrently with the initial query are never missed.
+      unregister = coordinator.registerMilestoneStream(
+        sessionId,
+        wake,
+        streamDone,
+      );
+      stream.onAbort(onAbort);
+      c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
+
+      const initial = coordinator.getMilestones(sessionId, initialQuery) ?? [];
+      if (!(await writeBatch(initial))) {
+        return;
+      }
+
+      const isTargetNaturallyEnded = (): boolean => {
+        const sessionHeader = coordinator.getSessionHeader(sessionId);
+        if (sessionHeader === undefined || sessionHeader.lifecycle !== "open") {
+          return true;
+        }
+        if (turnId === undefined) {
+          return false;
+        }
+        const turnHeader = coordinator.getTurnHeader(turnId);
+        return (
+          turnHeader === undefined || isTerminalTurnStatus(turnHeader.status)
+        );
+      };
+
+      const flushAndCheckEnded = async (): Promise<boolean> => {
+        if (!(await drainRemaining())) {
+          return true;
+        }
+        if (isTargetNaturallyEnded()) {
+          await drainRemaining();
+          return true;
+        }
+        return false;
+      };
+
+      while (!isDisconnected()) {
+        pendingWakeup = false;
+        // Check natural terminal completion before `isShuttingDown` so an
+        // already-ended turn or closed session never emits a redundant
+        // `daemon_stopping` frame at the end of its milestone stream.
+        if (await flushAndCheckEnded()) {
+          return;
+        }
+
+        if (coordinator.isShuttingDown) {
+          if (await flushAndCheckEnded()) {
+            return;
+          }
+          await emitControl(
+            "daemon_stopping",
+            `Daemon is shutting down; resume with afterSeq=${String(cursorSeq)}.`,
+          );
+          return;
+        }
+
+        if (
+          turnId !== undefined &&
+          coordinator.getTurnHeader(turnId)?.status === "unknown"
+        ) {
+          if (await flushAndCheckEnded()) {
+            return;
+          }
+          await emitControl(
+            "turn_unknown",
+            `Turn '${turnId}' state is unknown; resume with afterSeq=${String(cursorSeq)} if resolved later.`,
+          );
+          return;
+        }
+
+        if (pendingWakeup || isDisconnected() || coordinator.isShuttingDown) {
+          continue;
+        }
+
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            if (wakeResolve === finish) {
+              wakeResolve = undefined;
+            }
+            resolve();
+          };
+          const timer = setTimeout(finish, 15_000);
+          timer.unref();
+          wakeResolve = finish;
+          if (pendingWakeup || isDisconnected() || coordinator.isShuttingDown) {
+            finish();
+          }
+        });
+      }
+    } catch {
+      // Handle stream errors inside the callback and return cleanly rather than
+      // delegating to Hono's `onError`, which writes an extra un-sanitized raw
+      // `e.message` error frame after `onError` runs.
+      if (!isDisconnected()) {
+        try {
+          await stream.writeSSE({
+            event: "error",
+            data: JSON.stringify({
+              code: "MILESTONE_STREAM_ERROR",
+              message: "Daemon failed while reading or streaming milestones.",
+            }),
+          });
+        } catch {
+          // Ignore write failures if the transport disconnected concurrently.
+        }
+      }
+    } finally {
+      closed = true;
+      c.req.raw.signal.removeEventListener("abort", onAbort);
+      unregister?.();
+      resolveStreamDone();
+    }
+  });
+}
+
 /**
  * Constructs the chained Hono application for the local node `daemon` IPC API.
  * All routes validate payloads and return explicit literal HTTP status codes so
@@ -51,16 +281,26 @@ function createAttachmentByteStream(
  */
 export function createDaemonApp(coordinator: DaemonCoordinator) {
   return new Hono()
-    .get("/healthz", (c) =>
-      c.json(
+    .get("/healthz", (c) => {
+      if (coordinator.isShuttingDown) {
+        return c.json(
+          {
+            status: "shutting_down" as const,
+            pid: process.pid,
+            nodeId: coordinator.nodeId,
+          },
+          503,
+        );
+      }
+      return c.json(
         {
           status: "ok" as const,
           pid: process.pid,
           nodeId: coordinator.nodeId,
         },
         200,
-      ),
-    )
+      );
+    })
     .get("/diagnostics", async (c) => {
       const diagnostics = await coordinator.getDiagnostics();
       return c.json(diagnostics, 200);
@@ -343,8 +583,8 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
       (c) => {
         const { sessionId } = c.req.valid("param");
         const query = c.req.valid("query");
-        const session = coordinator.getSession(sessionId);
-        if (session === undefined) {
+        const sessionHeader = coordinator.getSessionHeader(sessionId);
+        if (sessionHeader === undefined) {
           return c.json(
             {
               code: "SESSION_NOT_FOUND",
@@ -353,97 +593,83 @@ export function createDaemonApp(coordinator: DaemonCoordinator) {
             404,
           );
         }
-
-        const milestoneQuery =
-          query.afterSeq !== undefined
-            ? { afterSeq: query.afterSeq }
-            : { tail: query.tail ?? 50 };
-
+        if (query.turnId !== undefined) {
+          const turnHeader = coordinator.getTurnHeader(query.turnId);
+          if (turnHeader === undefined) {
+            return c.json(
+              {
+                code: "TURN_NOT_FOUND",
+                message: `Turn '${query.turnId}' not found.`,
+              },
+              404,
+            );
+          }
+          if (turnHeader.sessionId !== sessionId) {
+            return c.json(
+              {
+                code: "TURN_SESSION_MISMATCH",
+                message: `Turn '${query.turnId}' belongs to session '${turnHeader.sessionId}', not '${sessionId}'.`,
+                existingSessionId: turnHeader.sessionId,
+                existingTurnId: query.turnId,
+              },
+              409,
+            );
+          }
+        }
         if (query.follow !== "true") {
           const items =
-            coordinator.getMilestones(sessionId, milestoneQuery) ?? [];
+            coordinator.getMilestones(
+              sessionId,
+              buildMilestonesQueryOptions(query.turnId, query),
+            ) ?? [];
           return c.json({ sessionId, items }, 200);
         }
-
-        return streamSSE(c, async (stream) => {
-          const queue: MilestoneEvent[] = [];
-          let notifyQueue: (() => void) | undefined;
-          let closed = false;
-
-          const unsubscribe = coordinator.subscribeMilestones(
-            sessionId,
-            (event) => {
-              queue.push(event);
-              notifyQueue?.();
+        return streamMilestonesSse(c, coordinator, {
+          sessionId,
+          ...(query.turnId !== undefined ? { turnId: query.turnId } : {}),
+          query,
+        });
+      },
+    )
+    .get(
+      "/v1/turns/:turnId/milestones",
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", milestonesQuerySchema),
+      (c) => {
+        const { turnId } = c.req.valid("param");
+        const query = c.req.valid("query");
+        if (query.turnId !== undefined && query.turnId !== turnId) {
+          return c.json(
+            {
+              code: "TURN_SESSION_MISMATCH",
+              message: `Path turn '${turnId}' does not match query turnId '${query.turnId}'.`,
+              existingTurnId: turnId,
             },
+            409,
           );
-
-          stream.onAbort(() => {
-            closed = true;
-            unsubscribe();
-            notifyQueue?.();
-          });
-
-          try {
-            const initial =
-              coordinator.getMilestones(sessionId, milestoneQuery) ?? [];
-
-            let lastSeq = query.afterSeq ?? 0;
-            for (const item of initial) {
-              if (closed) break;
-              if (item.sequence <= lastSeq) continue;
-              await stream.writeSSE({
-                id: String(item.sequence),
-                event: "milestone",
-                data: JSON.stringify(item),
-              });
-              lastSeq = item.sequence;
-              if (item.kind === "session.closed") {
-                return;
-              }
-            }
-
-            if (session.lifecycle !== "open") {
-              return;
-            }
-
-            const isClosed = () => closed;
-            while (!isClosed()) {
-              while (queue.length > 0 && !isClosed()) {
-                const next = queue.shift()!;
-                if (next.sequence <= lastSeq) continue;
-                await stream.writeSSE({
-                  id: String(next.sequence),
-                  event: "milestone",
-                  data: JSON.stringify(next),
-                });
-                lastSeq = next.sequence;
-                if (next.kind === "session.closed") {
-                  return;
-                }
-              }
-
-              const currentSession = coordinator.getSession(sessionId);
-              if (
-                currentSession === undefined ||
-                currentSession.lifecycle !== "open"
-              ) {
-                break;
-              }
-
-              await new Promise<void>((resolve) => {
-                const timer = setTimeout(resolve, 15_000);
-                notifyQueue = () => {
-                  clearTimeout(timer);
-                  notifyQueue = undefined;
-                  resolve();
-                };
-              });
-            }
-          } finally {
-            closed = true;
-            unsubscribe();
-          }
+        }
+        const turnHeader = coordinator.getTurnHeader(turnId);
+        if (turnHeader === undefined) {
+          return c.json(
+            {
+              code: "TURN_NOT_FOUND",
+              message: `Turn '${turnId}' not found.`,
+            },
+            404,
+          );
+        }
+        if (query.follow !== "true") {
+          const items =
+            coordinator.getMilestones(
+              turnHeader.sessionId,
+              buildMilestonesQueryOptions(turnId, query),
+            ) ?? [];
+          return c.json({ sessionId: turnHeader.sessionId, items }, 200);
+        }
+        return streamMilestonesSse(c, coordinator, {
+          sessionId: turnHeader.sessionId,
+          turnId,
+          query,
         });
       },
     )

@@ -1179,4 +1179,130 @@ void describe("IPC endpoint and SQLite storage", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("queries lightweight headers and filters milestones by turnId before applying tail and afterSeq in sequence order", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-storage-milestones-"));
+    try {
+      const storage = new StarStorage({
+        dbPath: path.join(dir, "star.sqlite"),
+        stateDir: dir,
+        nodeId: "node-milestones",
+        minFreeDiskBytes: 0,
+      });
+
+      const created = storage.acceptInvoke({
+        requestHash: "hash-mil",
+        requestedTarget: { harness: "fake", model: "prov-a/model-1" },
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          repoRoot: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        prompt: "turn-1",
+        archiveMode: "local_only",
+      });
+      assert.equal(created.kind, "accepted");
+      if (created.kind !== "accepted") return;
+
+      const sid = created.session.sessionId;
+      const t1 = created.turn.turnId;
+      storage.appendMilestone({
+        sessionId: sid,
+        turnId: t1,
+        kind: "message.completed",
+        summary: "Turn 1 message",
+      });
+      storage.settleTurn({
+        turnId: t1,
+        status: "completed",
+        resultText: "done 1",
+        observedTarget: { nativeSessionId: "nat-1" },
+        nativeContextRecoverable: true,
+      });
+
+      const t2Res = storage.acceptSend({
+        sessionId: sid,
+        requestHash: "hash-mil-2",
+        prompt: "turn-2",
+      });
+      assert.equal(t2Res.kind, "accepted");
+      if (t2Res.kind !== "accepted") return;
+      const t2 = t2Res.turn.turnId;
+      storage.appendMilestone({
+        sessionId: sid,
+        turnId: t2,
+        kind: "message.completed",
+        summary: "Turn 2 message",
+      });
+      storage.settleTurn({
+        turnId: t2,
+        status: "completed",
+        resultText: "done 2",
+        nativeContextRecoverable: true,
+      });
+      storage.closeSession(sid);
+
+      assert.deepStrictEqual(storage.getSessionHeader(sid), {
+        sessionId: sid,
+        lifecycle: "closed",
+      });
+      assert.deepStrictEqual(storage.getTurnHeader(t1), {
+        turnId: t1,
+        sessionId: sid,
+        status: "completed",
+      });
+      assert.equal(storage.getSessionHeader("ses_missing"), undefined);
+      assert.equal(storage.getTurnHeader("trn_missing"), undefined);
+
+      // Filter by turnId first, then apply tail=2 (must not include T2 or session.closed).
+      const t1Tail2 = storage.getMilestones(sid, { turnId: t1, tail: 2 });
+      assert.equal(t1Tail2.length, 2);
+      assert.equal(
+        t1Tail2.every((m) => m.turnId === t1),
+        true,
+      );
+      assert.deepStrictEqual(
+        t1Tail2.map((m) => m.kind),
+        ["message.completed", "turn.status_changed"],
+      );
+      assert.ok(t1Tail2[0]!.sequence < t1Tail2[1]!.sequence);
+
+      // afterSeq + turnId resumes cleanly across gaps left by T1 and session milestones.
+      const t2AfterT1 = storage.getMilestones(sid, {
+        turnId: t2,
+        afterSeq: t1Tail2[1]!.sequence,
+      });
+      assert.deepStrictEqual(
+        t2AfterT1.map((m) => m.kind),
+        ["turn.accepted", "message.completed", "turn.status_changed"],
+      );
+      assert.ok(
+        t2AfterT1[0]!.sequence > t1Tail2[1]!.sequence &&
+          t2AfterT1.every((m) => m.turnId === t2),
+      );
+
+      // Out-of-range tail / afterSeq must throw RangeError instead of silently passing invalid values.
+      assert.throws(() => storage.getMilestones(sid, { tail: 0 }), RangeError);
+      assert.throws(
+        () => storage.getMilestones(sid, { tail: 1_000_001 }),
+        RangeError,
+      );
+      assert.throws(
+        () => storage.getMilestones(sid, { afterSeq: -1 }),
+        RangeError,
+      );
+      assert.throws(
+        () => storage.getMilestones(sid, { afterSeq: 1e21 }),
+        RangeError,
+      );
+
+      storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
