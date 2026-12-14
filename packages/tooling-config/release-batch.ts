@@ -117,6 +117,7 @@ export type ReleaseBatchManifest = {
 
 export type VerifiedReleaseBatchNpmPackage = ReleaseBatchNpmPackage & {
   readonly tarballPath: string;
+  readonly presentOnDisk: boolean;
 };
 
 export type VerifiedReleaseBatch = {
@@ -125,6 +126,7 @@ export type VerifiedReleaseBatch = {
   readonly composePath: string;
   readonly manifest: ReleaseBatchManifest;
   readonly npmPackages: readonly VerifiedReleaseBatchNpmPackage[];
+  readonly missingNpmPackages: readonly NpmCandidatePackageName[];
   readonly hubPlatforms: readonly VerifiedHubPlatformCandidate[];
 };
 
@@ -147,6 +149,13 @@ export type VerifyDownloadedReleaseBatchOptions = {
   readonly expectedProductVersion?: string | undefined;
   readonly expectedPlatformMode?: HubVerifyPlatformMode | undefined;
   readonly allowZeroVersion?: boolean | undefined;
+  /**
+   * When true, missing (`ENOENT`) npm `.tgz` files are recorded in
+   * `missingNpmPackages` and marked `presentOnDisk: false` instead of throwing
+   * `BATCH_ARTIFACT_MISSING`, while any `.tgz` present on disk is still
+   * byte-verified against `sha512Integrity`, `sha256`, and `byteLength`.
+   */
+  readonly allowMissingNpmTarballs?: boolean | undefined;
   readonly inspectOciArchiveContents?: VerifyOciArchiveContentsFn | undefined;
 };
 
@@ -214,6 +223,10 @@ function isMissingFileError(error: unknown): boolean {
     error.code === "ENOTDIR" ||
     error.code === "EISDIR"
   );
+}
+
+function isEnoentError(error: unknown): boolean {
+  return isRecord(error) && error.code === "ENOENT";
 }
 
 function invalidManifest(
@@ -1547,7 +1560,9 @@ export async function verifyDownloadedReleaseBatch(
     );
   }
 
+  const allowMissingNpmTarballs = options.allowMissingNpmTarballs === true;
   const verifiedNpmPackages: VerifiedReleaseBatchNpmPackage[] = [];
+  const missingNpmPackages: NpmCandidatePackageName[] = [];
   for (const pkg of manifest.npmPackages) {
     const tarballPath = resolveSafeBatchRelativePath(
       resolvedBatchDir,
@@ -1558,6 +1573,16 @@ export async function verifyDownloadedReleaseBatch(
     try {
       bytes = await readFile(tarballPath);
     } catch (error) {
+      // Only ENOENT may be deferred to remote reconciliation; other errors (EISDIR/ENOTDIR/EACCES) remain fatal here.
+      if (allowMissingNpmTarballs && isEnoentError(error)) {
+        verifiedNpmPackages.push({
+          ...pkg,
+          tarballPath,
+          presentOnDisk: false,
+        });
+        missingNpmPackages.push(pkg.name);
+        continue;
+      }
       if (isMissingFileError(error)) {
         throw new ReleaseBatchError(
           "BATCH_ARTIFACT_MISSING",
@@ -1579,7 +1604,7 @@ export async function verifyDownloadedReleaseBatch(
         `Tarball integrity mismatch for '${pkg.name}' at '${tarballPath}': expected ${pkg.sha512Integrity} (${pkg.sha256}, ${String(pkg.byteLength)} bytes), observed ${actualSha512} (${actualSha256}, ${String(bytes.byteLength)} bytes).`,
       );
     }
-    verifiedNpmPackages.push({ ...pkg, tarballPath });
+    verifiedNpmPackages.push({ ...pkg, tarballPath, presentOnDisk: true });
   }
 
   const inspectOci =
@@ -1639,6 +1664,7 @@ export async function verifyDownloadedReleaseBatch(
     composePath,
     manifest,
     npmPackages: verifiedNpmPackages,
+    missingNpmPackages,
     hubPlatforms: verifiedHubPlatforms,
   };
 }
