@@ -7,12 +7,16 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
 import { createStarClient, isStarClientError } from "@star/star";
 import { createStarClient as createStarClientFromSubpath } from "@star/star/client";
+
+import { resolveStarPaths } from "../../src/shared/paths.ts";
 
 import {
   packageRoot,
@@ -83,6 +87,12 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         const t1Gate = path.join(envCtx.rootDir, "t1.gate");
         const t2Gate = path.join(envCtx.rootDir, "t2.gate");
+        const pinA1MultiGate = path.join(envCtx.rootDir, "pin-a1-multi.gate");
+        const pinA2MultiGate = path.join(envCtx.rootDir, "pin-a2-multi.gate");
+        const pinB1MultiGate = path.join(envCtx.rootDir, "pin-b1-multi.gate");
+        const pinA1SingleGate = path.join(envCtx.rootDir, "pin-a1-single.gate");
+        const pinA2SingleGate = path.join(envCtx.rootDir, "pin-a2-single.gate");
+        const pinB1SingleGate = path.join(envCtx.rootDir, "pin-b1-single.gate");
         const anySlowGate = path.join(envCtx.rootDir, "any-slow.gate");
         mkdirSync(path.dirname(t1Gate), { recursive: true });
 
@@ -108,6 +118,36 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
               matchPrompt: "pin-turn-2",
               waitForFileBeforeTurnComplete: t2Gate,
               resultText: "PIN_T2_DONE",
+            },
+            {
+              matchPrompt: "pin-a1-multi",
+              waitForFileBeforeTurnComplete: pinA1MultiGate,
+              resultText: "PIN_A1_MULTI_DONE",
+            },
+            {
+              matchPrompt: "pin-a2-multi",
+              waitForFileBeforeTurnComplete: pinA2MultiGate,
+              resultText: "PIN_A2_MULTI_DONE",
+            },
+            {
+              matchPrompt: "pin-b1-multi",
+              waitForFileBeforeTurnComplete: pinB1MultiGate,
+              resultText: "PIN_B1_MULTI_DONE",
+            },
+            {
+              matchPrompt: "pin-a1-single",
+              waitForFileBeforeTurnComplete: pinA1SingleGate,
+              resultText: "PIN_A1_SINGLE_DONE",
+            },
+            {
+              matchPrompt: "pin-a2-single",
+              waitForFileBeforeTurnComplete: pinA2SingleGate,
+              resultText: "PIN_A2_SINGLE_DONE",
+            },
+            {
+              matchPrompt: "pin-b1-single",
+              waitForFileBeforeTurnComplete: pinB1SingleGate,
+              resultText: "PIN_B1_SINGLE_DONE",
             },
             {
               matchPrompt: "any-slow",
@@ -303,6 +343,155 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
         assert.equal(waitedT2.turns[0]?.resultText, "PIN_T2_DONE");
         await sdk.closeSession({ sessionId: sid });
 
+        // 4b. Dual-session mode: "all" pinning across BOTH multi-slice (pollSliceMs: 40) AND single long slice:
+        //     releasing T_A1 + immediately dispatching running T_A2 while T_B1 is still running MUST settle on [T_A1, T_B1]
+        //     as soon as T_B1 finishes, NEVER drifting to running T_A2!
+        for (const variant of [
+          {
+            label: "multi-slice",
+            pollSliceMs: 40,
+            sliceDwellMs: 95,
+            a1Prompt: "pin-a1-multi",
+            a2Prompt: "pin-a2-multi",
+            b1Prompt: "pin-b1-multi",
+            a1Gate: pinA1MultiGate,
+            a2Gate: pinA2MultiGate,
+            b1Gate: pinB1MultiGate,
+            a1Text: "PIN_A1_MULTI_DONE",
+            a2Text: "PIN_A2_MULTI_DONE",
+            b1Text: "PIN_B1_MULTI_DONE",
+          },
+          {
+            label: "single-long-slice",
+            pollSliceMs: 15_000,
+            sliceDwellMs: 40,
+            a1Prompt: "pin-a1-single",
+            a2Prompt: "pin-a2-single",
+            b1Prompt: "pin-b1-single",
+            a1Gate: pinA1SingleGate,
+            a2Gate: pinA2SingleGate,
+            b1Gate: pinB1SingleGate,
+            a1Text: "PIN_A1_SINGLE_DONE",
+            a2Text: "PIN_A2_SINGLE_DONE",
+            b1Text: "PIN_B1_SINGLE_DONE",
+          },
+        ] as const) {
+          const sesA = await sdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+          });
+          const sesB = await sdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+          });
+          const sentA1 = await sdk.sendTurn({
+            sessionId: sesA.session.sessionId,
+            prompt: variant.a1Prompt,
+          });
+          const sentB1 = await sdk.sendTurn({
+            sessionId: sesB.session.sessionId,
+            prompt: variant.b1Prompt,
+          });
+          const tA1Id = sentA1.turn.turnId;
+          const tB1Id = sentB1.turn.turnId;
+
+          const dualWaitPromise = sdk.waitForTurns({
+            ids: [sesA.session.sessionId, sesB.session.sessionId],
+            mode: "all",
+            pollSliceMs: variant.pollSliceMs,
+            timeoutMs: 15_000,
+          });
+
+          await waitForCondition(async () => {
+            const res = await daemonClient.v1.turns.waiters.$get();
+            if (res.status !== 200) return undefined;
+            const payload = await res.json();
+            return payload.turnIds.includes(tA1Id) &&
+              payload.turnIds.includes(tB1Id)
+              ? true
+              : undefined;
+          });
+
+          // Cross first slice boundary while both T_A1 and T_B1 are running.
+          await new Promise((r) => setTimeout(r, variant.sliceDwellMs));
+          assert.equal(
+            (await sdk.getTurnStatus({ turnId: tB1Id })).turn.status,
+            "running",
+          );
+
+          // Complete T_A1 while T_B1 stays running, then immediately start running T_A2 on ses_A.
+          writeFileSync(variant.a1Gate, "go\n", "utf8");
+          await waitForCondition(async () => {
+            const st = await sdk.getTurnStatus({ turnId: tA1Id });
+            return st.turn.status === "completed" ? true : undefined;
+          });
+          const sentA2 = await sdk.sendTurn({
+            sessionId: sesA.session.sessionId,
+            prompt: variant.a2Prompt,
+          });
+          const tA2Id = sentA2.turn.turnId;
+          assert.notEqual(tA2Id, tA1Id);
+          assert.equal(
+            (await sdk.getTurnStatus({ turnId: tA2Id })).turn.status,
+            "running",
+          );
+          assert.equal(
+            (await sdk.getTurnStatus({ turnId: tB1Id })).turn.status,
+            "running",
+          );
+
+          // Cross next slice boundary while T_A2 and T_B1 are both running, then release T_B1.
+          await new Promise((r) => setTimeout(r, variant.sliceDwellMs));
+          await waitForCondition(async () => {
+            const res = await daemonClient.v1.turns.waiters.$get();
+            if (res.status !== 200) return undefined;
+            const payload = await res.json();
+            assert.equal(
+              payload.turnIds.includes(tA2Id),
+              false,
+              `${variant.label}: active waiter must never drift to T_A2`,
+            );
+            return payload.turnIds.includes(tB1Id) ? true : undefined;
+          });
+          assert.equal(
+            (await sdk.getTurnStatus({ turnId: tA2Id })).turn.status,
+            "running",
+          );
+          writeFileSync(variant.b1Gate, "go\n", "utf8");
+
+          const dualWaited = await dualWaitPromise;
+          assert.equal(
+            dualWaited.satisfied,
+            true,
+            `${variant.label}: waitForTurns must satisfy immediately when T_B1 finishes`,
+          );
+          assert.equal(dualWaited.blockedByUnknown, false);
+          assert.equal(dualWaited.timedOut, false);
+          assert.deepStrictEqual(
+            dualWaited.turns.map((turn) => turn.turnId),
+            [tA1Id, tB1Id],
+          );
+          assert.equal(dualWaited.turns[0]?.status, "completed");
+          assert.equal(dualWaited.turns[0]?.resultText, variant.a1Text);
+          assert.equal(dualWaited.turns[1]?.status, "completed");
+          assert.equal(dualWaited.turns[1]?.resultText, variant.b1Text);
+
+          // T_A2 must still be running, proving waitForTurns pinned [T_A1, T_B1] without drifting to T_A2!
+          assert.equal(
+            (await sdk.getTurnStatus({ turnId: tA2Id })).turn.status,
+            "running",
+          );
+          writeFileSync(variant.a2Gate, "go\n", "utf8");
+          const waitedA2 = await sdk.waitForTurns({ ids: [tA2Id] });
+          assert.equal(waitedA2.turns[0]?.status, "completed");
+          assert.equal(waitedA2.turns[0]?.resultText, variant.a2Text);
+
+          await sdk.closeSession({ sessionId: sesA.session.sessionId });
+          await sdk.closeSession({ sessionId: sesB.session.sessionId });
+        }
+
         // 6. Failed turn resolves satisfied: true with failed outcome preserved.
         const failedInv = await sdk.invoke({
           harness: "mcode",
@@ -449,6 +638,25 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
         assert.equal(waitOrphanLost.timedOut, false);
         assert.deepStrictEqual(waitOrphanLost.unknownTurnIds, []);
         assert.equal(waitOrphanLost.turns[0]?.status, "lost");
+
+        // CLI `star wait <orphanTurnId>` also exits 0 for `lost` (completing all 4 terminal status assertions).
+        const waitLostCli = await runSourceCliCommand({
+          args: ["wait", orphanInv.turn.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitLostCli.exitCode, 0, waitLostCli.stderr);
+        const waitLostCliData = (
+          JSON.parse(waitLostCli.stdout) as {
+            readonly data: {
+              readonly satisfied: boolean;
+              readonly turns: readonly { readonly status: string }[];
+            };
+          }
+        ).data;
+        assert.equal(waitLostCliData.satisfied, true);
+        assert.equal(waitLostCliData.turns[0]?.status, "lost");
+
         await sdkAfterCrash.closeSession({
           sessionId: orphanInv.session.sessionId,
         });
@@ -1326,6 +1534,441 @@ void describe("S1 fixed-target turn waiting, combined dispatch-wait, and exit vs
         );
         await sdk.closeSession({ sessionId: multiInv.session.sessionId });
       });
+    },
+  );
+
+  void it(
+    "aborts before dispatch POST during /healthz handshake and converges immediately on settleSignal when dispatch POST, interrupt, or settle status readbacks hang",
+    { timeout: 15_000 },
+    async (t) => {
+      const rootDir = mkdtempSync(path.join(tmpdir(), "star-mf2-stub-"));
+      const sockDir = mkdtempSync(path.join(tmpdir(), "smf2-"));
+      const stateDir = path.join(rootDir, "state");
+      const socketPath = path.join(sockDir, "d.sock");
+      mkdirSync(stateDir, { recursive: true });
+      const stateHash = resolveStarPaths(
+        { STAR_STATE_DIR: stateDir, STAR_SOCKET_PATH: socketPath },
+        rootDir,
+      ).stateDirRealpathHash;
+
+      const stubSession = {
+        sessionId: "ses_stub_mf2",
+        nodeId: "stub-node",
+        lifecycle: "open" as const,
+        summaryStatus: "running" as const,
+        executionTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default" as const,
+        workspace: {
+          mode: "inherit" as const,
+          requestedCwd: rootDir,
+          effectiveCwd: rootDir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        archiveMode: "local_only" as const,
+        nativeContextRecoverable: false,
+        turnCount: 1,
+        latestTurnId: "trn_stub_mf2",
+        latestTurnStatus: "running" as const,
+        createdAt: "2026-12-14T00:00:00.000Z",
+        updatedAt: "2026-12-14T00:00:00.000Z",
+      };
+      const stubTurn = {
+        turnId: "trn_stub_mf2",
+        sessionId: "ses_stub_mf2",
+        turnSeq: 1,
+        status: "running" as const,
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default" as const,
+        promptText: "stub",
+        hasTranscriptGap: false,
+        startedAt: "2026-12-14T00:00:00.000Z",
+      };
+
+      let seenRequests: string[] = [];
+      let pendingResponses: http.ServerResponse[] = [];
+      let healthzBehavior: "ok" | "hang" | "abort_then_ok" = "ok";
+      let dispatchBehavior: "accept_201" | "hang" = "accept_201";
+      let interruptBehavior: "stopping_200" | "hang" = "stopping_200";
+      let statusBehavior: "ok" | "hang" = "ok";
+      let onHealthzHit: (() => void) | undefined;
+      let onDispatchHit: (() => void) | undefined;
+      let onWaitHit: (() => void) | undefined;
+      let onInterruptHit: (() => void) | undefined;
+      let onHealthzAbortThenOk: (() => void) | undefined;
+
+      const healthzPayload = JSON.stringify({
+        status: "ok",
+        protocolVersion: LOCAL_IPC_PROTOCOL_VERSION,
+        pid: process.pid,
+        nodeId: "stub-node",
+        daemonInstanceId: "dmn_stub_mf2",
+        stateDirRealpathHash: stateHash,
+      });
+
+      const server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? "/", "http://star.local").pathname;
+        seenRequests.push(`${req.method ?? "GET"} ${pathname}`);
+        res.on("close", () => {
+          pendingResponses = pendingResponses.filter((r) => r !== res);
+        });
+
+        if (pathname === "/healthz") {
+          onHealthzHit?.();
+          if (healthzBehavior === "hang") {
+            pendingResponses.push(res);
+            return;
+          }
+          if (healthzBehavior === "abort_then_ok") {
+            onHealthzAbortThenOk?.();
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(healthzPayload);
+          return;
+        }
+
+        if (
+          pathname === "/v1/sessions/invoke" ||
+          pathname === `/v1/sessions/${stubSession.sessionId}/turns`
+        ) {
+          onDispatchHit?.();
+          if (dispatchBehavior === "hang") {
+            pendingResponses.push(res);
+            return;
+          }
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              session: stubSession,
+              turn: stubTurn,
+              idempotentReplay: false,
+              reused: false,
+            }),
+          );
+          return;
+        }
+
+        if (pathname === "/v1/turns/wait") {
+          onWaitHit?.();
+          pendingResponses.push(res);
+          return;
+        }
+
+        if (pathname === "/v1/interrupt") {
+          onInterruptHit?.();
+          if (interruptBehavior === "hang") {
+            pendingResponses.push(res);
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              turnId: stubTurn.turnId,
+              sessionId: stubSession.sessionId,
+              status: "stopping",
+            }),
+          );
+          return;
+        }
+
+        if (
+          pathname === `/v1/turns/${stubTurn.turnId}/status` ||
+          pathname === `/v1/sessions/${stubSession.sessionId}/status`
+        ) {
+          if (statusBehavior === "hang") {
+            pendingResponses.push(res);
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify(
+              pathname.includes("/turns/")
+                ? {
+                    kind: "turn",
+                    session: stubSession,
+                    workspaceScope: "session",
+                    turn: { ...stubTurn, status: "stopping" },
+                    toolCallsCount: 0,
+                    archiveSync: {
+                      scope: "session",
+                      archiveMode: "local_only",
+                      state: "local_only",
+                      pendingCount: 0,
+                      pendingBytes: 0,
+                    },
+                  }
+                : {
+                    kind: "session",
+                    session: stubSession,
+                    workspaceScope: "session",
+                    latestTurn: { ...stubTurn, status: "stopping" },
+                    toolCallsCount: 0,
+                    transcriptGapsCount: 0,
+                    archiveSync: {
+                      scope: "session",
+                      archiveMode: "local_only",
+                      state: "local_only",
+                      pendingCount: 0,
+                      pendingBytes: 0,
+                    },
+                  },
+            ),
+          );
+          return;
+        }
+
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "NOT_FOUND", message: "Not found" }));
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, () => resolve());
+      });
+
+      t.after(async () => {
+        for (const res of pendingResponses) {
+          res.destroy();
+        }
+        try {
+          await new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          });
+        } finally {
+          rmSync(rootDir, { recursive: true, force: true });
+          rmSync(sockDir, { recursive: true, force: true });
+        }
+      });
+
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        STAR_STATE_DIR: stateDir,
+        STAR_SOCKET_PATH: socketPath,
+      };
+      delete env.STAR_MANAGED;
+      const sdk = createStarClientFromSubpath({ env, cwd: rootDir });
+
+      // 1a. Signal aborting while /healthz is stalled MUST abort without sending POST /v1/sessions/invoke.
+      seenRequests = [];
+      healthzBehavior = "hang";
+      const healthzHangCtrl = new AbortController();
+      let healthzHitResolve!: () => void;
+      const healthzHitPromise = new Promise<void>((resolve) => {
+        healthzHitResolve = resolve;
+      });
+      onHealthzHit = () => {
+        healthzHitResolve();
+      };
+      const invokeHangHealthz = sdk.invokeAndWait(
+        {
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "abort-during-healthz",
+          interruptOnAbort: true,
+        },
+        { signal: healthzHangCtrl.signal },
+      );
+      await healthzHitPromise;
+      const hStart = Date.now();
+      healthzHangCtrl.abort("SIGINT");
+      await assert.rejects(
+        () => invokeHangHealthz,
+        (err: unknown) =>
+          isStarClientError(err) &&
+          err.category === "aborted" &&
+          err.code === "OPERATION_ABORTED",
+      );
+      assert.ok(Date.now() - hStart < 500);
+      assert.deepStrictEqual(seenRequests, ["GET /healthz"]);
+
+      // 1b. Signal aborting right as /healthz replies 200 MUST still abort before sending POST /v1/sessions/:id/turns.
+      seenRequests = [];
+      healthzBehavior = "abort_then_ok";
+      const postConnectCtrl = new AbortController();
+      onHealthzHit = undefined;
+      onHealthzAbortThenOk = () => {
+        postConnectCtrl.abort("SIGINT");
+      };
+      await assert.rejects(
+        () =>
+          sdk.sendTurnAndWait(
+            {
+              sessionId: stubSession.sessionId,
+              prompt: "abort-right-after-healthz",
+              interruptOnAbort: true,
+            },
+            { signal: postConnectCtrl.signal },
+          ),
+        (err: unknown) =>
+          isStarClientError(err) &&
+          err.category === "aborted" &&
+          err.code === "OPERATION_ABORTED",
+      );
+      assert.deepStrictEqual(seenRequests, ["GET /healthz"]);
+      onHealthzAbortThenOk = undefined;
+
+      // 2. When dispatch POST hangs in-flight, signal (SIGINT #1) continues waiting for acceptance,
+      //    and settleSignal (SIGINT #2) immediately aborts the hanging IPC POST.
+      for (const mode of ["invoke", "send"] as const) {
+        seenRequests = [];
+        healthzBehavior = "ok";
+        dispatchBehavior = "hang";
+        const sig1 = new AbortController();
+        const sig2 = new AbortController();
+        let dispatchHitResolve!: () => void;
+        const dispatchHit = new Promise<void>((resolve) => {
+          dispatchHitResolve = resolve;
+        });
+        onDispatchHit = () => {
+          dispatchHitResolve();
+        };
+        let settledEarly = false;
+        const callPromise = (
+          mode === "invoke"
+            ? sdk.invokeAndWait(
+                {
+                  harness: "mcode",
+                  model: "acme/shared-model",
+                  workspace: "inherit",
+                  prompt: "hanging-post",
+                  interruptOnAbort: true,
+                },
+                { signal: sig1.signal, settleSignal: sig2.signal },
+              )
+            : sdk.sendTurnAndWait(
+                {
+                  sessionId: stubSession.sessionId,
+                  prompt: "hanging-post",
+                  interruptOnAbort: true,
+                },
+                { signal: sig1.signal, settleSignal: sig2.signal },
+              )
+        ).finally(() => {
+          settledEarly = true;
+        });
+        await dispatchHit;
+        sig1.abort("SIGINT");
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(
+          settledEarly,
+          false,
+          "First signal should wait for in-flight dispatch receipt before aborting",
+        );
+        const s2Start = Date.now();
+        sig2.abort("SIGINT");
+        await assert.rejects(
+          () => callPromise,
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "aborted" &&
+            err.code === "OPERATION_ABORTED",
+        );
+        assert.ok(Date.now() - s2Start < 500);
+        onDispatchHit = undefined;
+      }
+
+      // 3. When POST /v1/interrupt hangs, settleSignal immediately aborts interrupt IPC without hanging.
+      seenRequests = [];
+      healthzBehavior = "ok";
+      dispatchBehavior = "accept_201";
+      interruptBehavior = "hang";
+      const intSig1 = new AbortController();
+      const intSig2 = new AbortController();
+      let waitHitResolve!: () => void;
+      const waitHit = new Promise<void>((resolve) => {
+        waitHitResolve = resolve;
+      });
+      onWaitHit = () => {
+        waitHitResolve();
+      };
+      let interruptHitResolve!: () => void;
+      const interruptHit = new Promise<void>((resolve) => {
+        interruptHitResolve = resolve;
+      });
+      onInterruptHit = () => {
+        interruptHitResolve();
+      };
+      const hangInterruptPromise = sdk.invokeAndWait(
+        {
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "hang-interrupt",
+          interruptOnAbort: true,
+        },
+        { signal: intSig1.signal, settleSignal: intSig2.signal },
+      );
+      await waitHit;
+      intSig1.abort("SIGINT");
+      await interruptHit;
+      const intS2Start = Date.now();
+      intSig2.abort("SIGINT");
+      await assert.rejects(
+        () => hangInterruptPromise,
+        (err: unknown) =>
+          isStarClientError(err) &&
+          err.category === "aborted" &&
+          err.details?.existingTurnId === stubTurn.turnId &&
+          err.details?.existingSessionId === stubSession.sessionId,
+      );
+      assert.ok(Date.now() - intS2Start < 500);
+      onWaitHit = undefined;
+      onInterruptHit = undefined;
+
+      // 4. When settleWait is aborted by settleSignal AND status endpoints hang,
+      //    dispatchAndWait MUST NOT hang on unguarded blocking status readbacks.
+      seenRequests = [];
+      healthzBehavior = "ok";
+      dispatchBehavior = "accept_201";
+      interruptBehavior = "stopping_200";
+      statusBehavior = "hang";
+      const swSig1 = new AbortController();
+      const swSig2 = new AbortController();
+      let waitCount = 0;
+      let firstWaitResolve!: () => void;
+      let secondWaitResolve!: () => void;
+      const firstWaitHit = new Promise<void>((resolve) => {
+        firstWaitResolve = resolve;
+      });
+      const secondWaitHit = new Promise<void>((resolve) => {
+        secondWaitResolve = resolve;
+      });
+      onWaitHit = () => {
+        waitCount += 1;
+        if (waitCount === 1) {
+          firstWaitResolve();
+        } else if (waitCount === 2) {
+          secondWaitResolve();
+        }
+      };
+      const hangStatusPromise = sdk.invokeAndWait(
+        {
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "hang-settle-status",
+          interruptOnAbort: true,
+        },
+        { signal: swSig1.signal, settleSignal: swSig2.signal },
+      );
+      await firstWaitHit;
+      swSig1.abort("SIGINT");
+      await secondWaitHit;
+      const swS2Start = Date.now();
+      swSig2.abort("SIGINT");
+      const degraded = await hangStatusPromise;
+      assert.ok(Date.now() - swS2Start < 500);
+      assert.equal(degraded.turn.turnId, stubTurn.turnId);
+      assert.equal(degraded.turn.status, "stopping");
+      assert.equal(degraded.wait.satisfied, false);
+      assert.deepStrictEqual(degraded.wait.pendingTurnIds, [stubTurn.turnId]);
+      assert.equal(
+        seenRequests.some((req) => req.includes("/status")),
+        false,
+        "Already-aborted settleSignal must not initiate blocking status readbacks",
+      );
     },
   );
 });

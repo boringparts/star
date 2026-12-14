@@ -298,7 +298,7 @@ export type GcInput = {
 /** Input for waiting until all or any pinned session/turn targets reach a terminal state. */
 export type WaitForTurnsInput = {
   /** One or more turn IDs (`trn_*`) or session IDs (`ses_*`, pinned to latest turn on acceptance). */
-  readonly ids: readonly TurnId[];
+  readonly ids: readonly (SessionId | TurnId)[];
   /** Completion rule across targets (`"all"` waits for all targets; `"any"` returns when any settles). */
   readonly mode?: "all" | "any";
   /** Optional overall wait deadline in milliseconds across multi-slice long polling. */

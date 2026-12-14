@@ -83,6 +83,37 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
+function combineSignals(
+  ...signals: readonly (AbortSignal | undefined)[]
+): AbortSignal | undefined {
+  const active = signals.filter(
+    (signal): signal is AbortSignal => signal !== undefined,
+  );
+  if (active.length === 0) {
+    return undefined;
+  }
+  if (active.length === 1) {
+    return active[0];
+  }
+  return AbortSignal.any(active);
+}
+
+type RpcTransportSignals = {
+  readonly connectSignal?: AbortSignal | undefined;
+  readonly requestSignal?: AbortSignal | undefined;
+};
+
+type InternalRpcCallOptions = RequestCallOptions & RpcTransportSignals;
+
+function resolveRpcSignals(
+  signals: AbortSignal | RpcTransportSignals | undefined,
+): RpcTransportSignals {
+  if (signals === undefined || signals instanceof AbortSignal) {
+    return { connectSignal: signals, requestSignal: signals };
+  }
+  return signals;
+}
+
 function createAbortedError(cause?: unknown): StarClientError {
   return new StarClientError({
     category: "aborted",
@@ -778,18 +809,25 @@ export function createStarClient(options?: StarClientOptions): StarClient {
   };
 
   const fetchRaw = async (
-    signal: AbortSignal | undefined,
-    fn: (daemon: Awaited<ReturnType<typeof connect>>) => Promise<Response>,
+    signals: AbortSignal | RpcTransportSignals | undefined,
+    fn: (
+      daemon: Awaited<ReturnType<typeof connect>>,
+      requestSignal: AbortSignal | undefined,
+    ) => Promise<Response>,
   ): Promise<Response> => {
-    const daemon = await connect(signal);
+    const { connectSignal, requestSignal } = resolveRpcSignals(signals);
+    const daemon = await connect(connectSignal);
+    // Re-check signals after connection setup so a pre-POST abort never sends mutating requests.
+    assertNotAborted(connectSignal);
+    assertNotAborted(requestSignal);
     try {
-      return await fn(daemon);
+      return await fn(daemon, requestSignal);
     } catch (error) {
       if (isStarClientError(error)) {
         throw error;
       }
-      if (isAbortError(error, signal)) {
-        throw createAbortedError(signal?.reason ?? error);
+      if (isAbortError(error, requestSignal)) {
+        throw createAbortedError(requestSignal?.reason ?? error);
       }
       throw new StarClientError({
         category: "transport_failed",
@@ -802,16 +840,20 @@ export function createStarClient(options?: StarClientOptions): StarClient {
   };
 
   const withRpcTransport = async <T>(
-    signal: AbortSignal | undefined,
-    fn: (daemon: Awaited<ReturnType<typeof connect>>) => Promise<Response>,
+    signals: AbortSignal | RpcTransportSignals | undefined,
+    fn: (
+      daemon: Awaited<ReturnType<typeof connect>>,
+      requestSignal: AbortSignal | undefined,
+    ) => Promise<Response>,
     schema: z.ZodType<T>,
     allowedStatuses: readonly number[] = [200],
   ): Promise<T> => {
-    const response = await fetchRaw(signal, fn);
+    const { requestSignal } = resolveRpcSignals(signals);
+    const response = await fetchRaw(signals, fn);
     return await parseJsonContractResponse(
       response,
       schema,
-      signal,
+      requestSignal,
       allowedStatuses,
     );
   };
@@ -922,10 +964,15 @@ export function createStarClient(options?: StarClientOptions): StarClient {
 
   const sendTurnFn = async (
     input: SendTurnInput,
-    callOptions?: RequestCallOptions,
+    callOptions?: InternalRpcCallOptions,
   ): Promise<SendTurnResult> => {
     assertNotManagedCaller(resolveEffectiveEnv());
-    assertNotAborted(callOptions?.signal);
+    const signals: RpcTransportSignals = {
+      connectSignal: callOptions?.connectSignal ?? callOptions?.signal,
+      requestSignal: callOptions?.requestSignal ?? callOptions?.signal,
+    };
+    assertNotAborted(signals.connectSignal);
+    assertNotAborted(signals.requestSignal);
     const rawExtra = input as Readonly<Record<string, unknown>>;
     if (
       rawExtra.harness !== undefined ||
@@ -946,8 +993,8 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     const requestId = validateOptionalRequestId(input.requestId);
 
     const data = await withRpcTransport(
-      callOptions?.signal,
-      (daemon) =>
+      signals,
+      (daemon, requestSignal) =>
         daemon.v1.sessions[":sessionId"].turns.$post(
           {
             param: { sessionId: input.sessionId },
@@ -956,8 +1003,8 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               ...(requestId !== undefined ? { requestId } : {}),
             },
           },
-          callOptions?.signal !== undefined
-            ? { init: { signal: callOptions.signal } }
+          requestSignal !== undefined
+            ? { init: { signal: requestSignal } }
             : undefined,
         ),
       sendTurnResponseSchema,
@@ -972,10 +1019,15 @@ export function createStarClient(options?: StarClientOptions): StarClient {
 
   const invokeFn = async (
     input: InvokeInput,
-    callOptions?: RequestCallOptions,
+    callOptions?: InternalRpcCallOptions,
   ): Promise<InvokeResult> => {
     assertNotManagedCaller(resolveEffectiveEnv());
-    assertNotAborted(callOptions?.signal);
+    const signals: RpcTransportSignals = {
+      connectSignal: callOptions?.connectSignal ?? callOptions?.signal,
+      requestSignal: callOptions?.requestSignal ?? callOptions?.signal,
+    };
+    assertNotAborted(signals.connectSignal);
+    assertNotAborted(signals.requestSignal);
     validateDispatchTargetInput(input);
     const prompt = validateNonEmptyPrompt(input.prompt);
     const requestId = validateOptionalRequestId(input.requestId);
@@ -986,8 +1038,8 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     );
 
     const data = await withRpcTransport(
-      callOptions?.signal,
-      (daemon) =>
+      signals,
+      (daemon, requestSignal) =>
         daemon.v1.sessions.invoke.$post(
           {
             json: {
@@ -1000,8 +1052,8 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               ...(requestId !== undefined ? { requestId } : {}),
             },
           },
-          callOptions?.signal !== undefined
-            ? { init: { signal: callOptions.signal } }
+          requestSignal !== undefined
+            ? { init: { signal: requestSignal } }
             : undefined,
         ),
       invokeResponseSchema,
@@ -1087,13 +1139,39 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     }
   };
 
+  const refreshSessionAfterSettle = async (
+    session: AgentSession,
+    settleSignal?: AbortSignal,
+  ): Promise<AgentSession> => {
+    const refreshSignal = combineSignals(
+      settleSignal,
+      AbortSignal.timeout(1000),
+    );
+    if (refreshSignal !== undefined && refreshSignal.aborted) {
+      return session;
+    }
+    try {
+      return (
+        await getSessionStatus(
+          { sessionId: session.sessionId },
+          refreshSignal !== undefined ? { signal: refreshSignal } : undefined,
+        )
+      ).session;
+    } catch (error) {
+      if (isStarClientError(error) && error.category === "aborted") {
+        return session;
+      }
+      throw error;
+    }
+  };
+
   const dispatchAndWait = async (
     input: {
       readonly timeoutMs?: number | undefined;
       readonly pollSliceMs?: number | undefined;
       readonly interruptOnAbort?: boolean | undefined;
     },
-    dispatch: (acceptOptions?: RequestCallOptions) => Promise<{
+    dispatch: (acceptOptions?: InternalRpcCallOptions) => Promise<{
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly reused: boolean;
@@ -1107,19 +1185,39 @@ export function createStarClient(options?: StarClientOptions): StarClient {
   }> => {
     assertNotManagedCaller(resolveEffectiveEnv());
     assertNotAborted(callOptions?.signal);
+    assertNotAborted(callOptions?.settleSignal);
     validateOptionalPositiveSafeInteger(input.timeoutMs, "timeoutMs");
     validateOptionalPositiveSafeInteger(input.pollSliceMs, "pollSliceMs");
 
-    // When interruptOnAbort is enabled, let acceptance finish first so an aborted caller still knows the accepted turnId.
-    const acceptOptions =
-      input.interruptOnAbort !== true && callOptions?.signal !== undefined
-        ? { signal: callOptions.signal }
-        : undefined;
+    // Separate connection/handshake cancellation from in-flight dispatch POST cancellation:
+    // before the POST is sent, `signal` aborts cleanly with zero daemon side effects;
+    // once the POST is in flight under `interruptOnAbort`, only `settleSignal` aborts it
+    // so first `signal` can still collect the accepted `turnId` and interrupt it.
+    const acceptOptions: InternalRpcCallOptions | undefined =
+      input.interruptOnAbort === true
+        ? {
+            connectSignal: combineSignals(
+              callOptions?.signal,
+              callOptions?.settleSignal,
+            ),
+            requestSignal: callOptions?.settleSignal,
+          }
+        : callOptions?.signal !== undefined
+          ? {
+              connectSignal: callOptions.signal,
+              requestSignal: callOptions.signal,
+            }
+          : undefined;
     const accepted = await dispatch(acceptOptions);
+
+    const waitSignal =
+      input.interruptOnAbort === true
+        ? combineSignals(callOptions?.signal, callOptions?.settleSignal)
+        : callOptions?.signal;
 
     let waitResult: WaitResponse;
     try {
-      assertNotAborted(callOptions?.signal);
+      assertNotAborted(waitSignal);
       waitResult = await waitForTurnsFn(
         {
           ids: [accepted.turn.turnId],
@@ -1131,15 +1229,40 @@ export function createStarClient(options?: StarClientOptions): StarClient {
             ? { pollSliceMs: input.pollSliceMs }
             : {}),
         },
-        callOptions?.signal !== undefined
-          ? { signal: callOptions.signal }
-          : undefined,
+        waitSignal !== undefined ? { signal: waitSignal } : undefined,
       );
     } catch (error) {
       if (isStarClientError(error) && error.category === "aborted") {
         // Only the original foreground initiator (reused === false) with explicit interruptOnAbort interrupts the accepted turn.
         if (input.interruptOnAbort === true && !accepted.reused) {
-          await interruptFn({ id: accepted.turn.turnId });
+          let interruptReceipt: InterruptResponse;
+          try {
+            interruptReceipt = await interruptFn(
+              { id: accepted.turn.turnId },
+              callOptions?.settleSignal !== undefined
+                ? { signal: callOptions.settleSignal }
+                : undefined,
+            );
+          } catch (interruptError) {
+            if (
+              isStarClientError(interruptError) &&
+              interruptError.category === "aborted"
+            ) {
+              throw new StarClientError({
+                category: "aborted",
+                code: interruptError.code,
+                message: interruptError.message,
+                details: {
+                  existingSessionId: accepted.session.sessionId,
+                  existingTurnId: accepted.turn.turnId,
+                },
+                retryable: false,
+                cause: interruptError,
+              });
+            }
+            throw interruptError;
+          }
+
           let settleWait: WaitResponse;
           try {
             settleWait = await waitForTurnsFn(
@@ -1160,14 +1283,39 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               isStarClientError(settleError) &&
               settleError.category === "aborted"
             ) {
-              const latestTurn = (
-                await getTurnStatus({ turnId: accepted.turn.turnId })
-              ).turn;
-              const latestSession = (
-                await getSessionStatus({
-                  sessionId: accepted.session.sessionId,
-                })
-              ).session;
+              let latestTurn: Turn = {
+                ...accepted.turn,
+                status: interruptReceipt.status,
+              };
+              let latestSession = accepted.session;
+              const statusSignal = combineSignals(
+                callOptions?.settleSignal,
+                AbortSignal.timeout(250),
+              );
+              if (statusSignal !== undefined && !statusSignal.aborted) {
+                try {
+                  latestTurn = (
+                    await getTurnStatus(
+                      { turnId: accepted.turn.turnId },
+                      { signal: statusSignal },
+                    )
+                  ).turn;
+                } catch {
+                  // Gracefully degrade to the accepted + interrupt receipt snapshot.
+                }
+                if (!statusSignal.aborted) {
+                  try {
+                    latestSession = (
+                      await getSessionStatus(
+                        { sessionId: accepted.session.sessionId },
+                        { signal: statusSignal },
+                      )
+                    ).session;
+                  } catch {
+                    // Gracefully degrade to the accepted session snapshot.
+                  }
+                }
+              }
               const isUnknown = latestTurn.status === "unknown";
               const isPending =
                 latestTurn.status === "running" ||
@@ -1190,10 +1338,14 @@ export function createStarClient(options?: StarClientOptions): StarClient {
             throw settleError;
           }
 
-          const settledTurn = settleWait.turns[0] ?? accepted.turn;
-          const latestSession = (
-            await getSessionStatus({ sessionId: accepted.session.sessionId })
-          ).session;
+          const settledTurn = settleWait.turns[0] ?? {
+            ...accepted.turn,
+            status: interruptReceipt.status,
+          };
+          const latestSession = await refreshSessionAfterSettle(
+            accepted.session,
+            callOptions?.settleSignal,
+          );
           return {
             session: latestSession,
             turn: settledTurn,
@@ -1218,14 +1370,20 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     }
 
     const finalTurn = waitResult.turns[0] ?? accepted.turn;
-    const latestSession = (
-      await getSessionStatus(
-        { sessionId: accepted.session.sessionId },
-        input.interruptOnAbort !== true && callOptions?.signal !== undefined
-          ? { signal: callOptions.signal }
-          : undefined,
-      )
-    ).session;
+    const latestSession =
+      input.interruptOnAbort === true
+        ? await refreshSessionAfterSettle(
+            accepted.session,
+            callOptions?.settleSignal,
+          )
+        : (
+            await getSessionStatus(
+              { sessionId: accepted.session.sessionId },
+              callOptions?.signal !== undefined
+                ? { signal: callOptions.signal }
+                : undefined,
+            )
+          ).session;
     return {
       session: latestSession,
       turn: finalTurn,
