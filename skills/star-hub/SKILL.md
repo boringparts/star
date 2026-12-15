@@ -1,29 +1,28 @@
 ---
 name: star-hub
-description: Query and interpret archived Star Hub records, diagnostics, and offline exports. Use when auditing node snapshots, quotas, sessions, turns, transcripts, or sparse usage ledgers; running or verifying JSONL bundle exports; judging missing, stale, or empty archive evidence; or returning Hub lookup needs from a STAR_MANAGED sub-agent.
+description: Inspect archived Star sessions and node snapshots or export transcripts with `star-hub`.
 ---
 
-# Star Hub Archive Investigation
+# Star Hub
 
-`star-hub` is a standalone read-only client for outer callers querying archived snapshots on a Star Hub (no local `star` daemon or harnesses required; authenticates with a read-only token, never an ingest token).
+In a Star-managed session (`STAR_MANAGED`), pass the lookup or export request to the parent agent. Even `star-hub --help` is blocked.
 
-## Scope and Contract Discovery
+Use `STAR_HUB_URL` and `STAR_HUB_READ_TOKEN`. The standalone client needs no local daemon and rejects ingest tokens. Check `star-hub <command> --help` for flags and `--schema` for response fields.
 
-- **Outer-caller boundary**: When running inside a `STAR_MANAGED` sub-agent, every `star-hub` invocation (including `--help` and `--schema`) is rejected before any network or disk access. Stop retrying and return the Hub lookup or export request to the outer caller.
-- **Discover exact syntax at runtime**: Run `star-hub --help`, `star-hub <command> --help`, and `star-hub <command> --schema` from the installed binary instead of guessing flags, payload shapes, or error codes. Keep the two pagination models distinct: list endpoints (`nodes`, `models`, `sessions`) page via opaque `nextCursor` strings, whereas detail endpoints (`session`, `turn`) slice only `transcriptEntries` via non-negative integer `nextTranscriptCursor` sequence numbers.
+## Trace an archived session
 
-## Snapshot Freshness and Missing Records
+- Use `nodes` and `sessions` to locate a session. Confirm `nodeId` and `archiveHubUrl`, then inspect `session` or `turn`. Fetch full entries with `entry` and inline files with `attachment` as needed.
+- Pass the returned cursor unchanged to `--cursor`. Lists use an opaque `nextCursor`. For `session` and `turn`, `nextTranscriptCursor` is a decimal string that pages only `transcriptEntries`.
+- Check `transcriptGapsCount`, `hasTranscriptGap`, `completeness`, and `omittedBytes` before claiming a transcript is complete. Leave missing usage and cost figures unknown. Treat quotas as advisory.
 
-- **Last-acknowledged vs live state**: `nodes`, `node`, `models`, `sessions`, `session`, `turn`, and `diagnostics.nodes[]` reflect each node's **last acknowledged report**, not live daemon execution. Only `diagnostics.storage` and `diagnostics.observedAt` reflect the Hub's current database state at query time. Check `lastHeartbeatAt`, `catalogObservedAt`, `diagnosticsObservedAt`, and `updatedAt` before treating any node or session state as current.
-- **Absence never proves non-execution**: Missing sessions, missing turns, or stale `running`/`unknown` statuses on a Hub never prove a task never ran or remains active. A session can be absent or behind when created as `local_only`, archived to a different Hub (`archiveHubUrl`), held locally as pending archive uploads not yet acknowledged by this Hub, or left unverified after a node crash. When a node is offline or upload authentication is blocked, the Hub receives no updates and shows only stale `lastHeartbeatAt` and `diagnosticsObservedAt` — inspect the origin node directly rather than expecting an offline or auth-blocked node to report live pending upload backlogs to the Hub.
-- **Trace origin and escalate to the origin node**: Read `nodeId`, `archiveMode`, and `archiveHubUrl` on archived records (and query `nodes` or `node <nodeId>`) to trace the origin node and archive destination. Whenever a decision requires live process status, pending archive uploads not yet acknowledged by this Hub, `local_only` sessions, or unrecovered worktree changes, ask that origin node's outer caller to inspect locally with `star`.
+## Judge freshness
 
-## Progressive Drill-Down and Evidence Honesty
+Check the last acknowledged timestamps (`lastHeartbeatAt`, `catalogObservedAt`, `diagnosticsObservedAt`, session `updatedAt`). The top-level `diagnostics.observedAt` dates the Hub check only.
 
-- **Drill down before pulling full payloads**: Narrow candidates with `nodes` and lightweight `sessions` summaries (using `nodeId`, `archiveMode`, and `archiveHubUrl` to confirm origin node and archive routing) first, inspect `session` or `turn` for turns, `toolCalls`, `milestones`, `usageLedger`, and transcript index metadata, and fetch full bodies (`entry`) or inline files (`attachment`) only for the entries you need.
-- **Keep gaps and sparse ledgers explicit**: Check `transcriptGapsCount`, `hasTranscriptGap`, `completeness`, and `omittedBytes` before treating a transcript as whole. Treat `usageLedger` tokens and costs as sparse observations and `quotaSnapshots` as advisory snapshots; leave unreported fields unset rather than estimating usage or assuming dispatch permission.
+A missing session may be local-only, pending upload, or archived elsewhere. A stale `running` or `unknown` turn may have ended. Verify live execution, pending uploads, and worktree changes on the originating node with `star`.
 
-## Export Boundaries and Completeness
+## Export
 
-- **Protect `--out` and verify entry-window semantics**: Before running `star-hub export --out <dir>`, confirm nothing in `--out` depends on preserving an existing `transcript.jsonl` or `attachments/`, and match `--from`/`--to` against each transcript entry's `observedAt` rather than session `createdAt` or turn `startedAt` (see `star-hub export --help` for replacement, symlink, and `external_reference` rules).
-- **Interpret `recordsCount` and `--strict` accurately**: An export with `recordsCount: 0` succeeds cleanly when no archived entry matches the filters; it does not mean the export failed or that no sessions exist. Passing `--strict` verifies only that the **records actually exported from this Hub** (and their associated turns, tool calls, and sessions) contain no known gaps, truncation, interruptions, or `lost`/`unknown` states; it cannot rule out `local_only` sessions, pending archive uploads not yet acknowledged by this Hub, or entries outside your filters. Separate Hub-confirmed facts from unverified blind spots in every conclusion.
+Use a fresh directory for `star-hub export --out <dir>`. Even an empty export overwrites `transcript.jsonl` and removes the previous `attachments/` directory. Only inline attachments are downloaded.
+
+`--from` and `--to` include both endpoints and filter each entry by `observedAt`. Report the filters and `recordsCount`. A zero count is valid. `--strict` checks only matching archived records and their associated data.

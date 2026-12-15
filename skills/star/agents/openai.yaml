@@ -1,0 +1,3 @@
+interface:
+  display_name: "Star"
+  short_description: "Run and recover local coding agent sessions"

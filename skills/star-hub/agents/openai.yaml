@@ -1,0 +1,3 @@
+interface:
+  display_name: "Star Hub"
+  short_description: "Inspect archived sessions and export transcripts"
