@@ -410,10 +410,14 @@ export function resolveReleaseBatchDir(
 
 /**
  * Parses `STAR_VERIFY_PLATFORMS` into the supported verification mode.
+ * Reads `process.env.STAR_VERIFY_PLATFORMS` only when called with no arguments;
+ * passing `undefined` explicitly honors the passed argument (`"native"`).
  */
 export function resolveVerifyPlatformMode(
-  rawValue: string | undefined = process.env.STAR_VERIFY_PLATFORMS,
+  ...args: [rawValue?: string | undefined]
 ): HubVerifyPlatformMode {
+  const rawValue =
+    args.length === 0 ? process.env.STAR_VERIFY_PLATFORMS : args[0];
   const normalized = rawValue?.trim() ?? "";
   if (normalized === "" || normalized === "native") {
     return "native";

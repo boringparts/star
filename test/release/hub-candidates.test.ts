@@ -273,16 +273,27 @@ void describe("Hub candidates contract and native OCI archive preparation", () =
       (err: unknown) => err instanceof HubCandidatesError,
     );
 
-    assert.equal(resolveVerifyPlatformMode(undefined), "native");
-    assert.equal(resolveVerifyPlatformMode(""), "native");
-    assert.equal(resolveVerifyPlatformMode("native"), "native");
-    assert.equal(resolveVerifyPlatformMode("dual"), "dual");
-    assert.throws(
-      () => resolveVerifyPlatformMode("arm64-only"),
-      (err: unknown) =>
-        err instanceof HubCandidatesError &&
-        err.code === "HUB_CANDIDATE_MODE_MISMATCH",
-    );
+    const previousVerifyPlatforms = process.env.STAR_VERIFY_PLATFORMS;
+    process.env.STAR_VERIFY_PLATFORMS = "dual";
+    try {
+      assert.equal(resolveVerifyPlatformMode(), "dual");
+      assert.equal(resolveVerifyPlatformMode(undefined), "native");
+      assert.equal(resolveVerifyPlatformMode(""), "native");
+      assert.equal(resolveVerifyPlatformMode("native"), "native");
+      assert.equal(resolveVerifyPlatformMode("dual"), "dual");
+      assert.throws(
+        () => resolveVerifyPlatformMode("arm64-only"),
+        (err: unknown) =>
+          err instanceof HubCandidatesError &&
+          err.code === "HUB_CANDIDATE_MODE_MISMATCH",
+      );
+    } finally {
+      if (previousVerifyPlatforms === undefined) {
+        delete process.env.STAR_VERIFY_PLATFORMS;
+      } else {
+        process.env.STAR_VERIFY_PLATFORMS = previousVerifyPlatforms;
+      }
+    }
   });
 
   void it("normalizes raw uncompressed and precompressed OCI archives into deterministic dual-compatible .oci.tar files", async () => {

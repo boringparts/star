@@ -42,12 +42,18 @@ import {
   resolveReleaseBatchDir,
   verifyDownloadedReleaseBatch,
   type ReleaseBatchManifest,
+  type VerifiedReleaseBatch,
 } from "@star/tooling-config/release-batch";
 
+import {
+  deterministicGzip,
+  normalizeOciArchive,
+} from "../../scripts/release/oci-archive.ts";
 import {
   OCI_INDEX_MEDIA_TYPE,
   OCI_MANIFEST_MEDIA_TYPE,
 } from "../../scripts/release/oci-registry-client.ts";
+import { EXPECTED_HUB_OCI_LABELS } from "../../scripts/release/prepare-hub-images.ts";
 import {
   buildAcceptanceSubprocessEnv,
   buildZeroCredentialEnv,
@@ -557,11 +563,141 @@ type SyntheticDualBatchFixture = {
   readonly cleanup: () => Promise<void>;
 };
 
+async function buildNormalizedSyntheticOciArchive(options: {
+  readonly workDir: string;
+  readonly batchDir: string;
+  readonly platform: HubPlatform;
+  readonly productVersion: string;
+}): Promise<{
+  readonly candidate: HubPlatformCandidate;
+  readonly layerDigest: string;
+}> {
+  const architecture = options.platform === "linux/arm64" ? "arm64" : "amd64";
+  const expectedNodeArch = options.platform === "linux/arm64" ? "arm64" : "x64";
+  const stage = path.join(options.workDir, `raw-oci-${architecture}`);
+  const blobsDir = path.join(stage, "blobs", "sha256");
+  await mkdir(blobsDir, { recursive: true });
+
+  const rawLayer = Buffer.from(
+    `layer-${architecture}-${options.productVersion}`,
+  );
+  const compressedLayer = deterministicGzip(rawLayer);
+  const layerDigest = sha256Digest(compressedLayer);
+  await writeFile(
+    path.join(blobsDir, layerDigest.slice("sha256:".length)),
+    compressedLayer,
+  );
+
+  const configBytes = Buffer.from(
+    JSON.stringify({
+      architecture,
+      os: "linux",
+      config: { Labels: EXPECTED_HUB_OCI_LABELS },
+      rootfs: { type: "layers", diff_ids: [sha256Digest(rawLayer)] },
+    }),
+    "utf8",
+  );
+  const configDigest = sha256Digest(configBytes);
+  await writeFile(
+    path.join(blobsDir, configDigest.slice("sha256:".length)),
+    configBytes,
+  );
+
+  const manifestBytes = Buffer.from(
+    JSON.stringify({
+      schemaVersion: 2,
+      mediaType: OCI_MANIFEST_MEDIA_TYPE,
+      config: {
+        mediaType: "application/vnd.oci.image.config.v1+json",
+        digest: configDigest,
+        size: configBytes.byteLength,
+      },
+      layers: [
+        {
+          mediaType: "application/vnd.oci.image.layer.v1.tar+gzip",
+          digest: layerDigest,
+          size: compressedLayer.byteLength,
+        },
+      ],
+    }),
+    "utf8",
+  );
+  const manifestDigest = sha256Digest(manifestBytes);
+  await writeFile(
+    path.join(blobsDir, manifestDigest.slice("sha256:".length)),
+    manifestBytes,
+  );
+  await writeFile(
+    path.join(stage, "oci-layout"),
+    JSON.stringify({ imageLayoutVersion: "1.0.0" }),
+    "utf8",
+  );
+  await writeFile(
+    path.join(stage, "index.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      mediaType: OCI_INDEX_MEDIA_TYPE,
+      manifests: [
+        {
+          mediaType: OCI_MANIFEST_MEDIA_TYPE,
+          digest: manifestDigest,
+          size: manifestBytes.byteLength,
+          platform: { os: "linux", architecture },
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  const rawTarPath = path.join(stage, "raw.tar");
+  await execFileAsync("tar", [
+    "--sort=name",
+    "--mtime=@0",
+    "--owner=0",
+    "--group=0",
+    "--numeric-owner",
+    "-cf",
+    rawTarPath,
+    "-C",
+    stage,
+    "oci-layout",
+    "index.json",
+    "blobs",
+  ]);
+
+  const relativeArchivePath = `oci/star-hub-linux-${architecture}.oci.tar`;
+  const localTag = `star-hub-candidate:seed-test-${architecture}-${options.productVersion}`;
+  const normalized = await normalizeOciArchive({
+    rawTarPath,
+    outputArchivePath: path.join(options.batchDir, relativeArchivePath),
+    platform: options.platform,
+    localTag,
+    expectedOciLabels: EXPECTED_HUB_OCI_LABELS,
+  });
+  return {
+    candidate: {
+      platform: options.platform,
+      os: "linux",
+      architecture,
+      expectedNodeArch,
+      relativeArchivePath,
+      archiveByteLength: normalized.archiveByteLength,
+      archiveSha256: normalized.archiveSha256,
+      localTag,
+      imageId: normalized.imageId,
+      platformManifestDigest: normalized.platformManifestDigest,
+      platformManifestByteLength: normalized.platformManifestByteLength,
+    },
+    layerDigest,
+  };
+}
+
 async function createSyntheticDualBatchFixture(options?: {
   readonly productVersion?: string | undefined;
   readonly omitArm64FromIndex?: boolean | undefined;
   readonly cliPrintedVersionOverride?: string | undefined;
   readonly breakStarTypes?: boolean | undefined;
+  readonly useNormalizedOciArchives?: boolean | undefined;
 }): Promise<SyntheticDualBatchFixture> {
   const productVersion = options?.productVersion ?? "0.1.0";
   const rootDir = await mkdtemp(
@@ -634,83 +770,127 @@ async function createSyntheticDualBatchFixture(options?: {
   const ociServer = await ControlledOciRegistryServer.start({
     defaultVisibility: "public",
   });
-  const amd64 = seedSyntheticPlatformOciManifest({
-    ociServer,
-    repository: "boringparts/star-hub",
-    platform: "linux/amd64",
-    versionLabel: productVersion,
-  });
-  const arm64 = seedSyntheticPlatformOciManifest({
-    ociServer,
-    repository: "boringparts/star-hub",
-    platform: "linux/arm64",
-    versionLabel: productVersion,
-  });
 
-  const batchAmd64Archive = path.join(ociDir, "star-hub-linux-amd64.oci.tar");
-  const batchArm64Archive = path.join(ociDir, "star-hub-linux-arm64.oci.tar");
-  const fakeAmd64ArchiveBytes = Buffer.from(
-    `fake-amd64-archive-${productVersion}`,
-  );
-  const fakeArm64ArchiveBytes = Buffer.from(
-    `fake-arm64-archive-${productVersion}`,
-  );
-  await writeFile(batchAmd64Archive, fakeAmd64ArchiveBytes);
-  await writeFile(batchArm64Archive, fakeArm64ArchiveBytes);
+  let amd64: ReturnType<typeof seedSyntheticPlatformOciManifest>;
+  let arm64: ReturnType<typeof seedSyntheticPlatformOciManifest>;
+  let platformSpecs: readonly HubPlatformCandidate[];
 
-  const platformSpecs: readonly HubPlatformCandidate[] = [
-    makeFakeHubPlatformCandidate({
+  if (options?.useNormalizedOciArchives === true) {
+    const builtAmd64 = await buildNormalizedSyntheticOciArchive({
+      workDir: rootDir,
+      batchDir,
       platform: "linux/amd64",
-      localTag: `star-hub-candidate:test-amd64-${productVersion}`,
-      imageId: amd64.imageId,
-      platformManifestDigest: amd64.platformManifestDigest,
-      platformManifestByteLength: amd64.platformManifestByteLength,
-      relativeArchivePath: "oci/star-hub-linux-amd64.oci.tar",
-      archiveByteLength: fakeAmd64ArchiveBytes.byteLength,
-      archiveSha256: sha256Digest(fakeAmd64ArchiveBytes),
-    }),
-    makeFakeHubPlatformCandidate({
+      productVersion,
+    });
+    const builtArm64 = await buildNormalizedSyntheticOciArchive({
+      workDir: rootDir,
+      batchDir,
       platform: "linux/arm64",
-      localTag: `star-hub-candidate:test-arm64-${productVersion}`,
-      imageId: arm64.imageId,
-      platformManifestDigest: arm64.platformManifestDigest,
-      platformManifestByteLength: arm64.platformManifestByteLength,
-      relativeArchivePath: "oci/star-hub-linux-arm64.oci.tar",
-      archiveByteLength: fakeArm64ArchiveBytes.byteLength,
-      archiveSha256: sha256Digest(fakeArm64ArchiveBytes),
-    }),
-  ];
-  const fullIndex = buildMultiArchOciIndex(platformSpecs);
-  const publishedIndexBytes = options?.omitArm64FromIndex
-    ? Buffer.from(
-        JSON.stringify({
-          schemaVersion: 2,
-          mediaType: OCI_INDEX_MEDIA_TYPE,
-          manifests: [
-            {
-              mediaType: OCI_MANIFEST_MEDIA_TYPE,
-              digest: amd64.platformManifestDigest,
-              size: amd64.platformManifestByteLength,
-              platform: { os: "linux", architecture: "amd64" },
-            },
-          ],
-        }),
-        "utf8",
-      )
-    : Buffer.from(fullIndex.bytes);
+      productVersion,
+    });
+    platformSpecs = [builtAmd64.candidate, builtArm64.candidate];
+    amd64 = {
+      platform: "linux/amd64",
+      expectedNodeArch: "x64",
+      platformManifestDigest: builtAmd64.candidate.platformManifestDigest,
+      platformManifestByteLength:
+        builtAmd64.candidate.platformManifestByteLength,
+      imageId: builtAmd64.candidate.imageId,
+      layerDigest: builtAmd64.layerDigest,
+    };
+    arm64 = {
+      platform: "linux/arm64",
+      expectedNodeArch: "arm64",
+      platformManifestDigest: builtArm64.candidate.platformManifestDigest,
+      platformManifestByteLength:
+        builtArm64.candidate.platformManifestByteLength,
+      imageId: builtArm64.candidate.imageId,
+      layerDigest: builtArm64.layerDigest,
+    };
+  } else {
+    amd64 = seedSyntheticPlatformOciManifest({
+      ociServer,
+      repository: "boringparts/star-hub",
+      platform: "linux/amd64",
+      versionLabel: productVersion,
+    });
+    arm64 = seedSyntheticPlatformOciManifest({
+      ociServer,
+      repository: "boringparts/star-hub",
+      platform: "linux/arm64",
+      versionLabel: productVersion,
+    });
 
-  const indexDigest = ociServer.putManifestBytes({
-    repository: "boringparts/star-hub",
-    reference: productVersion,
-    mediaType: OCI_INDEX_MEDIA_TYPE,
-    bytes: publishedIndexBytes,
-  });
-  ociServer.putManifestBytes({
-    repository: "boringparts/star-hub",
-    reference: "latest",
-    mediaType: OCI_INDEX_MEDIA_TYPE,
-    bytes: publishedIndexBytes,
-  });
+    const batchAmd64Archive = path.join(ociDir, "star-hub-linux-amd64.oci.tar");
+    const batchArm64Archive = path.join(ociDir, "star-hub-linux-arm64.oci.tar");
+    const fakeAmd64ArchiveBytes = Buffer.from(
+      `fake-amd64-archive-${productVersion}`,
+    );
+    const fakeArm64ArchiveBytes = Buffer.from(
+      `fake-arm64-archive-${productVersion}`,
+    );
+    await writeFile(batchAmd64Archive, fakeAmd64ArchiveBytes);
+    await writeFile(batchArm64Archive, fakeArm64ArchiveBytes);
+
+    platformSpecs = [
+      makeFakeHubPlatformCandidate({
+        platform: "linux/amd64",
+        localTag: `star-hub-candidate:test-amd64-${productVersion}`,
+        imageId: amd64.imageId,
+        platformManifestDigest: amd64.platformManifestDigest,
+        platformManifestByteLength: amd64.platformManifestByteLength,
+        relativeArchivePath: "oci/star-hub-linux-amd64.oci.tar",
+        archiveByteLength: fakeAmd64ArchiveBytes.byteLength,
+        archiveSha256: sha256Digest(fakeAmd64ArchiveBytes),
+      }),
+      makeFakeHubPlatformCandidate({
+        platform: "linux/arm64",
+        localTag: `star-hub-candidate:test-arm64-${productVersion}`,
+        imageId: arm64.imageId,
+        platformManifestDigest: arm64.platformManifestDigest,
+        platformManifestByteLength: arm64.platformManifestByteLength,
+        relativeArchivePath: "oci/star-hub-linux-arm64.oci.tar",
+        archiveByteLength: fakeArm64ArchiveBytes.byteLength,
+        archiveSha256: sha256Digest(fakeArm64ArchiveBytes),
+      }),
+    ];
+  }
+  const fullIndex = buildMultiArchOciIndex(platformSpecs);
+  let indexDigest: string;
+  if (options?.useNormalizedOciArchives !== true) {
+    const publishedIndexBytes = options?.omitArm64FromIndex
+      ? Buffer.from(
+          JSON.stringify({
+            schemaVersion: 2,
+            mediaType: OCI_INDEX_MEDIA_TYPE,
+            manifests: [
+              {
+                mediaType: OCI_MANIFEST_MEDIA_TYPE,
+                digest: amd64.platformManifestDigest,
+                size: amd64.platformManifestByteLength,
+                platform: { os: "linux", architecture: "amd64" },
+              },
+            ],
+          }),
+          "utf8",
+        )
+      : Buffer.from(fullIndex.bytes);
+
+    indexDigest = ociServer.putManifestBytes({
+      repository: "boringparts/star-hub",
+      reference: productVersion,
+      mediaType: OCI_INDEX_MEDIA_TYPE,
+      bytes: publishedIndexBytes,
+    });
+    ociServer.putManifestBytes({
+      repository: "boringparts/star-hub",
+      reference: "latest",
+      mediaType: OCI_INDEX_MEDIA_TYPE,
+      bytes: publishedIndexBytes,
+    });
+  } else {
+    indexDigest = fullIndex.digest;
+  }
 
   const hubManifest: HubCandidatesManifest = {
     schemaVersion: 1,
@@ -874,6 +1054,72 @@ async function createSyntheticDualBatchFixture(options?: {
       );
     },
   };
+}
+
+async function seedControlledOciFromBatch(options: {
+  readonly ociServer: ControlledOciRegistryServer;
+  readonly repository: string;
+  readonly preparedBatch: VerifiedReleaseBatch;
+  readonly hostPlatform: HubPlatform;
+}): Promise<{ readonly expectedIndexDigest: string }> {
+  const { ociServer, repository, preparedBatch, hostPlatform } = options;
+  const platformMode = preparedBatch.manifest.verification.platformMode;
+
+  if (platformMode === "dual") {
+    for (const candidate of preparedBatch.hubPlatforms) {
+      const seededOci = await ociServer.seedFromOciArchive({
+        repository,
+        archivePath: candidate.archivePath,
+      });
+      assert.equal(
+        seededOci.platformManifestDigest,
+        candidate.platformManifestDigest,
+      );
+      assert.equal(seededOci.configDigest, candidate.imageId);
+    }
+
+    const builtIndex = buildMultiArchOciIndex(preparedBatch.hubPlatforms);
+    assert.equal(
+      builtIndex.digest,
+      preparedBatch.manifest.hub.multiArchIndexDigest,
+    );
+    const versionIndexDigest = ociServer.putManifestBytes({
+      repository,
+      reference: preparedBatch.manifest.productVersion,
+      mediaType: OCI_INDEX_MEDIA_TYPE,
+      bytes: builtIndex.bytes,
+    });
+    const latestIndexDigest = ociServer.putManifestBytes({
+      repository,
+      reference: "latest",
+      mediaType: OCI_INDEX_MEDIA_TYPE,
+      bytes: builtIndex.bytes,
+    });
+    assert.equal(versionIndexDigest, builtIndex.digest);
+    assert.equal(latestIndexDigest, builtIndex.digest);
+    return { expectedIndexDigest: builtIndex.digest };
+  }
+
+  const hostCandidate =
+    preparedBatch.hubPlatforms.find(
+      (entry) => entry.platform === hostPlatform,
+    ) ?? preparedBatch.hubPlatforms[0]!;
+  const seededOci = await ociServer.seedFromOciArchive({
+    repository,
+    archivePath: hostCandidate.archivePath,
+    tagReference: preparedBatch.manifest.productVersion,
+  });
+  await ociServer.seedFromOciArchive({
+    repository,
+    archivePath: hostCandidate.archivePath,
+    tagReference: "latest",
+  });
+  assert.equal(
+    seededOci.platformManifestDigest,
+    hostCandidate.platformManifestDigest,
+  );
+  assert.equal(seededOci.configDigest, hostCandidate.imageId);
+  return { expectedIndexDigest: hostCandidate.platformManifestDigest };
 }
 
 function makeFakePullRunner(
@@ -1626,10 +1872,12 @@ void describe("Public consumer release verification (controlled offline drills)"
 
     // Upgrade copied batch status to "passed" with runtime evidence so public verification accepts it.
     const copiedManifest = await readReleaseBatchManifest(copiedBatchDir);
-    const hostExpectedNodeArch = process.arch === "arm64" ? "arm64" : "x64";
+    const batchPlatformMode = copiedManifest.verification.platformMode;
+    const hostPlatform: HubPlatform =
+      process.arch === "arm64" ? "linux/arm64" : "linux/amd64";
     const hostCandidateMeta =
       copiedManifest.hub.platforms.find(
-        (entry) => entry.expectedNodeArch === hostExpectedNodeArch,
+        (entry) => entry.platform === hostPlatform,
       ) ?? copiedManifest.hub.platforms[0]!;
     const secondaryCandidateMeta =
       copiedManifest.hub.platforms.find(
@@ -1655,22 +1903,34 @@ void describe("Public consumer release verification (controlled offline drills)"
       verifiedAfterRestart: true,
       ingestRestartQueryExportPassed: true,
     });
-    const hubRuntimeInstances =
-      copiedManifest.verification.platformMode === "dual"
-        ? [
-            makeEvidenceFor("hubA", copiedManifest.hub.platforms[0]!),
-            makeEvidenceFor("hubB", copiedManifest.hub.platforms[1]!),
-          ]
-        : [
-            makeEvidenceFor("hubA", hostCandidateMeta),
-            makeEvidenceFor("hubB", secondaryCandidateMeta),
-          ];
+    let hubRuntimeInstances;
+    if (batchPlatformMode === "dual") {
+      const amd64Meta = copiedManifest.hub.platforms.find(
+        (entry) => entry.platform === "linux/amd64",
+      );
+      const arm64Meta = copiedManifest.hub.platforms.find(
+        (entry) => entry.platform === "linux/arm64",
+      );
+      assert.ok(
+        amd64Meta !== undefined && arm64Meta !== undefined,
+        "Dual-platform batch must include both linux/amd64 and linux/arm64 platforms",
+      );
+      hubRuntimeInstances = [
+        makeEvidenceFor("hubA", amd64Meta),
+        makeEvidenceFor("hubB", arm64Meta),
+      ];
+    } else {
+      hubRuntimeInstances = [
+        makeEvidenceFor("hubA", hostCandidateMeta),
+        makeEvidenceFor("hubB", secondaryCandidateMeta),
+      ];
+    }
     await writeJsonAtomic(
       path.join(copiedBatchDir, HUB_RUNTIME_EVIDENCE_FILENAME),
       {
         schemaVersion: 1,
         generatedAt: verifiedAt,
-        platformMode: copiedManifest.verification.platformMode,
+        platformMode: batchPlatformMode,
         productVersion: copiedManifest.productVersion,
         composeSha256: copiedManifest.compose.sha256,
         ...(copiedManifest.hub.multiArchIndexDigest !== undefined
@@ -1701,15 +1961,14 @@ void describe("Public consumer release verification (controlled offline drills)"
 
     const preparedBatch = await verifyDownloadedReleaseBatch({
       batchDir: copiedBatchDir,
-      expectedPlatformMode: copiedManifest.verification.platformMode,
+      expectedPlatformMode: batchPlatformMode,
       allowZeroVersion: true,
       inspectOciArchiveContents: async () => undefined,
     });
-    const hostCandidate = preparedBatch.hubPlatforms[0]!;
-    const [hostOs, hostArch] = hostCandidate.platform.split("/") as [
-      "linux",
-      "amd64" | "arm64",
-    ];
+    const hostCandidate =
+      preparedBatch.hubPlatforms.find(
+        (entry) => entry.platform === hostPlatform,
+      ) ?? preparedBatch.hubPlatforms[0]!;
 
     const npmServer = await ControlledNpmRegistryServer.start();
     const ociServer = await ControlledOciRegistryServer.start({
@@ -1732,24 +1991,15 @@ void describe("Public consumer release verification (controlled offline drills)"
         });
       }
 
-      const seededOci = await ociServer.seedFromOciArchive({
+      const { expectedIndexDigest } = await seedControlledOciFromBatch({
+        ociServer,
         repository: "boringparts/star-hub",
-        archivePath: hostCandidate.archivePath,
-        tagReference: preparedBatch.manifest.productVersion,
+        preparedBatch,
+        hostPlatform,
       });
-      await ociServer.seedFromOciArchive({
-        repository: "boringparts/star-hub",
-        archivePath: hostCandidate.archivePath,
-        tagReference: "latest",
-      });
-      assert.equal(
-        seededOci.platformManifestDigest,
-        hostCandidate.platformManifestDigest,
-      );
-      assert.equal(seededOci.configDigest, hostCandidate.imageId);
 
-      const taggedRef = `${new URL(ociServer.url).host}/boringparts/star-hub:${preparedBatch.manifest.productVersion}`;
-      await execFileAsync("docker", ["tag", hostCandidate.localTag, taggedRef]);
+      const registryHost = new URL(ociServer.url).host;
+      const taggedRefsByPlatform = new Map<HubPlatform, string>();
 
       const fakeSecret = "super_secret_maintainer_token_12345";
       const poisonedHomeDir = path.join(isolatedBatchRoot, "poisoned-home");
@@ -1785,10 +2035,19 @@ void describe("Public consumer release verification (controlled offline drills)"
       const diagnostics: string[] = [];
 
       try {
+        for (const candidate of preparedBatch.hubPlatforms) {
+          const ref =
+            batchPlatformMode === "dual"
+              ? `${registryHost}/boringparts/star-hub:test-${candidate.architecture}`
+              : `${registryHost}/boringparts/star-hub:${preparedBatch.manifest.productVersion}`;
+          await execFileAsync("docker", ["tag", candidate.localTag, ref]);
+          taggedRefsByPlatform.set(candidate.platform, ref);
+        }
+
         const result = await verifyPublicRelease({
           batchDir: copiedBatchDir,
           receiptPath,
-          expectedPlatformMode: "native",
+          expectedPlatformMode: batchPlatformMode,
           allowZeroVersion: true,
           npmRegistryUrl: npmServer.url,
           ociRegistryBaseUrl: ociServer.url,
@@ -1812,12 +2071,29 @@ void describe("Public consumer release verification (controlled offline drills)"
               pullInput.isolatedEnv.DOCKER_CONFIG,
               poisonedDockerConfigDir,
             );
-            assert.equal(pullInput.usePlatformFlag, false);
+            assert.equal(
+              pullInput.usePlatformFlag,
+              pullInput.platform !== hostPlatform,
+            );
+            const platformCandidate = preparedBatch.hubPlatforms.find(
+              (entry) => entry.platform === pullInput.platform,
+            );
+            assert.ok(
+              platformCandidate !== undefined,
+              `Unexpected platform pull request '${pullInput.platform}'`,
+            );
+            const taggedRefForPlatform = taggedRefsByPlatform.get(
+              pullInput.platform,
+            );
+            assert.ok(
+              taggedRefForPlatform !== undefined,
+              `Missing temporary Docker tag for '${pullInput.platform}'`,
+            );
             return {
-              imageRef: taggedRef,
-              pulledImageId: hostCandidate.imageId,
-              os: hostOs,
-              architecture: hostArch,
+              imageRef: taggedRefForPlatform,
+              pulledImageId: platformCandidate.imageId,
+              os: platformCandidate.os,
+              architecture: platformCandidate.architecture,
             };
           },
           onDiagnostic: (msg) => {
@@ -1838,29 +2114,26 @@ void describe("Public consumer release verification (controlled offline drills)"
 
         const rawReceipt = await readFile(receiptPath, "utf8");
         assert.equal(rawReceipt.includes(fakeSecret), false);
-        const parsedReceipt = JSON.parse(rawReceipt) as {
-          readonly batchId: string;
-          readonly productVersion: string;
-          readonly npmPackages: readonly {
-            readonly downloadedIntegrity: string;
-            readonly latestDistTag: string;
-            readonly installedVersion: string;
-          }[];
-          readonly oci: {
-            readonly indexDigest: string;
-            readonly latestMatchedVersion: string;
-          };
-        };
+        const parsedReceiptRaw: unknown = JSON.parse(rawReceipt);
+        assert.deepStrictEqual(parsedReceiptRaw, result.receipt);
+        const parsedReceipt = result.receipt;
         assert.equal(parsedReceipt.batchId, passedManifest.batchId);
         assert.equal(
           parsedReceipt.productVersion,
           passedManifest.productVersion,
         );
+        assert.equal(parsedReceipt.platformMode, batchPlatformMode);
         assert.equal(parsedReceipt.npmPackages.length, 2);
         assert.equal(
-          parsedReceipt.oci.indexDigest,
-          hostCandidate.platformManifestDigest,
+          parsedReceipt.oci.platforms.length,
+          preparedBatch.hubPlatforms.length,
         );
+        assert.equal(
+          parsedReceipt.oci.indexDigest,
+          preparedBatch.manifest.hub.multiArchIndexDigest ??
+            hostCandidate.platformManifestDigest,
+        );
+        assert.equal(parsedReceipt.oci.indexDigest, expectedIndexDigest);
         assert.equal(
           parsedReceipt.oci.latestMatchedVersion,
           passedManifest.productVersion,
@@ -1878,8 +2151,10 @@ void describe("Public consumer release verification (controlled offline drills)"
           assert.equal(JSON.stringify(req.headers).includes(fakeSecret), false);
         }
       } finally {
-        await execFileAsync("docker", ["rmi", "-f", taggedRef]).catch(
-          () => undefined,
+        await Promise.all(
+          [...taggedRefsByPlatform.values()].map((ref) =>
+            execFileAsync("docker", ["rmi", "-f", ref]).catch(() => undefined),
+          ),
         );
       }
     } finally {
@@ -1891,6 +2166,51 @@ void describe("Public consumer release verification (controlled offline drills)"
       await rm(isolatedBatchRoot, { recursive: true, force: true }).catch(
         () => undefined,
       );
+    }
+  });
+
+  void it("seeds dual-platform .oci.tar archives and multi-arch OCI index deterministically for verifyPublicRelease", async () => {
+    const fixture = await createSyntheticDualBatchFixture({
+      useNormalizedOciArchives: true,
+    });
+    try {
+      const preparedBatch = await verifyDownloadedReleaseBatch({
+        batchDir: fixture.batchDir,
+        expectedPlatformMode: "dual",
+      });
+      const hostPlatform: HubPlatform =
+        process.arch === "arm64" ? "linux/arm64" : "linux/amd64";
+      const { expectedIndexDigest } = await seedControlledOciFromBatch({
+        ociServer: fixture.ociServer,
+        repository: "boringparts/star-hub",
+        preparedBatch,
+        hostPlatform,
+      });
+      assert.equal(expectedIndexDigest, fixture.indexDigest);
+
+      const result = await verifyPublicRelease({
+        batchDir: fixture.batchDir,
+        expectedPlatformMode: "dual",
+        npmRegistryUrl: fixture.npmServer.url,
+        ociRegistryBaseUrl: fixture.ociServer.url,
+        dockerPullRunner: makeFakePullRunner(fixture.pullCalls),
+        acceptanceRunner: makeFastAcceptanceRunner(),
+      });
+
+      assert.equal(result.receipt.platformMode, "dual");
+      assert.equal(result.receipt.oci.indexDigest, fixture.indexDigest);
+      assert.equal(result.receipt.oci.platforms.length, 2);
+      assert.equal(fixture.pullCalls.length, 2);
+      const hostPull = fixture.pullCalls.find(
+        (call) => call.platform === hostPlatform,
+      );
+      const foreignPull = fixture.pullCalls.find(
+        (call) => call.platform !== hostPlatform,
+      );
+      assert.equal(hostPull?.usePlatformFlag, false);
+      assert.equal(foreignPull?.usePlatformFlag, true);
+    } finally {
+      await fixture.cleanup();
     }
   });
 

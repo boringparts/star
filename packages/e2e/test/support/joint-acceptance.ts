@@ -422,6 +422,25 @@ function toPublicHubCandidate(
   };
 }
 
+const QEMU_BINFMT_HUB_PID1_PATTERN =
+  /^\/usr\/bin\/qemu-(?:aarch64|x86_64)(?:-static)? \S*\/node node dist\/server\.js$/u;
+
+/**
+ * Verifies that container PID 1 executes `node dist/server.js` directly or via
+ * QEMU user-mode binfmt emulation without wrapping in a shell or package manager.
+ */
+export function assertPid1RunsHubServer(cmdline: string, label: string): void {
+  if (
+    cmdline === "node dist/server.js" ||
+    QEMU_BINFMT_HUB_PID1_PATTERN.test(cmdline)
+  ) {
+    return;
+  }
+  assert.fail(
+    `Expected ${label} PID 1 to execute 'node dist/server.js' directly or under QEMU binfmt emulation, got '${cmdline}'`,
+  );
+}
+
 /**
  * Runs the full joint artifact acceptance suite against either a local verified
  * candidate batch (`candidate-batch`) or independently installed public npm and
@@ -920,7 +939,7 @@ export async function runJointArtifactAcceptance(
       `Unexpected hubA container UID/GID: ${runtime.idOutput}`,
     );
     assert.equal(runtime.inspectUser, "1001:1001");
-    assert.equal(runtime.pid1CommandLine, "node dist/server.js");
+    assertPid1RunsHubServer(runtime.pid1CommandLine, "hubA");
     assert.equal(runtime.sqliteExists, true, runtime.dataDirListing);
     assert.equal(runtime.healthStatus, "healthy");
 
@@ -930,7 +949,7 @@ export async function runJointArtifactAcceptance(
       `Unexpected hubB container UID/GID: ${hubBRuntime.idOutput}`,
     );
     assert.equal(hubBRuntime.inspectUser, "1001:1001");
-    assert.equal(hubBRuntime.pid1CommandLine, "node dist/server.js");
+    assertPid1RunsHubServer(hubBRuntime.pid1CommandLine, "hubB");
     assert.equal(hubBRuntime.sqliteExists, true, hubBRuntime.dataDirListing);
     assert.equal(hubBRuntime.healthStatus, "healthy");
 
