@@ -147,6 +147,25 @@ export async function inspectDockerImageId(
   return hubImageId;
 }
 
+/**
+ * Checks whether an observed `docker image inspect --format '{{.Id}}'` digest
+ * matches a candidate's canonical `imageId` (`overlay2`), `platformManifestDigest`
+ * (`containerd` single-platform or pinned digest ref), or optional
+ * `expectedMultiArchIndexDigest` (`containerd` multi-arch `:tag` ref).
+ */
+export function isExpectedDockerImageId(options: {
+  readonly observedImageId: string;
+  readonly candidate: HubPlatformCandidate;
+  readonly expectedMultiArchIndexDigest?: string | undefined;
+}): boolean {
+  return (
+    options.observedImageId === options.candidate.imageId ||
+    options.observedImageId === options.candidate.platformManifestDigest ||
+    (options.expectedMultiArchIndexDigest !== undefined &&
+      options.observedImageId === options.expectedMultiArchIndexDigest)
+  );
+}
+
 /** Checks whether a Docker image tag currently exists in the local daemon. */
 export async function dockerImageExists(
   imageTag: string,
@@ -171,6 +190,7 @@ export async function verifyHubContainerIdentity(options: {
   readonly containerId: string;
   readonly candidate: HubPlatformCandidate;
   readonly expectedProductVersion: string;
+  readonly expectedMultiArchIndexDigest?: string | undefined;
   readonly runDocker?: HubDockerCommandRunner | undefined;
 }): Promise<HubRuntimeIdentityCheckResult> {
   const runDocker = options.runDocker ?? runDockerCommand;
@@ -184,7 +204,12 @@ export async function verifyHubContainerIdentity(options: {
   }
 
   const inspectImageRes = await runDocker(
-    ["inspect", "--format", "{{.Image}}", containerId],
+    [
+      "inspect",
+      "--format",
+      "{{.Image}}|{{if .ImageManifestDescriptor}}{{.ImageManifestDescriptor.Digest}}{{end}}",
+      containerId,
+    ],
     process.env,
     15_000,
   );
@@ -193,12 +218,36 @@ export async function verifyHubContainerIdentity(options: {
       `Hub instance '${instanceName}' runtime identity check failed: docker inspect failed for container '${containerId}' (expected imageId=${candidate.imageId}): ${inspectImageRes.stderr.trim() || inspectImageRes.stdout.trim()}`,
     );
   }
-  const observedImageId = inspectImageRes.stdout.trim();
-  if (observedImageId !== candidate.imageId) {
+  const [rawContainerImage = "", rawManifestDescriptorDigest = ""] =
+    inspectImageRes.stdout.trim().split("|");
+  if (rawManifestDescriptorDigest.length > 0) {
+    if (rawManifestDescriptorDigest !== candidate.platformManifestDigest) {
+      throw new Error(
+        `Hub instance '${instanceName}' platform manifest descriptor mismatch: expected '${candidate.platformManifestDigest}' (platform=${candidate.platform}, imageId=${candidate.imageId}), observed '${rawManifestDescriptorDigest}'.`,
+      );
+    }
+    if (
+      !isExpectedDockerImageId({
+        observedImageId: rawContainerImage,
+        candidate,
+        expectedMultiArchIndexDigest: options.expectedMultiArchIndexDigest,
+      })
+    ) {
+      throw new Error(
+        `Hub instance '${instanceName}' image ID mismatch: expected '${candidate.imageId}' (platform=${candidate.platform}, manifest=${candidate.platformManifestDigest}${options.expectedMultiArchIndexDigest !== undefined ? `, index=${options.expectedMultiArchIndexDigest}` : ""}), observed '${rawContainerImage}'.`,
+      );
+    }
+  } else if (
+    !isExpectedDockerImageId({
+      observedImageId: rawContainerImage,
+      candidate,
+    })
+  ) {
     throw new Error(
-      `Hub instance '${instanceName}' image ID mismatch: expected '${candidate.imageId}' (platform=${candidate.platform}, manifest=${candidate.platformManifestDigest}), observed '${observedImageId}'.`,
+      `Hub instance '${instanceName}' image ID mismatch: expected '${candidate.imageId}' (platform=${candidate.platform}, manifest=${candidate.platformManifestDigest}), observed '${rawContainerImage}'.`,
     );
   }
+  const observedImageId = candidate.imageId;
 
   const execRes = await runDocker(
     [
@@ -594,6 +643,7 @@ export async function startIsolatedHubCompose(options: {
   readonly productVersion?: string | undefined;
   readonly sourceComposePath?: string | undefined;
   readonly batchDir?: string | undefined;
+  readonly expectedMultiArchIndexDigest?: string | undefined;
   readonly ingestToken?: string | undefined;
   readonly readToken?: string | undefined;
   readonly readyTimeoutMs?: number | undefined;
@@ -801,12 +851,25 @@ export async function startIsolatedHubCompose(options: {
     }
     const [loadedImageId = "", loadedImagePlatform = ""] =
       inspectImageRes.stdout.trim().split("|");
-    if (loadedImageId !== candidate.imageId) {
+    if (
+      !isExpectedDockerImageId({
+        observedImageId: loadedImageId,
+        candidate,
+        expectedMultiArchIndexDigest: options.expectedMultiArchIndexDigest,
+      })
+    ) {
       throw new Error(
-        `Hub instance '${instanceName}' local Docker tag '${candidate.localTag}' ID mismatch before startup: expected '${candidate.imageId}', observed '${loadedImageId}'.`,
+        `Hub instance '${instanceName}' local Docker tag '${candidate.localTag}' ID mismatch before startup: expected '${candidate.imageId}' (or manifest '${candidate.platformManifestDigest}'${options.expectedMultiArchIndexDigest !== undefined ? `, or index '${options.expectedMultiArchIndexDigest}'` : ""}), observed '${loadedImageId}'.`,
       );
     }
-    if (loadedImagePlatform !== candidate.platform) {
+    const isMultiArchIndexInspect =
+      options.expectedMultiArchIndexDigest !== undefined &&
+      loadedImageId === options.expectedMultiArchIndexDigest;
+    if (
+      loadedImagePlatform !== "/" &&
+      loadedImagePlatform !== candidate.platform &&
+      !isMultiArchIndexInspect
+    ) {
       throw new Error(
         `Hub instance '${instanceName}' local Docker tag '${candidate.localTag}' platform mismatch before startup: expected '${candidate.platform}', observed '${loadedImagePlatform}'.`,
       );
@@ -864,6 +927,7 @@ export async function startIsolatedHubCompose(options: {
       containerId: activeContainerId,
       candidate,
       expectedProductVersion: productVersion,
+      expectedMultiArchIndexDigest: options.expectedMultiArchIndexDigest,
     });
   } catch (error) {
     await cleanup();
@@ -985,6 +1049,7 @@ export async function startIsolatedHubCompose(options: {
         containerId: activeContainerId,
         candidate,
         expectedProductVersion: productVersion,
+        expectedMultiArchIndexDigest: options.expectedMultiArchIndexDigest,
       });
     },
     waitForReady,

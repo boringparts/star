@@ -85,6 +85,7 @@ import {
   allocateDualHubInstanceCandidates,
   dockerImageExists,
   inspectDockerImageId,
+  isExpectedDockerImageId,
   startIsolatedHubCompose,
   verifyDualHubInstanceIdentities,
   type RunningHub,
@@ -476,9 +477,11 @@ export async function runJointArtifactAcceptance(
           true,
           `Expected prepared Hub candidate image '${candidate.localTag}' (${candidate.platform}) to be loaded before acceptance tests`,
         );
+        const observedImageId = await inspectDockerImageId(candidate.localTag);
         assert.equal(
-          await inspectDockerImageId(candidate.localTag),
-          candidate.imageId,
+          isExpectedDockerImageId({ observedImageId, candidate }),
+          true,
+          `Pre-loaded Hub candidate image '${candidate.localTag}' (${candidate.platform}) ID mismatch: expected '${candidate.imageId}' or '${candidate.platformManifestDigest}', observed '${observedImageId}'`,
         );
       }
 
@@ -641,10 +644,18 @@ export async function runJointArtifactAcceptance(
           true,
           `Expected pulled public Hub image '${candidate.localTag}' (${label}, ${candidate.platform}) to exist locally before acceptance`,
         );
+        const observedImageId = await inspectDockerImageId(candidate.localTag);
+        const allowedMultiArchDigest = candidate.localTag.includes("@sha256:")
+          ? undefined
+          : multiArchIndexDigest;
         assert.equal(
-          await inspectDockerImageId(candidate.localTag),
-          candidate.imageId,
-          `Pre-pulled public Hub image '${candidate.localTag}' (${label}) ID mismatch`,
+          isExpectedDockerImageId({
+            observedImageId,
+            candidate,
+            expectedMultiArchIndexDigest: allowedMultiArchDigest,
+          }),
+          true,
+          `Pre-pulled public Hub image '${candidate.localTag}' (${label}) ID mismatch: expected '${candidate.imageId}', '${candidate.platformManifestDigest}'${allowedMultiArchDigest !== undefined ? `, or '${allowedMultiArchDigest}'` : ""}, observed '${observedImageId}'`,
         );
       }
 
@@ -698,6 +709,11 @@ export async function runJointArtifactAcceptance(
       candidate: hubACandidate,
       productVersion,
       sourceComposePath,
+      ...(options.kind === "verified-public" &&
+      multiArchIndexDigest !== undefined &&
+      !hubACandidate.localTag.includes("@sha256:")
+        ? { expectedMultiArchIndexDigest: multiArchIndexDigest }
+        : {}),
       ...(hubAIngestToken !== undefined
         ? { ingestToken: hubAIngestToken }
         : {}),
@@ -709,6 +725,11 @@ export async function runJointArtifactAcceptance(
       candidate: hubBCandidate,
       productVersion,
       sourceComposePath,
+      ...(options.kind === "verified-public" &&
+      multiArchIndexDigest !== undefined &&
+      !hubBCandidate.localTag.includes("@sha256:")
+        ? { expectedMultiArchIndexDigest: multiArchIndexDigest }
+        : {}),
       ...(hubBIngestToken !== undefined
         ? { ingestToken: hubBIngestToken }
         : {}),

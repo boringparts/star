@@ -212,6 +212,7 @@ export type DockerPullPlatformInput = {
   readonly platform: HubPlatform;
   readonly platformManifestDigest: string;
   readonly expectedImageId: string;
+  readonly expectedMultiArchIndexDigest?: string | undefined;
   readonly usePlatformFlag: boolean;
   readonly isolatedEnv: Readonly<Record<string, string>>;
 };
@@ -1611,6 +1612,9 @@ async function inspectAndVerifyPulledImage(options: {
   readonly imageRef: string;
   readonly platform: HubPlatform;
   readonly expectedImageId: string;
+  readonly expectedPlatformManifestDigest: string;
+  readonly expectedMultiArchIndexDigest?: string | undefined;
+  readonly allowMultiArchIndexMatch: boolean;
   readonly isolatedEnv: Readonly<Record<string, string>>;
   readonly execCommand: ChildCommandExecutor;
 }): Promise<DockerPullPlatformOutput> {
@@ -1637,41 +1641,55 @@ async function inspectAndVerifyPulledImage(options: {
     );
   }
 
-  const [pulledImageId = "", os = "", architecture = ""] = inspectRes.stdout
-    .trim()
-    .split("|");
+  const [observedImageId = "", observedOs = "", observedArchitecture = ""] =
+    inspectRes.stdout.trim().split("|");
   const expectedArch = platformToExpectedArch(options.platform);
 
-  if (pulledImageId !== options.expectedImageId) {
+  const matchedConfigId = observedImageId === options.expectedImageId;
+  const matchedPlatformManifest =
+    observedImageId === options.expectedPlatformManifestDigest;
+  const matchedMultiArchIndex =
+    options.allowMultiArchIndexMatch &&
+    options.expectedMultiArchIndexDigest !== undefined &&
+    observedImageId === options.expectedMultiArchIndexDigest;
+
+  if (!matchedConfigId && !matchedPlatformManifest && !matchedMultiArchIndex) {
     throw new PublicVerificationError(
       "PUBLIC_GHCR_DIGEST_MISMATCH",
-      `Pulled container image ID mismatch for '${options.imageRef}' (${options.platform}): expected ${options.expectedImageId}, got ${pulledImageId}.`,
+      `Pulled container image ID mismatch for '${options.imageRef}' (${options.platform}): expected ${options.expectedImageId} (or platform manifest ${options.expectedPlatformManifestDigest}${options.allowMultiArchIndexMatch && options.expectedMultiArchIndexDigest !== undefined ? `, or index ${options.expectedMultiArchIndexDigest}` : ""}), got ${observedImageId}.`,
       { subject: options.imageRef },
     );
   }
-  if (os !== expectedArch.os || architecture !== expectedArch.architecture) {
+
+  const hasNonEmptyPlatform =
+    observedOs.length > 0 || observedArchitecture.length > 0;
+  if (
+    (!matchedMultiArchIndex || hasNonEmptyPlatform) &&
+    (observedOs !== expectedArch.os ||
+      observedArchitecture !== expectedArch.architecture)
+  ) {
     throw new PublicVerificationError(
       "PUBLIC_GHCR_DIGEST_MISMATCH",
-      `Pulled container image OS/architecture mismatch for '${options.imageRef}': expected ${expectedArch.os}/${expectedArch.architecture}, got ${os}/${architecture}.`,
+      `Pulled container image OS/architecture mismatch for '${options.imageRef}': expected ${expectedArch.os}/${expectedArch.architecture}, got ${observedOs}/${observedArchitecture}.`,
       { subject: options.imageRef },
     );
   }
 
   return {
     imageRef: options.imageRef,
-    pulledImageId,
-    os,
-    architecture,
+    pulledImageId: options.expectedImageId,
+    os: expectedArch.os,
+    architecture: expectedArch.architecture,
   };
 }
 
 /**
  * Default container puller using an isolated zero-credential `DOCKER_CONFIG`.
  * When `usePlatformFlag` is enabled, pulls `--platform <arch> <tagRef>`,
- * immediately verifies its image ID and OS/architecture before pulling the
- * immutable `@<platformManifestDigest>` ref (so subsequent host-arch `:tag`
- * pulls under overlay2 do not overwrite the local reference), and verifies the
- * pinned digest ref as well.
+ * immediately verifies its image ID (or containerd manifest/index digest) and
+ * OS/architecture before pulling the immutable `@<platformManifestDigest>` ref
+ * (so subsequent host-arch `:tag` pulls under overlay2 do not overwrite the
+ * local reference), and verifies the pinned digest ref as well.
  */
 export async function defaultDockerPullRunner(
   input: DockerPullPlatformInput,
@@ -1695,6 +1713,9 @@ export async function defaultDockerPullRunner(
       imageRef: tagRef,
       platform: input.platform,
       expectedImageId: input.expectedImageId,
+      expectedPlatformManifestDigest: input.platformManifestDigest,
+      expectedMultiArchIndexDigest: input.expectedMultiArchIndexDigest,
+      allowMultiArchIndexMatch: true,
       isolatedEnv: input.isolatedEnv,
       execCommand,
     });
@@ -1715,6 +1736,9 @@ export async function defaultDockerPullRunner(
       imageRef: digestRef,
       platform: input.platform,
       expectedImageId: input.expectedImageId,
+      expectedPlatformManifestDigest: input.platformManifestDigest,
+      expectedMultiArchIndexDigest: input.expectedMultiArchIndexDigest,
+      allowMultiArchIndexMatch: false,
       isolatedEnv: input.isolatedEnv,
       execCommand,
     });
@@ -1734,6 +1758,9 @@ export async function defaultDockerPullRunner(
     imageRef: tagRef,
     platform: input.platform,
     expectedImageId: input.expectedImageId,
+    expectedPlatformManifestDigest: input.platformManifestDigest,
+    expectedMultiArchIndexDigest: input.expectedMultiArchIndexDigest,
+    allowMultiArchIndexMatch: true,
     isolatedEnv: input.isolatedEnv,
     execCommand,
   });
@@ -2393,6 +2420,7 @@ export async function verifyPublicRelease(
         platform: platformSpec.platform,
         platformManifestDigest: platformSpec.platformManifestDigest,
         expectedImageId: platformSpec.imageId,
+        expectedMultiArchIndexDigest: ociVerified.indexDigest,
         usePlatformFlag,
         isolatedEnv: isolatedEnv.env,
       });

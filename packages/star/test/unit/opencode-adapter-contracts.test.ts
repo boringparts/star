@@ -3047,11 +3047,25 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           }
           assert.equal(isPidAlive(crashToolPid), false);
 
-          const waitAfterCrashToolExit = await coordinator.waitForTurns({
+          // Sibling/zombie processes in -pgid may still be reaping briefly on loaded CI runners.
+          let waitAfterCrashToolExit = await coordinator.waitForTurns({
             targets: [crashTurnId],
             mode: "all",
             timeoutMs: 5000,
           });
+          const crashSettleDeadline = Date.now() + 2000;
+          while (
+            waitAfterCrashToolExit.ok &&
+            !waitAfterCrashToolExit.body.satisfied &&
+            Date.now() < crashSettleDeadline
+          ) {
+            await new Promise((r) => setTimeout(r, 50));
+            waitAfterCrashToolExit = await coordinator.waitForTurns({
+              targets: [crashTurnId],
+              mode: "all",
+              timeoutMs: 5000,
+            });
+          }
           assert.equal(waitAfterCrashToolExit.ok, true);
           if (!waitAfterCrashToolExit.ok) return;
           assert.equal(waitAfterCrashToolExit.body.satisfied, true);

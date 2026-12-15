@@ -35,6 +35,7 @@ import {
 
 import {
   deterministicGzip,
+  inspectOciArchive,
   type CommandRunner,
 } from "../../scripts/release/oci-archive.ts";
 import {
@@ -999,6 +1000,68 @@ void describe("Dual-platform CI verification environment and Hub candidates", ()
             },
           }),
         (err: unknown) => err instanceof Error && err.message.includes("image"),
+      );
+      duplicateArm64AsAmd64 = false;
+
+      // Positive (Docker 29 containerd dual mode): docker load returns Loaded image: ... with
+      // containerd platformManifestDigest returned by docker image inspect, keeping canonical
+      // config imageId in hub-candidates.json while still rejecting drifted digests.
+      const containerdBatchDir = path.join(tempDir, "batch-containerd-dual");
+      const loadedManifestByTag = new Map<string, string>();
+      const containerdDualCommands: string[] = [];
+      const containerdVerified = await prepareHubCandidates({
+        workspaceRoot: workspaceDir,
+        batchDir: containerdBatchDir,
+        verifyPlatforms: "dual",
+        env: {},
+        runCommand: async (command, args, options) => {
+          containerdDualCommands.push(`${command} ${args.join(" ")}`);
+          if (command === "docker" && args[0] === "load") {
+            const archivePath = args[args.indexOf("-i") + 1]!;
+            const inspected = await inspectOciArchive({ archivePath });
+            loadedManifestByTag.set(
+              inspected.indexRefName,
+              inspected.platformManifestDigest,
+            );
+            assert.equal(
+              inspected.indexContainerdImageName,
+              `docker.io/library/${inspected.indexRefName}`,
+            );
+            return {
+              exitCode: 0,
+              stdout: `Loaded image: ${inspected.indexContainerdImageName}\n`,
+              stderr: "",
+            };
+          }
+          if (
+            command === "docker" &&
+            args[0] === "image" &&
+            args[1] === "inspect"
+          ) {
+            const tag = args.at(-1) ?? "";
+            const manifestDigest = loadedManifestByTag.get(tag) ?? "";
+            const plat = tag.endsWith("-arm64") ? "linux/arm64" : "linux/amd64";
+            return {
+              exitCode: 0,
+              stdout: `${manifestDigest}|${plat}|https://github.com/boringparts/star|MIT\n`,
+              stderr: "",
+            };
+          }
+          return await controlledRunner(command, args, options);
+        },
+      });
+      assert.equal(containerdVerified.platforms.length, 2);
+      assert.equal(
+        containerdVerified.platforms[0]?.imageId,
+        amd64Synth.configDigest,
+      );
+      assert.equal(
+        containerdVerified.platforms[1]?.imageId,
+        arm64Synth.configDigest,
+      );
+      assert.equal(
+        containerdDualCommands.some((cmd) => cmd.startsWith("docker tag")),
+        false,
       );
     } finally {
       await rm(tempDir, { recursive: true, force: true });

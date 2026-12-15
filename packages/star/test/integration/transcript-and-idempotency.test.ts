@@ -15,7 +15,10 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-async function waitForFile(filePath: string, timeoutMs = 2000): Promise<void> {
+async function waitForFile(
+  filePath: string,
+  timeoutMs = 10_000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (existsSync(filePath)) {

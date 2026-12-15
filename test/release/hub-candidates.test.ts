@@ -32,9 +32,11 @@ import {
 import { resolveReleaseBatchDir as resolveNpmReleaseBatchDir } from "@star/tooling-config/npm-candidates";
 
 import {
+  buildAndLoadNativeHubArchive,
   deterministicGzip,
   inspectOciArchive,
   normalizeOciArchive,
+  toContainerdImageName,
   type CommandRunner,
 } from "../../scripts/release/oci-archive.ts";
 import {
@@ -327,6 +329,10 @@ void describe("Hub candidates contract and native OCI archive preparation", () =
       assert.equal(inspected.ociLayoutVersion, "1.0.0");
       assert.equal(inspected.indexPlatform, "linux/amd64");
       assert.equal(inspected.indexRefName, localTag);
+      assert.equal(
+        inspected.indexContainerdImageName,
+        `docker.io/library/${localTag}`,
+      );
       assert.equal(inspected.imageId, synth.expectedConfigDigest);
       assert.equal(
         inspected.platformManifestDigest,
@@ -339,6 +345,57 @@ void describe("Hub candidates contract and native OCI archive preparation", () =
         "application/vnd.oci.image.layer.v1.tar+gzip",
       );
       assert.equal(inspected.layers[0]?.isGzip, true);
+
+      const { stdout: extractedIndexRaw } = await execFileAsync("tar", [
+        "-xOf",
+        outA,
+        "index.json",
+      ]);
+      const extractedIndex: unknown = JSON.parse(extractedIndexRaw);
+      assert.ok(
+        typeof extractedIndex === "object" &&
+          extractedIndex !== null &&
+          "manifests" in extractedIndex &&
+          Array.isArray(extractedIndex.manifests),
+      );
+      const firstDescriptor: unknown = extractedIndex.manifests[0];
+      assert.ok(
+        typeof firstDescriptor === "object" && firstDescriptor !== null,
+      );
+      assert.equal(
+        "digest" in firstDescriptor ? firstDescriptor.digest : undefined,
+        resA.platformManifestDigest,
+      );
+      assert.deepStrictEqual(
+        "annotations" in firstDescriptor
+          ? firstDescriptor.annotations
+          : undefined,
+        {
+          "io.containerd.image.name": `docker.io/library/${localTag}`,
+          "org.opencontainers.image.ref.name": localTag,
+        },
+      );
+
+      assert.equal(
+        toContainerdImageName("star-hub-candidate:8f40df4e6c03d4df-amd64"),
+        "docker.io/library/star-hub-candidate:8f40df4e6c03d4df-amd64",
+      );
+      assert.equal(
+        toContainerdImageName("boringparts/star-hub:0.1.0"),
+        "docker.io/boringparts/star-hub:0.1.0",
+      );
+      assert.equal(
+        toContainerdImageName("ghcr.io/boringparts/star-hub:0.1.0"),
+        "ghcr.io/boringparts/star-hub:0.1.0",
+      );
+      assert.equal(
+        toContainerdImageName("localhost:5000/star-hub:dev"),
+        "localhost:5000/star-hub:dev",
+      );
+      assert.equal(
+        toContainerdImageName("localhost/star-hub:dev"),
+        "localhost/star-hub:dev",
+      );
 
       const { stdout: archiveMembersRaw } = await execFileAsync("tar", [
         "-tf",
@@ -688,6 +745,90 @@ void describe("Hub candidates contract and native OCI archive preparation", () =
             runCommand: controlledRunner,
           }),
         /Loaded Docker image platform mismatch/u,
+      );
+
+      // Positive (Docker 29 containerd): docker load prints Loaded image ID -> defensive docker tag,
+      // and docker image inspect returns platformManifestDigest (plus '/' fallback platform).
+      const containerdCommands: string[] = [];
+      let loadedArchiveManifestDigest = "";
+      const containerdBatchDir = path.join(tempDir, "batch-containerd");
+      const containerdCandidate = await buildAndLoadNativeHubArchive({
+        workspaceRoot: workspaceDir,
+        platform: "linux/amd64",
+        localTag: "star-hub-candidate:8f40df4e6c03d4df-amd64",
+        batchDir: containerdBatchDir,
+        relativeArchivePath: "oci/star-hub-linux-amd64.oci.tar",
+        expectedOciLabels: EXPECTED_HUB_OCI_LABELS,
+        runCommand: async (command, args, options) => {
+          containerdCommands.push(`${command} ${args.join(" ")}`);
+          if (
+            command === "docker" &&
+            args[0] === "buildx" &&
+            args[1] === "inspect"
+          ) {
+            return {
+              exitCode: 0,
+              stdout:
+                "Name: containerd-builder\nDriver: docker-container\nStatus: running\n",
+              stderr: "",
+            };
+          }
+          if (
+            command === "docker" &&
+            args[0] === "buildx" &&
+            args[1] === "build"
+          ) {
+            const outputIdx = args.indexOf("--output");
+            const destTar = (args[outputIdx + 1] ?? "").replace(
+              /^type=oci,dest=/u,
+              "",
+            );
+            await writeFile(destTar, await readFile(rawArchiveSource));
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (command === "docker" && args[0] === "load") {
+            const archivePath = args[args.indexOf("-i") + 1]!;
+            const inspected = await inspectOciArchive({ archivePath });
+            loadedArchiveManifestDigest = inspected.platformManifestDigest;
+            return {
+              exitCode: 0,
+              stdout: `Loaded image ID: ${loadedArchiveManifestDigest}\n`,
+              stderr: "",
+            };
+          }
+          if (command === "docker" && args[0] === "tag") {
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (
+            command === "docker" &&
+            args[0] === "image" &&
+            args[1] === "inspect"
+          ) {
+            return {
+              exitCode: 0,
+              stdout: `${loadedArchiveManifestDigest}|/|https://github.com/boringparts/star|MIT\n`,
+              stderr: "",
+            };
+          }
+          if (command === "tar") {
+            const { stdout, stderr } = await execFileAsync(command, [...args], {
+              cwd: options?.cwd,
+            });
+            return { exitCode: 0, stdout, stderr };
+          }
+          throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+        },
+      });
+      assert.equal(containerdCandidate.imageId, synth.expectedConfigDigest);
+      assert.equal(
+        containerdCandidate.platformManifestDigest,
+        loadedArchiveManifestDigest,
+      );
+      assert.ok(
+        containerdCommands.includes(
+          `docker tag ${loadedArchiveManifestDigest} star-hub-candidate:8f40df4e6c03d4df-amd64`,
+        ),
+        `Expected defensive docker tag on Loaded image ID output, got:\n${containerdCommands.join("\n")}`,
       );
     } finally {
       await rm(tempDir, { recursive: true, force: true });

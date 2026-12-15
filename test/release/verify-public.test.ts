@@ -1429,6 +1429,175 @@ void describe("Public consumer release verification (controlled offline drills)"
         expectedCode,
       );
     }
+
+    // 6. Docker 29 containerd image store compatibility:
+    //    - usePlatformFlag=true accepts multiArchIndexDigest (with empty or matching OS/arch) on tagRef
+    //      followed by platformManifestDigest on digestRef, returning canonical expectedImageId.
+    //    - usePlatformFlag=false accepts multiArchIndexDigest on tagRef (with matching or empty OS/arch),
+    //      returning canonical expectedImageId.
+    //    - Rejects multiArchIndexDigest on digestRef and rejects drifted digests or mismatched arch.
+    const multiArchIndexDigest = `sha256:${"5".repeat(64)}`;
+    {
+      let inspectCount = 0;
+      const nonHostOutput = await defaultDockerPullRunner(
+        {
+          registryHost: "ghcr.io",
+          repository: "boringparts/star-hub",
+          tag: "0.1.0",
+          platform: "linux/arm64",
+          platformManifestDigest: arm64ManifestDigest,
+          expectedImageId: arm64ImageId,
+          expectedMultiArchIndexDigest: multiArchIndexDigest,
+          usePlatformFlag: true,
+          isolatedEnv,
+        },
+        async (_command, args) => {
+          if (args[0] === "image" && args[1] === "inspect") {
+            inspectCount += 1;
+            return {
+              exitCode: 0,
+              stdout:
+                inspectCount === 1
+                  ? `${multiArchIndexDigest}||\n`
+                  : `${arm64ManifestDigest}|linux|arm64\n`,
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      );
+      assert.equal(inspectCount, 2);
+      assert.deepStrictEqual(nonHostOutput, {
+        imageRef: `ghcr.io/boringparts/star-hub@${arm64ManifestDigest}`,
+        pulledImageId: arm64ImageId,
+        os: "linux",
+        architecture: "arm64",
+      });
+
+      const hostOutput = await defaultDockerPullRunner(
+        {
+          registryHost: "ghcr.io",
+          repository: "boringparts/star-hub",
+          tag: "0.1.0",
+          platform: "linux/amd64",
+          platformManifestDigest: amd64ManifestDigest,
+          expectedImageId: amd64ImageId,
+          expectedMultiArchIndexDigest: multiArchIndexDigest,
+          usePlatformFlag: false,
+          isolatedEnv,
+        },
+        async (_command, args) => {
+          if (args[0] === "image" && args[1] === "inspect") {
+            return {
+              exitCode: 0,
+              stdout: `${multiArchIndexDigest}|linux|amd64\n`,
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      );
+      assert.deepStrictEqual(hostOutput, {
+        imageRef: "ghcr.io/boringparts/star-hub:0.1.0",
+        pulledImageId: amd64ImageId,
+        os: "linux",
+        architecture: "amd64",
+      });
+
+      // Reject multiArchIndexDigest when inspecting pinned digestRef.
+      let digestInspectCount = 0;
+      await expectPublicError(
+        () =>
+          defaultDockerPullRunner(
+            {
+              registryHost: "ghcr.io",
+              repository: "boringparts/star-hub",
+              tag: "0.1.0",
+              platform: "linux/arm64",
+              platformManifestDigest: arm64ManifestDigest,
+              expectedImageId: arm64ImageId,
+              expectedMultiArchIndexDigest: multiArchIndexDigest,
+              usePlatformFlag: true,
+              isolatedEnv,
+            },
+            async (_command, args) => {
+              if (args[0] === "image" && args[1] === "inspect") {
+                digestInspectCount += 1;
+                return {
+                  exitCode: 0,
+                  stdout:
+                    digestInspectCount === 1
+                      ? `${multiArchIndexDigest}|linux|arm64\n`
+                      : `${multiArchIndexDigest}|linux|arm64\n`,
+                  stderr: "",
+                };
+              }
+              return { exitCode: 0, stdout: "", stderr: "" };
+            },
+          ),
+        "PUBLIC_GHCR_DIGEST_MISMATCH",
+      );
+      assert.equal(digestInspectCount, 2);
+
+      // Reject drifted digest on containerd host pull.
+      const driftedContainerdDigest = `sha256:${"d".repeat(64)}`;
+      await expectPublicError(
+        () =>
+          defaultDockerPullRunner(
+            {
+              registryHost: "ghcr.io",
+              repository: "boringparts/star-hub",
+              tag: "0.1.0",
+              platform: "linux/amd64",
+              platformManifestDigest: amd64ManifestDigest,
+              expectedImageId: amd64ImageId,
+              expectedMultiArchIndexDigest: multiArchIndexDigest,
+              usePlatformFlag: false,
+              isolatedEnv,
+            },
+            async (_command, args) => {
+              if (args[0] === "image" && args[1] === "inspect") {
+                return {
+                  exitCode: 0,
+                  stdout: `${driftedContainerdDigest}|linux|amd64\n`,
+                  stderr: "",
+                };
+              }
+              return { exitCode: 0, stdout: "", stderr: "" };
+            },
+          ),
+        "PUBLIC_GHCR_DIGEST_MISMATCH",
+      );
+
+      // Reject mismatched non-empty arch on multi-arch index tagRef.
+      await expectPublicError(
+        () =>
+          defaultDockerPullRunner(
+            {
+              registryHost: "ghcr.io",
+              repository: "boringparts/star-hub",
+              tag: "0.1.0",
+              platform: "linux/arm64",
+              platformManifestDigest: arm64ManifestDigest,
+              expectedImageId: arm64ImageId,
+              expectedMultiArchIndexDigest: multiArchIndexDigest,
+              usePlatformFlag: true,
+              isolatedEnv,
+            },
+            async (_command, args) => {
+              if (args[0] === "image" && args[1] === "inspect") {
+                return {
+                  exitCode: 0,
+                  stdout: `${multiArchIndexDigest}|linux|amd64\n`,
+                  stderr: "",
+                };
+              }
+              return { exitCode: 0, stdout: "", stderr: "" };
+            },
+          ),
+        "PUBLIC_GHCR_DIGEST_MISMATCH",
+      );
+    }
   });
 
   void it("Positive full E2E drill: real packed tarballs + real runtime deps + real dual-Hub Compose containers under zero-credential isolation", async (t) => {
@@ -1830,8 +1999,13 @@ void describe("Public consumer release verification (controlled offline drills)"
         process.arch === "arm64" ? "linux/arm64" : "linux/amd64";
       assert.notEqual(nonHostCall.platform, expectedHostPlatform);
       assert.equal(nonHostCall.usePlatformFlag, true);
+      assert.equal(
+        nonHostCall.expectedMultiArchIndexDigest,
+        fixture.indexDigest,
+      );
       assert.equal(hostCall.platform, expectedHostPlatform);
       assert.equal(hostCall.usePlatformFlag, false);
+      assert.equal(hostCall.expectedMultiArchIndexDigest, fixture.indexDigest);
 
       // Even if a higher 0.3.0 version also exists, latest pointing to verified 0.2.0 (> 0.1.0) remains valid.
       const star030 = await packSyntheticNpmPackage({

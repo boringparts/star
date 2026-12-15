@@ -27,6 +27,7 @@ import {
   dockerImageExists,
   inspectComposeConfig,
   inspectDockerImageId,
+  isExpectedDockerImageId,
   makeStandaloneComposeEnv,
   prepareIsolatedComposeWorkspace,
   startIsolatedHubCompose,
@@ -94,9 +95,11 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
         true,
         `Expected prepared Hub candidate image '${candidate.localTag}' (${candidate.platform}) to be loaded before e2e tests`,
       );
+      const observedImageId = await inspectDockerImageId(candidate.localTag);
       assert.equal(
-        await inspectDockerImageId(candidate.localTag),
-        candidate.imageId,
+        isExpectedDockerImageId({ observedImageId, candidate }),
+        true,
+        `Expected loaded candidate '${candidate.localTag}' ID to match '${candidate.imageId}' or '${candidate.platformManifestDigest}', got '${observedImageId}'`,
       );
     }
     nativeCandidate = selectHubCandidateForPlatform(candidates);
@@ -110,9 +113,11 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
           true,
           `Shared candidate image '${candidate.localTag}' (${candidate.platform}) must remain intact after instance cleanups`,
         );
+        const observedImageId = await inspectDockerImageId(candidate.localTag);
         assert.equal(
-          await inspectDockerImageId(candidate.localTag),
-          candidate.imageId,
+          isExpectedDockerImageId({ observedImageId, candidate }),
+          true,
+          `Expected loaded candidate '${candidate.localTag}' ID to match '${candidate.imageId}' or '${candidate.platformManifestDigest}', got '${observedImageId}'`,
         );
       }
     }
@@ -349,9 +354,16 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       await secondaryHub.cleanup();
       secondaryHub = undefined;
       assert.equal(await dockerImageExists(nativeCandidate.localTag), true);
+      const observedNativeImageId = await inspectDockerImageId(
+        nativeCandidate.localTag,
+      );
       assert.equal(
-        await inspectDockerImageId(nativeCandidate.localTag),
-        nativeCandidate.imageId,
+        isExpectedDockerImageId({
+          observedImageId: observedNativeImageId,
+          candidate: nativeCandidate,
+        }),
+        true,
+        `Expected native candidate '${nativeCandidate.localTag}' ID to match '${nativeCandidate.imageId}' or '${nativeCandidate.platformManifestDigest}', got '${observedNativeImageId}'`,
       );
       const healthDuringSecondaryCleanup = await fetch(
         `${primaryHub.baseUrl}/healthz`,

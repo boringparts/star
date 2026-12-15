@@ -8,6 +8,7 @@ import type {
 
 import {
   allocateDualHubInstanceCandidates,
+  isExpectedDockerImageId,
   makeStandaloneComposeEnv,
   verifyDualHubInstanceIdentities,
   verifyHubContainerIdentity,
@@ -58,6 +59,24 @@ function makeIdentity(
   };
 }
 
+function makeExecSuccess(arch: "x64" | "arm64"): HubDockerCommandRunner {
+  return async (args) => {
+    if (args[0] === "exec") {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          platform: "linux",
+          arch,
+          name: "@star/api",
+          version: "0.1.0",
+        }),
+        stderr: "",
+      };
+    }
+    throw new Error(`Unexpected docker command: ${args.join(" ")}`);
+  };
+}
+
 void describe("Hub runtime identity and standalone compose verification", () => {
   void it("passes when container Image, OS, Node arch, package name, and version match the candidate", async () => {
     const candidate = makeCandidate();
@@ -92,6 +111,192 @@ void describe("Hub runtime identity and standalone compose verification", () => 
     assert.equal(result.observedImageId, candidate.imageId);
     assert.equal(result.observedNodeArch, "x64");
     assert.equal(result.observedServiceVersion, "0.1.0");
+  });
+
+  void it("supports Docker 29 containerd ImageManifestDescriptor.Digest for single-arch and multi-arch hubA/hubB and rejects descriptor or unverified index mismatches", async () => {
+    const amd64Candidate = makeCandidate({
+      platform: "linux/amd64",
+      architecture: "amd64",
+      expectedNodeArch: "x64",
+      localTag: "ghcr.io/boringparts/star-hub:0.1.0",
+      imageId: `sha256:${"2".repeat(64)}`,
+      platformManifestDigest: `sha256:${"3".repeat(64)}`,
+    });
+    const arm64Candidate = makeCandidate({
+      platform: "linux/arm64",
+      architecture: "arm64",
+      expectedNodeArch: "arm64",
+      localTag: `ghcr.io/boringparts/star-hub@sha256:${"5".repeat(64)}`,
+      imageId: `sha256:${"4".repeat(64)}`,
+      platformManifestDigest: `sha256:${"5".repeat(64)}`,
+    });
+    const multiArchIndexDigest = `sha256:${"6".repeat(64)}`;
+
+    assert.equal(
+      isExpectedDockerImageId({
+        observedImageId: amd64Candidate.platformManifestDigest,
+        candidate: amd64Candidate,
+      }),
+      true,
+    );
+    assert.equal(
+      isExpectedDockerImageId({
+        observedImageId: multiArchIndexDigest,
+        candidate: amd64Candidate,
+        expectedMultiArchIndexDigest: multiArchIndexDigest,
+      }),
+      true,
+    );
+    assert.equal(
+      isExpectedDockerImageId({
+        observedImageId: multiArchIndexDigest,
+        candidate: amd64Candidate,
+      }),
+      false,
+    );
+
+    // Single-arch containerd inspect: .Image == platformManifestDigest, .ImageManifestDescriptor.Digest == platformManifestDigest.
+    const singleArchResult = await verifyHubContainerIdentity({
+      instanceName: "hubSingle",
+      containerId: "container-single",
+      candidate: amd64Candidate,
+      expectedProductVersion: "0.1.0",
+      runDocker: async (args) => {
+        if (args[0] === "inspect") {
+          assert.equal(
+            args[2],
+            "{{.Image}}|{{if .ImageManifestDescriptor}}{{.ImageManifestDescriptor.Digest}}{{end}}",
+          );
+          return {
+            exitCode: 0,
+            stdout: `${amd64Candidate.platformManifestDigest}|${amd64Candidate.platformManifestDigest}\n`,
+            stderr: "",
+          };
+        }
+        return await makeExecSuccess("x64")(args);
+      },
+    });
+    assert.equal(singleArchResult.observedImageId, amd64Candidate.imageId);
+
+    // verified-public dual-arch hubA (:tag): .Image == multiArchIndexDigest and ImageManifestDescriptor.Digest == amd64.platformManifestDigest.
+    const hubAResult = await verifyHubContainerIdentity({
+      instanceName: "hubA",
+      containerId: "container-a",
+      candidate: amd64Candidate,
+      expectedProductVersion: "0.1.0",
+      expectedMultiArchIndexDigest: multiArchIndexDigest,
+      runDocker: async (args) => {
+        if (args[0] === "inspect") {
+          return {
+            exitCode: 0,
+            stdout: `${multiArchIndexDigest}|${amd64Candidate.platformManifestDigest}\n`,
+            stderr: "",
+          };
+        }
+        return await makeExecSuccess("x64")(args);
+      },
+    });
+    assert.equal(hubAResult.observedImageId, amd64Candidate.imageId);
+    assert.equal(hubAResult.observedNodeArch, "x64");
+
+    // verified-public dual-arch hubB (@digest): .Image == arm64.platformManifestDigest and ImageManifestDescriptor.Digest == arm64.platformManifestDigest.
+    const hubBResult = await verifyHubContainerIdentity({
+      instanceName: "hubB",
+      containerId: "container-b",
+      candidate: arm64Candidate,
+      expectedProductVersion: "0.1.0",
+      runDocker: async (args) => {
+        if (args[0] === "inspect") {
+          return {
+            exitCode: 0,
+            stdout: `${arm64Candidate.platformManifestDigest}|${arm64Candidate.platformManifestDigest}\n`,
+            stderr: "",
+          };
+        }
+        return await makeExecSuccess("arm64")(args);
+      },
+    });
+    assert.equal(hubBResult.observedImageId, arm64Candidate.imageId);
+    assert.equal(hubBResult.observedNodeArch, "arm64");
+
+    // Reject ImageManifestDescriptor.Digest mismatch (e.g., arm64 manifest running inside hubA).
+    await assert.rejects(
+      () =>
+        verifyHubContainerIdentity({
+          instanceName: "hubA",
+          containerId: "container-a",
+          candidate: amd64Candidate,
+          expectedProductVersion: "0.1.0",
+          expectedMultiArchIndexDigest: multiArchIndexDigest,
+          runDocker: async (args) => {
+            if (args[0] === "inspect") {
+              return {
+                exitCode: 0,
+                stdout: `${multiArchIndexDigest}|${arm64Candidate.platformManifestDigest}\n`,
+                stderr: "",
+              };
+            }
+            return await makeExecSuccess("x64")(args);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("hubA") &&
+        err.message.includes(amd64Candidate.platformManifestDigest) &&
+        err.message.includes(arm64Candidate.platformManifestDigest),
+    );
+
+    // Reject multi-arch index .Image when ImageManifestDescriptor.Digest is missing.
+    await assert.rejects(
+      () =>
+        verifyHubContainerIdentity({
+          instanceName: "hubA",
+          containerId: "container-a",
+          candidate: amd64Candidate,
+          expectedProductVersion: "0.1.0",
+          expectedMultiArchIndexDigest: multiArchIndexDigest,
+          runDocker: async (args) => {
+            if (args[0] === "inspect") {
+              return {
+                exitCode: 0,
+                stdout: `${multiArchIndexDigest}|\n`,
+                stderr: "",
+              };
+            }
+            return await makeExecSuccess("x64")(args);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("hubA") &&
+        err.message.includes(amd64Candidate.imageId) &&
+        err.message.includes(multiArchIndexDigest),
+    );
+
+    // Reject multi-arch index .Image when expectedMultiArchIndexDigest is not authorized.
+    await assert.rejects(
+      () =>
+        verifyHubContainerIdentity({
+          instanceName: "hubA",
+          containerId: "container-a",
+          candidate: amd64Candidate,
+          expectedProductVersion: "0.1.0",
+          runDocker: async (args) => {
+            if (args[0] === "inspect") {
+              return {
+                exitCode: 0,
+                stdout: `${multiArchIndexDigest}|${amd64Candidate.platformManifestDigest}\n`,
+                stderr: "",
+              };
+            }
+            return await makeExecSuccess("x64")(args);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("hubA") &&
+        err.message.includes(multiArchIndexDigest),
+    );
   });
 
   void it("fails with instance-specific diagnostics on image ID drift, architecture mismatch, OS mismatch, version mismatch, and probe failure", async () => {

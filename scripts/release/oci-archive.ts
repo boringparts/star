@@ -53,6 +53,7 @@ export type InspectedOciArchive = {
   readonly ociLayoutVersion: string;
   readonly indexPlatform: HubPlatform;
   readonly indexRefName: string;
+  readonly indexContainerdImageName: string;
   readonly imageId: string;
   readonly platformManifestDigest: string;
   readonly platformManifestByteLength: number;
@@ -90,6 +91,27 @@ function parseSha256Hex(digest: string, label: string): string {
 
 function isGzipBuffer(bytes: Uint8Array): boolean {
   return bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/**
+ * Normalizes a Docker image reference into the canonical `io.containerd.image.name`
+ * annotation required by Docker 29's `containerd` image store during `docker load`.
+ */
+export function toContainerdImageName(ref: string): string {
+  const trimmed = ref.trim();
+  const slashIndex = trimmed.indexOf("/");
+  if (slashIndex === -1) {
+    return `docker.io/library/${trimmed}`;
+  }
+  const firstSegment = trimmed.slice(0, slashIndex);
+  if (
+    !firstSegment.includes(".") &&
+    !firstSegment.includes(":") &&
+    firstSegment !== "localhost"
+  ) {
+    return `docker.io/${trimmed}`;
+  }
+  return trimmed;
 }
 
 /**
@@ -686,6 +708,9 @@ export async function normalizeOciArchive(options: {
               architecture: expectedArch.architecture,
             },
             annotations: {
+              "io.containerd.image.name": toContainerdImageName(
+                options.localTag,
+              ),
               "org.opencontainers.image.ref.name": options.localTag,
             },
           },
@@ -804,6 +829,10 @@ export async function inspectOciArchive(options: {
       typeof indexAnnotations["org.opencontainers.image.ref.name"] === "string"
         ? indexAnnotations["org.opencontainers.image.ref.name"]
         : "";
+    const indexContainerdImageName =
+      typeof indexAnnotations["io.containerd.image.name"] === "string"
+        ? indexAnnotations["io.containerd.image.name"]
+        : "";
 
     const manifestHex = parseSha256Hex(indexDesc.digest, "index.json digest");
     const manifestBytes = await readFile(
@@ -893,6 +922,7 @@ export async function inspectOciArchive(options: {
       ociLayoutVersion: ociLayout.imageLayoutVersion,
       indexPlatform,
       indexRefName,
+      indexContainerdImageName,
       imageId,
       platformManifestDigest: actualManifestDigest,
       platformManifestByteLength: manifestBytes.byteLength,
@@ -911,7 +941,8 @@ export async function inspectOciArchive(options: {
 /**
  * Builds the Hub production image from the root `Dockerfile`, packages it into a
  * dual-compatible `.oci.tar`, loads it into the local Docker daemon via `docker load`,
- * and verifies `Id === imageId`, platform, and OCI metadata labels.
+ * and verifies image digest (`imageId` on overlay2 or `platformManifestDigest` on
+ * containerd), platform, and OCI metadata labels.
  */
 export async function buildAndLoadNativeHubArchive(options: {
   readonly workspaceRoot: string;
@@ -1013,11 +1044,40 @@ export async function buildAndLoadNativeHubArchive(options: {
       runCommand,
     });
 
-    await runChecked(runCommand, "docker", ["load", "-i", outputArchivePath], {
-      cwd: options.workspaceRoot,
-      env: options.env,
-      timeoutMs: 300_000,
-    });
+    const loadResult = await runChecked(
+      runCommand,
+      "docker",
+      ["load", "-i", outputArchivePath],
+      {
+        cwd: options.workspaceRoot,
+        env: options.env,
+        timeoutMs: 300_000,
+      },
+    );
+
+    const loadedIdMatch = /Loaded image ID:\s*(sha256:[0-9a-f]{64})/iu.exec(
+      loadResult.stdout,
+    );
+    const escapedLocalTag = options.localTag.replace(
+      /[.*+?^${}()|[\]\\]/gu,
+      "\\$&",
+    );
+    const hasLoadedImageTag = new RegExp(
+      `Loaded image:.*${escapedLocalTag}`,
+      "iu",
+    ).test(loadResult.stdout);
+    if (loadedIdMatch?.[1] !== undefined && !hasLoadedImageTag) {
+      await runChecked(
+        runCommand,
+        "docker",
+        ["tag", loadedIdMatch[1], options.localTag],
+        {
+          cwd: options.workspaceRoot,
+          env: options.env,
+          timeoutMs: 30_000,
+        },
+      );
+    }
 
     const inspectResult = await runChecked(
       runCommand,
@@ -1043,12 +1103,15 @@ export async function buildAndLoadNativeHubArchive(options: {
       loadedLicenseLabel = "",
     ] = inspectResult.stdout.trim().split("|");
 
-    if (loadedImageId !== normalized.imageId) {
+    if (
+      loadedImageId !== normalized.imageId &&
+      loadedImageId !== normalized.platformManifestDigest
+    ) {
       throw new Error(
-        `Loaded Docker image ID mismatch for '${options.localTag}': expected ${normalized.imageId}, observed '${loadedImageId}'.`,
+        `Loaded Docker image ID mismatch for '${options.localTag}': expected ${normalized.imageId} (or platform manifest ${normalized.platformManifestDigest}), observed '${loadedImageId}'.`,
       );
     }
-    if (loadedPlatform !== options.platform) {
+    if (loadedPlatform !== "/" && loadedPlatform !== options.platform) {
       throw new Error(
         `Loaded Docker image platform mismatch for '${options.localTag}': expected ${options.platform}, observed '${loadedPlatform}'.`,
       );
