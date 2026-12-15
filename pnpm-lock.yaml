@@ -184,8 +184,8 @@ settings:
 catalogs:
   default:
     '@boringparts/cli-contract':
-      specifier: 0.7.0
-      version: 0.7.0
+      specifier: 0.7.2
+      version: 0.7.2
     '@boringparts/verule':
       specifier: 0.2.1
       version: 0.2.1
@@ -352,7 +352,7 @@ importers:
     dependencies:
       '@boringparts/cli-contract':
         specifier: 'catalog:'
-        version: 0.7.0
+        version: 0.7.2
       '@hono/node-server':
         specifier: 'catalog:'
         version: 2.1.11(hono@4.13.23)
@@ -395,7 +395,7 @@ importers:
     dependencies:
       '@boringparts/cli-contract':
         specifier: 'catalog:'
-        version: 0.7.0
+        version: 0.7.2
       hono:
         specifier: 'catalog:'
         version: 4.13.23
@@ -456,6 +456,10 @@ packages:
 
   '@boringparts/cli-contract@0.7.0':
     resolution: {integrity: sha512-ZOvdqHGKY0DHIigEOhqswWxma+Fz7fowsIg4ci4mF1Ier6NmWbVpGDATtPfPbMs75wQukejml/zCCX2ujxhFRg==}
+    engines: {node: '>=24.0.0'}
+
+  '@boringparts/cli-contract@0.7.2':
+    resolution: {integrity: sha512-8ZWVLpLCGdnsGw/2lryQTbRQUmfRS+drG3YEmcJvXR3F2vK10ToSczKXHrfePxpgMDFdXFrMTs2WCId3UPy0zw==}
     engines: {node: '>=24.0.0'}
 
   '@boringparts/verule@0.2.1':
@@ -1392,6 +1396,10 @@ packages:
 snapshots:
 
   '@boringparts/cli-contract@0.7.0':
+    dependencies:
+      '@standard-schema/spec': 1.1.0
+
+  '@boringparts/cli-contract@0.7.2':
     dependencies:
       '@standard-schema/spec': 1.1.0
 
