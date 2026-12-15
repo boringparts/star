@@ -33,7 +33,7 @@ catalog:
   "@hono/node-server": ^2.1.11
   "@types/node": ^26.0.0
   hono: ^4.13.23
-  oxfmt: ^0.81.0
+  oxfmt: ^0.82.0
   oxlint: 1.96.0
   tsrs: 7.1.0-beta.tsrs6
   turbo: 2.11.13
