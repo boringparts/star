@@ -15,11 +15,6 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import {
-  readVerifiedNpmCandidate,
-  resolveReleaseBatchDir,
-} from "@star/tooling-config/npm-candidates";
-
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { buildIsolatedPathWithoutHarnesses } from "../support/codex-test-env.ts";
 import { installFakeAcpBinaries } from "../support/fake-acp-harness.ts";
@@ -83,13 +78,8 @@ void test(
       mkdirSync(consumerHome, { recursive: true });
       mkdirSync(npmCacheDir, { recursive: true });
 
-      const batchDir = resolveReleaseBatchDir({ cwd: packageRoot });
-      const candidate = await readVerifiedNpmCandidate(
-        batchDir,
-        "@boringparts/star",
-        sourceManifest.version,
-      );
-      const tarballPath = candidate.tarballPath;
+      const tarballPath = path.join(tempRoot, "star.tgz");
+      runExec("pnpm", ["pack", "--out", tarballPath], packageRoot);
 
       const entries = runExec("tar", ["-tzf", tarballPath], tempRoot)
         .split(/\r?\n/u)
@@ -156,7 +146,7 @@ void test(
         readonly peerDependencies?: Readonly<Record<string, string>>;
       };
       assert.equal(packedManifest.name, "@boringparts/star");
-      assert.equal(packedManifest.version, candidate.package.version);
+      assert.equal(packedManifest.version, sourceManifest.version);
       assert.equal(packedManifest.private, undefined);
       assert.equal(packedManifest.license, "MIT");
       assert.deepStrictEqual(packedManifest.repository, {

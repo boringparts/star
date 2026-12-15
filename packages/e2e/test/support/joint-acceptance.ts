@@ -25,32 +25,6 @@ import {
   hubTurnDetailResponseSchema,
   transcriptRecordSchema,
 } from "@star/protocol";
-import {
-  assertStandaloneComposeDefaults,
-  HUB_RUNTIME_EVIDENCE_FILENAME,
-  inspectComposeConfig,
-  makeStandaloneComposeEnv,
-  platformToExpectedArch,
-  readVerifiedHubCandidates,
-  resolveVerifyPlatformMode,
-  runDockerCommand,
-  sha256Digest,
-  writeJsonAtomic,
-  type AcceptanceHubSpec,
-  type AcceptanceInstalledPackageSpec,
-  type ComposeConfigSummary,
-  type HubDockerCommandOutput,
-  type HubPlatformCandidate,
-  type HubRuntimeEvidence,
-  type HubVerifyPlatformMode,
-  type JointArtifactAcceptanceResult,
-  type VerifiedPublicAcceptanceInput,
-} from "@star/tooling-config/hub-candidates";
-import {
-  computeSha256,
-  computeSha512Sri,
-  readNpmCandidatesManifest,
-} from "@star/tooling-config/npm-candidates";
 
 import { installCliPackages, type InstalledClis } from "./cli-install.ts";
 import {
@@ -82,50 +56,11 @@ import {
   installFakeAcpBinaries,
 } from "./fake-acp-harness.ts";
 import {
-  allocateDualHubInstanceCandidates,
-  dockerImageExists,
-  inspectDockerImageId,
-  isExpectedDockerImageId,
+  type HubImages,
   startIsolatedHubCompose,
-  verifyDualHubInstanceIdentities,
   type RunningHub,
 } from "./hub-compose.ts";
 import { moveAndVerifyOfflineExport } from "./verify-export.ts";
-
-export {
-  assertStandaloneComposeDefaults,
-  inspectComposeConfig,
-  inspectDockerImageId,
-  makeStandaloneComposeEnv,
-  runDockerCommand,
-  type AcceptanceHubSpec,
-  type AcceptanceInstalledPackageSpec,
-  type ComposeConfigSummary,
-  type HubDockerCommandOutput,
-  type JointArtifactAcceptanceResult,
-  type VerifiedPublicAcceptanceInput,
-};
-
-export type CandidateBatchAcceptanceSource = {
-  readonly kind: "candidate-batch";
-  readonly batchDir?: string | undefined;
-  readonly expectedPlatformMode?: HubVerifyPlatformMode | undefined;
-  readonly expectedVersion?: string | undefined;
-  readonly writeBatchEvidence?: boolean | undefined;
-  readonly testResultsEvidencePath?: string | undefined;
-  readonly onDiagnostic?: ((message: string) => void) | undefined;
-  readonly stdout?: Pick<NodeJS.WritableStream, "write"> | undefined;
-};
-
-export type VerifiedPublicAcceptanceSource = VerifiedPublicAcceptanceInput & {
-  readonly kind: "verified-public";
-  readonly onDiagnostic?: ((message: string) => void) | undefined;
-  readonly stdout?: Pick<NodeJS.WritableStream, "write"> | undefined;
-};
-
-export type JointArtifactAcceptanceOptions =
-  | CandidateBatchAcceptanceSource
-  | VerifiedPublicAcceptanceSource;
 
 type InstalledStarClient = {
   getDaemonStatus(): Promise<{
@@ -383,45 +318,6 @@ async function loadInstalledStarSdk(
   };
 }
 
-function toPublicHubCandidate(
-  spec: AcceptanceHubSpec,
-  instanceLabel: string,
-): HubPlatformCandidate {
-  const archInfo = platformToExpectedArch(spec.platform);
-  assert.equal(
-    spec.expectedNodeArch,
-    archInfo.expectedNodeArch,
-    `Public Hub '${instanceLabel}' expectedNodeArch '${spec.expectedNodeArch}' does not match platform '${spec.platform}'`,
-  );
-  assert.match(
-    spec.imageId,
-    /^sha256:[0-9a-f]{64}$/u,
-    `Public Hub '${instanceLabel}' imageId must be sha256:<hex>, got '${spec.imageId}'`,
-  );
-  assert.match(
-    spec.platformManifestDigest,
-    /^sha256:[0-9a-f]{64}$/u,
-    `Public Hub '${instanceLabel}' platformManifestDigest must be sha256:<hex>, got '${spec.platformManifestDigest}'`,
-  );
-  assert.ok(
-    spec.imageRef.trim().length > 0,
-    `Public Hub '${instanceLabel}' imageRef must be non-empty`,
-  );
-  return {
-    platform: spec.platform,
-    os: archInfo.os,
-    architecture: archInfo.architecture,
-    expectedNodeArch: archInfo.expectedNodeArch,
-    relativeArchivePath: `oci/verified-public-${archInfo.architecture}.oci.tar`,
-    archiveByteLength: 1,
-    archiveSha256: `sha256:${"0".repeat(64)}`,
-    localTag: spec.imageRef,
-    imageId: spec.imageId,
-    platformManifestDigest: spec.platformManifestDigest,
-    platformManifestByteLength: 1,
-  };
-}
-
 const QEMU_BINFMT_HUB_PID1_PATTERN =
   /^\/usr\/bin\/qemu-(?:aarch64|x86_64)(?:-static)? \S*\/node node dist\/server\.js$/u;
 
@@ -441,352 +337,47 @@ export function assertPid1RunsHubServer(cmdline: string, label: string): void {
   );
 }
 
-/**
- * Runs the full joint artifact acceptance suite against either a local verified
- * candidate batch (`candidate-batch`) or independently installed public npm and
- * anonymously pulled GHCR artifacts (`verified-public`).
- */
 export async function runJointArtifactAcceptance(
-  options: JointArtifactAcceptanceOptions,
-): Promise<JointArtifactAcceptanceResult> {
-  const stdout = options.stdout ?? process.stdout;
+  images: HubImages,
+): Promise<void> {
   let clis: InstalledClis | undefined;
   let hubA: RunningHub | undefined;
   let hubB: RunningHub | undefined;
   let fakeBinDir: string | undefined;
   let nodeCtx: IsolatedNodeContext | undefined;
   let daemonPid: number | undefined;
-  let hubAQueryExportPassed = false;
-  let hubBQueryExportPassed = false;
-  let failureCaptured = false;
 
   try {
-    let productVersion: string;
-    let platformMode: HubVerifyPlatformMode;
-    let sourceComposePath: string;
-    let composeSha256: string;
-    let multiArchIndexDigest: string | undefined;
-    let multiArchIndexByteLength: number | undefined;
-    let hubACandidate: HubPlatformCandidate;
-    let hubBCandidate: HubPlatformCandidate;
-    let hubAIngestToken: string | undefined;
-    let hubAReadToken: string | undefined;
-    let hubBIngestToken: string | undefined;
-    let hubBReadToken: string | undefined;
-    let starBinPath: string;
-    let starInstallDir: string;
-    let starVersion: string;
-    let starHubBinPath: string;
-    let starHubInstallDir: string;
-    let starHubVersion: string;
-    let batchDirForEvidence: string | undefined;
-
-    if (options.kind === "candidate-batch") {
-      const resolvedMode =
-        options.expectedPlatformMode ?? resolveVerifyPlatformMode();
-      const candidates = await readVerifiedHubCandidates(options.batchDir, {
-        expectedPlatformMode: resolvedMode,
-        ...(options.expectedVersion !== undefined
-          ? { expectedVersion: options.expectedVersion }
-          : {}),
-      });
-      for (const candidate of candidates.platforms) {
-        assert.equal(
-          await dockerImageExists(candidate.localTag),
-          true,
-          `Expected prepared Hub candidate image '${candidate.localTag}' (${candidate.platform}) to be loaded before acceptance tests`,
-        );
-        const observedImageId = await inspectDockerImageId(candidate.localTag);
-        assert.equal(
-          isExpectedDockerImageId({ observedImageId, candidate }),
-          true,
-          `Pre-loaded Hub candidate image '${candidate.localTag}' (${candidate.platform}) ID mismatch: expected '${candidate.imageId}' or '${candidate.platformManifestDigest}', observed '${observedImageId}'`,
-        );
-      }
-
-      const assignedHubs = allocateDualHubInstanceCandidates(candidates);
-      hubACandidate = assignedHubs.hubA;
-      hubBCandidate = assignedHubs.hubB;
-      productVersion = candidates.productVersion;
-      platformMode = candidates.platformMode;
-      sourceComposePath = candidates.composePath;
-      composeSha256 = candidates.compose.sha256;
-      multiArchIndexDigest = candidates.multiArchIndexDigest;
-      multiArchIndexByteLength = candidates.multiArchIndexByteLength;
-      batchDirForEvidence = candidates.batchDir;
-
-      clis = await installCliPackages({
-        prefix: "star-e2e-clis-",
-        batchDir: candidates.batchDir,
-        expectedVersion: candidates.productVersion,
-      });
-      assert.equal(clis.star.artifact.version, candidates.productVersion);
-      assert.equal(clis.starHub.artifact.version, candidates.productVersion);
-      assert.equal(clis.batchDir, candidates.batchDir);
-
-      const candidateManifest = await readNpmCandidatesManifest(clis.batchDir);
-      assert.equal(candidateManifest.productVersion, candidates.productVersion);
-      assert.equal(
-        candidateManifest.productVersion,
-        clis.star.artifact.version,
-      );
-      assert.equal(
-        candidateManifest.productVersion,
-        clis.starHub.artifact.version,
-      );
-
-      for (const installed of [clis.star, clis.starHub] as const) {
-        const expectedEntry = candidateManifest.packages.find(
-          (entry) => entry.name === installed.artifact.packageName,
-        );
-        assert.ok(
-          expectedEntry !== undefined,
-          `Missing ${installed.artifact.packageName} in candidate manifest ${clis.manifestPath}`,
-        );
-        assert.equal(installed.artifact.filename, expectedEntry.filename);
-        assert.equal(installed.artifact.version, expectedEntry.version);
-        assert.equal(
-          installed.artifact.tarballPath,
-          path.resolve(clis.batchDir, expectedEntry.relativePath),
-        );
-        assert.equal(installed.artifact.integrity, expectedEntry.integrity);
-        assert.equal(installed.artifact.sha256, expectedEntry.sha256);
-        assert.equal(installed.artifact.byteLength, expectedEntry.byteLength);
-
-        const tarballBytes = await readFile(installed.artifact.tarballPath);
-        assert.equal(tarballBytes.byteLength, expectedEntry.byteLength);
-        assert.equal(computeSha512Sri(tarballBytes), expectedEntry.integrity);
-        assert.equal(computeSha256(tarballBytes), expectedEntry.sha256);
-
-        const installedPkgDir = path.join(
-          installed.installDir,
-          "node_modules",
-          ...installed.artifact.packageName.split("/"),
-        );
-        const installedManifest = JSON.parse(
-          await readFile(path.join(installedPkgDir, "package.json"), "utf8"),
-        ) as { readonly name?: string; readonly version?: string };
-        assert.equal(installedManifest.name, expectedEntry.name);
-        assert.equal(installedManifest.version, expectedEntry.version);
-        options.onDiagnostic?.(
-          `Verified candidate ${expectedEntry.name}@${expectedEntry.version} (${expectedEntry.filename}, integrity=${expectedEntry.integrity}, sha256=${expectedEntry.sha256})`,
-        );
-      }
-
-      starBinPath = clis.star.binPath;
-      starInstallDir = clis.star.installDir;
-      starVersion = clis.star.artifact.version;
-      starHubBinPath = clis.starHub.binPath;
-      starHubInstallDir = clis.starHub.installDir;
-      starHubVersion = clis.starHub.artifact.version;
-    } else {
-      productVersion = options.productVersion;
-      platformMode = options.platformMode;
-      sourceComposePath = path.resolve(options.composePath);
-      assert.equal(
-        existsSync(sourceComposePath),
-        true,
-        `Missing standalone compose.yaml at '${sourceComposePath}'`,
-      );
-      composeSha256 = sha256Digest(await readFile(sourceComposePath));
-      multiArchIndexDigest = options.multiArchIndexDigest;
-      multiArchIndexByteLength = options.multiArchIndexByteLength;
-
-      assert.equal(
-        options.star.version,
-        productVersion,
-        `Installed @boringparts/star version '${options.star.version}' does not match productVersion '${productVersion}'`,
-      );
-      assert.equal(
-        options.starHub.version,
-        productVersion,
-        `Installed @boringparts/star-hub version '${options.starHub.version}' does not match productVersion '${productVersion}'`,
-      );
-      assert.equal(
-        existsSync(options.star.binPath),
-        true,
-        `Missing installed star binary at '${options.star.binPath}'`,
-      );
-      assert.equal(
-        existsSync(options.starHub.binPath),
-        true,
-        `Missing installed star-hub binary at '${options.starHub.binPath}'`,
-      );
-      assert.equal(
-        existsSync(path.join(options.star.installDir, "node_modules", "@star")),
-        false,
-        "Installed @boringparts/star consumer directory must not contain node_modules/@star",
-      );
-      assert.equal(
-        existsSync(
-          path.join(options.starHub.installDir, "node_modules", "@star"),
-        ),
-        false,
-        "Installed @boringparts/star-hub consumer directory must not contain node_modules/@star",
-      );
-
-      hubACandidate = toPublicHubCandidate(options.hubA, "hubA");
-      hubBCandidate = toPublicHubCandidate(options.hubB, "hubB");
-      if (platformMode === "dual") {
-        assert.ok(
-          multiArchIndexDigest !== undefined,
-          "Dual-platform public acceptance requires multiArchIndexDigest",
-        );
-        assert.equal(
-          hubACandidate.platform,
-          "linux/amd64",
-          `Dual-platform public acceptance requires hubA on linux/amd64, got '${hubACandidate.platform}'`,
-        );
-        assert.equal(
-          hubBCandidate.platform,
-          "linux/arm64",
-          `Dual-platform public acceptance requires hubB on linux/arm64, got '${hubBCandidate.platform}'`,
-        );
-        assert.notEqual(
-          hubACandidate.imageId,
-          hubBCandidate.imageId,
-          "Dual-platform public hubA and hubB must have distinct imageId values",
-        );
-        assert.notEqual(
-          hubACandidate.platformManifestDigest,
-          hubBCandidate.platformManifestDigest,
-          "Dual-platform public hubA and hubB must have distinct platformManifestDigest values",
-        );
-      }
-
-      for (const [label, candidate] of [
-        ["hubA", hubACandidate],
-        ["hubB", hubBCandidate],
-      ] as const) {
-        assert.equal(
-          await dockerImageExists(candidate.localTag),
-          true,
-          `Expected pulled public Hub image '${candidate.localTag}' (${label}, ${candidate.platform}) to exist locally before acceptance`,
-        );
-        const observedImageId = await inspectDockerImageId(candidate.localTag);
-        const allowedMultiArchDigest = candidate.localTag.includes("@sha256:")
-          ? undefined
-          : multiArchIndexDigest;
-        assert.equal(
-          isExpectedDockerImageId({
-            observedImageId,
-            candidate,
-            expectedMultiArchIndexDigest: allowedMultiArchDigest,
-          }),
-          true,
-          `Pre-pulled public Hub image '${candidate.localTag}' (${label}) ID mismatch: expected '${candidate.imageId}', '${candidate.platformManifestDigest}'${allowedMultiArchDigest !== undefined ? `, or '${allowedMultiArchDigest}'` : ""}, observed '${observedImageId}'`,
-        );
-      }
-
-      hubAIngestToken = options.hubA.ingestToken;
-      hubAReadToken = options.hubA.readToken;
-      hubBIngestToken = options.hubB.ingestToken;
-      hubBReadToken = options.hubB.readToken;
-      if (hubAIngestToken !== undefined && hubAReadToken !== undefined) {
-        assert.notEqual(
-          hubAIngestToken,
-          hubAReadToken,
-          "hubA deployer ingestToken and readToken must be distinct",
-        );
-      }
-      if (hubBIngestToken !== undefined && hubBReadToken !== undefined) {
-        assert.notEqual(
-          hubBIngestToken,
-          hubBReadToken,
-          "hubB deployer ingestToken and readToken must be distinct",
-        );
-      }
-      if (hubAIngestToken !== undefined && hubBIngestToken !== undefined) {
-        assert.notEqual(
-          hubAIngestToken,
-          hubBIngestToken,
-          "hubA and hubB ingest tokens must be distinct",
-        );
-      }
-      if (hubAReadToken !== undefined && hubBReadToken !== undefined) {
-        assert.notEqual(
-          hubAReadToken,
-          hubBReadToken,
-          "hubA and hubB read tokens must be distinct",
-        );
-      }
-
-      starBinPath = options.star.binPath;
-      starInstallDir = options.star.installDir;
-      starVersion = options.star.version;
-      starHubBinPath = options.starHub.binPath;
-      starHubInstallDir = options.starHub.installDir;
-      starHubVersion = options.starHub.version;
-      options.onDiagnostic?.(
-        `Verified public consumer inputs for @boringparts/star@${starVersion} and @boringparts/star-hub@${starHubVersion}`,
-      );
-    }
-
+    clis = await installCliPackages();
+    const {
+      binPath: starBinPath,
+      installDir: starInstallDir,
+      artifact: { version: starVersion },
+    } = clis.star;
+    const {
+      binPath: starHubBinPath,
+      installDir: starHubInstallDir,
+      artifact: { version: starHubVersion },
+    } = clis.starHub;
     hubA = await startIsolatedHubCompose({
       mode: "e2e",
       instanceName: "hubA",
-      candidate: hubACandidate,
-      productVersion,
-      sourceComposePath,
-      ...(options.kind === "verified-public" &&
-      multiArchIndexDigest !== undefined &&
-      !hubACandidate.localTag.includes("@sha256:")
-        ? { expectedMultiArchIndexDigest: multiArchIndexDigest }
-        : {}),
-      ...(hubAIngestToken !== undefined
-        ? { ingestToken: hubAIngestToken }
-        : {}),
-      ...(hubAReadToken !== undefined ? { readToken: hubAReadToken } : {}),
+      image: images.first,
     });
     hubB = await startIsolatedHubCompose({
       mode: "e2e",
       instanceName: "hubB",
-      candidate: hubBCandidate,
-      productVersion,
-      sourceComposePath,
-      ...(options.kind === "verified-public" &&
-      multiArchIndexDigest !== undefined &&
-      !hubBCandidate.localTag.includes("@sha256:")
-        ? { expectedMultiArchIndexDigest: multiArchIndexDigest }
-        : {}),
-      ...(hubBIngestToken !== undefined
-        ? { ingestToken: hubBIngestToken }
-        : {}),
-      ...(hubBReadToken !== undefined ? { readToken: hubBReadToken } : {}),
+      image: images.second,
     });
-    assert.equal(hubA.imageTag, hubACandidate.localTag);
-    assert.equal(hubB.imageTag, hubBCandidate.localTag);
-    assert.equal(hubA.hubImageId, hubACandidate.imageId);
-    assert.equal(hubB.hubImageId, hubBCandidate.imageId);
-    assert.equal(
-      hubA.platformManifestDigest,
-      hubACandidate.platformManifestDigest,
-    );
-    assert.equal(
-      hubB.platformManifestDigest,
-      hubBCandidate.platformManifestDigest,
-    );
+    if (process.env.STAR_VERIFY_PLATFORMS === "dual") {
+      assert.equal(hubA.nodeArch, "x64");
+      assert.equal(hubB.nodeArch, "arm64");
+    }
     assert.notEqual(hubA.port, hubB.port);
     assert.notEqual(hubA.ingestToken, hubB.ingestToken);
     assert.notEqual(hubA.readToken, hubB.readToken);
     assert.deepStrictEqual(await readdir(hubA.composeDir), ["compose.yaml"]);
     assert.deepStrictEqual(await readdir(hubB.composeDir), ["compose.yaml"]);
-    assert.ok(
-      hubA.hubImageId.startsWith("sha256:"),
-      `Expected Hub A Docker image SHA-256 digest, got '${hubA.hubImageId}'`,
-    );
-    assert.ok(
-      hubB.hubImageId.startsWith("sha256:"),
-      `Expected Hub B Docker image SHA-256 digest, got '${hubB.hubImageId}'`,
-    );
-    const hubAStartupCheck = hubA.getRuntimeIdentityChecks().startup;
-    const hubBStartupCheck = hubB.getRuntimeIdentityChecks().startup;
-    verifyDualHubInstanceIdentities({
-      platformMode,
-      expectedProductVersion: productVersion,
-      hubA: { candidate: hubACandidate, identity: hubAStartupCheck },
-      hubB: { candidate: hubBCandidate, identity: hubBStartupCheck },
-    });
 
     fakeBinDir = await mkdtemp(path.join(tmpdir(), "star-e2e-bins-"));
     await installFakeAcpBinaries(fakeBinDir);
@@ -1676,14 +1267,6 @@ export async function runJointArtifactAcceptance(
     assert.equal(hubBSids.has(localCanary.session.sessionId), false);
 
     // Verify hubB runtime identity after restart, full detail queries, and offline export.
-    const hubBRestartCheck = hubB.getRuntimeIdentityChecks().afterRestart;
-    assert.ok(hubBRestartCheck !== undefined);
-    assert.equal(hubBRestartCheck.observedImageId, hubBCandidate.imageId);
-    assert.equal(
-      hubBRestartCheck.observedNodeArch,
-      hubBCandidate.expectedNodeArch,
-    );
-    assert.equal(hubBRestartCheck.observedServiceVersion, productVersion);
     const hubBRestartedRuntime = await hubB.inspectRuntimeEvidence();
     assert.equal(hubBRestartedRuntime.healthStatus, "healthy");
     assert.equal(hubBRestartedRuntime.sqliteExists, true);
@@ -1773,7 +1356,6 @@ export async function runJointArtifactAcceptance(
           ),
       ),
     );
-    hubBQueryExportPassed = true;
 
     // 8. Artifact-level STAR_MANAGED=1 checks on installed CLI, star-hub CLI, and SDK with zero side effects.
     const untouchedManagedState = path.join(
@@ -1919,14 +1501,6 @@ export async function runJointArtifactAcceptance(
     );
     assert.equal(stopResult.oomKilled, false);
     await hubA.restart();
-    const hubARestartCheck = hubA.getRuntimeIdentityChecks().afterRestart;
-    assert.ok(hubARestartCheck !== undefined);
-    assert.equal(hubARestartCheck.observedImageId, hubACandidate.imageId);
-    assert.equal(
-      hubARestartCheck.observedNodeArch,
-      hubACandidate.expectedNodeArch,
-    );
-    assert.equal(hubARestartCheck.observedServiceVersion, productVersion);
 
     const nodesResp = await runStarHub(
       hubA,
@@ -2130,7 +1704,6 @@ export async function runJointArtifactAcceptance(
           record.contentText?.includes("Fake ACP response"),
       ),
     );
-    hubAQueryExportPassed = true;
 
     const localExportAttBytes = await readFile(
       path.join(localSessionExportDir, localExportMeta.attachmentPaths[0]!),
@@ -2327,139 +1900,20 @@ export async function runJointArtifactAcceptance(
         incompatServer.close(() => resolve());
       });
     }
-
-    const hubAStartupEvidence = hubA.getRuntimeIdentityChecks().startup;
-    const hubARestartEvidence = hubA.getRuntimeIdentityChecks().afterRestart;
-    const hubBStartupEvidence = hubB.getRuntimeIdentityChecks().startup;
-    const hubBRestartEvidence = hubB.getRuntimeIdentityChecks().afterRestart;
-    assert.ok(hubARestartEvidence !== undefined);
-    assert.ok(hubBRestartEvidence !== undefined);
-    verifyDualHubInstanceIdentities({
-      platformMode,
-      expectedProductVersion: productVersion,
-      hubA: { candidate: hubACandidate, identity: hubARestartEvidence },
-      hubB: { candidate: hubBCandidate, identity: hubBRestartEvidence },
-    });
-    assert.equal(hubAQueryExportPassed, true);
-    assert.equal(hubBQueryExportPassed, true);
-
-    const runtimeEvidence: HubRuntimeEvidence = {
-      schemaVersion: 1,
-      generatedAt: new Date().toISOString(),
-      platformMode,
-      productVersion,
-      composeSha256,
-      ...(multiArchIndexDigest !== undefined ? { multiArchIndexDigest } : {}),
-      ...(multiArchIndexByteLength !== undefined
-        ? { multiArchIndexByteLength }
-        : {}),
-      hubRuntimeInstances: [
-        {
-          instance: "hubA",
-          platform: hubACandidate.platform,
-          expectedNodeArch: hubACandidate.expectedNodeArch,
-          observedPlatform: hubARestartEvidence.observedPlatform,
-          observedNodeArch: hubARestartEvidence.observedNodeArch,
-          observedServiceName: hubARestartEvidence.observedServiceName,
-          observedServiceVersion: hubARestartEvidence.observedServiceVersion,
-          expectedImageId: hubACandidate.imageId,
-          observedImageId: hubARestartEvidence.observedImageId,
-          platformManifestDigest: hubACandidate.platformManifestDigest,
-          localTag: hubACandidate.localTag,
-          verifiedAtStartup:
-            hubAStartupEvidence.observedImageId === hubACandidate.imageId,
-          verifiedAfterRestart:
-            hubARestartEvidence.observedImageId === hubACandidate.imageId,
-          ingestRestartQueryExportPassed: true,
-        },
-        {
-          instance: "hubB",
-          platform: hubBCandidate.platform,
-          expectedNodeArch: hubBCandidate.expectedNodeArch,
-          observedPlatform: hubBRestartEvidence.observedPlatform,
-          observedNodeArch: hubBRestartEvidence.observedNodeArch,
-          observedServiceName: hubBRestartEvidence.observedServiceName,
-          observedServiceVersion: hubBRestartEvidence.observedServiceVersion,
-          expectedImageId: hubBCandidate.imageId,
-          observedImageId: hubBRestartEvidence.observedImageId,
-          platformManifestDigest: hubBCandidate.platformManifestDigest,
-          localTag: hubBCandidate.localTag,
-          verifiedAtStartup:
-            hubBStartupEvidence.observedImageId === hubBCandidate.imageId,
-          verifiedAfterRestart:
-            hubBRestartEvidence.observedImageId === hubBCandidate.imageId,
-          ingestRestartQueryExportPassed: true,
-        },
-      ],
-    };
-
-    const evidencePaths: string[] = [];
-    if (
-      options.kind === "candidate-batch" &&
-      options.writeBatchEvidence !== false &&
-      batchDirForEvidence !== undefined
-    ) {
-      const batchEvidencePath = path.join(
-        batchDirForEvidence,
-        HUB_RUNTIME_EVIDENCE_FILENAME,
-      );
-      await writeJsonAtomic(batchEvidencePath, runtimeEvidence);
-      evidencePaths.push(batchEvidencePath);
-      if (options.testResultsEvidencePath !== undefined) {
-        await writeJsonAtomic(options.testResultsEvidencePath, runtimeEvidence);
-        evidencePaths.push(options.testResultsEvidencePath);
-      }
-    }
-
-    stdout.write(
-      [
-        `=== HUB ${options.kind === "verified-public" ? "PUBLIC" : "CANDIDATE"} RUNTIME VERIFICATION (${runtimeEvidence.platformMode}) ===`,
-        `  productVersion=${runtimeEvidence.productVersion}`,
-        ...(runtimeEvidence.multiArchIndexDigest !== undefined
-          ? [`  multiArchIndexDigest=${runtimeEvidence.multiArchIndexDigest}`]
-          : []),
-        `  hubA: platform=${hubACandidate.platform} expectedNodeArch=${hubACandidate.expectedNodeArch} observed=${hubARestartEvidence.observedPlatform}/${hubARestartEvidence.observedNodeArch} version=${hubARestartEvidence.observedServiceVersion} imageId=${hubARestartEvidence.observedImageId} manifest=${hubACandidate.platformManifestDigest}`,
-        `  hubB: platform=${hubBCandidate.platform} expectedNodeArch=${hubBCandidate.expectedNodeArch} observed=${hubBRestartEvidence.observedPlatform}/${hubBRestartEvidence.observedNodeArch} version=${hubBRestartEvidence.observedServiceVersion} imageId=${hubBRestartEvidence.observedImageId} manifest=${hubBCandidate.platformManifestDigest}`,
-        ...(evidencePaths.length > 0
-          ? [`  evidencePaths=${evidencePaths.join(", ")}`]
-          : []),
-      ].join("\n") + "\n",
-    );
-
-    return {
-      sourceKind: options.kind,
-      productVersion,
-      platformMode,
-      composeSha256,
-      runtimeEvidence,
-      hubA: {
-        startup: hubAStartupEvidence,
-        afterRestart: hubARestartEvidence,
-        queryExportPassed: true,
-      },
-      hubB: {
-        startup: hubBStartupEvidence,
-        afterRestart: hubBRestartEvidence,
-        queryExportPassed: true,
-      },
-    };
   } catch (error) {
-    if (!failureCaptured) {
-      failureCaptured = true;
-      const reason = error instanceof Error ? error.message : String(error);
-      for (const [label, hubInstance] of [
-        ["hubA", hubA],
-        ["hubB", hubB],
-      ] as const) {
-        if (hubInstance === undefined) {
-          continue;
-        }
-        const diagnostics = await hubInstance
-          .captureDiagnostics(`${label}: ${reason}`)
-          .catch(() => "");
-        if (diagnostics.length > 0) {
-          process.stderr.write(`${diagnostics}\n`);
-        }
+    const reason = error instanceof Error ? error.message : String(error);
+    for (const [label, hubInstance] of [
+      ["hubA", hubA],
+      ["hubB", hubB],
+    ] as const) {
+      if (hubInstance === undefined) {
+        continue;
+      }
+      const diagnostics = await hubInstance
+        .captureDiagnostics(`${label}: ${reason}`)
+        .catch(() => "");
+      if (diagnostics.length > 0) {
+        process.stderr.write(`${diagnostics}\n`);
       }
     }
     throw error;

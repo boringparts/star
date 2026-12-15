@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
-import test, { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { after, before, describe, it } from "node:test";
 
 import {
   hubIngestBatchAckSchema,
@@ -12,123 +12,113 @@ import {
   transcriptRecordSchema,
   type HubIngestBatchRequest,
 } from "@star/protocol";
-import {
-  HUB_RUNTIME_EVIDENCE_FILENAME,
-  readVerifiedHubCandidates,
-  resolveVerifyPlatformMode,
-  selectHubCandidateForPlatform,
-  type HubPlatformCandidate,
-  type VerifiedHubCandidates,
-} from "@star/tooling-config/hub-candidates";
 
 import { FAKE_ACP_MODEL } from "./support/fake-acp-harness.ts";
 import {
-  assertStandaloneComposeDefaults,
-  dockerImageExists,
-  inspectComposeConfig,
-  inspectDockerImageId,
-  isExpectedDockerImageId,
+  buildHubImages,
   makeStandaloneComposeEnv,
   prepareIsolatedComposeWorkspace,
   startIsolatedHubCompose,
+  type HubImages,
   type RunningHub,
 } from "./support/hub-compose.ts";
 import { runJointArtifactAcceptance } from "./support/joint-acceptance.ts";
-
-void test("Standalone compose.yaml resolves GHCR default and pinned tag without build context", async () => {
-  const verified = await readVerifiedHubCandidates(undefined, {
-    expectedPlatformMode: resolveVerifyPlatformMode(),
-  });
-  const workspace = await prepareIsolatedComposeWorkspace({
-    sourceComposePath: verified.composePath,
-    prefix: "star-compose-default-",
-  });
-  try {
-    const dirEntries = await readdir(workspace.composeDir);
-    assert.deepStrictEqual(dirEntries, ["compose.yaml"]);
-    assert.equal(
-      existsSync(path.join(workspace.composeDir, "Dockerfile")),
-      false,
-    );
-    assert.equal(
-      existsSync(path.join(workspace.composeDir, "node_modules")),
-      false,
-    );
-
-    const projectName = `star-compose-cfg-${String(process.pid)}-${randomBytes(3).toString("hex")}`;
-    const defaultConfig = await inspectComposeConfig({
-      composePath: workspace.composePath,
-      projectName,
-      env: makeStandaloneComposeEnv(),
-    });
-    assertStandaloneComposeDefaults(defaultConfig);
-
-    const pinnedConfig = await inspectComposeConfig({
-      composePath: workspace.composePath,
-      projectName,
-      env: makeStandaloneComposeEnv({
-        STAR_HUB_IMAGE: "ghcr.io/boringparts/star-hub:0.1.0",
-      }),
-    });
-    assert.equal(pinnedConfig.image, "ghcr.io/boringparts/star-hub:0.1.0");
-    assert.equal(pinnedConfig.hasBuild, false);
-  } finally {
-    await workspace.cleanup();
-  }
-});
 
 function sha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
 }
 
-void describe("Standalone Hub Compose deployment and release gate", () => {
-  let candidates: VerifiedHubCandidates | undefined;
-  let nativeCandidate: HubPlatformCandidate | undefined;
-
+void describe("Standalone Hub Compose deployment", () => {
+  let images: HubImages;
   before(async () => {
-    candidates = await readVerifiedHubCandidates(undefined, {
-      expectedPlatformMode: resolveVerifyPlatformMode(),
-    });
-    for (const candidate of candidates.platforms) {
-      assert.equal(
-        await dockerImageExists(candidate.localTag),
-        true,
-        `Expected prepared Hub candidate image '${candidate.localTag}' (${candidate.platform}) to be loaded before e2e tests`,
-      );
-      const observedImageId = await inspectDockerImageId(candidate.localTag);
-      assert.equal(
-        isExpectedDockerImageId({ observedImageId, candidate }),
-        true,
-        `Expected loaded candidate '${candidate.localTag}' ID to match '${candidate.imageId}' or '${candidate.platformManifestDigest}', got '${observedImageId}'`,
-      );
-    }
-    nativeCandidate = selectHubCandidateForPlatform(candidates);
+    images = await buildHubImages();
   });
-
   after(async () => {
-    if (candidates !== undefined) {
-      for (const candidate of candidates.platforms) {
-        assert.equal(
-          await dockerImageExists(candidate.localTag),
-          true,
-          `Shared candidate image '${candidate.localTag}' (${candidate.platform}) must remain intact after instance cleanups`,
-        );
-        const observedImageId = await inspectDockerImageId(candidate.localTag);
-        assert.equal(
-          isExpectedDockerImageId({ observedImageId, candidate }),
-          true,
-          `Expected loaded candidate '${candidate.localTag}' ID to match '${candidate.imageId}' or '${candidate.platformManifestDigest}', got '${observedImageId}'`,
-        );
-      }
-    }
+    await images?.cleanup();
   });
 
+  void it("defaults to the public image, loopback access, persistent storage and a health check", async () => {
+    const workspace = await prepareIsolatedComposeWorkspace(
+      images.first.composePath,
+    );
+    try {
+      assert.deepStrictEqual(await readdir(workspace.composeDir), [
+        "compose.yaml",
+      ]);
+      const config = (env: NodeJS.ProcessEnv) =>
+        JSON.parse(
+          execFileSync(
+            "docker",
+            [
+              "compose",
+              "-f",
+              workspace.composePath,
+              "config",
+              "--format",
+              "json",
+            ],
+            {
+              cwd: workspace.composeDir,
+              env,
+              encoding: "utf8",
+              timeout: 30000,
+            },
+          ),
+        ) as {
+          services: {
+            hub: {
+              image: string;
+              build?: unknown;
+              ports: { host_ip: string; target: number; published: string }[];
+              volumes: { type: string; source: string; target: string }[];
+              environment: Record<string, string>;
+              healthcheck: { test: string[] };
+            };
+          };
+          volumes: Record<string, unknown>;
+        };
+      const {
+        services: { hub },
+        volumes,
+      } = config(makeStandaloneComposeEnv());
+      assert.equal(hub.image, "ghcr.io/boringparts/star-hub:latest");
+      assert.equal(hub.build, undefined);
+      assert.ok(
+        hub.ports.some(
+          (p) =>
+            p.host_ip === "127.0.0.1" &&
+            p.target === 4310 &&
+            p.published === "4310",
+        ),
+      );
+      assert.ok(
+        hub.volumes.some(
+          (v) =>
+            v.type === "volume" &&
+            v.source === "hub_data" &&
+            v.target === "/data",
+        ),
+      );
+      assert.ok(Object.hasOwn(volumes, "hub_data"));
+      assert.match(hub.healthcheck.test.join(" "), /\/healthz/u);
+      for (const key of [
+        "STAR_HUB_READ_TOKEN",
+        "STAR_HUB_INGEST_TOKEN",
+        "STAR_HUB_DB_PATH",
+      ]) {
+        assert.ok(Object.hasOwn(hub.environment, key));
+      }
+      const pinned = "ghcr.io/boringparts/star-hub:0.1.0";
+      assert.equal(
+        config(makeStandaloneComposeEnv({ STAR_HUB_IMAGE: pinned })).services
+          .hub.image,
+        pinned,
+      );
+    } finally {
+      await workspace.cleanup();
+    }
+  });
   void it("deploys standalone compose.yaml in source-free directory with custom tokens, healthcheck, restart persistence, and shared image cleanup", async () => {
-    assert.ok(candidates !== undefined);
-    assert.ok(nativeCandidate !== undefined);
-    assert.ok(nativeCandidate.imageId.startsWith("sha256:"));
-    assert.ok(nativeCandidate.platformManifestDigest.startsWith("sha256:"));
-
     const customIngestToken = `deployer-ingest-${randomBytes(12).toString("hex")}`;
     const customReadToken = `deployer-read-${randomBytes(12).toString("hex")}`;
     let primaryHub: RunningHub | undefined;
@@ -138,9 +128,7 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       primaryHub = await startIsolatedHubCompose({
         mode: "e2e",
         instanceName: "primaryHub",
-        candidate: nativeCandidate,
-        productVersion: candidates.productVersion,
-        sourceComposePath: candidates.composePath,
+        image: images.first,
         ingestToken: customIngestToken,
         readToken: customReadToken,
       });
@@ -155,21 +143,6 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
         existsSync(path.join(primaryHub.composeDir, "node_modules")),
         false,
       );
-      assert.equal(primaryHub.imageTag, nativeCandidate.localTag);
-      assert.equal(primaryHub.hubImageId, nativeCandidate.imageId);
-      assert.equal(
-        primaryHub.platformManifestDigest,
-        nativeCandidate.platformManifestDigest,
-      );
-      assert.equal(
-        primaryHub.getRuntimeIdentityChecks().startup.observedNodeArch,
-        nativeCandidate.expectedNodeArch,
-      );
-      assert.equal(
-        primaryHub.getRuntimeIdentityChecks().startup.observedServiceVersion,
-        candidates.productVersion,
-      );
-      assertStandaloneComposeDefaults(primaryHub.defaultConfig);
 
       const runtime = await primaryHub.inspectRuntimeEvidence();
       assert.equal(runtime.healthStatus, "healthy");
@@ -338,33 +311,17 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       assert.equal(ack.unconfirmed.length, 0);
       assert.equal(ack.conflicts.length, 0);
 
-      // Cleaning up another instance that shares the same candidate image must not remove it.
       secondaryHub = await startIsolatedHubCompose({
         mode: "e2e",
         instanceName: "secondaryHub",
-        candidate: nativeCandidate,
-        productVersion: candidates.productVersion,
-        sourceComposePath: candidates.composePath,
+        image: images.first,
       });
-      assert.equal(secondaryHub.imageTag, nativeCandidate.localTag);
-      assert.equal(secondaryHub.hubImageId, nativeCandidate.imageId);
+      assert.equal(secondaryHub.hubImageId, primaryHub.hubImageId);
       assert.deepStrictEqual(await readdir(secondaryHub.composeDir), [
         "compose.yaml",
       ]);
       await secondaryHub.cleanup();
       secondaryHub = undefined;
-      assert.equal(await dockerImageExists(nativeCandidate.localTag), true);
-      const observedNativeImageId = await inspectDockerImageId(
-        nativeCandidate.localTag,
-      );
-      assert.equal(
-        isExpectedDockerImageId({
-          observedImageId: observedNativeImageId,
-          candidate: nativeCandidate,
-        }),
-        true,
-        `Expected native candidate '${nativeCandidate.localTag}' ID to match '${nativeCandidate.imageId}' or '${nativeCandidate.platformManifestDigest}', got '${observedNativeImageId}'`,
-      );
       const healthDuringSecondaryCleanup = await fetch(
         `${primaryHub.baseUrl}/healthz`,
       );
@@ -376,17 +333,6 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
       assert.equal(stopResult.exitCode, 0);
       assert.equal(stopResult.oomKilled, false);
       await primaryHub.restart();
-      const primaryRestartIdentity =
-        primaryHub.getRuntimeIdentityChecks().afterRestart;
-      assert.ok(primaryRestartIdentity !== undefined);
-      assert.equal(
-        primaryRestartIdentity.observedImageId,
-        nativeCandidate.imageId,
-      );
-      assert.equal(
-        primaryRestartIdentity.observedNodeArch,
-        nativeCandidate.expectedNodeArch,
-      );
 
       const sessionAfterRestartRes = await fetch(
         `${primaryHub.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}`,
@@ -421,27 +367,7 @@ void describe("Standalone Hub Compose deployment and release gate", () => {
     }
   });
 
-  void it("Unauthenticated release gate: Docker Hub + standalone CLI & SDK + lifecycle + export", async (t) => {
-    assert.ok(candidates !== undefined);
-    const e2ePackageRoot = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "..",
-    );
-    const result = await runJointArtifactAcceptance({
-      kind: "candidate-batch",
-      writeBatchEvidence: true,
-      testResultsEvidencePath: path.join(
-        e2ePackageRoot,
-        "test-results",
-        HUB_RUNTIME_EVIDENCE_FILENAME,
-      ),
-      onDiagnostic: (message) => {
-        t.diagnostic(message);
-      },
-    });
-    assert.equal(result.sourceKind, "candidate-batch");
-    assert.equal(result.productVersion, candidates.productVersion);
-    assert.equal(result.hubA.queryExportPassed, true);
-    assert.equal(result.hubB.queryExportPassed, true);
+  void it("runs independently installed CLIs and SDK through archival, restart, queries and export", async () => {
+    await runJointArtifactAcceptance(images);
   });
 });

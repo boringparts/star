@@ -1,6 +1,7 @@
 name: Check
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches:
@@ -24,13 +25,25 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Set up verification environment
-        uses: ./.github/actions/setup-verification-env
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
-          platform-mode: dual
+          node-version-file: false
+          install: false
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
+          image: tonistiigi/binfmt:qemu-v9.2.2
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Install pinned harnesses
+        env:
+          NPM_CONFIG_PREFIX: ${{ runner.temp }}/npm-global
+        run: |
+          pnpm run setup:verification-env
+          echo "$NPM_CONFIG_PREFIX/bin" >> "$GITHUB_PATH"
       - name: Run Full Check
-        id: run-full-check
-        run: STAR_VERIFY_PLATFORMS=dual STAR_RELEASE_BATCH_DIR="$RUNNER_TEMP/star-release-batch" pnpm run check:full
+        run: STAR_VERIFY_PLATFORMS=dual pnpm run check:full
       - name: Upload Check diagnostics
         id: upload-diagnostics
         if: failure()

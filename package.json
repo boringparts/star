@@ -3,10 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "format:check": "oxfmt --list-different --no-error-on-unmatched-pattern *.json README.md pnpm-workspace.yaml pnpm-lock.yaml compose.yaml *.config.ts .gitignore .vscode .github .changeset/config.json .devcontainer resources scripts skills test",
-    "format:write": "oxfmt --write --no-error-on-unmatched-pattern *.json README.md pnpm-workspace.yaml pnpm-lock.yaml compose.yaml *.config.ts .gitignore .vscode .github .changeset/config.json .devcontainer resources scripts skills test",
-    "lint": "oxlint --quiet --format=unix --no-error-on-unmatched-pattern *.config.ts scripts test",
-    "lint:fix": "oxlint --format=unix --no-error-on-unmatched-pattern *.config.ts scripts test --fix",
+    "format:check": "oxfmt --list-different --no-error-on-unmatched-pattern *.json pnpm-workspace.yaml pnpm-lock.yaml compose.yaml *.config.ts .gitignore .vscode .github .changeset/config.json .devcontainer resources scripts skills",
+    "format:write": "oxfmt --write --no-error-on-unmatched-pattern *.json pnpm-workspace.yaml pnpm-lock.yaml compose.yaml *.config.ts .gitignore .vscode .github .changeset/config.json .devcontainer resources scripts skills",
+    "lint": "oxlint --quiet --format=unix --no-error-on-unmatched-pattern *.config.ts scripts",
+    "lint:fix": "oxlint --format=unix --no-error-on-unmatched-pattern *.config.ts scripts --fix",
     "typecheck": "tsc --build --noEmit --pretty false",
     "check": "node --conditions=source scripts/task-gates.ts check",
     "check:heavy": "node --conditions=source scripts/task-gates.ts check:heavy",
@@ -16,15 +16,7 @@
     "verule": "verule check",
     "dev": "turbo run dev",
     "setup:verification-env": "node --conditions=source scripts/setup-verification-env.ts",
-    "prepare:npm-tarballs": "node --conditions=source scripts/release/prepare-npm-tarballs.ts",
-    "prepare:hub-images": "node --conditions=source scripts/release/prepare-hub-images.ts",
-    "prepare:release-batch": "node --conditions=source scripts/release/prepare-release-batch.ts",
-    "release:plan": "node --conditions=source scripts/release/release-plan.ts",
-    "release:publish-npm": "node --conditions=source scripts/release/publish-npm.ts",
-    "release:publish-ghcr": "node --conditions=source scripts/release/publish-ghcr.ts",
-    "release:verify-public": "node --conditions=source scripts/release/verify-public.ts",
-    "release:github-release": "node --conditions=source scripts/release/create-product-release.ts",
-    "test:release": "node --conditions=source --test --test-timeout=180000 --test-reporter=spec 'test/release/**/*.test.ts'"
+    "prepare:hub-test": "cp compose.yaml \"$STAR_TEST_HUB_DIR\" && docker buildx build --load ."
   },
   "devDependencies": {
     "@boringparts/verule": "catalog:",

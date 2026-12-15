@@ -17,10 +17,6 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import {
-  readVerifiedNpmCandidate,
-  resolveReleaseBatchDir,
-} from "@star/tooling-config/npm-candidates";
 import { z } from "zod";
 
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
@@ -126,17 +122,8 @@ void test(
 
       const initialHomeSnapshot = seedConsumerAgentConfigs(consumerHome);
 
-      const batchDir = resolveReleaseBatchDir({ cwd: packageRoot });
-      const candidate = await readVerifiedNpmCandidate(
-        batchDir,
-        expectedPackageName,
-        sourceManifest.version,
-      );
-      const tarballPath = candidate.tarballPath;
-      assert.match(
-        path.basename(tarballPath),
-        /^boringparts-star-hub-.*\.tgz$/u,
-      );
+      const tarballPath = path.join(tempRoot, "star-hub.tgz");
+      runExec("pnpm", ["pack", "--out", tarballPath], packageRoot);
 
       const entries = runExec("tar", ["-tzf", tarballPath], tempRoot)
         .split(/\r?\n/u)

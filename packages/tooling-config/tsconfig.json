@@ -9,9 +9,6 @@
     "*.config.ts",
     "verule.ts",
     "harness-versions.ts",
-    "hub-candidates.ts",
-    "npm-candidates.ts",
-    "release-batch.ts",
     "postbuild.ts",
     "rules/**/*.ts"
   ]
