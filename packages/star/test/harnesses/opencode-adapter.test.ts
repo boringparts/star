@@ -178,6 +178,13 @@ void describe("OpenCodeAdapter driving real opencode v2.4.5", () => {
                   capturedServerPid = worker.pid;
                 }
               },
+              didObserveInterruptTerminalCompletion: (events) =>
+                events.some(
+                  (ev) =>
+                    ev.kind === "tool_call" &&
+                    ev.status === "interrupted" &&
+                    ev.completeness === "partial_interrupted",
+                ),
             });
 
             if (capturedServerPid !== undefined) {

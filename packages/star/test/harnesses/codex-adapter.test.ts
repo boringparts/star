@@ -926,6 +926,8 @@ void describe("CodexAdapter probe, lifecycle, tools, interrupt, resume, usage, a
                 }
               });
             },
+            didObserveInterruptTerminalCompletion: () =>
+              rawInterruptCompletedTurn !== undefined,
             assertInterruptWorked: (_outcome, events) => {
               offInterruptWire?.();
               offInterruptWire = undefined;

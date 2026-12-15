@@ -1853,4 +1853,208 @@ process.stdin.on("data", (chunk) => {
       });
     },
   );
+
+  void it(
+    "emits turn_interrupt_receipt even when turn/completed arrives before turn/interrupt RPC response resolves",
+    { timeout: 15_000 },
+    async () => {
+      await withPackageTempDir("codex-int-race-", async (dir) => {
+        const binDir = path.join(dir, "bin");
+        const homeDir = path.join(dir, "home");
+        const codexHome = path.join(dir, "codex-home");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        mkdirSync(codexHome, { recursive: true });
+
+        writeMockCodexBinary(
+          binDir,
+          `
+import { createInterface } from "node:readline";
+let thr = 0;
+let trn = 0;
+let interruptReqCount = 0;
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+function notify(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    return reply(msg.id, { userAgent: "star/0.177.0 (Linux)", codexHome: process.env.CODEX_HOME });
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/start") {
+    thr += 1;
+    return reply(msg.id, {
+      thread: { id: "thr_int_race_" + thr, cliVersion: "0.177.0", cwd: msg.params.cwd, modelProvider: "mock" },
+      model: msg.params.model,
+      modelProvider: "mock",
+      reasoningEffort: "low",
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      cwd: msg.params.cwd,
+      sandbox: { type: "dangerFullAccess" },
+    });
+  }
+  if (msg.method === "turn/start") {
+    trn += 1;
+    const turnId = "trn_int_race_" + trn;
+    const tid = msg.params.threadId;
+    const text = msg.params.input?.[0]?.text ?? "";
+    reply(msg.id, { turn: { id: turnId, items: [], status: "inProgress" } });
+    notify("turn/started", {
+      threadId: tid,
+      turn: { id: turnId, items: [], status: "inProgress" },
+    });
+    if (text === "race-interrupt") {
+      notify("item/started", {
+        threadId: tid,
+        turnId,
+        item: {
+          id: "call_race_1",
+          type: "commandExecution",
+          command: "sleep 15",
+          status: "inProgress",
+        },
+      });
+      return;
+    }
+    notify("item/completed", {
+      threadId: tid,
+      turnId,
+      item: { id: "msg_after_" + trn, type: "agentMessage", text: "Completed ok: " + interruptReqCount, phase: "final_answer" },
+    });
+    notify("turn/completed", {
+      threadId: tid,
+      turnId,
+      turn: { id: turnId, items: [], itemsView: "summary", status: "completed" },
+    });
+    return;
+  }
+  if (msg.method === "turn/interrupt") {
+    interruptReqCount += 1;
+    // Emit turn/completed BEFORE returning the JSON-RPC response to turn/interrupt.
+    notify("turn/completed", {
+      threadId: msg.params.threadId,
+      turn: { id: msg.params.turnId, items: [], itemsView: "notLoaded", status: "interrupted" },
+    });
+    setTimeout(() => {
+      reply(msg.id, {});
+    }, 30);
+    return;
+  }
+});
+`,
+        );
+
+        const pool = new StdioWorkerPool();
+        const adapter = new CodexAdapter({
+          pool,
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            HOME: homeDir,
+            CODEX_HOME: codexHome,
+            PATH: buildIsolatedPathWithoutHarnesses(
+              `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+              new Set(["agy", "mcode", "opencode"]),
+              dir,
+            ),
+          }),
+        });
+
+        try {
+          let dispatchedResolve: (() => void) | undefined;
+          const dispatchedPromise = new Promise<void>((resolve) => {
+            dispatchedResolve = resolve;
+          });
+          let toolStartedResolve: (() => void) | undefined;
+          const toolStartedPromise = new Promise<void>((resolve) => {
+            toolStartedResolve = resolve;
+          });
+          const events: HarnessStreamEvent[] = [];
+          let settled = false;
+
+          const turnPromise = adapter
+            .runTurn(
+              {
+                sessionId: "ses_int_race",
+                turnId: "trn_int_race_star_1",
+                target: { harness: "codex", model: "mock-model" },
+                prompt: "race-interrupt",
+                cwd: dir,
+                tracingEnabled: true,
+              },
+              (ev) => {
+                events.push(ev);
+                if (ev.kind === "tool_call" && ev.status === "started") {
+                  toolStartedResolve?.();
+                }
+              },
+              undefined,
+              () => {
+                dispatchedResolve?.();
+              },
+            )
+            .then((res) => {
+              settled = true;
+              return res;
+            });
+
+          await Promise.all([dispatchedPromise, toolStartedPromise]);
+          assert.equal(settled, false);
+
+          await adapter.interruptTurn("trn_int_race_star_1");
+          assert.equal(
+            settled,
+            true,
+            "Expected racing turn/completed notification to have settled runTurn before delayed turn/interrupt response resolved",
+          );
+          assert.equal(
+            events.some(
+              (ev) =>
+                ev.kind === "trace" &&
+                ev.phase === "turn_interrupt_receipt" &&
+                ev.detail === "trn_int_race_1",
+            ),
+            true,
+            "Expected turn_interrupt_receipt trace event even when turn/completed beat turn/interrupt RPC response",
+          );
+
+          const interruptedOutcome = await turnPromise;
+          assert.equal(interruptedOutcome.status, "interrupted");
+
+          // Verify worker remains healthy for a follow-up turn and calling interruptTurn after settlement does not dispatch turn/interrupt.
+          const followEvents: HarnessStreamEvent[] = [];
+          const followOutcome = await adapter.runTurn(
+            {
+              sessionId: "ses_int_race",
+              turnId: "trn_int_race_star_2",
+              target: { harness: "codex", model: "mock-model" },
+              prompt: "after-race",
+              cwd: dir,
+              tracingEnabled: true,
+            },
+            (ev) => followEvents.push(ev),
+          );
+          assert.equal(followOutcome.status, "completed");
+          assert.equal(followOutcome.resultText, "Completed ok: 1");
+
+          await adapter.interruptTurn("trn_int_race_star_2");
+          assert.equal(
+            followEvents.some(
+              (ev) =>
+                ev.kind === "trace" && ev.phase === "turn_interrupt_receipt",
+            ),
+            false,
+          );
+        } finally {
+          await adapter.shutdown();
+        }
+      });
+    },
+  );
 });

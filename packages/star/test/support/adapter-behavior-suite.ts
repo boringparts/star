@@ -184,6 +184,9 @@ export type SharedAdapterContractOptions = {
   readonly allowPartialUsage?: boolean | undefined;
   readonly skipRetryNotificationCheck?: boolean | undefined;
   readonly onInterruptWorkerAttached?: (worker: HarnessWorkerHandle) => void;
+  readonly didObserveInterruptTerminalCompletion?: (
+    events: readonly HarnessStreamEvent[],
+  ) => boolean;
   readonly assertInterruptWorked?: (
     outcome: HarnessTurnOutcome,
     events: readonly HarnessStreamEvent[],
@@ -215,6 +218,7 @@ export async function runSharedAdapterContractSuite(
     allowPartialUsage = false,
     skipRetryNotificationCheck = false,
     onInterruptWorkerAttached,
+    didObserveInterruptTerminalCompletion,
     assertInterruptWorked,
     assertResumeWorked,
   } = options;
@@ -367,8 +371,15 @@ export async function runSharedAdapterContractSuite(
 
     await Promise.all([dispatchedPromise, readyToInterruptPromise]);
     assert.ok(workerForInterrupt !== undefined);
+    assert.equal(
+      turn3Settled,
+      false,
+      "Expected interrupted turn to remain unsettled before interruptTurn is invoked",
+    );
     await instance1.adapter.interruptTurn("turn_contract_interrupt");
     const settledAtInterruptReceipt = turn3Settled;
+    const observedTerminalAtInterruptReturn =
+      didObserveInterruptTerminalCompletion?.(interruptEvents) ?? false;
     const sawInterruptReceipt = interruptEvents.some(
       (ev) => ev.kind === "trace" && ev.phase === "turn_interrupt_receipt",
     );
@@ -376,13 +387,15 @@ export async function runSharedAdapterContractSuite(
     assert.equal(
       sawInterruptReceipt,
       true,
-      "interruptTurn must dispatch interrupt request and observe receipt before turn completion",
+      "interruptTurn must dispatch interrupt request and observe receipt",
     );
-    assert.equal(
-      settledAtInterruptReceipt,
-      false,
-      "interruptTurn receipt must not prematurely settle runTurn before terminal completion",
-    );
+    if (settledAtInterruptReceipt) {
+      assert.equal(
+        observedTerminalAtInterruptReturn,
+        true,
+        "interruptTurn receipt must not prematurely settle runTurn before terminal completion",
+      );
+    }
     assert.equal(outcome3.status, "interrupted");
     assert.ok(
       interruptEvents.some(

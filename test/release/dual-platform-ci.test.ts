@@ -3,10 +3,13 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import os from "node:os";
@@ -462,7 +465,14 @@ void describe("Dual-platform CI verification environment and Hub candidates", ()
       });
       assert.equal(npmInstalled, true);
       assert.equal(installPrefixSeen, npmPrefix);
-      assert.equal(installEnvPath.split(path.delimiter)[0], binDir);
+      const expectedNodeDir = path.dirname(
+        await realpath(process.execPath).catch(() =>
+          path.resolve(process.execPath),
+        ),
+      );
+      const installPathEntries = installEnvPath.split(path.delimiter);
+      assert.equal(installPathEntries[0], expectedNodeDir);
+      assert.equal(installPathEntries.includes(binDir), true);
       assert.deepStrictEqual(npmInstalledPackages, [
         `${pinnedHarnessVersions.codex.npmPackage}@${pinnedHarnessVersions.codex.version}`,
         `${pinnedHarnessVersions.opencode.npmPackage}@${pinnedHarnessVersions.opencode.version}`,
@@ -566,6 +576,139 @@ void describe("Dual-platform CI verification environment and Hub candidates", ()
           err.code === "PLATFORM_RUNTIME_UNAVAILABLE" &&
           err.message.includes("linux/arm64"),
       );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  void it("setupVerificationEnv prepends nodeExecPath dir for npm install -g and wraps installed mcode symlink to pin its Node ABI", async () => {
+    const tempDir = await mkdtemp(
+      path.join(os.tmpdir(), "star-mcode-abi-wrap-"),
+    );
+    try {
+      const poisonNodeDir = path.join(tempDir, "node-24-poison");
+      const pinnedNodeDir = path.join(tempDir, "node-26 pinned");
+      const npmPrefix = path.join(tempDir, "npm-global");
+      const npmBinDir = path.join(npmPrefix, "bin");
+      const mcodeEntryDir = path.join(
+        npmPrefix,
+        "lib/node_modules/@minimax-ai/code/bin",
+      );
+      await mkdir(poisonNodeDir, { recursive: true });
+      await mkdir(pinnedNodeDir, { recursive: true });
+      await mkdir(npmBinDir, { recursive: true });
+      await mkdir(mcodeEntryDir, { recursive: true });
+
+      const poisonNodePath = path.join(poisonNodeDir, "node");
+      await writeFile(
+        poisonNodePath,
+        "#!/bin/sh\necho 'WRONG NODE ABI' >&2\nexit 99\n",
+        "utf8",
+      );
+      await chmod(poisonNodePath, 0o755);
+
+      const pinnedNodePath = path.join(pinnedNodeDir, "node");
+      await writeFile(
+        pinnedNodePath,
+        `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' "$@"\n`,
+        "utf8",
+      );
+      await chmod(pinnedNodePath, 0o755);
+
+      const mcodeEntryPath = path.join(mcodeEntryDir, "mcode.js");
+      await writeFile(
+        mcodeEntryPath,
+        `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(pinnedHarnessVersions.mcode.version)} + "\\n");\n`,
+        "utf8",
+      );
+      await chmod(mcodeEntryPath, 0o755);
+
+      const mcodeBinPath = path.join(npmBinDir, "mcode");
+      const realMcodeEntryPath = await realpath(mcodeEntryPath);
+      const resolvedNpmPrefix = await realpath(npmPrefix);
+
+      let installEnvPath = "";
+      let mcodeInstalled = false;
+      const result = await setupVerificationEnv({
+        verifyPlatforms: "native",
+        npmPrefix: resolvedNpmPrefix,
+        nodeExecPath: pinnedNodePath,
+        // Put poisonNodeDir first and pinnedNodeDir later to prove pinnedNodeDir is forced to index 0.
+        env: {
+          PATH: [poisonNodeDir, pinnedNodeDir, "/usr/bin"].join(path.delimiter),
+        },
+        runCommand: async (command, args, opts) => {
+          if (command === "npm" && args[0] === "install") {
+            installEnvPath = opts?.env?.PATH ?? "";
+            await symlink(
+              "../lib/node_modules/@minimax-ai/code/bin/mcode.js",
+              mcodeBinPath,
+            );
+            mcodeInstalled = true;
+            return { exitCode: 0, stdout: "added 1 package\n", stderr: "" };
+          }
+          if (command === "mcode" && args[0] === "--version") {
+            if (!mcodeInstalled) {
+              throw makeErrnoError("spawn mcode ENOENT", "ENOENT");
+            }
+            // Execute the wrapped mcode binary under a poisoned PATH containing only Node 24.
+            const { stdout, stderr } = await execFileAsync(
+              mcodeBinPath,
+              ["--version"],
+              {
+                env: { PATH: poisonNodeDir },
+              },
+            );
+            return { exitCode: 0, stdout, stderr };
+          }
+          return await makeSetupRunner()(command, args, opts);
+        },
+      });
+
+      assert.equal(result.harnesses.mcode.skippedInstall, false);
+      assert.equal(
+        result.harnesses.mcode.observedOutput,
+        pinnedHarnessVersions.mcode.version,
+      );
+      const installPathParts = installEnvPath.split(path.delimiter);
+      assert.equal(installPathParts[0], path.resolve(pinnedNodeDir));
+      assert.equal(installPathParts[1], path.join(resolvedNpmPrefix, "bin"));
+
+      const wrapperStat = await lstat(mcodeBinPath);
+      assert.equal(wrapperStat.isSymbolicLink(), false);
+      assert.equal(wrapperStat.isFile(), true);
+      assert.notEqual(wrapperStat.mode & 0o111, 0);
+
+      const wrapperBody = await readFile(mcodeBinPath, "utf8");
+      assert.equal(
+        wrapperBody,
+        [
+          "#!/bin/sh",
+          `exec '${path.resolve(pinnedNodePath)}' '${realMcodeEntryPath}' "$@"`,
+          "",
+        ].join("\n"),
+      );
+
+      // Existing non-installed mcode (e.g. standalone system launcher) must never be overwritten.
+      const standaloneDir = path.join(tempDir, "standalone-prefix");
+      const standaloneBinDir = path.join(standaloneDir, "bin");
+      await mkdir(standaloneBinDir, { recursive: true });
+      const standaloneMcodePath = path.join(standaloneBinDir, "mcode");
+      const standaloneTarget = path.join(standaloneDir, "real-mcode.sh");
+      await writeFile(standaloneTarget, "#!/bin/sh\necho 0.8.8\n", "utf8");
+      await chmod(standaloneTarget, 0o755);
+      await symlink(standaloneTarget, standaloneMcodePath);
+
+      const existingResult = await setupVerificationEnv({
+        verifyPlatforms: "native",
+        npmPrefix: standaloneDir,
+        nodeExecPath: pinnedNodePath,
+        env: { PATH: "/usr/bin" },
+        runCommand: makeSetupRunner(),
+      });
+      assert.equal(existingResult.harnesses.mcode.skippedInstall, true);
+      const existingStat = await lstat(standaloneMcodePath);
+      assert.equal(existingStat.isSymbolicLink(), true);
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }

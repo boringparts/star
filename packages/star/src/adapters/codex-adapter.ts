@@ -345,9 +345,8 @@ export class CodexAdapter implements HarnessAdapter {
         },
         5000,
       );
-      if (!state.settled) {
-        state.onInterruptReceipt?.(state.codexTurnId);
-      }
+      // Emit receipt even if a racing turn/completed already settled the turn while RPC was in flight.
+      state.onInterruptReceipt?.(state.codexTurnId);
     } catch (error) {
       const retryableNoActiveTurn =
         !state.settled &&

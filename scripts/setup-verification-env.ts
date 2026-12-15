@@ -2,10 +2,13 @@ import { createHash } from "node:crypto";
 import {
   chmod,
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import os from "node:os";
@@ -70,6 +73,7 @@ export type SetupVerificationEnvOptions = {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly cwd?: string | undefined;
   readonly npmPrefix?: string | undefined;
+  readonly nodeExecPath?: string | undefined;
   readonly installMissing?: boolean | undefined;
   readonly runCommand?: CommandRunner | undefined;
   readonly downloadBytes?: ((url: string) => Promise<Uint8Array>) | undefined;
@@ -138,11 +142,75 @@ function getPinnedHarnessSpecs(): readonly HarnessSpec[] {
 function prependPathDir(currentPath: string | undefined, dir: string): string {
   const entries = (currentPath ?? "")
     .split(path.delimiter)
-    .filter((entry) => entry.length > 0);
-  if (entries.includes(dir)) {
-    return entries.join(path.delimiter);
-  }
+    .filter((entry) => entry.length > 0 && entry !== dir);
   return [dir, ...entries].join(path.delimiter);
+}
+
+function quotePosixShellArg(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+async function resolvePinnedNodeExecPath(
+  explicitPath: string | undefined,
+): Promise<string> {
+  if (explicitPath !== undefined) {
+    return path.resolve(explicitPath);
+  }
+  const resolved = await realpath(process.execPath).catch(() =>
+    path.resolve(process.execPath),
+  );
+  return path.basename(resolved) === "node"
+    ? resolved
+    : path.resolve(process.execPath);
+}
+
+/**
+ * Replaces an npm-installed `mcode` symlink with a POSIX shell wrapper that
+ * pins the exact Node binary whose ABI built `better-sqlite3.node` during
+ * `npm install -g`, preventing ABI mismatches under subpackage Node runtimes.
+ */
+async function pinInstalledMcodeWrapper(options: {
+  readonly mcodeBinPath: string;
+  readonly nodeExecPath: string;
+}): Promise<void> {
+  let stats;
+  try {
+    stats = await lstat(options.mcodeBinPath);
+  } catch (error) {
+    if (isErrnoCode(error, "ENOENT")) {
+      return;
+    }
+    throw error;
+  }
+
+  // Only replace npm-created symlinks so existing standalone or already-pinned binaries stay untouched.
+  if (!stats.isSymbolicLink()) {
+    return;
+  }
+
+  let targetScriptPath: string;
+  try {
+    targetScriptPath = await realpath(options.mcodeBinPath);
+  } catch (error) {
+    throw new SetupVerificationError(
+      "HARNESS_INSTALL_FAILED",
+      `Failed to resolve installed 'mcode' entrypoint at '${options.mcodeBinPath}': ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+
+  const wrapperContent = [
+    "#!/bin/sh",
+    `exec ${quotePosixShellArg(options.nodeExecPath)} ${quotePosixShellArg(targetScriptPath)} "$@"`,
+    "",
+  ].join("\n");
+
+  await unlink(options.mcodeBinPath);
+  await writeFile(options.mcodeBinPath, wrapperContent, {
+    encoding: "utf8",
+    mode: 0o755,
+  });
+  await chmod(options.mcodeBinPath, 0o755);
 }
 
 function isErrnoCode(error: unknown, code: string): boolean {
@@ -480,13 +548,23 @@ export async function setupVerificationEnv(
     );
 
     if (npmSpecsToInstall.length > 0) {
+      const pinnedNodeExecPath = await resolvePinnedNodeExecPath(
+        options?.nodeExecPath,
+      );
+      const npmInstallEnv: Record<string, string | undefined> = {
+        ...effectiveEnv,
+        PATH: prependPathDir(
+          effectiveEnv.PATH,
+          path.dirname(pinnedNodeExecPath),
+        ),
+      };
       const packages = npmSpecsToInstall.map((spec) => spec.npmPackageSpec!);
       const installResult = await runCommand(
         "npm",
         ["install", "-g", "--ignore-scripts=false", ...packages],
         {
           cwd,
-          env: effectiveEnv,
+          env: npmInstallEnv,
           timeoutMs: 300_000,
         },
       );
@@ -495,6 +573,28 @@ export async function setupVerificationEnv(
           "HARNESS_INSTALL_FAILED",
           `Failed to install pinned npm harnesses (${packages.join(", ")}) (exit ${String(installResult.exitCode)}): ${installResult.stderr.trim() || installResult.stdout.trim()}`,
         );
+      }
+
+      if (npmSpecsToInstall.some((spec) => spec.harness === "mcode")) {
+        let targetBinDir = npmBinDir;
+        if (targetBinDir === undefined && options?.runCommand === undefined) {
+          const prefixResult = await runCommand("npm", ["prefix", "-g"], {
+            cwd,
+            env: npmInstallEnv,
+            timeoutMs: 15_000,
+          }).catch(() => undefined);
+          const resolvedPrefix =
+            prefixResult?.exitCode === 0 ? prefixResult.stdout.trim() : "";
+          if (resolvedPrefix.length > 0) {
+            targetBinDir = path.join(resolvedPrefix, "bin");
+          }
+        }
+        if (targetBinDir !== undefined) {
+          await pinInstalledMcodeWrapper({
+            mcodeBinPath: path.join(targetBinDir, "mcode"),
+            nodeExecPath: pinnedNodeExecPath,
+          });
+        }
       }
     }
 
