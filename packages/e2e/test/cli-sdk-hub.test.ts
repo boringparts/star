@@ -37,7 +37,7 @@ void describe("Standalone Hub Compose deployment", () => {
     await images?.cleanup();
   });
 
-  void it("defaults to the public image, loopback access, persistent storage and a health check", async () => {
+  void it("defaults to the public image, its health check, loopback access and persistent storage", async () => {
     const workspace = await prepareIsolatedComposeWorkspace(
       images.first.composePath,
     );
@@ -72,7 +72,6 @@ void describe("Standalone Hub Compose deployment", () => {
               ports: { host_ip: string; target: number; published: string }[];
               volumes: { type: string; source: string; target: string }[];
               environment: Record<string, string>;
-              healthcheck: { test: string[] };
             };
           };
           volumes: Record<string, unknown>;
@@ -100,7 +99,7 @@ void describe("Standalone Hub Compose deployment", () => {
         ),
       );
       assert.ok(Object.hasOwn(volumes, "hub_data"));
-      assert.match(hub.healthcheck.test.join(" "), /\/healthz/u);
+      assert.equal(Object.hasOwn(hub, "healthcheck"), false);
       for (const key of [
         "STAR_HUB_READ_TOKEN",
         "STAR_HUB_INGEST_TOKEN",
@@ -108,7 +107,7 @@ void describe("Standalone Hub Compose deployment", () => {
       ]) {
         assert.ok(Object.hasOwn(hub.environment, key));
       }
-      const pinned = "ghcr.io/boringparts/star-hub:0.1.0";
+      const pinned = `ghcr.io/boringparts/star-hub:${images.first.version}`;
       assert.equal(
         config(makeStandaloneComposeEnv({ STAR_HUB_IMAGE: pinned })).services
           .hub.image,

@@ -60,4 +60,7 @@ LABEL org.opencontainers.image.source="https://github.com/boringparts/star" \
 USER 1001:1001
 EXPOSE 4310
 
+HEALTHCHECK --interval=2s --timeout=3s --retries=15 --start-period=2s \
+  CMD ["node", "--input-type=module", "-e", "const res = await fetch('http://127.0.0.1:' + process.env.PORT + '/healthz'); if (!res.ok || (await res.json()).status !== 'ok') process.exit(1)"]
+
 CMD ["node", "dist/server.js"]

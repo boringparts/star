@@ -1,5 +1,11 @@
 # @star/api
 
+## 0.1.1
+
+### Patch Changes
+
+- The Hub image now checks `/healthz` on the configured port. Standalone Docker containers and Compose deployments share the same health check.
+
 ## 0.1.0
 
 ### Minor Changes

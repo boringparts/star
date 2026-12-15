@@ -12,18 +12,6 @@ services:
       STAR_HUB_READ_TOKEN: ${STAR_HUB_READ_TOKEN:-}
     volumes:
       - hub_data:/data
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "node",
-          "-e",
-          "fetch('http://127.0.0.1:4310/healthz').then(async (r) => { if (!r.ok) process.exit(1); const j = await r.json(); process.exit(j?.status === 'ok' ? 0 : 1); }).catch(() => process.exit(1))",
-        ]
-      interval: 2s
-      timeout: 3s
-      retries: 15
-      start_period: 2s
 
 volumes:
   hub_data:
