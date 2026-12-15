@@ -15,6 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -123,8 +124,29 @@ function createSetupSandbox(prefix: string): IsolatedSetupSandbox {
   return sandbox;
 }
 
+async function waitForPidExit(
+  pid: number,
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+      await new Promise((r) => setTimeout(r, 25));
+    } catch {
+      return true;
+    }
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 async function stopPidIfAlive(pid: number | undefined): Promise<void> {
-  if (pid === undefined || pid <= 0) {
+  if (pid === undefined || !Number.isInteger(pid) || pid <= 0) {
     return;
   }
   try {
@@ -137,20 +159,50 @@ async function stopPidIfAlive(pid: number | undefined): Promise<void> {
   } catch {
     return;
   }
-  const deadline = Date.now() + 4000;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-      await new Promise((r) => setTimeout(r, 25));
-    } catch {
-      return;
-    }
+  if (await waitForPidExit(pid, 4000)) {
+    return;
   }
   try {
     process.kill(pid, "SIGKILL");
   } catch {
     // Already exited.
+    return;
   }
+  // Wait briefly after SIGKILL so the kernel/event loop reaps the daemon and closes its fds before rm.
+  await waitForPidExit(pid, 2000);
+}
+
+function readFallbackDaemonPids(stateDir: string): readonly number[] {
+  const pids = new Set<number>();
+  // When the daemon IPC socket is already closed (mid-shutdown or ungraceful exit),
+  // daemon.owner.json / daemon.json / daemon.startup.lock may still hold the daemon PID.
+  for (const filename of [
+    "daemon.owner.json",
+    "daemon.json",
+    "daemon.startup.lock",
+  ]) {
+    const filePath = path.join(stateDir, filename);
+    try {
+      if (!lstatSync(filePath).isFile()) {
+        continue;
+      }
+      const raw: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+      if (typeof raw === "object" && raw !== null && "pid" in raw) {
+        const pid = raw.pid;
+        if (
+          typeof pid === "number" &&
+          Number.isInteger(pid) &&
+          pid > 0 &&
+          pid !== process.pid
+        ) {
+          pids.add(pid);
+        }
+      }
+    } catch {
+      // Missing, unreadable, or malformed record; check next candidate.
+    }
+  }
+  return [...pids];
 }
 
 async function cleanupSandbox(sandbox: IsolatedSetupSandbox): Promise<void> {
@@ -159,12 +211,22 @@ async function cleanupSandbox(sandbox: IsolatedSetupSandbox): Promise<void> {
     const status = await client.getDaemonStatus().catch(() => undefined);
     if (status?.running && status.pid !== undefined) {
       await stopPidIfAlive(status.pid);
+    } else {
+      for (const pid of readFallbackDaemonPids(sandbox.stateDir)) {
+        await stopPidIfAlive(pid);
+      }
     }
   } catch {
     // Best-effort daemon shutdown on teardown.
   }
-  rmSync(sandbox.sockDir, { recursive: true, force: true });
-  rmSync(sandbox.rootDir, { recursive: true, force: true });
+  const teardownRmOptions = {
+    recursive: true,
+    force: true,
+    maxRetries: 15,
+    retryDelay: 100,
+  } as const;
+  await rm(sandbox.sockDir, teardownRmOptions);
+  await rm(sandbox.rootDir, teardownRmOptions);
 }
 
 afterEach(async () => {
