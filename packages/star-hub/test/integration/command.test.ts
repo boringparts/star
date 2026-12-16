@@ -1226,7 +1226,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
   );
 
   void it(
-    "stages export atomically with zero residue on non-existent target, rejects symlink escapes, safely replaces old export directories, and supports 0-record empty exports",
+    "stages export atomically with zero residue on non-existent target, rejects symlink escapes, protects existing export items without overwriting, and supports 0-record empty exports",
     { timeout: 45_000 },
     async (t) => {
       const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-atomic-"));
@@ -1270,9 +1270,11 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       };
 
       let mockMode: "ok" | "drop_att" | "empty" = "drop_att";
+      let mockExportHits = 0;
       const mockServer = http.createServer((req, res) => {
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
         if (reqPath === "/api/v1/export/jsonl") {
+          mockExportHits += 1;
           res.writeHead(200, { "content-type": "application/x-ndjson" });
           res.end(
             mockMode === "empty" ? "" : `${JSON.stringify(validRecord)}\n`,
@@ -1354,7 +1356,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(existsSync(path.join(freshParent, "nested-miss")), false);
       assert.deepStrictEqual(readdirSync(freshParent), []);
 
-      // 2. Symlink escape guards: symlink attachments dir, symlink outDir, and symlink parent dir.
+      // 2. Symlink escape guards: symlink attachments dir triggers EXPORT_DESTINATION_EXISTS; symlink outDir and symlink parent dir trigger EXPORT_FAILED.
       const outsideDir = path.join(workDir, "outside-target");
       mkdirSync(outsideDir, { recursive: true });
 
@@ -1370,16 +1372,25 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const outUnderSymParent = path.join(symParent, "child-bundle");
 
       mockMode = "ok";
-      for (const dangerousOut of [
-        outWithSymAtt,
-        outSymDest,
-        outUnderSymParent,
-      ]) {
+      for (const testCase of [
+        {
+          dir: outWithSymAtt,
+          expectedCode: "EXPORT_DESTINATION_EXISTS",
+        },
+        {
+          dir: outSymDest,
+          expectedCode: "EXPORT_FAILED",
+        },
+        {
+          dir: outUnderSymParent,
+          expectedCode: "EXPORT_FAILED",
+        },
+      ] as const) {
         const symRun = testRuntime({
           args: [
             "export",
             "--out",
-            dangerousOut,
+            testCase.dir,
             "--hub-url",
             mockBaseUrl,
             "--token",
@@ -1389,16 +1400,16 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         assert.equal(
           await runCli(symRun.runtime),
           1,
-          `Expected symlink escape rejection for ${dangerousOut}`,
+          `Expected symlink escape rejection for ${testCase.dir}`,
         );
         assert.equal(
           parseStructuredFailure(symRun.stderr()).data.code,
-          "EXPORT_FAILED",
+          testCase.expectedCode,
         );
         assert.deepStrictEqual(readdirSync(outsideDir), []);
       }
 
-      // 3. Existing old export dir: failed re-export leaves old content intact; successful re-export atomically replaces stale attachments.
+      // 3. Existing export items (non-empty, empty file/dir, unrelated same-name item) are protected without overwriting for both non-empty and 0-record exports.
       const existingOut = path.join(workDir, "existing-export");
       mkdirSync(path.join(existingOut, "attachments"), { recursive: true });
       writeFileSync(
@@ -1411,20 +1422,35 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         "OLD-ATT",
         "utf8",
       );
+      writeFileSync(path.join(existingOut, "keep.txt"), "KEEP_SIBLING", "utf8");
 
-      mockMode = "drop_att";
-      const failOverwrite = testRuntime({
-        args: [
-          "export",
-          "--out",
-          existingOut,
-          "--hub-url",
-          mockBaseUrl,
-          "--token",
-          TEST_READ_TOKEN,
-        ],
-      });
-      assert.equal(await runCli(failOverwrite.runtime), 1);
+      for (const [mode, useStrict] of [
+        ["ok", false],
+        ["ok", true],
+        ["empty", false],
+        ["empty", true],
+      ] as const) {
+        mockMode = mode;
+        const hitsBefore = mockExportHits;
+        const conflictRun = testRuntime({
+          args: [
+            "export",
+            "--out",
+            existingOut,
+            ...(useStrict ? ["--strict"] : []),
+            "--hub-url",
+            mockBaseUrl,
+            "--token",
+            TEST_READ_TOKEN,
+          ],
+        });
+        assert.equal(await runCli(conflictRun.runtime), 1);
+        assert.equal(
+          parseStructuredFailure(conflictRun.stderr()).data.code,
+          "EXPORT_DESTINATION_EXISTS",
+        );
+        assert.equal(mockExportHits, hitsBefore);
+      }
       assert.equal(
         readFileSync(path.join(existingOut, "transcript.jsonl"), "utf8"),
         "OLD-JSONL\n",
@@ -1436,37 +1462,139 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         ),
         "OLD-ATT",
       );
+      assert.equal(
+        readFileSync(path.join(existingOut, "keep.txt"), "utf8"),
+        "KEEP_SIBLING",
+      );
 
-      mockMode = "ok";
-      const okOverwrite = testRuntime({
+      // Text mode also reports EXPORT_DESTINATION_EXISTS with exit code 1.
+      const textConflictRun = testRuntime({
         args: [
           "export",
           "--out",
           existingOut,
+          "--output",
+          "text",
           "--hub-url",
           mockBaseUrl,
           "--token",
           TEST_READ_TOKEN,
         ],
       });
-      assert.equal(await runCli(okOverwrite.runtime), 0);
+      assert.equal(await runCli(textConflictRun.runtime), 1);
+      assert.match(textConflictRun.stderr(), /\[EXPORT_DESTINATION_EXISTS\]/u);
+
+      // Empty transcript.jsonl, empty attachments/, and same-name unrelated dir/file are also protected.
+      const emptyFileOut = path.join(workDir, "existing-empty-jsonl");
+      mkdirSync(emptyFileOut, { recursive: true });
+      writeFileSync(path.join(emptyFileOut, "transcript.jsonl"), "", "utf8");
+
+      const emptyAttOut = path.join(workDir, "existing-empty-att");
+      mkdirSync(path.join(emptyAttOut, "attachments"), { recursive: true });
+
+      const namedDirTranscriptOut = path.join(workDir, "named-dir-transcript");
+      mkdirSync(path.join(namedDirTranscriptOut, "transcript.jsonl"), {
+        recursive: true,
+      });
+      writeFileSync(
+        path.join(namedDirTranscriptOut, "transcript.jsonl", "notes.txt"),
+        "UNRELATED_IN_DIR",
+        "utf8",
+      );
+
+      for (const dir of [emptyFileOut, emptyAttOut, namedDirTranscriptOut]) {
+        mockMode = "empty";
+        const hitsBefore = mockExportHits;
+        const r = testRuntime({
+          args: [
+            "export",
+            "--out",
+            dir,
+            "--strict",
+            "--hub-url",
+            mockBaseUrl,
+            "--token",
+            TEST_READ_TOKEN,
+          ],
+        });
+        assert.equal(await runCli(r.runtime), 1);
+        assert.equal(
+          parseStructuredFailure(r.stderr()).data.code,
+          "EXPORT_DESTINATION_EXISTS",
+        );
+        assert.equal(mockExportHits, hitsBefore);
+      }
       assert.equal(
-        existsSync(path.join(existingOut, "attachments", "stale.bin")),
+        readFileSync(path.join(emptyFileOut, "transcript.jsonl"), "utf8"),
+        "",
+      );
+      assert.equal(
+        existsSync(path.join(emptyAttOut, "transcript.jsonl")),
         false,
       );
       assert.equal(
-        Buffer.compare(
-          readFileSync(path.join(existingOut, validRel)),
-          attBytes,
+        readFileSync(
+          path.join(namedDirTranscriptOut, "transcript.jsonl", "notes.txt"),
+          "utf8",
         ),
+        "UNRELATED_IN_DIR",
+      );
+
+      // Unrelated-only directory: failed drop_att leaves keep.txt intact; successful export preserves keep.txt.
+      const siblingOut = path.join(workDir, "unrelated-sibling-out");
+      mkdirSync(siblingOut, { recursive: true });
+      writeFileSync(path.join(siblingOut, "keep.txt"), "KEEP_ONLY", "utf8");
+
+      mockMode = "drop_att";
+      const failSibling = testRuntime({
+        args: [
+          "export",
+          "--out",
+          siblingOut,
+          "--hub-url",
+          mockBaseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(failSibling.runtime), 1);
+      assert.equal(
+        existsSync(path.join(siblingOut, "transcript.jsonl")),
+        false,
+      );
+      assert.equal(existsSync(path.join(siblingOut, "attachments")), false);
+      assert.equal(
+        readFileSync(path.join(siblingOut, "keep.txt"), "utf8"),
+        "KEEP_ONLY",
+      );
+
+      mockMode = "ok";
+      const okSibling = testRuntime({
+        args: [
+          "export",
+          "--out",
+          siblingOut,
+          "--hub-url",
+          mockBaseUrl,
+          "--token",
+          TEST_READ_TOKEN,
+        ],
+      });
+      assert.equal(await runCli(okSibling.runtime), 0);
+      assert.equal(
+        readFileSync(path.join(siblingOut, "keep.txt"), "utf8"),
+        "KEEP_ONLY",
+      );
+      assert.equal(
+        Buffer.compare(readFileSync(path.join(siblingOut, validRel)), attBytes),
         0,
       );
       const leftoverEntries = readdirSync(workDir).filter(
-        (name) => name.includes(".tmp-") || name.includes("star-hub-export"),
+        (name) => name.includes(".tmp-") || name.includes(".star-export"),
       );
       assert.deepStrictEqual(leftoverEntries, []);
 
-      // 4. 0-record empty export against real Hub and replacing old export dir cleanly.
+      // 4. 0-record empty export against real Hub (new dir and unrelated-only dir) and rejecting subsequent conflict.
       const emptyOut = path.join(workDir, "empty-real-hub");
       const emptyRealRun = testRuntime({
         args: [
@@ -1505,24 +1633,69 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         "",
       );
 
-      mockMode = "empty";
-      const emptyReplaceRun = testRuntime({
+      const emptySiblingOut = path.join(workDir, "empty-sibling-real-hub");
+      mkdirSync(emptySiblingOut, { recursive: true });
+      writeFileSync(
+        path.join(emptySiblingOut, "keep.txt"),
+        "ZERO_REC_SIBLING",
+        "utf8",
+      );
+      const emptySiblingRun = testRuntime({
         args: [
           "export",
+          "--from",
+          "2099-01-01T00:00:00Z",
+          "--to",
+          "2099-01-02T00:00:00Z",
+          "--strict",
           "--out",
-          existingOut,
+          emptySiblingOut,
           "--hub-url",
-          mockBaseUrl,
+          hub.baseUrl,
           "--token",
-          TEST_READ_TOKEN,
+          hub.readToken,
         ],
       });
-      assert.equal(await runCli(emptyReplaceRun.runtime), 0);
+      assert.equal(await runCli(emptySiblingRun.runtime), 0);
       assert.equal(
-        readFileSync(path.join(existingOut, "transcript.jsonl"), "utf8"),
+        readFileSync(path.join(emptySiblingOut, "transcript.jsonl"), "utf8"),
         "",
       );
-      assert.equal(existsSync(path.join(existingOut, "attachments")), false);
+      assert.equal(
+        existsSync(path.join(emptySiblingOut, "attachments")),
+        false,
+      );
+      assert.equal(
+        readFileSync(path.join(emptySiblingOut, "keep.txt"), "utf8"),
+        "ZERO_REC_SIBLING",
+      );
+
+      // Re-exporting 0 records into emptySiblingOut (which now has empty transcript.jsonl) rejects with EXPORT_DESTINATION_EXISTS.
+      const emptyConflictRun = testRuntime({
+        args: [
+          "export",
+          "--from",
+          "2099-01-01T00:00:00Z",
+          "--to",
+          "2099-01-02T00:00:00Z",
+          "--strict",
+          "--out",
+          emptySiblingOut,
+          "--hub-url",
+          hub.baseUrl,
+          "--token",
+          hub.readToken,
+        ],
+      });
+      assert.equal(await runCli(emptyConflictRun.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(emptyConflictRun.stderr()).data.code,
+        "EXPORT_DESTINATION_EXISTS",
+      );
+      assert.equal(
+        readFileSync(path.join(emptySiblingOut, "keep.txt"), "utf8"),
+        "ZERO_REC_SIBLING",
+      );
     },
   );
 
@@ -1822,7 +1995,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
     mkdirSync(outDir, { recursive: true });
     const existingTranscript = path.join(outDir, "transcript.jsonl");
     const unrelatedFile = path.join(outDir, "keep-me.txt");
-    writeFileSync(existingTranscript, '{"preserved":true}\n', "utf8");
     writeFileSync(unrelatedFile, "do-not-delete", "utf8");
 
     mode = "missing-path";
@@ -1842,10 +2014,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
     assert.equal(missingFailure.code, "EXPORT_FAILED");
     assert.match(missingFailure.message, /relativeExportPath/u);
     assert.equal(attachmentFetched, false);
-    assert.equal(
-      readFileSync(existingTranscript, "utf8"),
-      '{"preserved":true}\n',
-    );
+    assert.equal(existsSync(existingTranscript), false);
     assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
 
     mode = "with-gap";
@@ -1866,10 +2035,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       parseStructuredFailure(strictRun.stderr()).data.code,
       "EXPORT_INCOMPLETE",
     );
-    assert.equal(
-      readFileSync(existingTranscript, "utf8"),
-      '{"preserved":true}\n',
-    );
+    assert.equal(existsSync(existingTranscript), false);
     assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
 
     const nonStrictRun = testRuntime({
@@ -1891,9 +2057,28 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
     assert.equal(data.recordsCount, 1);
     assert.equal(data.gapsCount, 1);
     assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
-    assert.ok(
-      readFileSync(existingTranscript, "utf8").includes('"kind":"gap"'),
+    const writtenTranscript = readFileSync(existingTranscript, "utf8");
+    assert.ok(writtenTranscript.includes('"kind":"gap"'));
+
+    // Subsequent export into the same directory refuses to overwrite transcript.jsonl.
+    const conflictRun = testRuntime({
+      args: [
+        "export",
+        "--out",
+        outDir,
+        "--hub-url",
+        baseUrl,
+        "--token",
+        TEST_READ_TOKEN,
+      ],
+    });
+    assert.equal(await runCli(conflictRun.runtime), 1);
+    assert.equal(
+      parseStructuredFailure(conflictRun.stderr()).data.code,
+      "EXPORT_DESTINATION_EXISTS",
     );
+    assert.equal(readFileSync(existingTranscript, "utf8"), writtenTranscript);
+    assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
   });
 
   void it(
