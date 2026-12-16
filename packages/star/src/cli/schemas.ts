@@ -142,6 +142,14 @@ export const interruptOutputSchema = z.object({
 export const waitInputSchema = z.object({
   all: z.boolean().optional(),
   any: z.boolean().optional(),
+  timeoutMs: z
+    .string()
+    .regex(/^[1-9]\d*$/u, "Must be a positive integer.")
+    .refine((value) => {
+      const parsed = Number(value);
+      return Number.isSafeInteger(parsed) && parsed >= 1;
+    }, "Must be a positive safe integer.")
+    .optional(),
   targets: z.array(urlSafeIdSchema).min(1),
 });
 

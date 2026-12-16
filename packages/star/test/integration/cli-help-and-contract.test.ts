@@ -84,6 +84,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         );
         assert.match(helpRes.stdout, /NO_TURNS_IN_SESSION|no turns/iu);
         assert.match(helpRes.stdout, /unknown/iu);
+        assert.match(helpRes.stdout, /--timeout-ms <ms>/u);
         assert.match(helpRes.stdout, /Examples/u);
 
         const inputSchemaRes = await runSourceCliCommand({
@@ -98,7 +99,9 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
               readonly properties: {
                 readonly all: { readonly default?: unknown };
                 readonly any: { readonly default?: unknown };
+                readonly timeoutMs?: { readonly type?: unknown };
               };
+              readonly required?: readonly string[];
             };
           };
         };
@@ -109,6 +112,91 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         assert.equal(
           inputDoc.input.inputSchema.properties.any.default,
           undefined,
+        );
+        assert.equal(
+          inputDoc.input.inputSchema.properties.timeoutMs?.type,
+          "string",
+        );
+        assert.equal(
+          inputDoc.input.inputSchema.required?.includes("timeoutMs") ?? false,
+          false,
+        );
+
+        // Foreground `invoke` and `send` MUST NOT expose `--timeout-ms` / `timeoutMs`.
+        for (const cmd of ["invoke", "send"] as const) {
+          const cmdHelp = await runSourceCliCommand({
+            args: [cmd, "--help"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cmdHelp.exitCode, 0);
+          assert.equal(cmdHelp.stdout.includes("--timeout-ms"), false);
+
+          const cmdSchema = await runSourceCliCommand({
+            args: [cmd, "--schema=input"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cmdSchema.exitCode, 0);
+          const cmdSchemaDoc = JSON.parse(cmdSchema.stdout) as {
+            readonly input: {
+              readonly inputSchema: {
+                readonly properties: Record<string, unknown>;
+              };
+            };
+          };
+          assert.equal(
+            "timeoutMs" in cmdSchemaDoc.input.inputSchema.properties,
+            false,
+          );
+        }
+
+        for (const rejectedCmdArgs of [
+          [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "hi",
+            "--timeout-ms",
+            "100",
+          ],
+          ["send", "ses_dummy", "-p", "hi", "--timeout-ms", "100"],
+          ["wait", "ses_dummy", "--timeout-ms", "0"],
+          ["wait", "ses_dummy", "--timeout-ms=-1"],
+          ["wait", "ses_dummy", "--timeout-ms", "abc"],
+          ["wait", "ses_dummy", "--timeout-ms", "1.5"],
+          ["wait", "ses_dummy", "--timeout-ms", "01"],
+          ["wait", "ses_dummy", "--timeout-ms", "9007199254740992"],
+          ["wait", "ses_dummy", "--timeout-ms", ""],
+          ["wait", "ses_dummy", "--timeout-ms", "10ms"],
+          ["wait", "ses_dummy", "--timeout-ms", "0", "--output", "text"],
+        ]) {
+          const badTimeoutRes = await runSourceCliCommand({
+            args: rejectedCmdArgs,
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(
+            badTimeoutRes.exitCode,
+            2,
+            `Expected usageFailure exit 2 for ${JSON.stringify(rejectedCmdArgs)}, got ${String(badTimeoutRes.exitCode)}: ${badTimeoutRes.stderr}`,
+          );
+          assert.equal(badTimeoutRes.stdout, "");
+          const usageDoc = JSON.parse(badTimeoutRes.stderr) as {
+            readonly schemaVersion: string;
+            readonly kind: string;
+          };
+          assert.equal(usageDoc.schemaVersion, "3");
+          assert.equal(usageDoc.kind, "usageFailure");
+        }
+        assert.equal(
+          existsSync(path.join(envCtx.stateDir, "star.sqlite")),
+          false,
         );
 
         const summarySchemaRes = await runSourceCliCommand({
