@@ -25,64 +25,23 @@ export function isManagedSubagentEnv(
 }
 
 /**
- * Extracts the requested CLI output mode from raw arguments without invoking
- * contract parsing or touching process state.
- */
-export function detectCliOutputModeFromArgv(
-  args: readonly string[],
-): "structured" | "json" | "text" {
-  let mode: "structured" | "json" | "text" = "structured";
-  for (let i = 0; i < args.length; i += 1) {
-    const token = args[i];
-    if (token === undefined || token === "--") {
-      break;
-    }
-    if (token === "--json") {
-      mode = "json";
-      continue;
-    }
-    if (token.startsWith("--output=")) {
-      const value = token.slice("--output=".length);
-      if (value === "text" || value === "json" || value === "structured") {
-        mode = value;
-      }
-      continue;
-    }
-    if (token === "--output" && i + 1 < args.length) {
-      const value = args[i + 1];
-      if (value === "text" || value === "json" || value === "structured") {
-        mode = value;
-      }
-      i += 1;
-    }
-  }
-  return mode;
-}
-
-/**
  * Formats a zero-side-effect CLI rejection payload for star-managed sub-agents.
+ * Per ADR-0013 and CLI contract policy, managed sub-agent calls are rejected
+ * before option parsing and always emit structured v3 `managedForbidden` output.
  */
 export function formatManagedSubagentCliFailure(options: {
   readonly command: string;
-  readonly argv: readonly string[];
 }): {
   readonly destination: "stderr";
   readonly chunk: string;
 } {
-  const outputMode = detectCliOutputModeFromArgv(options.argv.slice(2));
   const message = `Managed sub-agents (STAR_MANAGED=1) are forbidden from invoking ${options.command}.`;
-  if (outputMode === "text") {
-    return {
-      destination: "stderr",
-      chunk: `${message}\n`,
-    };
-  }
   return {
     destination: "stderr",
     chunk: `${JSON.stringify({
       schemaVersion: "3",
       command: options.command,
-      outputMode,
+      outputMode: "structured",
       kind: "failure",
       variant: "managedForbidden",
       data: {

@@ -973,7 +973,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
     // Boot daemon and verify CLI refuses rename after initialization.
     const startedCli = await runSourceCliCommand({
-      args: ["daemon", "start", "--json"],
+      args: ["daemon", "start"],
       cwd: sb.rootDir,
       env: sb.env,
     });

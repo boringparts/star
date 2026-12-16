@@ -857,7 +857,7 @@ process.exit(res.status ?? 1);
 
         // `star logs <turn1Id> --follow` must emit only turn 1 records (no turn 2!) and exit 0 immediately.
         const t1Logs = await runSourceCliCommand({
-          args: ["logs", inv1Data.turnId, "--follow", "--json"],
+          args: ["logs", inv1Data.turnId, "--follow"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });

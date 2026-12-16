@@ -771,14 +771,14 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           spawnCliProcess({
             executable: process.execPath,
             prefix: cliPrefix,
-            args: ["doctor", "--json"],
+            args: ["doctor"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           }),
           spawnCliProcess({
             executable: process.execPath,
             prefix: cliPrefix,
-            args: ["doctor", "--json"],
+            args: ["doctor"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           }),
@@ -1977,7 +1977,7 @@ rl.on("line", (line) => {
           spawnCliProcess({
             executable: process.execPath,
             prefix: cliPrefix,
-            args: [...args, "--json"],
+            args,
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });

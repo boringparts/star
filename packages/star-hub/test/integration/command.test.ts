@@ -139,7 +139,7 @@ async function assertAbortedCliRun(options: {
 
 void describe("star-hub CLI contract, queries, auth, error handling, and streaming export", () => {
   void it(
-    "exposes --help, --version, and native v6 --schema discovery without network access",
+    "exposes --help, --version, and native v7 --schema discovery without network access",
     { timeout: 30_000 },
     async () => {
       const version = testRuntime({ args: ["--version"] });
@@ -175,7 +175,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         readonly children: readonly { readonly command: string }[];
       };
       assert.equal(dirDoc.kind, "directory");
-      assert.equal(dirDoc.schemaVersion, "6");
+      assert.equal(dirDoc.schemaVersion, "7");
       assert.ok(dirDoc.children.some((c) => c.command === "export"));
       assert.equal(
         dirDoc.children.some((c) => c.command === "lookup"),
@@ -187,9 +187,11 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         assert.equal(await runCli(summary.runtime), 0);
         const doc = JSON.parse(summary.stdout()) as {
           readonly kind: string;
+          readonly schemaVersion: string;
           readonly command: string;
         };
         assert.equal(doc.kind, "summary");
+        assert.equal(doc.schemaVersion, "7");
         assert.equal(doc.command, cmd);
       }
 
@@ -197,10 +199,18 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         ["unknown-cmd"],
         ["models", "--limit", "0"],
         ["session", "ses_1", "--cursor", "abc"],
-        ["nodes", "--json", "--output", "text"],
+        ["nodes", "--output", "structured", "--output", "text"],
+        ["nodes", "--output", "text", "--unknown-flag"],
+        ["nodes", "--json"],
+        ["nodes", "--output=json"],
+        ["nodes", "--schema=success:json"],
       ]) {
         const invalid = testRuntime({ args: badArgs });
-        assert.equal(await runCli(invalid.runtime), 2);
+        assert.equal(
+          await runCli(invalid.runtime),
+          2,
+          `Expected usageFailure exit 2 for ${JSON.stringify(badArgs)}`,
+        );
         assert.equal(invalid.stdout(), "");
         assert.partialDeepStrictEqual(JSON.parse(invalid.stderr()), {
           schemaVersion: "3",
@@ -370,9 +380,9 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         STAR_HUB_READ_TOKEN: hubA.readToken,
       };
 
-      // 4. Nodes & Quota parity (text + --json) & direct API cross-check.
+      // 4. Nodes & Quota parity (text + default structured JSON) & direct API cross-check.
       const nodesJsonRes = testRuntime({
-        args: ["nodes", "--json"],
+        args: ["nodes"],
         env: envA,
       });
       assert.equal(await runCli(nodesJsonRes.runtime), 0);
@@ -1564,14 +1574,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         queryMode = mode;
         for (const args of queryCommands) {
           const jsonRun = testRuntime({
-            args: [
-              ...args,
-              "--hub-url",
-              baseUrl,
-              "--token",
-              TEST_READ_TOKEN,
-              "--json",
-            ],
+            args: [...args, "--hub-url", baseUrl, "--token", TEST_READ_TOKEN],
           });
           assert.equal(
             await runCli(jsonRun.runtime),
@@ -2259,7 +2262,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       if (apiNodesRes.status !== 200) return;
       const apiNodes = await apiNodesRes.json();
 
-      const cliNodesJson = testRuntime({ args: ["nodes", "--json"], env });
+      const cliNodesJson = testRuntime({ args: ["nodes"], env });
       assert.equal(await runCli(cliNodesJson.runtime), 0);
       const nodesJson = parseStructuredData<HubNodesResponse>(
         cliNodesJson.stdout(),
@@ -2276,7 +2279,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         const apiNode = await apiNodeRes.json();
 
         const cliNodeJson = testRuntime({
-          args: ["node", nodeId, "--json"],
+          args: ["node", nodeId],
           env,
         });
         assert.equal(await runCli(cliNodeJson.runtime), 0);
@@ -2291,7 +2294,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       }
 
       const cliParityNodeJson = testRuntime({
-        args: ["node", "node-parity", "--json"],
+        args: ["node", "node-parity"],
         env,
       });
       assert.equal(await runCli(cliParityNodeJson.runtime), 0);
@@ -2676,7 +2679,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       };
 
       // 1. Reproduce `nodes --limit 1001` against real Hub: must preserve field-level limit 1000 in JSON & text without fallback.
-      for (const modeArgs of [["--json"], ["--output", "text"]] as const) {
+      for (const modeArgs of [[], ["--output", "text"]] as const) {
         const limitFail = testRuntime({
           args: [
             "nodes",
@@ -2692,7 +2695,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         });
         assert.equal(await runCli(limitFail.runtime), 1);
         assert.equal(limitFail.stdout(), "");
-        if (modeArgs[0] === "--json") {
+        if (modeArgs.length === 0) {
           const fail = parseStructuredFailure(limitFail.stderr());
           assert.equal(fail.data.code, "BAD_REQUEST");
           assert.equal(fail.data.statusCode, 400);
@@ -2981,7 +2984,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
               baseUrl,
               "--token",
               TEST_READ_TOKEN,
-              "--json",
             ],
           },
           {
@@ -2997,7 +2999,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
               baseUrl,
               "--token",
               TEST_READ_TOKEN,
-              "--json",
             ],
           },
           {
@@ -3015,7 +3016,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
               baseUrl,
               "--token",
               TEST_READ_TOKEN,
-              "--json",
             ],
           },
         ];
@@ -3040,14 +3040,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       pendingAbort = () => queryController.abort("SIGINT");
       await assertAbortedCliRun({
         label: "nodes-400:sigint-reason",
-        args: [
-          "nodes",
-          "--hub-url",
-          baseUrl,
-          "--token",
-          TEST_READ_TOKEN,
-          "--json",
-        ],
+        args: ["nodes", "--hub-url", baseUrl, "--token", TEST_READ_TOKEN],
         signal: queryController.signal,
       });
       pendingAbort = undefined;
@@ -3066,7 +3059,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             baseUrl,
             "--token",
             TEST_READ_TOKEN,
-            "--json",
           ],
         },
         {
@@ -3081,7 +3073,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             baseUrl,
             "--token",
             TEST_READ_TOKEN,
-            "--json",
           ],
         },
       ]) {
@@ -3164,7 +3155,18 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       });
       assert.equal(await runCli(textRes.runtime), 1);
       assert.equal(textRes.stdout(), "");
-      assert.match(textRes.stderr(), /STAR_MANAGED/u);
+      const textManagedErr = JSON.parse(textRes.stderr()) as {
+        readonly schemaVersion: string;
+        readonly outputMode: string;
+        readonly kind: string;
+        readonly variant: string;
+        readonly data: { readonly code: string };
+      };
+      assert.equal(textManagedErr.schemaVersion, "3");
+      assert.equal(textManagedErr.outputMode, "structured");
+      assert.equal(textManagedErr.kind, "failure");
+      assert.equal(textManagedErr.variant, "managedForbidden");
+      assert.equal(textManagedErr.data.code, "MANAGED_RECURSION_FORBIDDEN");
 
       assert.equal(trap.requestCount(), 0);
       assert.equal(existsSync(exportTargetDir), false);

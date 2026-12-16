@@ -1914,7 +1914,7 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         };
 
         const modelsHubJson = await runSourceCliCommand({
-          args: ["models", "--json"],
+          args: ["models"],
           cwd: ctx.repoDir,
           env: hubOneEnv,
         });

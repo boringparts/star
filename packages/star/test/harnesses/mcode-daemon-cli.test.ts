@@ -60,7 +60,7 @@ void describe("Real star CLI + daemon driving real mcode 0.8.8", () => {
         );
 
         const modelsCli = await runSourceCliCommand({
-          args: ["models", "--refresh", "--json"],
+          args: ["models", "--refresh"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -106,7 +106,6 @@ void describe("Real star CLI + daemon driving real mcode 0.8.8", () => {
             "inherit",
             "--prompt",
             "read-sample",
-            "--json",
           ],
           cwd: ctx.repoDir,
           env: ctx.env,
@@ -124,7 +123,7 @@ void describe("Real star CLI + daemon driving real mcode 0.8.8", () => {
         assert.ok(invoked.resultText?.includes("CLI_MCODE_READ_CONTENT"));
 
         const statusCli = await runSourceCliCommand({
-          args: ["status", invoked.sessionId, "--json"],
+          args: ["status", invoked.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -151,7 +150,7 @@ void describe("Real star CLI + daemon driving real mcode 0.8.8", () => {
         assert.equal(statusData.toolCallsCount >= 2, true);
 
         const logsCli = await runSourceCliCommand({
-          args: ["logs", invoked.sessionId, "--json"],
+          args: ["logs", invoked.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -190,14 +189,14 @@ void describe("Real star CLI + daemon driving real mcode 0.8.8", () => {
         assert.equal(ledger.items[0]?.usageIncomplete, true);
 
         const closeCli = await runSourceCliCommand({
-          args: ["close", invoked.sessionId, "--json"],
+          args: ["close", invoked.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
         assert.equal(closeCli.exitCode, 0, closeCli.stderr);
 
         const gcCli = await runSourceCliCommand({
-          args: ["gc", "--json"],
+          args: ["gc"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });

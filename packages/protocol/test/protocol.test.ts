@@ -31,6 +31,7 @@ import {
   ignoredLegacyUnknownTurnSchema,
   deriveAgentSessionSummary,
   executionTargetSchema,
+  formatManagedSubagentCliFailure,
   gcRequestSchema,
   gcResponseSchema,
   hubDiagnosticsSchema,
@@ -52,6 +53,7 @@ import {
   hubTurnDetailResponseSchema,
   isExportRecordGap,
   isExportRecordIncomplete,
+  isManagedSubagentEnv,
   isSafeRelativeExportPath,
   invokeRequestSchema,
   LOCAL_IPC_PROTOCOL_VERSION,
@@ -2117,5 +2119,30 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(isExportRecordGap(unknownToolStatusRecord), false);
     assert.equal(isExportRecordIncomplete(unknownToolStatusRecord), true);
+  });
+
+  void it("formats managed sub-agent CLI rejection deterministically in structured mode without reading argv", () => {
+    assert.equal(isManagedSubagentEnv({ STAR_MANAGED: "1" }), true);
+    assert.equal(isManagedSubagentEnv({ STAR_MANAGED: " true " }), true);
+    assert.equal(isManagedSubagentEnv({ STAR_MANAGED: "0" }), false);
+    assert.equal(isManagedSubagentEnv({}), false);
+
+    for (const command of ["star", "star-hub"] as const) {
+      const formatted = formatManagedSubagentCliFailure({ command });
+      assert.equal(formatted.destination, "stderr");
+      assert.ok(formatted.chunk.endsWith("\n"));
+      const parsed = JSON.parse(formatted.chunk) as Record<string, unknown>;
+      assert.deepStrictEqual(parsed, {
+        schemaVersion: "3",
+        command,
+        outputMode: "structured",
+        kind: "failure",
+        variant: "managedForbidden",
+        data: {
+          code: "MANAGED_RECURSION_FORBIDDEN",
+          message: `Managed sub-agents (STAR_MANAGED=1) are forbidden from invoking ${command}.`,
+        },
+      });
+    }
   });
 });

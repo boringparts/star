@@ -535,7 +535,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
 
         // 1. Cold stopped node: stateDir doesn't exist yet; daemon status & doctor --no-refresh never start daemon or create SQLite.
         const coldStatusCli = await runSourceCliCommand({
-          args: ["daemon", "status", "--json"],
+          args: ["daemon", "status"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -546,7 +546,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
         assert.equal(coldStatus.running, false);
 
         const coldDoctorCli = await runSourceCliCommand({
-          args: ["doctor", "--no-refresh", "--json"],
+          args: ["doctor", "--no-refresh"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -745,7 +745,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
               "--conditions=source",
               path.join(packageRoot, "src", "cli.ts"),
             ],
-            args: ["daemon", "start", "--json"],
+            args: ["daemon", "start"],
             cwd: envCtx.repoDir,
             env: hubEnv,
           });
@@ -966,7 +966,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           PATH: emptyPath,
         };
         const noHarnessDocRes = await runSourceCliCommand({
-          args: ["doctor", "--json"],
+          args: ["doctor"],
           cwd: envCtx.repoDir,
           env: noHarnessEnv,
         });
@@ -1010,13 +1010,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
 
         try {
           const setupA = await runSourceCliCommand({
-            args: [
-              "setup",
-              "--hub-url",
-              hubA.baseUrl,
-              "--token-stdin",
-              "--json",
-            ],
+            args: ["setup", "--hub-url", hubA.baseUrl, "--token-stdin"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
             stdin: `${tokenA}\n`,
@@ -1104,13 +1098,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           }
 
           const setupB = await runSourceCliCommand({
-            args: [
-              "setup",
-              "--hub-url",
-              hubB.baseUrl,
-              "--token-stdin",
-              "--json",
-            ],
+            args: ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
             stdin: `${tokenB}\n`,
@@ -1153,7 +1141,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             STAR_HUB_READ_TOKEN: readTokenEnv,
           };
           const docJsonRes = await runSourceCliCommand({
-            args: ["doctor", "--json"],
+            args: ["doctor"],
             cwd: envCtx.repoDir,
             env: callerEnv,
           });
@@ -1281,8 +1269,8 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             "utf8",
           );
           for (const args of [
-            ["daemon", "status", "--json"],
-            ["doctor", "--no-refresh", "--json"],
+            ["daemon", "status"],
+            ["doctor", "--no-refresh"],
             ["doctor", "--no-refresh", "--output", "text"],
           ]) {
             const res = await runSourceCliCommand({
@@ -1318,8 +1306,8 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             "utf8",
           );
           for (const args of [
-            ["daemon", "status", "--json"],
-            ["doctor", "--no-refresh", "--json"],
+            ["daemon", "status"],
+            ["doctor", "--no-refresh"],
             ["doctor", "--no-refresh", "--output", "text"],
           ]) {
             const res = await runSourceCliCommand({
@@ -1511,7 +1499,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
 
         // Verify text & JSON CLI parity.
         const cliQuotaJson = await runSourceCliCommand({
-          args: ["quota", "--json"],
+          args: ["quota"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });

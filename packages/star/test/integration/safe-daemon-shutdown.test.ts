@@ -96,7 +96,7 @@ async function runCliJson<T = Record<string, unknown>>(options: {
   const res = await spawnCliProcess({
     executable: process.execPath,
     prefix: cliPrefix,
-    args: [...options.args, "--json"],
+    args: options.args,
     cwd: options.cwd,
     env: options.env,
     ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
@@ -1415,10 +1415,10 @@ rl.on("line", (line) => {
           ),
         );
 
-        // 1b. Real CLI `star logs <sessionId> --follow --json` child exits 0 with `daemon_stopping` on idle stop.
+        // 1b. Real CLI `star logs <sessionId> --follow` child exits 0 with `daemon_stopping` on idle stop.
         const cliFollowProc = spawn(
           process.execPath,
-          [...cliPrefix, "logs", sessionId, "--follow", "--json"],
+          [...cliPrefix, "logs", sessionId, "--follow"],
           {
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -1657,13 +1657,7 @@ rl.on("line", (line) => {
           });
 
           const setupRes = await runSourceCliCommand({
-            args: [
-              "setup",
-              "--hub-url",
-              hubProxy.proxyUrl,
-              "--token-stdin",
-              "--json",
-            ],
+            args: ["setup", "--hub-url", hubProxy.proxyUrl, "--token-stdin"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
             stdin: `${ingestToken}\n`,
@@ -1853,7 +1847,7 @@ rl.on("line", (line) => {
 
           // Repair via `star setup --no-hub` cleanly lifts restricted mode.
           const repaired = await runSourceCliCommand({
-            args: ["setup", "--no-hub", "--json"],
+            args: ["setup", "--no-hub"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });

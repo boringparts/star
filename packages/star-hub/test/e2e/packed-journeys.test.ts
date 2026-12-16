@@ -188,6 +188,10 @@ void test(
         [identity.commandName]: "./dist/cli.js",
       });
       assert.deepStrictEqual(packedManifest.engines, { node: ">=24.0.0" });
+      assert.equal(
+        packedManifest.dependencies?.["@boringparts/cli-contract"],
+        "0.8.0",
+      );
       for (const field of [
         "dependencies",
         "optionalDependencies",
@@ -298,6 +302,16 @@ void test(
         false,
         "@boringparts/star-hub must be installed from tarball rather than symlinked",
       );
+      const installedCliContractManifest = JSON.parse(
+        readFileSync(
+          path.join(
+            consumerDir,
+            "node_modules/@boringparts/cli-contract/package.json",
+          ),
+          "utf8",
+        ),
+      ) as { readonly version?: string };
+      assert.equal(installedCliContractManifest.version, "0.8.0");
       assert.deepStrictEqual(
         snapshotTree(consumerHome),
         initialHomeSnapshot,
@@ -385,7 +399,7 @@ void test(
       ) {
         assert.fail("Expected JSON object from --schema");
       }
-      assert.equal(schemaDoc.schemaVersion, "6");
+      assert.equal(schemaDoc.schemaVersion, "7");
       assert.equal(schemaDoc.kind, "directory");
       assert.ok(Array.isArray(schemaDoc.children));
       assert.ok(
@@ -496,6 +510,7 @@ void test(
           ["--version"],
           ["--schema"],
           ["nodes"],
+          ["nodes", "--output", "text"],
           ["export", "--out", untouchedExportDir],
         ]) {
           const managedRes = spawnSync(packedBin, args, {
@@ -515,9 +530,13 @@ void test(
           );
           assert.equal(managedRes.stdout, "");
           const errBody = JSON.parse(managedRes.stderr) as {
+            readonly schemaVersion: string;
+            readonly outputMode: string;
             readonly variant: string;
             readonly data: { readonly code: string };
           };
+          assert.equal(errBody.schemaVersion, "3");
+          assert.equal(errBody.outputMode, "structured");
           assert.equal(errBody.variant, "managedForbidden");
           assert.equal(errBody.data.code, "MANAGED_RECURSION_FORBIDDEN");
         }

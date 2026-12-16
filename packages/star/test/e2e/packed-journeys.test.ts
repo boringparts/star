@@ -178,6 +178,10 @@ void test(
         "./dist/client/index.d.ts",
       );
       assert.deepStrictEqual(packedManifest.engines, { node: ">=24.0.0" });
+      assert.equal(
+        packedManifest.dependencies?.["@boringparts/cli-contract"],
+        "0.8.0",
+      );
 
       const forbiddenDtsReferencePattern =
         /\/\/\/\s*<reference\s+[^>]*types=["']node["']/u;
@@ -316,6 +320,19 @@ void test(
           `Unexpected package @boringparts/${entry} in isolated @boringparts/star install`,
         );
       }
+      const installedCliContractManifest = JSON.parse(
+        readFileSync(
+          path.join(
+            consumerDir,
+            "node_modules",
+            "@boringparts",
+            "cli-contract",
+            "package.json",
+          ),
+          "utf8",
+        ),
+      ) as { readonly version?: string };
+      assert.equal(installedCliContractManifest.version, "0.8.0");
 
       // 1. Verify standalone TypeScript consumer (no @types/node, no @star/api, no @star/protocol, skipLibCheck: false).
       writeFileSync(
@@ -884,7 +901,7 @@ void client.invokeAndWait({ harness: "mcode", model: "m", workspace: "inherit", 
           readonly children?: readonly { readonly command?: string }[];
         };
         assert.equal(schemaOut.kind, "directory");
-        assert.equal(schemaOut.schemaVersion, "6");
+        assert.equal(schemaOut.schemaVersion, "7");
         assert.equal(schemaOut.command, identity.commandName);
         assert.ok(
           schemaOut.children?.some((child) => child.command === "invoke"),
@@ -939,6 +956,7 @@ for (const args of [
   ["--version"],
   ["--schema"],
   ["models"],
+  ["models", "--output", "text"],
   ["doctor"],
   ["quota"],
   ["list"],
@@ -961,7 +979,11 @@ for (const args of [
   });
   assert.equal(res.status, 1, "Expected managed exit=1 for " + args.join(" "));
   assert.equal(res.stdout, "");
-  assert.equal(JSON.parse(res.stderr).data.code, "MANAGED_RECURSION_FORBIDDEN");
+  const managedErr = JSON.parse(res.stderr);
+  assert.equal(managedErr.schemaVersion, "3");
+  assert.equal(managedErr.outputMode, "structured");
+  assert.equal(managedErr.variant, "managedForbidden");
+  assert.equal(managedErr.data.code, "MANAGED_RECURSION_FORBIDDEN");
 }
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
@@ -1006,7 +1028,7 @@ assert.equal(setupHelpOut.includes("Examples"), true);
 const localSetupRes = JSON.parse(
   execFileSync(
     packedBin,
-    ["setup", "--node-name", "packed-consumer-node", "--json"],
+    ["setup", "--node-name", "packed-consumer-node"],
     { cwd: repoDir, encoding: "utf8" },
   ),
 );
@@ -1357,14 +1379,14 @@ await assert.rejects(
 const sdkModels = await sdk.listModels({ cwd: repoDir, refresh: false });
 assert.equal(sdkModels.harnesses.some((h) => h.harness === "mcode" && h.status === "ready"), true);
 const cliModels = JSON.parse(
-  execFileSync(packedBin, ["models", "--no-refresh", "--json"], { cwd: repoDir, encoding: "utf8" }),
+  execFileSync(packedBin, ["models", "--no-refresh"], { cwd: repoDir, encoding: "utf8" }),
 );
 assert.equal(cliModels.data.observedCwd, sdkModels.observedCwd);
 const sdkQuota = await sdk.getQuota({ refresh: true });
 assert.equal(sdkQuota.refreshed, true);
 assert.equal(sdkQuota.harnessStates.some((s) => s.harness === "mcode" && s.lastRefreshOutcome === "no_data"), true);
 const cliQuota = JSON.parse(
-  execFileSync(packedBin, ["quota", "--json"], { cwd: repoDir, encoding: "utf8" }),
+  execFileSync(packedBin, ["quota"], { cwd: repoDir, encoding: "utf8" }),
 );
 assert.equal(cliQuota.data.refreshed, false);
 assert.equal(cliQuota.data.harnessStates.some((s) => s.harness === "mcode" && s.lastRefreshOutcome === "no_data"), true);
@@ -1382,7 +1404,7 @@ await assert.rejects(
 );
 
 const diagRes = JSON.parse(
-  execFileSync(packedBin, ["doctor", "--json"], { cwd: repoDir, encoding: "utf8" }),
+  execFileSync(packedBin, ["doctor"], { cwd: repoDir, encoding: "utf8" }),
 );
 
 // D. Packed star setup & sdk.configureNode runtime parity (cold stdin save + hot no-hub switch + apply).
@@ -1391,7 +1413,7 @@ const coldSetupSocket = path.join(path.dirname(process.env.UNTOUCHED_SOCKET_PATH
 const coldSetupRes = JSON.parse(
   execFileSync(
     packedBin,
-    ["setup", "--node-name", "packed-cold-node", "--hub-url", "http://127.0.0.1:4391", "--token-stdin", "--json"],
+    ["setup", "--node-name", "packed-cold-node", "--hub-url", "http://127.0.0.1:4391", "--token-stdin"],
     {
       cwd: repoDir,
       encoding: "utf8",
@@ -1421,7 +1443,7 @@ assert.equal(hotSdkHub.daemonRunning, true);
 assert.equal(hotSdkHub.archiveHubUrl, "http://127.0.0.1:4392");
 
 const hotCliNoHub = JSON.parse(
-  execFileSync(packedBin, ["setup", "--no-hub", "--json"], { cwd: repoDir, encoding: "utf8" }),
+  execFileSync(packedBin, ["setup", "--no-hub"], { cwd: repoDir, encoding: "utf8" }),
 );
 assert.equal(hotCliNoHub.data.appliedToDaemon, true);
 assert.equal(hotCliNoHub.data.archiveMode, "local_only");
@@ -1430,7 +1452,7 @@ assert.equal(hotCliNoHub.data.archiveMode, "local_only");
 const stoppedUntouched = JSON.parse(
   execFileSync(
     packedBin,
-    ["daemon", "stop", "--json"],
+    ["daemon", "stop"],
     {
       cwd: repoDir,
       encoding: "utf8",
@@ -1452,7 +1474,7 @@ assert.equal(restartedViaSdk.running, true);
 assert.notEqual(restartedViaSdk.pid, diagRes.data.diagnostics.pid);
 
 const stoppedViaCli = JSON.parse(
-  execFileSync(packedBin, ["daemon", "stop", "--json"], {
+  execFileSync(packedBin, ["daemon", "stop"], {
     cwd: repoDir,
     encoding: "utf8",
   }),
@@ -1463,7 +1485,7 @@ assert.equal(stoppedViaCli.data.stopped, true);
 assert.equal(stoppedViaCli.data.alreadyStopped, false);
 
 const restartedViaCli = JSON.parse(
-  execFileSync(packedBin, ["daemon", "restart", "--json"], {
+  execFileSync(packedBin, ["daemon", "restart"], {
     cwd: repoDir,
     encoding: "utf8",
   }),
