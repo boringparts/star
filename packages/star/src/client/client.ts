@@ -271,7 +271,7 @@ function validateOptionalRequestId(
   return parsed.data;
 }
 
-function validatePageQueryInput(input: {
+function validatePageQueryInput(input?: {
   readonly limit?: number | undefined;
   readonly cursor?: string | undefined;
 }): {
@@ -279,8 +279,9 @@ function validatePageQueryInput(input: {
   readonly cursor?: string;
 } {
   if (
-    input.limit !== undefined &&
-    (!Number.isSafeInteger(input.limit) ||
+    input?.limit !== undefined &&
+    (typeof input.limit !== "number" ||
+      !Number.isSafeInteger(input.limit) ||
       input.limit < 1 ||
       input.limit > MAX_PAGE_LIMIT)
   ) {
@@ -292,8 +293,8 @@ function validatePageQueryInput(input: {
     });
   }
   if (
-    input.cursor !== undefined &&
-    (typeof input.cursor !== "string" || input.cursor.length === 0)
+    input?.cursor !== undefined &&
+    (typeof input.cursor !== "string" || input.cursor.trim().length === 0)
   ) {
     throw new StarClientError({
       category: "invalid_argument",
@@ -303,8 +304,8 @@ function validatePageQueryInput(input: {
     });
   }
   return {
-    ...(input.limit !== undefined ? { limit: String(input.limit) } : {}),
-    ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+    ...(input?.limit !== undefined ? { limit: String(input.limit) } : {}),
+    ...(input?.cursor !== undefined ? { cursor: input.cursor } : {}),
   };
 }
 
@@ -911,37 +912,6 @@ function validateOptionalPositiveSafeInteger(
       category: "invalid_argument",
       code: "INVALID_ARGUMENT",
       message: `Option '${label}' must be a positive safe integer.`,
-      retryable: false,
-    });
-  }
-}
-
-function validatePaginationArguments(input?: {
-  readonly limit?: number | undefined;
-  readonly cursor?: string | undefined;
-}): void {
-  if (
-    input?.limit !== undefined &&
-    (typeof input.limit !== "number" ||
-      !Number.isSafeInteger(input.limit) ||
-      input.limit < 1 ||
-      input.limit > MAX_PAGE_LIMIT)
-  ) {
-    throw new StarClientError({
-      category: "invalid_argument",
-      code: "INVALID_ARGUMENT",
-      message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
-      retryable: false,
-    });
-  }
-  if (
-    input?.cursor !== undefined &&
-    (typeof input.cursor !== "string" || input.cursor.trim().length === 0)
-  ) {
-    throw new StarClientError({
-      category: "invalid_argument",
-      code: "INVALID_ARGUMENT",
-      message: "Option 'cursor' must not be empty.",
       retryable: false,
     });
   }
@@ -2550,7 +2520,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           retryable: false,
         });
       }
-      validatePaginationArguments(input);
+      const paginationQuery = validatePageQueryInput(input);
       if (
         input?.status !== undefined &&
         (typeof input.status !== "string" ||
@@ -2605,12 +2575,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
                 ...(input?.harness !== undefined
                   ? { harness: input.harness }
                   : {}),
-                ...(input?.limit !== undefined
-                  ? { limit: String(input.limit) }
-                  : {}),
-                ...(input?.cursor !== undefined
-                  ? { cursor: input.cursor }
-                  : {}),
+                ...paginationQuery,
               },
             },
             callOptions?.signal !== undefined
@@ -2628,7 +2593,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       assertNotManagedCaller(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
       validateUrlSafeIdentifier(input.sessionId, "Session ID");
-      validatePaginationArguments(input);
+      const paginationQuery = validatePageQueryInput(input);
 
       return await withRpcTransport(
         callOptions?.signal,
@@ -2636,12 +2601,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           daemon.v1.sessions[":sessionId"].turns.$get(
             {
               param: { sessionId: input.sessionId },
-              query: {
-                ...(input.limit !== undefined
-                  ? { limit: String(input.limit) }
-                  : {}),
-                ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-              },
+              query: paginationQuery,
             },
             callOptions?.signal !== undefined
               ? { init: { signal: callOptions.signal } }

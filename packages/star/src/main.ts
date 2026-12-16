@@ -462,7 +462,7 @@ function formatSessionArchiveSyncSummary(
         ? [`auth=${sync.authState}`]
         : []),
       ...(nodeContact !== undefined
-        ? [`nodeLastContactAt=${nodeContact}`]
+        ? [`lastNodeContactAt=${nodeContact}`]
         : []),
       ...(sync.lastSyncError !== undefined
         ? [`error=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}`]
@@ -470,7 +470,7 @@ function formatSessionArchiveSyncSummary(
     ];
     return `pending (${parts.join(", ")})`;
   }
-  return `confirmed (session-wide${nodeContact !== undefined ? `, nodeLastContactAt=${nodeContact}` : ""})`;
+  return `confirmed (session-wide${nodeContact !== undefined ? `, lastNodeContactAt=${nodeContact}` : ""})`;
 }
 
 function formatFailureTextString(payload: {
@@ -2536,7 +2536,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       payload.archiveSync?.lastSyncAt !== undefined
                     ) {
                       lines.push(
-                        "ArchiveScopeNote: sessionSync reflects session-wide outbox state; nodeLastContactAt is node-level Hub contact, not per-turn archive proof.",
+                        "ArchiveScopeNote: sessionSync reflects session-wide outbox state; lastNodeContactAt is node-level Hub contact, not per-turn archive proof.",
                       );
                     }
                     if (payload.latestTurn !== undefined) {
@@ -2602,7 +2602,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       payload.archiveSync?.lastSyncAt !== undefined
                     ) {
                       lines.push(
-                        "ArchiveScopeNote: sessionSync reflects session-wide outbox state; nodeLastContactAt is node-level Hub contact, not per-turn archive proof.",
+                        "ArchiveScopeNote: sessionSync reflects session-wide outbox state; lastNodeContactAt is node-level Hub contact, not per-turn archive proof.",
                       );
                     }
                     if (

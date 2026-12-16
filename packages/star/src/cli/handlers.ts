@@ -1187,7 +1187,7 @@ async function readRawStdin<TErrorCode extends string>(
     };
   }
 
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf8", { fatal: true });
   let totalBytes = 0;
   let raw = "";
   const iterator = stdin[Symbol.asyncIterator]();

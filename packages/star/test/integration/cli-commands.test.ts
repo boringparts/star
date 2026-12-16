@@ -3607,6 +3607,105 @@ process.stdin.on("end", () => {
             );
           }
 
+          // 6b. Reject invalid UTF-8 byte sequences on --prompt-stdin without dispatching or creating state.
+          for (const badBytes of [
+            Buffer.from([0xff, 0xfe]),
+            Buffer.from("valid-prefix-", "utf8"),
+          ].map((buf, idx) =>
+            idx === 1 ? Buffer.concat([buf, Buffer.from([0xe4, 0xb8])]) : buf,
+          )) {
+            const makeInvalidUtf8Stream = (): AsyncIterable<Uint8Array> => ({
+              async *[Symbol.asyncIterator]() {
+                yield badBytes;
+              },
+            });
+            const badInvokeRes = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "mcode",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "--prompt-stdin",
+              ],
+              cwd: envCtx.repoDir,
+              env: coldEnv,
+              stdin: makeInvalidUtf8Stream(),
+            });
+            assert.equal(badInvokeRes.exitCode, 1);
+            assert.equal(badInvokeRes.stdout, "");
+            const badInvokeErr = JSON.parse(badInvokeRes.stderr) as {
+              readonly variant: string;
+              readonly data: { readonly code: string };
+            };
+            assert.equal(badInvokeErr.variant, "rejected");
+            assert.equal(badInvokeErr.data.code, "INVALID_ARGUMENT");
+
+            const badSendRes = await runSourceCliCommand({
+              args: ["send", sessionId, "--prompt-stdin"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+              stdin: makeInvalidUtf8Stream(),
+            });
+            assert.equal(badSendRes.exitCode, 1);
+            assert.equal(badSendRes.stdout, "");
+            const badSendErr = JSON.parse(badSendRes.stderr) as {
+              readonly variant: string;
+              readonly data: { readonly code: string };
+            };
+            assert.equal(badSendErr.variant, "rejected");
+            assert.equal(badSendErr.data.code, "INVALID_ARGUMENT");
+          }
+
+          const subBadUtf8Invoke = await spawnCliProcess({
+            executable: process.execPath,
+            prefix: nodePrefix,
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-stdin",
+            ],
+            cwd: envCtx.repoDir,
+            env: coldEnv,
+            stdin: Buffer.from([0xff, 0xfe]),
+          });
+          assert.equal(subBadUtf8Invoke.exitCode, 1);
+          assert.equal(subBadUtf8Invoke.stdout, "");
+          assert.equal(
+            (
+              JSON.parse(subBadUtf8Invoke.stderr) as {
+                readonly data: { readonly code: string };
+              }
+            ).data.code,
+            "INVALID_ARGUMENT",
+          );
+
+          const subBadUtf8Send = await spawnCliProcess({
+            executable: process.execPath,
+            prefix: nodePrefix,
+            args: ["send", sessionId, "--prompt-stdin"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdin: Buffer.from([0xff, 0xfe]),
+          });
+          assert.equal(subBadUtf8Send.exitCode, 1);
+          assert.equal(subBadUtf8Send.stdout, "");
+          assert.equal(
+            (
+              JSON.parse(subBadUtf8Send.stderr) as {
+                readonly data: { readonly code: string };
+              }
+            ).data.code,
+            "INVALID_ARGUMENT",
+          );
+
           // 7. STAR_MANAGED=1 / "true" + --output text still rejects prior to parsing or reading stdin.
           let managedStdinRead = false;
           const managedStdinSpy: AsyncIterable<string> = {

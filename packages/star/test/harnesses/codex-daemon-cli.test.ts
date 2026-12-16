@@ -1557,7 +1557,9 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
 
               // ① While real codex 0.177.0 is still running in background, daemon startup & queries keep `unknown`.
               const daemon1 = await envCtx.getDaemonClient();
-              const statusUnknown = await daemon1.v1.turns[":turnId"].$get({
+              const statusUnknown = await daemon1.v1.turns[
+                ":turnId"
+              ].status.$get({
                 param: { turnId: bgStarTurnId },
               });
               assert.equal(statusUnknown.status, 200);
@@ -1584,7 +1586,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
 
               const statusRecovered = await daemon1.v1.sessions[
                 ":sessionId"
-              ].$get({
+              ].status.$get({
                 param: { sessionId: bgStarSessionId },
               });
               assert.equal(statusRecovered.status, 200);
@@ -1757,7 +1759,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
             const daemonAfterKill = await envCtx.getDaemonClient();
             const lostStatusRes = await daemonAfterKill.v1.sessions[
               ":sessionId"
-            ].$get({
+            ].status.$get({
               param: { sessionId: crashAccepted.session.sessionId },
             });
             assert.equal(lostStatusRes.status, 200);

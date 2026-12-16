@@ -2259,6 +2259,31 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       );
     }
 
+    // 1c. Invalid UTF-8 bytes on --token-stdin reject with INVALID_INGEST_TOKEN without writing stateDir.
+    const invalidUtf8TokenRes = await executeSetupCommand(
+      {
+        cwd: sb.rootDir,
+        env: sb.env,
+        stdin: {
+          async *[Symbol.asyncIterator]() {
+            yield Buffer.from([0xff, 0xfe]);
+          },
+        },
+      },
+      {
+        hubUrl: "http://127.0.0.1:4360",
+        tokenStdin: true,
+        noHub: false,
+        authOnly: false,
+        apply: false,
+      },
+    );
+    assert.equal(invalidUtf8TokenRes.kind, "failure");
+    if (invalidUtf8TokenRes.kind === "failure") {
+      assert.equal(invalidUtf8TokenRes.code, "INVALID_INGEST_TOKEN");
+    }
+    assert.equal(existsSync(sb.stateDir), false);
+
     // 2. Real CLI subprocess with open stdin pipe exits cleanly with exitCode 1 on SIGTERM (not hanging or 70).
     const cliEntry = path.join(packageRoot, "src", "cli.ts");
     const preloadPath = path.join(sb.rootDir, "stdin-ready-preload.mjs");

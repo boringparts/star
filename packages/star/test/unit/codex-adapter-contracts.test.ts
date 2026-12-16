@@ -396,7 +396,9 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
             waited.body.turns[0]?.observedTarget?.nativeSessionId,
         });
 
-        const detail = coordinator.getSessionDetail(inv.body.session.sessionId);
+        const detail = await coordinator.getSessionStatusLive(
+          inv.body.session.sessionId,
+        );
         assert.equal(detail?.session.observedTarget?.model, "mock-model-v2");
         assert.equal(detail?.session.observedTarget?.effort, "low");
         assert.equal(

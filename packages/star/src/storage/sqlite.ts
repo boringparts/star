@@ -926,7 +926,7 @@ export class StarStorage {
         tool_name TEXT NOT NULL,
         status TEXT NOT NULL,
         started_at TEXT NOT NULL,
-        started_at_ms INTEGER,
+        started_at_ms INTEGER NOT NULL,
         ended_at TEXT,
         duration_ms INTEGER,
         input_entry_id TEXT,
@@ -970,7 +970,7 @@ export class StarStorage {
         model TEXT,
         native_step_id TEXT,
         observed_at TEXT NOT NULL,
-        observed_at_ms INTEGER,
+        observed_at_ms INTEGER NOT NULL,
         tokens_json TEXT,
         usage_incomplete INTEGER,
         cost_json TEXT,
@@ -1072,28 +1072,6 @@ export class StarStorage {
       "has_content_text",
       "INTEGER NOT NULL DEFAULT 0",
     );
-    this.#ensureColumn("tool_calls", "started_at_ms", "INTEGER");
-
-    const legacyToolRows = this.#db
-      .prepare(
-        "SELECT session_id, tool_call_id, started_at FROM tool_calls WHERE started_at_ms IS NULL",
-      )
-      .all()
-      .map(asPlainRow);
-    if (legacyToolRows.length > 0) {
-      this.#inImmediateTransaction(() => {
-        const updateStmt = this.#db.prepare(
-          "UPDATE tool_calls SET started_at_ms = ? WHERE session_id = ? AND tool_call_id = ?",
-        );
-        for (const row of legacyToolRows) {
-          updateStmt.run(
-            toEpochMs(reqStr(row, "started_at")),
-            reqStr(row, "session_id"),
-            reqStr(row, "tool_call_id"),
-          );
-        }
-      });
-    }
 
     this.#db.exec(`
       CREATE INDEX IF NOT EXISTS idx_tool_calls_session_order
@@ -1107,31 +1085,7 @@ export class StarStorage {
 
       CREATE INDEX IF NOT EXISTS idx_transcript_session_turn_tool_seq
         ON transcript_entries (session_id, turn_id, tool_call_id, sequence ASC);
-    `);
 
-    this.#ensureColumn("usage_ledger", "observed_at_ms", "INTEGER");
-
-    const legacyUsageRows = this.#db
-      .prepare(
-        "SELECT ledger_id, observed_at FROM usage_ledger WHERE observed_at_ms IS NULL",
-      )
-      .all()
-      .map(asPlainRow);
-    if (legacyUsageRows.length > 0) {
-      this.#inImmediateTransaction(() => {
-        const updateStmt = this.#db.prepare(
-          "UPDATE usage_ledger SET observed_at_ms = ? WHERE ledger_id = ?",
-        );
-        for (const row of legacyUsageRows) {
-          updateStmt.run(
-            toEpochMs(reqStr(row, "observed_at")),
-            reqStr(row, "ledger_id"),
-          );
-        }
-      });
-    }
-
-    this.#db.exec(`
       CREATE INDEX IF NOT EXISTS idx_usage_ledger_session_order
         ON usage_ledger (session_id, observed_at_ms ASC, ledger_id ASC);
 
@@ -3201,7 +3155,11 @@ export class StarStorage {
           }
         }
 
-        if (input.kind === "gap") {
+        if (
+          input.kind === "gap" ||
+          input.role === "gap" ||
+          input.completeness === "missing_gap"
+        ) {
           if (input.turnId !== undefined) {
             this.#db
               .prepare(
@@ -4212,7 +4170,7 @@ export class StarStorage {
   #hasGapEntryForTurnInTx(turnId: string): boolean {
     const row = this.#db
       .prepare(
-        "SELECT 1 FROM transcript_entries WHERE turn_id = ? AND kind = 'gap' LIMIT 1",
+        "SELECT 1 FROM transcript_entries WHERE turn_id = ? AND (kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap') LIMIT 1",
       )
       .get(turnId);
     return row !== undefined;
@@ -5247,36 +5205,6 @@ export class StarStorage {
       .map((row) => reqStr(asPlainRow(row), "session_id"));
   }
 
-  listSessions(options: {
-    readonly repoRoot?: string;
-    readonly requestedCwd?: string;
-    readonly allRepos: boolean;
-    readonly includeClosed: boolean;
-  }): readonly AgentSession[] {
-    const clauses: string[] = [];
-    const params: SQLInputValue[] = [];
-
-    if (!options.includeClosed) {
-      clauses.push("lifecycle = 'open'");
-    }
-    if (!options.allRepos) {
-      if (options.repoRoot !== undefined) {
-        clauses.push("repo_root = ?");
-        params.push(options.repoRoot);
-      } else if (options.requestedCwd !== undefined) {
-        clauses.push("requested_cwd = ?");
-        params.push(options.requestedCwd);
-      }
-    }
-
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const sql = `SELECT * FROM sessions ${where} ORDER BY created_at DESC, session_id DESC`;
-    return this.#db
-      .prepare(sql)
-      .all(...params)
-      .map((row) => this.#projectSession(asPlainRow(row)));
-  }
-
   listSessionsPage(options: {
     readonly repoRoot?: string;
     readonly requestedCwd?: string;
@@ -5672,7 +5600,7 @@ export class StarStorage {
     const gapsRow = asPlainRow(
       this.#db
         .prepare(
-          "SELECT COUNT(*) AS cnt FROM transcript_entries WHERE session_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')",
+          "SELECT COUNT(*) AS cnt FROM transcript_entries WHERE session_id = ? AND (kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap')",
         )
         .get(sessionId),
     );
@@ -5716,94 +5644,6 @@ export class StarStorage {
       session,
       turn,
       toolCallsCount: reqNum(toolCallsRow, "cnt"),
-    };
-  }
-
-  getSessionDetail(sessionId: string):
-    | {
-        readonly session: AgentSession;
-        readonly turns: readonly Turn[];
-        readonly latestTurn?: Turn;
-        readonly toolCalls: readonly ToolCall[];
-        readonly transcriptEntries: readonly TranscriptEntryIndex[];
-        readonly transcriptGapsCount: number;
-      }
-    | undefined {
-    this.flushDeferredGapsIfSpaceAvailable();
-    const session = this.getSession(sessionId);
-    if (session === undefined) {
-      return undefined;
-    }
-    const turns = this.#db
-      .prepare("SELECT * FROM turns WHERE session_id = ? ORDER BY turn_seq ASC")
-      .all(sessionId)
-      .map((row) => this.#projectTurn(asPlainRow(row)));
-    const latestTurn = turns.at(-1);
-    const toolCalls = this.#db
-      .prepare(
-        "SELECT * FROM tool_calls WHERE session_id = ? ORDER BY started_at ASC",
-      )
-      .all(sessionId)
-      .map((row) => this.#projectToolCall(asPlainRow(row)));
-    const transcriptEntries = this.#db
-      .prepare(
-        "SELECT * FROM transcript_entries WHERE session_id = ? ORDER BY sequence ASC",
-      )
-      .all(sessionId)
-      .map((row) => this.#projectTranscriptEntryIndex(asPlainRow(row)));
-    const deferredCount = this.#pendingDeferredGaps.filter(
-      (g) => g.sessionId === sessionId,
-    ).length;
-    const transcriptGapsCount =
-      transcriptEntries.filter(
-        (entry) => entry.kind === "gap" || entry.completeness === "missing_gap",
-      ).length + deferredCount;
-
-    return {
-      session,
-      turns,
-      ...(latestTurn !== undefined ? { latestTurn } : {}),
-      toolCalls,
-      transcriptEntries,
-      transcriptGapsCount,
-    };
-  }
-
-  getTurnDetail(turnId: string):
-    | {
-        readonly session: AgentSession;
-        readonly turn: Turn;
-        readonly toolCalls: readonly ToolCall[];
-        readonly transcriptEntries: readonly TranscriptEntryIndex[];
-      }
-    | undefined {
-    this.flushDeferredGapsIfSpaceAvailable();
-    const turn = this.getTurn(turnId);
-    if (turn === undefined) {
-      return undefined;
-    }
-    const session = this.getSession(turn.sessionId);
-    if (session === undefined) {
-      return undefined;
-    }
-    const toolCalls = this.#db
-      .prepare(
-        "SELECT * FROM tool_calls WHERE session_id = ? AND turn_id = ? ORDER BY started_at ASC",
-      )
-      .all(session.sessionId, turnId)
-      .map((row) => this.#projectToolCall(asPlainRow(row)));
-    const transcriptEntries = this.#db
-      .prepare(
-        "SELECT * FROM transcript_entries WHERE session_id = ? AND turn_id = ? ORDER BY sequence ASC",
-      )
-      .all(session.sessionId, turnId)
-      .map((row) => this.#projectTranscriptEntryIndex(asPlainRow(row)));
-
-    return {
-      session,
-      turn,
-      toolCalls,
-      transcriptEntries,
     };
   }
 
@@ -6835,7 +6675,7 @@ export class StarStorage {
     const gapRow = asPlainRow(
       this.#db
         .prepare(
-          "SELECT COUNT(*) AS cnt FROM transcript_entries WHERE kind = 'gap' OR completeness = 'missing_gap'",
+          "SELECT COUNT(*) AS cnt FROM transcript_entries WHERE kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap'",
         )
         .get(),
     );

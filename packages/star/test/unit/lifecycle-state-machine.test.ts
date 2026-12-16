@@ -154,7 +154,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
         nativeContextRecoverable: true,
       });
 
-      const afterTurn1 = storage.getSessionDetail(created.session.sessionId);
+      const afterTurn1 = storage.getSessionStatus(created.session.sessionId);
       assert.equal(afterTurn1?.session.summaryStatus, "idle");
       assert.equal(afterTurn1?.latestTurn?.status, "completed");
       assert.equal(afterTurn1?.latestTurn?.hasTranscriptGap, true);
@@ -229,13 +229,18 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
       assert.equal(reconciled[0]?.turnId, send2.turn.turnId);
       assert.equal(reconciled[0]?.status, "lost");
 
-      const detailAfterReopen = reopened.getSessionDetail(
+      const statusAfterReopen = reopened.getSessionStatus(
         created.session.sessionId,
       );
-      assert.equal(detailAfterReopen?.turns[0]?.status, "completed");
-      assert.equal(detailAfterReopen?.turns[0]?.hasTranscriptGap, true);
-      assert.equal(detailAfterReopen?.session.summaryStatus, "lost");
-      assert.equal(detailAfterReopen?.session.nativeContextRecoverable, true);
+      const turnsAfterReopen = reopened.listTurnsPage({
+        sessionId: created.session.sessionId,
+      });
+      assert.equal(turnsAfterReopen.ok, true);
+      if (!turnsAfterReopen.ok) return;
+      assert.equal(turnsAfterReopen.items[0]?.status, "completed");
+      assert.equal(turnsAfterReopen.items[0]?.hasTranscriptGap, true);
+      assert.equal(statusAfterReopen?.session.summaryStatus, "lost");
+      assert.equal(statusAfterReopen?.session.nativeContextRecoverable, true);
 
       // Can send turn 3 on `lost` session because prior context is recoverable!
       const send3 = reopened.acceptSend({
@@ -365,7 +370,7 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
           if (!sendMissingModel.ok) {
             assert.equal(sendMissingModel.error.status, 422);
           }
-          const detailAfterReject = coordinator.getSessionDetail(
+          const detailAfterReject = await coordinator.getSessionStatusLive(
             ses1.sessionId,
           );
           assert.equal(detailAfterReject?.session.summaryStatus, "created");
@@ -422,7 +427,9 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
           assert.equal(forceCloseIdle.body.session.lifecycle, "closed");
           assert.equal(forceCloseIdle.body.session.summaryStatus, "closed");
           assert.equal(forceCloseIdle.body.worktreeRetained, false);
-          const closedDetail = coordinator.getSessionDetail(ses1.sessionId);
+          const closedDetail = await coordinator.getSessionStatusLive(
+            ses1.sessionId,
+          );
           assert.equal(closedDetail?.latestTurn?.status, "completed");
 
           // 2. Active turn that ignores interrupt -> close --force escalates to kill process group -> marks `aborted` and cleans worktree
@@ -474,7 +481,8 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
           if (!forceCloseUnknown.ok) {
             assert.equal(forceCloseUnknown.error.status, 409);
           }
-          const stillUnknown = coordinator.getSessionDetail(unknownSid);
+          const stillUnknown =
+            await coordinator.getSessionStatusLive(unknownSid);
           assert.equal(stillUnknown?.session.lifecycle, "open");
           assert.equal(stillUnknown?.session.summaryStatus, "unknown");
           assert.equal(existsSync(unknownWt), true);
@@ -907,7 +915,7 @@ rl.on("line", (line) => {
             assert.equal(gcRes.removedWorktreePaths.includes(op), true);
           }
           // Re-running gc still respects keepWorktree=true if it landed first, or if gc ran first under session lock, close idempotently reflects reality without contradiction.
-          const keepDetail = coordinator.getSessionDetail(
+          const keepDetail = await coordinator.getSessionStatusLive(
             keepTarget.body.session.sessionId,
           );
           assert.ok(keepDetail !== undefined);

@@ -3802,7 +3802,7 @@ process.stdin.on("end", () => {
           if (!closeADone.ok) return;
           assert.equal(closeADone.body.session.lifecycle, "aborted");
           assert.equal(
-            (await coordinator.getTurnDetailLive(turnA))?.turn.status,
+            (await coordinator.getTurnStatusLive(turnA))?.turn.status,
             "lost",
           );
           assert.equal(isPidAlive(pidA), false);
@@ -3862,7 +3862,7 @@ process.stdin.on("end", () => {
           let pidSharedOc: number | undefined;
           const shareOcDl = Date.now() + 5000;
           while (Date.now() < shareOcDl) {
-            const detailD = await coordinator.getTurnDetailLive(turnD);
+            const detailD = await coordinator.getTurnStatusLive(turnD);
             const ownershipC = storage.getTurnOwnership(turnC);
             const ownershipD = storage.getTurnOwnership(turnD);
             const diagOc = (
@@ -3892,7 +3892,7 @@ process.stdin.on("end", () => {
           if (!closeC.ok) return;
           assert.equal(closeC.body.session.lifecycle, "aborted");
           assert.equal(
-            (await coordinator.getTurnDetailLive(turnC))?.turn.status,
+            (await coordinator.getTurnStatusLive(turnC))?.turn.status,
             "interrupted",
           );
           assert.equal(isPidAlive(pidSharedOc), true);

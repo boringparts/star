@@ -442,30 +442,6 @@ export const turnStatusResponseSchema = z.object({
 });
 export type TurnStatusResponse = z.output<typeof turnStatusResponseSchema>;
 
-export const sessionDetailResponseSchema = z.object({
-  session: agentSessionSchema,
-  turns: z.array(turnSchema),
-  latestTurn: turnSchema.optional(),
-  unknownReason: turnUnknownReasonSchema.optional(),
-  unknownDetail: z.string().min(1).optional(),
-  toolCalls: z.array(toolCallSchema),
-  transcriptEntries: z.array(transcriptEntryIndexSchema),
-  transcriptGapsCount: z.number().int().nonnegative(),
-});
-export type SessionDetailResponse = z.output<
-  typeof sessionDetailResponseSchema
->;
-
-export const turnDetailResponseSchema = z.object({
-  session: agentSessionSchema,
-  turn: turnSchema,
-  unknownReason: turnUnknownReasonSchema.optional(),
-  unknownDetail: z.string().min(1).optional(),
-  toolCalls: z.array(toolCallSchema),
-  transcriptEntries: z.array(transcriptEntryIndexSchema),
-});
-export type TurnDetailResponse = z.output<typeof turnDetailResponseSchema>;
-
 export const transcriptPageQuerySchema = paginationQuerySchema.extend({
   turnId: turnIdSchema.optional(),
 });

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import {
@@ -578,122 +577,6 @@ void describe("Hub API tool calls pagination and detail routes", () => {
       assert.deepStrictEqual(unlinked.transcriptEntryIds, []);
     } finally {
       hub.cleanup();
-    }
-  });
-
-  void it("backfills started_at_ms on legacy Hub databases without losing existing tool call rows", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "star-api-legacy-tools-"));
-    const dbPath = path.join(dir, "hub.sqlite");
-    try {
-      // Seed a legacy hub_tool_calls table lacking started_at_ms.
-      const legacy = new DatabaseSync(dbPath);
-      legacy.exec(`
-        CREATE TABLE hub_sessions (
-          session_id TEXT PRIMARY KEY,
-          fact_hash TEXT NOT NULL,
-          node_id TEXT NOT NULL,
-          lifecycle TEXT NOT NULL,
-          execution_target_json TEXT NOT NULL,
-          effort_selection TEXT NOT NULL,
-          observed_harness_version TEXT,
-          observed_provider TEXT,
-          observed_model TEXT,
-          observed_effort TEXT,
-          observed_native_session_id TEXT,
-          workspace_json TEXT NOT NULL,
-          archive_mode TEXT NOT NULL,
-          archive_hub_url TEXT,
-          native_context_recoverable INTEGER NOT NULL,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE hub_tool_calls (
-          session_id TEXT NOT NULL,
-          tool_call_id TEXT NOT NULL,
-          fact_hash TEXT NOT NULL,
-          turn_id TEXT NOT NULL,
-          parent_tool_call_id TEXT,
-          tool_name TEXT NOT NULL,
-          status TEXT NOT NULL,
-          started_at TEXT NOT NULL,
-          ended_at TEXT,
-          duration_ms INTEGER,
-          input_entry_id TEXT,
-          output_entry_id TEXT,
-          completeness TEXT NOT NULL,
-          PRIMARY KEY (session_id, tool_call_id)
-        ) STRICT;
-      `);
-      const ses = makeSession("ses_legacy", "2026-12-16T00:00:00.000Z");
-      legacy
-        .prepare(
-          `INSERT INTO hub_sessions (
-            session_id, fact_hash, node_id, lifecycle, execution_target_json,
-            effort_selection, workspace_json, archive_mode, archive_hub_url,
-            native_context_recoverable, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          ses.sessionId,
-          canonicalSha256(ses),
-          ses.nodeId,
-          ses.lifecycle,
-          JSON.stringify(ses.executionTarget),
-          ses.effortSelection,
-          JSON.stringify(ses.workspace),
-          ses.archiveMode,
-          ses.archiveHubUrl ?? null,
-          1,
-          ses.createdAt,
-          ses.updatedAt,
-        );
-      legacy
-        .prepare(
-          `INSERT INTO hub_tool_calls (
-            session_id, tool_call_id, fact_hash, turn_id, tool_name, status, started_at, completeness
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          "ses_legacy",
-          "tc_late_utc",
-          "hash1",
-          "trn_1",
-          "late",
-          "completed",
-          "2026-12-16T01:00:05.000Z",
-          "complete",
-        );
-      legacy
-        .prepare(
-          `INSERT INTO hub_tool_calls (
-            session_id, tool_call_id, fact_hash, turn_id, tool_name, status, started_at, completeness
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          "ses_legacy",
-          "tc_early_offset",
-          "hash2",
-          "trn_1",
-          "early",
-          "completed",
-          "2026-12-16T09:00:01.000+08:00",
-          "complete",
-        );
-      legacy.close();
-
-      const storage = new HubStorage({ dbPath });
-      try {
-        const page = storage.listSessionToolCalls("ses_legacy", {});
-        assert.ok(page !== undefined);
-        assert.deepStrictEqual(
-          page.items.map((item) => item.toolCallId),
-          ["tc_early_offset", "tc_late_utc"],
-        );
-      } finally {
-        storage.close();
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

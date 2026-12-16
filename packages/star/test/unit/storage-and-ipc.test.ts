@@ -408,14 +408,14 @@ void describe("IPC endpoint and SQLite storage", () => {
         );
         assert.ok(byTurn.get(deadSession.turn.turnId)?.endedAt !== undefined);
 
-        const sessionDetail = reopened.getSessionDetail(
+        const sessionStatus = reopened.getSessionStatus(
           first.session.sessionId,
         );
-        assert.equal(sessionDetail?.session.summaryStatus, "unknown");
-        const deadDetail = reopened.getSessionDetail(
+        assert.equal(sessionStatus?.session.summaryStatus, "unknown");
+        const deadStatus = reopened.getSessionStatus(
           deadSession.session.sessionId,
         );
-        assert.equal(deadDetail?.session.summaryStatus, "lost");
+        assert.equal(deadStatus?.session.summaryStatus, "lost");
 
         // State machine truth table for closeSession:
         // - unknown / running / stopping -> rejected (`active_turn`)
@@ -1514,16 +1514,22 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.equal(directRecovered?.turn.status, "completed");
       assert.equal(directRecovered?.turn.hasTranscriptGap, true);
 
-      const gapAndMsgDetail = storage3.getSessionDetail(
+      const gapAndMsgStatus = storage3.getSessionStatus(
         gapAndMsgSes.session.sessionId,
       );
-      assert.equal(gapAndMsgDetail?.transcriptGapsCount, 1);
+      const gapAndMsgTx = storage3.listTranscriptPage({
+        scope: "session",
+        sessionId: gapAndMsgSes.session.sessionId,
+        limit: 1000,
+      });
+      assert.equal(gapAndMsgTx.ok, true);
+      if (!gapAndMsgTx.ok) return;
+      assert.equal(gapAndMsgStatus?.transcriptGapsCount, 1);
       assert.equal(
-        gapAndMsgDetail?.transcriptEntries.filter((e) => e.kind === "gap")
-          .length,
+        gapAndMsgTx.page.items.filter((e) => e.kind === "gap").length,
         1,
       );
-      const assistantTexts = (gapAndMsgDetail?.transcriptEntries ?? [])
+      const assistantTexts = gapAndMsgTx.page.items
         .filter((e) => e.kind === "assistant_message")
         .map((e) => storage3.getTranscriptRecord(e.entryId)?.contentText);
       assert.deepStrictEqual(assistantTexts, [
@@ -1570,14 +1576,20 @@ void describe("IPC endpoint and SQLite storage", () => {
         nativeContextRecoverable: true,
         hasTranscriptGap: true,
       });
-      const dedupeDetail = storage3.getSessionDetail(
+      const dedupeStatus = storage3.getSessionStatus(
         dedupeSes.session.sessionId,
       );
-      assert.equal(dedupeDetail?.transcriptGapsCount, 1);
+      const dedupeTx = storage3.listTranscriptPage({
+        scope: "session",
+        sessionId: dedupeSes.session.sessionId,
+        limit: 1000,
+      });
+      assert.equal(dedupeTx.ok, true);
+      if (!dedupeTx.ok) return;
+      assert.equal(dedupeStatus?.transcriptGapsCount, 1);
       assert.equal(
-        dedupeDetail?.transcriptEntries.filter(
-          (e) => e.kind === "assistant_message",
-        ).length,
+        dedupeTx.page.items.filter((e) => e.kind === "assistant_message")
+          .length,
         1,
       );
 
@@ -2543,12 +2555,29 @@ void describe("IPC endpoint and SQLite storage", () => {
         nativeContextRecoverable: true,
       });
 
-      // Verify getTurn / getSessionDetail promptText & resultText survive binary-first collision.
-      const detail = storage.getSessionDetail("ses_blob_col");
-      assert.equal(detail?.turns[0]?.promptText, payloadB);
-      assert.equal(detail?.turns[0]?.resultText, payloadA);
-      assert.equal(detail?.turns[1]?.promptText, payloadA);
-      assert.equal(detail?.turns[1]?.resultText, payloadB);
+      // Verify getTurn / listTurnsPage promptText & resultText survive binary-first collision.
+      const turnsRes = storage.listTurnsPage({
+        sessionId: "ses_blob_col",
+        limit: 1000,
+      });
+      assert.equal(turnsRes.ok, true);
+      if (!turnsRes.ok) return;
+      assert.equal(
+        storage.getTurn(turnsRes.items[0]!.turnId)?.promptText,
+        payloadB,
+      );
+      assert.equal(
+        storage.getTurn(turnsRes.items[0]!.turnId)?.resultText,
+        payloadA,
+      );
+      assert.equal(
+        storage.getTurn(turnsRes.items[1]!.turnId)?.promptText,
+        payloadA,
+      );
+      assert.equal(
+        storage.getTurn(turnsRes.items[1]!.turnId)?.resultText,
+        payloadB,
+      );
 
       // Verify getTranscriptRecord.
       assert.equal(
@@ -2701,6 +2730,100 @@ void describe("IPC endpoint and SQLite storage", () => {
         assert.equal(readC.entry, undefined);
         assert.equal(readC.nodeReportedCwd, canonicalizePath(dirA));
         assert.equal(readC.nodeReportedAt, "2026-01-01T00:02:30.000Z");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("marks turn.hasTranscriptGap and counts role='gap' and completeness='missing_gap' in local SQLite gap queries", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-role-gap-local-"));
+    try {
+      const storage = new StarStorage({
+        stateDir: dir,
+        dbPath: path.join(dir, "star.sqlite"),
+        nodeId: "node-role-gap-local",
+      });
+      try {
+        const accepted1 = storage.acceptInvoke({
+          requestHash: "req-role-gap-1",
+          requestedTarget: { harness: "codex", model: "gpt-5.4" },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "inherit",
+            requestedCwd: dir,
+            effectiveCwd: dir,
+            keepWorktree: false,
+            worktreeRetained: false,
+          },
+          prompt: "turn 1",
+          archiveMode: "local_only",
+        });
+        assert.equal(accepted1.kind, "accepted");
+        if (accepted1.kind !== "accepted") {
+          return;
+        }
+        const sessionId = accepted1.session.sessionId;
+        const turn1Id = accepted1.turn.turnId;
+
+        storage.appendTranscriptEntry({
+          sessionId,
+          turnId: turn1Id,
+          source: "harness",
+          harness: "codex",
+          kind: "thought",
+          role: "gap",
+          completeness: "partial_interrupted",
+          omittedBytes: 128,
+          summary: "Interrupted thought with role=gap",
+        });
+
+        const turn1 = storage.getTurn(turn1Id);
+        assert.equal(turn1?.hasTranscriptGap, true);
+        assert.equal(
+          storage.getSessionStatus(sessionId)?.transcriptGapsCount,
+          1,
+        );
+        assert.equal(storage.getStorageAndOutboxStats().transcriptGapsCount, 1);
+
+        storage.settleTurn({
+          turnId: turn1Id,
+          status: "completed",
+          observedTarget: { nativeSessionId: "native-1" },
+          nativeContextRecoverable: true,
+        });
+
+        const turn2Accepted = storage.acceptSend({
+          sessionId,
+          requestHash: "req-role-gap-2",
+          prompt: "turn 2",
+        });
+        assert.equal(turn2Accepted.kind, "accepted");
+        if (turn2Accepted.kind !== "accepted") {
+          return;
+        }
+        const turn2Id = turn2Accepted.turn.turnId;
+
+        storage.appendTranscriptEntry({
+          sessionId,
+          turnId: turn2Id,
+          source: "harness",
+          harness: "codex",
+          kind: "thought",
+          role: "final",
+          completeness: "missing_gap",
+          summary: "Thought omitted with completeness=missing_gap",
+        });
+
+        const turn2 = storage.getTurn(turn2Id);
+        assert.equal(turn2?.hasTranscriptGap, true);
+        assert.equal(
+          storage.getSessionStatus(sessionId)?.transcriptGapsCount,
+          2,
+        );
+        assert.equal(storage.getStorageAndOutboxStats().transcriptGapsCount, 2);
+      } finally {
+        storage.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

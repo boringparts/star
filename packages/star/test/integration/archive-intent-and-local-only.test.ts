@@ -106,7 +106,7 @@ async function waitForTurnTerminal(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const res = await app.request(
-      `/v1/sessions/${encodeURIComponent(sessionId)}`,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/status`,
     );
     assert.equal(res.status, 200);
     const body = (await res.json()) as Readonly<Record<string, unknown>>;
@@ -266,10 +266,15 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         assert.equal(body.session.archiveHubUrl, undefined);
       }
 
-      const baselineSessionCount = runtime.storage.listSessions({
+      const baselineSessions = runtime.storage.listSessionsPage({
         allRepos: true,
         includeClosed: true,
-      }).length;
+        limit: 1000,
+      });
+      assert.equal(baselineSessions.ok, true);
+      const baselineSessionCount = baselineSessions.ok
+        ? baselineSessions.items.length
+        : 0;
 
       // Reject incomplete env pairs, invalid URL, invalid ingest token, and Direction B (`none` vs paired Hub).
       const conflictCases = [
@@ -373,11 +378,14 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         ) {
           assert.match(body.message, /--token-stdin/u, tc.label);
         }
+        const currentSessions = runtime.storage.listSessionsPage({
+          allRepos: true,
+          includeClosed: true,
+          limit: 1000,
+        });
+        assert.equal(currentSessions.ok, true);
         assert.equal(
-          runtime.storage.listSessions({
-            allRepos: true,
-            includeClosed: true,
-          }).length,
+          currentSessions.ok ? currentSessions.items.length : -1,
           baselineSessionCount,
           `${tc.label} must reject before creating session`,
         );

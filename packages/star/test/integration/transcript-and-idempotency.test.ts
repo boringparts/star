@@ -662,7 +662,9 @@ rl.on("line", (line) => {
         assert.equal(crashErr.data.status, "lost");
 
         // Mid-turn crash->lost must preserve observedTarget & nativeSessionId reported before crash.
-        const lostDetailRes = await client.v1.sessions[":sessionId"].$get({
+        const lostDetailRes = await client.v1.sessions[
+          ":sessionId"
+        ].status.$get({
           param: { sessionId: crashErr.data.sessionId },
         });
         assert.equal(lostDetailRes.status, 200);
@@ -934,7 +936,7 @@ rl.on("line", (line) => {
         const accepted = await acceptRes.json();
 
         // While turn/start is STILL blocked (gate absent), SQLite already has session/turn & deduplicates requestId.
-        const preDeliveryStatus = await client.v1.turns[":turnId"].$get({
+        const preDeliveryStatus = await client.v1.turns[":turnId"].status.$get({
           param: { turnId: accepted.turn.turnId },
         });
         assert.equal(preDeliveryStatus.status, 200);

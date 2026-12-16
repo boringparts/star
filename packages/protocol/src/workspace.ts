@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { isoTimestampSchema, sessionIdSchema } from "./identifiers.ts";
+import { isoTimestampSchema } from "./identifiers.ts";
 
 export const workspaceModeSchema = z.enum(["worktree", "inherit"]);
 export type WorkspaceMode = z.output<typeof workspaceModeSchema>;
@@ -45,7 +45,7 @@ export type WorktreeReclamationEvidence = z.output<
 /** Per-worktree historical reclamation record emitted by `gc`. */
 export const reclaimedWorktreeEntrySchema =
   worktreeReclamationEvidenceSchema.extend({
-    sessionId: sessionIdSchema,
+    sessionId: z.string().min(1),
     worktreePath: z.string().min(1),
   });
 export type ReclaimedWorktreeEntry = z.output<

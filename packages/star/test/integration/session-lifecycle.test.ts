@@ -423,14 +423,17 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         );
 
         const client = await ctx.getDaemonClient();
-        const detailAfterResume = await client.v1.sessions[":sessionId"].$get({
+        const turnsAfterResumeRes = await client.v1.sessions[
+          ":sessionId"
+        ].turns.$get({
           param: { sessionId: created.sessionId },
+          query: {},
         });
-        assert.equal(detailAfterResume.status, 200);
-        const detailJson = await detailAfterResume.json();
-        assert.equal(detailJson.turns[0]?.status, "completed");
-        assert.equal(detailJson.turns[0]?.hasTranscriptGap, true);
-        assert.equal(detailJson.turns[1]?.status, "completed");
+        assert.equal(turnsAfterResumeRes.status, 200);
+        const turnsAfterResume = await turnsAfterResumeRes.json();
+        assert.equal(turnsAfterResume.items[0]?.status, "completed");
+        assert.equal(turnsAfterResume.items[0]?.hasTranscriptGap, true);
+        assert.equal(turnsAfterResume.items[1]?.status, "completed");
 
         const t2TranscriptRes = await client.v1.sessions[
           ":sessionId"
@@ -2561,18 +2564,26 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
           assert.equal(repeated?.changed, false);
           assert.equal(repeated?.turn.status, "unknown");
 
-          const detail = verifyStorage.getSessionDetail(
-            invMissingData.sessionId,
-          );
-          const gapCount =
-            detail?.transcriptEntries.filter((e) => e.kind === "gap").length ??
-            0;
+          const missingTx = verifyStorage.listTranscriptPage({
+            scope: "session",
+            sessionId: invMissingData.sessionId,
+            limit: 1000,
+          });
+          assert.equal(missingTx.ok, true);
+          const gapCount = missingTx.ok
+            ? missingTx.page.items.filter((e) => e.kind === "gap").length
+            : 0;
           assert.equal(gapCount, 1);
 
-          const lostGapCount =
-            verifyStorage
-              .getSessionDetail(session1.sessionId)
-              ?.transcriptEntries.filter((e) => e.kind === "gap").length ?? 0;
+          const lostTx = verifyStorage.listTranscriptPage({
+            scope: "session",
+            sessionId: session1.sessionId,
+            limit: 1000,
+          });
+          assert.equal(lostTx.ok, true);
+          const lostGapCount = lostTx.ok
+            ? lostTx.page.items.filter((e) => e.kind === "gap").length
+            : 0;
           assert.equal(lostGapCount, 1);
         } finally {
           verifyStorage.close();

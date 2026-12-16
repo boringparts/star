@@ -558,24 +558,6 @@ export function createDaemonApp(
         return c.json(status, 200);
       },
     )
-    .get(
-      "/v1/sessions/:sessionId",
-      zValidator("param", sessionIdParamSchema),
-      async (c) => {
-        const { sessionId } = c.req.valid("param");
-        const detail = await coordinator.getSessionDetailLive(sessionId);
-        if (detail === undefined) {
-          return c.json(
-            {
-              code: "SESSION_NOT_FOUND",
-              message: `Session '${sessionId}' not found.`,
-            },
-            404,
-          );
-        }
-        return c.json(detail, 200);
-      },
-    )
     .get("/v1/turns/waiters", (c) =>
       c.json({ turnIds: coordinator.getActiveWaiterTurnIds() }, 200),
     )
@@ -595,24 +577,6 @@ export function createDaemonApp(
           );
         }
         return c.json(status, 200);
-      },
-    )
-    .get(
-      "/v1/turns/:turnId",
-      zValidator("param", turnIdParamSchema),
-      async (c) => {
-        const { turnId } = c.req.valid("param");
-        const detail = await coordinator.getTurnDetailLive(turnId);
-        if (detail === undefined) {
-          return c.json(
-            {
-              code: "TURN_NOT_FOUND",
-              message: `Turn '${turnId}' not found.`,
-            },
-            404,
-          );
-        }
-        return c.json(detail, 200);
       },
     )
     .post(

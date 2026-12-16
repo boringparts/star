@@ -6227,4 +6227,171 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(finalTurn1Detail.usageLedgerCount, 1);
     },
   );
+
+  void it("counts role='gap' entries with non-gap kind and completeness in Hub transcriptGapsCount across session, turn, node, and diagnostics queries", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-hub-role-gap-"));
+    const storage = new HubStorage({ dbPath: path.join(dir, "hub.sqlite") });
+    const app = createHubApp({
+      storage,
+      ingestToken: INGEST_TOKEN,
+      readToken: READ_TOKEN,
+    });
+    const server = serve({
+      fetch: app.fetch,
+      port: 0,
+      hostname: "127.0.0.1",
+    });
+    const baseUrl = await new Promise<string>((resolve) => {
+      server.once("listening", () => {
+        const addr = server.address();
+        if (addr === null || typeof addr === "string") {
+          throw new Error("Expected TCP address");
+        }
+        resolve(`http://127.0.0.1:${String(addr.port)}`);
+      });
+    });
+    t.after(() => {
+      server.close();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const client = hc<HubApi>(baseUrl);
+    const now = "2026-12-16T02:00:00.000Z";
+    const target = { harness: "codex", model: "gpt-5.4" };
+    const ws = {
+      mode: "inherit" as const,
+      requestedCwd: "/repo",
+      effectiveCwd: "/repo",
+      keepWorktree: false,
+      worktreeRetained: false,
+    };
+    const ses = {
+      sessionId: "ses_role_gap",
+      nodeId: "node-role-gap",
+      lifecycle: "open" as const,
+      summaryStatus: "idle" as const,
+      executionTarget: target,
+      effortSelection: "harness_default" as const,
+      workspace: ws,
+      archiveMode: "hub" as const,
+      nativeContextRecoverable: true,
+      turnCount: 1,
+      latestTurnId: "trn_role_gap",
+      latestTurnStatus: "completed" as const,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const turn = {
+      turnId: "trn_role_gap",
+      sessionId: "ses_role_gap",
+      turnSeq: 1,
+      status: "completed" as const,
+      requestedTarget: target,
+      effortSelection: "harness_default" as const,
+      hasTranscriptGap: true,
+      startedAt: now,
+      endedAt: now,
+    };
+    const roleGapEntry = {
+      entryId: "ent_role_gap",
+      sessionId: "ses_role_gap",
+      sequence: 1,
+      turnId: "trn_role_gap",
+      observedAt: now,
+      source: "harness" as const,
+      harness: "codex" as const,
+      kind: "thought" as const,
+      role: "gap" as const,
+      byteLength: 0,
+      omittedBytes: 128,
+      completeness: "partial_interrupted" as const,
+      summary: "Interrupted thought gap with role=gap",
+    };
+
+    const ingestRes = await client.api.v1.ingest.batch.$post(
+      {
+        json: {
+          nodeId: "node-role-gap",
+          sentAt: now,
+          blobs: [],
+          attachments: [],
+          sessions: [
+            { factHash: sha256Hex(JSON.stringify(ses)), session: ses },
+          ],
+          turns: [{ factHash: sha256Hex(JSON.stringify(turn)), turn }],
+          transcriptEntries: [
+            {
+              factHash: sha256Hex(JSON.stringify(roleGapEntry)),
+              entry: roleGapEntry,
+            },
+          ],
+          toolCalls: [],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+        },
+      },
+      { headers: makeAuthHeaders(INGEST_TOKEN) },
+    );
+    assert.equal(ingestRes.status, 200);
+
+    const sesRes = await client.api.v1.sessions[":sessionId"].$get(
+      { param: { sessionId: "ses_role_gap" } },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(sesRes.status, 200);
+    const sesDetail = hubSessionDetailResponseSchema.parse(await sesRes.json());
+    assert.equal(sesDetail.transcriptGapsCount, 1);
+
+    const turnRes = await client.api.v1.turns[":turnId"].$get(
+      { param: { turnId: "trn_role_gap" } },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(turnRes.status, 200);
+    const turnDetail = hubTurnDetailResponseSchema.parse(await turnRes.json());
+    assert.equal(turnDetail.transcriptGapsCount, 1);
+
+    const sessionsRes = await client.api.v1.sessions.$get(
+      { query: {} },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(sessionsRes.status, 200);
+    const sessionsBody = (await sessionsRes.json()) as {
+      readonly items: readonly {
+        readonly sessionId: string;
+        readonly transcriptGapsCount: number;
+      }[];
+    };
+    assert.equal(
+      sessionsBody.items.find((item) => item.sessionId === "ses_role_gap")
+        ?.transcriptGapsCount,
+      1,
+    );
+
+    const nodesRes = await client.api.v1.nodes.$get(
+      { query: {} },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(nodesRes.status, 200);
+    const nodesBody = (await nodesRes.json()) as {
+      readonly items: readonly {
+        readonly nodeId: string;
+        readonly transcriptGapsCount: number;
+      }[];
+    };
+    assert.equal(
+      nodesBody.items.find((item) => item.nodeId === "node-role-gap")
+        ?.transcriptGapsCount,
+      1,
+    );
+
+    const diagRes = await client.api.v1.diagnostics.$get(
+      {},
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(diagRes.status, 200);
+    const diagBody = hubDiagnosticsSchema.parse(await diagRes.json());
+    assert.equal(diagBody.storage.transcriptGapsCount, 1);
+  });
 });

@@ -97,10 +97,15 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       assert.equal(storage.getSession("ses_cap_hub")?.turnCount, 1);
 
       // Reads & outbox batch reading continue working during capacity block.
-      assert.equal(
-        storage.listSessions({ allRepos: true, includeClosed: false }).length,
-        1,
-      );
+      const listed = storage.listSessionsPage({
+        allRepos: true,
+        includeClosed: false,
+        limit: 1000,
+      });
+      assert.equal(listed.ok, true);
+      if (listed.ok) {
+        assert.equal(listed.items.length, 1);
+      }
       const pendingBatch = storage.readPendingOutboxBatch({
         targetHubUrl: "http://hub.example.test",
       });
@@ -240,20 +245,30 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       // Missing result body must NOT be stored/reported as complete.
       assert.equal(settledTurn.resultText, undefined);
 
-      const detail = coordinator.getTurnDetail(settledTurn.turnId);
-      assert.ok(detail !== undefined);
-      const tc = detail.toolCalls.find((c) => c.toolCallId === "tc_big");
+      const turnTools = coordinator.listTurnToolCallsChecked(
+        settledTurn.turnId,
+        {},
+      );
+      assert.equal(turnTools.ok, true);
+      if (!turnTools.ok) return;
+      const tc = turnTools.body.items.find((c) => c.toolCallId === "tc_big");
       assert.ok(tc !== undefined);
       assert.equal(tc.status, "completed");
       assert.equal(tc.completeness, "missing_gap");
 
+      const turnTx = coordinator.listTurnTranscriptChecked(
+        settledTurn.turnId,
+        {},
+      );
+      assert.equal(turnTx.ok, true);
+      if (!turnTx.ok) return;
       assert.ok(
-        detail.transcriptEntries.some(
+        turnTx.body.items.some(
           (e) => e.kind === "gap" && e.completeness === "missing_gap",
         ),
       );
       assert.equal(
-        detail.transcriptEntries.some(
+        turnTx.body.items.some(
           (e) =>
             e.kind === "assistant_message" && e.completeness === "complete",
         ),
@@ -462,11 +477,18 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       dropFullTriggers();
       storage.flushDeferredGapsIfSpaceAvailable();
 
-      const detail1 = storage.getTurnDetail(inv1.body.turn.turnId);
-      assert.ok(detail1 !== undefined);
-      assert.equal(detail1.turn.hasTranscriptGap, true);
+      const turn1Status = storage.getTurnStatus(inv1.body.turn.turnId);
+      assert.ok(turn1Status !== undefined);
+      assert.equal(turn1Status.turn.hasTranscriptGap, true);
+      const tx1 = storage.listTranscriptPage({
+        scope: "turn",
+        sessionId: inv1.body.session.sessionId,
+        turnId: inv1.body.turn.turnId,
+      });
+      assert.equal(tx1.ok, true);
+      if (!tx1.ok) return;
       assert.ok(
-        detail1.transcriptEntries.some(
+        tx1.page.items.some(
           (e) => e.kind === "gap" && e.completeness === "missing_gap",
         ),
       );
@@ -509,11 +531,18 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
 
       dropFullTriggers();
       storage.flushDeferredGapsIfSpaceAvailable();
-      const settledAfterFlush = storage.getTurnDetail(inv2.body.turn.turnId);
+      const settledAfterFlush = storage.getTurnStatus(inv2.body.turn.turnId);
       assert.equal(settledAfterFlush?.turn.status, "completed");
       assert.equal(settledAfterFlush?.turn.hasTranscriptGap, true);
+      const tx2 = storage.listTranscriptPage({
+        scope: "turn",
+        sessionId: inv2.body.session.sessionId,
+        turnId: inv2.body.turn.turnId,
+      });
+      assert.equal(tx2.ok, true);
+      if (!tx2.ok) return;
       assert.ok(
-        settledAfterFlush?.transcriptEntries.some(
+        tx2.page.items.some(
           (e) => e.kind === "gap" && e.completeness === "missing_gap",
         ),
       );

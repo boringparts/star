@@ -665,19 +665,16 @@ export function presentDoctorText(payload: DoctorResponse) {
   const { ok, diagnostics } = payload;
   const nodeLabel =
     payload.node?.nodeId ?? diagnostics?.nodeId ?? "uninitialized";
-  const pidLabel =
-    payload.node?.pid !== undefined
-      ? String(payload.node.pid)
-      : diagnostics?.pid !== undefined
-        ? String(diagnostics.pid)
-        : "none";
-  const daemonRunningLabel = String(
-    payload.daemonRunning ?? diagnostics !== undefined,
-  );
+  const isDaemonRunning = payload.daemonRunning ?? diagnostics !== undefined;
+  const livePid = isDaemonRunning
+    ? (payload.node?.pid ?? diagnostics?.pid)
+    : undefined;
+  const pidPart = livePid !== undefined ? ` pid=${String(livePid)}` : "";
+  const daemonRunningLabel = String(isDaemonRunning);
   const overallLabel = payload.overallStatus ?? (ok ? "ready" : "unhealthy");
   const snapshotStatusLabel = payload.snapshotStatus ?? "live";
   const lines: [string, ...string[]] = [
-    `Doctor: overallStatus=${overallLabel} ok=${String(ok)} daemonRunning=${daemonRunningLabel} snapshotStatus=${snapshotStatusLabel} node=${nodeLabel} pid=${pidLabel} tracing=${String(diagnostics?.tracingEnabled ?? false)}`,
+    `Doctor: overallStatus=${overallLabel} ok=${String(ok)} daemonRunning=${daemonRunningLabel} snapshotStatus=${snapshotStatusLabel} node=${nodeLabel}${pidPart} tracing=${String(diagnostics?.tracingEnabled ?? false)}`,
   ];
   const observationParts: string[] = [];
   if (payload.snapshotAvailable === false) {
@@ -713,7 +710,7 @@ export function presentDoctorText(payload: DoctorResponse) {
       `HarnessesSummary: probeTriggered=${String(hs.probeTriggered)} ready=${String(hs.readyCount)}/${String(hs.totalCount)} unavailable=${String(hs.unavailableCount)} canDispatch=${String(hs.canDispatch)}`,
     );
   }
-  if (diagnostics !== undefined) {
+  if (isDaemonRunning && diagnostics !== undefined) {
     const timings = Object.entries(diagnostics.phaseTimingsMs)
       .map(([k, v]) => `${k}=${String(v)}ms`)
       .join(" ");
@@ -728,11 +725,29 @@ export function presentDoctorText(payload: DoctorResponse) {
     lines.push(
       `Storage: dbBytes=${String(diagnostics.storage.dbBytes)} blobBytes=${String(diagnostics.storage.blobBytes)}${diskAvail} capacityBlocked=${String(diagnostics.storage.capacityBlocked)} gaps=${String(diagnostics.transcriptGapsCount)}`,
     );
-  } else if (payload.storageCheck !== undefined) {
-    const sc = payload.storageCheck;
-    lines.push(
-      `Storage: dbExists=${String(sc.dbExists)} dbBytes=${String(sc.dbBytes)} blobBytes=${String(sc.blobBytes)} capacityBlocked=${String(sc.capacityBlocked)}`,
-    );
+  } else {
+    if (diagnostics !== undefined) {
+      lines.push(
+        `PersistedSnapshot (historical, daemon stopped): snapshotObservedAt=${diagnostics.observedAt} recordedGaps=${String(diagnostics.transcriptGapsCount)}`,
+      );
+      lines.push(
+        `PersistedWorkerPool (historical, daemon stopped): hits=${String(diagnostics.workerPool.hits)} misses=${String(diagnostics.workerPool.misses)} evictions=${String(diagnostics.workerPool.evictions)} recordedManaged=${String(diagnostics.workerPool.managedProcesses.length)}`,
+      );
+    }
+    if (payload.storageCheck !== undefined) {
+      const sc = payload.storageCheck;
+      lines.push(
+        `Storage: dbExists=${String(sc.dbExists)} dbBytes=${String(sc.dbBytes)} blobBytes=${String(sc.blobBytes)} capacityBlocked=${String(sc.capacityBlocked)}`,
+      );
+    } else if (diagnostics !== undefined) {
+      const diskAvail =
+        diagnostics.storage.availableDiskBytes !== undefined
+          ? ` availableDiskBytes=${String(diagnostics.storage.availableDiskBytes)}`
+          : "";
+      lines.push(
+        `PersistedStorage (historical, daemon stopped): dbBytes=${String(diagnostics.storage.dbBytes)} blobBytes=${String(diagnostics.storage.blobBytes)}${diskAvail} capacityBlocked=${String(diagnostics.storage.capacityBlocked)} gaps=${String(diagnostics.transcriptGapsCount)}`,
+      );
+    }
   }
   if (payload.storageCheck !== undefined) {
     const sc = payload.storageCheck;
@@ -777,8 +792,11 @@ export function presentDoctorText(payload: DoctorResponse) {
       diagnostics.outbox.lastSyncError !== undefined
         ? ` lastSyncError=${toSingleSafeLine(diagnostics.outbox.lastSyncError, diagnostics.outbox.lastSyncError)}`
         : "";
+    const outboxPrefix = isDaemonRunning
+      ? "Outbox:"
+      : "Outbox (persisted snapshot):";
     lines.push(
-      `Outbox:${outboxHub} totalPendingCount=${String(diagnostics.outbox.pendingCount)} totalPendingBytes=${String(diagnostics.outbox.pendingBytes)} totalAckedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
+      `${outboxPrefix}${outboxHub} totalPendingCount=${String(diagnostics.outbox.pendingCount)} totalPendingBytes=${String(diagnostics.outbox.pendingBytes)} totalAckedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
     );
   } else {
     const defHub = payload.archiveSummary?.defaultHubUrl ?? "local_only";
@@ -809,10 +827,12 @@ export function presentDoctorText(payload: DoctorResponse) {
       `ArchiveScope: ${toSingleSafeLine(payload.archiveSummary.scopeNote, payload.archiveSummary.scopeNote)}`,
     );
   }
-  for (const proc of diagnostics?.workerPool.managedProcesses ?? []) {
-    lines.push(
-      `WorkerProcess: harness=${proc.harness} pid=${String(proc.pid)} activeSessions=${String(proc.activeSessions)}${proc.idleSince !== undefined ? ` idleSince=${proc.idleSince}` : ""}`,
-    );
+  if (isDaemonRunning) {
+    for (const proc of diagnostics?.workerPool.managedProcesses ?? []) {
+      lines.push(
+        `WorkerProcess: harness=${proc.harness} pid=${String(proc.pid)} activeSessions=${String(proc.activeSessions)}${proc.idleSince !== undefined ? ` idleSince=${proc.idleSince}` : ""}`,
+      );
+    }
   }
   const harnesses =
     payload.harnessesSummary?.harnesses ?? diagnostics?.harnesses ?? [];

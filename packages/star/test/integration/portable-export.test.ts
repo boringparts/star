@@ -515,9 +515,15 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               nativeContextRecoverable: false,
             });
             storage.closeSession(syncedSessionId);
-            expectedSyncedEntries =
-              storage.getSessionDetail(syncedSessionId)!.transcriptEntries
-                .length;
+            const syncedTx = storage.listTranscriptPage({
+              scope: "session",
+              sessionId: syncedSessionId,
+              limit: 1000,
+            });
+            assert.equal(syncedTx.ok, true);
+            expectedSyncedEntries = syncedTx.ok
+              ? syncedTx.page.items.length
+              : 0;
 
             // Clean gap-free completed session with streaming unknown deltas and started tool call entry.
             const cleanRes = storage.acceptInvoke({
@@ -2096,8 +2102,13 @@ void describe("Unified portable offline export across local daemon and Hub", () 
             });
             storage.closeSession(sessionId);
 
-            expectedEntries =
-              storage.getSessionDetail(sessionId)!.transcriptEntries.length;
+            const txPage = storage.listTranscriptPage({
+              scope: "session",
+              sessionId,
+              limit: 1000,
+            });
+            assert.equal(txPage.ok, true);
+            expectedEntries = txPage.ok ? txPage.page.items.length : 0;
             localIteratedRecords = [
               ...storage.iterateSessionExportRecords(sessionId),
             ];
