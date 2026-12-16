@@ -3193,8 +3193,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Export a local session's transcript and inline attachments into a portable offline directory.",
         helpSupplement: text.lines([
           "Export scope & target directory:",
-          "  Exports a single local session from this node to `--out` (`transcript.jsonl` + inline files under `attachments/`). Empty sessions with 0 recorded entries succeed (`recordsCount: 0, gapsCount: 0, complete: true`).",
-          "  On success, atomically replaces only `transcript.jsonl` and `attachments/` inside `--out` while preserving any unrelated sibling files. Symbolic links in the destination path or exported entries are rejected without modifying targets.",
+          "  Exports a single local session from this node to `--out` (`transcript.jsonl` + inline files under `attachments/`). Empty sessions with 0 recorded entries succeed (`recordsCount: 0, gapsCount: 0, complete: true`) when `--out` has no conflicts.",
+          "  Writes to a new directory or an existing directory without `transcript.jsonl` or `attachments`. Refuses with `EXPORT_DESTINATION_EXISTS` (without overwriting) if `transcript.jsonl` or `attachments` already exists in `--out` (including empty items or symlinks), while preserving unrelated sibling files. Symbolic links in `--out` or its ancestor directories are rejected without modifying targets.",
           "",
           "External references & --strict limits:",
           "  `external_reference` attachments are kept as metadata references in `transcript.jsonl` without writing files under `attachments/`.",
@@ -3227,7 +3227,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--out",
             placeholder: "dir",
             description:
-              "Output directory where transcript.jsonl and attachments/ are written (unrelated files preserved; symlinks rejected).",
+              "Output directory where transcript.jsonl and attachments/ are written (refuses existing transcript.jsonl or attachments without overwriting; unrelated files preserved; symlinks rejected).",
           },
           strict: {
             kind: "flag",
@@ -3257,7 +3257,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Export failed strict completeness checks due to a transcript gap or incomplete outcome",
+                  "Export destination already contains transcript.jsonl or attachments (EXPORT_DESTINATION_EXISTS), or --strict checks found a transcript gap or incomplete outcome (EXPORT_INCOMPLETE)",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },

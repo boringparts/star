@@ -27,4 +27,4 @@ Check `star <command> --help` for flags and `--schema` for response fields. For 
 
 Inspect commits, local edits, and untracked files before cleanup. Interruptions leave partial changes in place. `close`, `kill`, and `gc` can remove clean worktrees, including ignored files. Use `--keep-worktree` with `close` or `kill` to retain the checkout.
 
-Export local transcripts to a fresh directory with `star export --session <id> --out <dir>`. `--strict` checks local records only. Verify Hub synchronization separately.
+Export local transcripts with `star export --session <id> --out <dir>` to a new directory or one without `transcript.jsonl` or `attachments`; existing export items are never overwritten (`EXPORT_DESTINATION_EXISTS`), while unrelated files stay intact. `--strict` checks local records only. Verify Hub synchronization separately.

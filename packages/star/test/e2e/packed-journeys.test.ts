@@ -1214,8 +1214,12 @@ const exportedGapped = await sdk.exportSession({
 assert.equal(exportedGapped.complete, false);
 assert.equal(exportedGapped.gapsCount, 1);
 await assert.rejects(
-  () => sdk.exportSession({ sessionId: gappedInv.session.sessionId, outputDir: packedExportSdkDir, strict: true }),
+  () => sdk.exportSession({ sessionId: gappedInv.session.sessionId, outputDir: path.join(path.dirname(repoDir), "packed-export-gapped-strict"), strict: true }),
   (err) => isStarClientError(err) && err.category === "state_conflict" && err.code === "EXPORT_INCOMPLETE",
+);
+await assert.rejects(
+  () => sdk.exportSession({ sessionId: gappedInv.session.sessionId, outputDir: packedExportSdkDir }),
+  (err) => isStarClientError(err) && err.category === "state_conflict" && err.code === "EXPORT_DESTINATION_EXISTS",
 );
 assert.equal(existsSync(path.join(packedExportSdkDir, "transcript.jsonl")), true);
 const exportedMovedDir = path.join(path.dirname(repoDir), "packed-export-moved");

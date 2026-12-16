@@ -23,6 +23,6 @@ A missing session may be local-only, pending upload, or archived elsewhere. A st
 
 ## Export
 
-Use a fresh directory for `star-hub export --out <dir>`. Even an empty export overwrites `transcript.jsonl` and removes the previous `attachments/` directory. Only inline attachments are downloaded.
+Use a new directory (or one without `transcript.jsonl` or `attachments`) for `star-hub export --out <dir>`. Existing `transcript.jsonl` or `attachments` entries are never overwritten (`EXPORT_DESTINATION_EXISTS`), even for zero-record exports; unrelated files stay intact. Only inline attachments are downloaded.
 
 `--from` and `--to` include both endpoints and filter each entry by `observedAt`. Report the filters and `recordsCount`. A zero count is valid. `--strict` checks only matching archived records and their associated data.
