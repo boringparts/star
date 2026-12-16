@@ -11,8 +11,12 @@ import {
   type HubTurnDetailResponse,
   type QuotaSnapshot,
   type ToolCall,
+  type ToolCallDetailResponse,
+  type ToolCallSection,
+  type ToolsPageResponse,
   type TranscriptEntryIndex,
   type TranscriptRecord,
+  type TranscriptToolCall,
   type Turn,
   type UsageLedgerEntry,
   type Workspace,
@@ -135,8 +139,76 @@ function formatToolCallLines(toolCalls: readonly ToolCall[]): string[] {
   }
   return toolCalls.map(
     (tc) =>
-      `  ToolCall ${tc.toolCallId} (turn=${tc.turnId} parent=${tc.parentToolCallId ?? "root"}): name=${toSingleSafeLine(tc.toolName, "tool")} status=${tc.status} completeness=${tc.completeness} durationMs=${tc.durationMs !== undefined ? String(tc.durationMs) : "-"} inputEntry=${tc.inputEntryId ?? "-"} outputEntry=${tc.outputEntryId ?? "-"}`,
+      `  ToolCall ${toSingleSafeLine(tc.toolCallId, "tool")} (turn=${tc.turnId} parent=${tc.parentToolCallId !== undefined ? toSingleSafeLine(tc.parentToolCallId, "root") : "root"}): name=${toSingleSafeLine(tc.toolName, "tool")} status=${tc.status} completeness=${tc.completeness} durationMs=${tc.durationMs !== undefined ? String(tc.durationMs) : "-"} inputEntry=${tc.inputEntryId ?? "-"} outputEntry=${tc.outputEntryId ?? "-"}`,
   );
+}
+
+function formatPagedToolCallLine(tc: TranscriptToolCall): string {
+  const children =
+    tc.childToolCallIds.length > 0 ? tc.childToolCallIds.join(",") : "none";
+  return `  ToolCall ${toSingleSafeLine(tc.toolCallId, "tool")} (turn=${tc.turnId} parent=${tc.parentToolCallId !== undefined ? toSingleSafeLine(tc.parentToolCallId, "root") : "root"} children=${toSingleSafeLine(children, "none")}): name=${toSingleSafeLine(tc.toolName, "tool")} status=${tc.status} completeness=${tc.completeness} durationMs=${tc.durationMs !== undefined ? String(tc.durationMs) : "-"} inputEntry=${tc.inputEntryId ?? "-"} outputEntry=${tc.outputEntryId ?? "-"}`;
+}
+
+function formatToolCallSectionLines(
+  label: "Input" | "Output",
+  section: ToolCallSection,
+): string[] {
+  const metaParts: string[] = [`state=${section.state}`];
+  if (section.entryId !== undefined) {
+    metaParts.push(`entryId=${section.entryId}`);
+  }
+  if (section.sequence !== undefined) {
+    metaParts.push(`seq=${String(section.sequence)}`);
+  }
+  if (section.kind !== undefined) {
+    metaParts.push(`kind=${section.kind}`);
+  }
+  if (section.role !== undefined) {
+    metaParts.push(`role=${section.role}`);
+  }
+  if (section.completeness !== undefined) {
+    metaParts.push(`completeness=${section.completeness}`);
+  }
+  if (section.byteLength !== undefined) {
+    metaParts.push(`bytes=${String(section.byteLength)}`);
+  }
+  if (section.omittedBytes !== undefined) {
+    metaParts.push(`omittedBytes=${String(section.omittedBytes)}`);
+  }
+  if (section.summary !== undefined) {
+    metaParts.push(`summary=${toSingleSafeLine(section.summary, "-")}`);
+  }
+  if (section.attachment !== undefined) {
+    metaParts.push(
+      `attachment=${section.attachment.attachmentId}(${section.attachment.delivery})`,
+    );
+  }
+  const suffix =
+    section.state === "entry_not_found"
+      ? " (referenced entry not present in this store)"
+      : "";
+  const lines: string[] = [`${label}: ${metaParts.join(" ")}${suffix}`];
+  if (section.contentText !== undefined) {
+    if (section.contentText.length === 0) {
+      lines.push(`  ${label}Content: (empty string)`);
+    } else {
+      for (const line of toSafeTextLines(
+        section.contentText,
+        "(empty string)",
+      )) {
+        lines.push(`  ${label}Content: ${line}`);
+      }
+    }
+  }
+  if (section.nativePayload !== undefined) {
+    for (const line of toSafeTextLines(
+      JSON.stringify(section.nativePayload),
+      "{}",
+    )) {
+      lines.push(`  ${label}NativePayload: ${line}`);
+    }
+  }
+  return lines;
 }
 
 function formatUsageLedgerLines(
@@ -397,6 +469,54 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
       payload.nextTranscriptCursor,
     ),
   );
+  return text.lines(lines);
+}
+
+export function presentToolsText(payload: ToolsPageResponse) {
+  const turnLabel =
+    payload.turnId !== undefined ? ` turn=${payload.turnId}` : "";
+  const lines: [string, ...string[]] = [
+    `Tools: session=${payload.sessionId}${turnLabel} count=${String(payload.items.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  (no tool calls recorded)");
+  } else {
+    for (const tc of payload.items) {
+      lines.push(formatPagedToolCallLine(tc));
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
+export function presentToolDetailText(payload: ToolCallDetailResponse) {
+  const tc = payload.toolCall;
+  const children =
+    tc.childToolCallIds.length > 0 ? tc.childToolCallIds.join(",") : "none";
+  const lines: [string, ...string[]] = [
+    `ToolCall ${toSingleSafeLine(tc.toolCallId, "tool")}: session=${payload.sessionId} turn=${payload.turnId} name=${toSingleSafeLine(tc.toolName, "tool")} status=${payload.result.status} completeness=${payload.result.completeness}`,
+    `Links: parent=${tc.parentToolCallId !== undefined ? toSingleSafeLine(tc.parentToolCallId, "root") : "root"} children=${toSingleSafeLine(children, "none")} startedAt=${payload.result.startedAt} endedAt=${payload.result.endedAt ?? "-"} durationMs=${payload.result.durationMs !== undefined ? String(payload.result.durationMs) : "-"} hasKnownGap=${String(payload.result.hasKnownGap)} hasTruncation=${String(payload.result.hasTruncation)}`,
+  ];
+  lines.push(...formatToolCallSectionLines("Input", payload.input));
+  lines.push(...formatToolCallSectionLines("Output", payload.output));
+  lines.push(
+    `TranscriptEntryIds: ${payload.transcriptEntryIds.length > 0 ? payload.transcriptEntryIds.join(",") : "(none)"}`,
+  );
+  for (const entry of payload.relatedEntries) {
+    const omitted =
+      entry.omittedBytes !== undefined
+        ? ` omittedBytes=${String(entry.omittedBytes)}`
+        : "";
+    const summaryInfo =
+      entry.summary !== undefined
+        ? ` summary=${toSingleSafeLine(entry.summary, "-")}`
+        : "";
+    lines.push(
+      `  RelatedEntry [#${String(entry.sequence)}] ${entry.entryId}: kind=${entry.kind} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${summaryInfo}`,
+    );
+  }
   return text.lines(lines);
 }
 

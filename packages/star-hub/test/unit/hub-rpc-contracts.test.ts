@@ -73,6 +73,24 @@ export async function verifyStarHubRpcContracts(
     { headers },
   );
 
+  const sessionToolsRes = await client.api.v1.sessions[":sessionId"].tools.$get(
+    { param: { sessionId: "ses_1" }, query: { limit: "50" } },
+    { headers },
+  );
+  if (sessionToolsRes.status === 200) {
+    const body = await sessionToolsRes.json();
+    assert.ok(Array.isArray(body.items));
+  }
+
+  const turnToolRes = await client.api.v1.turns[":turnId"].tool.$get(
+    { param: { turnId: "trn_1" }, query: { toolCallId: "mcp/ns:call:1" } },
+    { headers },
+  );
+  if (turnToolRes.status === 200) {
+    const body = await turnToolRes.json();
+    assert.equal(typeof body.sessionId, "string");
+  }
+
   // Negative compile-time assertions for misspelled query params, missing params, and bad methods.
   await client.api.v1.nodes.$get({
     // @ts-expect-error misspelled query parameter `node` instead of `nodeId`
@@ -702,5 +720,66 @@ void describe("star-hub RPC contract and connection helpers", () => {
     );
     assert.equal(preAbortedFailure.code, "ABORTED");
     assert.equal(jsonCalled, false);
+  });
+
+  void it("preserves serverCode on 404/409 responses and maps HTTP 409 conflict without losing business codes", async () => {
+    const turnNotFound = await readHubHttpFailure(
+      {
+        status: 404,
+        json: () =>
+          Promise.resolve({
+            code: "TURN_NOT_FOUND",
+            message: "Turn 'trn_1' not found.",
+          }),
+      },
+      "http://127.0.0.1:4999",
+    );
+    assert.equal(turnNotFound.code, "NOT_FOUND");
+    assert.equal(turnNotFound.serverCode, "TURN_NOT_FOUND");
+    assert.equal(turnNotFound.statusCode, 404);
+
+    const toolNotFound = await readHubHttpFailure(
+      {
+        status: 404,
+        json: () =>
+          Promise.resolve({
+            code: "TOOL_CALL_NOT_FOUND",
+            message: "Tool call 'tc_1' not found.",
+          }),
+      },
+      "http://127.0.0.1:4999",
+    );
+    assert.equal(toolNotFound.code, "NOT_FOUND");
+    assert.equal(toolNotFound.serverCode, "TOOL_CALL_NOT_FOUND");
+
+    const mismatch = await readHubHttpFailure(
+      {
+        status: 409,
+        json: () =>
+          Promise.resolve({
+            code: "TOOL_CALL_TURN_MISMATCH",
+            message: "Tool call 'tc_1' belongs to turn 'trn_1', not 'trn_2'.",
+          }),
+      },
+      "http://127.0.0.1:4999",
+    );
+    assert.equal(mismatch.code, "TOOL_CALL_TURN_MISMATCH");
+    assert.equal(mismatch.serverCode, "TOOL_CALL_TURN_MISMATCH");
+    assert.equal(mismatch.statusCode, 409);
+
+    const genericConflict = await readHubHttpFailure(
+      {
+        status: 409,
+        json: () =>
+          Promise.resolve({
+            code: "SOME_CONFLICT",
+            message: "Conflict.",
+          }),
+      },
+      "http://127.0.0.1:4999",
+    );
+    assert.equal(genericConflict.code, "CONFLICT");
+    assert.equal(genericConflict.serverCode, "SOME_CONFLICT");
+    assert.equal(genericConflict.statusCode, 409);
   });
 });

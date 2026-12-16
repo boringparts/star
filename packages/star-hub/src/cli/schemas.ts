@@ -15,8 +15,12 @@ import {
   nodeIdSchema,
   providerSchema,
   sessionIdSchema,
+  toolCallDetailResponseSchema,
+  toolCallIdSchema,
+  toolsPageResponseSchema,
   transcriptRecordSchema,
   turnIdSchema,
+  urlSafeIdSchema,
   attachmentIdSchema,
 } from "@star/protocol";
 import { z } from "zod";
@@ -81,6 +85,19 @@ export const turnDetailInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const toolsInputSchema = z.object({
+  id: urlSafeIdSchema,
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const toolInputSchema = z.object({
+  id: urlSafeIdSchema,
+  toolCallId: toolCallIdSchema,
+  ...connectionInputShape,
+});
+
 export const entryDetailInputSchema = z.object({
   entryId: entryIdSchema,
   ...connectionInputShape,
@@ -112,6 +129,8 @@ export const modelsOutputSchema = hubModelsResponseSchema;
 export const sessionsOutputSchema = hubSessionsResponseSchema;
 export const sessionDetailOutputSchema = hubSessionDetailResponseSchema;
 export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
+export const toolsOutputSchema = toolsPageResponseSchema;
+export const toolOutputSchema = toolCallDetailResponseSchema;
 export const entryDetailOutputSchema = transcriptRecordSchema;
 export const diagnosticsOutputSchema = hubDiagnosticsSchema;
 

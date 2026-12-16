@@ -208,6 +208,308 @@ export const transcriptToolCallSchema = z.object({
 });
 export type TranscriptToolCall = z.output<typeof transcriptToolCallSchema>;
 
+export const toolCallSectionStateSchema = z.enum([
+  "present",
+  "empty",
+  "partial",
+  "truncated",
+  "gap",
+  "entry_not_found",
+  "unlinked",
+]);
+export type ToolCallSectionState = z.output<typeof toolCallSectionStateSchema>;
+
+export const toolCallSectionSchema = z.object({
+  state: toolCallSectionStateSchema,
+  entryId: entryIdSchema.optional(),
+  sequence: z.number().int().positive().optional(),
+  kind: transcriptEntryKindSchema.optional(),
+  role: transcriptEntryRoleSchema.optional(),
+  completeness: transcriptCompletenessSchema.optional(),
+  observedAt: isoTimestampSchema.optional(),
+  byteLength: z.number().int().nonnegative().optional(),
+  omittedBytes: z.number().int().nonnegative().optional(),
+  contentText: z.string().optional(),
+  nativePayload: z.unknown().optional(),
+  summary: z.string().optional(),
+  attachment: transcriptAttachmentRefSchema.optional(),
+});
+export type ToolCallSection = z.output<typeof toolCallSectionSchema>;
+
+export const toolCallResultSummarySchema = z.object({
+  status: toolCallStatusSchema,
+  completeness: transcriptCompletenessSchema,
+  startedAt: isoTimestampSchema,
+  endedAt: isoTimestampSchema.optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  hasKnownGap: z.boolean(),
+  hasTruncation: z.boolean(),
+});
+export type ToolCallResultSummary = z.output<
+  typeof toolCallResultSummarySchema
+>;
+
+export const toolCallDetailResponseSchema = z.object({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema,
+  toolCall: transcriptToolCallSchema,
+  result: toolCallResultSummarySchema,
+  input: toolCallSectionSchema,
+  output: toolCallSectionSchema,
+  transcriptEntryIds: z.array(entryIdSchema),
+  relatedEntries: z.array(transcriptEntryIndexSchema),
+});
+export type ToolCallDetailResponse = z.output<
+  typeof toolCallDetailResponseSchema
+>;
+
+function isGapTranscriptEntry(entry: TranscriptEntryIndex): boolean {
+  return (
+    entry.kind === "gap" ||
+    entry.role === "gap" ||
+    entry.completeness === "missing_gap"
+  );
+}
+
+function projectTranscriptEntryIndex(
+  record: TranscriptRecord,
+): TranscriptEntryIndex {
+  return {
+    entryId: record.entryId,
+    sessionId: record.sessionId,
+    sequence: record.sequence,
+    ...(record.turnId !== undefined ? { turnId: record.turnId } : {}),
+    observedAt: record.observedAt,
+    source: record.source,
+    ...(record.harness !== undefined ? { harness: record.harness } : {}),
+    ...(record.harnessVersion !== undefined
+      ? { harnessVersion: record.harnessVersion }
+      : {}),
+    kind: record.kind,
+    ...(record.nativeType !== undefined
+      ? { nativeType: record.nativeType }
+      : {}),
+    ...(record.nativeItemId !== undefined
+      ? { nativeItemId: record.nativeItemId }
+      : {}),
+    ...(record.toolCallId !== undefined
+      ? { toolCallId: record.toolCallId }
+      : {}),
+    ...(record.parentToolCallId !== undefined
+      ? { parentToolCallId: record.parentToolCallId }
+      : {}),
+    role: record.role,
+    ...(record.contentBlobHash !== undefined
+      ? { contentBlobHash: record.contentBlobHash }
+      : {}),
+    ...(record.replacesEquivalentEntryIds !== undefined
+      ? { replacesEquivalentEntryIds: [...record.replacesEquivalentEntryIds] }
+      : {}),
+    byteLength: record.byteLength,
+    completeness: record.completeness,
+    ...(record.omittedBytes !== undefined
+      ? { omittedBytes: record.omittedBytes }
+      : {}),
+    ...(record.summary !== undefined ? { summary: record.summary } : {}),
+    ...(record.attachment !== undefined
+      ? { attachment: record.attachment }
+      : {}),
+  };
+}
+
+function classifyToolCallSectionFromEntry(
+  entry: TranscriptRecord,
+): ToolCallSection {
+  let state: ToolCallSectionState;
+  const hasNonEmptyText =
+    entry.contentText !== undefined && entry.contentText.length > 0;
+  const hasAttachment = entry.attachment !== undefined;
+  const hasNativePayload = entry.nativePayload !== undefined;
+
+  if (isGapTranscriptEntry(entry)) {
+    state = "gap";
+  } else if (entry.completeness === "truncated_by_harness") {
+    state = "truncated";
+  } else if (entry.completeness === "partial_interrupted") {
+    state = "partial";
+  } else if (entry.completeness === "empty") {
+    // Harness explicitly affirmed empty content (wrapper nativePayload or JSON envelope may still exist).
+    state = hasAttachment ? "present" : "empty";
+  } else if (entry.completeness === "complete") {
+    if (entry.contentText !== undefined) {
+      state = hasNonEmptyText || hasAttachment ? "present" : "empty";
+    } else {
+      state = hasAttachment || hasNativePayload ? "present" : "empty";
+    }
+  } else {
+    // completeness === "unknown": never report unconfirmed absence as confirmed empty.
+    state =
+      hasNonEmptyText || hasAttachment || hasNativePayload
+        ? "present"
+        : "partial";
+  }
+
+  return {
+    state,
+    entryId: entry.entryId,
+    sequence: entry.sequence,
+    kind: entry.kind,
+    role: entry.role,
+    completeness: entry.completeness,
+    observedAt: entry.observedAt,
+    byteLength: entry.byteLength,
+    ...(entry.omittedBytes !== undefined
+      ? { omittedBytes: entry.omittedBytes }
+      : {}),
+    ...(entry.contentText !== undefined
+      ? { contentText: entry.contentText }
+      : {}),
+    ...(entry.nativePayload !== undefined
+      ? { nativePayload: entry.nativePayload }
+      : {}),
+    ...(entry.summary !== undefined ? { summary: entry.summary } : {}),
+    ...(entry.attachment !== undefined ? { attachment: entry.attachment } : {}),
+  };
+}
+
+/**
+ * Builds a single tool call detail view strictly from verified ownership and
+ * explicit entry links (`inputEntryId`, `outputEntryId`, or matching
+ * `entry.toolCallId` within the same `(sessionId, turnId)`).
+ *
+ * Never infers associations by adjacent sequence, tool name, or content.
+ */
+export function buildToolCallDetail(
+  toolCall: TranscriptToolCall,
+  candidateEntries: readonly TranscriptRecord[],
+): ToolCallDetailResponse {
+  const verifiedById = new Map<string, TranscriptRecord>();
+  for (const entry of candidateEntries) {
+    if (
+      entry.sessionId !== toolCall.sessionId ||
+      entry.turnId !== toolCall.turnId
+    ) {
+      continue;
+    }
+    if (
+      entry.toolCallId !== undefined &&
+      entry.toolCallId !== toolCall.toolCallId
+    ) {
+      continue;
+    }
+    const explicitlyLinked =
+      (toolCall.inputEntryId !== undefined &&
+        entry.entryId === toolCall.inputEntryId) ||
+      (toolCall.outputEntryId !== undefined &&
+        entry.entryId === toolCall.outputEntryId) ||
+      entry.toolCallId === toolCall.toolCallId;
+    if (!explicitlyLinked) {
+      continue;
+    }
+    if (!verifiedById.has(entry.entryId)) {
+      verifiedById.set(entry.entryId, entry);
+    }
+  }
+
+  const verifiedEntries = [...verifiedById.values()].toSorted(
+    (left, right) =>
+      left.sequence - right.sequence ||
+      (left.entryId < right.entryId
+        ? -1
+        : left.entryId > right.entryId
+          ? 1
+          : 0),
+  );
+
+  let input: ToolCallSection;
+  if (toolCall.inputEntryId !== undefined) {
+    const entry = verifiedById.get(toolCall.inputEntryId);
+    input =
+      entry !== undefined
+        ? classifyToolCallSectionFromEntry(entry)
+        : { state: "entry_not_found", entryId: toolCall.inputEntryId };
+  } else {
+    const unallocated = verifiedEntries.filter(
+      (entry) =>
+        entry.entryId !== toolCall.outputEntryId &&
+        entry.toolCallId === toolCall.toolCallId,
+    );
+    const explicitInputCandidate = unallocated.find(
+      (entry) => entry.kind === "tool_call" && !isGapTranscriptEntry(entry),
+    );
+    if (explicitInputCandidate !== undefined) {
+      input = classifyToolCallSectionFromEntry(explicitInputCandidate);
+    } else if (toolCall.completeness === "missing_gap") {
+      const gapCandidate = unallocated.find(isGapTranscriptEntry);
+      input =
+        gapCandidate !== undefined
+          ? classifyToolCallSectionFromEntry(gapCandidate)
+          : { state: "unlinked" };
+    } else {
+      input = { state: "unlinked" };
+    }
+  }
+
+  let output: ToolCallSection;
+  if (toolCall.outputEntryId !== undefined) {
+    const entry = verifiedById.get(toolCall.outputEntryId);
+    output =
+      entry !== undefined
+        ? classifyToolCallSectionFromEntry(entry)
+        : { state: "entry_not_found", entryId: toolCall.outputEntryId };
+  } else {
+    const unallocatedGaps = verifiedEntries.filter(
+      (entry) =>
+        entry.entryId !== toolCall.inputEntryId &&
+        entry.toolCallId === toolCall.toolCallId &&
+        isGapTranscriptEntry(entry),
+    );
+    const lastGap = unallocatedGaps.at(-1);
+    output =
+      lastGap !== undefined
+        ? classifyToolCallSectionFromEntry(lastGap)
+        : { state: "unlinked" };
+  }
+
+  const relatedEntries = verifiedEntries.map(projectTranscriptEntryIndex);
+  const transcriptEntryIds = relatedEntries.map((entry) => entry.entryId);
+  const hasKnownGap =
+    toolCall.completeness === "missing_gap" ||
+    input.state === "gap" ||
+    output.state === "gap" ||
+    relatedEntries.some(isGapTranscriptEntry);
+  const hasTruncation =
+    toolCall.completeness === "truncated_by_harness" ||
+    input.state === "truncated" ||
+    output.state === "truncated" ||
+    relatedEntries.some(
+      (entry) =>
+        entry.completeness === "truncated_by_harness" ||
+        entry.omittedBytes !== undefined,
+    );
+
+  return {
+    sessionId: toolCall.sessionId,
+    turnId: toolCall.turnId,
+    toolCall,
+    result: {
+      status: toolCall.status,
+      completeness: toolCall.completeness,
+      startedAt: toolCall.startedAt,
+      ...(toolCall.endedAt !== undefined ? { endedAt: toolCall.endedAt } : {}),
+      ...(toolCall.durationMs !== undefined
+        ? { durationMs: toolCall.durationMs }
+        : {}),
+      hasKnownGap,
+      hasTruncation,
+    },
+    input,
+    output,
+    transcriptEntryIds,
+    relatedEntries,
+  };
+}
+
 export type TranscriptDeltaCandidate = {
   readonly entryId: string;
   readonly sequence: number;

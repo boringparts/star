@@ -9,10 +9,12 @@ import {
   agentSessionLifecycleSchema,
   archiveModeSchema,
   assembleExportRecord,
+  buildToolCallDetail,
   canonicalJsonEqual,
   canonicalSha256,
   daemonDiagnosticsSchema,
   DEFAULT_PAGE_LIMIT,
+  MAX_PAGE_LIMIT,
   deriveAgentSessionSummary,
   effortSelectionSchema,
   executionTargetSchema,
@@ -63,13 +65,17 @@ import {
   type HubTurnDetailResponse,
   type MilestoneEvent,
   type ObservedTarget,
+  type PaginationQuery,
   type QuotaSnapshot,
   type RawCatalog,
   type TargetDivergence,
   type ToolCall,
+  type ToolCallDetailResponse,
+  type ToolsPageResponse,
   type TranscriptAttachmentRef,
   type TranscriptEntryIndex,
   type TranscriptRecord,
+  type TranscriptToolCall,
   type Turn,
   type TurnStatus,
   type UsageLedgerEntry,
@@ -88,6 +94,17 @@ export type HubIngestResult =
   | {
       readonly ok: false;
       readonly message: string;
+    };
+
+export type HubToolCallLookupOutcome =
+  | { readonly kind: "ok"; readonly detail: ToolCallDetailResponse }
+  | { readonly kind: "session_not_found" }
+  | { readonly kind: "turn_not_found" }
+  | { readonly kind: "tool_call_not_found" }
+  | {
+      readonly kind: "turn_mismatch";
+      readonly sessionId: string;
+      readonly actualTurnId: string;
     };
 
 type SqlRow = Record<string, unknown>;
@@ -124,6 +141,14 @@ const sessionsCursorSchema = z.strictObject({
   createdAtMs: z.number().finite(),
   createdAt: z.string().min(1),
   sessionId: z.string().min(1),
+});
+
+const toolsCursorSchema = z.strictObject({
+  kind: z.literal("tools"),
+  scope: z.enum(["session", "turn"]),
+  scopeId: z.string().min(1),
+  startedAtMs: z.number().int(),
+  toolCallId: z.string().min(1),
 });
 
 export class InvalidCursorError extends Error {
@@ -212,6 +237,11 @@ class BatchConflictAbortError extends Error {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function toEpochMs(iso: string): number {
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? Math.trunc(parsed) : 0;
 }
 
 function sha256Bytes(bytes: Uint8Array): string {
@@ -709,6 +739,7 @@ export class HubStorage {
         tool_name TEXT NOT NULL,
         status TEXT NOT NULL,
         started_at TEXT NOT NULL,
+        started_at_ms INTEGER,
         ended_at TEXT,
         duration_ms INTEGER,
         input_entry_id TEXT,
@@ -809,6 +840,42 @@ export class HubStorage {
       "has_content_text",
       "INTEGER NOT NULL DEFAULT 0",
     );
+    this.#ensureColumn("hub_tool_calls", "started_at_ms", "INTEGER");
+
+    const legacyToolRows = this.#db
+      .prepare(
+        "SELECT session_id, tool_call_id, started_at FROM hub_tool_calls WHERE started_at_ms IS NULL",
+      )
+      .all()
+      .map(asPlainRow);
+    if (legacyToolRows.length > 0) {
+      this.#inImmediateTransaction(() => {
+        const updateStmt = this.#db.prepare(
+          "UPDATE hub_tool_calls SET started_at_ms = ? WHERE session_id = ? AND tool_call_id = ?",
+        );
+        for (const row of legacyToolRows) {
+          updateStmt.run(
+            toEpochMs(reqStr(row, "started_at")),
+            reqStr(row, "session_id"),
+            reqStr(row, "tool_call_id"),
+          );
+        }
+      });
+    }
+
+    this.#db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_hub_tool_calls_session_order
+        ON hub_tool_calls (session_id, started_at_ms ASC, tool_call_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_tool_calls_turn_order
+        ON hub_tool_calls (turn_id, started_at_ms ASC, tool_call_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_tool_calls_session_parent_order
+        ON hub_tool_calls (session_id, parent_tool_call_id, started_at_ms ASC, tool_call_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_transcript_session_turn_tool_seq
+        ON hub_transcript_entries (session_id, turn_id, tool_call_id, sequence ASC);
+    `);
   }
 
   #ensureColumn(table: string, column: string, columnDef: string): void {
@@ -2274,9 +2341,9 @@ export class HubStorage {
         .prepare(
           `INSERT INTO hub_tool_calls (
             session_id, tool_call_id, fact_hash, turn_id, parent_tool_call_id,
-            tool_name, status, started_at, ended_at, duration_ms,
+            tool_name, status, started_at, started_at_ms, ended_at, duration_ms,
             input_entry_id, output_entry_id, completeness
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           toolCall.sessionId,
@@ -2287,6 +2354,7 @@ export class HubStorage {
           toolCall.toolName,
           toolCall.status,
           toolCall.startedAt,
+          toEpochMs(toolCall.startedAt),
           toolCall.endedAt ?? null,
           toolCall.durationMs ?? null,
           toolCall.inputEntryId ?? null,
@@ -3177,6 +3245,291 @@ export class HubStorage {
       milestones,
       usageLedger,
     };
+  }
+
+  /** Lists tool calls for a session in `(started_at_ms ASC, tool_call_id ASC)` order using native SQL keyset pagination. */
+  listSessionToolCalls(
+    sessionId: string,
+    query: PaginationQuery,
+  ): ToolsPageResponse | undefined {
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    return this.#queryToolCallsPage({
+      scope: "session",
+      scopeId: sessionId,
+      sessionId,
+      turnId: undefined,
+      query,
+    });
+  }
+
+  /** Lists tool calls for a single turn in `(started_at_ms ASC, tool_call_id ASC)` order using native SQL keyset pagination. */
+  listTurnToolCalls(
+    turnId: string,
+    query: PaginationQuery,
+  ): ToolsPageResponse | undefined {
+    const rawTurn = this.#db
+      .prepare("SELECT session_id FROM hub_turns WHERE turn_id = ?")
+      .get(turnId);
+    if (rawTurn === undefined) {
+      return undefined;
+    }
+    const sessionId = reqStr(asPlainRow(rawTurn), "session_id");
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    return this.#queryToolCallsPage({
+      scope: "turn",
+      scopeId: turnId,
+      sessionId,
+      turnId,
+      query,
+    });
+  }
+
+  /** Resolves one tool call detail within a session by `(sessionId, toolCallId)`. */
+  getSessionToolCallDetail(
+    sessionId: string,
+    toolCallId: string,
+  ): HubToolCallLookupOutcome {
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return { kind: "session_not_found" };
+    }
+    const rawTool = this.#db
+      .prepare(
+        "SELECT * FROM hub_tool_calls WHERE session_id = ? AND tool_call_id = ?",
+      )
+      .get(sessionId, toolCallId);
+    if (rawTool === undefined) {
+      return { kind: "tool_call_not_found" };
+    }
+    return {
+      kind: "ok",
+      detail: this.#hydrateToolCallDetail(asPlainRow(rawTool)),
+    };
+  }
+
+  /**
+   * Resolves one tool call detail within a turn, returning `turn_mismatch` when
+   * the tool call exists in the same session under a different turn.
+   */
+  getTurnToolCallDetail(
+    turnId: string,
+    toolCallId: string,
+  ): HubToolCallLookupOutcome {
+    const rawTurn = this.#db
+      .prepare("SELECT session_id FROM hub_turns WHERE turn_id = ?")
+      .get(turnId);
+    if (rawTurn === undefined) {
+      return { kind: "turn_not_found" };
+    }
+    const sessionId = reqStr(asPlainRow(rawTurn), "session_id");
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return { kind: "turn_not_found" };
+    }
+    const rawTool = this.#db
+      .prepare(
+        "SELECT * FROM hub_tool_calls WHERE session_id = ? AND tool_call_id = ?",
+      )
+      .get(sessionId, toolCallId);
+    if (rawTool === undefined) {
+      return { kind: "tool_call_not_found" };
+    }
+    const toolRow = asPlainRow(rawTool);
+    const actualTurnId = reqStr(toolRow, "turn_id");
+    if (actualTurnId !== turnId) {
+      return {
+        kind: "turn_mismatch",
+        sessionId,
+        actualTurnId,
+      };
+    }
+    return {
+      kind: "ok",
+      detail: this.#hydrateToolCallDetail(toolRow),
+    };
+  }
+
+  #queryToolCallsPage(options: {
+    readonly scope: "session" | "turn";
+    readonly scopeId: string;
+    readonly sessionId: string;
+    readonly turnId: string | undefined;
+    readonly query: PaginationQuery;
+  }): ToolsPageResponse {
+    const effectiveLimit = Math.min(
+      options.query.limit ?? DEFAULT_PAGE_LIMIT,
+      MAX_PAGE_LIMIT,
+    );
+    const cursorKey =
+      options.query.cursor !== undefined
+        ? decodeCursor(options.query.cursor, toolsCursorSchema)
+        : undefined;
+    if (
+      cursorKey !== undefined &&
+      (cursorKey.scope !== options.scope ||
+        cursorKey.scopeId !== options.scopeId)
+    ) {
+      throw new InvalidCursorError();
+    }
+
+    const clauses: string[] = ["session_id = ?"];
+    const params: SQLInputValue[] = [options.sessionId];
+    if (options.turnId !== undefined) {
+      clauses.push("turn_id = ?");
+      params.push(options.turnId);
+    }
+    if (cursorKey !== undefined) {
+      clauses.push(
+        "(started_at_ms > ? OR (started_at_ms = ? AND tool_call_id > ?))",
+      );
+      params.push(
+        cursorKey.startedAtMs,
+        cursorKey.startedAtMs,
+        cursorKey.toolCallId,
+      );
+    }
+    params.push(effectiveLimit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM hub_tool_calls
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY started_at_ms ASC, tool_call_id ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+    const projected = pageRows.map((row) => this.#projectToolCall(row));
+    const childrenByParent = this.#loadChildToolCallIdsByParent(
+      options.sessionId,
+      projected.map((tc) => tc.toolCallId),
+    );
+    const items: TranscriptToolCall[] = projected.map((tc) => ({
+      ...tc,
+      childToolCallIds: childrenByParent.get(tc.toolCallId) ?? [],
+    }));
+
+    let nextCursor: string | undefined;
+    if (hasMore && pageRows.length > 0) {
+      const lastRow = pageRows.at(-1)!;
+      const lastToolCall = projected.at(-1)!;
+      const lastStartedAtMs =
+        optNum(lastRow, "started_at_ms") ?? toEpochMs(lastToolCall.startedAt);
+      nextCursor = encodeCursor({
+        kind: "tools",
+        scope: options.scope,
+        scopeId: options.scopeId,
+        startedAtMs: lastStartedAtMs,
+        toolCallId: lastToolCall.toolCallId,
+      });
+    }
+
+    return {
+      sessionId: options.sessionId,
+      ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
+  }
+
+  #loadChildToolCallIdsByParent(
+    sessionId: string,
+    parentToolCallIds: readonly string[],
+  ): Map<string, string[]> {
+    const result = new Map<string, string[]>();
+    if (parentToolCallIds.length === 0) {
+      return result;
+    }
+    const chunkSize = 500;
+    for (
+      let offset = 0;
+      offset < parentToolCallIds.length;
+      offset += chunkSize
+    ) {
+      const chunk = parentToolCallIds.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const childRows = this.#db
+        .prepare(
+          `SELECT parent_tool_call_id, tool_call_id FROM hub_tool_calls
+           WHERE session_id = ? AND parent_tool_call_id IN (${placeholders})
+           ORDER BY started_at_ms ASC, tool_call_id ASC`,
+        )
+        .all(sessionId, ...chunk)
+        .map(asPlainRow);
+      for (const row of childRows) {
+        const parentId = reqStr(row, "parent_tool_call_id");
+        const childId = reqStr(row, "tool_call_id");
+        const list = result.get(parentId);
+        if (list !== undefined) {
+          list.push(childId);
+        } else {
+          result.set(parentId, [childId]);
+        }
+      }
+    }
+    return result;
+  }
+
+  #hydrateToolCallDetail(toolRow: SqlRow): ToolCallDetailResponse {
+    const baseToolCall = this.#projectToolCall(toolRow);
+    const childToolCallIds =
+      this.#loadChildToolCallIdsByParent(baseToolCall.sessionId, [
+        baseToolCall.toolCallId,
+      ]).get(baseToolCall.toolCallId) ?? [];
+    const transcriptToolCall: TranscriptToolCall = {
+      ...baseToolCall,
+      childToolCallIds,
+    };
+
+    const candidateRowsById = new Map<string, SqlRow>();
+    const byToolCallRows = this.#db
+      .prepare(
+        `SELECT * FROM hub_transcript_entries
+         WHERE session_id = ? AND turn_id = ? AND tool_call_id = ?
+         ORDER BY sequence ASC`,
+      )
+      .all(baseToolCall.sessionId, baseToolCall.turnId, baseToolCall.toolCallId)
+      .map(asPlainRow);
+    for (const row of byToolCallRows) {
+      candidateRowsById.set(reqStr(row, "entry_id"), row);
+    }
+    for (const linkedEntryId of [
+      baseToolCall.inputEntryId,
+      baseToolCall.outputEntryId,
+    ]) {
+      if (linkedEntryId === undefined || candidateRowsById.has(linkedEntryId)) {
+        continue;
+      }
+      const rawEntry = this.#db
+        .prepare("SELECT * FROM hub_transcript_entries WHERE entry_id = ?")
+        .get(linkedEntryId);
+      if (rawEntry !== undefined) {
+        const entryRow = asPlainRow(rawEntry);
+        candidateRowsById.set(reqStr(entryRow, "entry_id"), entryRow);
+      }
+    }
+
+    const candidates = [...candidateRowsById.values()].map((row) =>
+      this.#hydrateTranscriptRecord(row),
+    );
+    return buildToolCallDetail(transcriptToolCall, candidates);
   }
 
   getTranscriptRecord(entryId: string): TranscriptRecord | undefined {
