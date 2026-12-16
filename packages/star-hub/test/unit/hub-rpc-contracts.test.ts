@@ -6,7 +6,6 @@ import type { HubApi } from "@star/api/rpc";
 import type { TranscriptEntryIndex, TranscriptRecord } from "@star/protocol";
 import { hc } from "hono/client";
 
-import { normalizeCliArgv } from "../../src/cli/normalize-argv.ts";
 import {
   presentEntryDetailText,
   presentNodeDetailText,
@@ -329,11 +328,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
     assert.equal(renderedText.includes("Harness opencode"), false);
   });
 
-  void it("normalizes --json before `--` and sanitizes multiline/NUL text safely", () => {
-    assert.deepStrictEqual(
-      normalizeCliArgv(["nodes", "--json", "--", "--json"]),
-      ["nodes", "--output=json", "--", "--json"],
-    );
+  void it("sanitizes multiline/NUL text safely", () => {
     assert.equal(toSingleSafeLine("hello\nworld\0", "fallback"), "hello world");
     assert.equal(toSingleSafeLine("   \n ", "fallback"), "fallback");
     assert.deepStrictEqual(toSafeTextLines("a\r\nb\0", "fallback"), ["a", "b"]);

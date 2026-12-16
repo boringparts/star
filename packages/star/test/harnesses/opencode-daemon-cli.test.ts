@@ -159,9 +159,9 @@ void describe("Real star CLI + daemon driving real opencode v2.4.5", () => {
               },
             }));
 
-            // 1. `star models --refresh --json` displays both providers cleanly without leaking keys.
+            // 1. `star models --refresh` displays both providers cleanly without leaking keys.
             const modelsCli = await runSourceCliCommand({
-              args: ["models", "--refresh", "--json"],
+              args: ["models", "--refresh"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -216,7 +216,6 @@ void describe("Real star CLI + daemon driving real opencode v2.4.5", () => {
                 "inherit",
                 "--prompt",
                 "bad-effort",
-                "--json",
               ],
               cwd: envCtx.repoDir,
               env: envCtx.env,
@@ -237,7 +236,6 @@ void describe("Real star CLI + daemon driving real opencode v2.4.5", () => {
                 "inherit",
                 "--prompt",
                 "cli-one",
-                "--json",
               ],
               cwd: envCtx.repoDir,
               env: envCtx.env,
@@ -267,7 +265,6 @@ void describe("Real star CLI + daemon driving real opencode v2.4.5", () => {
                 "inherit",
                 "--prompt",
                 "cli-two",
-                "--json",
               ],
               cwd: envCtx.repoDir,
               env: envCtx.env,
@@ -303,7 +300,7 @@ void describe("Real star CLI + daemon driving real opencode v2.4.5", () => {
               [inv2Data.sessionId, "star-two"],
             ] as const) {
               const statusCli = await runSourceCliCommand({
-                args: ["status", sid, "--json"],
+                args: ["status", sid],
                 cwd: envCtx.repoDir,
                 env: envCtx.env,
               });
@@ -331,14 +328,14 @@ void describe("Real star CLI + daemon driving real opencode v2.4.5", () => {
               );
 
               const logsCli = await runSourceCliCommand({
-                args: ["logs", sid, "--json"],
+                args: ["logs", sid],
                 cwd: envCtx.repoDir,
                 env: envCtx.env,
               });
               assert.equal(logsCli.exitCode, 0, logsCli.stderr);
 
               const closeCli = await runSourceCliCommand({
-                args: ["close", sid, "--json"],
+                args: ["close", sid],
                 cwd: envCtx.repoDir,
                 env: envCtx.env,
               });
@@ -346,7 +343,7 @@ void describe("Real star CLI + daemon driving real opencode v2.4.5", () => {
             }
 
             const doctorCli = await runSourceCliCommand({
-              args: ["doctor", "--json"],
+              args: ["doctor"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });

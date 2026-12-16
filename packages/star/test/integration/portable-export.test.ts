@@ -732,9 +732,9 @@ void describe("Unified portable offline export across local daemon and Hub", () 
             storage.close();
           }
 
-          // Boot daemon via `star status --json` and wait until Hub receives synced sessions.
+          // Boot daemon via `star list` and wait until Hub receives synced sessions.
           const bootRes = await runSourceCliCommand({
-            args: ["list", "--json"],
+            args: ["list"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
@@ -776,7 +776,6 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               syncedSessionId,
               "--out",
               localCliDir,
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -881,7 +880,6 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               openSessionId,
               "--out",
               path.join(exportWorkRoot, "open-session"),
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -907,7 +905,6 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               "ses_does_not_exist",
               "--out",
               missingDestDir,
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -937,7 +934,6 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               "--out",
               cleanStrictDir,
               "--strict",
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -973,7 +969,6 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               "--out",
               path.join(exportWorkRoot, "partial-strict-cli-fail"),
               "--strict",
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -1013,7 +1008,6 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               "--out",
               path.join(exportWorkRoot, "trunc-strict-cli-fail"),
               "--strict",
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -1068,7 +1062,6 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               "--out",
               protectedDir,
               "--strict",
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -1100,7 +1093,6 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               syncedSessionId,
               "--out",
               protectedDir,
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -1125,7 +1117,6 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               cleanStrictSessionId,
               "--out",
               symDest,
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -1837,7 +1828,7 @@ void describe("Unified portable offline export across local daemon and Hub", () 
           }
 
           const bootRes = await runSourceCliCommand({
-            args: ["list", "--json"],
+            args: ["list"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
@@ -1860,14 +1851,7 @@ void describe("Unified portable offline export across local daemon and Hub", () 
           const localDir = path.join(bundleRoot, "local-cli");
           const hubDir = path.join(bundleRoot, "hub-out");
           const cliRes = await runSourceCliCommand({
-            args: [
-              "export",
-              "--session",
-              sessionId,
-              "--out",
-              localDir,
-              "--json",
-            ],
+            args: ["export", "--session", sessionId, "--out", localDir],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });

@@ -636,7 +636,7 @@ export function parseMilestoneLogLines(stdout: string): readonly string[] {
 }
 
 /**
- * Parses `star logs --json` NDJSON milestone records (`data` or raw objects).
+ * Parses `star logs` NDJSON milestone records (`data` or raw objects).
  */
 export function parseMilestoneLogEvents(
   stdout: string,
@@ -839,9 +839,7 @@ export async function readDoctorSnapshot(options: {
   readonly redactSecrets?: readonly string[];
 }): Promise<StarDoctorData> {
   const args =
-    options.refresh === true
-      ? ["doctor", "--json"]
-      : ["doctor", "--no-refresh", "--json"];
+    options.refresh === true ? ["doctor"] : ["doctor", "--no-refresh"];
   const result = await runCliSubprocess(options.starBinPath, args, {
     cwd: options.cwd,
     env: options.env,
@@ -863,8 +861,8 @@ export async function readDoctorSnapshot(options: {
 
 /**
  * Verifies managed workers and `--keep-worktree` preservation via explicit
- * `star doctor --no-refresh --json` -> `star gc --idle-ms 0 --json` ->
- * `star doctor --no-refresh --json` before sending SIGTERM to the daemon PID.
+ * `star doctor --no-refresh` -> `star gc --idle-ms 0` ->
+ * `star doctor --no-refresh` before sending SIGTERM to the daemon PID.
  */
 export async function stopStarDaemonCleanly(options: {
   readonly starBinPath: string;
@@ -903,7 +901,7 @@ export async function stopStarDaemonCleanly(options: {
 
   const gcRes = await runCliSubprocess(
     options.starBinPath,
-    ["gc", "--idle-ms", "0", "--json"],
+    ["gc", "--idle-ms", "0"],
     {
       cwd: options.cwd,
       env: options.env,
@@ -914,12 +912,12 @@ export async function stopStarDaemonCleanly(options: {
   assert.equal(
     gcRes.timedOut,
     false,
-    `star gc --idle-ms 0 --json timed out: ${gcRes.stderr || gcRes.stdout}`,
+    `star gc --idle-ms 0 timed out: ${gcRes.stderr || gcRes.stdout}`,
   );
   assert.equal(
     gcRes.exitCode,
     0,
-    `star gc --idle-ms 0 --json failed (exit=${String(gcRes.exitCode)}): ${gcRes.stderr || gcRes.stdout}`,
+    `star gc --idle-ms 0 failed (exit=${String(gcRes.exitCode)}): ${gcRes.stderr || gcRes.stdout}`,
   );
   const gcData = parseGcOutput(gcRes.stdout, "star gc --idle-ms 0");
 
@@ -988,7 +986,7 @@ export async function stopStarDaemonCleanly(options: {
   if (isPidAlive(pid)) {
     const stopRes = await runCliSubprocess(
       options.starBinPath,
-      ["daemon", "stop", "--json"],
+      ["daemon", "stop"],
       {
         cwd: options.cwd,
         env: options.env,
@@ -999,12 +997,12 @@ export async function stopStarDaemonCleanly(options: {
     assert.equal(
       stopRes.timedOut,
       false,
-      `star daemon stop --json timed out: ${stopRes.stderr || stopRes.stdout}`,
+      `star daemon stop timed out: ${stopRes.stderr || stopRes.stdout}`,
     );
     assert.equal(
       stopRes.exitCode,
       0,
-      `star daemon stop --json failed (exit=${String(stopRes.exitCode)}): ${stopRes.stderr || stopRes.stdout}`,
+      `star daemon stop failed (exit=${String(stopRes.exitCode)}): ${stopRes.stderr || stopRes.stdout}`,
     );
     const stopData = parseCliDataEnvelope(
       stopRes.stdout,
@@ -1089,7 +1087,7 @@ export async function assertGitRepoUnmodified(
 }
 
 /**
- * Waits until `star status <sessionId> --json` reports `archiveSync.state === "confirmed"`
+ * Waits until `star status <sessionId>` reports `archiveSync.state === "confirmed"`
  * and `pendingCount === 0` for every requested session ID.
  */
 export async function waitForSessionsArchiveConfirmed(options: {
@@ -1111,7 +1109,7 @@ export async function waitForSessionsArchiveConfirmed(options: {
     for (const sessionId of options.sessionIds) {
       const result = await runCliSubprocess(
         options.starBinPath,
-        ["status", sessionId, "--json"],
+        ["status", sessionId],
         {
           cwd: options.cwd,
           env: options.env,

@@ -118,9 +118,35 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         });
         assert.equal(summarySchemaRes.exitCode, 0);
         const summaryDoc = JSON.parse(summarySchemaRes.stdout) as {
-          readonly examples: readonly { readonly shell: string }[];
+          readonly schemaVersion: string;
+          readonly outputs: {
+            readonly default: string;
+            readonly modes: Record<string, unknown>;
+          };
+          readonly examples: readonly {
+            readonly argv: readonly string[];
+            readonly outputMode?: string;
+          }[];
         };
+        assert.equal(summaryDoc.schemaVersion, "7");
+        assert.equal(summaryDoc.outputs.default, "structured");
+        assert.deepStrictEqual(
+          Object.keys(summaryDoc.outputs.modes).toSorted(),
+          ["structured", "text"],
+        );
         assert.ok(summaryDoc.examples.length >= 1);
+        for (const ex of summaryDoc.examples) {
+          assert.equal("shell" in ex, false);
+          assert.equal(ex.argv[0], "wait");
+          assert.notEqual(ex.argv[0], "star");
+        }
+        assert.ok(
+          summaryDoc.examples.some(
+            (ex) =>
+              ex.argv.includes("ses_example") &&
+              ex.argv.includes("trn_example"),
+          ),
+        );
 
         envCtx.writeFakeConfig({
           harnessVersion: "0.8.8",
@@ -474,7 +500,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
     { timeout: 90_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
-        // 1. Root `--help` covers STAR_MANAGED, passive vs auto-start commands, env overrides, and --json.
+        // 1. Root `--help` covers STAR_MANAGED, passive vs auto-start commands, env overrides, and unified output modes (no --json).
         const rootHelp = await runSourceCliCommand({
           args: ["--help"],
           cwd: envCtx.repoDir,
@@ -485,7 +511,185 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         assert.match(rootHelp.stdout, /daemon status/u);
         assert.match(rootHelp.stdout, /doctor --no-refresh/u);
         assert.match(rootHelp.stdout, /STAR_STATE_DIR/u);
-        assert.match(rootHelp.stdout, /--json/u);
+        assert.match(rootHelp.stdout, /--output structured/u);
+        assert.match(rootHelp.stdout, /--output text/u);
+        assert.doesNotMatch(rootHelp.stdout, /--json/u);
+        assert.doesNotMatch(rootHelp.stdout, /--output=json/u);
+
+        // 1b. Traverse root & nested group `--schema` recursively: every discovery doc is v7, wire:structured describes v3, examples carry argv without `shell` or binary name.
+        const visitedCommands: string[] = [];
+        const visitDirectory = async (
+          dirArgs: readonly string[],
+        ): Promise<void> => {
+          const dirRes = await runSourceCliCommand({
+            args: dirArgs,
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(dirRes.exitCode, 0, dirRes.stderr);
+          const dirDoc = JSON.parse(dirRes.stdout) as {
+            readonly kind: string;
+            readonly schemaVersion: string;
+            readonly children: readonly {
+              readonly command: string;
+              readonly kind: "group" | "command";
+              readonly nextArgv: readonly string[];
+            }[];
+          };
+          assert.equal(dirDoc.kind, "directory");
+          assert.equal(dirDoc.schemaVersion, "7");
+          assert.ok(dirDoc.children.length >= 1);
+
+          for (const child of dirDoc.children) {
+            if (child.kind === "group") {
+              await visitDirectory(child.nextArgv);
+              continue;
+            }
+            visitedCommands.push(child.command);
+            const sumRes = await runSourceCliCommand({
+              args: child.nextArgv,
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(sumRes.exitCode, 0, sumRes.stderr);
+            const sumDoc = JSON.parse(sumRes.stdout) as {
+              readonly kind: string;
+              readonly schemaVersion: string;
+              readonly outputs: {
+                readonly default: string;
+                readonly modes: Record<
+                  string,
+                  { readonly format: string; readonly delivery: string }
+                >;
+              };
+              readonly examples: readonly {
+                readonly argv: readonly string[];
+                readonly outputMode?: string;
+              }[];
+              readonly next: readonly {
+                readonly target: string;
+                readonly argv: readonly string[];
+              }[];
+            };
+            assert.equal(sumDoc.kind, "summary");
+            assert.equal(sumDoc.schemaVersion, "7");
+            assert.equal(sumDoc.outputs.default, "structured");
+            assert.deepStrictEqual(
+              Object.keys(sumDoc.outputs.modes).toSorted(),
+              ["structured", "text"],
+            );
+            assert.equal(
+              sumDoc.next.some((n) => n.target.endsWith(":json")),
+              false,
+            );
+            for (const ex of sumDoc.examples) {
+              assert.equal("shell" in ex, false);
+              assert.notEqual(ex.argv[0], "star");
+              assert.ok(ex.argv.length >= 1);
+            }
+            if (child.command === "invoke") {
+              assert.ok(
+                sumDoc.examples.some((ex) =>
+                  ex.argv.includes("--prompt=Fix failing unit tests"),
+                ),
+                "Expected invoke example argv to preserve spaced prompt argument intact",
+              );
+            }
+
+            for (const nextItem of sumDoc.next) {
+              const partRes = await runSourceCliCommand({
+                args: nextItem.argv,
+                cwd: envCtx.repoDir,
+                env: envCtx.env,
+              });
+              assert.equal(partRes.exitCode, 0, partRes.stderr);
+              const partDoc = JSON.parse(partRes.stdout) as {
+                readonly schemaVersion?: string;
+                readonly kind?: string;
+                readonly wire?: {
+                  readonly data?: Record<
+                    string,
+                    {
+                      readonly properties?: {
+                        readonly schemaVersion?: { readonly const?: unknown };
+                      };
+                    }
+                  >;
+                  readonly failure?: Record<
+                    string,
+                    {
+                      readonly properties?: {
+                        readonly schemaVersion?: { readonly const?: unknown };
+                      };
+                    }
+                  >;
+                  readonly stream?: {
+                    readonly header?: {
+                      readonly properties?: {
+                        readonly schemaVersion?: { readonly const?: unknown };
+                      };
+                    };
+                    readonly records?: Record<
+                      string,
+                      {
+                        readonly properties?: {
+                          readonly kind?: { readonly const?: unknown };
+                        };
+                      }
+                    >;
+                    readonly terminal?: {
+                      readonly properties?: {
+                        readonly kind?: { readonly const?: unknown };
+                      };
+                    };
+                  };
+                };
+              };
+              assert.equal(partDoc.schemaVersion, "7");
+              if (nextItem.target === "wire:structured") {
+                assert.equal(partDoc.kind, "wire");
+                for (const d of Object.values(partDoc.wire?.data ?? {})) {
+                  assert.equal(d.properties?.schemaVersion?.const, "3");
+                }
+                for (const f of Object.values(partDoc.wire?.failure ?? {})) {
+                  assert.equal(f.properties?.schemaVersion?.const, "3");
+                }
+                if (partDoc.wire?.stream !== undefined) {
+                  assert.equal(
+                    partDoc.wire.stream.header?.properties?.schemaVersion
+                      ?.const,
+                    "3",
+                  );
+                  assert.equal(
+                    partDoc.wire.stream.terminal?.properties?.kind?.const,
+                    "streamSuccess",
+                  );
+                  for (const rec of Object.values(
+                    partDoc.wire.stream.records ?? {},
+                  )) {
+                    assert.equal(rec.properties?.kind?.const, "record");
+                  }
+                }
+              }
+            }
+          }
+        };
+        await visitDirectory(["--schema"]);
+        assert.ok(visitedCommands.includes("invoke"));
+        assert.ok(visitedCommands.includes("logs"));
+        assert.ok(visitedCommands.includes("daemonStatus"));
+
+        // Rejected legacy :json schema target.
+        const legacySchemaTarget = await runSourceCliCommand({
+          args: ["models", "--schema=success:json"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(legacySchemaTarget.exitCode, 2);
+        assert.equal(
+          JSON.parse(legacySchemaTarget.stderr).kind,
+          "usageFailure",
+        );
 
         // 2. `create`, `invoke`, `send` help/schema contracts.
         for (const cmd of ["create", "invoke"] as const) {
@@ -500,6 +704,9 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           assert.match(help.stdout, /--local-only.*default: false/iu);
           assert.match(help.stdout, /--request-id/u);
           assert.match(help.stdout, /Examples/u);
+          if (cmd === "invoke") {
+            assert.match(help.stdout, /Fix failing unit tests/u);
+          }
 
           const schemaInput = await runSourceCliCommand({
             args: [cmd, "--schema=input"],

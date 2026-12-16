@@ -11,7 +11,6 @@ import {
 } from "@boringparts/cli-contract";
 import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
 import {
-  detectCliOutputModeFromArgv,
   formatManagedSubagentCliFailure,
   isManagedSubagentEnv,
   isTerminalTurnStatus,
@@ -60,7 +59,6 @@ import {
   type SetupCommandResult,
   type StarCliDependencies,
 } from "./cli/handlers.ts";
-import { normalizeCliArgv } from "./cli/normalize-argv.ts";
 import {
   presentDoctorText,
   presentLocalAttachmentFailureText,
@@ -1152,7 +1150,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Environment & output:",
           "  Node path/identity overrides: `STAR_STATE_DIR`, `STAR_WORKTREES_DIR`, `STAR_SOCKET_PATH`, `STAR_NODE_NAME`.",
           "  Archive precedence & env: persisted Hub URL configured via `star setup` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
-          "  Pass `--json` before `--` (alias for `--output=json`, cannot be combined with `--output`) or `--output text` for human-readable output; `--schema` inspects full structured contracts.",
+          "  Output defaults to structured JSON (`--output structured`); pass `--output text` for human-readable output, or `--schema` to inspect full structured contracts.",
         ]),
       },
 
@@ -1211,9 +1209,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -1394,9 +1389,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -1536,9 +1528,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -1732,9 +1721,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -1875,9 +1861,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -2099,9 +2082,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -2211,9 +2191,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -2449,9 +2426,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -2624,9 +2598,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Streaming JSONL output",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSONL stream",
-              }),
               text: execution.text({
                 description: "Human-readable milestone lines",
                 records: {
@@ -2769,9 +2740,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -2893,9 +2861,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -3046,9 +3011,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -3148,9 +3110,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -3297,9 +3256,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -3439,9 +3395,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -3598,9 +3551,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -3728,9 +3678,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -3841,9 +3788,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -3911,9 +3855,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -4022,9 +3963,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -4120,9 +4058,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -4232,9 +4167,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -4343,9 +4275,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             modes: {
               structured: execution.structured({
                 description: "Machine-readable structured result",
-              }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
               }),
               text: execution.text({
                 description: "Human-readable English text",
@@ -4554,9 +4483,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               structured: execution.structured({
                 description: "Machine-readable structured result",
               }),
-              json: execution.structured({
-                description: "Alias of structured JSON output",
-              }),
               text: execution.text({
                 description: "Human-readable English text",
                 success: {
@@ -4594,7 +4520,6 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
         await runtime.write(
           formatManagedSubagentCliFailure({
             command: "star",
-            argv: runtime.argv,
           }),
         );
       } catch (error) {
@@ -4609,8 +4534,7 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
       return 1;
     }
     const contract = createStarCliContract(runtime.identity);
-    const normalizedArgs = normalizeCliArgv(runtime.argv.slice(2));
-    const invocation = parseCliInvocation(contract, normalizedArgs);
+    const invocation = parseCliInvocation(contract, runtime.argv.slice(2));
     if (invocation.kind === "parsed") {
       parsedInvocation = {
         command: invocation.command,
@@ -4650,9 +4574,7 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
       return 0;
     }
     if (isStarClientError(error)) {
-      const outputMode =
-        parsedInvocation?.outputMode ??
-        detectCliOutputModeFromArgv(runtime.argv.slice(2));
+      const outputMode = parsedInvocation?.outputMode ?? "structured";
       const command = parsedInvocation?.command ?? "star";
       const payload = buildDaemonFailurePayload(error);
       const chunk =

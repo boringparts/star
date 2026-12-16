@@ -285,7 +285,7 @@ const journey: CliJourney = {
     // 5. Inspect diagnostics before close: workerPool.hits >= 1 and managed worker PID is alive.
     const docBefore = await exec({
       name: "doctor-before-close",
-      args: ["doctor", "--json"],
+      args: ["doctor"],
       env,
     });
     assert.equal(docBefore.exitCode, 0, docBefore.stderr);
@@ -355,7 +355,7 @@ const journey: CliJourney = {
 
     const docAfter = await exec({
       name: "doctor-after-close",
-      args: ["doctor", "--json"],
+      args: ["doctor"],
       env,
     });
     assert.equal(docAfter.exitCode, 0, docAfter.stderr);

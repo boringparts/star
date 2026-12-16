@@ -435,7 +435,7 @@ async function waitForTurnWithInterruptGuard(options: {
 }): Promise<Turn> {
   const waitRes: CliExecResult = await runCliSubprocess(
     options.starBinPath,
-    ["wait", "--all", options.turnId, "--json"],
+    ["wait", "--all", options.turnId],
     {
       cwd: options.nodeCtx.repoDir,
       env: options.nodeCtx.starEnv,
@@ -460,7 +460,7 @@ async function waitForTurnWithInterruptGuard(options: {
   // On timeout or unsatisfied wait, issue `star interrupt` and verify termination cleanly.
   const interruptRes = await runCliSubprocess(
     options.starBinPath,
-    ["interrupt", options.sessionId, "--turn", options.turnId, "--json"],
+    ["interrupt", options.sessionId, "--turn", options.turnId],
     {
       cwd: options.nodeCtx.repoDir,
       env: options.nodeCtx.starEnv,
@@ -482,7 +482,7 @@ async function waitForTurnWithInterruptGuard(options: {
   while (Date.now() < confirmDeadline) {
     const statusRes = await runCliSubprocess(
       options.starBinPath,
-      ["status", options.sessionId, "--json"],
+      ["status", options.sessionId],
       {
         cwd: options.nodeCtx.repoDir,
         env: options.nodeCtx.starEnv,
@@ -580,16 +580,12 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
     secrets = collectLiveRedactionSecrets(hub);
 
     // 1. Preflight: verify all four pinned live harnesses on PATH and dynamically select five targets.
-    const doctorRes = await runCliSubprocess(
-      clis.star.binPath,
-      ["doctor", "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        timeoutMs: 90_000,
-        redactSecrets: secrets,
-      },
-    );
+    const doctorRes = await runCliSubprocess(clis.star.binPath, ["doctor"], {
+      cwd: nodeCtx.repoDir,
+      env: nodeCtx.starEnv,
+      timeoutMs: 90_000,
+      redactSecrets: secrets,
+    });
     assert.equal(doctorRes.exitCode, 0, doctorRes.stderr || doctorRes.stdout);
     const doctorData = parseDoctorOutput(doctorRes.stdout);
     assert.equal(doctorData.ok, true, "star doctor reported ok=false");
@@ -619,7 +615,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
     const modelsRes = await runCliSubprocess(
       clis.star.binPath,
-      ["models", "--refresh", "--json"],
+      ["models", "--refresh"],
       {
         cwd: nodeCtx.repoDir,
         env: nodeCtx.starEnv,
@@ -726,7 +722,6 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
           "worktree",
           "--cwd",
           nodeCtx.repoDir,
-          "--json",
         ];
         const createRes = await runCliSubprocess(
           clis.star.binPath,
@@ -771,7 +766,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
         const send1Res = await runCliSubprocess(
           clis.star.binPath,
-          ["send", currentSessionId, "-p", turn1Prompt, "--detach", "--json"],
+          ["send", currentSessionId, "-p", turn1Prompt, "--detach"],
           {
             cwd: nodeCtx.repoDir,
             env: nodeCtx.starEnv,
@@ -817,7 +812,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
         const status1Res = await runCliSubprocess(
           clis.star.binPath,
-          ["status", currentSessionId, "--json"],
+          ["status", currentSessionId],
           {
             cwd: nodeCtx.repoDir,
             env: nodeCtx.starEnv,
@@ -848,7 +843,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
         const logs1Res = await runCliSubprocess(
           clis.star.binPath,
-          ["logs", currentSessionId, "--tail", "60", "--json"],
+          ["logs", currentSessionId, "--tail", "60"],
           {
             cwd: nodeCtx.repoDir,
             env: nodeCtx.starEnv,
@@ -887,7 +882,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
         const send2Res = await runCliSubprocess(
           clis.star.binPath,
-          ["send", currentSessionId, "-p", turn2Prompt, "--detach", "--json"],
+          ["send", currentSessionId, "-p", turn2Prompt, "--detach"],
           {
             cwd: nodeCtx.repoDir,
             env: nodeCtx.starEnv,
@@ -935,7 +930,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
         const status2Res = await runCliSubprocess(
           clis.star.binPath,
-          ["status", currentSessionId, "--json"],
+          ["status", currentSessionId],
           {
             cwd: nodeCtx.repoDir,
             env: nodeCtx.starEnv,
@@ -975,7 +970,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
         const logs2Res = await runCliSubprocess(
           clis.star.binPath,
-          ["logs", currentSessionId, "--tail", "100", "--json"],
+          ["logs", currentSessionId, "--tail", "100"],
           {
             cwd: nodeCtx.repoDir,
             env: nodeCtx.starEnv,
@@ -1007,7 +1002,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
         const closeRes = await runCliSubprocess(
           clis.star.binPath,
-          ["close", currentSessionId, "--keep-worktree", "--json"],
+          ["close", currentSessionId, "--keep-worktree"],
           {
             cwd: nodeCtx.repoDir,
             env: nodeCtx.starEnv,
@@ -1150,7 +1145,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
       ): Promise<T> => {
         const result = await runCliSubprocess(
           clis!.starHub.binPath,
-          [...args, ...hubAuthArgs, "--json"],
+          [...args, ...hubAuthArgs],
           {
             cwd: clis!.starHub.installDir,
             env: nodeCtx!.starHubEnv,
@@ -1286,7 +1281,6 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
           "--node",
           nodeCtx.nodeId,
           ...hubAuthArgs,
-          "--json",
         ],
         {
           cwd: clis.starHub.installDir,

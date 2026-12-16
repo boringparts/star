@@ -236,9 +236,9 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
               "utf8",
             );
 
-            // 1. Discover dynamic models via `star models --json`
+            // 1. Discover dynamic models via `star models`
             const modelsCli = await runSourceCliCommand({
-              args: ["models", "--json"],
+              args: ["models"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -646,7 +646,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
 
             // Verify `star status`, `star list`, and `star logs`
             const statusCli = await runSourceCliCommand({
-              args: ["status", inv1Data.sessionId, "--json"],
+              args: ["status", inv1Data.sessionId],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -680,7 +680,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
             );
 
             const status2Cli = await runSourceCliCommand({
-              args: ["status", inv2Data.sessionId, "--json"],
+              args: ["status", inv2Data.sessionId],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -704,7 +704,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
             );
 
             const listCli = await runSourceCliCommand({
-              args: ["list", "--json"],
+              args: ["list"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -829,16 +829,16 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
             assert.equal(interruptedTool?.completeness, "partial_interrupted");
 
             const closeAborted = await runSourceCliCommand({
-              args: ["close", errData.data.sessionId, "--json"],
+              args: ["close", errData.data.sessionId],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
             assert.equal(closeAborted.exitCode, 0, closeAborted.stderr);
 
-            // 5. Close both sessions and verify `star doctor --json` + zero managed worker processes
+            // 5. Close both sessions and verify `star doctor` + zero managed worker processes
             for (const sid of [inv1Data.sessionId, inv2Data.sessionId]) {
               const closeRes = await runSourceCliCommand({
-                args: ["close", sid, "--json"],
+                args: ["close", sid],
                 cwd: envCtx.repoDir,
                 env: envCtx.env,
               });
@@ -846,7 +846,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
             }
 
             const doctorCli = await runSourceCliCommand({
-              args: ["doctor", "--json"],
+              args: ["doctor"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -909,7 +909,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
             writeSyntheticCodexAuthFile(envCtx.codexHome, "plus");
 
             const modelsCli = await runSourceCliCommand({
-              args: ["models", "--json"],
+              args: ["models"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -1246,7 +1246,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
             assert.ok(statusText.stdout.includes("WorktreePath:"));
 
             const closeRes = await runSourceCliCommand({
-              args: ["close", created.sessionId, "--json"],
+              args: ["close", created.sessionId],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -1273,7 +1273,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
             assert.equal(extracted, "CODEX_SECRET_TOKEN_42");
 
             const docAfter = await runSourceCliCommand({
-              args: ["doctor", "--json"],
+              args: ["doctor"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });

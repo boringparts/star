@@ -95,7 +95,7 @@ function assertContainsNoCostOrQuota(serialized: string): void {
 
 void describe("star CLI commands, managed guard, diagnostics, and tracing", () => {
   void it(
-    "exposes contract discovery, --json normalization, and keeps internal jargon out of --help",
+    "exposes v7 contract discovery, unified structured/text output modes, usage vs domain error routing, and keeps internal jargon out of --help",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
@@ -195,15 +195,67 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           env: envCtx.env,
         });
         assert.equal(schemaDir.exitCode, 0);
-        assert.equal(JSON.parse(schemaDir.stdout).kind, "directory");
+        const schemaDirDoc = JSON.parse(schemaDir.stdout) as {
+          readonly kind: string;
+          readonly schemaVersion: string;
+        };
+        assert.equal(schemaDirDoc.kind, "directory");
+        assert.equal(schemaDirDoc.schemaVersion, "7");
 
-        const conflict = await runSourceCliCommand({
-          args: ["models", "--json", "--output", "text"],
+        for (const badArgs of [
+          ["models", "--output", "structured", "--output", "text"],
+          ["models", "--json"],
+          ["models", "--output=json"],
+          ["models", "--schema=success:json"],
+          ["models", "--output", "text", "--unknown-flag"],
+        ]) {
+          const rejectedUsage = await runSourceCliCommand({
+            args: badArgs,
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(
+            rejectedUsage.exitCode,
+            2,
+            `Expected usageFailure exit 2 for ${JSON.stringify(badArgs)}`,
+          );
+          assert.equal(rejectedUsage.stdout, "");
+          const usageDoc = JSON.parse(rejectedUsage.stderr) as {
+            readonly schemaVersion: string;
+            readonly kind: string;
+          };
+          assert.equal(usageDoc.schemaVersion, "3");
+          assert.equal(usageDoc.kind, "usageFailure");
+        }
+
+        // Valid arguments hitting a business/domain error follow the selected outputMode (structured v3 vs text).
+        const businessErrStructured = await runSourceCliCommand({
+          args: ["status", "ses_missing_contract_err"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
-        assert.equal(conflict.exitCode, 2);
-        assert.equal(JSON.parse(conflict.stderr).kind, "usageFailure");
+        assert.equal(businessErrStructured.exitCode, 1);
+        assert.equal(businessErrStructured.stdout, "");
+        const businessErrDoc = JSON.parse(businessErrStructured.stderr) as {
+          readonly schemaVersion: string;
+          readonly outputMode: string;
+          readonly kind: string;
+          readonly variant: string;
+        };
+        assert.equal(businessErrDoc.schemaVersion, "3");
+        assert.equal(businessErrDoc.outputMode, "structured");
+        assert.equal(businessErrDoc.kind, "failure");
+        assert.equal(businessErrDoc.variant, "notFound");
+
+        const businessErrText = await runSourceCliCommand({
+          args: ["status", "ses_missing_contract_err", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(businessErrText.exitCode, 1);
+        assert.equal(businessErrText.stdout, "");
+        assert.throws(() => JSON.parse(businessErrText.stderr));
+        assert.match(businessErrText.stderr, /ses_missing_contract_err/u);
       });
     },
   );
@@ -260,9 +312,9 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           ],
         });
 
-        // 1. `star models` lists independent providers, hides cost/quota, marks local_only.
+        // 1. `star models` defaults to structured JSON (equivalent to --output structured), hides cost/quota, marks local_only.
         const modelsRes = await runSourceCliCommand({
-          args: ["models", "--json"],
+          args: ["models"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -277,6 +329,8 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
             readonly provider?: string;
           }[];
         }>(modelsRes.stdout);
+        assert.equal(modelsEnv.schemaVersion, "3");
+        assert.equal(modelsEnv.outputMode, "structured");
         assert.equal(modelsEnv.data.archiveMode, "local_only");
         const fakeModels = modelsEnv.data.models.filter(
           (m) => m.harness === "mcode",
@@ -285,6 +339,49 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
         assert.deepStrictEqual(
           fakeModels.map((m) => m.model),
           ["acme/shared-model", "globex/shared-model"],
+        );
+
+        const modelsExplicitStructured = await runSourceCliCommand({
+          args: ["models", "--no-refresh", "--output", "structured"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(modelsExplicitStructured.exitCode, 0);
+        assert.equal(modelsExplicitStructured.stderr, "");
+        const modelsExplicitEnv = parseStructuredData<{
+          readonly archiveMode: string;
+          readonly models: readonly {
+            readonly harness: string;
+            readonly model: string;
+            readonly provider?: string;
+          }[];
+        }>(modelsExplicitStructured.stdout);
+        assert.equal(modelsExplicitEnv.schemaVersion, "3");
+        assert.equal(modelsExplicitEnv.outputMode, "structured");
+        assert.deepStrictEqual(
+          modelsExplicitEnv.data.models,
+          modelsEnv.data.models,
+        );
+        assert.equal(
+          modelsExplicitEnv.data.archiveMode,
+          modelsEnv.data.archiveMode,
+        );
+
+        const defaultList = await runSourceCliCommand({
+          args: ["list"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const explicitList = await runSourceCliCommand({
+          args: ["list", "--output=structured"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(defaultList.exitCode, 0);
+        assert.equal(explicitList.exitCode, 0);
+        assert.deepStrictEqual(
+          JSON.parse(defaultList.stdout),
+          JSON.parse(explicitList.stdout),
         );
 
         const modelsText = await runSourceCliCommand({
@@ -483,9 +580,9 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
         assert.equal(records.length, 2);
         assert.ok(records[0]!.data.sequence < records[1]!.data.sequence);
 
-        // 8. Check `star doctor --json` shows worker pool hits >= 1 before closing.
+        // 8. Check `star doctor` shows worker pool hits >= 1 before closing.
         const docBeforeClose = await runSourceCliCommand({
-          args: ["doctor", "--json"],
+          args: ["doctor"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -726,18 +823,37 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
                 assert.equal(errBody.data.code, "MANAGED_RECURSION_FORBIDDEN");
               }
 
-              // Text mode & lowercase "true" also reject cleanly with zero side effects.
-              const textRes = await runSourceCliCommand({
-                args: ["status", sessionId, "--output", "text"],
-                cwd: envCtx.repoDir,
-                env: {
-                  ...managedFreshEnv,
-                  STAR_MANAGED: "true",
-                },
-              });
-              assert.equal(textRes.exitCode, 1);
-              assert.equal(textRes.stdout, "");
-              assert.match(textRes.stderr, /STAR_MANAGED/u);
+              // Text mode & lowercase "true" still reject with fixed structured v3 managedForbidden before option parsing.
+              for (const textArgs of [
+                ["status", sessionId, "--output", "text"],
+                ["--help", "--output", "text"],
+              ]) {
+                const textRes = await runSourceCliCommand({
+                  args: textArgs,
+                  cwd: envCtx.repoDir,
+                  env: {
+                    ...managedFreshEnv,
+                    STAR_MANAGED: "true",
+                  },
+                });
+                assert.equal(textRes.exitCode, 1);
+                assert.equal(textRes.stdout, "");
+                const textErrBody = JSON.parse(textRes.stderr) as {
+                  readonly schemaVersion: string;
+                  readonly outputMode: string;
+                  readonly kind: string;
+                  readonly variant: string;
+                  readonly data: { readonly code: string };
+                };
+                assert.equal(textErrBody.schemaVersion, "3");
+                assert.equal(textErrBody.outputMode, "structured");
+                assert.equal(textErrBody.kind, "failure");
+                assert.equal(textErrBody.variant, "managedForbidden");
+                assert.equal(
+                  textErrBody.data.code,
+                  "MANAGED_RECURSION_FORBIDDEN",
+                );
+              }
 
               // Also reject reading the existing outer session on the active daemon's stateDir.
               const managedActiveRes = await runSourceCliCommand({
@@ -872,7 +988,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
         },
         async (envCtx) => {
           const notFoundDoc = await runSourceCliCommand({
-            args: ["doctor", "--json"],
+            args: ["doctor"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
@@ -916,7 +1032,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           PATH: `${badBinDir}:${envCtx.env.PATH ?? ""}`,
         };
         const spawnFailDoc = await runSourceCliCommand({
-          args: ["doctor", "--json"],
+          args: ["doctor"],
           cwd: envCtx.repoDir,
           env: customEnv,
         });
@@ -944,7 +1060,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           authenticated: false,
         });
         const authFailDoc = await runSourceCliCommand({
-          args: ["doctor", "--refresh", "--json"],
+          args: ["doctor", "--refresh"],
           cwd: envCtx.repoDir,
           env: customEnv,
         });
@@ -1003,7 +1119,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
             resultText = payload.resultText;
 
             const doc = await runSourceCliCommand({
-              args: ["doctor", "--json"],
+              args: ["doctor"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });
@@ -1216,7 +1332,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           assert.equal(err.data.code, "CAPACITY_EXCEEDED");
 
           const doc = await runSourceCliCommand({
-            args: ["doctor", "--json"],
+            args: ["doctor"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
@@ -1453,7 +1569,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
       async (envCtx) => {
         // 1. Start daemon first so cold boot doesn't skew latency, then run slow quota refresh concurrently with `create`.
         const daemonStart = await runSourceCliCommand({
-          args: ["daemon", "start", "--json"],
+          args: ["daemon", "start"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -1461,7 +1577,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
 
         const quotaStart = Date.now();
         const quotaRefreshPromise = runSourceCliCommand({
-          args: ["quota", "--refresh", "--json"],
+          args: ["quota", "--refresh"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -1527,7 +1643,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
         });
 
         const quotaJsonRes = await runSourceCliCommand({
-          args: ["quota", "--json"],
+          args: ["quota"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -1593,7 +1709,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
 
         // 4. Verify status (JSON & text) reports local_only archiveSync cleanly.
         const statusJson = await runSourceCliCommand({
-          args: ["status", createdSid, "--json"],
+          args: ["status", createdSid],
           cwd: envCtx.repoDir,
           env: badHubEnv,
         });
@@ -1725,7 +1841,6 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
               "inherit",
               "-p",
               "diverge-ok",
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
@@ -1764,7 +1879,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           assert.equal(invData.targetDivergence?.observed.effort, "low");
 
           const logsJsonRes = await runSourceCliCommand({
-            args: ["logs", invData.sessionId, "--tail", "30", "--json"],
+            args: ["logs", invData.sessionId, "--tail", "30"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
@@ -1788,7 +1903,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           );
 
           const waitJsonRes = await runSourceCliCommand({
-            args: ["wait", invData.turnId, "--json"],
+            args: ["wait", invData.turnId],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
@@ -1825,7 +1940,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           );
 
           const statusTurnJson = await runSourceCliCommand({
-            args: ["status", invData.turnId, "--json"],
+            args: ["status", invData.turnId],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
@@ -1859,7 +1974,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           assert.ok(sendFailText.stderr.includes("WARNING: Target diverged"));
 
           const sendFailJson = await runSourceCliCommand({
-            args: ["send", invData.sessionId, "-p", "diverge-fail", "--json"],
+            args: ["send", invData.sessionId, "-p", "diverge-fail"],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
@@ -1981,7 +2096,6 @@ rl.on("line", (line) => {
             "inherit",
             "-p",
             "pre-dispatch-default",
-            "--json",
           ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
@@ -1997,7 +2111,7 @@ rl.on("line", (line) => {
         assert.equal(invData.targetDivergence, undefined);
 
         const waitRes = await runSourceCliCommand({
-          args: ["wait", invData.turnId, "--json"],
+          args: ["wait", invData.turnId],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -2025,7 +2139,7 @@ rl.on("line", (line) => {
         );
 
         const logsRes = await runSourceCliCommand({
-          args: ["logs", invData.sessionId, "--tail", "50", "--json"],
+          args: ["logs", invData.sessionId, "--tail", "50"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -2311,7 +2425,6 @@ process.stdin.on("end", () => {
             "inherit",
             "-p",
             "turn1-diverge",
-            "--json",
           ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
@@ -2338,7 +2451,6 @@ process.stdin.on("end", () => {
             t1B1Data.sessionId,
             "-p",
             "turn2-handshake-then-requested",
-            "--json",
           ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
@@ -2358,7 +2470,7 @@ process.stdin.on("end", () => {
         assert.equal(t2B1Data.targetDivergence, undefined);
 
         const logsB1 = await runSourceCliCommand({
-          args: ["logs", t1B1Data.sessionId, "--tail", "50", "--json"],
+          args: ["logs", t1B1Data.sessionId, "--tail", "50"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -2381,7 +2493,6 @@ process.stdin.on("end", () => {
             "inherit",
             "-p",
             "turn1-diverge",
-            "--json",
           ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
@@ -2395,13 +2506,7 @@ process.stdin.on("end", () => {
         await envCtx.stopDaemonGracefully();
 
         const t2B2 = await runSourceCliCommand({
-          args: [
-            "send",
-            t1B2Data.sessionId,
-            "-p",
-            "turn2-omit-model-effort",
-            "--json",
-          ],
+          args: ["send", t1B2Data.sessionId, "-p", "turn2-omit-model-effort"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -2425,7 +2530,7 @@ process.stdin.on("end", () => {
         assert.equal(t2B2Data.targetDivergence, undefined);
 
         const logsB2 = await runSourceCliCommand({
-          args: ["logs", t1B2Data.sessionId, "--tail", "50", "--json"],
+          args: ["logs", t1B2Data.sessionId, "--tail", "50"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -2514,7 +2619,6 @@ process.stdin.on("end", () => {
               "inherit",
               "-p",
               "step1-diverge-then-step2-revert",
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: heldHubEnv,
@@ -2551,7 +2655,7 @@ process.stdin.on("end", () => {
           );
 
           const revertCompleteStatus = await runSourceCliCommand({
-            args: ["status", revertCompleteData.sessionId, "--json"],
+            args: ["status", revertCompleteData.sessionId],
             cwd: envCtx.repoDir,
             env: heldHubEnv,
           });
@@ -2564,13 +2668,7 @@ process.stdin.on("end", () => {
           );
 
           const revertCompleteLogs = await runSourceCliCommand({
-            args: [
-              "logs",
-              revertCompleteData.sessionId,
-              "--tail",
-              "50",
-              "--json",
-            ],
+            args: ["logs", revertCompleteData.sessionId, "--tail", "50"],
             cwd: envCtx.repoDir,
             env: heldHubEnv,
           });
@@ -2597,14 +2695,13 @@ process.stdin.on("end", () => {
               "inherit",
               "-p",
               "step1-diverge-then-revert-fail",
-              "--json",
             ],
             cwd: envCtx.repoDir,
             env: heldHubEnv,
           });
           assert.notEqual(revertFailRes.exitCode, 0);
           const failListRes = await runSourceCliCommand({
-            args: ["list", "--json"],
+            args: ["list"],
             cwd: envCtx.repoDir,
             env: heldHubEnv,
           });
@@ -2622,7 +2719,7 @@ process.stdin.on("end", () => {
           );
           assert.ok(failedSess !== undefined);
           const revertFailStatus = await runSourceCliCommand({
-            args: ["status", failedSess.sessionId, "--json"],
+            args: ["status", failedSess.sessionId],
             cwd: envCtx.repoDir,
             env: heldHubEnv,
           });

@@ -452,9 +452,11 @@ export async function runJointArtifactAcceptance(
     });
     assert.equal(starSchemaRes.exitCode, 0, starSchemaRes.stderr);
     const parsedStarSchema = JSON.parse(starSchemaRes.stdout) as {
+      readonly schemaVersion?: string;
       readonly kind?: string;
       readonly command?: string;
     };
+    assert.equal(parsedStarSchema.schemaVersion, "7");
     assert.equal(parsedStarSchema.kind, "directory");
     assert.equal(parsedStarSchema.command, "star");
 
@@ -472,7 +474,6 @@ export async function runJointArtifactAcceptance(
           targetHub.baseUrl,
           "--token",
           targetHub.readToken,
-          "--json",
         ],
         {
           cwd: starHubInstallDir,
@@ -521,7 +522,7 @@ export async function runJointArtifactAcceptance(
       JSON.parse(hubSchemaCli.stdout),
       "star-hub --schema",
     );
-    assert.equal(hubSchemaDoc.schemaVersion, "6");
+    assert.equal(hubSchemaDoc.schemaVersion, "7");
     assert.equal(hubSchemaDoc.kind, "directory");
 
     const runtime = await hubA.inspectRuntimeEvidence();
@@ -588,14 +589,7 @@ export async function runJointArtifactAcceptance(
 
     const wrongTokenCli = await runCliSubprocess(
       starHubBinPath,
-      [
-        "nodes",
-        "--hub-url",
-        hubA.baseUrl,
-        "--token",
-        hubA.ingestToken,
-        "--json",
-      ],
+      ["nodes", "--hub-url", hubA.baseUrl, "--token", hubA.ingestToken],
       {
         cwd: starHubInstallDir,
         env: nodeCtx.starHubEnv,
@@ -609,7 +603,7 @@ export async function runJointArtifactAcceptance(
 
     const wrongEnvTokenCli = await runCliSubprocess(
       starHubBinPath,
-      ["sessions", "--json"],
+      ["sessions"],
       {
         cwd: starHubInstallDir,
         env: {
@@ -628,7 +622,7 @@ export async function runJointArtifactAcceptance(
     // 1. Cold-start passive checks must not launch daemon or create SQLite.
     const coldCliStatus = await runCliSubprocess(
       starBinPath,
-      ["daemon", "status", "--json"],
+      ["daemon", "status"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(coldCliStatus.exitCode, 0, coldCliStatus.stderr);
@@ -644,7 +638,7 @@ export async function runJointArtifactAcceptance(
 
     const coldCliDoctor = await runCliSubprocess(
       starBinPath,
-      ["doctor", "--no-refresh", "--json"],
+      ["doctor", "--no-refresh"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(coldCliDoctor.exitCode, 0, coldCliDoctor.stderr);
@@ -666,7 +660,6 @@ export async function runJointArtifactAcceptance(
         "--hub-url",
         hubA.baseUrl,
         "--token-stdin",
-        "--json",
       ],
       {
         cwd: nodeCtx.repoDir,
@@ -703,15 +696,11 @@ export async function runJointArtifactAcceptance(
     daemonPid = startedSdk.pid;
     assert.ok(daemonPid !== undefined);
 
-    const doctorRes = await runCliSubprocess(
-      starBinPath,
-      ["doctor", "--json"],
-      {
-        cwd: nodeCtx.repoDir,
-        env: nodeCtx.starEnv,
-        redactSecrets: secrets,
-      },
-    );
+    const doctorRes = await runCliSubprocess(starBinPath, ["doctor"], {
+      cwd: nodeCtx.repoDir,
+      env: nodeCtx.starEnv,
+      redactSecrets: secrets,
+    });
     assert.equal(doctorRes.exitCode, 0, doctorRes.stderr);
     const doctorData = parseDoctorOutput(doctorRes.stdout);
     assert.equal(doctorData.ok, true);
@@ -727,7 +716,7 @@ export async function runJointArtifactAcceptance(
 
     const modelsRes = await runCliSubprocess(
       starBinPath,
-      ["models", "--refresh", "--json"],
+      ["models", "--refresh"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(modelsRes.exitCode, 0, modelsRes.stderr);
@@ -761,7 +750,6 @@ export async function runJointArtifactAcceptance(
         "worktree",
         "--cwd",
         nodeCtx.repoDir,
-        "--json",
       ],
       { cwd: nodeCtx.repoDir, env: conflictEnv, redactSecrets: secrets },
     );
@@ -805,7 +793,6 @@ export async function runJointArtifactAcceptance(
         "worktree",
         "--cwd",
         nodeCtx.repoDir,
-        "--json",
       ],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
@@ -820,7 +807,7 @@ export async function runJointArtifactAcceptance(
     const turn1Prompt = "ACP turn 1 [INLINE_ATTACHMENT]";
     const send1Res = await runCliSubprocess(
       starBinPath,
-      ["send", sessionId, "-p", turn1Prompt, "--detach", "--json"],
+      ["send", sessionId, "-p", turn1Prompt, "--detach"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(send1Res.exitCode, 0, send1Res.stderr);
@@ -874,13 +861,13 @@ export async function runJointArtifactAcceptance(
     assert.equal(sdkToCli.turn.status, "completed");
     const sdkLogsCli = await runCliSubprocess(
       starBinPath,
-      ["logs", sdkToCli.session.sessionId, "--tail", "20", "--json"],
+      ["logs", sdkToCli.session.sessionId, "--tail", "20"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(sdkLogsCli.exitCode, 0, sdkLogsCli.stderr);
     const sdkCloseCli = await runCliSubprocess(
       starBinPath,
-      ["close", sdkToCli.session.sessionId, "--json"],
+      ["close", sdkToCli.session.sessionId],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(sdkCloseCli.exitCode, 0, sdkCloseCli.stderr);
@@ -891,7 +878,7 @@ export async function runJointArtifactAcceptance(
 
     const corruptRestartCli = await runCliSubprocess(
       starBinPath,
-      ["daemon", "restart", "--json"],
+      ["daemon", "restart"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(corruptRestartCli.exitCode, 1);
@@ -908,7 +895,7 @@ export async function runJointArtifactAcceptance(
 
     const repairSetup = await runCliSubprocess(
       starBinPath,
-      ["setup", "--hub-url", hubA.baseUrl, "--token-stdin", "--json"],
+      ["setup", "--hub-url", hubA.baseUrl, "--token-stdin"],
       {
         cwd: nodeCtx.repoDir,
         env: nodeCtx.starEnv,
@@ -920,7 +907,7 @@ export async function runJointArtifactAcceptance(
 
     const restartCli = await runCliSubprocess(
       starBinPath,
-      ["daemon", "restart", "--json"],
+      ["daemon", "restart"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(restartCli.exitCode, 0, restartCli.stderr);
@@ -945,7 +932,7 @@ export async function runJointArtifactAcceptance(
     const turn2Prompt = "ACP turn 2 [CONTROLLED_GAP]";
     const send2Res = await runCliSubprocess(
       starBinPath,
-      ["send", sessionId, "-p", turn2Prompt, "--detach", "--json"],
+      ["send", sessionId, "-p", turn2Prompt, "--detach"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(send2Res.exitCode, 0, send2Res.stderr);
@@ -959,7 +946,7 @@ export async function runJointArtifactAcceptance(
 
     const statusRes = await runCliSubprocess(
       starBinPath,
-      ["status", sessionId, "--json"],
+      ["status", sessionId],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(statusRes.exitCode, 0, statusRes.stderr);
@@ -997,7 +984,7 @@ export async function runJointArtifactAcceptance(
 
     const logsRes = await runCliSubprocess(
       starBinPath,
-      ["logs", sessionId, "--tail", "40", "--json"],
+      ["logs", sessionId, "--tail", "40"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(logsRes.exitCode, 0, logsRes.stderr);
@@ -1018,7 +1005,7 @@ export async function runJointArtifactAcceptance(
 
     const closeRes = await runCliSubprocess(
       starBinPath,
-      ["close", sessionId, "--keep-worktree", "--json"],
+      ["close", sessionId, "--keep-worktree"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(closeRes.exitCode, 0, closeRes.stderr);
@@ -1063,7 +1050,6 @@ export async function runJointArtifactAcceptance(
         localCanary.session.sessionId,
         "--out",
         localCanaryExportDir,
-        "--json",
       ],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
@@ -1077,7 +1063,7 @@ export async function runJointArtifactAcceptance(
     // 7. Hub switch (Hub A -> Hub B -> --no-hub) + paused Hub backlog recovery via --auth-only.
     const switchHubB = await runCliSubprocess(
       starBinPath,
-      ["setup", "--hub-url", hubB.baseUrl, "--token-stdin", "--json"],
+      ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
       {
         cwd: nodeCtx.repoDir,
         env: nodeCtx.starEnv,
@@ -1115,7 +1101,7 @@ export async function runJointArtifactAcceptance(
 
     const noHubRes = await runCliSubprocess(
       starBinPath,
-      ["setup", "--no-hub", "--json"],
+      ["setup", "--no-hub"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(noHubRes.exitCode, 0, noHubRes.stderr);
@@ -1128,7 +1114,7 @@ export async function runJointArtifactAcceptance(
     // Restart while --no-hub so unreferenced Hub B credentials are pruned cleanly before simulating paused ephemeral backlog recovery.
     const pruneRestart = await runCliSubprocess(
       starBinPath,
-      ["daemon", "restart", "--json"],
+      ["daemon", "restart"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(pruneRestart.exitCode, 0, pruneRestart.stderr);
@@ -1148,7 +1134,7 @@ export async function runJointArtifactAcceptance(
 
     const stopBeforeEphem = await runCliSubprocess(
       starBinPath,
-      ["daemon", "stop", "--json"],
+      ["daemon", "stop"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(stopBeforeEphem.exitCode, 0, stopBeforeEphem.stderr);
@@ -1177,7 +1163,7 @@ export async function runJointArtifactAcceptance(
 
     const stopAfterEphem = await runCliSubprocess(
       starBinPath,
-      ["daemon", "stop", "--json"],
+      ["daemon", "stop"],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(stopAfterEphem.exitCode, 0, stopAfterEphem.stderr);
@@ -1188,7 +1174,7 @@ export async function runJointArtifactAcceptance(
 
     const pausedDoc = parseDoctorOutput(
       (
-        await runCliSubprocess(starBinPath, ["doctor", "--json"], {
+        await runCliSubprocess(starBinPath, ["doctor"], {
           cwd: nodeCtx.repoDir,
           env: nodeCtx.starEnv,
           redactSecrets: secrets,
@@ -1205,14 +1191,7 @@ export async function runJointArtifactAcceptance(
     await hubB.restart();
     const authOnlyRes = await runCliSubprocess(
       starBinPath,
-      [
-        "setup",
-        "--hub-url",
-        hubB.baseUrl,
-        "--token-stdin",
-        "--auth-only",
-        "--json",
-      ],
+      ["setup", "--hub-url", hubB.baseUrl, "--token-stdin", "--auth-only"],
       {
         cwd: nodeCtx.repoDir,
         env: nodeCtx.starEnv,
@@ -1309,7 +1288,6 @@ export async function runJointArtifactAcceptance(
         hubB.baseUrl,
         "--token",
         hubB.readToken,
-        "--json",
       ],
       {
         cwd: starHubInstallDir,
@@ -1377,6 +1355,7 @@ export async function runJointArtifactAcceptance(
       ["--help"],
       ["daemon", "status"],
       ["models"],
+      ["models", "--output", "text"],
       ["doctor"],
       ["export", "--session", sessionId, "--out", untouchedManagedOut],
     ]) {
@@ -1387,7 +1366,17 @@ export async function runJointArtifactAcceptance(
       });
       assert.equal(mRes.exitCode, 1);
       assert.equal(mRes.stdout, "");
-      assert.match(mRes.stderr, /MANAGED_RECURSION_FORBIDDEN/u);
+      const mErr = asObjectRecord(
+        JSON.parse(mRes.stderr),
+        "managed star rejection",
+      );
+      assert.equal(mErr.schemaVersion, "3");
+      assert.equal(mErr.outputMode, "structured");
+      assert.equal(mErr.variant, "managedForbidden");
+      assert.equal(
+        asObjectRecord(mErr.data, "managed star rejection data").code,
+        "MANAGED_RECURSION_FORBIDDEN",
+      );
     }
     assert.throws(
       () =>
@@ -1406,6 +1395,15 @@ export async function runJointArtifactAcceptance(
       ["--help"],
       ["nodes", "--hub-url", hubA.baseUrl, "--token", hubA.readToken],
       [
+        "nodes",
+        "--output",
+        "text",
+        "--hub-url",
+        hubA.baseUrl,
+        "--token",
+        hubA.readToken,
+      ],
+      [
         "export",
         "--out",
         untouchedManagedOut,
@@ -1422,7 +1420,17 @@ export async function runJointArtifactAcceptance(
       });
       assert.equal(mhRes.exitCode, 1);
       assert.equal(mhRes.stdout, "");
-      assert.match(mhRes.stderr, /MANAGED_RECURSION_FORBIDDEN/u);
+      const mhErr = asObjectRecord(
+        JSON.parse(mhRes.stderr),
+        "managed star-hub rejection",
+      );
+      assert.equal(mhErr.schemaVersion, "3");
+      assert.equal(mhErr.outputMode, "structured");
+      assert.equal(mhErr.variant, "managedForbidden");
+      assert.equal(
+        asObjectRecord(mhErr.data, "managed star-hub rejection data").code,
+        "MANAGED_RECURSION_FORBIDDEN",
+      );
     }
     assert.equal(existsSync(untouchedManagedState), false);
     assert.equal(existsSync(untouchedManagedOut), false);
@@ -1434,14 +1442,7 @@ export async function runJointArtifactAcceptance(
     );
     const localExportRes = await runCliSubprocess(
       starBinPath,
-      [
-        "export",
-        "--session",
-        sessionId,
-        "--out",
-        localSessionExportDir,
-        "--json",
-      ],
+      ["export", "--session", sessionId, "--out", localSessionExportDir],
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(localExportRes.exitCode, 0, localExportRes.stderr);
@@ -1621,7 +1622,6 @@ export async function runJointArtifactAcceptance(
         hubA.baseUrl,
         "--token",
         hubA.readToken,
-        "--json",
       ],
       {
         cwd: starHubInstallDir,
@@ -1670,7 +1670,6 @@ export async function runJointArtifactAcceptance(
         hubA.baseUrl,
         "--token",
         hubA.readToken,
-        "--json",
       ],
       {
         cwd: starHubInstallDir,
@@ -1725,7 +1724,7 @@ export async function runJointArtifactAcceptance(
       };
       const envSessionsCli = await runCliSubprocess(
         starHubBinPath,
-        ["sessions", "--node", nodeCtx.nodeId, "--json"],
+        ["sessions", "--node", nodeCtx.nodeId],
         {
           cwd: standaloneEmptyDir,
           env: envHubVars,
@@ -1746,7 +1745,7 @@ export async function runJointArtifactAcceptance(
 
       const envSessionCli = await runCliSubprocess(
         starHubBinPath,
-        ["session", sessionId, "--json"],
+        ["session", sessionId],
         {
           cwd: standaloneEmptyDir,
           env: envHubVars,
@@ -1770,7 +1769,7 @@ export async function runJointArtifactAcceptance(
 
       const envEntryCli = await runCliSubprocess(
         starHubBinPath,
-        ["entry", envAssistantIdx.entryId, "--json"],
+        ["entry", envAssistantIdx.entryId],
         {
           cwd: standaloneEmptyDir,
           env: envHubVars,
@@ -1796,7 +1795,7 @@ export async function runJointArtifactAcceptance(
       );
       const envExportCli = await runCliSubprocess(
         starHubBinPath,
-        ["export", "--session", sessionId, "--out", envExportDir, "--json"],
+        ["export", "--session", sessionId, "--out", envExportDir],
         {
           cwd: standaloneEmptyDir,
           env: envHubVars,
@@ -1879,19 +1878,15 @@ export async function runJointArtifactAcceptance(
           err.category === "node_conflict" &&
           err.code === "PROTOCOL_INCOMPATIBLE",
       );
-      const incompatCliRes = await runCliSubprocess(
-        starBinPath,
-        ["models", "--json"],
-        {
-          cwd: nodeCtx.repoDir,
-          env: {
-            ...nodeCtx.starEnv,
-            STAR_STATE_DIR: incompatStateDir,
-            STAR_SOCKET_PATH: incompatSockPath,
-          },
-          redactSecrets: secrets,
+      const incompatCliRes = await runCliSubprocess(starBinPath, ["models"], {
+        cwd: nodeCtx.repoDir,
+        env: {
+          ...nodeCtx.starEnv,
+          STAR_STATE_DIR: incompatStateDir,
+          STAR_SOCKET_PATH: incompatSockPath,
         },
-      );
+        redactSecrets: secrets,
+      });
       assert.equal(incompatCliRes.exitCode, 1);
       assert.match(incompatCliRes.stderr, /PROTOCOL_INCOMPATIBLE/u);
       assert.equal(existsSync(incompatSockPath), true);

@@ -419,7 +419,7 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
             });
 
             const modelsRes = await runSourceCliCommand({
-              args: ["models", "--refresh", "--json"],
+              args: ["models", "--refresh"],
               cwd: envCtx.repoDir,
               env: envCtx.env,
             });

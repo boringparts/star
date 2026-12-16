@@ -70,6 +70,17 @@ async function installCli(root: string, bin: "star" | "star-hub") {
     version: string;
   };
   assert.equal(manifest.name, packageName);
+  const installedCliContract = JSON.parse(
+    await readFile(
+      path.join(modules, "@boringparts", "cli-contract", "package.json"),
+      "utf8",
+    ),
+  ) as { readonly version?: string };
+  assert.equal(
+    installedCliContract.version,
+    "0.8.0",
+    `Expected ${packageName} to resolve @boringparts/cli-contract@0.8.0, got ${String(installedCliContract.version)}`,
+  );
   return {
     installDir,
     binPath,

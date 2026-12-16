@@ -989,7 +989,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             const warmedQuota = await waitFor(
               async () => {
                 const qRes = await runSourceCliCommand({
-                  args: ["quota", "--json"],
+                  args: ["quota"],
                   cwd: envCtx.repoDir,
                   env: hubAEnv,
                 });
@@ -1111,7 +1111,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             assert.ok(pendingStatusText.stdout.includes("pending"));
 
             const pendingDiagRes = await runSourceCliCommand({
-              args: ["doctor", "--no-refresh", "--json"],
+              args: ["doctor", "--no-refresh"],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -1155,7 +1155,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               }>(
                 (
                   await runSourceCliCommand({
-                    args: ["doctor", "--no-refresh", "--json"],
+                    args: ["doctor", "--no-refresh"],
                     cwd: envCtx.repoDir,
                     env: hubAEnv,
                   })
@@ -1189,7 +1189,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             proxyA.setMode("normal");
             await envCtx.stopDaemonGracefully();
             const restartedAfterNormal = await runSourceCliCommand({
-              args: ["daemon", "start", "--json"],
+              args: ["daemon", "start"],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -1201,7 +1201,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             const confirmedDiag = await waitFor(
               async () => {
                 const doc = await runSourceCliCommand({
-                  args: ["doctor", "--no-refresh", "--json"],
+                  args: ["doctor", "--no-refresh"],
                   cwd: envCtx.repoDir,
                   env: hubAEnv,
                 });
@@ -1223,7 +1223,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             assert.equal(confirmedDiag.outbox.pendingCount, 0);
 
             const confirmedStatus = await runSourceCliCommand({
-              args: ["status", sidMcode, "--json"],
+              args: ["status", sidMcode],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -1665,7 +1665,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             }>(
               (
                 await runSourceCliCommand({
-                  args: ["doctor", "--no-refresh", "--json"],
+                  args: ["doctor", "--no-refresh"],
                   cwd: envCtx.repoDir,
                   env: hubBEnv,
                 })
@@ -1700,7 +1700,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             }>(
               (
                 await runSourceCliCommand({
-                  args: ["status", sidCodex, "--json"],
+                  args: ["status", sidCodex],
                   cwd: envCtx.repoDir,
                   env: hubBEnv,
                 })
@@ -1755,7 +1755,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             // Restore Hub A credentials via restart with hubAEnv -> backlog resumes and drains via out-of-order recovery!
             await envCtx.stopDaemonGracefully();
             const startedResumedDaemon = await runSourceCliCommand({
-              args: ["daemon", "start", "--json"],
+              args: ["daemon", "start"],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -1765,7 +1765,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               startedResumedDaemon.stderr,
             );
             const resumedDoc = await runSourceCliCommand({
-              args: ["doctor", "--no-refresh", "--json"],
+              args: ["doctor", "--no-refresh"],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -1849,7 +1849,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             await waitFor(
               async () => {
                 const doc = await runSourceCliCommand({
-                  args: ["doctor", "--no-refresh", "--json"],
+                  args: ["doctor", "--no-refresh"],
                   cwd: envCtx.repoDir,
                   env: hubAEnv,
                 });
@@ -1874,7 +1874,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
 
             await envCtx.stopDaemonGracefully();
             const startedRetiredB = await runSourceCliCommand({
-              args: ["daemon", "start", "--json"],
+              args: ["daemon", "start"],
               cwd: envCtx.repoDir,
               env: hubBEnv,
             });
@@ -1896,7 +1896,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             }>(
               (
                 await runSourceCliCommand({
-                  args: ["doctor", "--no-refresh", "--json"],
+                  args: ["doctor", "--no-refresh"],
                   cwd: envCtx.repoDir,
                   env: hubBEnv,
                 })
@@ -1922,7 +1922,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             }>(
               (
                 await runSourceCliCommand({
-                  args: ["status", sidCodex, "--json"],
+                  args: ["status", sidCodex],
                   cwd: envCtx.repoDir,
                   env: hubBEnv,
                 })
@@ -1966,7 +1966,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             }
 
             const startedRebuiltDaemon = await runSourceCliCommand({
-              args: ["daemon", "start", "--json"],
+              args: ["daemon", "start"],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -1976,7 +1976,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               startedRebuiltDaemon.stderr,
             );
             const rebuiltDoc = await runSourceCliCommand({
-              args: ["doctor", "--no-refresh", "--json"],
+              args: ["doctor", "--no-refresh"],
               cwd: envCtx.repoDir,
               env: hubAEnv,
             });
@@ -2160,7 +2160,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               }>(
                 (
                   await runSourceCliCommand({
-                    args: ["status", invAData.sessionId, "--json"],
+                    args: ["status", invAData.sessionId],
                     cwd: envCtx.repoDir,
                     env: envCtx.env,
                   })
@@ -2230,7 +2230,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               }>(
                 (
                   await runSourceCliCommand({
-                    args: ["status", invAData.turnId, "--json"],
+                    args: ["status", invAData.turnId],
                     cwd: envCtx.repoDir,
                     env: envCtx.env,
                   })
@@ -2250,7 +2250,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               }>(
                 (
                   await runSourceCliCommand({
-                    args: ["status", turn2Id, "--json"],
+                    args: ["status", turn2Id],
                     cwd: envCtx.repoDir,
                     env: envCtx.env,
                   })
@@ -2546,7 +2546,7 @@ rl.on("line", (line) => {
                 );
                 if (deltas.length < 2) return undefined;
                 const statusRes = await runSourceCliCommand({
-                  args: ["status", sid, "--json"],
+                  args: ["status", sid],
                   cwd: envCtx.repoDir,
                   env: envCtx.env,
                 });
@@ -2588,7 +2588,7 @@ rl.on("line", (line) => {
                   return undefined;
                 }
                 const statusRes = await runSourceCliCommand({
-                  args: ["status", sid, "--json"],
+                  args: ["status", sid],
                   cwd: envCtx.repoDir,
                   env: envCtx.env,
                 });
@@ -3029,7 +3029,7 @@ rl.on("line", (line) => {
             0,
           );
           const docBlocked = await runSourceCliCommand({
-            args: ["doctor", "--no-refresh", "--json"],
+            args: ["doctor", "--no-refresh"],
             cwd: hubDaemon.repoDir,
             env: hubDaemon.env,
           });

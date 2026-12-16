@@ -344,7 +344,7 @@ exec ${JSON.stringify(realGit)} "$@"
         writeFileSync(failStatusMarker, "1\n", "utf8");
 
         const close1Json = await runSourceCliCommand({
-          args: ["close", s1.sessionId, "--json"],
+          args: ["close", s1.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -382,7 +382,7 @@ exec ${JSON.stringify(realGit)} "$@"
 
         // Forced close (`close --force` and `kill`) also retains when live Git inspection fails.
         const kill2 = await runSourceCliCommand({
-          args: ["close", s2.sessionId, "--force", "--json"],
+          args: ["close", s2.sessionId, "--force"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -399,7 +399,7 @@ exec ${JSON.stringify(realGit)} "$@"
 
         // `gc` also retains both and reports reason + location!
         const gcFail = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -430,7 +430,7 @@ exec ${JSON.stringify(realGit)} "$@"
         // Remove git status blocker -> `gc` still retains both because unignored files are now visible!
         rmSync(failStatusMarker, { force: true });
         const gcDirty = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -452,7 +452,7 @@ exec ${JSON.stringify(realGit)} "$@"
         rmSync(precious1, { force: true });
         rmSync(precious2, { force: true });
         const gcClean = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -506,7 +506,7 @@ exec ${JSON.stringify(realGit)} "$@"
         chmodSync(sessionsBlocker, 0o444);
 
         const closeRefFail = await runSourceCliCommand({
-          args: ["close", sCommit.sessionId, "--json"],
+          args: ["close", sCommit.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -533,7 +533,7 @@ exec ${JSON.stringify(realGit)} "$@"
         chmodSync(sessionsBlocker, 0o644);
         rmSync(sessionsBlocker, { force: true });
         const gcPreserved = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -893,7 +893,7 @@ exec ${JSON.stringify(realGit)} "$@"
             writeFileSync(path.join(wtV, "unignored-v.txt"), "new\n", "utf8");
           }
           const closeV = await runSourceCliCommand({
-            args: ["close", sv.sessionId, "--json"],
+            args: ["close", sv.sessionId],
             cwd: ctx.repoDir,
             env: ctx.env,
           });
@@ -941,7 +941,7 @@ exec ${JSON.stringify(realGit)} "$@"
           "direct commit",
         );
         const closeCleanCommit = await runSourceCliCommand({
-          args: ["close", sCleanCommit.sessionId, "--json"],
+          args: ["close", sCleanCommit.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1061,7 +1061,7 @@ exec ${JSON.stringify(realGit)} "$@"
 
         // Close A -> worktree MUST remain on disk because B1/B2/B3 are using it!
         const closeA = await runSourceCliCommand({
-          args: ["close", sesA.sessionId, "--json"],
+          args: ["close", sesA.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1089,7 +1089,7 @@ exec ${JSON.stringify(realGit)} "$@"
         // Restart daemon -> run `gc` -> W MUST STILL be retained while B1/B2/B3 are open!
         await ctx.stopDaemonGracefully();
         const gcAfterRestart = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1143,7 +1143,7 @@ exec ${JSON.stringify(realGit)} "$@"
         git(wtA, "commit", "-q", "-m", "collaborator commit");
 
         const closeB3 = await runSourceCliCommand({
-          args: ["close", sesB3.sessionId, "--json"],
+          args: ["close", sesB3.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1155,7 +1155,7 @@ exec ${JSON.stringify(realGit)} "$@"
         assert.equal(existsSync(wtA), false);
 
         const statusA = await runSourceCliCommand({
-          args: ["status", sesA.sessionId, "--json"],
+          args: ["status", sesA.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1241,7 +1241,7 @@ exec ${JSON.stringify(realGit)} "$@"
         );
         assert.equal(existsSync(dirtyByB4), true);
         const gcDirtyShared = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1321,7 +1321,7 @@ exec ${JSON.stringify(realGit)} "$@"
         );
         assert.equal(existsSync(wtA3), true);
         const gcKeepShared = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1408,7 +1408,7 @@ exec ${JSON.stringify(realGit)} "$@"
           cBorrowOrphan.stdout,
         ).data.sessionId;
         const gcWhileOrphanBorrowed = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1433,7 +1433,7 @@ exec ${JSON.stringify(realGit)} "$@"
           0,
         );
         const gcAfterOrphanReleased = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1526,7 +1526,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         writeFileSync(gitGateEnable, "1", "utf8");
 
         const closeAPromise = runSourceCliCommand({
-          args: ["close", sesA.sessionId, "--json"],
+          args: ["close", sesA.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1604,7 +1604,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         await waitForFile(probeGateEntered);
 
         const closeA2DuringProbe = await runSourceCliCommand({
-          args: ["close", sesA2.sessionId, "--json"],
+          args: ["close", sesA2.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1617,7 +1617,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         assert.equal(closeA2Data.worktreeRetainedReason, "shared_in_use");
 
         const gcDuringProbe = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1683,7 +1683,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         writeFileSync(gitGateEnable, "1", "utf8");
 
         const gcOrphanPromise = runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1804,7 +1804,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         await ctx.killDaemonForcefully();
 
         const gcWithUnknownBorrower = await runSourceCliCommand({
-          args: ["gc", "--idle-ms", "0", "--json"],
+          args: ["gc", "--idle-ms", "0"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1901,7 +1901,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
           cB0.stdout,
         ).data;
         const closeB0WhileAOpen = await runSourceCliCommand({
-          args: ["close", sesB0.sessionId, "--json"],
+          args: ["close", sesB0.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1957,7 +1957,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         );
 
         const closeB1 = await runSourceCliCommand({
-          args: ["close", sesB1.sessionId, "--json"],
+          args: ["close", sesB1.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -1984,7 +1984,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         );
 
         const closeB2Json = await runSourceCliCommand({
-          args: ["close", sesB2.sessionId, "--json"],
+          args: ["close", sesB2.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -2111,7 +2111,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
           0,
         );
         const killB = await runSourceCliCommand({
-          args: ["kill", sesBKill.sessionId, "--json"],
+          args: ["kill", sesBKill.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -2198,7 +2198,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
           "utf8",
         );
         const closeDirty = await runSourceCliCommand({
-          args: ["close", pairDirty.borrowerId, "--json"],
+          args: ["close", pairDirty.borrowerId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -2247,7 +2247,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         // 2b. Explicit --keep-worktree on borrower (and also inherited from owner --keep-worktree)
         const pairKeep = await createSharedPair();
         const closeKeep = await runSourceCliCommand({
-          args: ["close", pairKeep.borrowerId, "--keep-worktree", "--json"],
+          args: ["close", pairKeep.borrowerId, "--keep-worktree"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -2321,7 +2321,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
           0,
         );
         const closeBorrowerAfterKeep = await runSourceCliCommand({
-          args: ["close", borrowerAfterKeep.sessionId, "--json"],
+          args: ["close", borrowerAfterKeep.sessionId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -2373,7 +2373,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         );
         try {
           const closeRefFail = await runSourceCliCommand({
-            args: ["close", pairRefFail.borrowerId, "--json"],
+            args: ["close", pairRefFail.borrowerId],
             cwd: ctx.repoDir,
             env: ctx.env,
           });
@@ -2427,7 +2427,7 @@ exec ${JSON.stringify(realGit)} "$@"
         const pairStatusFail = await createSharedPair();
         writeFileSync(failStatusMarker, "1\n", "utf8");
         const closeStatusFail = await runSourceCliCommand({
-          args: ["close", pairStatusFail.borrowerId, "--json"],
+          args: ["close", pairStatusFail.borrowerId],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -2487,7 +2487,7 @@ exec ${JSON.stringify(realGit)} "$@"
           cExt.stdout,
         ).data;
         const closeExt = await runSourceCliCommand({
-          args: ["close", sesExt.sessionId, "--keep-worktree", "--json"],
+          args: ["close", sesExt.sessionId, "--keep-worktree"],
           cwd: ctx.repoDir,
           env: ctx.env,
         });
@@ -2529,7 +2529,7 @@ exec ${JSON.stringify(realGit)} "$@"
           },
           async (ctx) => {
             const gcRes = await runSourceCliCommand({
-              args: ["gc", "--idle-ms", "0", "--json"],
+              args: ["gc", "--idle-ms", "0"],
               cwd: ctx.repoDir,
               env: ctx.env,
             });

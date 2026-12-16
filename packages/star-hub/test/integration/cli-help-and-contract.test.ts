@@ -63,12 +63,14 @@ function testRuntime(options: {
 
 const structuredDataEnvelopeSchema = z.object({
   schemaVersion: z.literal("3"),
+  outputMode: z.literal("structured"),
   kind: z.literal("data"),
   data: z.unknown(),
 });
 
 const structuredFailureEnvelopeSchema = z.object({
   schemaVersion: z.literal("3"),
+  outputMode: z.literal("structured"),
   kind: z.literal("failure"),
   variant: z.string(),
   data: z.object({
@@ -98,7 +100,32 @@ const schemaInputDocSchema = z.object({
 });
 
 const schemaSummaryDocSchema = z.object({
-  examples: z.array(z.object({ argv: z.array(z.string()) })),
+  kind: z.literal("summary"),
+  schemaVersion: z.literal("7"),
+  outputs: z.object({
+    default: z.literal("structured"),
+    modes: z.record(
+      z.string(),
+      z.object({
+        format: z.enum(["structured", "text"]),
+        delivery: z.enum(["atomic", "stream"]),
+      }),
+    ),
+  }),
+  examples: z.array(
+    z
+      .object({
+        argv: z.array(z.string()),
+        outputMode: z.enum(["structured", "text"]).optional(),
+      })
+      .strict(),
+  ),
+  next: z.array(
+    z.object({
+      target: z.string(),
+      argv: z.array(z.string()),
+    }),
+  ),
 });
 
 function parseJsonUnknown(raw: string): unknown {
@@ -122,7 +149,7 @@ function parseStructuredFailure(stderr: string) {
 
 void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
   void it(
-    "documents standalone read-only scope, override precedence, token separation, STAR_MANAGED, snapshot freshness, and --json shorthand with matching Hub behavior",
+    "documents standalone read-only scope, override precedence, token separation, STAR_MANAGED, snapshot freshness, v7 schema discovery, and unified structured/text output modes with matching Hub behavior",
     { timeout: 60_000 },
     async (t) => {
       const rootHelp = testRuntime({ args: ["--help"] });
@@ -151,8 +178,87 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         helpText,
         /\b(?:outbox|workerPool|config\.json|compressedBlobBytes)\b/iu,
       );
-      assert.match(helpText, /--json/u);
-      assert.match(helpText, /--output=json/u);
+      assert.doesNotMatch(helpText, /--json/u);
+      assert.doesNotMatch(helpText, /--output=json/u);
+
+      // Traverse root --schema -> summary -> input/success/failures/wire:structured (all v7) without hardcoding total command count.
+      const rootSchemaRun = testRuntime({ args: ["--schema"] });
+      assert.equal(await runCli(rootSchemaRun.runtime), 0);
+      const rootSchema = z
+        .object({
+          kind: z.literal("directory"),
+          schemaVersion: z.literal("7"),
+          children: z.array(
+            z.object({
+              command: z.string(),
+              kind: z.enum(["group", "command"]),
+              nextArgv: z.array(z.string()),
+            }),
+          ),
+        })
+        .parse(parseJsonUnknown(rootSchemaRun.stdout()));
+      assert.ok(rootSchema.children.length >= 1);
+
+      for (const child of rootSchema.children) {
+        assert.equal(child.kind, "command");
+        assert.equal(child.nextArgv[0], child.command);
+        const summaryRun = testRuntime({ args: child.nextArgv });
+        assert.equal(await runCli(summaryRun.runtime), 0);
+        const summaryDoc = schemaSummaryDocSchema.parse(
+          parseJsonUnknown(summaryRun.stdout()),
+        );
+        assert.deepStrictEqual(
+          Object.keys(summaryDoc.outputs.modes).toSorted(),
+          ["structured", "text"],
+        );
+        for (const ex of summaryDoc.examples) {
+          assert.equal(ex.argv[0], child.command);
+          assert.notEqual(ex.argv[0], identity.commandName);
+          assert.equal("shell" in ex, false);
+        }
+        assert.equal(
+          summaryDoc.next.some((n) => n.target.endsWith(":json")),
+          false,
+        );
+        for (const nextItem of summaryDoc.next) {
+          const nextRun = testRuntime({ args: nextItem.argv });
+          assert.equal(await runCli(nextRun.runtime), 0);
+          const nextDoc = parseJsonUnknown(nextRun.stdout()) as {
+            readonly schemaVersion?: unknown;
+            readonly kind?: unknown;
+            readonly wire?: {
+              readonly data?: Record<
+                string,
+                {
+                  readonly properties?: {
+                    readonly schemaVersion?: { readonly const?: unknown };
+                  };
+                }
+              >;
+              readonly failure?: Record<
+                string,
+                {
+                  readonly properties?: {
+                    readonly schemaVersion?: { readonly const?: unknown };
+                  };
+                }
+              >;
+            };
+          };
+          assert.equal(nextDoc.schemaVersion, "7");
+          if (nextItem.target === "wire:structured") {
+            assert.equal(nextDoc.kind, "wire");
+            for (const dataSchema of Object.values(nextDoc.wire?.data ?? {})) {
+              assert.equal(dataSchema.properties?.schemaVersion?.const, "3");
+            }
+            for (const failureSchema of Object.values(
+              nextDoc.wire?.failure ?? {},
+            )) {
+              assert.equal(failureSchema.properties?.schemaVersion?.const, "3");
+            }
+          }
+        }
+      }
 
       const hub = await startBuiltHubServer();
       let observedReadHits = 0;
@@ -238,13 +344,14 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       );
       assert.match(echoFail.data.message, /\[REDACTED\]/u);
 
-      // STAR_MANAGED rejects all commands including --help, --version, and --schema before network I/O.
+      // STAR_MANAGED rejects all commands including --help, --version, --schema, and --output text in structured v3 JSON before network I/O.
       const hitsBeforeManaged = observedReadHits;
       for (const managedArgs of [
         ["--help"],
         ["--version"],
         ["--schema"],
         ["nodes"],
+        ["nodes", "--output", "text"],
       ]) {
         const managedRun = testRuntime({
           args: managedArgs,
@@ -262,20 +369,29 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       }
       assert.equal(observedReadHits, hitsBeforeManaged);
 
-      // --json shorthand matches --output=json.
-      const jsonShort = testRuntime({
-        args: ["nodes", "--json"],
+      // Default output matches explicit --output structured and --output=structured.
+      const defaultOut = testRuntime({
+        args: ["nodes"],
         env: validEnv,
       });
-      const jsonExplicit = testRuntime({
-        args: ["nodes", "--output=json"],
+      const explicitFlag = testRuntime({
+        args: ["nodes", "--output", "structured"],
         env: validEnv,
       });
-      assert.equal(await runCli(jsonShort.runtime), 0);
-      assert.equal(await runCli(jsonExplicit.runtime), 0);
+      const explicitEquals = testRuntime({
+        args: ["nodes", "--output=structured"],
+        env: validEnv,
+      });
+      assert.equal(await runCli(defaultOut.runtime), 0);
+      assert.equal(await runCli(explicitFlag.runtime), 0);
+      assert.equal(await runCli(explicitEquals.runtime), 0);
       assert.deepStrictEqual(
-        parseStructuredData(jsonShort.stdout(), hubNodesResponseSchema),
-        parseStructuredData(jsonExplicit.stdout(), hubNodesResponseSchema),
+        parseStructuredData(defaultOut.stdout(), hubNodesResponseSchema),
+        parseStructuredData(explicitFlag.stdout(), hubNodesResponseSchema),
+      );
+      assert.deepStrictEqual(
+        parseStructuredData(defaultOut.stdout(), hubNodesResponseSchema),
+        parseStructuredData(explicitEquals.stdout(), hubNodesResponseSchema),
       );
     },
   );
