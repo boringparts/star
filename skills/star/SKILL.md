@@ -1,30 +1,43 @@
 ---
 name: star
-description: Run, monitor, or recover local coding agent sessions with `star`.
+description: Dispatch, monitor, inspect, or export local coding agent sessions on a node with `star`.
 ---
 
 # Star
 
-In a Star-managed session (`STAR_MANAGED`), report back to the parent agent. Even `star --help` is blocked.
+In a managed session (`STAR_MANAGED=1`), report results to the outer caller. All `star` commands—including `--help` and `--schema`—are rejected before option parsing with structured `managedForbidden` JSON (`exit 1`) on stderr.
 
-Check `star <command> --help` for flags and `--schema` for response fields. For diagnostics without starting the daemon, use `star daemon status` or `star doctor --no-refresh`.
+## Output, errors, and `--schema` discovery
 
-## Dispatch
+- Output defaults to `--output structured` JSON (only `structured` and `text` modes exist). Pass `--output text` for concise human-readable diagnostics with actionable `Next:` error hints.
+- Error channels: business/runtime errors follow the selected `--output` mode (`exit 1`); invalid arguments/flags always write structured `usageFailure` JSON (`schemaVersion: "3"`) to stderr and exit `2` even with `--output text`; `STAR_MANAGED=1` always writes structured `managedForbidden` JSON (`exit 1`).
+- Discover contracts dynamically instead of guessing:
+  - `star --schema` (or `star daemon --schema`): command directory
+  - `star <cmd> --schema`: command summary and next selectors
+  - `--schema=input`, `--schema=success:structured`, `--schema=failures:structured`, `--schema=wire:structured`
+  - For streaming `star logs`, `--schema=success:structured` reports stream delivery only; use `--schema=records:structured` for milestone/control items and `--schema=wire:structured` for full line-delimited JSON stream frames.
 
-- Choose a harness and model with `star models`. Use `invoke` to start immediately, or `create` then `send` to prepare the workspace first.
-- `--workspace worktree` checks out committed `HEAD`, which must contain the selected subdirectory. Copy any required local edits into `workspace.worktreePath` before `send`, or use `--workspace inherit` to work in place.
-- The archive destination is fixed at creation. `star setup` takes precedence over the `STAR_HUB_URL` and `STAR_HUB_INGEST_TOKEN` pair at daemon startup. Caller settings must match the active daemon. Without a Hub, or with `--local-only`, data stays local.
-- Give each `create`, `invoke`, or `send` a unique `--request-id`. Recover a lost receipt by replaying the same command, ID, and inputs. For `invoke` or `send`, you can add `--detach`. Without a request ID, check `star list --all` before retrying.
+## Setup, diagnostics, and quota
 
-## Check the outcome
+- Passive checks that never start a stopped daemon: `star daemon status`, `star doctor --no-refresh`, `star daemon stop`, and `star setup` (hot-applies only if the daemon is running).
+- Run `star doctor` (`--refresh` default) to actively probe harnesses; check `overallStatus` (`ready`, `degraded`, `unhealthy`, `unknown`), `daemonRunning`, and `snapshotStatus`.
+- Persist Hub ingestion config with `star setup --hub-url <url> --token-stdin` (or `--no-hub`, `--auth-only`, `--apply`), or pass paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` at daemon startup. Persisted config takes precedence over env; caller env must match the active daemon unless `--local-only` is passed.
+- Inspect native quota snapshots with `star quota [--refresh] [--harness <name>]`; treat quotas as advisory only (historical 429s do not block dispatch).
 
-- `--detach` confirms acceptance. Save `sessionId` and `turnId`. Run `star wait <turnId>` and inspect `turns[].status`, `error`, and `targetDivergence`. Exit 0 includes failed, interrupted, and lost turns. With `--any`, other turns may still be running.
-- After `interrupt`, wait for a terminal state before editing shared files. A worker in `stopping` or `unknown` may still write.
-- For `unknown`, run `star status <turnId>` to recheck liveness and inspect `unknownReason` and `unknownDetail`. If a forced stop is authorized, `star close <sessionId> --force` can stop a verified single-session worker and mark the turn `lost`.
-- Before a follow-up turn, check `star status <sessionId>` for an open session with `nativeContextRecoverable: true`. Otherwise, collect partial work and start a new session.
+## Dispatch, wait, and follow-up
 
-## Preserve results
+- Discover enabled targets with `star models [--harness <name>]`. Use `star invoke` for create+run or `star create` then `star send` (supports `-p <text>` or `--prompt-stdin` for multi-line/large prompts, `--effort <level>`, `--detach`, and `--request-id <id>`).
+- `--workspace worktree` checks out committed `HEAD` (which must contain any relative `--cwd`). Copy uncommitted local edits into `workspace.worktreePath` before `send`, or use `--workspace inherit`.
+- Pass a unique `--request-id` on `create`/`invoke`/`send` so ambiguous transport failures can replay safely with identical inputs; otherwise inspect `star list --all` first.
+- Wait with `star wait <ids...> [--timeout-ms <ms>] [--all|--any]`:
+  - Exit `0` means the wait condition settled—**inspect `turns[].status`, `error`, and `targetDivergence`** because `failed`, `interrupted`, and `lost` still satisfy exit `0`. With `--any`, unselected turns may keep running.
+  - Exit `1` means `timedOut` or `blockedByUnknown` (check `PendingTurns` and `UnknownTurns`).
+- Wait for terminal settlement after `star interrupt` before editing shared files (`stopping`/`unknown` workers may still write). For `unknown` turns, `star status <turnId>` re-verifies process exit; `star close <id> --force` or `star kill <id>` stops confirmed single-session workers and settles the turn as `lost`.
+- Before follow-up `star send <sessionId>`, inspect `star status <sessionId>`: confirm `lifecycle=open`, no active turn, and follow-up readiness (`turnCount === 0` is unstarted and ready for its first turn; `turnCount > 0 && !nativeContextRecoverable` cannot resume—start a new session). Compare requested target/selection (`effortSelection`) against `observedTarget` (`unobserved` means not observed by the harness, never catalog `defaultEffort`) and `targetDivergence`.
 
-Inspect commits, local edits, and untracked files before cleanup. Interruptions leave partial changes in place. `close`, `kill`, and `gc` can remove clean worktrees, including ignored files. Use `--keep-worktree` with `close` or `kill` to retain the checkout.
+## Inspect history, live Git, export, and cleanup
 
-Export local transcripts with `star export --session <id> --out <dir>` to a new directory or one without `transcript.jsonl` or `attachments`; existing export items are never overwritten (`EXPORT_DESTINATION_EXISTS`), while unrelated files stay intact. `--strict` checks local records only. Verify Hub synchronization separately.
+- Query local history with `star list` (filters + `--limit`/`--cursor`), `star turns <sessionId>`, `star logs <id> [--tail N|--after-seq N] [--follow]`, `star tools <id>`, `star tool <id> <toolCallId>`, `star ledger <id>`, `star transcript <id>`, `star entry <entryId>`, and `star attachment <attachmentId> --out <file>`. Pass `nextCursor` verbatim (`NextCursor:` in text mode).
+- Inspect live workspace edits, status, and commits directly with native `git` inside `workspace.effectiveCwd` / `worktreePath` on this node; `baseCommit` and closed-worktree `reclamation` fields (`commitHash`, `preservedGitRef`) are historical boundary markers, not live Git state.
+- Export offline transcripts with `star export --session <id> --out <dir> [--strict]`. Existing `transcript.jsonl` or `attachments` entries refuse without overwriting (`EXPORT_DESTINATION_EXISTS`); unrelated files remain intact. **`--strict` verifies local records only** and does **NOT** prove Hub archive sync—check `archiveSync` (`state: "confirmed"`, `pendingCount: 0`; note `nodeLastContactAt` is node-level contact, not per-turn proof).
+- Use `--keep-worktree` with `close`/`kill` to keep clean worktrees; `gc` reclaims only idle workers and verified clean closed/orphan worktrees.

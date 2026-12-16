@@ -223,7 +223,9 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
       shortAlias: "-V",
     }),
     schema: schemaCapability({
-      description: text.line("Inspect command contracts and wire schemas."),
+      description: text.line(
+        "Inspect command directories (--schema), command summaries (<cmd> --schema), or JSON schemas (--schema=input|success:structured|failures:structured|records:structured|wire:structured).",
+      ),
     }),
     usageFailureExitCode: 2,
     commands: {
@@ -235,8 +237,8 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Standalone read-only query client: requires no local star daemon, local node configuration, or coding harnesses.",
           "Connection and token scope: --hub-url <url> overrides STAR_HUB_READ_URL (http:// or https:// base URL without credentials, query string, or fragment) and --token <token> overrides STAR_HUB_READ_TOKEN; explicit overrides never fall back to environment variables on invalid or unreachable values. Use a read-only token, not a node ingest token (STAR_HUB_INGEST_TOKEN returns HTTP 403 FORBIDDEN); active bearer tokens are redacted ([REDACTED]) in failure diagnostics.",
-          "Managed sub-agent guard: when STAR_MANAGED=1 or true, every invocation (including --help, --version, and --schema) fails immediately with exit code 1 (MANAGED_RECURSION_FORBIDDEN) before any network or disk operation.",
-          "Snapshot freshness & output: queries return each node's last acknowledged archive/heartbeat snapshot rather than live daemon state (local_only sessions and pending archive uploads not yet acknowledged by this Hub are absent). Output defaults to structured JSON (--output structured); pass --output text for human-readable output, or --schema to inspect full contracts.",
+          'Managed sub-agent guard & error layering: when STAR_MANAGED=1 or true, every invocation (including --help, --version, and --schema) fails before option parsing with exit code 1 (MANAGED_RECURSION_FORBIDDEN, structured JSON on stderr). Invalid options/arguments emit structured usageFailure JSON (schemaVersion "3") on stderr and exit 2 even when --output text is set; runtime errors follow the selected --output mode (structured JSON or human-readable text with Next: guidance) on stderr and exit 1.',
+          "Snapshot freshness, output & schema discovery: queries return each node's last acknowledged archive/heartbeat snapshot rather than live daemon state (local_only sessions and pending archive uploads not yet acknowledged by this Hub are absent). Output defaults to structured JSON (--output structured); pass --output text for human-readable output. For contracts, root --schema returns the command directory, <cmd> --schema returns a command summary, and `--schema=input`, `--schema=success:structured`, `--schema=failures:structured`, or `--schema=wire:structured` inspects exact schemas (for streaming `logs`, use `--schema=records:structured` for milestone items and `--schema=wire:structured` for the full stream format).",
         ]),
       },
 
@@ -926,6 +928,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           `Filtering order: scope (<sessionId | turnId>) -> \`--after-seq <seq>\` (strictly \`sequence > seq\`) -> \`--tail <n>\` (1..${MAX_MILESTONES_TAIL.toLocaleString("en-US")}). Omitting both \`--tail\` and \`--after-seq\` replays up to the latest ${String(DEFAULT_MILESTONES_TAIL)} milestones; passing \`--after-seq\` without \`--tail\` streams all matching milestones above \`seq\`.`,
           "Session-scoped queries include session-level milestones with no turnId (such as session.created and session.closed). Turn-scoped queries include only milestones belonging to that turn.",
           "Structured mode emits JSONL stream frames (`record` with variant `milestone`, followed by one `streamSuccess` on normal completion, including 0 matches; errors leave already-written lines intact without `streamSuccess`). Text mode prints `[seq=<n>]` lines with no JSON trailer.",
+          "Schema discovery: `--schema=success:structured` describes stream delivery only; inspect milestone record schemas with `--schema=records:structured` and full stream frame schemas with `--schema=wire:structured`.",
         ]),
         examples: [
           {

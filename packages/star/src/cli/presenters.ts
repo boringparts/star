@@ -347,6 +347,14 @@ export function presentLocalAttachmentFailureText(payload: {
       ),
     );
   }
+  lines.push(
+    payload.attachment?.externalUri !== undefined
+      ? toSingleSafeLine(
+          `Next: Fetch the referenced resource from '${payload.attachment.externalUri}' directly if accessible, or inspect the parent entry via 'star transcript <id>' and 'star entry <entryId>'.`,
+          "Next: Inspect the parent entry via 'star entry <entryId>'.",
+        )
+      : "Next: Inspect the parent entry via 'star transcript <id>' and 'star entry <entryId>' to check attachment metadata.",
+  );
   return text.lines(lines);
 }
 
@@ -428,18 +436,18 @@ export function presentLocalLedgerText(payload: LedgerPageResponse) {
   ];
   if (payload.items.length === 0) {
     lines.push("  (no usage ledger entries recorded)");
-    return text.lines(lines);
-  }
-  for (const entry of payload.items) {
-    lines.push(formatUsageEntryLine(entry));
-    if (entry.nativeUsage !== undefined) {
-      lines.push(
-        `    NativeUsage: ${toSingleSafeLine(JSON.stringify(entry.nativeUsage), "{}")}`,
-      );
+  } else {
+    for (const entry of payload.items) {
+      lines.push(formatUsageEntryLine(entry));
+      if (entry.nativeUsage !== undefined) {
+        lines.push(
+          `    NativeUsage: ${toSingleSafeLine(JSON.stringify(entry.nativeUsage), "{}")}`,
+        );
+      }
     }
-  }
-  for (const snapshot of payload.quotaSnapshots) {
-    lines.push(...formatLinkedQuotaSnapshotLines(snapshot));
+    for (const snapshot of payload.quotaSnapshots) {
+      lines.push(...formatLinkedQuotaSnapshotLines(snapshot));
+    }
   }
   if (payload.nextCursor !== undefined) {
     lines.push(`NextCursor: ${payload.nextCursor}`);
@@ -512,11 +520,61 @@ export function presentModelsText(payload: ModelsResponse) {
   return text.lines(lines);
 }
 
+function quotaWindowsEqual(
+  left: readonly QuotaWindow[] | undefined,
+  right: readonly QuotaWindow[] | undefined,
+): boolean {
+  if (
+    left === undefined ||
+    right === undefined ||
+    left.length !== right.length
+  ) {
+    return false;
+  }
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 export function presentQuotaText(payload: QuotaResponse) {
   const lines: [string, ...string[]] = [
     `Quota: node=${payload.nodeId} observed=${payload.observedAt} refreshed=${String(payload.refreshed)} snapshots=${String(payload.snapshots.length)} states=${String(payload.harnessStates.length)}`,
   ];
+  const snapshotsByHarness = new Map<string, QuotaSnapshot[]>();
+  for (const snap of payload.snapshots) {
+    const group = snapshotsByHarness.get(snap.harness) ?? [];
+    group.push(snap);
+    snapshotsByHarness.set(snap.harness, group);
+  }
+  const renderedHarnesses = new Set<string>();
+
+  const appendSnapshotLines = (
+    snap: QuotaSnapshot,
+    sourceLabel?: string,
+  ): void => {
+    const errParts: string[] = [];
+    if (snap.authError !== undefined) {
+      errParts.push(
+        `authError=${toSingleSafeLine(snap.authError, snap.authError)}`,
+      );
+    }
+    if (snap.rateLimitError !== undefined) {
+      errParts.push(
+        `rateLimitError=${toSingleSafeLine(snap.rateLimitError, snap.rateLimitError)}`,
+      );
+    }
+    const errSuffix = errParts.length > 0 ? ` ${errParts.join(" ")}` : "";
+    const tag = sourceLabel !== undefined ? ` (${sourceLabel})` : "";
+    lines.push(
+      `Harness ${snap.harness}: snapshot=${snap.snapshotId} observed=${snap.observedAt}${errSuffix}${tag}`,
+    );
+    for (const win of snap.windows) {
+      lines.push(formatQuotaWindowLine(win));
+    }
+  };
+
   for (const st of payload.harnessStates) {
+    renderedHarnesses.add(st.harness);
+    const matchingSnaps = snapshotsByHarness.get(st.harness) ?? [];
+    const latestSnap = matchingSnaps[0];
     const parts = [
       `HarnessState ${st.harness}:`,
       ...(st.lastRefreshOutcome !== undefined
@@ -543,30 +601,61 @@ export function presentQuotaText(payload: QuotaResponse) {
         : []),
     ];
     lines.push(parts.join(" "));
-    if (st.lastValidWindows !== undefined) {
+
+    if (st.lastRefreshOutcome === "probe_failed") {
+      const reason =
+        st.lastRefreshError ??
+        st.rateLimitError ??
+        st.authError ??
+        "refresh probe failed";
+      const hasHistorical =
+        (st.lastValidWindows?.length ?? 0) > 0 ||
+        matchingSnaps.some((snap) => snap.windows.length > 0);
+      const collectedAt =
+        st.lastValidObservedAt ?? latestSnap?.observedAt ?? "unknown";
+      const sourceRef =
+        latestSnap !== undefined && latestSnap.windows.length > 0
+          ? ` snapshot=${latestSnap.snapshotId}`
+          : "";
+      lines.push(
+        `  WARNING: probe_failed for ${st.harness} (${toSingleSafeLine(reason, reason)}); ${hasHistorical ? `falling back to historical valid windows (collectedAt=${collectedAt}${sourceRef})` : "no historical valid windows available"}.`,
+      );
+    }
+
+    const validMatchedBySnapshot =
+      st.lastValidWindows !== undefined &&
+      matchingSnaps.some((snap) =>
+        quotaWindowsEqual(snap.windows, st.lastValidWindows),
+      );
+
+    for (const snap of matchingSnaps) {
+      const isFallbackSource =
+        st.lastRefreshOutcome === "probe_failed" &&
+        snap.windows.length > 0 &&
+        quotaWindowsEqual(snap.windows, st.lastValidWindows);
+      appendSnapshotLines(
+        snap,
+        isFallbackSource ? "historical fallback source" : undefined,
+      );
+    }
+
+    if (
+      st.lastValidWindows !== undefined &&
+      st.lastValidWindows.length > 0 &&
+      !validMatchedBySnapshot
+    ) {
+      lines.push(
+        `  HistoricalValidWindows (${st.harness}, collectedAt=${st.lastValidObservedAt ?? "unknown"}):`,
+      );
       for (const win of st.lastValidWindows) {
         lines.push(formatQuotaWindowLine(win));
       }
     }
   }
+
   for (const snap of payload.snapshots) {
-    const errParts: string[] = [];
-    if (snap.authError !== undefined) {
-      errParts.push(
-        `authError=${toSingleSafeLine(snap.authError, snap.authError)}`,
-      );
-    }
-    if (snap.rateLimitError !== undefined) {
-      errParts.push(
-        `rateLimitError=${toSingleSafeLine(snap.rateLimitError, snap.rateLimitError)}`,
-      );
-    }
-    const errSuffix = errParts.length > 0 ? ` ${errParts.join(" ")}` : "";
-    lines.push(
-      `Harness ${snap.harness}: observed=${snap.observedAt}${errSuffix}`,
-    );
-    for (const win of snap.windows) {
-      lines.push(formatQuotaWindowLine(win));
+    if (!renderedHarnesses.has(snap.harness)) {
+      appendSnapshotLines(snap);
     }
   }
   return text.lines(lines);
@@ -588,12 +677,26 @@ export function presentDoctorText(payload: DoctorResponse) {
   const overallLabel = payload.overallStatus ?? (ok ? "ready" : "unhealthy");
   const snapshotStatusLabel = payload.snapshotStatus ?? "live";
   const lines: [string, ...string[]] = [
-    `Doctor: ok=${String(ok)} overallStatus=${overallLabel} daemonRunning=${daemonRunningLabel} node=${nodeLabel} pid=${pidLabel} tracing=${String(diagnostics?.tracingEnabled ?? false)}`,
+    `Doctor: overallStatus=${overallLabel} ok=${String(ok)} daemonRunning=${daemonRunningLabel} snapshotStatus=${snapshotStatusLabel} node=${nodeLabel} pid=${pidLabel} tracing=${String(diagnostics?.tracingEnabled ?? false)}`,
   ];
-  if (payload.observedCwd !== undefined || payload.observedAt !== undefined) {
-    lines.push(
-      `Observation: snapshotAvailable=${String(payload.snapshotAvailable ?? true)} snapshotStatus=${snapshotStatusLabel}${payload.observedCwd !== undefined ? ` observedCwd=${payload.observedCwd}` : ""}${payload.observedAt !== undefined ? ` observedAt=${payload.observedAt}` : ""}${payload.nodeReportedCwd !== undefined ? ` nodeReportedCwd=${payload.nodeReportedCwd}` : ""}`,
-    );
+  const observationParts: string[] = [];
+  if (payload.snapshotAvailable === false) {
+    observationParts.push("snapshotAvailable=false");
+  }
+  if (payload.observedCwd !== undefined) {
+    observationParts.push(`observedCwd=${payload.observedCwd}`);
+  }
+  if (payload.observedAt !== undefined) {
+    observationParts.push(`observedAt=${payload.observedAt}`);
+  }
+  if (
+    payload.nodeReportedCwd !== undefined &&
+    payload.nodeReportedCwd !== payload.observedCwd
+  ) {
+    observationParts.push(`nodeReportedCwd=${payload.nodeReportedCwd}`);
+  }
+  if (observationParts.length > 0) {
+    lines.push(`Observation: ${observationParts.join(" ")}`);
   }
   if (payload.snapshotMessage !== undefined) {
     lines.push(
@@ -601,7 +704,7 @@ export function presentDoctorText(payload: DoctorResponse) {
     );
   } else if (overallLabel === "unknown") {
     lines.push(
-      "SnapshotNote: Harnesses have not been probed for this directory yet; run 'star doctor' to probe harnesses.",
+      "SnapshotNote: Harnesses have not been probed for this directory yet; run 'star doctor' to probe harnesses or 'star models' to refresh the model catalog.",
     );
   }
   if (payload.harnessesSummary !== undefined) {
@@ -636,9 +739,15 @@ export function presentDoctorText(payload: DoctorResponse) {
     lines.push(
       `Worktrees: dir=${sc.worktreesDir} ownership=${sc.worktreeOwnershipStatus}${sc.worktreeOwnershipError !== undefined ? ` error=${toSingleSafeLine(sc.worktreeOwnershipError, sc.worktreeOwnershipError)}` : ""}`,
     );
-    lines.push(
-      `Permissions: configTooBroad=${String(sc.configPermissionsTooBroad)}${sc.configPermissionsMode !== undefined ? ` configMode=${sc.configPermissionsMode}` : ""} identityTooBroad=${String(sc.identityPermissionsTooBroad)}${sc.identityPermissionsMode !== undefined ? ` identityMode=${sc.identityPermissionsMode}` : ""}`,
-    );
+    if (sc.configPermissionsTooBroad || sc.identityPermissionsTooBroad) {
+      lines.push(
+        `Permissions: configTooBroad=${String(sc.configPermissionsTooBroad)}${sc.configPermissionsMode !== undefined ? ` configMode=${sc.configPermissionsMode}` : ""} identityTooBroad=${String(sc.identityPermissionsTooBroad)}${sc.identityPermissionsMode !== undefined ? ` identityMode=${sc.identityPermissionsMode}` : ""}`,
+      );
+    } else {
+      lines.push(
+        `Permissions: ok (config=${sc.configPermissionsMode ?? "-"}, identity=${sc.identityPermissionsMode ?? "-"})`,
+      );
+    }
     for (const warning of sc.warnings) {
       lines.push(`Warning: ${toSingleSafeLine(warning, warning)}`);
     }
@@ -746,35 +855,35 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
   ];
   if (payload.items.length === 0) {
     lines.push("  No turns recorded for this session.");
-    return text.lines(lines);
-  }
-  for (const t of payload.items) {
-    const parts: string[] = [
-      `#${String(t.turnSeq)} ${t.turnId}`,
-      `status=${t.status}`,
-      `startedAt=${t.startedAt}`,
-      `endedAt=${t.endedAt ?? "-"}`,
-      `gap=${String(t.hasTranscriptGap)}`,
-      `prompt=${t.hasPromptText ? "yes" : "no"}`,
-      `result=${t.hasResultText ? "yes" : "no"}`,
-    ];
-    if (t.targetDivergence !== undefined) {
-      const obs = t.targetDivergence.observed;
-      const obsParts = [
-        ...(obs.model !== undefined ? [`model=${obs.model}`] : []),
-        ...(obs.effort !== undefined ? [`effort=${obs.effort}`] : []),
+  } else {
+    for (const t of payload.items) {
+      const parts: string[] = [
+        `#${String(t.turnSeq)} ${t.turnId}`,
+        `status=${t.status}`,
+        `startedAt=${t.startedAt}`,
+        `endedAt=${t.endedAt ?? "-"}`,
+        `gap=${String(t.hasTranscriptGap)}`,
+        `prompt=${t.hasPromptText ? "yes" : "no"}`,
+        `result=${t.hasResultText ? "yes" : "no"}`,
       ];
-      const divDetail = `${t.targetDivergence.reason ?? "target_diverged"}:${obsParts.join(",") || "observed"}`;
-      parts.push(
-        `divergence=${toSingleSafeLine(divDetail, "target_diverged")}`,
-      );
+      if (t.targetDivergence !== undefined) {
+        const obs = t.targetDivergence.observed;
+        const obsParts = [
+          ...(obs.model !== undefined ? [`model=${obs.model}`] : []),
+          ...(obs.effort !== undefined ? [`effort=${obs.effort}`] : []),
+        ];
+        const divDetail = `${t.targetDivergence.reason ?? "target_diverged"}:${obsParts.join(",") || "observed"}`;
+        parts.push(
+          `divergence=${toSingleSafeLine(divDetail, "target_diverged")}`,
+        );
+      }
+      if (t.error !== undefined) {
+        parts.push(
+          `error=${t.error.code}:${toSingleSafeLine(t.error.message, t.error.code)}`,
+        );
+      }
+      lines.push(parts.join("  "));
     }
-    if (t.error !== undefined) {
-      parts.push(
-        `error=${t.error.code}:${toSingleSafeLine(t.error.message, t.error.code)}`,
-      );
-    }
-    lines.push(parts.join("  "));
   }
   if (payload.nextCursor !== undefined) {
     lines.push(`NextCursor: ${payload.nextCursor}`);
