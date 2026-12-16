@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { z } from "zod";
+
 import {
   packageRoot,
   runSourceCliCommand,
@@ -491,6 +493,44 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         } finally {
           rmSync(coldSockDir, { recursive: true, force: true });
         }
+
+        // Verify `models --harness` is projected in help and input schema, and rejects empty `--harness ""` with usageFailure (exit 2).
+        const modelsHelp = await runSourceCliCommand({
+          args: ["models", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(modelsHelp.exitCode, 0, modelsHelp.stderr);
+        assert.match(modelsHelp.stdout, /--harness/u);
+
+        const modelsInputSchema = await runSourceCliCommand({
+          args: ["models", "--schema=input"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(modelsInputSchema.exitCode, 0, modelsInputSchema.stderr);
+        const modelsInputDoc = z
+          .object({
+            input: z.object({
+              inputSchema: z.object({
+                properties: z.object({
+                  harness: z.object({ type: z.string() }),
+                }),
+              }),
+            }),
+          })
+          .parse(JSON.parse(modelsInputSchema.stdout));
+        assert.equal(
+          modelsInputDoc.input.inputSchema.properties.harness.type,
+          "string",
+        );
+
+        const emptyHarnessCli = await runSourceCliCommand({
+          args: ["models", "--harness", ""],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(emptyHarnessCli.exitCode, 2);
       });
     },
   );

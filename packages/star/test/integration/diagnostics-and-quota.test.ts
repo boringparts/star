@@ -15,6 +15,8 @@ import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { hubNodeDetailResponseSchema } from "@star/protocol";
+
 import { createStarClient, isStarClientError } from "../../src/client/index.ts";
 import { buildIsolatedPathWithoutHarnesses } from "../support/codex-test-env.ts";
 import {
@@ -553,6 +555,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
         assert.equal(coldDoctorCli.exitCode, 0, coldDoctorCli.stderr);
         const coldDoctor = parseJson<{
           readonly ok: boolean;
+          readonly overallStatus?: string;
           readonly daemonRunning: boolean;
           readonly snapshotAvailable: boolean;
           readonly snapshotStatus: string;
@@ -562,6 +565,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           readonly storageCheck?: { readonly dbExists: boolean };
         }>(coldDoctorCli.stdout).data;
         assert.equal(coldDoctor.ok, false);
+        assert.equal(coldDoctor.overallStatus, "unhealthy");
         assert.equal(coldDoctor.daemonRunning, false);
         assert.equal(coldDoctor.snapshotAvailable, false);
         assert.equal(coldDoctor.snapshotStatus, "missing_daemon_stopped");
@@ -574,6 +578,16 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           false,
         );
         assert.equal(existsSync(probeLogPath), false);
+
+        const coldDoctorTextCli = await runSourceCliCommand({
+          args: ["doctor", "--no-refresh", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(coldDoctorTextCli.exitCode, 0, coldDoctorTextCli.stderr);
+        assert.match(coldDoctorTextCli.stdout, /overallStatus=unhealthy/u);
+        assert.match(coldDoctorTextCli.stdout, /daemonRunning=false/u);
+        assert.match(coldDoctorTextCli.stdout, /not running/iu);
 
         // SDK doctor({ refresh: false }) on cold stopped state matches CLI identically.
         const sdk = createStarClient({ cwd: envCtx.repoDir, env: envCtx.env });
@@ -637,12 +651,32 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
 
         const runningColdDoctor = await sdk.doctor({ refresh: false });
         assert.equal(runningColdDoctor.ok, false);
+        assert.equal(runningColdDoctor.overallStatus, "unknown");
         assert.equal(runningColdDoctor.daemonRunning, true);
         assert.equal(runningColdDoctor.snapshotAvailable, false);
         assert.equal(runningColdDoctor.snapshotStatus, "missing_cold_cache");
         assert.equal(runningColdDoctor.harnessesSummary?.probeTriggered, false);
         assert.equal(runningColdDoctor.harnessesSummary?.harnesses.length, 0);
         assert.match(runningColdDoctor.snapshotMessage ?? "", /star doctor/iu);
+        assert.match(
+          runningColdDoctor.snapshotMessage ?? "",
+          /not been probed/iu,
+        );
+        assert.equal(existsSync(probeLogPath), false);
+
+        const runningColdDoctorText = await runSourceCliCommand({
+          args: ["doctor", "--no-refresh", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(
+          runningColdDoctorText.exitCode,
+          0,
+          runningColdDoctorText.stderr,
+        );
+        assert.match(runningColdDoctorText.stdout, /overallStatus=unknown/u);
+        assert.match(runningColdDoctorText.stdout, /ok=false/u);
+        assert.match(runningColdDoctorText.stdout, /not been probed/iu);
         assert.equal(existsSync(probeLogPath), false);
 
         // 3. Explicit active doctor probes once and caches per directory; follow-up doctor --no-refresh reuses cache without spawning.
@@ -817,6 +851,8 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
 
           // Unprobed projectC stays cold on doctor --no-refresh even though projectA/B and warmTelemetry ran.
           const coldC = await sdk.doctor({ cwd: projectC, refresh: false });
+          assert.equal(coldC.ok, false);
+          assert.equal(coldC.overallStatus, "unknown");
           assert.equal(coldC.snapshotAvailable, false);
           assert.equal(coldC.snapshotStatus, "missing_cold_cache");
           assert.equal(coldC.observedCwd, realpathSync(projectC));
@@ -1864,6 +1900,827 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
         assert.equal(waited.satisfied, true);
         assert.equal(waited.turns[0]?.status, "completed");
         await sdk.closeSession({ sessionId: slowTurn.session.sessionId });
+      },
+    );
+  });
+
+  void it("scopes models --harness before probing, avoids spawning unrelated harnesses, and handles missing or failing harnesses without fallback", async (t) => {
+    await withIsolatedTestEnv(
+      t,
+      {
+        initGit: true,
+        installMcode: false,
+        installAgy: false,
+      },
+      async (envCtx) => {
+        const spawnLogPath = path.join(envCtx.rootDir, "harness-spawns.log");
+        const probeActionLogPath = path.join(
+          envCtx.rootDir,
+          "harness-probe-actions.log",
+        );
+        const codexModePath = path.join(envCtx.rootDir, "codex-probe.mode");
+        writeFileSync(codexModePath, "ready_v1\n", "utf8");
+
+        const codexScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+const spawnLogPath = ${JSON.stringify(spawnLogPath)};
+const actionLogPath = ${JSON.stringify(probeActionLogPath)};
+const modePath = ${JSON.stringify(codexModePath)};
+fs.appendFileSync(spawnLogPath, "codex:" + process.argv.slice(2).join(" ") + "\\n", "utf8");
+const mode = fs.existsSync(modePath) ? fs.readFileSync(modePath, "utf8").trim() : "ready_v1";
+if (mode === "spawn_failed") {
+  process.stderr.write("codex crashed before handshake\\n");
+  process.exit(1);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    send({ jsonrpc: "2.0", id: req.id, result: { userAgent: "codex-cli/0.177.0" } });
+    return;
+  }
+  if (req.method === "account/read") {
+    send({ jsonrpc: "2.0", id: req.id, result: { account: { email: "user@example.com" }, requiresOpenaiAuth: true } });
+    return;
+  }
+  if (req.method === "config/read") {
+    send({ jsonrpc: "2.0", id: req.id, result: { config: { model_provider: "openai" } } });
+    return;
+  }
+  if (req.method === "account/rateLimits/read") {
+    send({ jsonrpc: "2.0", id: req.id, result: { rateLimits: {} } });
+    return;
+  }
+  if (req.method === "model/list") {
+    fs.appendFileSync(actionLogPath, "codex:model/list\\n", "utf8");
+    const modelId = mode === "ready_v2" ? "gpt-5-codex-v2" : "gpt-5-codex-v1";
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        data: [
+          {
+            id: modelId,
+            model: modelId,
+            displayName: modelId,
+            supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+            defaultReasoningEffort: "low",
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+  }
+});
+`;
+        writeExecutableScript(path.join(envCtx.binDir, "codex"), codexScript);
+
+        const installSpyScript = (name: string, versionOutput: string) => {
+          if (name === "opencode") {
+            const spy = `#!/usr/bin/env node
+const fs = require("node:fs");
+const http = require("node:http");
+fs.appendFileSync(${JSON.stringify(spawnLogPath)}, "opencode:" + process.argv.slice(2).join(" ") + "\\n", "utf8");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write(${JSON.stringify(`${versionOutput}\n`)});
+  process.exit(0);
+}
+const portFlagIdx = args.indexOf("--port");
+const requestedPort = portFlagIdx >= 0 ? Number(args[portFlagIdx + 1]) : 0;
+const password = process.env.OPENCODE_PASSWORD || "";
+const authExpected = "Basic " + Buffer.from("opencode:" + password).toString("base64");
+const server = http.createServer((req, res) => {
+  if (req.headers.authorization !== authExpected) {
+    res.writeHead(401).end("unauthorized");
+    return;
+  }
+  const url = new URL(req.url || "/", "http://127.0.0.1");
+  if (url.pathname === "/api/info") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+    return;
+  }
+  if (url.pathname === "/api/event") {
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+    res.flushHeaders?.();
+    res.write("data: " + JSON.stringify({ id: "oc_conn", type: "server.connected", data: { stream: "s1" } }) + "\\n\\n");
+    return;
+  }
+  if (url.pathname === "/api/plugin") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "p1", name: "core", version: "1.0.0", state: { status: "active" } }] }));
+    return;
+  }
+  if (url.pathname === "/api/provider" || url.pathname === "/api/model") {
+    fs.appendFileSync(${JSON.stringify(probeActionLogPath)}, "opencode:" + url.pathname + "\\n", "utf8");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [] }));
+    return;
+  }
+  if (url.pathname === "/api/experimental/usage/limits") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: {} }));
+    return;
+  }
+  res.writeHead(404).end();
+});
+server.listen(Number.isFinite(requestedPort) ? requestedPort : 0, "127.0.0.1", () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + String(addr.port) }) + "\\n");
+});
+process.on("SIGTERM", () => {
+  server.closeAllConnections?.();
+  server.close(() => process.exit(0));
+});
+`;
+            writeExecutableScript(path.join(envCtx.binDir, name), spy);
+            return;
+          }
+          const spy = `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(spawnLogPath)}, ${JSON.stringify(`${name}:`)} + process.argv.slice(2).join(" ") + "\\n", "utf8");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write(${JSON.stringify(`${versionOutput}\n`)});
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(probeActionLogPath)}, ${JSON.stringify(`${name}:session`)} + "\\n", "utf8");
+process.exit(1);
+`;
+          writeExecutableScript(path.join(envCtx.binDir, name), spy);
+        };
+        installSpyScript("opencode", "2.4.5");
+        installSpyScript("agy", "agy 1.5.30");
+        installSpyScript("mcode", "mcode 0.8.8");
+
+        const sdk = createStarClient({ cwd: envCtx.repoDir, env: envCtx.env });
+        await assert.rejects(
+          () => sdk.listModels({ harness: "" }),
+          (err) => isStarClientError(err) && err.code === "INVALID_ARGUMENT",
+        );
+
+        // 1. Cold auto-start via scoped `models --harness codex`: must probe ONLY codex catalog (never opencode/agy/mcode catalog).
+        //    (Independent daemon-startup background quota warmup may check binary versions/quotas, not catalog probes.)
+        const scopedCli = await runSourceCliCommand({
+          args: ["models", "--harness", "codex"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(scopedCli.exitCode, 0, scopedCli.stderr);
+        const scopedBody = parseJson<{
+          readonly harnesses: readonly {
+            readonly harness: string;
+            readonly status: string;
+          }[];
+          readonly models: readonly {
+            readonly harness: string;
+            readonly model: string;
+          }[];
+        }>(scopedCli.stdout).data;
+        assert.deepStrictEqual(
+          scopedBody.harnesses.map((h) => [h.harness, h.status]),
+          [["codex", "ready"]],
+        );
+        assert.deepStrictEqual(
+          scopedBody.models.map((m) => [m.harness, m.model]),
+          [["codex", "gpt-5-codex-v1"]],
+        );
+        const actionsAfterInitial = readFileSync(probeActionLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean);
+        assert.deepStrictEqual(actionsAfterInitial, ["codex:model/list"]);
+
+        // Wait for one-time startup background quota warmup to settle so subsequent spawnLog assertions
+        // isolate spawns strictly caused by our scoped `models` requests.
+        const settleDeadline = Date.now() + 8000;
+        while (Date.now() < settleDeadline) {
+          const q = await sdk.getQuota({ refresh: false });
+          const ocState = q.harnessStates.find((s) => s.harness === "opencode");
+          const codexState = q.harnessStates.find((s) => s.harness === "codex");
+          if (
+            ocState?.lastRefreshOutcome !== undefined &&
+            codexState?.lastRefreshOutcome !== undefined
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+
+        // 2. Subsequent cached query (`refresh: false`) hits codex cache with ZERO spawns of any binary.
+        writeFileSync(spawnLogPath, "", "utf8");
+        const cachedCodex = await sdk.listModels({
+          harness: "codex",
+          refresh: false,
+        });
+        assert.equal(cachedCodex.harnesses.length, 1);
+        assert.equal(cachedCodex.models[0]?.model, "gpt-5-codex-v1");
+        assert.equal(readFileSync(spawnLogPath, "utf8"), "");
+
+        // 3. Scoped --refresh updates ONLY codex and still launches zero unrelated binaries.
+        writeFileSync(spawnLogPath, "", "utf8");
+        writeFileSync(codexModePath, "ready_v2\n", "utf8");
+        const refreshedCodex = await runSourceCliCommand({
+          args: ["models", "--harness", "codex", "--refresh"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(refreshedCodex.exitCode, 0, refreshedCodex.stderr);
+        const refreshedBody = parseJson<{
+          readonly harnesses: readonly {
+            readonly harness: string;
+            readonly status: string;
+          }[];
+          readonly models: readonly {
+            readonly harness: string;
+            readonly model: string;
+          }[];
+        }>(refreshedCodex.stdout).data;
+        assert.deepStrictEqual(
+          refreshedBody.harnesses.map((h) => [h.harness, h.status]),
+          [["codex", "ready"]],
+        );
+        assert.deepStrictEqual(
+          refreshedBody.models.map((m) => [m.harness, m.model]),
+          [["codex", "gpt-5-codex-v2"]],
+        );
+        const spawnsAfterRefresh = readFileSync(spawnLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean);
+        assert.ok(spawnsAfterRefresh.length >= 1);
+        assert.equal(
+          spawnsAfterRefresh.every((line) => line.startsWith("codex:")),
+          true,
+          `Expected only codex spawns on --refresh, got: ${spawnsAfterRefresh.join(", ")}`,
+        );
+
+        // 4. Failing or missing specified harness returns single-harness failure health + empty models without fallback.
+        writeFileSync(spawnLogPath, "", "utf8");
+        writeFileSync(codexModePath, "spawn_failed\n", "utf8");
+        const failedCodex = await sdk.listModels({
+          harness: "codex",
+          refresh: true,
+        });
+        assert.equal(failedCodex.harnesses.length, 1);
+        assert.equal(failedCodex.harnesses[0]?.harness, "codex");
+        assert.equal(failedCodex.harnesses[0]?.status, "spawn_failed");
+        assert.deepStrictEqual(failedCodex.models, []);
+        assert.equal(
+          readFileSync(spawnLogPath, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .every((line) => line.startsWith("codex:")),
+          true,
+        );
+
+        writeFileSync(spawnLogPath, "", "utf8");
+        rmSync(path.join(envCtx.binDir, "codex"), { force: true });
+        const missingCodex = await sdk.listModels({
+          harness: "codex",
+          refresh: true,
+        });
+        assert.equal(missingCodex.harnesses.length, 1);
+        assert.equal(missingCodex.harnesses[0]?.harness, "codex");
+        assert.equal(missingCodex.harnesses[0]?.status, "not_found");
+        assert.deepStrictEqual(missingCodex.models, []);
+        assert.equal(readFileSync(spawnLogPath, "utf8"), "");
+
+        const unknownCustom = await runSourceCliCommand({
+          args: ["models", "--harness", "unknown-custom-harness"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(unknownCustom.exitCode, 0, unknownCustom.stderr);
+        const unknownCustomBody = parseJson<{
+          readonly harnesses: readonly {
+            readonly harness: string;
+            readonly status: string;
+            readonly message?: string;
+          }[];
+          readonly models: readonly unknown[];
+        }>(unknownCustom.stdout).data;
+        assert.equal(unknownCustomBody.harnesses.length, 1);
+        assert.equal(
+          unknownCustomBody.harnesses[0]?.harness,
+          "unknown-custom-harness",
+        );
+        assert.equal(unknownCustomBody.harnesses[0]?.status, "not_found");
+        assert.ok((unknownCustomBody.harnesses[0]?.message ?? "").length > 0);
+        assert.deepStrictEqual(unknownCustomBody.models, []);
+        assert.equal(readFileSync(spawnLogPath, "utf8"), "");
+      },
+    );
+  });
+
+  void it("separates scoped harness cache from full snapshots across cold scoped probes, full warmup, single-harness refresh, multi-cwd alternation, Hub telemetry, and target validation", async (t) => {
+    await withIsolatedTestEnv(
+      t,
+      {
+        initGit: true,
+        installMcode: false,
+        installAgy: false,
+        extraEnv: {
+          STAR_HUB_SYNC_INTERVAL_MS: "80",
+        },
+      },
+      async (envCtx) => {
+        const probeLogPath = path.join(
+          envCtx.rootDir,
+          "scoped-cache-probes.log",
+        );
+        const codexModePath = path.join(
+          envCtx.rootDir,
+          "codex-scoped-mode.txt",
+        );
+        writeFileSync(codexModePath, "v1\n", "utf8");
+
+        installDirAwareMcodeScript(envCtx.binDir, { probeLogPath });
+        installFakeOpenCodeGoScript(envCtx.binDir);
+        const codexScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+const probeLogPath = ${JSON.stringify(probeLogPath)};
+const modePath = ${JSON.stringify(codexModePath)};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    send({ jsonrpc: "2.0", id: req.id, result: { userAgent: "codex-cli/0.177.0" } });
+    return;
+  }
+  if (req.method === "account/read") {
+    send({ jsonrpc: "2.0", id: req.id, result: { account: { email: "user@example.com" }, requiresOpenaiAuth: true } });
+    return;
+  }
+  if (req.method === "config/read") {
+    send({ jsonrpc: "2.0", id: req.id, result: { config: { model_provider: "openai" } } });
+    return;
+  }
+  if (req.method === "account/rateLimits/read") {
+    send({ jsonrpc: "2.0", id: req.id, result: { rateLimits: {} } });
+    return;
+  }
+  if (req.method === "model/list") {
+    const mode = fs.existsSync(modePath) ? fs.readFileSync(modePath, "utf8").trim() : "v1";
+    fs.appendFileSync(probeLogPath, "codex:" + mode + "\\n", "utf8");
+    const modelId = mode === "v2" ? "gpt-5-codex-v2" : "gpt-5-codex-v1";
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        data: [
+          {
+            id: modelId,
+            model: modelId,
+            displayName: modelId,
+            supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+            defaultReasoningEffort: "low",
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+  }
+});
+`;
+        writeExecutableScript(path.join(envCtx.binDir, "codex"), codexScript);
+
+        const ingestToken = "tok_ingest_scoped_cache_hub";
+        const readToken = "tok_read_scoped_cache_hub";
+        const hub = await startTempHubProxy({
+          rootDir: envCtx.rootDir,
+          name: "scopedhub",
+          ingestToken,
+          readToken,
+        });
+
+        try {
+          const projectA = path.join(envCtx.rootDir, "project-a");
+          const projectB = path.join(envCtx.rootDir, "project-b");
+          mkdirSync(projectA, { recursive: true });
+          mkdirSync(projectB, { recursive: true });
+
+          const sdk = createStarClient({
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          await sdk.configureNode({
+            hubUrl: hub.baseUrl,
+            ingestToken,
+          });
+          const startDaemonRes = await spawnCliProcess({
+            executable: process.execPath,
+            prefix: [
+              "--disable-warning=ExperimentalWarning",
+              "--conditions=source",
+              path.join(packageRoot, "src", "cli.ts"),
+            ],
+            args: ["daemon", "start"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(startDaemonRes.exitCode, 0, startDaemonRes.stderr);
+
+          // 1. Cold start in repoDir: run scoped `models --harness codex` BEFORE checking passive doctor and Hub warmup.
+          const coldScoped = await sdk.listModels({
+            cwd: envCtx.repoDir,
+            harness: "codex",
+          });
+          assert.deepStrictEqual(
+            coldScoped.harnesses.map((h) => h.harness),
+            ["codex"],
+          );
+          assert.deepStrictEqual(
+            coldScoped.models.map((m) => m.model),
+            ["gpt-5-codex-v1"],
+          );
+
+          // Scoped cache MUST NOT impersonate a full snapshot for passive `doctor --no-refresh`.
+          const passiveAfterScoped = await sdk.doctor({
+            cwd: envCtx.repoDir,
+            refresh: false,
+          });
+          assert.equal(passiveAfterScoped.overallStatus, "unknown");
+          assert.equal(passiveAfterScoped.ok, false);
+          assert.equal(passiveAfterScoped.snapshotAvailable, false);
+          assert.equal(passiveAfterScoped.snapshotStatus, "missing_cold_cache");
+          assert.equal(
+            passiveAfterScoped.harnessesSummary?.harnesses.length,
+            0,
+          );
+          assert.equal(passiveAfterScoped.diagnostics?.harnesses.length, 0);
+
+          // Scoped cache MUST NOT shadow background full warmup (`warmTelemetry`) or shrink Hub catalog to 1 harness!
+          const hubNodeBeforeFull = await (async () => {
+            const deadline = Date.now() + 10_000;
+            while (Date.now() < deadline) {
+              const res = await fetch(
+                `${hub.baseUrl}/api/v1/nodes/${encodeURIComponent("test-node")}`,
+                { headers: { authorization: `Bearer ${readToken}` } },
+              );
+              if (res.status === 200) {
+                const payload = hubNodeDetailResponseSchema.parse(
+                  await res.json(),
+                );
+                if (
+                  payload.catalog !== undefined &&
+                  ["codex", "opencode", "mcode", "agy"].every((h) =>
+                    payload.catalog?.harnesses.some((e) => e.harness === h),
+                  )
+                ) {
+                  return payload;
+                }
+              }
+              await new Promise((r) => setTimeout(r, 50));
+            }
+            throw new Error(
+              "Expected Hub to receive full 4-harness warmup catalog despite prior scoped codex query",
+            );
+          })();
+          assert.ok(
+            hubNodeBeforeFull.catalog?.models.some(
+              (m) =>
+                m.harness === "opencode" && m.model === "opencode-go/glm-5",
+            ),
+          );
+          assert.ok(
+            hubNodeBeforeFull.catalog?.models.some(
+              (m) =>
+                m.harness === "mcode" && m.model === "default-dir/model-root",
+            ),
+          );
+
+          // 2. Subsequent full `models` on repoDir fills the remaining harnesses and promotes full snapshot!
+          writeFileSync(probeLogPath, "", "utf8");
+          const fullRepoModels = await sdk.listModels({
+            cwd: envCtx.repoDir,
+            refresh: false,
+          });
+          assert.deepStrictEqual(
+            fullRepoModels.harnesses.map((h) => h.harness).toSorted(),
+            ["agy", "codex", "mcode", "opencode"],
+          );
+          assert.ok(
+            fullRepoModels.models.some((m) => m.model === "gpt-5-codex-v1"),
+          );
+          assert.ok(
+            fullRepoModels.models.some((m) => m.model === "opencode-go/glm-5"),
+          );
+          assert.ok(
+            fullRepoModels.models.some(
+              (m) => m.model === "default-dir/model-root",
+            ),
+          );
+
+          const passiveAfterFull = await sdk.doctor({
+            cwd: envCtx.repoDir,
+            refresh: false,
+          });
+          assert.equal(passiveAfterFull.snapshotAvailable, true);
+          assert.equal(passiveAfterFull.snapshotStatus, "cached");
+          assert.deepStrictEqual(
+            passiveAfterFull.harnessesSummary?.harnesses
+              .map((h) => h.harness)
+              .toSorted(),
+            ["agy", "codex", "mcode", "opencode"],
+          );
+
+          // 3. With full snapshot present, `models --harness codex --refresh` updates ONLY codex in-place,
+          //    returns ONLY codex, keeps full snapshot in passive doctor, and keeps all harnesses on Hub!
+          writeFileSync(probeLogPath, "", "utf8");
+          writeFileSync(codexModePath, "v2\n", "utf8");
+          const refreshedScoped = await sdk.listModels({
+            cwd: envCtx.repoDir,
+            harness: "codex",
+            refresh: true,
+          });
+          assert.deepStrictEqual(
+            refreshedScoped.harnesses.map((h) => h.harness),
+            ["codex"],
+          );
+          assert.deepStrictEqual(
+            refreshedScoped.models.map((m) => m.model),
+            ["gpt-5-codex-v2"],
+          );
+          const probesDuringScopedRefresh = readFileSync(probeLogPath, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean);
+          assert.deepStrictEqual(probesDuringScopedRefresh, ["codex:v2"]);
+
+          const passiveAfterScopedRefresh = await sdk.doctor({
+            cwd: envCtx.repoDir,
+            refresh: false,
+          });
+          assert.equal(passiveAfterScopedRefresh.snapshotAvailable, true);
+          assert.equal(passiveAfterScopedRefresh.snapshotStatus, "cached");
+          assert.deepStrictEqual(
+            passiveAfterScopedRefresh.harnessesSummary?.harnesses
+              .map((h) => h.harness)
+              .toSorted(),
+            ["agy", "codex", "mcode", "opencode"],
+          );
+
+          const fullAfterScopedRefresh = await sdk.listModels({
+            cwd: envCtx.repoDir,
+            refresh: false,
+          });
+          assert.ok(
+            fullAfterScopedRefresh.models.some(
+              (m) => m.harness === "codex" && m.model === "gpt-5-codex-v2",
+            ),
+          );
+          assert.ok(
+            fullAfterScopedRefresh.models.some(
+              (m) =>
+                m.harness === "opencode" && m.model === "opencode-go/glm-5",
+            ),
+          );
+          assert.ok(
+            fullAfterScopedRefresh.models.some(
+              (m) =>
+                m.harness === "mcode" && m.model === "default-dir/model-root",
+            ),
+          );
+
+          // Wait for Hub to sync updated codex v2 while preserving opencode and mcode.
+          const hubNodeAfterScopedRefresh = await (async () => {
+            const deadline = Date.now() + 10_000;
+            while (Date.now() < deadline) {
+              const res = await fetch(
+                `${hub.baseUrl}/api/v1/nodes/${encodeURIComponent("test-node")}`,
+                { headers: { authorization: `Bearer ${readToken}` } },
+              );
+              if (res.status === 200) {
+                const payload = hubNodeDetailResponseSchema.parse(
+                  await res.json(),
+                );
+                if (
+                  payload.catalog?.models.some(
+                    (m) =>
+                      m.harness === "codex" && m.model === "gpt-5-codex-v2",
+                  )
+                ) {
+                  return payload;
+                }
+              }
+              await new Promise((r) => setTimeout(r, 50));
+            }
+            throw new Error("Expected Hub catalog to update codex v2 in place");
+          })();
+          assert.deepStrictEqual(
+            hubNodeAfterScopedRefresh.catalog?.harnesses
+              .map((h) => h.harness)
+              .toSorted(),
+            ["agy", "codex", "mcode", "opencode"],
+          );
+          assert.ok(
+            hubNodeAfterScopedRefresh.catalog?.models.some(
+              (m) =>
+                m.harness === "opencode" && m.model === "opencode-go/glm-5",
+            ),
+          );
+          assert.ok(
+            hubNodeAfterScopedRefresh.catalog?.models.some(
+              (m) =>
+                m.harness === "mcode" && m.model === "default-dir/model-root",
+            ),
+          );
+
+          // 4. Alternating directories projectA vs projectB: scoped projectA stays cold, full projectB stays isolated,
+          //    and dispatch still validates executionTarget strictly in the actual cwd.
+          const scopedA = await sdk.listModels({
+            cwd: projectA,
+            harness: "mcode",
+          });
+          assert.deepStrictEqual(
+            scopedA.harnesses.map((h) => h.harness),
+            ["mcode"],
+          );
+          assert.deepStrictEqual(
+            scopedA.models.map((m) => m.model),
+            ["project-a/model-alpha"],
+          );
+
+          const fullB = await sdk.listModels({
+            cwd: projectB,
+            refresh: false,
+          });
+          assert.ok(
+            fullB.models.some((m) => m.model === "project-b/model-beta"),
+          );
+          assert.equal(
+            fullB.models.some((m) => m.model === "project-a/model-alpha"),
+            false,
+          );
+
+          const scopedB = await sdk.listModels({
+            cwd: projectB,
+            harness: "mcode",
+            refresh: true,
+          });
+          assert.deepStrictEqual(
+            scopedB.models.map((m) => m.model),
+            ["project-b/model-beta"],
+          );
+
+          const docA = await sdk.doctor({ cwd: projectA, refresh: false });
+          assert.equal(docA.snapshotAvailable, false);
+          assert.equal(docA.snapshotStatus, "missing_cold_cache");
+
+          const docB = await sdk.doctor({ cwd: projectB, refresh: false });
+          assert.equal(docB.snapshotAvailable, true);
+          assert.equal(docB.snapshotStatus, "cached");
+
+          await assert.rejects(
+            () =>
+              sdk.createSession({
+                harness: "mcode",
+                model: "project-b/model-beta",
+                workspace: "inherit",
+                cwd: projectA,
+              }),
+            (err) => isStarClientError(err) && err.code === "MODEL_NOT_FOUND",
+          );
+        } finally {
+          await envCtx.stopDaemonGracefully();
+          await hub.stop();
+        }
+      },
+    );
+  });
+
+  void it("prioritizes known blocking faults (corrupt config, storage capacity, worktree conflict, zero ready harnesses) over unknown on passive doctor --no-refresh", async (t) => {
+    await withIsolatedTestEnv(
+      t,
+      {
+        initGit: true,
+        installMcode: false,
+        installAgy: false,
+      },
+      async (envCtx) => {
+        const probeLogPath = path.join(envCtx.rootDir, "fault-probes.log");
+        installDirAwareMcodeScript(envCtx.binDir, { probeLogPath });
+
+        // 1. Running cold daemon with corrupt config.json -> must report unhealthy (not unknown) without probing.
+        const sdk = createStarClient({ cwd: envCtx.repoDir, env: envCtx.env });
+        await sdk.startDaemon();
+
+        const coldUnknown = await sdk.doctor({ refresh: false });
+        assert.equal(coldUnknown.overallStatus, "unknown");
+        assert.equal(coldUnknown.ok, false);
+        assert.equal(coldUnknown.snapshotAvailable, false);
+        assert.equal(existsSync(probeLogPath), false);
+
+        const configPath = path.join(envCtx.stateDir, "config.json");
+        writeFileSync(configPath, "{not valid json", "utf8");
+        const corruptDoc = await sdk.doctor({ refresh: false });
+        assert.equal(corruptDoc.snapshotAvailable, false);
+        assert.equal(corruptDoc.overallStatus, "unhealthy");
+        assert.equal(corruptDoc.ok, false);
+        assert.equal(corruptDoc.configReport?.persisted.state, "corrupt");
+        assert.equal(existsSync(probeLogPath), false);
+
+        rmSync(configPath, { force: true });
+
+        // 2. Worktree ownership conflict while missing full snapshot -> must report unhealthy (not unknown).
+        const worktreesDir = corruptDoc.storageCheck?.worktreesDir;
+        assert.ok(worktreesDir !== undefined);
+        mkdirSync(worktreesDir, { recursive: true });
+        writeFileSync(
+          path.join(worktreesDir, ".star-worktree-owner.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            stateDirRealpathHash: "0123456789abcdef0123456789abcdef",
+            stateDirRealpath: "/tmp/foreign-state-dir",
+            nodeId: "foreign-node",
+            createdAt: new Date().toISOString(),
+          }),
+          "utf8",
+        );
+        const conflictDoc = await sdk.doctor({ refresh: false });
+        assert.equal(conflictDoc.snapshotAvailable, false);
+        assert.equal(conflictDoc.overallStatus, "unhealthy");
+        assert.equal(conflictDoc.ok, false);
+        assert.equal(
+          conflictDoc.storageCheck?.worktreeOwnershipStatus,
+          "conflict",
+        );
+        assert.equal(existsSync(probeLogPath), false);
+
+        await envCtx.stopDaemonGracefully();
+
+        // 3. Storage capacity blocked while missing full snapshot -> must report unhealthy (not unknown) without probing.
+        const capStateDir = path.join(envCtx.rootDir, "cap-state");
+        const capWorktreesDir = path.join(envCtx.rootDir, "cap-worktrees");
+        const capEnv = {
+          ...envCtx.env,
+          STAR_STATE_DIR: capStateDir,
+          STAR_WORKTREES_DIR: capWorktreesDir,
+          STAR_MIN_FREE_BYTES: String(Number.MAX_SAFE_INTEGER),
+        };
+        const capSdk = createStarClient({ cwd: envCtx.repoDir, env: capEnv });
+        await capSdk.startDaemon();
+        const capDoc = await capSdk.doctor({ refresh: false });
+        assert.equal(capDoc.snapshotAvailable, false);
+        assert.equal(capDoc.storageCheck?.capacityBlocked, true);
+        assert.equal(capDoc.overallStatus, "unhealthy");
+        assert.equal(capDoc.ok, false);
+        assert.equal(existsSync(probeLogPath), false);
+        await capSdk.stopDaemon();
+
+        // 4. Full snapshot with zero ready harnesses -> doctor --no-refresh reports unhealthy, ok: false.
+        const emptyBinRoot = path.join(envCtx.rootDir, "empty-bin-root");
+        mkdirSync(emptyBinRoot, { recursive: true });
+        const emptyPath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          emptyBinRoot,
+        );
+        const zeroReadyEnv = {
+          ...envCtx.env,
+          STAR_STATE_DIR: path.join(envCtx.rootDir, "zero-ready-state"),
+          STAR_WORKTREES_DIR: path.join(envCtx.rootDir, "zero-ready-wt"),
+          PATH: emptyPath,
+        };
+        const zeroSdk = createStarClient({
+          cwd: envCtx.repoDir,
+          env: zeroReadyEnv,
+        });
+        await zeroSdk.listModels({ cwd: envCtx.repoDir, refresh: true });
+        const zeroDoc = await zeroSdk.doctor({ refresh: false });
+        assert.equal(zeroDoc.snapshotAvailable, true);
+        assert.equal(zeroDoc.snapshotStatus, "cached");
+        assert.equal(zeroDoc.harnessesSummary?.readyCount, 0);
+        assert.equal(zeroDoc.overallStatus, "unhealthy");
+        assert.equal(zeroDoc.ok, false);
+        await zeroSdk.stopDaemon();
+
+        // 5. Invalid archive configuration while missing full snapshot -> doctor --no-refresh prioritizes unhealthy.
+        const badArchiveEnv = {
+          ...envCtx.env,
+          STAR_STATE_DIR: path.join(envCtx.rootDir, "bad-archive-state"),
+          STAR_WORKTREES_DIR: path.join(envCtx.rootDir, "bad-archive-wt"),
+          STAR_HUB_INGEST_TOKEN: "orphan_ingest_token_without_url",
+        };
+        const badArchiveSdk = createStarClient({
+          cwd: envCtx.repoDir,
+          env: badArchiveEnv,
+        });
+        await badArchiveSdk.startDaemon();
+        const badArchiveDoc = await badArchiveSdk.doctor({ refresh: false });
+        assert.equal(badArchiveDoc.snapshotAvailable, false);
+        assert.equal(badArchiveDoc.overallStatus, "unhealthy");
+        assert.equal(badArchiveDoc.ok, false);
+        await badArchiveSdk.stopDaemon();
       },
     );
   });

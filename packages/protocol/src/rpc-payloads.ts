@@ -171,6 +171,7 @@ export type SendTurnResponse = InvokeResponse;
 export const modelsQuerySchema = z.object({
   cwd: z.string().min(1),
   refresh: z.enum(["true", "false"]).optional(),
+  harness: harnessSchema.optional(),
 });
 export type ModelsQuery = z.output<typeof modelsQuerySchema>;
 

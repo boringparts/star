@@ -2178,6 +2178,19 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       assertNotAborted(callOptions?.signal);
       const refresh =
         validateOptionalBoolean(input?.refresh, "refresh") ?? false;
+      let validatedHarness: string | undefined;
+      if (input?.harness !== undefined) {
+        const parsedHarness = harnessSchema.safeParse(input.harness);
+        if (!parsedHarness.success) {
+          throw new StarClientError({
+            category: "invalid_argument",
+            code: "INVALID_ARGUMENT",
+            message: `Invalid harness filter '${String(input.harness)}'.`,
+            retryable: false,
+          });
+        }
+        validatedHarness = parsedHarness.data;
+      }
       const resolvedCwd = validateDirectoryCwd(
         options?.cwd,
         input?.cwd,
@@ -2192,6 +2205,9 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               query: {
                 cwd: resolvedCwd,
                 refresh: refresh ? "true" : "false",
+                ...(validatedHarness !== undefined
+                  ? { harness: validatedHarness }
+                  : {}),
               },
             },
             callOptions?.signal !== undefined

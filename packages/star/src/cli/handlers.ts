@@ -76,13 +76,18 @@ async function runCliSdkCall<T>(
 
 export async function fetchModelsCatalog(
   deps: StarCliDependencies,
-  input: { readonly cwd?: string | undefined; readonly refresh: boolean },
+  input: {
+    readonly cwd?: string | undefined;
+    readonly refresh: boolean;
+    readonly harness?: string | undefined;
+  },
 ): Promise<CliSdkResult<ModelsResponse>> {
   return await runCliSdkCall(deps, (client) =>
     client.listModels(
       {
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         refresh: input.refresh,
+        ...(input.harness !== undefined ? { harness: input.harness } : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     ),

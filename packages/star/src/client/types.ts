@@ -522,6 +522,8 @@ export type ListModelsInput = {
   readonly cwd?: string | undefined;
   /** Bypass cached directory catalog and force live harness probing. */
   readonly refresh?: boolean | undefined;
+  /** Optional harness identifier; scopes probing and returned catalog strictly to that harness. */
+  readonly harness?: HarnessId | undefined;
 };
 
 /** Input for inspecting node diagnostics passively or with live harness probing. */

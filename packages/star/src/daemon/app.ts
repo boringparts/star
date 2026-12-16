@@ -367,6 +367,7 @@ export function createDaemonApp(
       const outcome = await coordinator.getModelsChecked({
         cwd: query.cwd,
         refresh: query.refresh === "true",
+        ...(query.harness !== undefined ? { harness: query.harness } : {}),
         signal: c.req.raw.signal,
       });
       if (!outcome.ok) {
