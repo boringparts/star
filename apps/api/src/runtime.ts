@@ -3,6 +3,7 @@ import {
   entryIdParamSchema,
   hubExportJsonlQuerySchema,
   hubIngestBatchRequestSchema,
+  hubMilestonesQuerySchema,
   hubModelsQuerySchema,
   hubNodesQuerySchema,
   hubSessionsQuerySchema,
@@ -46,20 +47,24 @@ function createAttachmentByteStream(
   });
 }
 
+function mapCursorErrorResponse(context: Context, error: unknown) {
+  if (error instanceof InvalidCursorError) {
+    return context.json(
+      {
+        code: "VALIDATION_ERROR" as const,
+        message: error.message,
+      },
+      400,
+    );
+  }
+  throw error;
+}
+
 function jsonWithCursorGuard<T>(context: Context, load: () => T) {
   try {
     return context.json(load(), 200);
   } catch (error) {
-    if (error instanceof InvalidCursorError) {
-      return context.json(
-        {
-          code: "VALIDATION_ERROR" as const,
-          message: error.message,
-        },
-        400,
-      );
-    }
-    throw error;
+    return mapCursorErrorResponse(context, error);
   }
 }
 
@@ -203,6 +208,31 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
+      "/api/v1/sessions/:sessionId/turns",
+      requireReadAuth,
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (context) => {
+        const { sessionId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listTurns(sessionId, query);
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${sessionId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          return mapCursorErrorResponse(context, error);
+        }
+      },
+    )
+    .get(
       "/api/v1/sessions/:sessionId",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),
@@ -248,6 +278,48 @@ export function createHubApp(options: HubAppOptions) {
           );
         }
         return context.json(detail, 200);
+      },
+    )
+    .get(
+      "/api/v1/sessions/:sessionId/milestones",
+      requireReadAuth,
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", hubMilestonesQuerySchema),
+      (context) => {
+        const { sessionId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        const response = storage.getSessionMilestones(sessionId, query);
+        if (response === undefined) {
+          return context.json(
+            {
+              code: "SESSION_NOT_FOUND",
+              message: `Session '${sessionId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(response, 200);
+      },
+    )
+    .get(
+      "/api/v1/turns/:turnId/milestones",
+      requireReadAuth,
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", hubMilestonesQuerySchema),
+      (context) => {
+        const { turnId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        const response = storage.getTurnMilestones(turnId, query);
+        if (response === undefined) {
+          return context.json(
+            {
+              code: "TURN_NOT_FOUND",
+              message: `Turn '${turnId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(response, 200);
       },
     )
     .get(

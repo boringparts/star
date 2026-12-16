@@ -35,6 +35,7 @@ import {
   transcriptPageResponseSchema,
   transcriptRecordSchema,
   turnStatusResponseSchema,
+  turnsPageResponseSchema,
   urlSafeIdSchema,
   validationErrorBodySchema,
   waitResponseSchema,
@@ -118,6 +119,7 @@ import type {
   ListSessionsResponse,
   ListToolCallsInput,
   ListTranscriptInput,
+  ListTurnsInput,
   MilestoneStreamFrame,
   NodeSetupInput,
   NodeSetupResult,
@@ -137,6 +139,7 @@ import type {
   TranscriptEntryDetailResponse,
   TranscriptPageResponse,
   Turn,
+  TurnsPageResponse,
   TurnStatusResponse,
   WaitForTurnsInput,
   WaitResponse,
@@ -747,6 +750,37 @@ function validateOptionalPositiveSafeInteger(
       category: "invalid_argument",
       code: "INVALID_ARGUMENT",
       message: `Option '${label}' must be a positive safe integer.`,
+      retryable: false,
+    });
+  }
+}
+
+function validatePaginationArguments(input?: {
+  readonly limit?: number | undefined;
+  readonly cursor?: string | undefined;
+}): void {
+  if (
+    input?.limit !== undefined &&
+    (typeof input.limit !== "number" ||
+      !Number.isSafeInteger(input.limit) ||
+      input.limit < 1 ||
+      input.limit > MAX_PAGE_LIMIT)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
+      retryable: false,
+    });
+  }
+  if (
+    input?.cursor !== undefined &&
+    (typeof input.cursor !== "string" || input.cursor.trim().length === 0)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Option 'cursor' must not be empty.",
       retryable: false,
     });
   }
@@ -2462,31 +2496,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           retryable: false,
         });
       }
-      if (
-        input?.limit !== undefined &&
-        (typeof input.limit !== "number" ||
-          !Number.isSafeInteger(input.limit) ||
-          input.limit < 1 ||
-          input.limit > MAX_PAGE_LIMIT)
-      ) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "INVALID_ARGUMENT",
-          message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
-          retryable: false,
-        });
-      }
-      if (
-        input?.cursor !== undefined &&
-        (typeof input.cursor !== "string" || input.cursor.trim().length === 0)
-      ) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "INVALID_ARGUMENT",
-          message: "Option 'cursor' must not be empty.",
-          retryable: false,
-        });
-      }
+      validatePaginationArguments(input);
       if (
         input?.status !== undefined &&
         (typeof input.status !== "string" ||
@@ -2554,6 +2564,36 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               : undefined,
           ),
         sessionListResponseSchema,
+      );
+    },
+
+    async listTurns(
+      input: ListTurnsInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<TurnsPageResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      validateUrlSafeIdentifier(input.sessionId, "Session ID");
+      validatePaginationArguments(input);
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.sessions[":sessionId"].turns.$get(
+            {
+              param: { sessionId: input.sessionId },
+              query: {
+                ...(input.limit !== undefined
+                  ? { limit: String(input.limit) }
+                  : {}),
+                ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        turnsPageResponseSchema,
       );
     },
 
@@ -3420,40 +3460,64 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           );
         } else {
           const targetId = input.id;
-          if (targetId.startsWith("trn_")) {
-            response = await fetchRaw(signal, (daemon) =>
+          const fetchTurnMilestones = () =>
+            fetchRaw(signal, (daemon) =>
               daemon.v1.turns[":turnId"].milestones.$get(
                 { param: { turnId: targetId }, query: baseQuery },
                 reqOptions,
               ),
             );
-          } else {
-            response = await fetchRaw(signal, (daemon) =>
+          const fetchSessionMilestones = () =>
+            fetchRaw(signal, (daemon) =>
               daemon.v1.sessions[":sessionId"].milestones.$get(
                 { param: { sessionId: targetId }, query: baseQuery },
                 reqOptions,
               ),
             );
-            if (response.status === 404) {
-              await response.body?.cancel().catch(() => {});
-              response = await fetchRaw(signal, (daemon) =>
-                daemon.v1.turns[":turnId"].milestones.$get(
-                  { param: { turnId: targetId }, query: baseQuery },
-                  reqOptions,
-                ),
-              );
-              if (response.status === 404) {
-                await response.body?.cancel().catch(() => {});
-                throw new StarClientError({
-                  category: "not_found",
-                  code: "TARGET_NOT_FOUND",
-                  status: 404,
-                  message: `No session or turn found for '${targetId}'.`,
-                  retryable: false,
-                });
-              }
+          const queryWithFallback = async (queryOpts: {
+            readonly primary: () => Promise<Response>;
+            readonly fallback: () => Promise<Response>;
+            readonly fallbackOnCode: "TURN_NOT_FOUND" | "SESSION_NOT_FOUND";
+          }): Promise<Response> => {
+            const firstResponse = await queryOpts.primary();
+            if (firstResponse.status !== 404) {
+              return firstResponse;
             }
-          }
+            const firstErr = await readHttpError(firstResponse, signal);
+            if (firstErr.code !== queryOpts.fallbackOnCode) {
+              throw firstErr;
+            }
+            const secondResponse = await queryOpts.fallback();
+            if (secondResponse.status !== 404) {
+              return secondResponse;
+            }
+            const secondErr = await readHttpError(secondResponse, signal);
+            if (
+              secondErr.code === "TURN_NOT_FOUND" ||
+              secondErr.code === "SESSION_NOT_FOUND"
+            ) {
+              throw new StarClientError({
+                category: "not_found",
+                code: "TARGET_NOT_FOUND",
+                status: 404,
+                message: `No session or turn found for '${targetId}'.`,
+                retryable: false,
+              });
+            }
+            throw secondErr;
+          };
+
+          response = targetId.startsWith("trn_")
+            ? await queryWithFallback({
+                primary: fetchTurnMilestones,
+                fallback: fetchSessionMilestones,
+                fallbackOnCode: "TURN_NOT_FOUND",
+              })
+            : await queryWithFallback({
+                primary: fetchSessionMilestones,
+                fallback: fetchTurnMilestones,
+                fallbackOnCode: "SESSION_NOT_FOUND",
+              });
         }
 
         if (response.status !== 200) {

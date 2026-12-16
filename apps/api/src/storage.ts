@@ -13,20 +13,24 @@ import {
   canonicalJsonEqual,
   canonicalSha256,
   daemonDiagnosticsSchema,
+  DEFAULT_MILESTONES_TAIL,
   DEFAULT_PAGE_LIMIT,
-  MAX_PAGE_LIMIT,
   deriveAgentSessionSummary,
   effortSelectionSchema,
   executionTargetSchema,
   executionTargetsEqual,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
+  MAX_PAGE_LIMIT,
   mergeNodeHarnesses,
   mergeObservedTargetsForExport,
   milestoneKindSchema,
   quotaWindowSchema,
   rawCatalogSchema,
   sanitizeExtraRecordFields,
+  sessionIdSchema,
   targetDivergenceSchema,
   tokenUsageSchema,
   toolCallStatusRank,
@@ -51,6 +55,8 @@ import {
   type HubIngestBatchAck,
   type HubIngestBatchRequest,
   type HubIngestFactKind,
+  type HubMilestonesListResponse,
+  type HubMilestonesQuery,
   type HubModelsQuery,
   type HubModelsResponse,
   type HubNodeDetailResponse,
@@ -79,7 +85,10 @@ import {
   type TranscriptToolCall,
   type Turn,
   type TurnStatus,
+  type TurnSummary,
+  type TurnsPageResponse,
   type UsageLedgerEntry,
+  type Workspace,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -157,6 +166,13 @@ const transcriptCursorSchema = z.strictObject({
   scope: z.enum(["session", "turn"]),
   scopeId: z.string().min(1),
   sequence: z.number().int().positive(),
+});
+
+const turnsCursorSchema = z.strictObject({
+  kind: z.literal("turns"),
+  scope: z.literal("session"),
+  scopeId: sessionIdSchema,
+  turnSeq: z.number().int().positive(),
 });
 
 export class InvalidCursorError extends Error {
@@ -701,6 +717,9 @@ export class HubStorage {
         observed_effort TEXT,
         observed_native_session_id TEXT,
         workspace_json TEXT NOT NULL,
+        reclaimed_at TEXT,
+        reclaimed_commit_hash TEXT,
+        preserved_git_ref TEXT,
         archive_mode TEXT NOT NULL,
         archive_hub_url TEXT,
         native_context_recoverable INTEGER NOT NULL,
@@ -818,6 +837,9 @@ export class HubStorage {
       CREATE INDEX IF NOT EXISTS idx_hub_milestones_turn_seq
         ON hub_milestones (turn_id, sequence ASC);
 
+      CREATE INDEX IF NOT EXISTS idx_hub_milestones_session_turn_seq
+        ON hub_milestones (session_id, turn_id, sequence ASC);
+
       CREATE TABLE IF NOT EXISTS hub_usage_ledger (
         ledger_id TEXT PRIMARY KEY,
         fact_hash TEXT NOT NULL,
@@ -845,6 +867,9 @@ export class HubStorage {
         ON hub_usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
     `);
 
+    this.#ensureColumn("hub_sessions", "reclaimed_at", "TEXT");
+    this.#ensureColumn("hub_sessions", "reclaimed_commit_hash", "TEXT");
+    this.#ensureColumn("hub_sessions", "preserved_git_ref", "TEXT");
     this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
     this.#ensureColumn(
       "hub_transcript_entries",
@@ -1631,11 +1656,12 @@ export class HubStorage {
             session_id, fact_hash, node_id, lifecycle, harness, model, effort,
             effort_selection, observed_harness_version, observed_provider,
             observed_model, observed_effort, observed_native_session_id,
-            workspace_json, archive_mode, archive_hub_url,
+            workspace_json, reclaimed_at, reclaimed_commit_hash, preserved_git_ref,
+            archive_mode, archive_hub_url,
             native_context_recoverable, reported_turn_count,
             reported_latest_turn_id, reported_latest_turn_status,
             created_at, updated_at, closed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           session.sessionId,
@@ -1652,6 +1678,9 @@ export class HubStorage {
           incomingObserved?.effort ?? null,
           incomingObserved?.nativeSessionId ?? null,
           JSON.stringify(session.workspace),
+          session.workspace.reclamation?.reclaimedAt ?? null,
+          session.workspace.reclamation?.commitHash ?? null,
+          session.workspace.reclamation?.preservedGitRef ?? null,
           session.archiveMode,
           session.archiveHubUrl ?? null,
           session.nativeContextRecoverable ? 1 : 0,
@@ -1801,12 +1830,18 @@ export class HubStorage {
           `UPDATE hub_sessions SET
             fact_hash = ?,
             workspace_json = ?,
+            reclaimed_at = ?,
+            reclaimed_commit_hash = ?,
+            preserved_git_ref = ?,
             updated_at = ?
            WHERE session_id = ?`,
         )
         .run(
           mergedClosedHash,
           JSON.stringify(session.workspace),
+          session.workspace.reclamation?.reclaimedAt ?? null,
+          session.workspace.reclamation?.commitHash ?? null,
+          session.workspace.reclamation?.preservedGitRef ?? null,
           session.updatedAt,
           session.sessionId,
         );
@@ -2020,6 +2055,9 @@ export class HubStorage {
           observed_effort = ?,
           observed_native_session_id = ?,
           workspace_json = ?,
+          reclaimed_at = ?,
+          reclaimed_commit_hash = ?,
+          preserved_git_ref = ?,
           native_context_recoverable = ?,
           reported_turn_count = ?,
           reported_latest_turn_id = ?,
@@ -2037,6 +2075,9 @@ export class HubStorage {
         mergedObserved?.effort ?? null,
         mergedObserved?.nativeSessionId ?? null,
         JSON.stringify(mergedSession.workspace),
+        mergedSession.workspace.reclamation?.reclaimedAt ?? null,
+        mergedSession.workspace.reclamation?.commitHash ?? null,
+        mergedSession.workspace.reclamation?.preservedGitRef ?? null,
         nextRecoverable ? 1 : 0,
         nextTurnCount,
         nextLatestTurnId ?? null,
@@ -3258,6 +3299,110 @@ export class HubStorage {
     };
   }
 
+  getSessionMilestones(
+    sessionId: string,
+    query: HubMilestonesQuery = {},
+  ): HubMilestonesListResponse | undefined {
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    return this.#queryMilestones({ sessionId, query });
+  }
+
+  getTurnMilestones(
+    turnId: string,
+    query: HubMilestonesQuery = {},
+  ): HubMilestonesListResponse | undefined {
+    const rawTurn = this.#db
+      .prepare("SELECT session_id FROM hub_turns WHERE turn_id = ?")
+      .get(turnId);
+    if (rawTurn === undefined) {
+      return undefined;
+    }
+    const sessionId = reqStr(asPlainRow(rawTurn), "session_id");
+    return this.#queryMilestones({ sessionId, turnId, query });
+  }
+
+  #queryMilestones(options: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly query: HubMilestonesQuery;
+  }): HubMilestonesListResponse {
+    const { sessionId, turnId, query } = options;
+    if (
+      query.tail !== undefined &&
+      (!Number.isSafeInteger(query.tail) ||
+        query.tail < 1 ||
+        query.tail > MAX_MILESTONES_TAIL)
+    ) {
+      throw new RangeError(
+        `tail must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+      );
+    }
+    if (
+      query.afterSeq !== undefined &&
+      (!Number.isSafeInteger(query.afterSeq) ||
+        query.afterSeq < 0 ||
+        query.afterSeq > MAX_MILESTONE_AFTER_SEQ)
+    ) {
+      throw new RangeError("afterSeq must be a non-negative safe integer.");
+    }
+
+    const conditions = ["session_id = ?"];
+    const params: SQLInputValue[] = [sessionId];
+    if (turnId !== undefined) {
+      conditions.push("turn_id = ?");
+      params.push(turnId);
+    }
+    if (query.afterSeq !== undefined) {
+      conditions.push("sequence > ?");
+      params.push(query.afterSeq);
+    }
+    const whereClause = conditions.join(" AND ");
+    const baseHeader = {
+      sessionId,
+      ...(turnId !== undefined ? { turnId } : {}),
+    };
+
+    if (query.tail !== undefined || query.afterSeq === undefined) {
+      const effectiveTail = query.tail ?? DEFAULT_MILESTONES_TAIL;
+      const rows = this.#db
+        .prepare(
+          `SELECT * FROM hub_milestones WHERE ${whereClause} ORDER BY sequence DESC LIMIT ?`,
+        )
+        .all(...params, effectiveTail)
+        .map((row) => this.#projectMilestone(asPlainRow(row)));
+      return {
+        ...baseHeader,
+        milestones: rows.toReversed(),
+        hasMore: false,
+      };
+    }
+
+    const batchLimit = MAX_PAGE_LIMIT;
+    const batchRows = this.#db
+      .prepare(
+        `SELECT * FROM hub_milestones WHERE ${whereClause} ORDER BY sequence ASC LIMIT ?`,
+      )
+      .all(...params, batchLimit + 1)
+      .map((row) => this.#projectMilestone(asPlainRow(row)));
+    const hasMore = batchRows.length > batchLimit;
+    const milestones = hasMore ? batchRows.slice(0, batchLimit) : batchRows;
+    const lastMilestone = milestones.at(-1);
+
+    return {
+      ...baseHeader,
+      milestones,
+      hasMore,
+      ...(hasMore && lastMilestone !== undefined
+        ? { nextAfterSeq: lastMilestone.sequence }
+        : {}),
+    };
+  }
+
   /** Lists tool calls for a session in `(started_at_ms ASC, tool_call_id ASC)` order using native SQL keyset pagination. */
   listSessionToolCalls(
     sessionId: string,
@@ -3969,6 +4114,94 @@ export class HubStorage {
     });
   }
 
+  /**
+   * Lists paginated turn summaries for a session in ascending `turn_seq` order.
+   * Verifies session existence before validating `cursor`, returning `undefined` when absent.
+   */
+  listTurns(
+    sessionId: string,
+    query: PaginationQuery = {},
+  ): TurnsPageResponse | undefined {
+    const sessionExists = this.#db
+      .prepare("SELECT 1 FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (sessionExists === undefined) {
+      return undefined;
+    }
+
+    const cursorKey =
+      query.cursor !== undefined
+        ? decodeCursor(query.cursor, turnsCursorSchema)
+        : undefined;
+    if (cursorKey !== undefined && cursorKey.scopeId !== sessionId) {
+      throw new InvalidCursorError();
+    }
+
+    const limit = query.limit ?? DEFAULT_PAGE_LIMIT;
+    const params: SQLInputValue[] = [sessionId];
+    const cursorClause = cursorKey !== undefined ? " AND t.turn_seq > ?" : "";
+    if (cursorKey !== undefined) {
+      params.push(cursorKey.turnSeq);
+    }
+    params.push(limit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT
+          t.turn_id,
+          t.session_id,
+          t.turn_seq,
+          t.status,
+          t.requested_target_json,
+          t.effort_selection,
+          t.observed_harness_version,
+          t.observed_provider,
+          t.observed_model,
+          t.observed_effort,
+          t.observed_native_session_id,
+          t.target_divergence_json,
+          t.error_json,
+          t.has_transcript_gap,
+          t.started_at,
+          t.ended_at,
+          COALESCE(pb.raw_byte_length, 0) AS prompt_byte_length,
+          COALESCE(rb.raw_byte_length, 0) AS result_byte_length
+         FROM hub_turns t
+         LEFT JOIN hub_blobs pb ON pb.blob_hash = t.prompt_blob_hash
+         LEFT JOIN hub_blobs rb ON rb.blob_hash = t.result_blob_hash
+         WHERE t.session_id = ?${cursorClause}
+         ORDER BY t.turn_seq ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const items: TurnSummary[] = pageRows.map((row) => ({
+      ...this.#projectTurnMetadata(row),
+      hasPromptText: reqNum(row, "prompt_byte_length") > 0,
+      hasResultText: reqNum(row, "result_byte_length") > 0,
+    }));
+
+    const last = items.at(-1);
+    const nextCursor =
+      hasMore && last !== undefined
+        ? encodeCursor({
+            kind: "turns",
+            scope: "session",
+            scopeId: sessionId,
+            turnSeq: last.turnSeq,
+          })
+        : undefined;
+
+    return {
+      sessionId,
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
+  }
+
   *iterateExportRecords(
     query: HubExportJsonlQuery = {},
   ): Generator<HubExportRecord, void, void> {
@@ -4290,6 +4523,32 @@ export class HubStorage {
     };
   }
 
+  #projectSessionWorkspace(row: SqlRow): Workspace {
+    const parsedWorkspace = parseJsonWithSchema(
+      reqStr(row, "workspace_json"),
+      workspaceSchema,
+    )!;
+    const reclaimedAt = optStr(row, "reclaimed_at");
+    const reclaimedCommitHash = optStr(row, "reclaimed_commit_hash");
+    const preservedGitRef = optStr(row, "preserved_git_ref");
+    if (
+      parsedWorkspace.reclamation === undefined &&
+      reclaimedAt !== undefined &&
+      reclaimedCommitHash !== undefined &&
+      preservedGitRef !== undefined
+    ) {
+      return {
+        ...parsedWorkspace,
+        reclamation: {
+          reclaimedAt,
+          commitHash: reclaimedCommitHash,
+          preservedGitRef,
+        },
+      };
+    }
+    return parsedWorkspace;
+  }
+
   #projectSessionRowWithoutTurns(row: SqlRow): AgentSession {
     const sessionId = reqStr(row, "session_id");
     const lifecycle: AgentSessionLifecycle = agentSessionLifecycleSchema.parse(
@@ -4304,10 +4563,7 @@ export class HubStorage {
         : undefined;
     const effort = optStr(row, "effort");
     const observedTarget = this.#projectObservedTarget(row);
-    const workspace = parseJsonWithSchema(
-      reqStr(row, "workspace_json"),
-      workspaceSchema,
-    )!;
+    const workspace = this.#projectSessionWorkspace(row);
     const archiveHubUrl = optStr(row, "archive_hub_url");
     const closedAt = optStr(row, "closed_at");
 
@@ -4402,10 +4658,7 @@ export class HubStorage {
 
     const effort = optStr(row, "effort");
     const observedTarget = this.#projectObservedTarget(row);
-    const workspace = parseJsonWithSchema(
-      reqStr(row, "workspace_json"),
-      workspaceSchema,
-    )!;
+    const workspace = this.#projectSessionWorkspace(row);
     const archiveHubUrl = optStr(row, "archive_hub_url");
     const closedAt = optStr(row, "closed_at");
 

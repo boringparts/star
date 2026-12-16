@@ -341,6 +341,20 @@ const journey: CliJourney = {
     assert.equal(logs1.exitCode, 0);
     assert.equal(logs1.stderr, "");
     assert.ok(logs1.stdout.includes("turn.accepted"));
+    assert.equal(
+      JSON.parse(logs1.stdout.trim().split(/\r?\n/u).at(-1)!).kind,
+      "streamSuccess",
+    );
+
+    const logsText = await exec({
+      name: "logs-text",
+      args: ["logs", inv1Data.sessionId, "--tail", "2", "--output", "text"],
+      env,
+    });
+    assert.equal(logsText.exitCode, 0);
+    assert.equal(logsText.stderr, "");
+    assert.match(logsText.stdout, /^\[seq=\d+\]/mu);
+    assert.equal(logsText.stdout.includes("streamSuccess"), false);
 
     // 7. Close both sessions and verify zero managed worker processes leak.
     for (const sid of [inv1Data.sessionId, inv2Data.sessionId]) {
@@ -447,12 +461,21 @@ const journey: CliJourney = {
         readonly data: {
           readonly worktreeRetained: boolean;
           readonly preservedGitRef?: string;
+          readonly reclamation?: {
+            readonly reclaimedAt: string;
+            readonly commitHash: string;
+            readonly preservedGitRef: string;
+          };
         };
       }
     ).data;
     assert.equal(closedWtData.worktreeRetained, false);
     assert.equal(
       closedWtData.preservedGitRef,
+      `refs/star/sessions/${wtData.sessionId}`,
+    );
+    assert.equal(
+      closedWtData.reclamation?.preservedGitRef,
       `refs/star/sessions/${wtData.sessionId}`,
     );
     const extractedWt = execFileSync(

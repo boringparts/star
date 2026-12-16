@@ -9,6 +9,7 @@ import {
   type HubSessionDetailResponse,
   type HubSessionsResponse,
   type HubTurnDetailResponse,
+  type MilestoneEvent,
   type QuotaSnapshot,
   type ToolCall,
   type ToolCallDetailResponse,
@@ -19,6 +20,7 @@ import {
   type TranscriptRecord,
   type TranscriptToolCall,
   type Turn,
+  type TurnsPageResponse,
   type UsageLedgerEntry,
   type Workspace,
 } from "@star/protocol";
@@ -86,13 +88,13 @@ function formatWorkspaceLines(ws: Workspace): string[] {
   if (ws.worktreePath !== undefined) {
     lines.push(`WorktreePath: ${toSingleSafeLine(ws.worktreePath, "-")}`);
   }
-  if (ws.baseCommit !== undefined || ws.headCommit !== undefined) {
-    lines.push(
-      `Commits: baseCommit=${ws.baseCommit ?? "-"} headCommit=${ws.headCommit ?? "-"}`,
-    );
+  if (ws.baseCommit !== undefined) {
+    lines.push(`BaseCommit: ${ws.baseCommit}`);
   }
-  if (ws.preservedGitRef !== undefined) {
-    lines.push(`PreservedGitRef: ${ws.preservedGitRef}`);
+  if (ws.reclamation !== undefined) {
+    lines.push(
+      `ReclamationHistory (historical worktree reclamation evidence, not live Git state): reclaimedAt=${ws.reclamation.reclaimedAt} commitHash=${ws.reclamation.commitHash} preservedGitRef=${toSingleSafeLine(ws.reclamation.preservedGitRef, "-")}`,
+    );
   }
   return lines;
 }
@@ -437,6 +439,49 @@ export function presentSessionsText(payload: HubSessionsResponse) {
   return text.lines(lines);
 }
 
+/** Formats a paginated archived turn summary list without prompt/result bodies. */
+export function presentTurnsText(payload: TurnsPageResponse) {
+  const lines: [string, ...string[]] = [
+    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No archived turns found for this session.");
+    return text.lines(lines);
+  }
+  for (const t of payload.items) {
+    const parts: string[] = [
+      `#${String(t.turnSeq)} ${t.turnId}`,
+      `status=${t.status}`,
+      `startedAt=${t.startedAt}`,
+      `endedAt=${t.endedAt ?? "-"}`,
+      `gap=${String(t.hasTranscriptGap)}`,
+      `prompt=${t.hasPromptText ? "yes" : "no"}`,
+      `result=${t.hasResultText ? "yes" : "no"}`,
+    ];
+    if (t.targetDivergence !== undefined) {
+      const obs = t.targetDivergence.observed;
+      const obsParts = [
+        ...(obs.model !== undefined ? [`model=${obs.model}`] : []),
+        ...(obs.effort !== undefined ? [`effort=${obs.effort}`] : []),
+      ];
+      const divDetail = `${t.targetDivergence.reason ?? "target_diverged"}:${obsParts.join(",") || "observed"}`;
+      parts.push(
+        `divergence=${toSingleSafeLine(divDetail, "target_diverged")}`,
+      );
+    }
+    if (t.error !== undefined) {
+      parts.push(
+        `error=${t.error.code}:${toSingleSafeLine(t.error.message, t.error.code)}`,
+      );
+    }
+    lines.push(parts.join("  "));
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
 export function presentSessionDetailText(payload: HubSessionDetailResponse) {
   const s = payload.session;
   const obs = s.observedTarget;
@@ -478,6 +523,15 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
     ),
   );
   return text.lines(lines);
+}
+
+export function presentMilestoneLine(event: MilestoneEvent) {
+  return text.line(
+    toSingleSafeLine(
+      `[seq=${String(event.sequence)}] ${event.observedAt} ${event.kind}: ${event.summary}`,
+      `[seq=${String(event.sequence)}] ${event.kind}`,
+    ),
+  );
 }
 
 export function presentToolsText(payload: ToolsPageResponse) {

@@ -354,7 +354,6 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
                 effectiveCwd: "/wt/ses_e2e_1",
                 worktreePath: "/wt/ses_e2e_1",
                 baseCommit: "1234567",
-                headCommit: "89abcde",
                 keepWorktree: true,
                 worktreeRetained: true,
               },
@@ -695,6 +694,28 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         const turnDetail = await turnRes.json();
         assert.equal(turnDetail.turn.status, "interrupted");
         assert.equal(turnDetail.turn.hasTranscriptGap, true);
+      }
+
+      const sesMilRes = await client2.api.v1.sessions[
+        ":sessionId"
+      ].milestones.$get(
+        { param: { sessionId: "ses_e2e_1" } },
+        { headers: bearer(READ_TOKEN) },
+      );
+      assert.equal(sesMilRes.status, 200);
+      if (sesMilRes.status === 200) {
+        const sesMil = await sesMilRes.json();
+        assert.equal(sesMil.milestones[0]?.milestoneId, "mil_e2e_1");
+      }
+
+      const trn1MilRes = await client2.api.v1.turns[":turnId"].milestones.$get(
+        { param: { turnId: "trn_e2e_1" } },
+        { headers: bearer(READ_TOKEN) },
+      );
+      assert.equal(trn1MilRes.status, 200);
+      if (trn1MilRes.status === 200) {
+        const trn1Mil = await trn1MilRes.json();
+        assert.equal(trn1Mil.milestones[0]?.milestoneId, "mil_e2e_1");
       }
 
       const thoughtRead = await client2.api.v1["transcript-entries"][

@@ -1278,12 +1278,23 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
               z.object({
                 worktreeRetained: z.boolean(),
                 preservedGitRef: z.string().optional(),
+                reclamation: z
+                  .object({
+                    reclaimedAt: z.string(),
+                    commitHash: z.string(),
+                    preservedGitRef: z.string(),
+                  })
+                  .optional(),
               }),
             ).data;
             assert.equal(closeData.worktreeRetained, false);
             assert.equal(existsSync(created.workspace.worktreePath), false);
             assert.equal(
               closeData.preservedGitRef,
+              `refs/star/sessions/${created.sessionId}`,
+            );
+            assert.equal(
+              closeData.reclamation?.preservedGitRef,
               `refs/star/sessions/${created.sessionId}`,
             );
 

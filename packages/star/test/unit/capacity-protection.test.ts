@@ -24,12 +24,6 @@ function makeWorkspace(dir: string): {
   readonly requestedCwd: string;
   readonly effectiveCwd: string;
   readonly repoRoot: string;
-  readonly dirty: {
-    readonly staged: boolean;
-    readonly unstaged: boolean;
-    readonly untrackedProtected: boolean;
-    readonly ignoredOnly: boolean;
-  };
   readonly keepWorktree: false;
   readonly worktreeRetained: false;
 } {
@@ -38,12 +32,6 @@ function makeWorkspace(dir: string): {
     requestedCwd: dir,
     effectiveCwd: dir,
     repoRoot: dir,
-    dirty: {
-      staged: false,
-      unstaged: false,
-      untrackedProtected: false,
-      ignoredOnly: false,
-    },
     keepWorktree: false,
     worktreeRetained: false,
   };
@@ -644,14 +632,18 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
 
       const patched = storage.updateSessionWorkspace("ses_inv_single", {
         worktreeRetained: false,
-        dirty: {
-          staged: false,
-          unstaged: false,
-          untrackedProtected: false,
-          ignoredOnly: true,
+        reclamation: {
+          reclaimedAt: "2026-12-13T04:00:00.000Z",
+          commitHash: "abc1234",
+          preservedGitRef: "refs/heads/main",
         },
       });
       assert.ok(patched !== undefined);
+      assert.deepStrictEqual(patched.workspace.reclamation, {
+        reclaimedAt: "2026-12-13T04:00:00.000Z",
+        commitHash: "abc1234",
+        preservedGitRef: "refs/heads/main",
+      });
       assert.ok(
         Date.parse(patched.updatedAt) > closedUpdatedMs,
         `Expected strictly monotonic updatedAt after close (${patched.updatedAt} > ${closed.session.updatedAt})`,

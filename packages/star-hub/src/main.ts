@@ -11,8 +11,10 @@ import {
 } from "@boringparts/cli-contract";
 import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
 import {
+  DEFAULT_MILESTONES_TAIL,
   formatManagedSubagentCliFailure,
   isManagedSubagentEnv,
+  MAX_MILESTONES_TAIL,
 } from "@star/protocol";
 
 import type { CliCommandIdentity } from "./cli-command-identity.ts";
@@ -30,6 +32,8 @@ import {
   executeToolsCommand,
   executeTranscriptCommand,
   executeTurnCommand,
+  executeTurnsCommand,
+  streamHubMilestones,
   type HubQueryResult,
 } from "./cli/handlers.ts";
 import {
@@ -37,6 +41,7 @@ import {
   presentDiagnosticsText,
   presentEntryDetailText,
   presentExportText,
+  presentMilestoneLine,
   presentModelsText,
   presentNodeDetailText,
   presentNodesText,
@@ -46,6 +51,7 @@ import {
   presentToolsText,
   presentTranscriptText,
   presentTurnDetailText,
+  presentTurnsText,
 } from "./cli/presenters.ts";
 import {
   attachmentDownloadInputSchema,
@@ -57,6 +63,8 @@ import {
   exportInputSchema,
   exportOutputSchema,
   hubFailurePayloadSchema,
+  logsInputSchema,
+  milestoneRecordSchema,
   modelsInputSchema,
   modelsOutputSchema,
   nodeDetailInputSchema,
@@ -76,6 +84,8 @@ import {
   transcriptOutputSchema,
   turnDetailInputSchema,
   turnDetailOutputSchema,
+  turnsInputSchema,
+  turnsOutputSchema,
 } from "./cli/schemas.ts";
 import { toSingleSafeLine } from "./cli/text-helpers.ts";
 import type { HubCliDependencies } from "./rpc/hub-client.ts";
@@ -552,6 +562,95 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         },
       }),
 
+      ...define.command("turns")({
+        kind: "command",
+        parent: "starHub",
+        name: "turns",
+        description:
+          "List compact paginated archived turn summaries for a session in ascending turn order.",
+        helpSupplement: text.lines([
+          "Pagination uses opaque nextCursor strings ordered ascending by turnSeq (server default limit=50, max 1000). Pass nextCursor via --cursor verbatim to continue.",
+          "Summaries omit prompt/result bodies, transcripts, tool calls, milestones, and usage ledgers; inspect a single turn with star-hub turn <turnId>. Exits 1 (notFound / NOT_FOUND) if the session is absent on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              sessionId: "ses_1",
+              limit: "50",
+            },
+          },
+        ],
+        fields: {
+          sessionId: {
+            kind: "positional",
+            placeholder: "sessionId",
+            description: "Session identifier.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous turns call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of turn summaries per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: turnsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                turns: {
+                  description: "Paginated lightweight turn summaries",
+                  exitCode: 0,
+                  schema: turnsOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTurnsCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.turns({
+                    sessionId: res.data.sessionId,
+                    items: [...res.data.items],
+                    ...(res.data.nextCursor !== undefined
+                      ? { nextCursor: res.data.nextCursor }
+                      : {}),
+                  })
+                : mapHubFailure(res, outcome, input.sessionId);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { turns: presentTurnsText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
       ...define.command("session")({
         kind: "command",
         parent: "starHub",
@@ -716,6 +815,106 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                   notFound: formatFailureLine,
                   requestFailed: formatFailureLine,
                 },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("logs")({
+        kind: "command",
+        parent: "starHub",
+        name: "logs",
+        description: "Read archived milestone summaries for a session or turn.",
+        helpSupplement: text.lines([
+          "Archived-only replay: reads milestones acknowledged by this Hub in ascending sequence order; never streams live daemon events or claims harness liveness.",
+          `Filtering order: scope (<sessionId | turnId>) -> \`--after-seq <seq>\` (strictly \`sequence > seq\`) -> \`--tail <n>\` (1..${MAX_MILESTONES_TAIL.toLocaleString("en-US")}). Omitting both \`--tail\` and \`--after-seq\` replays up to the latest ${String(DEFAULT_MILESTONES_TAIL)} milestones; passing \`--after-seq\` without \`--tail\` streams all matching milestones above \`seq\`.`,
+          "Session-scoped queries include session-level milestones with no turnId (such as session.created and session.closed). Turn-scoped queries include only milestones belonging to that turn.",
+          "Structured mode emits JSONL stream frames (`record` with variant `milestone`, followed by one `streamSuccess` on normal completion, including 0 matches; errors leave already-written lines intact without `streamSuccess`). Text mode prints `[seq=<n>]` lines with no JSON trailer.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_1",
+              tail: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_1",
+              afterSeq: "12",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          tail: {
+            kind: "valueOption",
+            longOption: "--tail",
+            placeholder: "n",
+            description: `Number of most recent archived milestones to replay (1..${MAX_MILESTONES_TAIL.toLocaleString("en-US")}, defaults to ${String(DEFAULT_MILESTONES_TAIL)} unless --after-seq is set).`,
+          },
+          afterSeq: {
+            kind: "valueOption",
+            longOption: "--after-seq",
+            placeholder: "seq",
+            description:
+              "Replay archived milestones strictly after this sequence number.",
+          },
+          ...connectionFields,
+        },
+        input: logsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.stream({
+            records: {
+              milestone: {
+                description: "Structured archived milestone summary",
+                schema: milestoneRecordSchema,
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async function* ({ input, dependencies, outcome }) {
+              for await (const item of streamHubMilestones(dependencies, {
+                id: input.id,
+                ...(input.tail !== undefined ? { tail: input.tail } : {}),
+                ...(input.afterSeq !== undefined
+                  ? { afterSeq: input.afterSeq }
+                  : {}),
+                ...(input.hubUrl !== undefined ? { hubUrl: input.hubUrl } : {}),
+                ...(input.token !== undefined ? { token: input.token } : {}),
+              })) {
+                if (item.kind === "failure") {
+                  return mapHubFailure(item, outcome, input.id);
+                }
+                yield outcome.record.milestone(item.event);
+              }
+              return outcome.streamSuccess();
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Streaming JSONL output",
+              }),
+              text: execution.text({
+                description: "Human-readable milestone lines",
+                records: {
+                  milestone: presentMilestoneLine,
+                },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+                terminal: () => text.silent,
               }),
             },
           };

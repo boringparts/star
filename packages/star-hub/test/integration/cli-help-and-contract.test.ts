@@ -243,6 +243,26 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
                   };
                 }
               >;
+              readonly stream?: {
+                readonly header?: {
+                  readonly properties?: {
+                    readonly schemaVersion?: { readonly const?: unknown };
+                  };
+                };
+                readonly records?: Record<
+                  string,
+                  {
+                    readonly properties?: {
+                      readonly kind?: { readonly const?: unknown };
+                    };
+                  }
+                >;
+                readonly terminal?: {
+                  readonly properties?: {
+                    readonly kind?: { readonly const?: unknown };
+                  };
+                };
+              };
             };
           };
           assert.equal(nextDoc.schemaVersion, "7");
@@ -256,9 +276,81 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
             )) {
               assert.equal(failureSchema.properties?.schemaVersion?.const, "3");
             }
+            if (nextDoc.wire?.stream !== undefined) {
+              assert.equal(
+                nextDoc.wire.stream.header?.properties?.schemaVersion?.const,
+                "3",
+              );
+              assert.equal(
+                nextDoc.wire.stream.terminal?.properties?.kind?.const,
+                "streamSuccess",
+              );
+              for (const rec of Object.values(
+                nextDoc.wire.stream.records ?? {},
+              )) {
+                assert.equal(rec.properties?.kind?.const, "record");
+              }
+            }
           }
         }
       }
+
+      assert.ok(
+        rootSchema.children.some((c) => c.command === "logs"),
+        "star-hub --schema directory must register logs command",
+      );
+
+      const logsHelpRun = testRuntime({ args: ["logs", "--help"] });
+      assert.equal(await runCli(logsHelpRun.runtime), 0);
+      assert.doesNotMatch(logsHelpRun.stdout(), /--follow\b/u);
+
+      const logsRecordsRun = testRuntime({
+        args: ["logs", "--schema=records:structured"],
+      });
+      assert.equal(await runCli(logsRecordsRun.runtime), 0);
+      const logsRecordsDoc = parseJsonUnknown(logsRecordsRun.stdout()) as {
+        readonly schemaVersion: string;
+        readonly kind: string;
+        readonly records: {
+          readonly milestone?: {
+            readonly outputSchema?: {
+              readonly required?: readonly string[];
+              readonly properties?: Record<string, unknown>;
+            };
+          };
+        };
+      };
+      assert.equal(logsRecordsDoc.schemaVersion, "7");
+      assert.equal(logsRecordsDoc.kind, "records");
+      assert.ok(
+        logsRecordsDoc.records.milestone?.outputSchema?.required?.includes(
+          "milestoneId",
+        ),
+      );
+      assert.ok(
+        logsRecordsDoc.records.milestone?.outputSchema?.required?.includes(
+          "sequence",
+        ),
+      );
+
+      const logsWireRun = testRuntime({
+        args: ["logs", "--schema=wire:structured"],
+      });
+      assert.equal(await runCli(logsWireRun.runtime), 0);
+      const logsWireDoc = parseJsonUnknown(logsWireRun.stdout()) as {
+        readonly schemaVersion: string;
+        readonly kind: string;
+        readonly wire: {
+          readonly stream?: {
+            readonly records?: { readonly milestone?: unknown };
+            readonly terminal?: unknown;
+          };
+        };
+      };
+      assert.equal(logsWireDoc.schemaVersion, "7");
+      assert.equal(logsWireDoc.kind, "wire");
+      assert.ok(logsWireDoc.wire.stream?.records?.milestone !== undefined);
+      assert.ok(logsWireDoc.wire.stream?.terminal !== undefined);
 
       const hub = await startBuiltHubServer();
       let observedReadHits = 0;

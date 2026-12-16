@@ -368,8 +368,10 @@ void test(
         "node",
         "models",
         "sessions",
+        "turns",
         "session",
         "turn",
+        "logs",
         "entry",
         "attachment",
         "diagnostics",
@@ -408,7 +410,34 @@ void test(
             typeof c === "object" &&
             c !== null &&
             "command" in c &&
+            c.command === "logs",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
             c.command === "sessions",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "turns",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "logs",
         ),
       );
       assert.ok(

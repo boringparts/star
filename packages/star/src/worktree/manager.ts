@@ -13,10 +13,11 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import type {
+  ReclaimedWorktreeEntry,
   RetainedWorktreeEntry,
   Workspace,
-  WorkspaceDirtyState,
   WorkspaceMode,
+  WorktreeReclamationEvidence,
   WorktreeRetentionReason,
 } from "@star/protocol";
 
@@ -178,11 +179,18 @@ function sanitizeRepoSlug(name: string): string {
   return sanitized.length > 0 ? sanitized : "repo";
 }
 
+export type WorktreeStatusFlags = {
+  readonly staged: boolean;
+  readonly unstaged: boolean;
+  readonly untrackedProtected: boolean;
+  readonly ignoredOnly: boolean;
+};
+
 /**
  * Parses `git status --porcelain=v1 --ignored=matching -z` output into
- * `WorkspaceDirtyState` without shell quoting ambiguities.
+ * reclamation safety flags without shell quoting ambiguities.
  */
-export function parsePorcelainStatusZ(output: string): WorkspaceDirtyState {
+export function parsePorcelainStatusZ(output: string): WorktreeStatusFlags {
   const tokens = output.split("\0");
   let staged = false;
   let unstaged = false;
@@ -227,7 +235,7 @@ export function parsePorcelainStatusZ(output: string): WorkspaceDirtyState {
 }
 
 export function isProtectedDirtyState(
-  dirty: WorkspaceDirtyState | undefined,
+  dirty: WorktreeStatusFlags | undefined,
 ): boolean {
   if (dirty === undefined) {
     return false;
@@ -266,7 +274,7 @@ async function resolveRepoRelativeCwd(cwd: string): Promise<string> {
   }
 }
 
-async function inspectGitDirtyState(cwd: string): Promise<WorkspaceDirtyState> {
+async function inspectGitDirtyState(cwd: string): Promise<WorktreeStatusFlags> {
   const { stdout } = await runGit(cwd, [
     "status",
     "--porcelain=v1",
@@ -276,17 +284,23 @@ async function inspectGitDirtyState(cwd: string): Promise<WorkspaceDirtyState> {
   return parsePorcelainStatusZ(stdout);
 }
 
-async function isCommitProtectedByBranch(
+async function findProtectingBranchRef(
   repoRoot: string,
   commitSha: string,
-): Promise<boolean> {
+): Promise<string | undefined> {
   const { stdout } = await runGit(repoRoot, [
     "for-each-ref",
+    "--format=%(refname)",
     "--contains",
     commitSha,
     "refs/heads",
   ]);
-  return stdout.trim().length > 0;
+  const refs = stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .toSorted();
+  return refs[0];
 }
 
 async function createPreservedSessionRef(
@@ -300,6 +314,18 @@ async function createPreservedSessionRef(
   const refName = `refs/star/sessions/${sessionId}`;
   try {
     await runGit(repoRoot, ["update-ref", refName, commitSha]);
+    const { stdout } = await runGit(repoRoot, [
+      "rev-parse",
+      "--verify",
+      refName,
+    ]);
+    const resolved = stdout.trim();
+    if (resolved !== commitSha) {
+      return {
+        ok: false,
+        message: `Preserved ref '${refName}' resolved to '${resolved}' instead of '${commitSha}'.`,
+      };
+    }
     return { ok: true, refName };
   } catch (error) {
     return {
@@ -327,28 +353,32 @@ function tryRemoveEmptyParentDir(dirPath: string, stopAt: string): void {
 
 function formatDirtyRetentionDetail(
   worktreePath: string,
-  dirty: WorkspaceDirtyState,
+  dirty: WorktreeStatusFlags,
 ): string {
   const flags: string[] = [];
   if (dirty.staged) flags.push("staged");
   if (dirty.unstaged) flags.push("unstaged");
   if (dirty.untrackedProtected) flags.push("untrackedProtected");
-  return `Retained worktree at '${worktreePath}': uncommitted changes present (${flags.join(", ")}).`;
+  return `Retained worktree at '${worktreePath}': uncommitted changes present (${flags.join(", ")}); verify manually with \`git -C ${worktreePath} status\` before removing.`;
 }
 
-type LiveWorktreeGitCheck =
+export type LiveWorktreeGitCheck =
   | {
       readonly ok: true;
       readonly repoRoot: string;
       readonly headCommit: string;
-      readonly dirty: WorkspaceDirtyState;
+      readonly dirty: WorktreeStatusFlags;
     }
   | {
       readonly ok: false;
       readonly error: string;
     };
 
-async function inspectWorktreeLiveGit(
+/**
+ * Runs on-demand live Git verification inside a derived worktree immediately
+ * before reclamation. Never used for routine status or turn snapshots.
+ */
+export async function inspectWorktreeLiveGit(
   worktreePath: string,
   expectedRepoRoot?: string,
 ): Promise<LiveWorktreeGitCheck> {
@@ -409,57 +439,44 @@ async function preserveAndRemoveCleanWorktree(options: {
   readonly worktreePath: string;
   readonly repoRoot: string;
   readonly headCommit: string;
-  readonly baseCommit?: string;
-  readonly dirty: WorkspaceDirtyState;
-  readonly existingPreservedGitRef?: string;
   readonly worktreesDir?: string;
 }): Promise<ReclaimWorktreeResult> {
-  let preservedGitRef = options.existingPreservedGitRef;
+  let protectingBranchRef: string | undefined;
+  try {
+    protectingBranchRef = await findProtectingBranchRef(
+      options.repoRoot,
+      options.headCommit,
+    );
+  } catch (error) {
+    const detail = `Retained worktree at '${options.worktreePath}': failed to verify whether commit '${options.headCommit}' is reachable from a local branch (${error instanceof Error ? error.message : String(error)}); verify manually with \`git -C ${options.worktreePath} status\` and \`git -C ${options.repoRoot} branch --contains ${options.headCommit}\`.`;
+    return {
+      worktreeRetained: true,
+      removed: false,
+      retentionReason: "git_inspection_failed",
+      retentionDetail: detail,
+    };
+  }
 
-  if (
-    options.baseCommit === undefined ||
-    options.headCommit !== options.baseCommit
-  ) {
-    let protectedByBranch: boolean;
-    try {
-      protectedByBranch = await isCommitProtectedByBranch(
-        options.repoRoot,
-        options.headCommit,
-      );
-    } catch (error) {
-      const detail = `Retained worktree at '${options.worktreePath}': failed to verify whether commit '${options.headCommit}' is reachable from a branch (${error instanceof Error ? error.message : String(error)}).`;
+  let preservedGitRef: string;
+  if (protectingBranchRef !== undefined) {
+    preservedGitRef = protectingBranchRef;
+  } else {
+    const refResult = await createPreservedSessionRef(
+      options.repoRoot,
+      options.sessionId,
+      options.headCommit,
+    );
+    if (!refResult.ok) {
+      const detail = `Retained worktree at '${options.worktreePath}': failed to create preservation Git ref 'refs/star/sessions/${options.sessionId}' for commit '${options.headCommit}' (${refResult.message}); verify commit manually with \`git -C ${options.worktreePath} log -1\` before removing.`;
       return {
         worktreeRetained: true,
         removed: false,
-        headCommit: options.headCommit,
-        dirty: options.dirty,
-        ...(preservedGitRef !== undefined ? { preservedGitRef } : {}),
-        retentionReason: "git_inspection_failed",
+        retentionReason: "ref_preservation_failed",
         retentionDetail: detail,
+        refPreserveError: refResult.message,
       };
     }
-
-    if (!protectedByBranch) {
-      const refResult = await createPreservedSessionRef(
-        options.repoRoot,
-        options.sessionId,
-        options.headCommit,
-      );
-      if (!refResult.ok) {
-        const detail = `Retained worktree at '${options.worktreePath}': failed to create preservation Git ref 'refs/star/sessions/${options.sessionId}' for commit '${options.headCommit}' (${refResult.message}).`;
-        return {
-          worktreeRetained: true,
-          removed: false,
-          headCommit: options.headCommit,
-          dirty: options.dirty,
-          ...(preservedGitRef !== undefined ? { preservedGitRef } : {}),
-          retentionReason: "ref_preservation_failed",
-          retentionDetail: detail,
-          refPreserveError: refResult.message,
-        };
-      }
-      preservedGitRef = refResult.refName;
-    }
+    preservedGitRef = refResult.refName;
   }
 
   try {
@@ -470,13 +487,10 @@ async function preserveAndRemoveCleanWorktree(options: {
       options.worktreePath,
     ]);
   } catch (error) {
-    const detail = `Retained worktree at '${options.worktreePath}': git worktree remove failed (${error instanceof Error ? error.message : String(error)}).`;
+    const detail = `Retained worktree at '${options.worktreePath}': git worktree remove failed (${error instanceof Error ? error.message : String(error)}); verify manually with \`git -C ${options.worktreePath} status\` before removing.`;
     return {
       worktreeRetained: true,
       removed: false,
-      headCommit: options.headCommit,
-      dirty: options.dirty,
-      ...(preservedGitRef !== undefined ? { preservedGitRef } : {}),
       retentionReason: "git_remove_failed",
       retentionDetail: detail,
     };
@@ -492,9 +506,11 @@ async function preserveAndRemoveCleanWorktree(options: {
   return {
     worktreeRetained: false,
     removed: true,
-    headCommit: options.headCommit,
-    dirty: options.dirty,
-    ...(preservedGitRef !== undefined ? { preservedGitRef } : {}),
+    reclamation: {
+      reclaimedAt: new Date().toISOString(),
+      commitHash: options.headCommit,
+      preservedGitRef,
+    },
   };
 }
 
@@ -506,15 +522,15 @@ export type PrepareWorkspaceOutcome =
         | "INVALID_CWD"
         | "NOT_A_GIT_REPOSITORY"
         | "NO_BASE_COMMIT"
-        | "WORKTREES_DIR_OWNED_BY_OTHER_NODE"
-        | "WORKTREE_INSPECTION_FAILED";
+        | "WORKTREES_DIR_OWNED_BY_OTHER_NODE";
       readonly message: string;
     };
 
 /**
  * Prepares the session filesystem context (`inherit` or external detached
  * `worktree` under `worktreesDir/<repoSlug>-<repoHash8>/<sessionId>`),
- * checking out committed Git contents only.
+ * recording only the creation baseline `baseCommit` without capturing
+ * routine dirty or live HEAD snapshots.
  */
 export async function prepareWorkspace(options: {
   readonly mode: WorkspaceMode;
@@ -539,18 +555,10 @@ export async function prepareWorkspace(options: {
       repoRoot !== undefined
         ? await resolveRepoRelativeCwd(resolvedRequestedCwd)
         : undefined;
-    const headCommit =
+    const baseCommit =
       repoRoot !== undefined
         ? await resolveHeadCommit(resolvedRequestedCwd)
         : undefined;
-    let dirty: WorkspaceDirtyState | undefined;
-    if (repoRoot !== undefined) {
-      try {
-        dirty = await inspectGitDirtyState(resolvedRequestedCwd);
-      } catch {
-        dirty = undefined;
-      }
-    }
     return {
       ok: true,
       workspace: {
@@ -559,10 +567,7 @@ export async function prepareWorkspace(options: {
         effectiveCwd: resolvedRequestedCwd,
         ...(repoRoot !== undefined ? { repoRoot } : {}),
         ...(repoRelativeCwd !== undefined ? { repoRelativeCwd } : {}),
-        ...(headCommit !== undefined
-          ? { baseCommit: headCommit, headCommit }
-          : {}),
-        ...(dirty !== undefined ? { dirty } : {}),
+        ...(baseCommit !== undefined ? { baseCommit } : {}),
         keepWorktree: false,
         worktreeRetained: false,
       },
@@ -634,7 +639,6 @@ export async function prepareWorkspace(options: {
       repoRelativeCwd,
       worktreePath,
       baseCommit,
-      headCommit: baseCommit,
       keepWorktree: false,
       worktreeRetained: true,
     };
@@ -657,18 +661,6 @@ export async function prepareWorkspace(options: {
     };
   }
 
-  let dirty: WorkspaceDirtyState;
-  try {
-    dirty = await inspectGitDirtyState(worktreePath);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false,
-      code: "WORKTREE_INSPECTION_FAILED",
-      message: `Prepared worktree at '${worktreePath}' but live Git inspection failed (${reason}); retained directory intact.`,
-    };
-  }
-
   return {
     ok: true,
     workspace: {
@@ -679,98 +671,16 @@ export async function prepareWorkspace(options: {
       repoRelativeCwd,
       worktreePath,
       baseCommit,
-      headCommit: baseCommit,
-      dirty,
       keepWorktree: false,
       worktreeRetained: true,
     },
   };
 }
 
-/**
- * Refreshes live `headCommit`, `dirty`, and `worktreeRetained` status for a
- * session workspace without mutating files on disk or falling back to stale
- * cached dirty state when live Git inspection fails.
- */
-export async function inspectWorkspaceLiveState(workspace: Workspace): Promise<{
-  readonly worktreeRetained: boolean;
-  readonly headCommit?: string;
-  readonly dirty?: WorkspaceDirtyState;
-  readonly liveGitChecked: boolean;
-  readonly liveGitError?: string;
-}> {
-  if (workspace.mode === "inherit") {
-    if (
-      workspace.repoRoot === undefined ||
-      resolveExistingDirectory(workspace.effectiveCwd) === undefined
-    ) {
-      return {
-        worktreeRetained: false,
-        liveGitChecked: false,
-        ...(workspace.headCommit !== undefined
-          ? { headCommit: workspace.headCommit }
-          : {}),
-        ...(workspace.dirty !== undefined ? { dirty: workspace.dirty } : {}),
-      };
-    }
-    try {
-      const headCommit = await resolveHeadCommitStrict(workspace.effectiveCwd);
-      const dirty = await inspectGitDirtyState(workspace.effectiveCwd);
-      return {
-        worktreeRetained: false,
-        liveGitChecked: true,
-        headCommit,
-        dirty,
-      };
-    } catch (error) {
-      return {
-        worktreeRetained: false,
-        liveGitChecked: false,
-        liveGitError: error instanceof Error ? error.message : String(error),
-      };
-    }
-  }
-
-  if (
-    workspace.worktreePath === undefined ||
-    resolveExistingDirectory(workspace.worktreePath) === undefined
-  ) {
-    return {
-      worktreeRetained: false,
-      liveGitChecked: false,
-      ...(workspace.headCommit !== undefined
-        ? { headCommit: workspace.headCommit }
-        : {}),
-      ...(workspace.dirty !== undefined ? { dirty: workspace.dirty } : {}),
-    };
-  }
-
-  const checked = await inspectWorktreeLiveGit(
-    workspace.worktreePath,
-    workspace.repoRoot,
-  );
-  if (!checked.ok) {
-    return {
-      worktreeRetained: true,
-      liveGitChecked: false,
-      liveGitError: checked.error,
-    };
-  }
-
-  return {
-    worktreeRetained: true,
-    liveGitChecked: true,
-    headCommit: checked.headCommit,
-    dirty: checked.dirty,
-  };
-}
-
 export type ReclaimWorktreeResult = {
   readonly worktreeRetained: boolean;
   readonly removed: boolean;
-  readonly headCommit?: string;
-  readonly dirty?: WorkspaceDirtyState;
-  readonly preservedGitRef?: string;
+  readonly reclamation?: WorktreeReclamationEvidence;
   readonly retentionReason?: WorktreeRetentionReason;
   readonly retentionDetail?: string;
   readonly refPreserveError?: string;
@@ -778,11 +688,11 @@ export type ReclaimWorktreeResult = {
 
 /**
  * Shared worktree preservation and reclamation procedure used by `close`, `kill`,
- * creation rollback, and `gc`. Never touches `inherit` directories, requires fresh
- * live Git evidence (never falling back to stale cached snapshots), retains
- * worktrees with staged, unstaged, unignored untracked files, explicit `keepWorktree`,
- * or failed Git checks/ref preservation, and creates `refs/star/sessions/<sessionId>`
- * before removing a clean worktree with unbranched commits.
+ * creation rollback, and `gc`. Never touches `inherit` directories, inspects live
+ * Git status only at reclamation time, retains worktrees with staged, unstaged,
+ * unignored untracked files, explicit `keepWorktree`, or failed Git checks/ref
+ * preservation, records branch protection or creates `refs/star/sessions/<sessionId>`
+ * before deleting a clean worktree, and returns historical reclamation evidence.
  */
 export async function reclaimWorktreeIfSafe(options: {
   readonly sessionId: string;
@@ -793,12 +703,9 @@ export async function reclaimWorktreeIfSafe(options: {
 }): Promise<ReclaimWorktreeResult> {
   const { workspace } = options;
   if (workspace.mode !== "worktree") {
-    const live = await inspectWorkspaceLiveState(workspace);
     return {
       worktreeRetained: false,
       removed: false,
-      ...(live.headCommit !== undefined ? { headCommit: live.headCommit } : {}),
-      ...(live.dirty !== undefined ? { dirty: live.dirty } : {}),
     };
   }
 
@@ -811,13 +718,6 @@ export async function reclaimWorktreeIfSafe(options: {
       return {
         worktreeRetained: true,
         removed: false,
-        ...(workspace.headCommit !== undefined
-          ? { headCommit: workspace.headCommit }
-          : {}),
-        ...(workspace.dirty !== undefined ? { dirty: workspace.dirty } : {}),
-        ...(workspace.preservedGitRef !== undefined
-          ? { preservedGitRef: workspace.preservedGitRef }
-          : {}),
         retentionReason: "ownership_unverified",
         retentionDetail: owned.message,
         refPreserveError: owned.message,
@@ -837,45 +737,28 @@ export async function reclaimWorktreeIfSafe(options: {
     return {
       worktreeRetained: false,
       removed: false,
-      ...(workspace.headCommit !== undefined
-        ? { headCommit: workspace.headCommit }
-        : {}),
-      ...(workspace.dirty !== undefined ? { dirty: workspace.dirty } : {}),
-      ...(workspace.preservedGitRef !== undefined
-        ? { preservedGitRef: workspace.preservedGitRef }
+      ...(workspace.reclamation !== undefined
+        ? { reclamation: workspace.reclamation }
         : {}),
     };
   }
 
-  const live = await inspectWorkspaceLiveState(workspace);
   const keep = Boolean(options.forceKeepWorktree) || workspace.keepWorktree;
-
   if (keep) {
     return {
       worktreeRetained: true,
       removed: false,
-      ...(live.headCommit !== undefined ? { headCommit: live.headCommit } : {}),
-      ...(live.dirty !== undefined ? { dirty: live.dirty } : {}),
-      ...(workspace.preservedGitRef !== undefined
-        ? { preservedGitRef: workspace.preservedGitRef }
-        : {}),
       retentionReason: "explicit_keep",
-      retentionDetail: `Retained worktree at '${worktreePath}': keepWorktree is enabled.`,
+      retentionDetail: `Retained worktree at '${worktreePath}': keepWorktree is enabled; verify manually with \`git -C ${worktreePath} status\`.`,
     };
   }
 
-  if (
-    !live.liveGitChecked ||
-    live.dirty === undefined ||
-    live.headCommit === undefined
-  ) {
-    const detail = `Retained worktree at '${worktreePath}': live Git inspection failed (${live.liveGitError ?? "unknown Git error"}).`;
+  const live = await inspectWorktreeLiveGit(worktreePath, workspace.repoRoot);
+  if (!live.ok) {
+    const detail = `Retained worktree at '${worktreePath}': live Git inspection failed (${live.error}); verify directory contents and run \`git -C ${worktreePath} status\` manually before removing.`;
     return {
       worktreeRetained: true,
       removed: false,
-      ...(workspace.preservedGitRef !== undefined
-        ? { preservedGitRef: workspace.preservedGitRef }
-        : {}),
       retentionReason: "git_inspection_failed",
       retentionDetail: detail,
     };
@@ -885,44 +768,16 @@ export async function reclaimWorktreeIfSafe(options: {
     return {
       worktreeRetained: true,
       removed: false,
-      headCommit: live.headCommit,
-      dirty: live.dirty,
-      ...(workspace.preservedGitRef !== undefined
-        ? { preservedGitRef: workspace.preservedGitRef }
-        : {}),
       retentionReason: "dirty_workspace",
       retentionDetail: formatDirtyRetentionDetail(worktreePath, live.dirty),
-    };
-  }
-
-  const repoRoot =
-    workspace.repoRoot ?? (await resolveMainRepoRoot(worktreePath));
-  if (repoRoot === undefined) {
-    return {
-      worktreeRetained: true,
-      removed: false,
-      headCommit: live.headCommit,
-      dirty: live.dirty,
-      ...(workspace.preservedGitRef !== undefined
-        ? { preservedGitRef: workspace.preservedGitRef }
-        : {}),
-      retentionReason: "git_inspection_failed",
-      retentionDetail: `Retained worktree at '${worktreePath}': unable to determine owning Git repository root.`,
     };
   }
 
   return await preserveAndRemoveCleanWorktree({
     sessionId: options.sessionId,
     worktreePath,
-    repoRoot,
+    repoRoot: live.repoRoot,
     headCommit: live.headCommit,
-    ...(workspace.baseCommit !== undefined
-      ? { baseCommit: workspace.baseCommit }
-      : {}),
-    dirty: live.dirty,
-    ...(workspace.preservedGitRef !== undefined
-      ? { existingPreservedGitRef: workspace.preservedGitRef }
-      : {}),
     ...(options.worktreesDir !== undefined
       ? { worktreesDir: options.worktreesDir }
       : {}),
@@ -932,7 +787,7 @@ export async function reclaimWorktreeIfSafe(options: {
 /**
  * Scans `worktreesDir` for untracked orphan Git worktree directories not owned
  * by any recorded session and safely reclaims only those without protected dirty
- * state, preserving unbranched HEAD commits via `refs/star/sessions/<dirName>`.
+ * state, recording branch protection or creating `refs/star/sessions/<dirName>`.
  */
 export async function reclaimOrphanWorktrees(options: {
   readonly worktreesDir: string;
@@ -950,11 +805,13 @@ export async function reclaimOrphanWorktrees(options: {
   readonly retainedPaths: readonly string[];
   readonly retainedWorktrees: readonly RetainedWorktreeEntry[];
   readonly preservedGitRefs: readonly string[];
+  readonly reclaimedWorktrees: readonly ReclaimedWorktreeEntry[];
 }> {
   const removedPaths: string[] = [];
   const retainedPaths: string[] = [];
   const retainedWorktrees: RetainedWorktreeEntry[] = [];
   const preservedGitRefs: string[] = [];
+  const reclaimedWorktrees: ReclaimedWorktreeEntry[] = [];
 
   let worktreesRoot = options.worktreesDir;
   if (options.ownership !== undefined) {
@@ -968,6 +825,7 @@ export async function reclaimOrphanWorktrees(options: {
         retainedPaths,
         retainedWorktrees,
         preservedGitRefs,
+        reclaimedWorktrees,
       };
     }
     worktreesRoot = owned.realWorktreesDir;
@@ -979,6 +837,7 @@ export async function reclaimOrphanWorktrees(options: {
       retainedPaths,
       retainedWorktrees,
       preservedGitRefs,
+      reclaimedWorktrees,
     };
   }
 
@@ -1022,7 +881,7 @@ export async function reclaimOrphanWorktrees(options: {
           retainedWorktrees.push({
             path: candidatePath,
             reason: "git_inspection_failed",
-            detail: `Retained worktree at '${candidatePath}': live Git inspection failed (${liveGit.error}).`,
+            detail: `Retained worktree at '${candidatePath}': live Git inspection failed (${liveGit.error}); verify directory contents and run \`git -C ${candidatePath} status\` manually before removing.`,
           });
           return;
         }
@@ -1046,14 +905,16 @@ export async function reclaimOrphanWorktrees(options: {
           worktreePath: candidatePath,
           repoRoot: liveGit.repoRoot,
           headCommit: liveGit.headCommit,
-          dirty: liveGit.dirty,
           worktreesDir: worktreesRoot,
         });
-        if (reclaimed.removed) {
+        if (reclaimed.removed && reclaimed.reclamation !== undefined) {
           removedPaths.push(candidatePath);
-          if (reclaimed.preservedGitRef !== undefined) {
-            preservedGitRefs.push(reclaimed.preservedGitRef);
-          }
+          preservedGitRefs.push(reclaimed.reclamation.preservedGitRef);
+          reclaimedWorktrees.push({
+            sessionId,
+            worktreePath: candidatePath,
+            ...reclaimed.reclamation,
+          });
           return;
         }
         retainedPaths.push(candidatePath);
@@ -1073,5 +934,6 @@ export async function reclaimOrphanWorktrees(options: {
     retainedPaths,
     retainedWorktrees,
     preservedGitRefs,
+    reclaimedWorktrees,
   };
 }

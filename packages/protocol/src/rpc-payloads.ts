@@ -44,6 +44,7 @@ import {
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
   turnSchema,
+  turnSummarySchema,
 } from "./session.ts";
 import {
   effortSchema,
@@ -65,8 +66,10 @@ import {
   usageLedgerEntrySchema,
 } from "./usage.ts";
 import {
+  reclaimedWorktreeEntrySchema,
   retainedWorktreeEntrySchema,
   workspaceModeSchema,
+  worktreeReclamationEvidenceSchema,
   worktreeRetentionReasonSchema,
 } from "./workspace.ts";
 
@@ -223,6 +226,13 @@ export const toolDetailQuerySchema = z.object({
 });
 export type ToolDetailQuery = z.output<typeof toolDetailQuerySchema>;
 
+export const turnsPageResponseSchema = z.object({
+  sessionId: sessionIdSchema,
+  items: z.array(turnSummarySchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type TurnsPageResponse = z.output<typeof turnsPageResponseSchema>;
+
 export const sessionListQuerySchema = z
   .object({
     cwd: z.string().min(1).optional(),
@@ -289,32 +299,36 @@ export const interruptResponseSchema = z.object({
 });
 export type InterruptResponse = z.output<typeof interruptResponseSchema>;
 
+export const DEFAULT_MILESTONES_TAIL = 50;
+
+const milestoneTailFieldSchema = z
+  .string()
+  .regex(/^[1-9]\d*$/u, "tail must be a positive integer.")
+  .transform(Number)
+  .refine(
+    (value) =>
+      Number.isSafeInteger(value) && value >= 1 && value <= MAX_MILESTONES_TAIL,
+    `tail must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+  )
+  .optional();
+
+const milestoneAfterSeqFieldSchema = z
+  .string()
+  .regex(/^\d+$/u, "afterSeq must be a non-negative integer.")
+  .transform(Number)
+  .refine(
+    (value) =>
+      Number.isSafeInteger(value) &&
+      value >= 0 &&
+      value <= MAX_MILESTONE_AFTER_SEQ,
+    "afterSeq must be a non-negative safe integer.",
+  )
+  .optional();
+
 export const milestonesQuerySchema = z.object({
   turnId: turnIdSchema.optional(),
-  tail: z
-    .string()
-    .regex(/^[1-9]\d*$/u, "tail must be a positive integer.")
-    .transform(Number)
-    .refine(
-      (value) =>
-        Number.isSafeInteger(value) &&
-        value >= 1 &&
-        value <= MAX_MILESTONES_TAIL,
-      `tail must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
-    )
-    .optional(),
-  afterSeq: z
-    .string()
-    .regex(/^\d+$/u, "afterSeq must be a non-negative integer.")
-    .transform(Number)
-    .refine(
-      (value) =>
-        Number.isSafeInteger(value) &&
-        value >= 0 &&
-        value <= MAX_MILESTONE_AFTER_SEQ,
-      "afterSeq must be a non-negative safe integer.",
-    )
-    .optional(),
+  tail: milestoneTailFieldSchema,
+  afterSeq: milestoneAfterSeqFieldSchema,
   follow: z.enum(["true", "false"]).optional(),
 });
 export type MilestonesQuery = z.output<typeof milestonesQuerySchema>;
@@ -325,6 +339,23 @@ export const milestonesListResponseSchema = z.object({
 });
 export type MilestonesListResponse = z.output<
   typeof milestonesListResponseSchema
+>;
+
+export const hubMilestonesQuerySchema = z.object({
+  tail: milestoneTailFieldSchema,
+  afterSeq: milestoneAfterSeqFieldSchema,
+});
+export type HubMilestonesQuery = z.output<typeof hubMilestonesQuerySchema>;
+
+export const hubMilestonesListResponseSchema = z.object({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema.optional(),
+  milestones: z.array(milestoneEventSchema),
+  hasMore: z.boolean().optional(),
+  nextAfterSeq: z.number().int().nonnegative().optional(),
+});
+export type HubMilestonesListResponse = z.output<
+  typeof hubMilestonesListResponseSchema
 >;
 
 export const closeRequestSchema = z.strictObject({
@@ -340,6 +371,7 @@ export const closeReceiptSchema = z.object({
   worktreeRetainedReason: worktreeRetentionReasonSchema.optional(),
   worktreeRetainedDetail: z.string().min(1).optional(),
   preservedGitRef: z.string().min(1).optional(),
+  reclamation: worktreeReclamationEvidenceSchema.optional(),
 });
 export type CloseReceipt = z.output<typeof closeReceiptSchema>;
 
@@ -357,6 +389,7 @@ export const gcResponseSchema = z.object({
   retainedWorktreePaths: z.array(z.string().min(1)),
   retainedWorktrees: z.array(retainedWorktreeEntrySchema).optional(),
   preservedGitRefs: z.array(z.string().min(1)),
+  reclaimedWorktrees: z.array(reclaimedWorktreeEntrySchema),
 });
 export type GcResponse = z.output<typeof gcResponseSchema>;
 

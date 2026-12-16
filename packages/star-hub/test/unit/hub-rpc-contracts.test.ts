@@ -73,6 +73,36 @@ export async function verifyStarHubRpcContracts(
     { headers },
   );
 
+  const sesMilRes = await client.api.v1.sessions[":sessionId"].milestones.$get(
+    { param: { sessionId: "ses_1" }, query: { tail: "10", afterSeq: "0" } },
+    { headers },
+  );
+  if (sesMilRes.status === 200) {
+    const body = await sesMilRes.json();
+    assert.ok(Array.isArray(body.milestones));
+    // @ts-expect-error milestones endpoint must never inline transcriptEntries
+    const badEntries: unknown = body.transcriptEntries;
+    assert.equal(badEntries, undefined);
+  }
+
+  const trnMilRes = await client.api.v1.turns[":turnId"].milestones.$get(
+    { param: { turnId: "trn_1" }, query: {} },
+    { headers },
+  );
+  if (trnMilRes.status === 200) {
+    const body = await trnMilRes.json();
+    assert.ok(Array.isArray(body.milestones));
+  }
+
+  await client.api.v1.sessions[":sessionId"].milestones.$get({
+    param: { sessionId: "ses_1" },
+    // @ts-expect-error Hub milestones endpoint does not accept `follow`
+    query: { follow: "true" },
+  });
+
+  // @ts-expect-error missing required `turnId` param
+  await client.api.v1.turns[":turnId"].milestones.$get({ param: {} });
+
   const sessionToolsRes = await client.api.v1.sessions[":sessionId"].tools.$get(
     { param: { sessionId: "ses_1" }, query: { limit: "50" } },
     { headers },
@@ -90,7 +120,6 @@ export async function verifyStarHubRpcContracts(
     const body = await turnToolRes.json();
     assert.equal(typeof body.sessionId, "string");
   }
-
   // Negative compile-time assertions for misspelled query params, missing params, and bad methods.
   await client.api.v1.nodes.$get({
     // @ts-expect-error misspelled query parameter `node` instead of `nodeId`

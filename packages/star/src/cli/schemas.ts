@@ -24,6 +24,7 @@ import {
   nodeSetupResultSchema,
   observedTargetSchema,
   quotaResponseSchema,
+  reclaimedWorktreeEntrySchema,
   requestIdSchema,
   retainedWorktreeEntrySchema,
   sessionArchiveSyncStatusSchema,
@@ -41,11 +42,13 @@ import {
   turnErrorSchema,
   turnIdSchema,
   turnSchema,
+  turnsPageResponseSchema,
   turnStatusResponseSchema,
   turnStatusSchema,
   urlSafeIdSchema,
   workspaceModeSchema,
   workspaceSchema,
+  worktreeReclamationEvidenceSchema,
   worktreeRetentionReasonSchema,
 } from "@star/protocol";
 import { z } from "zod";
@@ -201,6 +204,14 @@ export const listInputSchema = z.object({
 
 export const listOutputSchema = sessionListResponseSchema;
 
+export const turnsInputSchema = z.object({
+  sessionId: sessionIdSchema,
+  limit: positiveIntStringSchema.optional(),
+  cursor: z.string().min(1).optional(),
+});
+
+export const turnsOutputSchema = turnsPageResponseSchema;
+
 export const logsInputSchema = z.object({
   id: urlSafeIdSchema,
   tail: z
@@ -254,6 +265,7 @@ export const closeOutputSchema = z.object({
   worktreeRetainedReason: worktreeRetentionReasonSchema.optional(),
   worktreeRetainedDetail: z.string().min(1).optional(),
   preservedGitRef: z.string().min(1).optional(),
+  reclamation: worktreeReclamationEvidenceSchema.optional(),
 });
 
 export const gcInputSchema = z.object({
@@ -276,6 +288,7 @@ export const gcOutputSchema = z.object({
   retainedWorktreePaths: z.array(z.string().min(1)),
   retainedWorktrees: z.array(retainedWorktreeEntrySchema).optional(),
   preservedGitRefs: z.array(z.string().min(1)),
+  reclaimedWorktrees: z.array(reclaimedWorktreeEntrySchema),
 });
 
 export const doctorInputSchema = z.object({

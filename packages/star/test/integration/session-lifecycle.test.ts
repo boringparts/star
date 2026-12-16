@@ -1,9 +1,25 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { createStarClient } from "@boringparts/star/client";
+import type { HubApi } from "@star/api/rpc";
+import { portableExportRecordSchema } from "@star/protocol";
+import { hc } from "hono/client";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
@@ -443,8 +459,20 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         const closed = parseJsonData<{
           readonly worktreeRetained: boolean;
           readonly preservedGitRef?: string;
+          readonly reclamation?: {
+            readonly reclaimedAt: string;
+            readonly commitHash: string;
+            readonly preservedGitRef: string;
+          };
           readonly session: {
-            readonly workspace: { readonly headCommit?: string };
+            readonly workspace: {
+              readonly worktreeRetained: boolean;
+              readonly reclamation?: {
+                readonly reclaimedAt: string;
+                readonly commitHash: string;
+                readonly preservedGitRef: string;
+              };
+            };
           };
         }>(closeRes.stdout).data;
         assert.equal(closed.worktreeRetained, false);
@@ -453,6 +481,16 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
           closed.preservedGitRef,
           `refs/star/sessions/${created.sessionId}`,
         );
+        assert.equal(
+          closed.reclamation?.preservedGitRef,
+          `refs/star/sessions/${created.sessionId}`,
+        );
+        assert.equal(
+          closed.session.workspace.reclamation?.preservedGitRef,
+          `refs/star/sessions/${created.sessionId}`,
+        );
+        assert.equal("headCommit" in closed.session.workspace, false);
+        assert.equal("dirty" in closed.session.workspace, false);
         const extracted = git(
           ctx.repoDir,
           "show",
@@ -1301,7 +1339,9 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
             });
             assert.equal(statusTxt.exitCode, 0);
             assert.ok(statusTxt.stdout.includes("WorktreePath:"));
-            assert.ok(statusTxt.stdout.includes("Commits: baseCommit="));
+            assert.ok(statusTxt.stdout.includes("BaseCommit:"));
+            assert.equal(statusTxt.stdout.includes("Dirty:"), false);
+            assert.equal(statusTxt.stdout.includes("headCommit="), false);
           }
         }
 
@@ -1681,7 +1721,7 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
   );
 
   void it(
-    "reclaims clean orphan worktrees via star gc, freezes STAR_HUB_INGEST_URL archiveMode on create/invoke across restarts, and refreshes live inherit status",
+    "reclaims clean orphan worktrees via star gc, freezes STAR_HUB_INGEST_URL archiveMode on create/invoke across restarts, and keeps inherit baseCommit fixed without routine Git polling",
     { timeout: 90_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (ctx) => {
@@ -1773,7 +1813,7 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         assert.equal(existsSync(orphanDirtyPath), true);
         git(ctx.repoDir, "worktree", "remove", "--force", orphanDirtyPath);
 
-        // 2. Live `status` on open `inherit` session refreshes headCommit & dirty state.
+        // 2. Open `inherit` session keeps creation `baseCommit` without refreshing live `headCommit` or `dirty`; caller checks native Git directly.
         const cInherit = await runSourceCliCommand({
           args: [
             "create",
@@ -1793,12 +1833,14 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
           readonly archiveMode: string;
           readonly archiveHubUrl?: string;
           readonly workspace: {
+            readonly effectiveCwd: string;
             readonly baseCommit: string;
-            readonly headCommit: string;
           };
         }>(cInherit.stdout).data;
         assert.equal(inheritData.archiveMode, "local_only");
         assert.equal(inheritData.archiveHubUrl, undefined);
+        assert.equal("headCommit" in inheritData.workspace, false);
+        assert.equal("dirty" in inheritData.workspace, false);
 
         writeFileSync(
           path.join(ctx.repoDir, "inherit-live.txt"),
@@ -1824,13 +1866,29 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         const inheritLive = parseJsonData<{
           readonly session: {
             readonly workspace: {
-              readonly headCommit?: string;
-              readonly dirty?: { readonly untrackedProtected: boolean };
+              readonly effectiveCwd: string;
+              readonly baseCommit?: string;
             };
           };
         }>(inheritStatusRes.stdout).data.session;
-        assert.equal(inheritLive.workspace.headCommit, newMainHead);
-        assert.equal(inheritLive.workspace.dirty?.untrackedProtected, true);
+        assert.equal(
+          inheritLive.workspace.baseCommit,
+          inheritData.workspace.baseCommit,
+        );
+        assert.equal("headCommit" in inheritLive.workspace, false);
+        assert.equal("dirty" in inheritLive.workspace, false);
+        assert.equal(
+          git(inheritLive.workspace.effectiveCwd, "rev-parse", "HEAD"),
+          newMainHead,
+        );
+        assert.equal(
+          git(
+            inheritLive.workspace.effectiveCwd,
+            "status",
+            "--porcelain",
+          ).includes("inherit-dirty.txt"),
+          true,
+        );
 
         // 3. `STAR_HUB_INGEST_URL` validation and creation-time archive destination fixation across daemon restarts.
         const invLocal = await runSourceCliCommand({
@@ -2520,6 +2578,640 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
           verifyStorage.close();
         }
       });
+    },
+  );
+
+  void it(
+    "omits routine Git status on create/send/retry/list/status/export, verifies copied files via native Git, and preserves branch-protected & unbranched reclamation evidence through Hub and export",
+    { timeout: 90_000 },
+    async (t) => {
+      const hubDir = mkdtempSync(path.join(tmpdir(), "star-wt-evidence-hub-"));
+      const ingestToken = "wt-evidence-ingest-token";
+      const readToken = "wt-evidence-read-token";
+      const hubEntry = fileURLToPath(import.meta.resolve("@star/api/server"));
+      const hubProc = spawn(
+        process.execPath,
+        ["--disable-warning=ExperimentalWarning", hubEntry],
+        {
+          env: {
+            ...process.env,
+            PORT: "0",
+            HOST: "127.0.0.1",
+            STAR_HUB_DB_PATH: path.join(hubDir, "hub.sqlite"),
+            STAR_HUB_INGEST_TOKEN: ingestToken,
+            STAR_HUB_READ_TOKEN: readToken,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      t.after(async () => {
+        if (hubProc.exitCode === null) {
+          hubProc.kill("SIGTERM");
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              hubProc.kill("SIGKILL");
+              resolve();
+            }, 5000);
+            hubProc.once("close", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+        rmSync(hubDir, { recursive: true, force: true });
+      });
+
+      let hubStderr = "";
+      hubProc.stderr.on("data", (chunk: Buffer) => {
+        hubStderr += chunk.toString("utf8");
+      });
+      const hubUrl = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(
+          () =>
+            reject(
+              new Error(`Temp Hub did not start in time. stderr=${hubStderr}`),
+            ),
+          15_000,
+        );
+        const rl = createInterface({ input: hubProc.stdout });
+        rl.on("line", (line) => {
+          const match = /Hub API listening on (https?:\/\/[^\s]+)/u.exec(line);
+          if (match?.[1] !== undefined) {
+            clearTimeout(timer);
+            rl.close();
+            resolve(match[1]);
+          }
+        });
+        hubProc.once("close", (code) => {
+          clearTimeout(timer);
+          rl.close();
+          reject(
+            new Error(
+              `Temp Hub exited early (${String(code)}). stderr=${hubStderr}`,
+            ),
+          );
+        });
+      });
+
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_HUB_INGEST_URL: hubUrl,
+            STAR_HUB_INGEST_TOKEN: ingestToken,
+            STAR_HUB_SYNC_INTERVAL_MS: "50",
+          },
+        },
+        async (ctx) => {
+          const realGit = execFileSync("which", ["git"], {
+            encoding: "utf8",
+          }).trim();
+          const gitLogPath = path.join(ctx.rootDir, "git-audit.log");
+          const wrappedGit = path.join(ctx.binDir, "git");
+          writeFileSync(
+            wrappedGit,
+            `#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const { appendFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(gitLogPath)}, JSON.stringify(args) + "\\n");
+const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+process.exit(res.status ?? 1);
+`,
+            "utf8",
+          );
+          chmodSync(wrappedGit, 0o755);
+
+          const subDir = path.join(ctx.repoDir, "packages", "app");
+          mkdirSync(subDir, { recursive: true });
+          writeFileSync(
+            path.join(subDir, "index.ts"),
+            "export const ok = true;\n",
+            "utf8",
+          );
+          git(ctx.repoDir, "add", ".");
+          git(ctx.repoDir, "commit", "-q", "-m", "add monorepo package");
+          const repoHead = git(ctx.repoDir, "rev-parse", "HEAD");
+
+          ctx.writeFakeConfig({
+            harnessVersion: "0.8.8",
+            authenticated: true,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["low"],
+                defaultEffort: "low",
+                enabled: true,
+              },
+            ],
+            turns: [
+              {
+                matchPrompt: "worktree-prep-turn",
+                delayMs: 50,
+                resultText: "PREP_TURN_DONE",
+              },
+              {
+                matchPrompt: "branch-protected-turn",
+                resultText: "BRANCH_PROTECTED_DONE",
+              },
+              {
+                matchPrompt: "unbranched-gc-turn",
+                resultText: "UNBRANCHED_GC_DONE",
+              },
+            ],
+          });
+
+          const sdk = createStarClient({ env: ctx.env, cwd: ctx.repoDir });
+
+          // 1. Acceptance 1 & 3: create in monorepo subdir -> copy file -> native git verifies -> send --detach + retry without snapshot promise.
+          const createRes = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "worktree",
+              "--cwd",
+              subDir,
+              "--request-id",
+              "req-wt-create-1",
+            ],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(createRes.exitCode, 0, createRes.stderr);
+          const created = parseJsonData<{
+            readonly sessionId: string;
+            readonly workspace: {
+              readonly effectiveCwd: string;
+              readonly worktreePath: string;
+              readonly baseCommit: string;
+              readonly worktreeRetained: boolean;
+            };
+          }>(createRes.stdout).data;
+          assert.equal(
+            created.workspace.effectiveCwd,
+            path.join(created.workspace.worktreePath, "packages", "app"),
+          );
+          assert.equal(created.workspace.baseCommit, repoHead);
+          assert.equal(created.workspace.worktreeRetained, true);
+          assert.equal("dirty" in created.workspace, false);
+          assert.equal("headCommit" in created.workspace, false);
+
+          const createReplayText = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "worktree",
+              "--cwd",
+              subDir,
+              "--request-id",
+              "req-wt-create-1",
+              "--output",
+              "text",
+            ],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(createReplayText.exitCode, 0, createReplayText.stderr);
+          assert.ok(
+            createReplayText.stdout.includes(
+              `WorktreePath: ${created.workspace.worktreePath}`,
+            ),
+          );
+          assert.ok(
+            createReplayText.stdout.includes(`BaseCommit: ${repoHead}`),
+          );
+          assert.equal(createReplayText.stdout.includes("Dirty:"), false);
+          assert.equal(createReplayText.stdout.includes("headCommit="), false);
+
+          // Copy untracked file between create and send; native git shows it.
+          const copiedBetweenPath = path.join(
+            created.workspace.effectiveCwd,
+            "copied-between.txt",
+          );
+          writeFileSync(copiedBetweenPath, "copied-before-send\n", "utf8");
+          assert.equal(
+            execFileSync("git", ["status", "--porcelain"], {
+              cwd: created.workspace.worktreePath,
+              encoding: "utf8",
+            }).includes("copied-between.txt"),
+            true,
+          );
+
+          // Reset Git audit log right before send/retry/status/list; none of them may run Git.
+          writeFileSync(gitLogPath, "", "utf8");
+
+          const sendDetachRes = await runSourceCliCommand({
+            args: [
+              "send",
+              created.sessionId,
+              "-p",
+              "worktree-prep-turn",
+              "--detach",
+              "--request-id",
+              "req-wt-send-1",
+            ],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(sendDetachRes.exitCode, 0, sendDetachRes.stderr);
+          const sent1 = parseJsonData<{
+            readonly sessionId: string;
+            readonly turnId: string;
+            readonly reused: boolean;
+            readonly workspace: {
+              readonly effectiveCwd: string;
+              readonly worktreePath: string;
+              readonly baseCommit: string;
+              readonly worktreeRetained: boolean;
+            };
+          }>(sendDetachRes.stdout).data;
+          assert.equal(sent1.reused, false);
+          assert.equal(sent1.workspace.baseCommit, repoHead);
+          assert.equal(sent1.workspace.worktreeRetained, true);
+          assert.equal("dirty" in sent1.workspace, false);
+          assert.equal("headCommit" in sent1.workspace, false);
+
+          // Modify disk after initial send; retry recovers exact same sessionId & turnId without rolling back or promising snapshot.
+          const postDispatchFile = path.join(
+            created.workspace.worktreePath,
+            "post-dispatch.txt",
+          );
+          writeFileSync(postDispatchFile, "keep-latest-on-disk\n", "utf8");
+
+          const wait1 = await sdk.waitForTurns({
+            ids: [sent1.turnId],
+            mode: "all",
+          });
+          assert.equal(wait1.satisfied, true);
+
+          const sendRetryRes = await runSourceCliCommand({
+            args: [
+              "send",
+              created.sessionId,
+              "-p",
+              "worktree-prep-turn",
+              "--detach",
+              "--request-id",
+              "req-wt-send-1",
+              "--output",
+              "text",
+            ],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(sendRetryRes.exitCode, 0, sendRetryRes.stderr);
+          assert.ok(sendRetryRes.stdout.includes(sent1.sessionId));
+          assert.ok(sendRetryRes.stdout.includes(sent1.turnId));
+          assert.ok(
+            sendRetryRes.stdout.includes(
+              `WorktreePath: ${created.workspace.worktreePath}`,
+            ),
+          );
+          assert.ok(sendRetryRes.stdout.includes(`BaseCommit: ${repoHead}`));
+          assert.equal(sendRetryRes.stdout.includes("Dirty:"), false);
+          assert.equal(sendRetryRes.stdout.includes("headCommit="), false);
+
+          const sendRetryJson = await sdk.sendTurn({
+            sessionId: created.sessionId,
+            prompt: "worktree-prep-turn",
+            requestId: "req-wt-send-1",
+          });
+          assert.equal(sendRetryJson.reused, true);
+          assert.equal(sendRetryJson.session.sessionId, created.sessionId);
+          assert.equal(sendRetryJson.turn.turnId, sent1.turnId);
+          assert.equal("dirty" in sendRetryJson.session.workspace, false);
+          assert.equal("headCommit" in sendRetryJson.session.workspace, false);
+          assert.equal(
+            readFileSync(postDispatchFile, "utf8"),
+            "keep-latest-on-disk\n",
+          );
+
+          // Routine status (by sessionId and turnId) and list (allRepos + text) trigger zero Git calls.
+          const stByTurn = await runSourceCliCommand({
+            args: ["status", sent1.turnId, "--output", "text"],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(stByTurn.exitCode, 0, stByTurn.stderr);
+          assert.ok(stByTurn.stdout.includes(`BaseCommit: ${repoHead}`));
+          assert.equal(stByTurn.stdout.includes("Dirty:"), false);
+          assert.equal(stByTurn.stdout.includes("headCommit="), false);
+
+          const listAllText = await runSourceCliCommand({
+            args: ["list", "--all", "--output", "text"],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(listAllText.exitCode, 0, listAllText.stderr);
+          assert.ok(listAllText.stdout.includes(`summary=idle`));
+          assert.ok(listAllText.stdout.includes(`latestTurn=completed`));
+          assert.ok(listAllText.stdout.includes(`baseCommit=${repoHead}`));
+          assert.ok(
+            listAllText.stdout.includes(
+              `worktreePath=${created.workspace.worktreePath}`,
+            ),
+          );
+          assert.equal(listAllText.stdout.includes("headCommit="), false);
+          assert.equal(listAllText.stdout.includes("Dirty:"), false);
+
+          assert.equal(
+            readFileSync(gitLogPath, "utf8").trim(),
+            "",
+            "send, retry, wait, status, and list --all must not invoke Git",
+          );
+
+          // Close dirty worktree -> protects copied files.
+          const dirtyClose = await sdk.closeSession({
+            sessionId: created.sessionId,
+          });
+          assert.equal(dirtyClose.worktreeRetained, true);
+          assert.equal(dirtyClose.worktreeRetainedReason, "dirty_workspace");
+          assert.ok(
+            dirtyClose.worktreeRetainedDetail?.includes(
+              created.workspace.worktreePath,
+            ) && dirtyClose.worktreeRetainedDetail?.includes("git -C"),
+          );
+          assert.equal(existsSync(copiedBetweenPath), true);
+          assert.equal(existsSync(postDispatchFile), true);
+
+          // 2. Acceptance 5 (branch-protected commit): close records branch ref without creating refs/star/sessions/<id>.
+          const branchedInv = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+            prompt: "branch-protected-turn",
+          });
+          assert.equal(branchedInv.turn.status, "completed");
+          const branchedWt = branchedInv.session.workspace.worktreePath!;
+          writeFileSync(
+            path.join(branchedWt, "branch-feature.txt"),
+            "saved-on-branch\n",
+            "utf8",
+          );
+          execFileSync(realGit, ["add", "branch-feature.txt"], {
+            cwd: branchedWt,
+          });
+          execFileSync(realGit, ["commit", "-q", "-m", "feature commit"], {
+            cwd: branchedWt,
+          });
+          const branchedSha = execFileSync(realGit, ["rev-parse", "HEAD"], {
+            cwd: branchedWt,
+            encoding: "utf8",
+          }).trim();
+          execFileSync(realGit, ["branch", "feature/saved-work", branchedSha], {
+            cwd: ctx.repoDir,
+          });
+
+          const branchedCloseRes = await runSourceCliCommand({
+            args: ["close", branchedInv.session.sessionId],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(branchedCloseRes.exitCode, 0, branchedCloseRes.stderr);
+          const branchedCloseData = parseJsonData<{
+            readonly worktreeRetained: boolean;
+            readonly preservedGitRef?: string;
+            readonly reclamation?: {
+              readonly reclaimedAt: string;
+              readonly commitHash: string;
+              readonly preservedGitRef: string;
+            };
+          }>(branchedCloseRes.stdout).data;
+          assert.equal(branchedCloseData.worktreeRetained, false);
+          assert.equal(existsSync(branchedWt), false);
+          assert.equal(
+            branchedCloseData.preservedGitRef,
+            "refs/heads/feature/saved-work",
+          );
+          assert.equal(branchedCloseData.reclamation?.commitHash, branchedSha);
+          assert.equal(
+            branchedCloseData.reclamation?.preservedGitRef,
+            "refs/heads/feature/saved-work",
+          );
+          assert.throws(() =>
+            execFileSync(
+              realGit,
+              [
+                "rev-parse",
+                "--verify",
+                `refs/star/sessions/${branchedInv.session.sessionId}`,
+              ],
+              { cwd: ctx.repoDir, stdio: "ignore" },
+            ),
+          );
+
+          // 3. Acceptance 5 (unbranched commit reclaimed via `gc --output text`): creates refs/star/sessions/<id> & records historical evidence.
+          const unbranchedInv = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+            prompt: "unbranched-gc-turn",
+          });
+          assert.equal(unbranchedInv.turn.status, "completed");
+          const unbranchedWt = unbranchedInv.session.workspace.worktreePath!;
+          writeFileSync(
+            path.join(unbranchedWt, "detached-only.txt"),
+            "saved-via-session-ref\n",
+            "utf8",
+          );
+          execFileSync(realGit, ["add", "detached-only.txt"], {
+            cwd: unbranchedWt,
+          });
+          execFileSync(realGit, ["commit", "-q", "-m", "detached commit"], {
+            cwd: unbranchedWt,
+          });
+          const unbranchedSha = execFileSync(realGit, ["rev-parse", "HEAD"], {
+            cwd: unbranchedWt,
+            encoding: "utf8",
+          }).trim();
+          const tempDirty = path.join(unbranchedWt, "hold-until-gc.txt");
+          writeFileSync(tempDirty, "retain-on-close\n", "utf8");
+          const retainedClose = await sdk.closeSession({
+            sessionId: unbranchedInv.session.sessionId,
+          });
+          assert.equal(retainedClose.worktreeRetained, true);
+
+          rmSync(tempDirty, { force: true });
+          const gcTextRes = await runSourceCliCommand({
+            args: ["gc", "--idle-ms", "0", "--output", "text"],
+            cwd: ctx.repoDir,
+            env: ctx.env,
+          });
+          assert.equal(gcTextRes.exitCode, 0, gcTextRes.stderr);
+          assert.equal(existsSync(unbranchedWt), false);
+          assert.ok(
+            gcTextRes.stdout.includes(
+              "ReclaimedWorktree (historical evidence, not live Git state):",
+            ),
+          );
+          assert.ok(gcTextRes.stdout.includes(`commitHash=${unbranchedSha}`));
+          assert.ok(
+            gcTextRes.stdout.includes(
+              `preservedGitRef=refs/star/sessions/${unbranchedInv.session.sessionId}`,
+            ),
+          );
+
+          // 4. Post-reclaim queries across CLI status/list, SDK, Hub API, and export all report historical reclamation evidence (not live state).
+          for (const checkCase of [
+            {
+              sessionId: branchedInv.session.sessionId,
+              turnId: branchedInv.turn.turnId,
+              commitHash: branchedSha,
+              preservedGitRef: "refs/heads/feature/saved-work",
+            },
+            {
+              sessionId: unbranchedInv.session.sessionId,
+              turnId: unbranchedInv.turn.turnId,
+              commitHash: unbranchedSha,
+              preservedGitRef: `refs/star/sessions/${unbranchedInv.session.sessionId}`,
+            },
+          ]) {
+            const stText = await runSourceCliCommand({
+              args: ["status", checkCase.sessionId, "--output", "text"],
+              cwd: ctx.repoDir,
+              env: ctx.env,
+            });
+            assert.equal(stText.exitCode, 0, stText.stderr);
+            assert.ok(
+              stText.stdout.includes(
+                "ReclamationHistory (historical evidence, not live Git state):",
+              ),
+            );
+            assert.ok(
+              stText.stdout.includes(`commitHash=${checkCase.commitHash}`),
+            );
+            assert.ok(
+              stText.stdout.includes(
+                `preservedGitRef=${checkCase.preservedGitRef}`,
+              ),
+            );
+            assert.equal(stText.stdout.includes("headCommit="), false);
+            assert.equal(stText.stdout.includes("Dirty:"), false);
+
+            const listClosedText = await runSourceCliCommand({
+              args: ["list", "--status", "closed", "--output", "text"],
+              cwd: ctx.repoDir,
+              env: ctx.env,
+            });
+            assert.equal(listClosedText.exitCode, 0, listClosedText.stderr);
+            assert.ok(
+              listClosedText.stdout.includes("reclamationHistory(") &&
+                listClosedText.stdout.includes(
+                  `commit=${checkCase.commitHash}`,
+                ) &&
+                listClosedText.stdout.includes(
+                  `ref=${checkCase.preservedGitRef}`,
+                ),
+            );
+
+            const exportDir = path.join(
+              ctx.rootDir,
+              `export-${checkCase.sessionId}`,
+            );
+            const exportRes = await runSourceCliCommand({
+              args: [
+                "export",
+                "--session",
+                checkCase.sessionId,
+                "--out",
+                exportDir,
+              ],
+              cwd: ctx.repoDir,
+              env: ctx.env,
+            });
+            assert.equal(exportRes.exitCode, 0, exportRes.stderr);
+            const lines = readFileSync(
+              path.join(exportDir, "transcript.jsonl"),
+              "utf8",
+            )
+              .trim()
+              .split("\n");
+            assert.ok(lines.length >= 1);
+            const firstRecord = portableExportRecordSchema.parse(
+              JSON.parse(lines[0]!),
+            );
+            assert.equal("headCommit" in firstRecord.workspace, false);
+            assert.equal("dirty" in firstRecord.workspace, false);
+            assert.equal(
+              firstRecord.workspace.reclamation?.commitHash,
+              checkCase.commitHash,
+            );
+            assert.equal(
+              firstRecord.workspace.reclamation?.preservedGitRef,
+              checkCase.preservedGitRef,
+            );
+          }
+
+          // Wait for Hub sync to persist reclamation evidence on both reclaimed sessions.
+          const hubClient = hc<HubApi>(hubUrl);
+          const hubHeaders = { authorization: `Bearer ${readToken}` };
+          const syncDeadline = Date.now() + 15_000;
+          let hubBranchedSynced = false;
+          let hubUnbranchedSynced = false;
+          while (
+            Date.now() < syncDeadline &&
+            (!hubBranchedSynced || !hubUnbranchedSynced)
+          ) {
+            const r1 = await hubClient.api.v1.sessions[":sessionId"].$get(
+              { param: { sessionId: branchedInv.session.sessionId } },
+              { headers: hubHeaders },
+            );
+            if (r1.status === 200) {
+              const d1 = await r1.json();
+              if (
+                !d1.session.workspace.worktreeRetained &&
+                d1.session.workspace.reclamation?.commitHash === branchedSha &&
+                d1.session.workspace.reclamation.preservedGitRef ===
+                  "refs/heads/feature/saved-work"
+              ) {
+                assert.equal("headCommit" in d1.session.workspace, false);
+                assert.equal("dirty" in d1.session.workspace, false);
+                hubBranchedSynced = true;
+              }
+            }
+            const r2 = await hubClient.api.v1.sessions[":sessionId"].$get(
+              { param: { sessionId: unbranchedInv.session.sessionId } },
+              { headers: hubHeaders },
+            );
+            if (r2.status === 200) {
+              const d2 = await r2.json();
+              if (
+                !d2.session.workspace.worktreeRetained &&
+                d2.session.workspace.reclamation?.commitHash ===
+                  unbranchedSha &&
+                d2.session.workspace.reclamation.preservedGitRef ===
+                  `refs/star/sessions/${unbranchedInv.session.sessionId}`
+              ) {
+                assert.equal("headCommit" in d2.session.workspace, false);
+                assert.equal("dirty" in d2.session.workspace, false);
+                hubUnbranchedSynced = true;
+              }
+            }
+            if (!hubBranchedSynced || !hubUnbranchedSynced) {
+              await new Promise((r) => setTimeout(r, 75));
+            }
+          }
+          assert.equal(
+            hubBranchedSynced,
+            true,
+            "Hub must sync branch-protected reclamation evidence",
+          );
+          assert.equal(
+            hubUnbranchedSynced,
+            true,
+            "Hub must sync unbranched reclamation evidence",
+          );
+        },
+      );
     },
   );
 });

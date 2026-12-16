@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import * as protocolExports from "@star/protocol";
 import {
   agentSessionSchema,
   assembleExportRecord,
@@ -15,12 +16,14 @@ import {
   canonicalizeValue,
   canDispatchTurn,
   callerArchiveIntentSchema,
+  closeReceiptSchema,
   closeRequestSchema,
   configApplyRequestSchema,
   configApplyResponseSchema,
   createSessionRequestSchema,
   createSessionResponseSchema,
   daemonDiagnosticsSchema,
+  DEFAULT_PAGE_LIMIT,
   daemonErrorBodySchema,
   daemonHealthResponseSchema,
   daemonOwnerRecordSchema,
@@ -29,6 +32,7 @@ import {
   daemonStopBlockerSchema,
   daemonStopHttpResponseSchema,
   daemonStopResultSchema,
+  DEFAULT_MILESTONES_TAIL,
   doctorCallerEnvInputSchema,
   doctorCallerEnvSummarySchema,
   doctorOverallStatusSchema,
@@ -45,6 +49,8 @@ import {
   hubHealthzResponseSchema,
   hubIngestBatchAckSchema,
   hubIngestBatchRequestSchema,
+  hubMilestonesListResponseSchema,
+  hubMilestonesQuerySchema,
   hubModelsQuerySchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
@@ -63,6 +69,7 @@ import {
   LOCAL_IPC_PROTOCOL_VERSION,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
+  MAX_PAGE_LIMIT,
   mergeNodeHarnesses,
   mergeObservedTargetsForExport,
   milestoneControlEventSchema,
@@ -78,20 +85,26 @@ import {
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   rawCatalogSchema,
+  reclaimedWorktreeEntrySchema,
   sendTurnRequestSchema,
   sendTurnResponseSchema,
   sessionIdSchema,
   toolCallDetailResponseSchema,
   toolDetailQuerySchema,
   toolsPageResponseSchema,
+  toTurnSummary,
   transcriptEntryIndexSchema,
   transcriptPageQuerySchema,
   transcriptPageResponseSchema,
   transcriptRecordSchema,
   turnIdSchema,
   turnSchema,
+  turnsPageResponseSchema,
+  turnSummarySchema,
   urlSafeIdSchema,
   usageLedgerEntrySchema,
+  workspaceSchema,
+  worktreeReclamationEvidenceSchema,
   type AgentSessionLifecycle,
   type AgentSessionSummaryStatus,
   type TurnStatus,
@@ -700,8 +713,98 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(closeParsed.force, true);
     assert.equal(closeParsed.keepWorktree, true);
 
+    assert.equal("workspaceDirtyStateSchema" in protocolExports, false);
+
+    const parsedWs = workspaceSchema.parse({
+      mode: "worktree",
+      requestedCwd: "/tmp/repo",
+      effectiveCwd: "/tmp/wt/ses_c1",
+      worktreePath: "/tmp/wt/ses_c1",
+      baseCommit: "abc123",
+      headCommit: "def456",
+      dirty: {
+        staged: true,
+        unstaged: false,
+        untrackedProtected: false,
+        ignoredOnly: false,
+      },
+      preservedGitRef: "refs/star/sessions/ses_c1",
+      keepWorktree: false,
+      worktreeRetained: false,
+      reclamation: {
+        reclaimedAt: now,
+        commitHash: "def456",
+        preservedGitRef: "refs/star/sessions/ses_c1",
+      },
+    });
+    assert.equal("headCommit" in parsedWs, false);
+    assert.equal("dirty" in parsedWs, false);
+    assert.equal("preservedGitRef" in parsedWs, false);
+    assert.deepStrictEqual(parsedWs.reclamation, {
+      reclaimedAt: now,
+      commitHash: "def456",
+      preservedGitRef: "refs/star/sessions/ses_c1",
+    });
+
+    assert.equal(
+      worktreeReclamationEvidenceSchema.safeParse({
+        reclaimedAt: "not-iso",
+        commitHash: "abc123",
+        preservedGitRef: "refs/heads/main",
+      }).success,
+      false,
+    );
+    assert.equal(
+      worktreeReclamationEvidenceSchema.safeParse({
+        reclaimedAt: now,
+        commitHash: "",
+        preservedGitRef: "refs/heads/main",
+      }).success,
+      false,
+    );
+
+    const closeReceipt = closeReceiptSchema.parse({
+      session: {
+        ...createdRes.session,
+        lifecycle: "closed",
+        summaryStatus: "closed",
+        workspace: parsedWs,
+        closedAt: now,
+      },
+      worktreeRetained: false,
+      preservedGitRef: "refs/star/sessions/ses_c1",
+      reclamation: {
+        reclaimedAt: now,
+        commitHash: "def456",
+        preservedGitRef: "refs/star/sessions/ses_c1",
+      },
+    });
+    assert.equal(closeReceipt.reclamation?.commitHash, "def456");
+
     const gcReq = gcRequestSchema.parse({ idleWorkerMaxAgeMs: 5000 });
     assert.equal(gcReq.idleWorkerMaxAgeMs, 5000);
+
+    const reclaimedEntry = reclaimedWorktreeEntrySchema.parse({
+      sessionId: "ses_old",
+      worktreePath: "/tmp/wt/ses_old",
+      reclaimedAt: now,
+      commitHash: "abc999",
+      preservedGitRef: "refs/star/sessions/ses_old",
+    });
+    assert.equal(reclaimedEntry.commitHash, "abc999");
+
+    assert.equal(
+      gcResponseSchema.safeParse({
+        nodeId: "node-a",
+        observedAt: now,
+        evictedWorkerCount: 1,
+        evictedWorkerPids: [4321],
+        removedWorktreePaths: ["/tmp/wt/ses_old"],
+        retainedWorktreePaths: ["/tmp/wt/ses_dirty"],
+        preservedGitRefs: ["refs/star/sessions/ses_old"],
+      }).success,
+      false,
+    );
 
     const gcRes = gcResponseSchema.parse({
       nodeId: "node-a",
@@ -711,8 +814,11 @@ void describe("@star/protocol domain contracts", () => {
       removedWorktreePaths: ["/tmp/wt/ses_old"],
       retainedWorktreePaths: ["/tmp/wt/ses_dirty"],
       preservedGitRefs: ["refs/star/sessions/ses_old"],
+      reclaimedWorktrees: [reclaimedEntry],
     });
     assert.equal(gcRes.evictedWorkerCount, 1);
+    assert.equal(gcRes.reclaimedWorktrees.length, 1);
+    assert.equal(gcRes.reclaimedWorktrees[0]?.commitHash, "abc999");
   });
 
   void it("validates Hub ingest, ack/unconfirmed/conflict, readback, diagnostics, and credential-free RawCatalog contracts", () => {
@@ -1534,6 +1640,100 @@ void describe("@star/protocol domain contracts", () => {
         sessionId: "ses_1",
         lastSeq: -1,
         reason: "bad",
+      }).success,
+      false,
+    );
+  });
+
+  void it("validates hub milestone query bounds and response payload envelope", () => {
+    assert.equal(DEFAULT_MILESTONES_TAIL, 50);
+
+    assert.deepStrictEqual(hubMilestonesQuerySchema.parse({}), {});
+    assert.deepStrictEqual(
+      hubMilestonesQuerySchema.parse({
+        tail: "1",
+        afterSeq: "0",
+      }),
+      {
+        tail: 1,
+        afterSeq: 0,
+      },
+    );
+    assert.deepStrictEqual(
+      hubMilestonesQuerySchema.parse({
+        tail: String(MAX_MILESTONES_TAIL),
+        afterSeq: String(MAX_MILESTONE_AFTER_SEQ),
+      }),
+      {
+        tail: MAX_MILESTONES_TAIL,
+        afterSeq: MAX_MILESTONE_AFTER_SEQ,
+      },
+    );
+
+    for (const badTail of [
+      "0",
+      "-1",
+      "1.5",
+      "abc",
+      "01",
+      "1000001",
+      "1000000000000000000000",
+    ]) {
+      assert.equal(
+        hubMilestonesQuerySchema.safeParse({ tail: badTail }).success,
+        false,
+        `Expected Hub tail=${badTail} to fail`,
+      );
+    }
+
+    for (const badAfterSeq of [
+      "-1",
+      "1.5",
+      "abc",
+      "9007199254740992",
+      "1000000000000000000000",
+    ]) {
+      assert.equal(
+        hubMilestonesQuerySchema.safeParse({ afterSeq: badAfterSeq }).success,
+        false,
+        `Expected Hub afterSeq=${badAfterSeq} to fail`,
+      );
+    }
+
+    const parsedResponse = hubMilestonesListResponseSchema.parse({
+      sessionId: "ses_1",
+      turnId: "trn_1",
+      milestones: [
+        {
+          milestoneId: "mil_1",
+          sessionId: "ses_1",
+          sequence: 1,
+          turnId: "trn_1",
+          kind: "turn.accepted",
+          observedAt: "2026-12-16T00:00:00.000Z",
+          summary: "Turn 1 accepted",
+        },
+      ],
+      hasMore: true,
+      nextAfterSeq: 1,
+    });
+    assert.equal(parsedResponse.milestones.length, 1);
+    assert.equal(parsedResponse.hasMore, true);
+    assert.equal(parsedResponse.nextAfterSeq, 1);
+
+    assert.equal(
+      hubMilestonesListResponseSchema.safeParse({
+        sessionId: "ses_1",
+        milestones: [],
+        hasMore: false,
+      }).success,
+      true,
+    );
+    assert.equal(
+      hubMilestonesListResponseSchema.safeParse({
+        sessionId: "ses_1",
+        milestones: [],
+        nextAfterSeq: -1,
       }).success,
       false,
     );
@@ -2625,5 +2825,106 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal("usageLedger" in page, false);
     assert.equal("uniqueBlobCount" in page, false);
     assert.equal("totalBlobBytes" in page, false);
+  });
+
+  void it("projects compact turnSummarySchema without bodies and validates paginationQuerySchema and turnsPageResponseSchema", () => {
+    assert.equal(DEFAULT_PAGE_LIMIT, 50);
+    assert.equal(MAX_PAGE_LIMIT, 1000);
+    assert.equal("promptText" in turnSummarySchema.shape, false);
+    assert.equal("resultText" in turnSummarySchema.shape, false);
+
+    const baseTurn = turnSchema.parse({
+      turnId: "trn_summary_1",
+      sessionId: "ses_summary_1",
+      turnSeq: 30,
+      status: "failed",
+      requestedTarget: {
+        harness: "codex",
+        model: "gpt-5-codex",
+        effort: "high",
+      },
+      effortSelection: "explicit",
+      observedTarget: {
+        provider: "openai",
+        model: "gpt-5-codex-mini",
+        effort: "medium",
+        harnessVersion: "0.177.0",
+        nativeSessionId: "nat_1",
+      },
+      targetDivergence: {
+        requested: { harness: "codex", model: "gpt-5-codex", effort: "high" },
+        observed: {
+          provider: "openai",
+          model: "gpt-5-codex-mini",
+          effort: "medium",
+          harnessVersion: "0.177.0",
+          nativeSessionId: "nat_1",
+        },
+        reason: "model_fallback",
+      },
+      promptText: "Prompt body that must not appear in summary",
+      resultText: "Partial output before failure",
+      error: {
+        code: "harness_error",
+        message: "Adapter exited unexpectedly",
+        retryableByCaller: true,
+      },
+      hasTranscriptGap: true,
+      startedAt: "2026-12-16T00:00:00.000Z",
+      endedAt: "2026-12-16T00:01:00.000Z",
+    });
+
+    const summary = turnSummarySchema.parse(toTurnSummary(baseTurn));
+    assert.equal("promptText" in summary, false);
+    assert.equal("resultText" in summary, false);
+    assert.equal(summary.hasPromptText, true);
+    assert.equal(summary.hasResultText, true);
+    assert.equal(summary.turnSeq, 30);
+    assert.equal(summary.error?.code, "harness_error");
+    assert.equal(summary.targetDivergence?.reason, "model_fallback");
+
+    const emptyTextTurn = turnSchema.parse({
+      turnId: "trn_summary_2",
+      sessionId: "ses_summary_1",
+      turnSeq: 31,
+      status: "interrupted",
+      requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+      effortSelection: "harness_default",
+      promptText: "",
+      hasTranscriptGap: false,
+      startedAt: "2026-12-16T00:02:00.000Z",
+    });
+    const emptySummary = turnSummarySchema.parse(toTurnSummary(emptyTextTurn));
+    assert.equal(emptySummary.hasPromptText, false);
+    assert.equal(emptySummary.hasResultText, false);
+
+    assert.deepStrictEqual(paginationQuerySchema.parse({}), {});
+    assert.deepStrictEqual(
+      paginationQuerySchema.parse({ limit: "1000", cursor: "cur_1" }),
+      { limit: 1000, cursor: "cur_1" },
+    );
+    for (const badQuery of [
+      { limit: "0" },
+      { limit: "-1" },
+      { limit: "1001" },
+      { limit: "abc" },
+      { cursor: "" },
+    ]) {
+      assert.equal(paginationQuerySchema.safeParse(badQuery).success, false);
+    }
+
+    const emptyPage = turnsPageResponseSchema.parse({
+      sessionId: "ses_summary_1",
+      items: [],
+    });
+    assert.equal(emptyPage.nextCursor, undefined);
+
+    const nonEmptyPage = turnsPageResponseSchema.parse({
+      sessionId: "ses_summary_1",
+      items: [summary, emptySummary],
+      nextCursor: "cur_next",
+    });
+    assert.equal(nonEmptyPage.items.length, 2);
+    assert.equal(nonEmptyPage.nextCursor, "cur_next");
   });
 });

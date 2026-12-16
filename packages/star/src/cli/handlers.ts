@@ -18,8 +18,10 @@ import {
   type TranscriptPageResponse,
   type TranscriptRecord,
   type Turn,
+  type TurnsPageResponse,
   type TurnStatusResponse,
   type WaitResponse,
+  type WorktreeReclamationEvidence,
   type WorktreeRetentionReason,
 } from "@star/protocol";
 
@@ -580,6 +582,54 @@ export async function executeListCommand(
   }
 }
 
+export type TurnsCommandResult =
+  | { readonly kind: "ok"; readonly data: TurnsPageResponse }
+  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+      readonly details?: Readonly<Record<string, unknown>>;
+    };
+
+/** Lists compact paginated turn summaries for a local session. */
+export async function executeTurnsCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly sessionId: string;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
+  },
+): Promise<TurnsCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const data = await client.listTurns(
+      {
+        sessionId: input.sessionId,
+        ...(input.limit !== undefined ? { limit: Number(input.limit) } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "ok", data };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", message: error.message };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    throw error;
+  }
+}
+
 export type MilestoneStreamItem =
   | MilestoneStreamFrame
   | { readonly kind: "not_found"; readonly message: string }
@@ -802,6 +852,7 @@ export type CloseCommandResult =
       readonly worktreeRetainedReason?: WorktreeRetentionReason;
       readonly worktreeRetainedDetail?: string;
       readonly preservedGitRef?: string;
+      readonly reclamation?: WorktreeReclamationEvidence;
     }
   | { readonly kind: "not_found"; readonly message: string }
   | {
@@ -852,6 +903,9 @@ export async function executeCloseCommand(
         : {}),
       ...(receipt.preservedGitRef !== undefined
         ? { preservedGitRef: receipt.preservedGitRef }
+        : {}),
+      ...(receipt.reclamation !== undefined
+        ? { reclamation: receipt.reclamation }
         : {}),
     };
   } catch (error) {

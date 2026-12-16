@@ -203,6 +203,39 @@ export const turnSchema = z.object({
 });
 export type Turn = z.output<typeof turnSchema>;
 
+/** Compact turn summary for paginated lists; omits prompt/result text bodies. */
+export const turnSummarySchema = turnSchema
+  .omit({ promptText: true, resultText: true })
+  .extend({
+    hasPromptText: z.boolean(),
+    hasResultText: z.boolean(),
+  });
+export type TurnSummary = z.output<typeof turnSummarySchema>;
+
+/** Strips heavy `promptText`/`resultText` bodies from a `Turn` into a `TurnSummary`. */
+export function toTurnSummary(turn: Turn): TurnSummary {
+  return {
+    turnId: turn.turnId,
+    sessionId: turn.sessionId,
+    turnSeq: turn.turnSeq,
+    status: turn.status,
+    requestedTarget: turn.requestedTarget,
+    effortSelection: turn.effortSelection,
+    ...(turn.observedTarget !== undefined
+      ? { observedTarget: turn.observedTarget }
+      : {}),
+    ...(turn.targetDivergence !== undefined
+      ? { targetDivergence: turn.targetDivergence }
+      : {}),
+    ...(turn.error !== undefined ? { error: turn.error } : {}),
+    hasTranscriptGap: turn.hasTranscriptGap,
+    startedAt: turn.startedAt,
+    ...(turn.endedAt !== undefined ? { endedAt: turn.endedAt } : {}),
+    hasPromptText: turn.promptText !== undefined && turn.promptText.length > 0,
+    hasResultText: turn.resultText !== undefined && turn.resultText.length > 0,
+  };
+}
+
 export const agentSessionSchema = z.object({
   sessionId: sessionIdSchema,
   nodeId: nodeIdSchema,
