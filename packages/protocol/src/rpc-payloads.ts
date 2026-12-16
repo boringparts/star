@@ -30,6 +30,7 @@ import {
   nodeIdSchema,
   requestIdSchema,
   sessionIdSchema,
+  toolCallIdSchema,
   turnIdSchema,
   urlSafeIdSchema,
 } from "./identifiers.ts";
@@ -92,6 +93,7 @@ export const daemonErrorBodySchema = z.object({
   existingTurnId: turnIdSchema.optional(),
   sessionId: sessionIdSchema.optional(),
   turnId: turnIdSchema.optional(),
+  toolCallId: toolCallIdSchema.optional(),
   reason: z.string().min(1).optional(),
   attachment: transcriptAttachmentRefSchema.optional(),
   blockingTurns: z.array(daemonStopBlockerSchema).optional(),
@@ -203,6 +205,25 @@ export const pageLimitQuerySchema = z
     `limit must not exceed ${String(MAX_PAGE_LIMIT)}.`,
   )
   .optional();
+
+export const paginationQuerySchema = z.object({
+  limit: pageLimitQuerySchema,
+  cursor: z.string().min(1).optional(),
+});
+export type PaginationQuery = z.output<typeof paginationQuerySchema>;
+
+export const toolsPageResponseSchema = z.object({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema.optional(),
+  items: z.array(transcriptToolCallSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type ToolsPageResponse = z.output<typeof toolsPageResponseSchema>;
+
+export const toolDetailQuerySchema = z.object({
+  toolCallId: toolCallIdSchema,
+});
+export type ToolDetailQuery = z.output<typeof toolDetailQuerySchema>;
 
 export const sessionListQuerySchema = z
   .object({

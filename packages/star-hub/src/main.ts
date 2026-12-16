@@ -26,6 +26,8 @@ import {
   executeNodesCommand,
   executeSessionCommand,
   executeSessionsCommand,
+  executeToolCommand,
+  executeToolsCommand,
   executeTurnCommand,
   type HubQueryResult,
 } from "./cli/handlers.ts";
@@ -39,6 +41,8 @@ import {
   presentNodesText,
   presentSessionDetailText,
   presentSessionsText,
+  presentToolDetailText,
+  presentToolsText,
   presentTurnDetailText,
 } from "./cli/presenters.ts";
 import {
@@ -62,6 +66,10 @@ import {
   sessionDetailOutputSchema,
   sessionsInputSchema,
   sessionsOutputSchema,
+  toolInputSchema,
+  toolOutputSchema,
+  toolsInputSchema,
+  toolsOutputSchema,
   turnDetailInputSchema,
   turnDetailOutputSchema,
 } from "./cli/schemas.ts";
@@ -94,7 +102,7 @@ const connectionFields = {
   },
 } as const;
 
-function mapHubFailure<TRequestFailed, TNotFound>(
+function mapHubFailure<TRequestFailed, TNotFound, TConflict = never>(
   result: Exclude<HubQueryResult<unknown>, { readonly kind: "ok" }>,
   outcome: {
     readonly failure: {
@@ -108,10 +116,15 @@ function mapHubFailure<TRequestFailed, TNotFound>(
         readonly code: string;
         readonly message: string;
       }) => TNotFound;
+      readonly conflict?: (p: {
+        readonly code: string;
+        readonly message: string;
+        readonly statusCode?: number;
+      }) => TConflict;
     };
   },
   resourceId?: string,
-): TRequestFailed | TNotFound {
+): TRequestFailed | TNotFound | TConflict {
   if (
     result.code === "NOT_FOUND" &&
     outcome.failure.notFound !== undefined &&
@@ -121,6 +134,13 @@ function mapHubFailure<TRequestFailed, TNotFound>(
       id: resourceId,
       code: result.code,
       message: result.message,
+    });
+  }
+  if (result.statusCode === 409 && outcome.failure.conflict !== undefined) {
+    return outcome.failure.conflict({
+      code: result.code,
+      message: result.message,
+      statusCode: result.statusCode,
     });
   }
   return outcome.failure.requestFailed({
@@ -146,6 +166,13 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
     description: "Requested resource not found on the Hub (code: NOT_FOUND)",
     exitCode: 1,
     schema: notFoundFailurePayloadSchema,
+  } as const;
+
+  const conflictDef = {
+    description:
+      "Requested resource exists in the session but conflicts with the requested scope (HTTP 409)",
+    exitCode: 1,
+    schema: hubFailurePayloadSchema,
   } as const;
 
   return define({
@@ -683,6 +710,187 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                 success: { turn: presentTurnDetailText },
                 failures: {
                   notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("tools")({
+        kind: "command",
+        parent: "starHub",
+        name: "tools",
+        description:
+          "List archived tool calls for a session or turn with opaque cursor pagination and parent/child links.",
+        helpSupplement: text.lines([
+          "Lists archived tool calls scoped to a session ID or turn ID sorted by startedAt ascending then toolCallId ascending (server default limit=50, max 1000).",
+          "Includes parent/child associations across pages and turns without inlining full input/output bodies; inspect one call with `star-hub tool <id> <toolCallId>`.",
+          "Exits 1 (notFound / NOT_FOUND) if the target session or turn is absent on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous tools call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of tool calls per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: toolsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                tools: {
+                  description:
+                    "Paginated archived tool call summaries with parent/child links",
+                  exitCode: 0,
+                  schema: toolsOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeToolsCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.tools(res.data)
+                : mapHubFailure(res, outcome, input.id);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { tools: presentToolsText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("tool")({
+        kind: "command",
+        parent: "starHub",
+        name: "tool",
+        description:
+          "Inspect one archived tool call by session or turn scope, returning verified input, output, result, and transcript entry IDs.",
+        helpSupplement: text.lines([
+          "Tool call IDs are unique within a session; passing a turn ID verifies exact turn ownership and exits 1 (conflict / TOOL_CALL_TURN_MISMATCH) when the call belongs to another turn in the same session.",
+          "Returns only explicitly linked input/output evidence and transcriptEntryIds (never inferred from adjacent entries or names); fetch full raw records with `star-hub entry <entryId>`.",
+          "Distinguishes present content, confirmed empty content, partial/interrupted output, harness truncation, known gaps, missing referenced entries (entry_not_found), and unlinked sections.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_1",
+              toolCallId: "call_1",
+            },
+          },
+          {
+            input: {
+              id: "trn_1",
+              toolCallId: "mcp/ns:run:1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          toolCallId: {
+            kind: "positional",
+            placeholder: "toolCallId",
+            description: "Session-scoped tool call identifier.",
+          },
+          ...connectionFields,
+        },
+        input: toolInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                tool: {
+                  description:
+                    "Evidence-backed archived tool call detail with input, output, result, and related transcript entries",
+                  exitCode: 0,
+                  schema: toolOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              conflict: conflictDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeToolCommand(dependencies, input);
+              if (res.kind === "ok") {
+                return outcome.data.tool(res.data);
+              }
+              const notFoundId =
+                res.serverCode === "TOOL_CALL_NOT_FOUND"
+                  ? input.toolCallId
+                  : input.id;
+              return mapHubFailure(res, outcome, notFoundId);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { tool: presentToolDetailText },
+                failures: {
+                  notFound: formatFailureLine,
+                  conflict: formatFailureLine,
                   requestFailed: formatFailureLine,
                 },
               }),

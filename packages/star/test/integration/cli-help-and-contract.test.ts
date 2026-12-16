@@ -1348,6 +1348,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         }
 
         for (const cmd of [
+          "tools",
+          "tool",
           "transcript",
           "entry",
           "attachment",

@@ -62,7 +62,12 @@ import type {
   TargetDivergence,
   TokenUsage,
   ToolCall,
+  ToolCallDetailResponse,
+  ToolCallResultSummary,
+  ToolCallSection,
+  ToolCallSectionState,
   ToolCallStatus,
+  ToolsPageResponse,
   TranscriptAttachmentRef,
   TranscriptCompleteness,
   TranscriptEntryIndex,
@@ -149,7 +154,12 @@ export type {
   TargetDivergence,
   TokenUsage,
   ToolCall,
+  ToolCallDetailResponse,
+  ToolCallResultSummary,
+  ToolCallSection,
+  ToolCallSectionState,
   ToolCallStatus,
+  ToolsPageResponse,
   TranscriptAttachmentRef,
   TranscriptCompleteness,
   TranscriptEntryIndex,
@@ -261,6 +271,26 @@ export type StatusResult = SessionStatusResponse | TurnStatusResponse;
 export type GetSessionTranscriptInput = {
   readonly sessionId: SessionId;
   readonly turnId?: TurnId;
+};
+
+/** Input for listing tool calls scoped to a session or turn with opaque cursor pagination. */
+export type ListToolCallsInput = {
+  readonly id?: string | undefined;
+  readonly sessionId?: SessionId | undefined;
+  readonly turnId?: TurnId | undefined;
+  /** Maximum number of tool calls per page (`1..1000`, defaults to `50`). */
+  readonly limit?: number | undefined;
+  /** Opaque `nextCursor` string returned by a previous `listToolCalls` call. */
+  readonly cursor?: string | undefined;
+};
+
+/** Input for inspecting a single tool call within a session or turn scope. */
+export type GetToolCallInput = {
+  readonly id?: string | undefined;
+  readonly sessionId?: SessionId | undefined;
+  readonly turnId?: TurnId | undefined;
+  /** Session-scoped native tool call identifier (may contain `/`, `:`, or `..`). */
+  readonly toolCallId: ToolCallId;
 };
 
 /** Input for querying transcript index by either session ID or turn ID. */
@@ -624,6 +654,18 @@ export interface StarClient {
   ): Promise<CloseSessionResponse>;
 
   gc(input?: GcInput, options?: RequestCallOptions): Promise<GcResponse>;
+
+  /** Lists tool calls for a session or turn with keyset pagination (default limit 50, max 1000). */
+  listToolCalls(
+    input: ListToolCallsInput,
+    options?: RequestCallOptions,
+  ): Promise<ToolsPageResponse>;
+
+  /** Inspects one tool call within a session or turn scope, strictly verifying ownership and evidence. */
+  getToolCall(
+    input: GetToolCallInput,
+    options?: RequestCallOptions,
+  ): Promise<ToolCallDetailResponse>;
 
   getSessionTranscript(
     input: GetSessionTranscriptInput,
