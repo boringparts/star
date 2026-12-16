@@ -191,7 +191,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
           return { storage, coordinator };
         };
 
-        let { coordinator } = makeCoordinator();
+        let { storage, coordinator } = makeCoordinator();
         const modelMap = new Map<string, RefSessionModel>();
         const createReqCache = new Map<
           string,
@@ -208,12 +208,17 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
 
         const verifyAllInvariants = (wave: number) => {
           for (const [sid, ref] of modelMap) {
-            const detail = coordinator.getSessionDetail(sid);
+            const status = storage.getSessionStatus(sid);
+            const turnsRes = storage.listTurnsPage({
+              sessionId: sid,
+              limit: 1000,
+            });
             assert.ok(
-              detail !== undefined,
+              status !== undefined && turnsRes.ok,
               `Session ${sid} missing at wave ${wave}`,
             );
-            const { session, turns } = detail;
+            const { session } = status;
+            const turns = turnsRes.items;
 
             // 1. Lifecycle, turnCount, and recoverability match reference model independently.
             assert.equal(
@@ -251,7 +256,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
               session.summaryStatus,
               deriveAgentSessionSummary(
                 ref.lifecycle,
-                detail.latestTurn?.status,
+                status.latestTurn?.status,
               ),
             );
 
@@ -317,7 +322,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
             // An uninterrupted `hang-prompt` on an open session must remain `running`.
             if (ref.lifecycle === "open" && ref.activeTurnKind === "hang") {
               assert.equal(
-                detail.latestTurn?.status,
+                status.latestTurn?.status,
                 "running",
                 `Session ${sid} hang turn unexpectedly settled at wave ${wave}`,
               );
@@ -327,19 +332,19 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
             if (
               ref.lifecycle === "open" &&
               ref.activeTurnKind === "timed" &&
-              detail.latestTurn !== undefined &&
-              isTerminalTurnStatus(detail.latestTurn.status)
+              status.latestTurn !== undefined &&
+              isTerminalTurnStatus(status.latestTurn.status)
             ) {
               ref.activeTurnKind = "none";
               if (
-                detail.latestTurn.turnSeq === 1 &&
+                status.latestTurn.turnSeq === 1 &&
                 !ref.definitelyUnrecoverable
               ) {
                 if (
-                  detail.latestTurn.status === "completed" ||
-                  (detail.latestTurn.status === "interrupted" &&
-                    detail.session.nativeContextRecoverable &&
-                    detail.session.observedTarget?.nativeSessionId !==
+                  status.latestTurn.status === "completed" ||
+                  (status.latestTurn.status === "interrupted" &&
+                    status.session.nativeContextRecoverable &&
+                    status.session.observedTarget?.nativeSessionId !==
                       undefined)
                 ) {
                   ref.definitelyRecoverable = true;
@@ -654,7 +659,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
                         waitedTurn.turnSeq === 1 &&
                         !ref.definitelyUnrecoverable
                       ) {
-                        const waitedDetail = coordinator.getSessionDetail(sid);
+                        const waitedDetail = storage.getSessionStatus(sid);
                         if (
                           waitedTurn.status === "completed" ||
                           (waitedTurn.status === "interrupted" &&
@@ -733,7 +738,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
                     });
                     const beforeCloseStatus =
                       sendCount === 0
-                        ? coordinator.getSessionDetail(sid)?.latestTurn?.status
+                        ? storage.getSessionStatus(sid)?.latestTurn?.status
                         : undefined;
                     const closed = await coordinator.closeSession(sid, {
                       force,
@@ -836,7 +841,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
                     // Forced close with racing timed turn or concurrent send.
                     assert.equal(closed.ok, true);
                     if (closed.ok) {
-                      const detail = coordinator.getSessionDetail(sid);
+                      const detail = storage.getSessionStatus(sid);
                       const latestStatus = detail?.latestTurn?.status;
                       const wasAlreadyIdle =
                         (sendCount === 0 &&
@@ -844,7 +849,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
                             isTerminalTurnStatus(beforeCloseStatus))) ||
                         (snap.activeTurnKind === "none" &&
                           detail !== undefined &&
-                          detail.turns.length === snap.turnCount);
+                          detail.session.turnCount === snap.turnCount);
                       const expectedLifecycle: "closed" | "aborted" =
                         wasAlreadyIdle
                           ? "closed"
@@ -883,7 +888,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
             if (wave === 12) {
               trace.push({ wave, action: "daemon_restart", detail: {} });
               await coordinator.shutdown();
-              ({ coordinator } = makeCoordinator());
+              ({ storage, coordinator } = makeCoordinator());
               for (const [, ref] of modelMap) {
                 if (ref.lifecycle === "open" && ref.activeTurnKind !== "none") {
                   if (
@@ -902,8 +907,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
 
           // Final settle + force-close everything + GC cleanup check.
           for (const [sid, ref] of modelMap) {
-            const preStatus =
-              coordinator.getSessionDetail(sid)?.latestTurn?.status;
+            const preStatus = storage.getSessionStatus(sid)?.latestTurn?.status;
             const res = await coordinator.closeSession(sid, { force: true });
             assert.equal(res.ok, true);
             if (res.ok) {
@@ -922,7 +926,7 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
                   ref.lifecycle = "closed";
                 } else {
                   const latestStatus =
-                    coordinator.getSessionDetail(sid)?.latestTurn?.status;
+                    storage.getSessionStatus(sid)?.latestTurn?.status;
                   const expected: "closed" | "aborted" =
                     latestStatus === undefined || latestStatus === "completed"
                       ? "closed"

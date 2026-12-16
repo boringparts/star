@@ -694,11 +694,11 @@ void describe("@boringparts/star/client SDK session queries and CLI parity", () 
           return;
         }
         if (reqPath === "/v1/sessions/status") {
-          // Simulate hitting `/v1/sessions/:sessionId` with sessionId="status" after `./` folding.
+          // Simulate hitting `/v1/sessions/./status` folding to `/v1/sessions/status`.
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
-              unexpectedRouteHit: "/v1/sessions/:sessionId",
+              unexpectedRouteHit: "/v1/sessions/status",
             }),
           );
           return;
@@ -2292,4 +2292,225 @@ void describe("@boringparts/star/client SDK session queries and CLI parity", () 
       );
     },
   );
+
+  void it(
+    "reconciles unknown turns before SQL filtering and pagination in star list (finding newly lost sessions and preventing shifted-page misses)",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const started1 = path.join(envCtx.rootDir, "unk-started-1.flag");
+        const started2 = path.join(envCtx.rootDir, "unk-started-2.flag");
+        const started3 = path.join(envCtx.rootDir, "unk-started-3.flag");
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "unk-1",
+              turnStartedFile: started1,
+              hangUntilInterrupt: true,
+              ignoreInterrupt: true,
+              keepAliveOnStdinEof: true,
+            },
+            {
+              matchPrompt: "unk-2",
+              turnStartedFile: started2,
+              hangUntilInterrupt: true,
+              ignoreInterrupt: true,
+              keepAliveOnStdinEof: true,
+            },
+            {
+              matchPrompt: "unk-3",
+              turnStartedFile: started3,
+              hangUntilInterrupt: true,
+              ignoreInterrupt: true,
+              keepAliveOnStdinEof: true,
+            },
+          ],
+        });
+
+        const sdk = createStarClientFromSubpath({
+          env: envCtx.env,
+          cwd: envCtx.repoDir,
+        });
+
+        const waitUntilExists = async (filePath: string) => {
+          const deadline = Date.now() + 10_000;
+          while (!existsSync(filePath) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          assert.equal(existsSync(filePath), true, `Expected ${filePath}`);
+        };
+
+        const waitPidDead = async (pid: number) => {
+          const deadline = Date.now() + 10_000;
+          while (Date.now() < deadline) {
+            try {
+              process.kill(pid, 0);
+            } catch {
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          throw new Error(`Timed out waiting for pid ${String(pid)} to exit`);
+        };
+
+        const launchDetachedWorktreeUnknown = async (
+          prompt: string,
+          startedFile: string,
+        ): Promise<{ readonly sessionId: string; readonly pid: number }> => {
+          const inv = await sdk.invoke({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+            prompt,
+          });
+          await waitUntilExists(startedFile);
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const diag = await envCtx.readDiagnostics();
+            const proc = diag?.workerPool.managedProcesses[0];
+            if (proc !== undefined) {
+              return { sessionId: inv.session.sessionId, pid: proc.pid };
+            }
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          throw new Error(`Missing worker pid for ${prompt}`);
+        };
+
+        // Launch 3 worktree turns across daemon crashes so each turn owns an independent live worker PID.
+        const s1 = await launchDetachedWorktreeUnknown("unk-1", started1);
+        await envCtx.killDaemonForcefully();
+        const s2 = await launchDetachedWorktreeUnknown("unk-2", started2);
+        await envCtx.killDaemonForcefully();
+        const s3 = await launchDetachedWorktreeUnknown("unk-3", started3);
+        await envCtx.killDaemonForcefully();
+
+        // Start a fresh daemon via `star list --status unknown`: all 3 live workers become `unknown` in SQLite.
+        const initialUnknownCli = await runSourceCliCommand({
+          args: ["list", "--status", "unknown"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(initialUnknownCli.exitCode, 0, initialUnknownCli.stderr);
+        const initialUnknownIds = parseStructuredData<{
+          readonly items: readonly { readonly sessionId: string }[];
+        }>(initialUnknownCli.stdout).data.items.map((item) => item.sessionId);
+        assert.deepStrictEqual(
+          initialUnknownIds.toSorted(),
+          [s1.sessionId, s2.sessionId, s3.sessionId].toSorted(),
+        );
+
+        // Now kill the two newest workers (s3 and s2) while keeping the oldest worker (s1) alive.
+        // Without pre-query reconciliation, `--status unknown --limit 1` would only re-verify s3
+        // and return s2 (whose worker is dead!) on the refreshed page, and `--status lost` would miss both.
+        for (const pid of [s3.pid, s2.pid]) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            process.kill(pid, "SIGKILL");
+          }
+          await waitPidDead(pid);
+        }
+
+        const unknownPage1Cli = await runSourceCliCommand({
+          args: ["list", "--status", "unknown", "--limit", "1"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(unknownPage1Cli.exitCode, 0, unknownPage1Cli.stderr);
+        const unknownPage1 = parseStructuredData<{
+          readonly items: readonly {
+            readonly sessionId: string;
+            readonly summaryStatus: string;
+            readonly latestTurnStatus?: string;
+          }[];
+          readonly nextCursor?: string;
+        }>(unknownPage1Cli.stdout).data;
+        assert.deepStrictEqual(
+          unknownPage1.items.map((item) => item.sessionId),
+          [s1.sessionId],
+        );
+        assert.equal(unknownPage1.nextCursor, undefined);
+
+        const lostCli = await runSourceCliCommand({
+          args: ["list", "--status", "lost"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(lostCli.exitCode, 0, lostCli.stderr);
+        const lostIds = parseStructuredData<{
+          readonly items: readonly {
+            readonly sessionId: string;
+            readonly summaryStatus: string;
+            readonly latestTurnStatus?: string;
+          }[];
+        }>(lostCli.stdout).data.items.map((item) => item.sessionId);
+        assert.deepStrictEqual(
+          lostIds.toSorted(),
+          [s2.sessionId, s3.sessionId].toSorted(),
+        );
+
+        // Kill the last surviving worker (s1) and immediately query `--status lost` directly (without querying `unknown` first).
+        try {
+          process.kill(-s1.pid, "SIGKILL");
+        } catch {
+          process.kill(s1.pid, "SIGKILL");
+        }
+        await waitPidDead(s1.pid);
+
+        const lostAllCli = await runSourceCliCommand({
+          args: ["list", "--status", "lost"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(lostAllCli.exitCode, 0, lostAllCli.stderr);
+        const lostAllIds = parseStructuredData<{
+          readonly items: readonly { readonly sessionId: string }[];
+        }>(lostAllCli.stdout).data.items.map((item) => item.sessionId);
+        assert.deepStrictEqual(
+          lostAllIds.toSorted(),
+          [s1.sessionId, s2.sessionId, s3.sessionId].toSorted(),
+        );
+
+        for (const sid of [s1.sessionId, s2.sessionId, s3.sessionId]) {
+          await sdk.closeSession({ sessionId: sid });
+        }
+      });
+    },
+  );
+
+  void it("rejects whitespace-only cursors consistently with INVALID_ARGUMENT across all five paginated SDK methods", async () => {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.STAR_MANAGED;
+    const sdk = createStarClientFromSubpath({
+      env: cleanEnv,
+      cwd: process.cwd(),
+    });
+    const checks: readonly (() => Promise<unknown>)[] = [
+      () => sdk.listSessions({ allRepos: true, cursor: "   " }),
+      () => sdk.listTurns({ sessionId: "ses_1", cursor: "   " }),
+      () => sdk.listToolCalls({ id: "ses_1", cursor: "   " }),
+      () => sdk.listTranscript({ id: "ses_1", cursor: "   " }),
+      () => sdk.listLedger({ id: "ses_1", cursor: "   " }),
+    ];
+    for (const invoke of checks) {
+      await assert.rejects(
+        invoke,
+        (err: unknown) =>
+          isStarClientError(err) &&
+          err.category === "invalid_argument" &&
+          err.code === "INVALID_ARGUMENT",
+      );
+    }
+  });
 });

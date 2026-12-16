@@ -2049,12 +2049,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(hubBDiag.authAvailable, true);
         assert.equal(hubBDiag.authSource, "ephemeral");
 
-        const sesADetail = coord2.getSessionDetail("ses_coord_a");
-        assert.equal(sesADetail?.archiveSync.authState, "missing_token");
-        assert.equal(sesADetail?.archiveSync.state, "pending");
+        const sesAStatus = await coord2.getSessionStatusLive("ses_coord_a");
+        assert.equal(sesAStatus?.archiveSync?.authState, "missing_token");
+        assert.equal(sesAStatus?.archiveSync?.state, "pending");
 
-        // Neither token may appear in diagnostics or session detail JSON.
-        const serialized = JSON.stringify({ diag, sesADetail });
+        // Neither token may appear in diagnostics or session status JSON.
+        const serialized = JSON.stringify({ diag, sesAStatus });
         assert.equal(serialized.includes(tokenA), false);
         assert.equal(serialized.includes(tokenB), false);
       } finally {
@@ -2235,27 +2235,17 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(hubADiag.pendingCount, 0);
         assert.equal(hubADiag.lastSyncError, undefined);
 
-        const sesDetail = coordB.getSessionDetail("ses_retired_a");
-        assert.equal(sesDetail?.archiveSync.state, "confirmed");
-        assert.equal(sesDetail?.archiveSync.authState, "ok");
-        assert.equal(sesDetail?.archiveSync.pendingCount, 0);
-        assert.equal(sesDetail?.archiveSync.lastSyncError, undefined);
-
-        const turnDetail = coordB.getTurnDetail(retiredTurnId);
-        assert.equal(turnDetail?.archiveSync.state, "confirmed");
-        assert.equal(turnDetail?.archiveSync.authState, "ok");
-        assert.equal(turnDetail?.archiveSync.pendingCount, 0);
-        assert.equal(turnDetail?.archiveSync.lastSyncError, undefined);
-
         const sesStatusLive =
           await coordB.getSessionStatusLive("ses_retired_a");
         assert.equal(sesStatusLive?.archiveSync?.state, "confirmed");
         assert.equal(sesStatusLive?.archiveSync?.authState, "ok");
+        assert.equal(sesStatusLive?.archiveSync?.pendingCount, 0);
         assert.equal(sesStatusLive?.archiveSync?.lastSyncError, undefined);
 
         const turnStatusLive = await coordB.getTurnStatusLive(retiredTurnId);
         assert.equal(turnStatusLive?.archiveSync?.state, "confirmed");
         assert.equal(turnStatusLive?.archiveSync?.authState, "ok");
+        assert.equal(turnStatusLive?.archiveSync?.pendingCount, 0);
         assert.equal(turnStatusLive?.archiveSync?.lastSyncError, undefined);
 
         // 2b. Even if Hub A previously had a stale missing_token row (e.g. from being default without a token),
@@ -2275,10 +2265,11 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(hubAAfterStale?.authState, "ok");
         assert.equal(hubAAfterStale?.authAvailable, false);
         assert.equal(hubAAfterStale?.lastSyncError, undefined);
-        const sesAfterStale = coordB.getSessionDetail("ses_retired_a");
-        assert.equal(sesAfterStale?.archiveSync.state, "confirmed");
-        assert.equal(sesAfterStale?.archiveSync.authState, "ok");
-        assert.equal(sesAfterStale?.archiveSync.lastSyncError, undefined);
+        const sesAfterStale =
+          await coordB.getSessionStatusLive("ses_retired_a");
+        assert.equal(sesAfterStale?.archiveSync?.state, "confirmed");
+        assert.equal(sesAfterStale?.archiveSync?.authState, "ok");
+        assert.equal(sesAfterStale?.archiveSync?.lastSyncError, undefined);
       } finally {
         await coordB.shutdown();
       }
@@ -2386,13 +2377,15 @@ void describe("Outbox storage and OutboxSyncer", () => {
           hubADiagOpen?.lastSyncError?.includes("Missing ingest token"),
         );
 
-        const openDetail = coordWithOpen.getSessionDetail("ses_open_a");
-        assert.equal(openDetail?.archiveSync.authState, "missing_token");
+        const openStatus =
+          await coordWithOpen.getSessionStatusLive("ses_open_a");
+        assert.equal(openStatus?.archiveSync?.authState, "missing_token");
         // Closed & confirmed historical session on the same hub still does not carry missing_token!
-        const closedDetail = coordWithOpen.getSessionDetail("ses_retired_a");
-        assert.equal(closedDetail?.archiveSync.state, "confirmed");
-        assert.equal(closedDetail?.archiveSync.authState, "ok");
-        assert.equal(closedDetail?.archiveSync.lastSyncError, undefined);
+        const closedStatus =
+          await coordWithOpen.getSessionStatusLive("ses_retired_a");
+        assert.equal(closedStatus?.archiveSync?.state, "confirmed");
+        assert.equal(closedStatus?.archiveSync?.authState, "ok");
+        assert.equal(closedStatus?.archiveSync?.lastSyncError, undefined);
       } finally {
         await coordWithOpen.shutdown();
       }
@@ -2509,14 +2502,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(hubAAfter?.authSource, "ephemeral");
         assert.equal(hubAAfter?.lastSyncError, undefined);
 
-        const sesAfter = coord.getSessionDetail("ses_clear_a");
-        assert.equal(sesAfter?.archiveSync.authState, "ok");
-        assert.equal(sesAfter?.archiveSync.lastSyncError, undefined);
-
-        const turnAfter = coord.getTurnDetail(turnAId);
-        assert.equal(turnAfter?.archiveSync.authState, "ok");
-        assert.equal(turnAfter?.archiveSync.lastSyncError, undefined);
-
         const sesStatusAfter = await coord.getSessionStatusLive("ses_clear_a");
         assert.equal(sesStatusAfter?.archiveSync?.authState, "ok");
         assert.equal(sesStatusAfter?.archiveSync?.lastSyncError, undefined);
@@ -2550,10 +2535,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
           hubARejected?.lastSyncError,
           "Hub ingest HTTP 401: Unauthorized",
         );
-        const sesRejected = coord.getSessionDetail("ses_clear_a");
-        assert.equal(sesRejected?.archiveSync.authState, "rejected");
+        const sesRejected = await coord.getSessionStatusLive("ses_clear_a");
+        assert.equal(sesRejected?.archiveSync?.authState, "rejected");
         assert.equal(
-          sesRejected?.archiveSync.lastSyncError,
+          sesRejected?.archiveSync?.lastSyncError,
           "Hub ingest HTTP 401: Unauthorized",
         );
 
@@ -2568,10 +2553,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
         const hubANet = diagNet.outbox.hubs?.find((h) => h.hubUrl === hubA);
         assert.equal(hubANet?.authState, "ok");
         assert.equal(hubANet?.lastSyncError, "Hub sync failed: ECONNREFUSED");
-        const sesNet = coord.getSessionDetail("ses_clear_a");
-        assert.equal(sesNet?.archiveSync.authState, "ok");
+        const sesNet = await coord.getSessionStatusLive("ses_clear_a");
+        assert.equal(sesNet?.archiveSync?.authState, "ok");
         assert.equal(
-          sesNet?.archiveSync.lastSyncError,
+          sesNet?.archiveSync?.lastSyncError,
           "Hub sync failed: ECONNREFUSED",
         );
       } finally {
@@ -2623,9 +2608,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(hubAPersisted?.authSource, "persisted");
         assert.equal(hubAPersisted?.lastSyncError, undefined);
 
-        const sesPersisted = coordPersisted.getSessionDetail("ses_clear_a");
-        assert.equal(sesPersisted?.archiveSync.authState, "ok");
-        assert.equal(sesPersisted?.archiveSync.lastSyncError, undefined);
+        const sesPersisted =
+          await coordPersisted.getSessionStatusLive("ses_clear_a");
+        assert.equal(sesPersisted?.archiveSync?.authState, "ok");
+        assert.equal(sesPersisted?.archiveSync?.lastSyncError, undefined);
 
         // If an outbox row also has a 409 conflict_error, clearing missing_token must preserve it!
         const sendConflict = storage3.acceptInvoke({
@@ -2845,9 +2831,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
         const hubADiag = diag.outbox.hubs?.find((h) => h.hubUrl === hubA);
         assert.equal(hubADiag?.pendingCount, 0);
         assert.equal(hubADiag?.authState, "missing_token");
-        const sesDetail = coord.getSessionDetail("ses_def_a");
-        assert.equal(sesDetail?.archiveSync.state, "pending");
-        assert.equal(sesDetail?.archiveSync.authState, "missing_token");
+        const sesDetail = await coord.getSessionStatusLive("ses_def_a");
+        assert.equal(sesDetail?.archiveSync?.state, "pending");
+        assert.equal(sesDetail?.archiveSync?.authState, "missing_token");
       } finally {
         await coord.shutdown();
       }
@@ -2856,7 +2842,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
     }
   });
 
-  void it("reports session-wide archiveSync on getTurnStatusLive and getTurnDetailLive when earlier turns are acked but later turns or close remain pending", async () => {
+  void it("reports session-wide archiveSync on getSessionStatusLive and getTurnStatusLive when earlier turns are acked but later turns or close remain pending", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-turn-scope-sync-"));
     const dbPath = path.join(dir, "star.sqlite");
     const hubA = "http://127.0.0.1:19999";
@@ -2941,8 +2927,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
         const sessionStatus =
           await coord.getSessionStatusLive("ses_turn_scope");
         const turn1Status = await coord.getTurnStatusLive(turn1Id);
-        const turn1Detail = coord.getTurnDetail(turn1Id);
-        const turn1DetailLive = await coord.getTurnDetailLive(turn1Id);
 
         assert.ok(sessionStatus?.archiveSync !== undefined);
         assert.equal(sessionStatus.archiveSync.scope, "session");
@@ -2951,14 +2935,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
 
         assert.deepStrictEqual(
           turn1Status?.archiveSync,
-          sessionStatus.archiveSync,
-        );
-        assert.deepStrictEqual(
-          turn1Detail?.archiveSync,
-          sessionStatus.archiveSync,
-        );
-        assert.deepStrictEqual(
-          turn1DetailLive?.archiveSync,
           sessionStatus.archiveSync,
         );
         assert.equal(turn1Status?.archiveSync?.authState, "missing_token");

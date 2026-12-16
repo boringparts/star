@@ -1682,7 +1682,7 @@ void describe("acp-adapter contracts", () => {
     assert.equal(diag2Res.status, 200);
     const daemon2Pid = (await diag2Res.json()).pid;
     try {
-      const statusRes = await daemon2.client.v1.turns[":turnId"].$get({
+      const statusRes = await daemon2.client.v1.turns[":turnId"].status.$get({
         param: { turnId },
       });
       assert.equal(statusRes.status, 200);
@@ -3252,7 +3252,7 @@ rl.on("line", (line) => {
         let sharedPid: number | undefined;
         const shareDeadline = Date.now() + 5000;
         while (Date.now() < shareDeadline) {
-          const detailB = await coordinator.getTurnDetailLive(turnB);
+          const detailB = await coordinator.getTurnStatusLive(turnB);
           const diag = await coordinator.getDiagnostics();
           const mcodeProcs = diag.workerPool.managedProcesses.filter(
             (p) => p.harness === "mcode" && p.activeSessions === 2,
@@ -3275,12 +3275,12 @@ rl.on("line", (line) => {
         assert.equal(closeA.body.session.lifecycle, "aborted");
         assert.equal(closeA.body.worktreeRetained, false);
         assert.equal(
-          (await coordinator.getTurnDetailLive(turnA))?.turn.status,
+          (await coordinator.getTurnStatusLive(turnA))?.turn.status,
           "interrupted",
         );
         assert.equal(isPidAlive(sharedPid), true);
         assert.equal(
-          (await coordinator.getTurnDetailLive(turnB))?.turn.status,
+          (await coordinator.getTurnStatusLive(turnB))?.turn.status,
           "running",
         );
 
@@ -3357,7 +3357,7 @@ rl.on("line", (line) => {
         if (!closeC.ok) return;
         assert.equal(closeC.body.session.lifecycle, "aborted");
         assert.equal(
-          (await coordinator.getTurnDetailLive(turnC))?.turn.status,
+          (await coordinator.getTurnStatusLive(turnC))?.turn.status,
           "lost",
         );
         assert.equal(isPidAlive(pidC), false);

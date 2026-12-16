@@ -337,7 +337,7 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
 
       // Verify inflight turn on Daemon 1 remained `running` (NOT flipped to `unknown`!)
       // and appears in GET /v1/daemon/status stopBlockers.
-      const duringRes = await conn1.client.v1.turns[":turnId"].$get({
+      const duringRes = await conn1.client.v1.turns[":turnId"].status.$get({
         param: { turnId: accepted.turn.turnId },
       });
       assert.equal(duringRes.status, 200);
@@ -757,7 +757,7 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
       process.kill(startedA.pid, "SIGTERM");
       assert.equal(await waitForPidExit(startedA.pid, 4000), true);
 
-      // 6a. Protocol incompatible (legacy v1 missing protocolVersion & mismatched protocolVersion=99).
+      // 6a. Protocol incompatible (legacy v1 missing protocolVersion, v2 from 0.1.x, & mismatched protocolVersion=99).
       const protoSock = path.join(sockDir, "proto.sock");
       const protoState = path.join(rootDir, "proto-state");
       let healthBody: Record<string, unknown> = {
@@ -789,6 +789,14 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
           { status: "ok", pid: process.pid, nodeId: "legacy-node" },
           {
             status: "ok",
+            protocolVersion: 2,
+            pid: process.pid,
+            nodeId: "v01-node",
+            daemonInstanceId: "dmn_v01",
+            stateDirRealpathHash: "0123456789abcdef0123456789abcdef",
+          },
+          {
+            status: "ok",
             protocolVersion: 99,
             pid: process.pid,
             nodeId: "future-node",
@@ -806,7 +814,8 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
               (err: unknown) =>
                 isStarClientError(err) &&
                 err.category === "node_conflict" &&
-                err.code === "PROTOCOL_INCOMPATIBLE",
+                err.code === "PROTOCOL_INCOMPATIBLE" &&
+                err.message.includes("star daemon restart"),
             );
           }
         }
@@ -1417,7 +1426,7 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
         );
       }
 
-      // 9. Different client package versions sharing protocolVersion=2 reuse the exact same running daemon.
+      // 9. Different client package versions sharing LOCAL_IPC_PROTOCOL_VERSION reuse the exact same running daemon.
       const { runCli } = await import("../../src/main.ts");
       const invokeRunCli = async (version: string) => {
         let out = "";

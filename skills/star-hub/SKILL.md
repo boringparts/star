@@ -25,7 +25,7 @@ Standalone read-only Hub client requiring no local `star` daemon, node config, o
   - `star-hub logs <id> [--tail N] [--after-seq N]` — archived milestone replay in ascending sequence order (no `--follow`)
   - `star-hub ledger <id> [--limit N] [--cursor <c>]` — sparse usage ledger and linked quota snapshots
   - `star-hub tools <id> [--limit N] [--cursor <c>]` and `star-hub tool <id> <toolCallId>` — tool call index and evidence-backed detail
-  - `star-hub transcript <id> [--limit N] [--cursor <c>]`, `star-hub entry <entryId> [--session <sid>]`, and `star-hub attachment <attachmentId> --out <file> [--session <sid>]` (inline bytes only; `external_reference` fails 422 `UNPROCESSABLE_ENTITY`)
+  - `star-hub transcript <id> [--limit N] [--cursor <c>]`, `star-hub entry <entryId>`, and `star-hub attachment <attachmentId> --out <file>` (inline bytes only; `external_reference` fails 422 `UNPROCESSABLE_ENTITY`)
 - Pass each returned `nextCursor` (`NextCursor:` in text mode) verbatim to `--cursor`. Preserve missing usage/cost fields as unknown and treat quotas as advisory only.
 
 ## Freshness, Git boundaries, and Hub export

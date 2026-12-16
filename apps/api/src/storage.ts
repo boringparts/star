@@ -770,7 +770,7 @@ export class HubStorage {
         tool_name TEXT NOT NULL,
         status TEXT NOT NULL,
         started_at TEXT NOT NULL,
-        started_at_ms INTEGER,
+        started_at_ms INTEGER NOT NULL,
         ended_at TEXT,
         duration_ms INTEGER,
         input_entry_id TEXT,
@@ -778,9 +778,6 @@ export class HubStorage {
         completeness TEXT NOT NULL,
         PRIMARY KEY (session_id, tool_call_id)
       ) STRICT;
-
-      CREATE INDEX IF NOT EXISTS idx_hub_tool_calls_turn
-        ON hub_tool_calls (turn_id, started_at ASC, tool_call_id ASC);
 
       CREATE TABLE IF NOT EXISTS hub_transcript_entries (
         entry_id TEXT PRIMARY KEY,
@@ -880,28 +877,6 @@ export class HubStorage {
       "has_content_text",
       "INTEGER NOT NULL DEFAULT 0",
     );
-    this.#ensureColumn("hub_tool_calls", "started_at_ms", "INTEGER");
-
-    const legacyToolRows = this.#db
-      .prepare(
-        "SELECT session_id, tool_call_id, started_at FROM hub_tool_calls WHERE started_at_ms IS NULL",
-      )
-      .all()
-      .map(asPlainRow);
-    if (legacyToolRows.length > 0) {
-      this.#inImmediateTransaction(() => {
-        const updateStmt = this.#db.prepare(
-          "UPDATE hub_tool_calls SET started_at_ms = ? WHERE session_id = ? AND tool_call_id = ?",
-        );
-        for (const row of legacyToolRows) {
-          updateStmt.run(
-            toEpochMs(reqStr(row, "started_at")),
-            reqStr(row, "session_id"),
-            reqStr(row, "tool_call_id"),
-          );
-        }
-      });
-    }
 
     this.#db.exec(`
       CREATE INDEX IF NOT EXISTS idx_hub_tool_calls_session_order
@@ -3041,7 +3016,7 @@ export class HubStorage {
         this.#db
           .prepare(
             `SELECT COUNT(*) AS cnt FROM hub_transcript_entries
-             WHERE kind = 'gap' OR completeness = 'missing_gap'`,
+             WHERE kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap'`,
           )
           .get(),
       ),
@@ -3971,7 +3946,7 @@ export class HubStorage {
               `SELECT COUNT(*) AS cnt
                FROM hub_transcript_entries e
                JOIN hub_sessions s ON s.session_id = e.session_id
-               WHERE s.node_id = ? AND (e.kind = 'gap' OR e.completeness = 'missing_gap')`,
+               WHERE s.node_id = ? AND (e.kind = 'gap' OR e.role = 'gap' OR e.completeness = 'missing_gap')`,
             )
             .get(nodeId),
         ),
@@ -4167,7 +4142,7 @@ export class HubStorage {
           this.#db
             .prepare(
               `SELECT COUNT(*) AS cnt FROM hub_transcript_entries
-               WHERE session_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')`,
+               WHERE session_id = ? AND (kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap')`,
             )
             .get(session.sessionId),
         ),
@@ -4521,7 +4496,7 @@ export class HubStorage {
             `SELECT
               (SELECT COUNT(*) FROM hub_tool_calls WHERE session_id = ?) AS tool_calls_cnt,
               (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ?) AS tx_cnt,
-              (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')) AS gaps_cnt,
+              (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ? AND (kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap')) AS gaps_cnt,
               (SELECT COUNT(*) FROM hub_milestones WHERE session_id = ?) AS mil_cnt,
               (SELECT COUNT(*) FROM hub_usage_ledger WHERE session_id = ?) AS ledger_cnt`,
           )
@@ -4548,7 +4523,7 @@ export class HubStorage {
           `SELECT
             (SELECT COUNT(*) FROM hub_tool_calls WHERE session_id = ? AND turn_id = ?) AS tool_calls_cnt,
             (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ? AND turn_id = ?) AS tx_cnt,
-            (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ? AND turn_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')) AS gaps_cnt,
+            (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ? AND turn_id = ? AND (kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap')) AS gaps_cnt,
             (SELECT COUNT(*) FROM hub_milestones WHERE session_id = ? AND turn_id = ?) AS mil_cnt,
             (SELECT COUNT(*) FROM hub_usage_ledger WHERE session_id = ? AND turn_id = ?) AS ledger_cnt`,
         )

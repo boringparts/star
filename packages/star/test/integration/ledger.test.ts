@@ -4,7 +4,6 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -400,144 +399,10 @@ void describe("Local usage ledger pagination, turn scoping, fidelity, and Hub pa
   );
 
   void it(
-    "backfills legacy observed_at_ms, paginates >50 multi-step/multi-currency/zero-vs-missing entries locally, and matches Hub after source node stops",
+    "paginates >50 multi-step/multi-currency/zero-vs-missing entries locally, and matches Hub after source node stops",
     { timeout: 60_000 },
     async (t) => {
-      // 1. Legacy SQLite migration test without observed_at_ms column.
-      const legacyDir = mkdtempSync(path.join(tmpdir(), "star-legacy-ledger-"));
-      try {
-        const legacyDbPath = path.join(legacyDir, "star.sqlite");
-        const legacyDb = new DatabaseSync(legacyDbPath);
-        legacyDb.exec(`
-          CREATE TABLE sessions (
-            session_id TEXT PRIMARY KEY,
-            node_id TEXT NOT NULL,
-            lifecycle TEXT NOT NULL,
-            harness TEXT NOT NULL,
-            model TEXT NOT NULL,
-            effort TEXT,
-            effort_selection TEXT NOT NULL,
-            observed_harness_version TEXT,
-            observed_provider TEXT,
-            observed_model TEXT,
-            observed_effort TEXT,
-            observed_native_session_id TEXT,
-            workspace_mode TEXT NOT NULL,
-            requested_cwd TEXT NOT NULL,
-            effective_cwd TEXT NOT NULL,
-            repo_root TEXT,
-            repo_relative_cwd TEXT,
-            worktree_path TEXT,
-            base_commit TEXT,
-            head_commit TEXT,
-            dirty_tracked INTEGER,
-            dirty_untracked INTEGER,
-            keep_worktree INTEGER NOT NULL,
-            worktree_retained INTEGER NOT NULL,
-            preserved_git_ref TEXT,
-            archive_mode TEXT NOT NULL,
-            archive_hub_url TEXT,
-            native_context_recoverable INTEGER NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          ) STRICT;
-          CREATE TABLE usage_ledger (
-            ledger_id TEXT PRIMARY KEY,
-            node_id TEXT NOT NULL,
-            session_id TEXT NOT NULL REFERENCES sessions(session_id),
-            turn_id TEXT NOT NULL,
-            harness TEXT NOT NULL,
-            harness_version TEXT,
-            provider TEXT,
-            model TEXT,
-            native_step_id TEXT,
-            observed_at TEXT NOT NULL,
-            tokens_json TEXT,
-            usage_incomplete INTEGER,
-            cost_json TEXT,
-            quota_snapshot_id TEXT,
-            native_usage_json TEXT
-          ) STRICT;
-        `);
-        legacyDb
-          .prepare(
-            `INSERT INTO sessions (
-              session_id, node_id, lifecycle, harness, model, effort_selection,
-              workspace_mode, requested_cwd, effective_cwd, keep_worktree, worktree_retained,
-              archive_mode, native_context_recoverable, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            "ses_legacy",
-            "node-legacy",
-            "open",
-            "opencode",
-            "m",
-            "harness_default",
-            "inherit",
-            "/tmp",
-            "/tmp",
-            0,
-            0,
-            "local_only",
-            1,
-            "2026-12-16T00:00:00.000Z",
-            "2026-12-16T00:00:00.000Z",
-          );
-        legacyDb
-          .prepare(
-            `INSERT INTO usage_ledger (
-              ledger_id, node_id, session_id, turn_id, harness, observed_at
-            ) VALUES (?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            "ldg_late_utc",
-            "node-legacy",
-            "ses_legacy",
-            "trn_legacy_1",
-            "opencode",
-            "2026-12-16T01:00:05.000Z",
-          );
-        legacyDb
-          .prepare(
-            `INSERT INTO usage_ledger (
-              ledger_id, node_id, session_id, turn_id, harness, observed_at
-            ) VALUES (?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            "ldg_early_offset",
-            "node-legacy",
-            "ses_legacy",
-            "trn_legacy_1",
-            "opencode",
-            "2026-12-16T09:00:01.000+08:00",
-          );
-        legacyDb.close();
-
-        const storage = new StarStorage({
-          dbPath: legacyDbPath,
-          stateDir: legacyDir,
-          nodeId: "node-legacy",
-        });
-        try {
-          const legacyPage = storage.listUsageLedgerPage({
-            scope: "session",
-            sessionId: "ses_legacy",
-          });
-          assert.equal(legacyPage.ok, true);
-          if (!legacyPage.ok) return;
-          assert.deepStrictEqual(
-            legacyPage.page.items.map((item) => item.ledgerId),
-            ["ldg_early_offset", "ldg_late_utc"],
-          );
-        } finally {
-          storage.close();
-        }
-      } finally {
-        rmSync(legacyDir, { recursive: true, force: true });
-      }
-
-      // 2. Full >50 dataset synced to a real Hub, checking local pages/text/errors and Hub parity after node stop.
+      // Full >50 dataset synced to a real Hub, checking local pages/text/errors and Hub parity after node stop.
       const hubDir = mkdtempSync(path.join(tmpdir(), "star-ledger-hub-"));
       const ingestToken = "ledger-ingest-token";
       const readToken = "ledger-read-token";

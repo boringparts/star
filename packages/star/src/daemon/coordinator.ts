@@ -50,7 +50,6 @@ import {
   type RetainedWorktreeEntry,
   type SendTurnRequest,
   type SendTurnResponse,
-  type SessionDetailResponse,
   type SessionListQuery,
   type SessionListResponse,
   type SessionStatusResponse,
@@ -62,7 +61,6 @@ import {
   type TranscriptPageResponse,
   type TranscriptRecord,
   type Turn,
-  type TurnDetailResponse,
   type TurnsPageResponse,
   type TurnStatusResponse,
   type TurnUnknownReason,
@@ -5405,6 +5403,13 @@ export class DaemonCoordinator {
         ? await resolveMainRepoRoot(resolvedCwd)
         : undefined;
 
+    const unknownOwnerships = this.#storage.listUnknownTurnOwnerships();
+    if (unknownOwnerships.length > 0) {
+      await this.reverifyUnknownTurns(
+        unknownOwnerships.map((ownership) => ownership.turnId),
+      );
+    }
+
     const listQuery = {
       ...(repoRoot !== undefined ? { repoRoot } : {}),
       ...(resolvedCwd !== undefined ? { requestedCwd: resolvedCwd } : {}),
@@ -5415,7 +5420,7 @@ export class DaemonCoordinator {
       ...(query.limit !== undefined ? { limit: query.limit } : {}),
       ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
     };
-    let page = this.#storage.listSessionsPage(listQuery);
+    const page = this.#storage.listSessionsPage(listQuery);
     if (!page.ok) {
       return {
         ok: false,
@@ -5424,28 +5429,6 @@ export class DaemonCoordinator {
           body: { code: page.code, message: page.message },
         },
       };
-    }
-
-    const unknownTurnIds: string[] = [];
-    for (const session of page.items) {
-      if (session.latestTurnStatus !== "unknown") {
-        continue;
-      }
-      const unknownTurn = this.#storage.getUnknownTurnOwnershipForSession(
-        session.sessionId,
-      );
-      if (unknownTurn !== undefined) {
-        unknownTurnIds.push(unknownTurn.turnId);
-      }
-    }
-    if (unknownTurnIds.length > 0) {
-      const updated = await this.reverifyUnknownTurns(unknownTurnIds);
-      if (updated.length > 0) {
-        const refreshed = this.#storage.listSessionsPage(listQuery);
-        if (refreshed.ok) {
-          page = refreshed;
-        }
-      }
     }
 
     return {
@@ -5616,48 +5599,6 @@ export class DaemonCoordinator {
       ...(ownership.unknownDetail !== undefined
         ? { unknownDetail: ownership.unknownDetail }
         : {}),
-    };
-  }
-
-  getSessionDetail(sessionId: string):
-    | (SessionDetailResponse & {
-        readonly archiveSync: SessionArchiveSyncStatus;
-      })
-    | undefined {
-    const detail = this.#storage.getSessionDetail(sessionId);
-    if (detail === undefined) {
-      return undefined;
-    }
-    return {
-      session: detail.session,
-      turns: [...detail.turns],
-      ...(detail.latestTurn !== undefined
-        ? { latestTurn: detail.latestTurn }
-        : {}),
-      ...this.#buildUnknownMetadata(detail.latestTurn),
-      toolCalls: [...detail.toolCalls],
-      transcriptEntries: [...detail.transcriptEntries],
-      transcriptGapsCount: detail.transcriptGapsCount,
-      archiveSync: this.#resolveSessionArchiveSyncStatus(detail.session),
-    };
-  }
-
-  getTurnDetail(turnId: string):
-    | (TurnDetailResponse & {
-        readonly archiveSync: SessionArchiveSyncStatus;
-      })
-    | undefined {
-    const detail = this.#storage.getTurnDetail(turnId);
-    if (detail === undefined) {
-      return undefined;
-    }
-    return {
-      session: detail.session,
-      turn: detail.turn,
-      ...this.#buildUnknownMetadata(detail.turn),
-      toolCalls: [...detail.toolCalls],
-      transcriptEntries: [...detail.transcriptEntries],
-      archiveSync: this.#resolveSessionArchiveSyncStatus(detail.session),
     };
   }
 
@@ -6248,52 +6189,6 @@ export class DaemonCoordinator {
       ok: true,
       records: this.#storage.iterateSessionExportRecords(sessionId),
     };
-  }
-
-  async getSessionDetailLive(sessionId: string): Promise<
-    | (SessionDetailResponse & {
-        readonly archiveSync: ReturnType<
-          StarStorage["getSessionArchiveSyncStatus"]
-        >;
-      })
-    | undefined
-  > {
-    let existing = this.#storage.getSessionDetail(sessionId);
-    if (existing === undefined) {
-      return undefined;
-    }
-    const unknownTurn =
-      this.#storage.getUnknownTurnOwnershipForSession(sessionId);
-    if (unknownTurn !== undefined) {
-      await this.reverifyUnknownTurns([unknownTurn.turnId]);
-      existing = this.#storage.getSessionDetail(sessionId);
-      if (existing === undefined) {
-        return undefined;
-      }
-    }
-    return this.getSessionDetail(sessionId);
-  }
-
-  async getTurnDetailLive(turnId: string): Promise<
-    | (TurnDetailResponse & {
-        readonly archiveSync: ReturnType<
-          StarStorage["getSessionArchiveSyncStatus"]
-        >;
-      })
-    | undefined
-  > {
-    let existing = this.#storage.getTurnDetail(turnId);
-    if (existing === undefined) {
-      return undefined;
-    }
-    if (existing.turn.status === "unknown") {
-      await this.reverifyUnknownTurns([turnId]);
-      existing = this.#storage.getTurnDetail(turnId);
-      if (existing === undefined) {
-        return undefined;
-      }
-    }
-    return this.getTurnDetail(turnId);
   }
 
   getActiveWaiterTurnIds(): readonly string[] {

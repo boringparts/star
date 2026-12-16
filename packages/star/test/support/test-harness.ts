@@ -354,7 +354,7 @@ export function spawnCliProcess(options: {
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly stdin?: string;
+  readonly stdin?: string | Uint8Array;
 }): Promise<{
   readonly exitCode: number;
   readonly stdout: string;
@@ -375,7 +375,11 @@ export function spawnCliProcess(options: {
       },
     );
     if (options.stdin !== undefined && child.stdin !== null) {
-      child.stdin.end(options.stdin, "utf8");
+      if (typeof options.stdin === "string") {
+        child.stdin.end(options.stdin, "utf8");
+      } else {
+        child.stdin.end(options.stdin);
+      }
     }
     let stdout = "";
     let stderr = "";

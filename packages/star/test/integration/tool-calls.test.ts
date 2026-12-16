@@ -4,7 +4,6 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -606,129 +605,61 @@ void describe("Local tool calls pagination and detail queries (SDK & storage)", 
     },
   );
 
-  void it("backfills started_at_ms on legacy local SQLite databases and orders timezone offsets by instant", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "star-legacy-tools-"));
+  void it("orders tool calls with mixed timezone offsets by UTC instant", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-tz-tools-"));
     const dbPath = path.join(dir, "star.sqlite");
     try {
-      const legacy = new DatabaseSync(dbPath);
-      legacy.exec(`
-        CREATE TABLE sessions (
-          session_id TEXT PRIMARY KEY,
-          node_id TEXT NOT NULL,
-          lifecycle TEXT NOT NULL,
-          harness TEXT NOT NULL,
-          model TEXT NOT NULL,
-          effort TEXT,
-          effort_selection TEXT NOT NULL,
-          observed_harness_version TEXT,
-          observed_provider TEXT,
-          observed_model TEXT,
-          observed_effort TEXT,
-          observed_native_session_id TEXT,
-          workspace_mode TEXT NOT NULL,
-          requested_cwd TEXT NOT NULL,
-          effective_cwd TEXT NOT NULL,
-          repo_root TEXT,
-          repo_relative_cwd TEXT,
-          worktree_path TEXT,
-          base_commit TEXT,
-          head_commit TEXT,
-          dirty_tracked INTEGER,
-          dirty_untracked INTEGER,
-          keep_worktree INTEGER NOT NULL,
-          worktree_retained INTEGER NOT NULL,
-          preserved_git_ref TEXT,
-          archive_mode TEXT NOT NULL,
-          archive_hub_url TEXT,
-          native_context_recoverable INTEGER NOT NULL,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE tool_calls (
-          session_id TEXT NOT NULL REFERENCES sessions(session_id),
-          tool_call_id TEXT NOT NULL,
-          turn_id TEXT NOT NULL,
-          parent_tool_call_id TEXT,
-          tool_name TEXT NOT NULL,
-          status TEXT NOT NULL,
-          started_at TEXT NOT NULL,
-          ended_at TEXT,
-          duration_ms INTEGER,
-          input_entry_id TEXT,
-          output_entry_id TEXT,
-          completeness TEXT NOT NULL,
-          PRIMARY KEY (session_id, tool_call_id)
-        ) STRICT;
-      `);
-      const now = "2026-12-16T00:00:00.000Z";
-      legacy
-        .prepare(
-          `INSERT INTO sessions (
-            session_id, node_id, lifecycle, harness, model, effort_selection,
-            workspace_mode, requested_cwd, effective_cwd, keep_worktree, worktree_retained,
-            archive_mode, native_context_recoverable, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          "ses_legacy_local",
-          "node-local",
-          "open",
-          "mcode",
-          "acme/tool-model",
-          "harness_default",
-          "inherit",
-          "/tmp/repo",
-          "/tmp/repo",
-          0,
-          0,
-          "local_only",
-          1,
-          now,
-          now,
-        );
-      legacy
-        .prepare(
-          `INSERT INTO tool_calls (
-            session_id, tool_call_id, turn_id, tool_name, status, started_at, completeness
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          "ses_legacy_local",
-          "tc_late_utc",
-          "trn_1",
-          "late",
-          "completed",
-          "2026-12-16T01:00:05.000Z",
-          "complete",
-        );
-      legacy
-        .prepare(
-          `INSERT INTO tool_calls (
-            session_id, tool_call_id, turn_id, tool_name, status, started_at, completeness
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          "ses_legacy_local",
-          "tc_early_offset",
-          "trn_1",
-          "early",
-          "completed",
-          "2026-12-16T09:00:01.000+08:00",
-          "complete",
-        );
-      legacy.close();
-
       const storage = new StarStorage({
         stateDir: dir,
         dbPath,
         nodeId: "node-local",
       });
       try {
+        const created = storage.acceptCreate({
+          sessionId: "ses_tz_tools",
+          requestHash: "req-tz-tools",
+          requestedTarget: { harness: "mcode", model: "acme/tool-model" },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "inherit",
+            requestedCwd: "/tmp/repo",
+            effectiveCwd: "/tmp/repo",
+            keepWorktree: false,
+            worktreeRetained: false,
+          },
+          archiveMode: "local_only",
+        });
+        assert.equal(created.kind, "accepted");
+        if (created.kind !== "accepted") {
+          return;
+        }
+        const sessionId = created.session.sessionId;
+        storage.upsertToolCall({
+          sessionId,
+          toolCallId: "tc_late_utc",
+          turnId: "trn_1",
+          toolName: "late",
+          status: "completed",
+          startedAt: "2026-12-16T01:00:05.000Z",
+          completeness: "complete",
+        });
+        storage.upsertToolCall({
+          sessionId,
+          toolCallId: "tc_early_offset",
+          turnId: "trn_1",
+          toolName: "early",
+          status: "completed",
+          startedAt: "2026-12-16T09:00:01.000+08:00",
+          completeness: "complete",
+        });
         const res = storage.listToolCallsPage({
           scope: "session",
-          sessionId: "ses_legacy_local",
+          sessionId,
         });
         assert.equal(res.ok, true);
+        if (!res.ok) {
+          return;
+        }
         assert.deepStrictEqual(
           res.page.items.map((item) => item.toolCallId),
           ["tc_early_offset", "tc_late_utc"],

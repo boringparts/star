@@ -1,5 +1,4 @@
 import {
-  agentSessionSchema,
   agentSessionSummaryStatusSchema,
   entryIdSchema,
   harnessSchema,
@@ -218,5 +217,3 @@ export const notFoundFailurePayloadSchema = z.object({
   code: z.string().min(1),
   message: z.string().min(1),
 });
-
-export const nodeDetailSessionsSummarySchema = z.array(agentSessionSchema);

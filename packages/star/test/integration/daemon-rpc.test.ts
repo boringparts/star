@@ -150,7 +150,7 @@ export async function verifyDaemonRpcCompileContracts(
   }
 
   // @ts-expect-error missing required path parameter `sessionId`
-  await client.v1.sessions[":sessionId"].$get({ param: {} });
+  await client.v1.sessions[":sessionId"].status.$get({ param: {} });
 
   // @ts-expect-error misspelled query parameter `unknownField`
   await client.v1.models.$get({ query: { cwd: "/tmp", unknownField: "1" } });
@@ -305,7 +305,7 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           const clientAfterCrash = await envCtx.getDaemonClient();
           const statusRes = await clientAfterCrash.v1.sessions[
             ":sessionId"
-          ].$get({
+          ].status.$get({
             param: { sessionId: accepted.session.sessionId },
           });
           assert.equal(statusRes.status, 200);
@@ -338,7 +338,7 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
 
           const stillOpenRes = await clientAfterCrash.v1.sessions[
             ":sessionId"
-          ].$get({
+          ].status.$get({
             param: { sessionId: accepted.session.sessionId },
           });
           assert.equal(stillOpenRes.status, 200);
@@ -425,7 +425,7 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
             // While SSE stream is open, concurrent status request must succeed immediately.
             const concurrentStatus = await client.v1.sessions[
               ":sessionId"
-            ].$get({
+            ].status.$get({
               param: { sessionId: accepted.session.sessionId },
             });
             assert.equal(concurrentStatus.status, 200);
@@ -838,7 +838,7 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         assert.equal(statSync(envCtx.socketPath).ino, socketInoBefore);
 
         // Inflight turn must STILL be running (NOT flipped to `unknown` by the EADDRINUSE racer!).
-        const duringRes = await client.v1.turns[":turnId"].$get({
+        const duringRes = await client.v1.turns[":turnId"].status.$get({
           param: { turnId: accepted.turn.turnId },
         });
         assert.equal(duringRes.status, 200);
@@ -1010,7 +1010,7 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           const recoveredClient = await envCtx.getDaemonClient();
           const detailRes = await recoveredClient.v1.sessions[
             ":sessionId"
-          ].$get({
+          ].status.$get({
             param: { sessionId: accepted.session.sessionId },
           });
           assert.equal(detailRes.status, 200);
@@ -1070,7 +1070,9 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
         assert.equal(isPidAlive(workerPid), false);
 
         const recoveredClient = await envCtx.getDaemonClient();
-        const detailRes = await recoveredClient.v1.sessions[":sessionId"].$get({
+        const detailRes = await recoveredClient.v1.sessions[
+          ":sessionId"
+        ].status.$get({
           param: { sessionId: accepted.session.sessionId },
         });
         assert.equal(detailRes.status, 200);
@@ -1191,11 +1193,11 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           }
 
           // While orphan worker is alive: status, list, wait, send, close, gc keep unknown and explain why.
-          const statusWhileAlive = await client2.v1.sessions[":sessionId"].$get(
-            {
-              param: { sessionId: createdSession.sessionId },
-            },
-          );
+          const statusWhileAlive = await client2.v1.sessions[
+            ":sessionId"
+          ].status.$get({
+            param: { sessionId: createdSession.sessionId },
+          });
           assert.equal(statusWhileAlive.status, 200);
           const detailAlive = await statusWhileAlive.json();
           assert.equal(detailAlive.session.summaryStatus, "unknown");
@@ -1205,11 +1207,7 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
               detailAlive.unknownDetail.length > 0,
             "Expected status response to explain why turn remains unknown",
           );
-          assert.equal(
-            detailAlive.transcriptEntries.filter((e) => e.kind === "gap")
-              .length,
-            1,
-          );
+          assert.equal(detailAlive.transcriptGapsCount, 1);
 
           // Repeated wait + list + send + close while alive must NOT duplicate gaps or affect active daemon 2 turn.
           const waitAliveRes = await client2.v1.turns.wait.$post({
@@ -1255,9 +1253,11 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           assert.equal(isPidAlive(orphanPid), true);
 
           // Active daemon 2 turn must STILL be running (never misclassified as unknown/lost)!
-          const activeStatusRes = await client2.v1.turns[":turnId"].$get({
-            param: { turnId: activeInv.turn.turnId },
-          });
+          const activeStatusRes = await client2.v1.turns[":turnId"].status.$get(
+            {
+              param: { turnId: activeInv.turn.turnId },
+            },
+          );
           assert.equal(activeStatusRes.status, 200);
           assert.equal((await activeStatusRes.json()).turn.status, "running");
 
@@ -1281,7 +1281,9 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
 
           await envCtx.killDaemonForcefully();
           const client3 = await envCtx.getDaemonClient();
-          const afterDaemon3Res = await client3.v1.sessions[":sessionId"].$get({
+          const afterDaemon3Res = await client3.v1.sessions[
+            ":sessionId"
+          ].status.$get({
             param: { sessionId: createdSession.sessionId },
           });
           assert.equal(afterDaemon3Res.status, 200);
@@ -1290,11 +1292,7 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           }
           const afterDaemon3Detail = await afterDaemon3Res.json();
           assert.equal(afterDaemon3Detail.latestTurn?.status, "unknown");
-          assert.equal(
-            afterDaemon3Detail.transcriptEntries.filter((e) => e.kind === "gap")
-              .length,
-            1,
-          );
+          assert.equal(afterDaemon3Detail.transcriptGapsCount, 1);
 
           // Now orphan worker finishes on its own and exits cleanly (NO daemon restart!).
           writeFileSync(orphanGate, "finish-orphan\n", "utf8");
@@ -1304,18 +1302,14 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
           // Querying status on running daemon 3 auto-reverifies and converges unknown -> lost without restart!
           const statusConvergedRes = await client3.v1.sessions[
             ":sessionId"
-          ].$get({
+          ].status.$get({
             param: { sessionId: createdSession.sessionId },
           });
           assert.equal(statusConvergedRes.status, 200);
           const convergedDetail = await statusConvergedRes.json();
           assert.equal(convergedDetail.session.summaryStatus, "lost");
           assert.equal(convergedDetail.latestTurn?.status, "lost");
-          assert.equal(
-            convergedDetail.transcriptEntries.filter((e) => e.kind === "gap")
-              .length,
-            1,
-          );
+          assert.equal(convergedDetail.transcriptGapsCount, 1);
 
           // Wait now returns satisfied=true for converged lost turn, and normal close reclaims clean worktree!
           const waitConvergedRes = await client3.v1.turns.wait.$post({
@@ -1529,7 +1523,7 @@ rl.on("line", (line) => {
 
         try {
           const client2 = await envCtx.getDaemonClient();
-          const detail1Res = await client2.v1.turns[":turnId"].$get({
+          const detail1Res = await client2.v1.turns[":turnId"].status.$get({
             param: { turnId: accepted.turn.turnId },
           });
           assert.equal(detail1Res.status, 200);
@@ -1549,7 +1543,7 @@ rl.on("line", (line) => {
           await waitForPidExit(codexPid, 5000);
 
           // Next status query recovers reliable `completed` outcome from Codex rollout!
-          const detail2Res = await client2.v1.turns[":turnId"].$get({
+          const detail2Res = await client2.v1.turns[":turnId"].status.$get({
             param: { turnId: accepted.turn.turnId },
           });
           assert.equal(detail2Res.status, 200);
@@ -1601,7 +1595,9 @@ rl.on("line", (line) => {
         await envCtx.killDaemonForcefully();
         // While codex is STILL alive with status="interrupted", completedAt: null -> daemon2 keeps unknown & skips thread/read!
         const clientSigkill2 = await envCtx.getDaemonClient();
-        const whileAliveRes = await clientSigkill2.v1.turns[":turnId"].$get({
+        const whileAliveRes = await clientSigkill2.v1.turns[
+          ":turnId"
+        ].status.$get({
           param: { turnId: acceptedKill.turn.turnId },
         });
         assert.equal(whileAliveRes.status, 200);
@@ -1615,7 +1611,9 @@ rl.on("line", (line) => {
         killProcessOrGroup(killCodexPid);
         await waitForPidExit(killCodexPid, 5000);
 
-        const afterKillRes = await clientSigkill2.v1.turns[":turnId"].$get({
+        const afterKillRes = await clientSigkill2.v1.turns[
+          ":turnId"
+        ].status.$get({
           param: { turnId: acceptedKill.turn.turnId },
         });
         assert.equal(afterKillRes.status, 200);

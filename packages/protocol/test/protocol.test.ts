@@ -795,6 +795,26 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(reclaimedEntry.commitHash, "abc999");
 
+    // Non-URL-safe orphan worktree directory names reclaimed by gc must still parse.
+    const orphanReclaimed = reclaimedWorktreeEntrySchema.parse({
+      sessionId: "orphan worktree/dir:1",
+      worktreePath: "/tmp/wt/orphan worktree/dir:1",
+      reclaimedAt: now,
+      commitHash: "abc998",
+      preservedGitRef: "refs/star/sessions/orphan",
+    });
+    assert.equal(orphanReclaimed.sessionId, "orphan worktree/dir:1");
+    assert.equal(
+      reclaimedWorktreeEntrySchema.safeParse({
+        sessionId: "",
+        worktreePath: "/tmp/wt/empty",
+        reclaimedAt: now,
+        commitHash: "abc998",
+        preservedGitRef: "refs/star/sessions/empty",
+      }).success,
+      false,
+    );
+
     assert.equal(
       gcResponseSchema.safeParse({
         nodeId: "node-a",
@@ -1841,8 +1861,8 @@ void describe("@star/protocol domain contracts", () => {
     );
   });
 
-  void it("enforces nodeId format constraints and v2 local IPC /healthz, owner, and status schemas", () => {
-    assert.equal(LOCAL_IPC_PROTOCOL_VERSION, 2);
+  void it("enforces nodeId format constraints and v3 local IPC /healthz, owner, and status schemas", () => {
+    assert.equal(LOCAL_IPC_PROTOCOL_VERSION, 3);
 
     assert.equal(nodeIdSchema.safeParse("devbox-9f3a1c").success, true);
     assert.equal(nodeIdSchema.safeParse("node_1.prod").success, true);
@@ -2790,6 +2810,139 @@ void describe("@star/protocol domain contracts", () => {
     );
     assert.notEqual(unknownContent.input.state, "empty");
     assert.equal(unknownContent.input.completeness, "unknown");
+
+    // 7. Regression: streaming output deltas / progress entries with `kind: "tool_call"`
+    //    must NEVER be misattributed as `detail.input` when `inputEntryId` is undefined.
+    const streamingDeltaAndProgress = buildToolCallDetail(
+      {
+        ...baseToolCall,
+        inputEntryId: undefined,
+        outputEntryId: "ent_stream_final",
+      },
+      [
+        {
+          entryId: "ent_stream_delta_1",
+          sessionId: "ses_tools_1",
+          sequence: 30,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: trickyToolCallId,
+          role: "delta",
+          byteLength: 6,
+          completeness: "unknown",
+          contentText: "chunk-",
+        },
+        {
+          entryId: "ent_stream_progress_2",
+          sessionId: "ses_tools_1",
+          sequence: 31,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: trickyToolCallId,
+          role: "standalone",
+          byteLength: 8,
+          completeness: "complete",
+          contentText: "progress",
+        },
+        {
+          entryId: "ent_stream_final",
+          sessionId: "ses_tools_1",
+          sequence: 32,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: trickyToolCallId,
+          role: "final",
+          byteLength: 10,
+          completeness: "complete",
+          contentText: "final-out!",
+        },
+      ],
+    );
+    assert.equal(streamingDeltaAndProgress.input.state, "unlinked");
+    assert.equal(streamingDeltaAndProgress.output.state, "present");
+    assert.equal(streamingDeltaAndProgress.output.contentText, "final-out!");
+    assert.deepStrictEqual(streamingDeltaAndProgress.transcriptEntryIds, [
+      "ent_stream_delta_1",
+      "ent_stream_progress_2",
+      "ent_stream_final",
+    ]);
+    assert.deepStrictEqual(
+      streamingDeltaAndProgress.relatedEntries.map((entry) => entry.entryId),
+      ["ent_stream_delta_1", "ent_stream_progress_2", "ent_stream_final"],
+    );
+
+    // 8. Regression: status-only metadata `kind: "tool_call"` entry (with nativePayload)
+    //    when both `inputEntryId` and `outputEntryId` are undefined must keep both sections unlinked.
+    const statusMetadataOnly = buildToolCallDetail(
+      {
+        ...baseToolCall,
+        inputEntryId: undefined,
+        outputEntryId: undefined,
+        status: "started",
+        endedAt: undefined,
+        durationMs: undefined,
+        completeness: "unknown",
+      },
+      [
+        {
+          entryId: "ent_status_meta",
+          sessionId: "ses_tools_1",
+          sequence: 40,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: trickyToolCallId,
+          role: "standalone",
+          byteLength: 0,
+          completeness: "unknown",
+          summary: "exec_command started",
+          nativePayload: { update: { status: "in_progress" } },
+        },
+      ],
+    );
+    assert.equal(statusMetadataOnly.input.state, "unlinked");
+    assert.equal(statusMetadataOnly.output.state, "unlinked");
+    assert.deepStrictEqual(statusMetadataOnly.transcriptEntryIds, [
+      "ent_status_meta",
+    ]);
+    assert.deepStrictEqual(
+      statusMetadataOnly.relatedEntries.map((entry) => entry.entryId),
+      ["ent_status_meta"],
+    );
+
+    // 9. Stray gap entry when `toolCall.completeness !== "missing_gap"` must not mark input/output as "gap".
+    const nonMissingGapStatus = buildToolCallDetail(
+      {
+        ...baseToolCall,
+        inputEntryId: undefined,
+        outputEntryId: undefined,
+        completeness: "complete",
+      },
+      [
+        {
+          entryId: "ent_stray_gap",
+          sessionId: "ses_tools_1",
+          sequence: 50,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "star",
+          kind: "gap",
+          toolCallId: trickyToolCallId,
+          role: "gap",
+          byteLength: 0,
+          completeness: "missing_gap",
+        },
+      ],
+    );
+    assert.equal(nonMissingGapStatus.input.state, "unlinked");
+    assert.equal(nonMissingGapStatus.output.state, "unlinked");
   });
 
   void it("validates paginated transcript index responses, preserves equivalence/tool/attachment/gap fields, and excludes contentText or bundled arrays", () => {

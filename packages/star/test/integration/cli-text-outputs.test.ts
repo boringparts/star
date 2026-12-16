@@ -1128,4 +1128,146 @@ void describe("star CLI --output text behavior and structured parity", () => {
       });
     },
   );
+
+  void it(
+    "omits dead daemon pid and live WorkerProcess lines on star doctor --no-refresh --output text when stopped with persisted_stale snapshot",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [{ matchPrompt: "warm-worker", resultText: "ok" }],
+        });
+
+        // Warm-start a session/turn so a pooled worker exists when doctor --refresh writes the snapshot.
+        const invoked = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "warm-worker",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(invoked.exitCode, 0, invoked.stderr);
+        const invokedData = (
+          JSON.parse(invoked.stdout) as {
+            readonly data: { readonly sessionId: string };
+          }
+        ).data;
+
+        const liveDoctorJson = await runSourceCliCommand({
+          args: ["doctor", "--refresh"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(liveDoctorJson.exitCode, 0, liveDoctorJson.stderr);
+        const liveData = (
+          JSON.parse(liveDoctorJson.stdout) as {
+            readonly data: {
+              readonly daemonRunning: boolean;
+              readonly node?: { readonly pid?: number };
+              readonly diagnostics?: {
+                readonly pid: number;
+                readonly observedAt: string;
+                readonly workerPool: {
+                  readonly managedProcesses: readonly {
+                    readonly pid: number;
+                  }[];
+                };
+              };
+            };
+          }
+        ).data;
+        assert.equal(liveData.daemonRunning, true);
+        assert.ok(liveData.node?.pid !== undefined);
+        assert.ok(
+          (liveData.diagnostics?.workerPool.managedProcesses.length ?? 0) >= 1,
+          "Expected pooled worker process in live doctor snapshot",
+        );
+
+        const closeRes = await runSourceCliCommand({
+          args: ["close", invokedData.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+
+        // Stop the daemon gracefully so the on-disk snapshot retains historical pid and workerPool data.
+        const stopRes = await runSourceCliCommand({
+          args: ["daemon", "stop"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(stopRes.exitCode, 0, stopRes.stderr);
+
+        const staleJson = await runSourceCliCommand({
+          args: ["doctor", "--no-refresh"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(staleJson.exitCode, 0, staleJson.stderr);
+        const staleData = (
+          JSON.parse(staleJson.stdout) as {
+            readonly data: {
+              readonly ok: boolean;
+              readonly daemonRunning: boolean;
+              readonly snapshotStatus: string;
+              readonly node?: { readonly pid?: number };
+              readonly diagnostics?: { readonly pid: number };
+            };
+          }
+        ).data;
+        assert.equal(staleData.ok, false);
+        assert.equal(staleData.daemonRunning, false);
+        assert.equal(staleData.snapshotStatus, "persisted_stale");
+        assert.equal(staleData.node?.pid, undefined);
+        assert.equal(staleData.diagnostics?.pid, liveData.node.pid);
+
+        const staleText = await runSourceCliCommand({
+          args: ["doctor", "--no-refresh", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(staleText.exitCode, 0, staleText.stderr);
+        const firstLine = staleText.stdout.trim().split(/\r?\n/u)[0] ?? "";
+        assert.match(firstLine, /daemonRunning=false/u);
+        assert.match(firstLine, /snapshotStatus=persisted_stale/u);
+        assert.equal(
+          firstLine.includes("pid="),
+          false,
+          `Stopped doctor line 1 must not print stale pid=: ${firstLine}`,
+        );
+        assert.equal(
+          staleText.stdout.includes("WorkerProcess:"),
+          false,
+          `Stopped doctor must not render exited historical workers as live WorkerProcess:\n${staleText.stdout}`,
+        );
+        assert.match(
+          staleText.stdout,
+          /PersistedSnapshot \(historical, daemon stopped\):/u,
+        );
+        assert.match(
+          staleText.stdout,
+          /PersistedWorkerPool \(historical, daemon stopped\):/u,
+        );
+      });
+    },
+  );
 });

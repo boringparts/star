@@ -26,12 +26,12 @@ In a managed session (`STAR_MANAGED=1`), report results to the outer caller. All
 
 ## Dispatch, wait, and follow-up
 
-- Discover enabled targets with `star models [--harness <name>]`. Use `star invoke` for create+run or `star create` then `star send` (supports `-p <text>` or `--prompt-stdin` for multi-line/large prompts, `--effort <level>`, `--detach`, and `--request-id <id>`).
+- Discover enabled targets with `star models [--harness <name>]`. Use `star invoke` for create+run or `star create` then `star send` (`--effort <level>` applies to `create`/`invoke` only, not `send`; `invoke`/`send` support `-p <text>` or `--prompt-stdin` for multi-line/large prompts, `--detach`, and `--request-id <id>`).
 - `--workspace worktree` checks out committed `HEAD` (which must contain any relative `--cwd`). Copy uncommitted local edits into `workspace.worktreePath` before `send`, or use `--workspace inherit`.
 - Pass a unique `--request-id` on `create`/`invoke`/`send` so ambiguous transport failures can replay safely with identical inputs; otherwise inspect `star list --all` first.
 - Wait with `star wait <ids...> [--timeout-ms <ms>] [--all|--any]`:
   - Exit `0` means the wait condition settled—**inspect `turns[].status`, `error`, and `targetDivergence`** because `failed`, `interrupted`, and `lost` still satisfy exit `0`. With `--any`, unselected turns may keep running.
-  - Exit `1` means `timedOut` or `blockedByUnknown` (check `PendingTurns` and `UnknownTurns`).
+  - Exit `1` means `timedOut` or `blockedByUnknown` (check `pendingTurnIds` and `unknownTurnIds`).
 - Wait for terminal settlement after `star interrupt` before editing shared files (`stopping`/`unknown` workers may still write). For `unknown` turns, `star status <turnId>` re-verifies process exit; `star close <id> --force` or `star kill <id>` stops confirmed single-session workers and settles the turn as `lost`.
 - Before follow-up `star send <sessionId>`, inspect `star status <sessionId>`: confirm `lifecycle=open`, no active turn, and follow-up readiness (`turnCount === 0` is unstarted and ready for its first turn; `turnCount > 0 && !nativeContextRecoverable` cannot resume—start a new session). Compare requested target/selection (`effortSelection`) against `observedTarget` (`unobserved` means not observed by the harness, never catalog `defaultEffort`) and `targetDivergence`.
 
@@ -39,5 +39,5 @@ In a managed session (`STAR_MANAGED=1`), report results to the outer caller. All
 
 - Query local history with `star list` (filters + `--limit`/`--cursor`), `star turns <sessionId>`, `star logs <id> [--tail N|--after-seq N] [--follow]`, `star tools <id>`, `star tool <id> <toolCallId>`, `star ledger <id>`, `star transcript <id>`, `star entry <entryId>`, and `star attachment <attachmentId> --out <file>`. Pass `nextCursor` verbatim (`NextCursor:` in text mode).
 - Inspect live workspace edits, status, and commits directly with native `git` inside `workspace.effectiveCwd` / `worktreePath` on this node; `baseCommit` and closed-worktree `reclamation` fields (`commitHash`, `preservedGitRef`) are historical boundary markers, not live Git state.
-- Export offline transcripts with `star export --session <id> --out <dir> [--strict]`. Existing `transcript.jsonl` or `attachments` entries refuse without overwriting (`EXPORT_DESTINATION_EXISTS`); unrelated files remain intact. **`--strict` verifies local records only** and does **NOT** prove Hub archive sync—check `archiveSync` (`state: "confirmed"`, `pendingCount: 0`; note `nodeLastContactAt` is node-level contact, not per-turn proof).
+- Export offline transcripts with `star export --session <id> --out <dir> [--strict]`. Existing `transcript.jsonl` or `attachments` entries refuse without overwriting (`EXPORT_DESTINATION_EXISTS`); unrelated files remain intact. **`--strict` verifies local records only** and does **NOT** prove Hub archive sync—check `archiveSync` (`state: "confirmed"`, `pendingCount: 0`; note `lastNodeContactAt` is node-level contact, not per-turn proof).
 - Use `--keep-worktree` with `close`/`kill` to keep clean worktrees; `gc` reclaims only idle workers and verified clean closed/orphan worktrees.

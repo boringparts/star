@@ -372,12 +372,37 @@ function classifyToolCallSectionFromEntry(
   };
 }
 
+function resolveMissingGapSection(
+  verifiedEntries: readonly TranscriptRecord[],
+  toolCall: TranscriptToolCall,
+  excludedEntryId: string | undefined,
+  position: "first" | "last",
+): ToolCallSection {
+  if (toolCall.completeness !== "missing_gap") {
+    return { state: "unlinked" };
+  }
+  const matchingGaps = verifiedEntries.filter(
+    (entry) =>
+      entry.entryId !== excludedEntryId &&
+      entry.toolCallId === toolCall.toolCallId &&
+      isGapTranscriptEntry(entry),
+  );
+  const candidate =
+    position === "first" ? matchingGaps[0] : matchingGaps.at(-1);
+  return candidate !== undefined
+    ? classifyToolCallSectionFromEntry(candidate)
+    : { state: "unlinked" };
+}
+
 /**
  * Builds a single tool call detail view strictly from verified ownership and
  * explicit entry links (`inputEntryId`, `outputEntryId`, or matching
  * `entry.toolCallId` within the same `(sessionId, turnId)`).
  *
- * Never infers associations by adjacent sequence, tool name, or content.
+ * Never infers associations by adjacent sequence, tool name, or content, and
+ * never infers unallocated `kind === "tool_call"` entries (such as streaming
+ * output deltas, progress entries, or status-only metadata) as `input` or
+ * `output` when `inputEntryId` / `outputEntryId` is absent.
  */
 export function buildToolCallDetail(
   toolCall: TranscriptToolCall,
@@ -429,25 +454,12 @@ export function buildToolCallDetail(
         ? classifyToolCallSectionFromEntry(entry)
         : { state: "entry_not_found", entryId: toolCall.inputEntryId };
   } else {
-    const unallocated = verifiedEntries.filter(
-      (entry) =>
-        entry.entryId !== toolCall.outputEntryId &&
-        entry.toolCallId === toolCall.toolCallId,
+    input = resolveMissingGapSection(
+      verifiedEntries,
+      toolCall,
+      toolCall.outputEntryId,
+      "first",
     );
-    const explicitInputCandidate = unallocated.find(
-      (entry) => entry.kind === "tool_call" && !isGapTranscriptEntry(entry),
-    );
-    if (explicitInputCandidate !== undefined) {
-      input = classifyToolCallSectionFromEntry(explicitInputCandidate);
-    } else if (toolCall.completeness === "missing_gap") {
-      const gapCandidate = unallocated.find(isGapTranscriptEntry);
-      input =
-        gapCandidate !== undefined
-          ? classifyToolCallSectionFromEntry(gapCandidate)
-          : { state: "unlinked" };
-    } else {
-      input = { state: "unlinked" };
-    }
   }
 
   let output: ToolCallSection;
@@ -458,17 +470,12 @@ export function buildToolCallDetail(
         ? classifyToolCallSectionFromEntry(entry)
         : { state: "entry_not_found", entryId: toolCall.outputEntryId };
   } else {
-    const unallocatedGaps = verifiedEntries.filter(
-      (entry) =>
-        entry.entryId !== toolCall.inputEntryId &&
-        entry.toolCallId === toolCall.toolCallId &&
-        isGapTranscriptEntry(entry),
+    output = resolveMissingGapSection(
+      verifiedEntries,
+      toolCall,
+      toolCall.inputEntryId,
+      "last",
     );
-    const lastGap = unallocatedGaps.at(-1);
-    output =
-      lastGap !== undefined
-        ? classifyToolCallSectionFromEntry(lastGap)
-        : { state: "unlinked" };
   }
 
   const relatedEntries = verifiedEntries.map(projectTranscriptEntryIndex);
