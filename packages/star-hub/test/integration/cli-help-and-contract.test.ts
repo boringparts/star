@@ -1349,6 +1349,11 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.match(exportHelp, /from <= to/u);
       assert.match(exportHelp, /transcript\.jsonl/u);
       assert.match(exportHelp, /attachments\//u);
+      assert.match(exportHelp, /EXPORT_DESTINATION_EXISTS/u);
+      assert.doesNotMatch(
+        exportHelp,
+        /replaces transcript\.jsonl|clearing any prior/iu,
+      );
       assert.match(exportHelp, /recordsCount: 0/u);
       assert.match(exportHelp, /external_reference/u);
       assert.match(exportHelp, /local_only/u);
@@ -1740,28 +1745,8 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         "sibling-file",
       );
 
-      // Unfiltered --strict export catches the excluded gap entry in the same session.
-      const strictUnfiltered = testRuntime({
-        args: [
-          "export",
-          "--session",
-          "ses_exp_window",
-          "--strict",
-          "--out",
-          outDir,
-        ],
-        env,
-      });
-      assert.equal(await runCli(strictUnfiltered.runtime), 1);
-      assert.equal(
-        parseStructuredFailure(strictUnfiltered.stderr()).data.code,
-        "EXPORT_INCOMPLETE",
-      );
-      // Failed export preserves previous attachments/ and transcript.jsonl.
-      assert.equal(existsSync(path.join(outDir, relPath)), true);
-
-      // Zero-record export succeeds (recordsCount: 0, passes --strict), replaces transcript.jsonl and clears old attachments/, while keeping unrelated sibling files.
-      const emptyStrict = testRuntime({
+      // Re-exporting into populated outDir refuses with EXPORT_DESTINATION_EXISTS and preserves transcript.jsonl, attachments/, and keep-me.txt.
+      const conflictReExport = testRuntime({
         args: [
           "export",
           "--session",
@@ -1776,6 +1761,76 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         ],
         env,
       });
+      assert.equal(await runCli(conflictReExport.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(conflictReExport.stderr()).data.code,
+        "EXPORT_DESTINATION_EXISTS",
+      );
+      assert.equal(existsSync(path.join(outDir, relPath)), true);
+      assert.equal(
+        readFileSync(path.join(outDir, "keep-me.txt"), "utf8"),
+        "sibling-file",
+      );
+
+      // Unfiltered --strict export catches the excluded gap entry in a fresh unrelated-only directory without creating export files.
+      const unfilteredStrictDir = path.join(
+        workDir,
+        "export-unfiltered-strict",
+      );
+      mkdirSync(unfilteredStrictDir, { recursive: true });
+      writeFileSync(
+        path.join(unfilteredStrictDir, "keep-me.txt"),
+        "strict-sibling",
+        "utf8",
+      );
+      const strictUnfiltered = testRuntime({
+        args: [
+          "export",
+          "--session",
+          "ses_exp_window",
+          "--strict",
+          "--out",
+          unfilteredStrictDir,
+        ],
+        env,
+      });
+      assert.equal(await runCli(strictUnfiltered.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(strictUnfiltered.stderr()).data.code,
+        "EXPORT_INCOMPLETE",
+      );
+      assert.equal(
+        existsSync(path.join(unfilteredStrictDir, "transcript.jsonl")),
+        false,
+      );
+      assert.equal(
+        readFileSync(path.join(unfilteredStrictDir, "keep-me.txt"), "utf8"),
+        "strict-sibling",
+      );
+
+      // Zero-record export into non-conflicting directory succeeds (recordsCount: 0, passes --strict), writes empty transcript.jsonl, and keeps unrelated sibling files.
+      const emptyStrictDir = path.join(workDir, "export-empty-strict");
+      mkdirSync(emptyStrictDir, { recursive: true });
+      writeFileSync(
+        path.join(emptyStrictDir, "keep-me.txt"),
+        "empty-sibling",
+        "utf8",
+      );
+      const emptyStrict = testRuntime({
+        args: [
+          "export",
+          "--session",
+          "ses_exp_window",
+          "--from",
+          "2026-12-13T15:00:00Z",
+          "--to",
+          "2026-12-13T16:00:00Z",
+          "--strict",
+          "--out",
+          emptyStrictDir,
+        ],
+        env,
+      });
       assert.equal(await runCli(emptyStrict.runtime), 0);
       const emptySummary = parseStructuredData(
         emptyStrict.stdout(),
@@ -1784,13 +1839,43 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(emptySummary.recordsCount, 0);
       assert.equal(emptySummary.inlineAttachmentsDownloaded, 0);
       assert.equal(
-        readFileSync(path.join(outDir, "transcript.jsonl"), "utf8"),
+        readFileSync(path.join(emptyStrictDir, "transcript.jsonl"), "utf8"),
         "",
       );
-      assert.equal(existsSync(path.join(outDir, "attachments")), false);
+      assert.equal(existsSync(path.join(emptyStrictDir, "attachments")), false);
       assert.equal(
-        readFileSync(path.join(outDir, "keep-me.txt"), "utf8"),
-        "sibling-file",
+        readFileSync(path.join(emptyStrictDir, "keep-me.txt"), "utf8"),
+        "empty-sibling",
+      );
+
+      // Subsequent 0-record export into emptyStrictDir (which now contains 0-byte transcript.jsonl) rejects with EXPORT_DESTINATION_EXISTS.
+      const emptyConflictAgain = testRuntime({
+        args: [
+          "export",
+          "--session",
+          "ses_exp_window",
+          "--from",
+          "2026-12-13T15:00:00Z",
+          "--to",
+          "2026-12-13T16:00:00Z",
+          "--strict",
+          "--out",
+          emptyStrictDir,
+        ],
+        env,
+      });
+      assert.equal(await runCli(emptyConflictAgain.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(emptyConflictAgain.stderr()).data.code,
+        "EXPORT_DESTINATION_EXISTS",
+      );
+      assert.equal(
+        readFileSync(path.join(emptyStrictDir, "transcript.jsonl"), "utf8"),
+        "",
+      );
+      assert.equal(
+        readFileSync(path.join(emptyStrictDir, "keep-me.txt"), "utf8"),
+        "empty-sibling",
       );
       assert.equal(trap.requestCount(), 0);
     },

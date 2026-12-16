@@ -301,10 +301,15 @@ function mapExportDeliveryFailure(
     if (error.category === "aborted") {
       return createAbortedFailure(baseUrl);
     }
-    if (error.code === "EXPORT_INCOMPLETE") {
+    if (error.category === "state_conflict") {
       return {
         kind: "failure",
-        code: "EXPORT_INCOMPLETE",
+        code:
+          error.code === "EXPORT_DESTINATION_EXISTS"
+            ? "EXPORT_DESTINATION_EXISTS"
+            : error.code === "EXPORT_INCOMPLETE"
+              ? "EXPORT_INCOMPLETE"
+              : "EXPORT_FAILED",
         message: error.message,
       };
     }

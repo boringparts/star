@@ -240,6 +240,7 @@ export type InvokeCommandResult =
 
 async function runDispatchCommand(options: {
   readonly deps: StarCliDependencies;
+  readonly client?: ReturnType<typeof createStarClient>;
   readonly detach: boolean;
   readonly onDetach: (client: ReturnType<typeof createStarClient>) => Promise<{
     readonly session: AgentSession;
@@ -253,10 +254,12 @@ async function runDispatchCommand(options: {
   }>;
 }): Promise<InvokeCommandResult> {
   try {
-    const client = createStarClient({
-      cwd: options.deps.cwd,
-      env: options.deps.env,
-    });
+    const client =
+      options.client ??
+      createStarClient({
+        cwd: options.deps.cwd,
+        env: options.deps.env,
+      });
     if (options.detach) {
       const accepted = await options.onDetach(client);
       return {
@@ -288,22 +291,106 @@ async function runDispatchCommand(options: {
   }
 }
 
+async function resolveDispatchPrompt(
+  deps: StarCliDependencies,
+  input: {
+    readonly prompt?: string | undefined;
+    readonly promptStdin?: boolean | undefined;
+  },
+): Promise<
+  | {
+      readonly ok: true;
+      readonly client: ReturnType<typeof createStarClient>;
+      readonly prompt: string;
+    }
+  | { readonly ok: false; readonly failure: InvokeCommandResult }
+> {
+  let client: ReturnType<typeof createStarClient>;
+  try {
+    // Enforce managed-caller rejection before reading stdin so nested callers never consume input.
+    client = createStarClient({ cwd: deps.cwd, env: deps.env });
+  } catch (error) {
+    if (isStarClientError(error)) {
+      return { ok: false, failure: mapClientErrorToDispatchFailure(error) };
+    }
+    throw error;
+  }
+
+  if (input.promptStdin === true && input.prompt !== undefined) {
+    return {
+      ok: false,
+      failure: {
+        kind: "rejected",
+        statusCode: 422,
+        code: "CONFLICTING_OPTIONS",
+        message: "Cannot specify both '--prompt' and '--prompt-stdin'.",
+      },
+    };
+  }
+
+  if (input.promptStdin === true) {
+    const stdinResult = await readPromptFromStdin(deps.stdin, deps.signal);
+    if (!stdinResult.ok) {
+      if (stdinResult.category === "aborted") {
+        return {
+          ok: false,
+          failure: {
+            kind: "aborted",
+            code: stdinResult.code,
+            message: stdinResult.message,
+          },
+        };
+      }
+      return {
+        ok: false,
+        failure: {
+          kind: "rejected",
+          statusCode: 422,
+          code: stdinResult.code,
+          message: stdinResult.message,
+        },
+      };
+    }
+    return { ok: true, client, prompt: stdinResult.prompt };
+  }
+
+  if (input.prompt !== undefined) {
+    return { ok: true, client, prompt: input.prompt };
+  }
+
+  return {
+    ok: false,
+    failure: {
+      kind: "rejected",
+      statusCode: 422,
+      code: "INVALID_ARGUMENT",
+      message: "Prompt input is required via '--prompt' or '--prompt-stdin'.",
+    },
+  };
+}
+
 export async function executeSendCommand(
   deps: StarCliDependencies,
   input: {
     readonly id: string;
-    readonly prompt: string;
+    readonly prompt?: string | undefined;
+    readonly promptStdin?: boolean | undefined;
     readonly detach: boolean;
     readonly requestId?: string | undefined;
   },
 ): Promise<InvokeCommandResult> {
+  const resolved = await resolveDispatchPrompt(deps, input);
+  if (!resolved.ok) {
+    return resolved.failure;
+  }
   const payload = {
     sessionId: input.id,
-    prompt: input.prompt,
+    prompt: resolved.prompt,
     ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
   };
   return await runDispatchCommand({
     deps,
+    client: resolved.client,
     detach: input.detach,
     onDetach: (client) =>
       client.sendTurn(
@@ -337,24 +424,30 @@ export async function executeInvokeCommand(
     readonly effort?: string | undefined;
     readonly workspace: "worktree" | "inherit";
     readonly cwd?: string | undefined;
-    readonly prompt: string;
+    readonly prompt?: string | undefined;
+    readonly promptStdin?: boolean | undefined;
     readonly detach: boolean;
     readonly requestId?: string | undefined;
     readonly localOnly?: boolean | undefined;
   },
 ): Promise<InvokeCommandResult> {
+  const resolved = await resolveDispatchPrompt(deps, input);
+  if (!resolved.ok) {
+    return resolved.failure;
+  }
   const payload = {
     harness: input.harness,
     model: input.model,
     ...(input.effort !== undefined ? { effort: input.effort } : {}),
     workspace: input.workspace,
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
-    prompt: input.prompt,
+    prompt: resolved.prompt,
     ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
     ...(input.localOnly !== undefined ? { localOnly: input.localOnly } : {}),
   };
   return await runDispatchCommand({
     deps,
+    client: resolved.client,
     detach: input.detach,
     onDetach: (client) =>
       client.invoke(
@@ -949,6 +1042,7 @@ export async function executeDaemonRestartCommand(
 }
 
 const MAX_STDIN_TOKEN_BYTES = 16 * 1024;
+const MAX_STDIN_PROMPT_BYTES = 16 * 1024 * 1024;
 
 function invokeOptionalControl(target: object, method: string): void {
   const fn: unknown = Reflect.get(target, method);
@@ -967,15 +1061,22 @@ function stopStdinStream(
   void iterator.return?.().catch(() => {});
 }
 
-export async function readTokenFromStdin(
+async function readRawStdin<TErrorCode extends string>(
   stdin: string | AsyncIterable<string | Uint8Array> | undefined,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  options: {
+    readonly maxBytes: number;
+    readonly errorCode: TErrorCode;
+    readonly subject: string;
+    readonly ttyMessage: string;
+    readonly tooLargeMessage: string;
+  },
 ): Promise<
-  | { readonly ok: true; readonly token: string }
+  | { readonly ok: true; readonly raw: string }
   | {
       readonly ok: false;
-      readonly category?: "invalid_argument" | "aborted";
-      readonly code: "INVALID_INGEST_TOKEN" | "OPERATION_ABORTED";
+      readonly category: "invalid_argument" | "aborted";
+      readonly code: TErrorCode | "OPERATION_ABORTED";
       readonly message: string;
     }
 > {
@@ -984,27 +1085,27 @@ export async function readTokenFromStdin(
       ok: false,
       category: "aborted",
       code: "OPERATION_ABORTED",
-      message: "Reading ingest token from stdin was aborted.",
+      message: `Reading ${options.subject} from stdin was aborted.`,
     };
   }
   if (stdin === undefined) {
     return {
       ok: false,
       category: "invalid_argument",
-      code: "INVALID_INGEST_TOKEN",
-      message: "No stdin stream available to read ingest token.",
+      code: options.errorCode,
+      message: `No stdin stream available to read ${options.subject}.`,
     };
   }
   if (typeof stdin === "string") {
-    if (Buffer.byteLength(stdin, "utf8") > MAX_STDIN_TOKEN_BYTES) {
+    if (Buffer.byteLength(stdin, "utf8") > options.maxBytes) {
       return {
         ok: false,
         category: "invalid_argument",
-        code: "INVALID_INGEST_TOKEN",
-        message: "Ingest token read from stdin exceeds maximum length.",
+        code: options.errorCode,
+        message: options.tooLargeMessage,
       };
     }
-    return parseIngestTokenFromStdin(stdin);
+    return { ok: true, raw: stdin };
   }
   if (
     "isTTY" in stdin &&
@@ -1013,9 +1114,8 @@ export async function readTokenFromStdin(
     return {
       ok: false,
       category: "invalid_argument",
-      code: "INVALID_INGEST_TOKEN",
-      message:
-        "Ingest token must be piped via stdin when --token-stdin is specified; interactive prompting is not supported.",
+      code: options.errorCode,
+      message: options.ttyMessage,
     };
   }
 
@@ -1068,7 +1168,7 @@ export async function readTokenFromStdin(
           ok: false,
           category: "aborted",
           code: "OPERATION_ABORTED",
-          message: "Reading ingest token from stdin was aborted.",
+          message: `Reading ${options.subject} from stdin was aborted.`,
         };
       }
       if (step.result.done) {
@@ -1077,32 +1177,33 @@ export async function readTokenFromStdin(
       const chunk = step.result.value;
       if (typeof chunk === "string") {
         totalBytes += Buffer.byteLength(chunk, "utf8");
-        if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+        if (totalBytes > options.maxBytes) {
           stopStdinStream(stdin, iterator);
           return {
             ok: false,
             category: "invalid_argument",
-            code: "INVALID_INGEST_TOKEN",
-            message: "Ingest token read from stdin exceeds maximum length.",
+            code: options.errorCode,
+            message: options.tooLargeMessage,
           };
         }
+        raw += decoder.decode();
         raw += chunk;
       } else {
         totalBytes += chunk.byteLength;
-        if (totalBytes > MAX_STDIN_TOKEN_BYTES) {
+        if (totalBytes > options.maxBytes) {
           stopStdinStream(stdin, iterator);
           return {
             ok: false,
             category: "invalid_argument",
-            code: "INVALID_INGEST_TOKEN",
-            message: "Ingest token read from stdin exceeds maximum length.",
+            code: options.errorCode,
+            message: options.tooLargeMessage,
           };
         }
         raw += decoder.decode(chunk, { stream: true });
       }
     }
     raw += decoder.decode();
-    return parseIngestTokenFromStdin(raw);
+    return { ok: true, raw };
   } catch {
     stopStdinStream(stdin, iterator);
     if (signal?.aborted) {
@@ -1110,16 +1211,81 @@ export async function readTokenFromStdin(
         ok: false,
         category: "aborted",
         code: "OPERATION_ABORTED",
-        message: "Reading ingest token from stdin was aborted.",
+        message: `Reading ${options.subject} from stdin was aborted.`,
       };
     }
     return {
       ok: false,
       category: "invalid_argument",
-      code: "INVALID_INGEST_TOKEN",
-      message: "Failed reading ingest token from stdin.",
+      code: options.errorCode,
+      message: `Failed reading ${options.subject} from stdin.`,
     };
   }
+}
+
+/**
+ * Reads a prompt verbatim from piped or redirected stdin as UTF-8.
+ * Preserves leading/trailing whitespace, internal newlines, and trailing line endings,
+ * while rejecting empty streams, interactive TTYs, oversized payloads, and aborts.
+ */
+export async function readPromptFromStdin(
+  stdin: string | AsyncIterable<string | Uint8Array> | undefined,
+  signal?: AbortSignal,
+): Promise<
+  | { readonly ok: true; readonly prompt: string }
+  | {
+      readonly ok: false;
+      readonly category: "invalid_argument" | "aborted";
+      readonly code: "INVALID_ARGUMENT" | "OPERATION_ABORTED";
+      readonly message: string;
+    }
+> {
+  const res = await readRawStdin(stdin, signal, {
+    maxBytes: MAX_STDIN_PROMPT_BYTES,
+    errorCode: "INVALID_ARGUMENT",
+    subject: "prompt",
+    ttyMessage:
+      "Prompt must be piped or redirected via stdin when --prompt-stdin is specified; interactive prompting is not supported.",
+    tooLargeMessage: `Prompt read from stdin exceeds maximum size (${String(MAX_STDIN_PROMPT_BYTES)} bytes).`,
+  });
+  if (!res.ok) {
+    return res;
+  }
+  if (res.raw.length === 0) {
+    return {
+      ok: false,
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Prompt read from stdin must not be empty.",
+    };
+  }
+  return { ok: true, prompt: res.raw };
+}
+
+export async function readTokenFromStdin(
+  stdin: string | AsyncIterable<string | Uint8Array> | undefined,
+  signal?: AbortSignal,
+): Promise<
+  | { readonly ok: true; readonly token: string }
+  | {
+      readonly ok: false;
+      readonly category?: "invalid_argument" | "aborted";
+      readonly code: "INVALID_INGEST_TOKEN" | "OPERATION_ABORTED";
+      readonly message: string;
+    }
+> {
+  const res = await readRawStdin(stdin, signal, {
+    maxBytes: MAX_STDIN_TOKEN_BYTES,
+    errorCode: "INVALID_INGEST_TOKEN",
+    subject: "ingest token",
+    ttyMessage:
+      "Ingest token must be piped via stdin when --token-stdin is specified; interactive prompting is not supported.",
+    tooLargeMessage: "Ingest token read from stdin exceeds maximum length.",
+  });
+  if (!res.ok) {
+    return res;
+  }
+  return parseIngestTokenFromStdin(res.raw);
 }
 
 export type SetupCommandResult =

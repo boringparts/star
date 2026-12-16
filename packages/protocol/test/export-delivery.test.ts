@@ -29,6 +29,7 @@ import {
   deliverSingleAttachmentToFile,
   ExportDeliveryError,
   validateAttachmentOutputPath,
+  validateExportDirectoryDestination,
 } from "@star/protocol/export-delivery";
 
 function sha256Hex(bytes: Uint8Array): string {
@@ -216,20 +217,10 @@ void describe("@star/protocol/export-delivery", () => {
       },
     });
 
-    // 1. Happy path into existing directory that also contains unrelated files.
+    // 1. Happy path into existing directory that contains only unrelated files (no transcript.jsonl / attachments).
     const existingOut = path.join(workDir, "existing-out");
-    mkdirSync(path.join(existingOut, "attachments"), { recursive: true });
+    mkdirSync(existingOut, { recursive: true });
     writeFileSync(path.join(existingOut, "keep-note.txt"), "KEEP_ME", "utf8");
-    writeFileSync(
-      path.join(existingOut, "transcript.jsonl"),
-      "OLD_LINE\n",
-      "utf8",
-    );
-    writeFileSync(
-      path.join(existingOut, "attachments", "stale.bin"),
-      "STALE",
-      "utf8",
-    );
 
     const fetchedIds: string[] = [];
     const okResult = await deliverExportBundleToDirectory({
@@ -259,10 +250,6 @@ void describe("@star/protocol/export-delivery", () => {
       "KEEP_ME",
     );
     assert.equal(
-      existsSync(path.join(existingOut, "attachments", "stale.bin")),
-      false,
-    );
-    assert.equal(
       Buffer.compare(
         readFileSync(path.join(existingOut, attRelPath)),
         attBytes,
@@ -270,7 +257,30 @@ void describe("@star/protocol/export-delivery", () => {
       0,
     );
 
-    // 2. Client MUST NOT synthesize missing relativeExportPath on inline_bytes.
+    // Re-exporting into the populated export directory is rejected with EXPORT_DESTINATION_EXISTS.
+    await assert.rejects(
+      () =>
+        deliverExportBundleToDirectory({
+          stream: createNdjsonExportStream([msgRec]),
+          outputDir: existingOut,
+          cwd: workDir,
+          fetchAttachment: async () => ({ bytes: attBytes }),
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError &&
+        err.category === "state_conflict" &&
+        err.code === "EXPORT_DESTINATION_EXISTS",
+    );
+
+    // 2. Client MUST NOT synthesize missing relativeExportPath on inline_bytes (preserving unrelated sibling files).
+    const unrelatedOnlyOut = path.join(workDir, "unrelated-only-out");
+    mkdirSync(unrelatedOnlyOut, { recursive: true });
+    writeFileSync(
+      path.join(unrelatedOnlyOut, "keep-note.txt"),
+      "KEEP_ME",
+      "utf8",
+    );
+
     const missingRelPathRec: PortableExportRecord = {
       ...attRec,
       attachment: {
@@ -287,7 +297,7 @@ void describe("@star/protocol/export-delivery", () => {
           stream: ndjsonStreamFromLines([
             `${JSON.stringify(missingRelPathRec)}\n`,
           ]),
-          outputDir: existingOut,
+          outputDir: unrelatedOnlyOut,
           cwd: workDir,
           fetchAttachment: async () => ({ bytes: attBytes }),
         }),
@@ -295,18 +305,16 @@ void describe("@star/protocol/export-delivery", () => {
         err instanceof ExportDeliveryError &&
         err.code === "MISSING_ATTACHMENT_EXPORT_PATH",
     );
-    // Existing valid export and unrelated file remain intact after failure.
+    // Unrelated file remains intact and no export artifacts were created.
     assert.equal(
-      readFileSync(path.join(existingOut, "keep-note.txt"), "utf8"),
+      readFileSync(path.join(unrelatedOnlyOut, "keep-note.txt"), "utf8"),
       "KEEP_ME",
     );
     assert.equal(
-      Buffer.compare(
-        readFileSync(path.join(existingOut, attRelPath)),
-        attBytes,
-      ),
-      0,
+      existsSync(path.join(unrelatedOnlyOut, "transcript.jsonl")),
+      false,
     );
+    assert.equal(existsSync(path.join(unrelatedOnlyOut, "attachments")), false);
 
     // 3. Rejects unsafe relativeExportPath (.. / absolute), path collisions, and conflicting metadata.
     const unsafeRelRec: PortableExportRecord = {
@@ -358,7 +366,7 @@ void describe("@star/protocol/export-delivery", () => {
         err.code === "CONFLICTING_ATTACHMENT_METADATA",
     );
 
-    // 4. Strict mode rejects gaps and preserves existing directory + cancels stream.
+    // 4. Strict mode rejects gaps and preserves unrelated sibling files + cancels stream.
     const gapRec = makeRecord({
       entryId: "ent_gap",
       sequence: 4,
@@ -378,7 +386,7 @@ void describe("@star/protocol/export-delivery", () => {
               },
             },
           ),
-          outputDir: existingOut,
+          outputDir: unrelatedOnlyOut,
           cwd: workDir,
           strict: true,
           fetchAttachment: async () => ({ bytes: attBytes }),
@@ -390,8 +398,12 @@ void describe("@star/protocol/export-delivery", () => {
     );
     assert.equal(cancelledOnStrict, true);
     assert.equal(
-      readFileSync(path.join(existingOut, "keep-note.txt"), "utf8"),
+      readFileSync(path.join(unrelatedOnlyOut, "keep-note.txt"), "utf8"),
       "KEEP_ME",
+    );
+    assert.equal(
+      existsSync(path.join(unrelatedOnlyOut, "transcript.jsonl")),
+      false,
     );
 
     // 5. Rejects truncated NDJSON, attachment checksum mismatch, and symlink outputDir.
@@ -456,18 +468,7 @@ void describe("@star/protocol/export-delivery", () => {
     const attRelPath = buildSafeAttachmentExportPath("att_in_1", "data.bin");
 
     const existingOut = path.join(workDir, "existing-out");
-    mkdirSync(path.join(existingOut, "attachments"), { recursive: true });
-    const oldTranscript = '{"preserved":true}\n';
-    const oldAtt = Buffer.from("preserved-att", "utf8");
-    writeFileSync(
-      path.join(existingOut, "transcript.jsonl"),
-      oldTranscript,
-      "utf8",
-    );
-    writeFileSync(
-      path.join(existingOut, "attachments", "existing.bin"),
-      oldAtt,
-    );
+    mkdirSync(existingOut, { recursive: true });
     writeFileSync(path.join(existingOut, "keep.txt"), "KEEP_ME", "utf8");
 
     const inlineRec = makeRecord({
@@ -577,13 +578,10 @@ void describe("@star/protocol/export-delivery", () => {
       );
       assert.equal(fetchCalled, false);
       assert.equal(
-        readFileSync(path.join(existingOut, "transcript.jsonl"), "utf8"),
-        oldTranscript,
+        existsSync(path.join(existingOut, "transcript.jsonl")),
+        false,
       );
-      assert.deepStrictEqual(
-        readFileSync(path.join(existingOut, "attachments", "existing.bin")),
-        oldAtt,
-      );
+      assert.equal(existsSync(path.join(existingOut, "attachments")), false);
       assert.equal(
         readFileSync(path.join(existingOut, "keep.txt"), "utf8"),
         "KEEP_ME",
@@ -595,154 +593,346 @@ void describe("@star/protocol/export-delivery", () => {
     }
   });
 
-  void it("rejects non-regular transcript.jsonl files such as FIFOs during destination validation", async (t) => {
-    const workDir = mkdtempSync(path.join(tmpdir(), "star-proto-fifo-"));
+  void it("refuses existing transcript.jsonl or attachments entries (including empty items, unrelated types, symlinks, and FIFOs) on both pre-flight and pre-commit checks, and allows non-conflicting destinations", async (t) => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "star-proto-protect-"));
     t.after(() => {
       rmSync(workDir, { recursive: true, force: true });
     });
 
-    const fifoOut = path.join(workDir, "fifo-out");
-    mkdirSync(fifoOut, { recursive: true });
-    const fifoTranscript = path.join(fifoOut, "transcript.jsonl");
-    execFileSync("mkfifo", [fifoTranscript]);
+    const attBytes = Buffer.from("protected-att-bytes", "utf8");
+    const attSha = sha256Hex(attBytes);
+    const attRelPath = buildSafeAttachmentExportPath("att_p_1", "data.bin");
+    const msgRec = makeRecord({ entryId: "ent_p_1", sequence: 1 });
+    const attRec = makeRecord({
+      entryId: "ent_p_2",
+      sequence: 2,
+      kind: "attachment",
+      role: "standalone",
+      attachment: {
+        attachmentId: "att_p_1",
+        delivery: "inline_bytes",
+        originalName: "data.bin",
+        byteLength: attBytes.byteLength,
+        sha256: attSha,
+        relativeExportPath: attRelPath,
+      },
+    });
 
-    const msgRec = makeRecord({ entryId: "ent_fifo_1", sequence: 1 });
+    const symlinkTargetDir = path.join(workDir, "sym-target-dir");
+    mkdirSync(symlinkTargetDir, { recursive: true });
+    writeFileSync(path.join(symlinkTargetDir, "keep.txt"), "TARGET_OK", "utf8");
+    const symlinkTargetFile = path.join(workDir, "sym-target-file.txt");
+    writeFileSync(symlinkTargetFile, "TARGET_FILE_OK", "utf8");
+
+    type ConflictSetup = {
+      readonly name: string;
+      readonly prepare: (dir: string) => void;
+      readonly verify: (dir: string) => void;
+    };
+
+    const conflictSetups: readonly ConflictSetup[] = [
+      {
+        name: "non-empty-transcript-and-attachments",
+        prepare: (dir) => {
+          mkdirSync(path.join(dir, "attachments"), { recursive: true });
+          writeFileSync(
+            path.join(dir, "transcript.jsonl"),
+            '{"old":1}\n',
+            "utf8",
+          );
+          writeFileSync(
+            path.join(dir, "attachments", "old.bin"),
+            "OLD",
+            "utf8",
+          );
+          writeFileSync(path.join(dir, "keep.txt"), "KEEP", "utf8");
+        },
+        verify: (dir) => {
+          assert.equal(
+            readFileSync(path.join(dir, "transcript.jsonl"), "utf8"),
+            '{"old":1}\n',
+          );
+          assert.equal(
+            readFileSync(path.join(dir, "attachments", "old.bin"), "utf8"),
+            "OLD",
+          );
+          assert.equal(
+            readFileSync(path.join(dir, "keep.txt"), "utf8"),
+            "KEEP",
+          );
+        },
+      },
+      {
+        name: "empty-transcript-file",
+        prepare: (dir) => {
+          writeFileSync(path.join(dir, "transcript.jsonl"), "", "utf8");
+          writeFileSync(path.join(dir, "keep.txt"), "KEEP_EMPTY", "utf8");
+        },
+        verify: (dir) => {
+          assert.equal(
+            readFileSync(path.join(dir, "transcript.jsonl"), "utf8"),
+            "",
+          );
+          assert.equal(existsSync(path.join(dir, "attachments")), false);
+          assert.equal(
+            readFileSync(path.join(dir, "keep.txt"), "utf8"),
+            "KEEP_EMPTY",
+          );
+        },
+      },
+      {
+        name: "empty-attachments-dir",
+        prepare: (dir) => {
+          mkdirSync(path.join(dir, "attachments"), { recursive: true });
+        },
+        verify: (dir) => {
+          assert.equal(existsSync(path.join(dir, "transcript.jsonl")), false);
+          assert.deepStrictEqual(
+            readdirSync(path.join(dir, "attachments")),
+            [],
+          );
+        },
+      },
+      {
+        name: "unrelated-dir-named-transcript",
+        prepare: (dir) => {
+          mkdirSync(path.join(dir, "transcript.jsonl"), { recursive: true });
+          writeFileSync(
+            path.join(dir, "transcript.jsonl", "note.txt"),
+            "UNRELATED",
+            "utf8",
+          );
+        },
+        verify: (dir) => {
+          assert.equal(
+            readFileSync(
+              path.join(dir, "transcript.jsonl", "note.txt"),
+              "utf8",
+            ),
+            "UNRELATED",
+          );
+          assert.equal(existsSync(path.join(dir, "attachments")), false);
+        },
+      },
+      {
+        name: "unrelated-file-named-attachments",
+        prepare: (dir) => {
+          writeFileSync(path.join(dir, "attachments"), "PLAIN_FILE", "utf8");
+        },
+        verify: (dir) => {
+          assert.equal(
+            readFileSync(path.join(dir, "attachments"), "utf8"),
+            "PLAIN_FILE",
+          );
+          assert.equal(existsSync(path.join(dir, "transcript.jsonl")), false);
+        },
+      },
+      {
+        name: "symlink-transcript",
+        prepare: (dir) => {
+          symlinkSync(symlinkTargetFile, path.join(dir, "transcript.jsonl"));
+        },
+        verify: () => {
+          assert.equal(
+            readFileSync(symlinkTargetFile, "utf8"),
+            "TARGET_FILE_OK",
+          );
+        },
+      },
+      {
+        name: "symlink-attachments",
+        prepare: (dir) => {
+          symlinkSync(symlinkTargetDir, path.join(dir, "attachments"));
+        },
+        verify: () => {
+          assert.equal(
+            readFileSync(path.join(symlinkTargetDir, "keep.txt"), "utf8"),
+            "TARGET_OK",
+          );
+        },
+      },
+      {
+        name: "fifo-transcript",
+        prepare: (dir) => {
+          execFileSync("mkfifo", [path.join(dir, "transcript.jsonl")]);
+        },
+        verify: (dir) => {
+          assert.equal(existsSync(path.join(dir, "attachments")), false);
+        },
+      },
+    ];
+
+    for (const setup of conflictSetups) {
+      const dir = path.join(workDir, `conflict-${setup.name}`);
+      mkdirSync(dir, { recursive: true });
+      setup.prepare(dir);
+
+      assert.throws(
+        () => validateExportDirectoryDestination(dir, workDir),
+        (err: unknown) =>
+          err instanceof ExportDeliveryError &&
+          err.category === "state_conflict" &&
+          err.code === "EXPORT_DESTINATION_EXISTS",
+        setup.name,
+      );
+
+      for (const emptyMode of [false, true] as const) {
+        let streamCancelled = false;
+        let fetchCalled = false;
+        await assert.rejects(
+          () =>
+            deliverExportBundleToDirectory({
+              stream: ndjsonStreamFromLines(
+                emptyMode
+                  ? []
+                  : [
+                      `${JSON.stringify(msgRec)}\n`,
+                      `${JSON.stringify(attRec)}\n`,
+                    ],
+                {
+                  onCancel: () => {
+                    streamCancelled = true;
+                  },
+                },
+              ),
+              outputDir: dir,
+              cwd: workDir,
+              strict: emptyMode,
+              fetchAttachment: async () => {
+                fetchCalled = true;
+                return { bytes: attBytes };
+              },
+            }),
+          (err: unknown) =>
+            err instanceof ExportDeliveryError &&
+            err.category === "state_conflict" &&
+            err.code === "EXPORT_DESTINATION_EXISTS",
+          `${setup.name} emptyMode=${String(emptyMode)}`,
+        );
+        if (!emptyMode) {
+          assert.equal(streamCancelled, true, setup.name);
+        }
+        assert.equal(fetchCalled, false, setup.name);
+        setup.verify(dir);
+        assert.deepStrictEqual(
+          readdirSync(workDir).filter((name) => name.includes(".star-export")),
+          [],
+        );
+      }
+    }
+
+    // Pre-commit TOCTOU re-verification rejects when conflict appears before commit.
+    const toctouDir = path.join(workDir, "toctou-dir");
+    mkdirSync(toctouDir, { recursive: true });
+    writeFileSync(path.join(toctouDir, "keep.txt"), "TOCTOU_KEEP", "utf8");
     await assert.rejects(
       () =>
         deliverExportBundleToDirectory({
-          stream: createNdjsonExportStream([msgRec]),
-          outputDir: fifoOut,
+          stream: createNdjsonExportStream([attRec]),
+          outputDir: toctouDir,
           cwd: workDir,
-          fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
+          fetchAttachment: async () => {
+            writeFileSync(
+              path.join(toctouDir, "transcript.jsonl"),
+              "CONCURRENT_WRITE\n",
+              "utf8",
+            );
+            return {
+              bytes: attBytes,
+              byteLength: attBytes.byteLength,
+              sha256: attSha,
+            };
+          },
         }),
       (err: unknown) =>
         err instanceof ExportDeliveryError &&
-        err.category === "invalid_argument" &&
-        err.code === "INVALID_OUTPUT_PATH",
-    );
-  });
-
-  void it("preserves backupDir when both commit and rollback fail, and deletes backupDir when rollback succeeds", async (t) => {
-    const workDir = mkdtempSync(path.join(tmpdir(), "star-proto-backup-"));
-    t.after(() => {
-      rmSync(workDir, { recursive: true, force: true });
-    });
-
-    const msgRec = makeRecord({ entryId: "ent_bak_1", sequence: 1 });
-
-    // 1. Export-only directory swap: commit fails, rollback succeeds -> backupDir removed & original preserved.
-    const swapRollbackOkDir = path.join(workDir, "swap-rollback-ok");
-    mkdirSync(swapRollbackOkDir, { recursive: true });
-    writeFileSync(
-      path.join(swapRollbackOkDir, "transcript.jsonl"),
-      '{"old":"ok"}\n',
-      "utf8",
-    );
-    await assert.rejects(
-      () =>
-        deliverExportBundleToDirectory({
-          stream: createNdjsonExportStream([msgRec]),
-          outputDir: swapRollbackOkDir,
-          cwd: workDir,
-          fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
-          renameSync: (oldPath, newPath) => {
-            if (
-              path.basename(oldPath).startsWith(".star-export-") &&
-              !path.basename(oldPath).startsWith(".star-export-backup-") &&
-              newPath === swapRollbackOkDir
-            ) {
-              throw new Error("simulated commit rename failure");
-            }
-            renameSync(oldPath, newPath);
-          },
-        }),
-      (err: unknown) =>
-        err instanceof ExportDeliveryError && err.code === "WRITE_FAILED",
+        err.category === "state_conflict" &&
+        err.code === "EXPORT_DESTINATION_EXISTS",
     );
     assert.equal(
-      readFileSync(path.join(swapRollbackOkDir, "transcript.jsonl"), "utf8"),
-      '{"old":"ok"}\n',
+      readFileSync(path.join(toctouDir, "transcript.jsonl"), "utf8"),
+      "CONCURRENT_WRITE\n",
+    );
+    assert.equal(existsSync(path.join(toctouDir, "attachments")), false);
+    assert.equal(
+      readFileSync(path.join(toctouDir, "keep.txt"), "utf8"),
+      "TOCTOU_KEEP",
     );
     assert.deepStrictEqual(
-      readdirSync(workDir).filter((name) =>
-        name.startsWith(".star-export-backup-"),
-      ),
+      readdirSync(workDir).filter((name) => name.includes(".star-export")),
       [],
     );
 
-    // 2. Export-only directory swap: commit fails AND rollback fails -> backupDir MUST be preserved.
-    const swapDualFailDir = path.join(workDir, "swap-dual-fail");
-    mkdirSync(swapDualFailDir, { recursive: true });
-    writeFileSync(
-      path.join(swapDualFailDir, "transcript.jsonl"),
-      '{"old":"dual-swap"}\n',
-      "utf8",
-    );
+    // Commit failure after moving attachments into existing unrelated dir rolls back attachments cleanly.
+    const rollbackDir = path.join(workDir, "commit-rollback-dir");
+    mkdirSync(rollbackDir, { recursive: true });
+    writeFileSync(path.join(rollbackDir, "keep.txt"), "KEEP_ON_ERR", "utf8");
     await assert.rejects(
       () =>
         deliverExportBundleToDirectory({
-          stream: createNdjsonExportStream([msgRec]),
-          outputDir: swapDualFailDir,
+          stream: createNdjsonExportStream([msgRec, attRec]),
+          outputDir: rollbackDir,
           cwd: workDir,
-          fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
-          renameSync: (oldPath, newPath) => {
-            if (
-              path.basename(oldPath).startsWith(".star-export-") &&
-              newPath === swapDualFailDir
-            ) {
-              throw new Error("simulated commit failure");
-            }
-            renameSync(oldPath, newPath);
-          },
-        }),
-      (err: unknown) =>
-        err instanceof ExportDeliveryError && err.code === "WRITE_FAILED",
-    );
-    const preservedSwapBackups = readdirSync(workDir).filter((name) =>
-      name.startsWith(".star-export-backup-"),
-    );
-    assert.equal(preservedSwapBackups.length, 1);
-    assert.equal(
-      readFileSync(
-        path.join(workDir, preservedSwapBackups[0]!, "transcript.jsonl"),
-        "utf8",
-      ),
-      '{"old":"dual-swap"}\n',
-    );
-    rmSync(path.join(workDir, preservedSwapBackups[0]!), {
-      recursive: true,
-      force: true,
-    });
-
-    // 3. Existing directory with unrelated files: replaceExportItemsInsideExistingDir fails both commit & rollback -> backupDir preserved.
-    const mixedDualFailDir = path.join(workDir, "mixed-dual-fail");
-    mkdirSync(mixedDualFailDir, { recursive: true });
-    writeFileSync(
-      path.join(mixedDualFailDir, "transcript.jsonl"),
-      '{"old":"mixed"}\n',
-      "utf8",
-    );
-    writeFileSync(path.join(mixedDualFailDir, "keep.txt"), "KEEP", "utf8");
-    await assert.rejects(
-      () =>
-        deliverExportBundleToDirectory({
-          stream: createNdjsonExportStream([msgRec]),
-          outputDir: mixedDualFailDir,
-          cwd: workDir,
-          fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
+          fetchAttachment: async () => ({
+            bytes: attBytes,
+            byteLength: attBytes.byteLength,
+            sha256: attSha,
+          }),
           renameSync: (oldPath, newPath) => {
             if (
               path.basename(oldPath) === "transcript.jsonl" &&
-              path.basename(newPath) === "transcript.jsonl" &&
-              (path
-                .basename(path.dirname(oldPath))
-                .startsWith(".star-export-") ||
-                path
-                  .basename(path.dirname(oldPath))
-                  .startsWith(".star-export-backup-")) &&
-              path.dirname(newPath) === mixedDualFailDir
+              newPath === path.join(rollbackDir, "transcript.jsonl")
             ) {
-              throw new Error("simulated item commit/rollback failure");
+              throw new Error("simulated transcript rename failure");
+            }
+            renameSync(oldPath, newPath);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError && err.code === "WRITE_FAILED",
+    );
+    assert.equal(existsSync(path.join(rollbackDir, "attachments")), false);
+    assert.equal(existsSync(path.join(rollbackDir, "transcript.jsonl")), false);
+    assert.equal(
+      readFileSync(path.join(rollbackDir, "keep.txt"), "utf8"),
+      "KEEP_ON_ERR",
+    );
+    assert.deepStrictEqual(
+      readdirSync(workDir).filter((name) => name.includes(".star-export")),
+      [],
+    );
+
+    // Even if rollback rename back to staging fails, rmSync fallback removes partial target attachments.
+    const rollbackFallbackDir = path.join(workDir, "commit-rollback-fallback");
+    mkdirSync(rollbackFallbackDir, { recursive: true });
+    writeFileSync(
+      path.join(rollbackFallbackDir, "keep.txt"),
+      "KEEP_FALLBACK",
+      "utf8",
+    );
+    await assert.rejects(
+      () =>
+        deliverExportBundleToDirectory({
+          stream: createNdjsonExportStream([msgRec, attRec]),
+          outputDir: rollbackFallbackDir,
+          cwd: workDir,
+          fetchAttachment: async () => ({
+            bytes: attBytes,
+            byteLength: attBytes.byteLength,
+            sha256: attSha,
+          }),
+          renameSync: (oldPath, newPath) => {
+            if (
+              path.basename(oldPath) === "transcript.jsonl" &&
+              newPath === path.join(rollbackFallbackDir, "transcript.jsonl")
+            ) {
+              throw new Error("simulated transcript rename failure");
+            }
+            if (
+              oldPath === path.join(rollbackFallbackDir, "attachments") &&
+              path.basename(newPath) === "attachments"
+            ) {
+              throw new Error("simulated rollback rename failure");
             }
             renameSync(oldPath, newPath);
           },
@@ -751,20 +941,60 @@ void describe("@star/protocol/export-delivery", () => {
         err instanceof ExportDeliveryError && err.code === "WRITE_FAILED",
     );
     assert.equal(
-      readFileSync(path.join(mixedDualFailDir, "keep.txt"), "utf8"),
-      "KEEP",
+      existsSync(path.join(rollbackFallbackDir, "attachments")),
+      false,
     );
-    const preservedMixedBackups = readdirSync(workDir).filter((name) =>
-      name.startsWith(".star-export-backup-"),
-    );
-    assert.equal(preservedMixedBackups.length, 1);
     assert.equal(
-      readFileSync(
-        path.join(workDir, preservedMixedBackups[0]!, "transcript.jsonl"),
-        "utf8",
-      ),
-      '{"old":"mixed"}\n',
+      existsSync(path.join(rollbackFallbackDir, "transcript.jsonl")),
+      false,
     );
+    assert.equal(
+      readFileSync(path.join(rollbackFallbackDir, "keep.txt"), "utf8"),
+      "KEEP_FALLBACK",
+    );
+    assert.deepStrictEqual(
+      readdirSync(workDir).filter((name) => name.includes(".star-export")),
+      [],
+    );
+
+    // Zero-record export into empty dir (including cwd) and unrelated-only dir succeeds without creating attachments/.
+    const emptyTargetDir = path.join(workDir, "empty-target");
+    mkdirSync(emptyTargetDir, { recursive: true });
+    const emptyAtCwd = await deliverExportBundleToDirectory({
+      stream: createNdjsonExportStream([]),
+      outputDir: ".",
+      cwd: emptyTargetDir,
+      strict: true,
+      fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
+    });
+    assert.equal(emptyAtCwd.recordsCount, 0);
+    assert.equal(emptyAtCwd.complete, true);
+    assert.equal(
+      readFileSync(path.join(emptyTargetDir, "transcript.jsonl"), "utf8"),
+      "",
+    );
+    assert.equal(existsSync(path.join(emptyTargetDir, "attachments")), false);
+
+    const siblingEmptyDir = path.join(workDir, "sibling-empty-target");
+    mkdirSync(siblingEmptyDir, { recursive: true });
+    writeFileSync(path.join(siblingEmptyDir, "notes.txt"), "SIBLING", "utf8");
+    const emptySiblingRes = await deliverExportBundleToDirectory({
+      stream: createNdjsonExportStream([]),
+      outputDir: siblingEmptyDir,
+      cwd: workDir,
+      strict: true,
+      fetchAttachment: async () => ({ bytes: new Uint8Array(0) }),
+    });
+    assert.equal(emptySiblingRes.recordsCount, 0);
+    assert.equal(
+      readFileSync(path.join(siblingEmptyDir, "transcript.jsonl"), "utf8"),
+      "",
+    );
+    assert.equal(
+      readFileSync(path.join(siblingEmptyDir, "notes.txt"), "utf8"),
+      "SIBLING",
+    );
+    assert.equal(existsSync(path.join(siblingEmptyDir, "attachments")), false);
   });
 
   void it("treats normal unknown-completeness streaming deltas and tool_call start entries as complete under strict export while distinguishing partial_interrupted and real gaps", async (t) => {
