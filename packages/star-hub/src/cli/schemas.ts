@@ -20,6 +20,7 @@ import {
   toolsPageResponseSchema,
   transcriptRecordSchema,
   turnIdSchema,
+  turnsPageResponseSchema,
   urlSafeIdSchema,
   attachmentIdSchema,
 } from "@star/protocol";
@@ -66,6 +67,13 @@ export const sessionsInputSchema = z.object({
   harness: harnessSchema.optional(),
   provider: providerSchema.optional(),
   model: modelSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const turnsInputSchema = z.object({
+  sessionId: sessionIdSchema,
   cursor: z.string().min(1).optional(),
   limit: positiveIntStringSchema.optional(),
   ...connectionInputShape,
@@ -127,6 +135,7 @@ export const nodesOutputSchema = hubNodesResponseSchema;
 export const nodeDetailOutputSchema = hubNodeDetailResponseSchema;
 export const modelsOutputSchema = hubModelsResponseSchema;
 export const sessionsOutputSchema = hubSessionsResponseSchema;
+export const turnsOutputSchema = turnsPageResponseSchema;
 export const sessionDetailOutputSchema = hubSessionDetailResponseSchema;
 export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
 export const toolsOutputSchema = toolsPageResponseSchema;

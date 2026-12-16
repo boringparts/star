@@ -35,6 +35,7 @@ import {
   toolsPageResponseSchema,
   transcriptRecordSchema,
   turnStatusResponseSchema,
+  turnsPageResponseSchema,
   urlSafeIdSchema,
   validationErrorBodySchema,
   waitResponseSchema,
@@ -119,6 +120,7 @@ import type {
   ListSessionsInput,
   ListSessionsResponse,
   ListToolCallsInput,
+  ListTurnsInput,
   MilestoneStreamFrame,
   NodeSetupInput,
   NodeSetupResult,
@@ -138,6 +140,7 @@ import type {
   ToolsPageResponse,
   TranscriptEntryDetailResponse,
   Turn,
+  TurnsPageResponse,
   TurnStatusResponse,
   WaitForTurnsInput,
   WaitResponse,
@@ -748,6 +751,37 @@ function validateOptionalPositiveSafeInteger(
       category: "invalid_argument",
       code: "INVALID_ARGUMENT",
       message: `Option '${label}' must be a positive safe integer.`,
+      retryable: false,
+    });
+  }
+}
+
+function validatePaginationArguments(input?: {
+  readonly limit?: number | undefined;
+  readonly cursor?: string | undefined;
+}): void {
+  if (
+    input?.limit !== undefined &&
+    (typeof input.limit !== "number" ||
+      !Number.isSafeInteger(input.limit) ||
+      input.limit < 1 ||
+      input.limit > MAX_PAGE_LIMIT)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
+      retryable: false,
+    });
+  }
+  if (
+    input?.cursor !== undefined &&
+    (typeof input.cursor !== "string" || input.cursor.trim().length === 0)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Option 'cursor' must not be empty.",
       retryable: false,
     });
   }
@@ -2382,31 +2416,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           retryable: false,
         });
       }
-      if (
-        input?.limit !== undefined &&
-        (typeof input.limit !== "number" ||
-          !Number.isSafeInteger(input.limit) ||
-          input.limit < 1 ||
-          input.limit > MAX_PAGE_LIMIT)
-      ) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "INVALID_ARGUMENT",
-          message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
-          retryable: false,
-        });
-      }
-      if (
-        input?.cursor !== undefined &&
-        (typeof input.cursor !== "string" || input.cursor.trim().length === 0)
-      ) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "INVALID_ARGUMENT",
-          message: "Option 'cursor' must not be empty.",
-          retryable: false,
-        });
-      }
+      validatePaginationArguments(input);
       if (
         input?.status !== undefined &&
         (typeof input.status !== "string" ||
@@ -2474,6 +2484,36 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               : undefined,
           ),
         sessionListResponseSchema,
+      );
+    },
+
+    async listTurns(
+      input: ListTurnsInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<TurnsPageResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+      validateUrlSafeIdentifier(input.sessionId, "Session ID");
+      validatePaginationArguments(input);
+
+      return await withRpcTransport(
+        callOptions?.signal,
+        (daemon) =>
+          daemon.v1.sessions[":sessionId"].turns.$get(
+            {
+              param: { sessionId: input.sessionId },
+              query: {
+                ...(input.limit !== undefined
+                  ? { limit: String(input.limit) }
+                  : {}),
+                ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+              },
+            },
+            callOptions?.signal !== undefined
+              ? { init: { signal: callOptions.signal } }
+              : undefined,
+          ),
+        turnsPageResponseSchema,
       );
     },
 

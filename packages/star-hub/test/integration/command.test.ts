@@ -31,6 +31,7 @@ import {
   type HubSessionsResponse,
   type HubTurnDetailResponse,
   type TranscriptRecord,
+  turnsPageResponseSchema,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
@@ -3735,6 +3736,426 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.match(
         turnTextRun.stdout(),
         /ReclamationHistory \(historical worktree reclamation evidence, not live Git state\):/u,
+      );
+    },
+  );
+
+  void it(
+    "paginates archived turns via star-hub turns (>50 turns) with offline source node, supports turn detail drill-down, and handles empty/unknown/invalid-cursor/interrupted/failed cases",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        await hub.stop();
+      });
+
+      const api = hc<HubApi>(hub.baseUrl);
+      const env = {
+        STAR_HUB_READ_URL: hub.baseUrl,
+        STAR_HUB_READ_TOKEN: hub.readToken,
+      };
+      const secretBody = "HUB_SECRET_TURN_BODY_08_".repeat(8);
+      const target = { harness: "codex", model: "gpt-5-codex" };
+      const ws = {
+        mode: "inherit" as const,
+        requestedCwd: "/repo",
+        effectiveCwd: "/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+
+      const emptySession = {
+        sessionId: "ses_hub_turns_empty",
+        nodeId: "node-offline-turns",
+        lifecycle: "open" as const,
+        summaryStatus: "created" as const,
+        executionTarget: target,
+        effortSelection: "harness_default" as const,
+        workspace: ws,
+        archiveMode: "hub" as const,
+        archiveHubUrl: hub.baseUrl,
+        nativeContextRecoverable: true,
+        turnCount: 0,
+        createdAt: "2026-12-16T00:00:00.000Z",
+        updatedAt: "2026-12-16T00:00:00.000Z",
+      };
+
+      const longSession = {
+        sessionId: "ses_hub_turns_long",
+        nodeId: "node-offline-turns",
+        lifecycle: "closed" as const,
+        summaryStatus: "closed" as const,
+        executionTarget: target,
+        effortSelection: "harness_default" as const,
+        workspace: ws,
+        archiveMode: "hub" as const,
+        archiveHubUrl: hub.baseUrl,
+        nativeContextRecoverable: true,
+        turnCount: 55,
+        latestTurnId: "trn_hub_long_55",
+        latestTurnStatus: "completed" as const,
+        createdAt: "2026-12-16T00:01:00.000Z",
+        updatedAt: "2026-12-16T01:00:00.000Z",
+        closedAt: "2026-12-16T01:00:00.000Z",
+      };
+
+      const otherSession = {
+        sessionId: "ses_hub_turns_other",
+        nodeId: "node-offline-turns",
+        lifecycle: "open" as const,
+        summaryStatus: "idle" as const,
+        executionTarget: target,
+        effortSelection: "harness_default" as const,
+        workspace: ws,
+        archiveMode: "hub" as const,
+        archiveHubUrl: hub.baseUrl,
+        nativeContextRecoverable: true,
+        turnCount: 2,
+        latestTurnId: "trn_hub_other_2",
+        latestTurnStatus: "completed" as const,
+        createdAt: "2026-12-16T00:02:00.000Z",
+        updatedAt: "2026-12-16T00:05:00.000Z",
+      };
+
+      const hash = (val: unknown) =>
+        createHash("sha256").update(JSON.stringify(val)).digest("hex");
+
+      const longTurns = Array.from({ length: 55 }, (_, i) => {
+        const seq = i + 1;
+        const isInterrupted = seq === 12;
+        const isFailed = seq === 13;
+        const status = isInterrupted
+          ? ("interrupted" as const)
+          : isFailed
+            ? ("failed" as const)
+            : ("completed" as const);
+        const turn = {
+          turnId: `trn_hub_long_${String(seq)}`,
+          sessionId: longSession.sessionId,
+          turnSeq: seq,
+          status,
+          requestedTarget: target,
+          effortSelection: "harness_default" as const,
+          ...(seq === 30
+            ? {
+                observedTarget: {
+                  provider: "openai",
+                  model: "gpt-5-codex-mini",
+                  effort: "low",
+                },
+                targetDivergence: {
+                  requested: target,
+                  observed: {
+                    provider: "openai",
+                    model: "gpt-5-codex-mini",
+                    effort: "low",
+                  },
+                  reason: "fallback_model",
+                },
+              }
+            : {}),
+          promptText: `Hub prompt ${String(seq)} ${secretBody}`,
+          ...(isInterrupted
+            ? {}
+            : isFailed
+              ? { resultText: `Hub partial ${String(seq)} ${secretBody}` }
+              : { resultText: `Hub reply ${String(seq)} ${secretBody}` }),
+          ...(isInterrupted
+            ? { error: { code: "interrupted" as const, message: "Cancelled" } }
+            : isFailed
+              ? {
+                  error: {
+                    code: "harness_error" as const,
+                    message: "Adapter failed mid-stream",
+                  },
+                }
+              : {}),
+          hasTranscriptGap: isInterrupted || isFailed,
+          startedAt: new Date(Date.UTC(2026, 11, 16, 0, 1, seq)).toISOString(),
+          endedAt: new Date(
+            Date.UTC(2026, 11, 16, 0, 1, seq, 500),
+          ).toISOString(),
+        };
+        return { factHash: hash(turn), turn };
+      });
+
+      const otherTurns = [1, 2].map((seq) => {
+        const turn = {
+          turnId: `trn_hub_other_${String(seq)}`,
+          sessionId: otherSession.sessionId,
+          turnSeq: seq,
+          status: "completed" as const,
+          requestedTarget: target,
+          effortSelection: "harness_default" as const,
+          promptText: `Other ${String(seq)}`,
+          resultText: `Other reply ${String(seq)}`,
+          hasTranscriptGap: false,
+          startedAt: new Date(Date.UTC(2026, 11, 16, 0, 2, seq)).toISOString(),
+          endedAt: new Date(
+            Date.UTC(2026, 11, 16, 0, 2, seq, 500),
+          ).toISOString(),
+        };
+        return { factHash: hash(turn), turn };
+      });
+
+      const ingest = await api.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-offline-turns",
+            sentAt: "2026-12-16T01:00:00.000Z",
+            blobs: [],
+            attachments: [],
+            sessions: [emptySession, longSession, otherSession].map((s) => ({
+              factHash: hash(s),
+              session: s,
+            })),
+            turns: [...longTurns, ...otherTurns],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(ingest.status, 200);
+
+      // Help & v7 schema checks.
+      const helpRun = testRuntime({ args: ["turns", "--help"] });
+      assert.equal(await runCli(helpRun.runtime), 0);
+      assert.match(helpRun.stdout(), /--limit <n>/u);
+      assert.match(helpRun.stdout(), /--cursor <nextCursor>/u);
+
+      const schemaRun = testRuntime({ args: ["turns", "--schema"] });
+      assert.equal(await runCli(schemaRun.runtime), 0);
+      const schemaDoc = JSON.parse(schemaRun.stdout()) as {
+        readonly schemaVersion: string;
+        readonly outputs: {
+          readonly default: string;
+          readonly modes: Record<string, unknown>;
+        };
+      };
+      assert.equal(schemaDoc.schemaVersion, "7");
+      assert.equal(schemaDoc.outputs.default, "structured");
+      assert.deepStrictEqual(Object.keys(schemaDoc.outputs.modes).toSorted(), [
+        "structured",
+        "text",
+      ]);
+
+      // Usage failures (exit 2), even under --output text.
+      for (const badArgs of [
+        ["turns", "ses_hub_turns_long", "--limit", "0"],
+        ["turns", "ses_hub_turns_long", "--limit", "-1"],
+        ["turns", "ses_hub_turns_long", "--limit", "abc"],
+        ["turns", "ses_hub_turns_long", "--limit", "0", "--output", "text"],
+        ["turns", "ses_hub_turns_long", "--cursor", ""],
+      ]) {
+        const badRun = testRuntime({ args: badArgs, env });
+        assert.equal(
+          await runCli(badRun.runtime),
+          2,
+          `Expected exit 2 for ${JSON.stringify(badArgs)}`,
+        );
+        assert.equal(badRun.stdout(), "");
+      }
+
+      // Unknown session -> notFound (exit 1) even with invalid cursor.
+      const missingRun = testRuntime({
+        args: ["turns", "ses_does_not_exist", "--cursor", "bad-cursor"],
+        env,
+      });
+      assert.equal(await runCli(missingRun.runtime), 1);
+      assert.equal(missingRun.stdout(), "");
+      const missingErr = parseStructuredFailure(missingRun.stderr());
+      assert.equal(missingErr.variant, "notFound");
+      assert.equal(missingErr.data.code, "NOT_FOUND");
+
+      // Known empty session -> empty list without nextCursor.
+      const emptyRun = testRuntime({
+        args: ["turns", emptySession.sessionId],
+        env,
+      });
+      assert.equal(await runCli(emptyRun.runtime), 0);
+      assert.deepStrictEqual(
+        turnsPageResponseSchema.parse(parseStructuredData(emptyRun.stdout())),
+        { sessionId: emptySession.sessionId, items: [] },
+      );
+
+      const emptyTextRun = testRuntime({
+        args: ["turns", emptySession.sessionId, "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(emptyTextRun.runtime), 0);
+      assert.equal(emptyTextRun.stdout().includes("NextCursor:"), false);
+
+      // Default page (50) on 55-turn closed session: no secret body leaks, finds turn 30.
+      const p1Run = testRuntime({
+        args: ["turns", longSession.sessionId],
+        env,
+      });
+      assert.equal(await runCli(p1Run.runtime), 0);
+      assert.equal(p1Run.stdout().includes(secretBody), false);
+      const p1 = turnsPageResponseSchema.parse(
+        parseStructuredData(p1Run.stdout()),
+      );
+      assert.equal(p1.sessionId, longSession.sessionId);
+      assert.equal(p1.items.length, 50);
+      assert.ok(p1.nextCursor !== undefined);
+      assert.deepStrictEqual(
+        p1.items.map((item) => item.turnSeq),
+        Array.from({ length: 50 }, (_, idx) => idx + 1),
+      );
+      assert.equal(
+        p1.items.some((item) => item.sessionId !== longSession.sessionId),
+        false,
+      );
+
+      const t12 = p1.items.find((item) => item.turnSeq === 12)!;
+      assert.equal(t12.status, "interrupted");
+      assert.equal(t12.hasPromptText, true);
+      assert.equal(t12.hasResultText, false);
+      assert.equal(t12.error?.code, "interrupted");
+
+      const t13 = p1.items.find((item) => item.turnSeq === 13)!;
+      assert.equal(t13.status, "failed");
+      assert.equal(t13.hasPromptText, true);
+      assert.equal(t13.hasResultText, true);
+      assert.equal(t13.error?.code, "harness_error");
+
+      // Pick turn 30 ID and inspect via `star-hub turn <turnId>` even with turns 31..55 present & offline source node.
+      const t30 = p1.items.find((item) => item.turnSeq === 30)!;
+      assert.equal(t30.turnId, "trn_hub_long_30");
+      assert.equal(t30.targetDivergence?.reason, "fallback_model");
+
+      const turn30DetailRun = testRuntime({
+        args: ["turn", t30.turnId],
+        env,
+      });
+      assert.equal(await runCli(turn30DetailRun.runtime), 0);
+      const turn30Detail = parseStructuredData<HubTurnDetailResponse>(
+        turn30DetailRun.stdout(),
+      );
+      assert.equal(turn30Detail.turn.turnId, "trn_hub_long_30");
+      assert.equal(turn30Detail.turn.turnSeq, 30);
+      assert.equal(turn30Detail.turn.promptText, `Hub prompt 30 ${secretBody}`);
+      assert.equal(turn30Detail.turn.resultText, `Hub reply 30 ${secretBody}`);
+
+      const turn30TextRun = testRuntime({
+        args: ["turn", t30.turnId, "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(turn30TextRun.runtime), 0);
+      assert.ok(
+        turn30TextRun.stdout().includes(`Prompt: Hub prompt 30 ${secretBody}`),
+      );
+      assert.ok(
+        turn30TextRun.stdout().includes(`Result: Hub reply 30 ${secretBody}`),
+      );
+
+      // Interrupted turn detail preserves error without fabricating resultText.
+      const turn12DetailRun = testRuntime({
+        args: ["turn", t12.turnId],
+        env,
+      });
+      assert.equal(await runCli(turn12DetailRun.runtime), 0);
+      const turn12Detail = parseStructuredData<HubTurnDetailResponse>(
+        turn12DetailRun.stdout(),
+      );
+      assert.equal(turn12Detail.turn.status, "interrupted");
+      assert.equal(turn12Detail.turn.resultText, undefined);
+      assert.equal(turn12Detail.turn.error?.code, "interrupted");
+
+      // Page 2 with cursor returns turns 51..55 without nextCursor.
+      const p2Run = testRuntime({
+        args: ["turns", longSession.sessionId, "--cursor", p1.nextCursor],
+        env,
+      });
+      assert.equal(await runCli(p2Run.runtime), 0);
+      const p2 = turnsPageResponseSchema.parse(
+        parseStructuredData(p2Run.stdout()),
+      );
+      assert.deepStrictEqual(
+        p2.items.map((item) => item.turnSeq),
+        [51, 52, 53, 54, 55],
+      );
+      assert.equal(p2.nextCursor, undefined);
+
+      // Text output shows turnSeq, turnId, status, timestamps, divergence/error summaries, and NextCursor.
+      const textP1 = testRuntime({
+        args: ["turns", longSession.sessionId, "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(textP1.runtime), 0);
+      assert.match(
+        textP1.stdout(),
+        /#12\s+trn_hub_long_12.*status=interrupted.*error=interrupted:/u,
+      );
+      assert.match(
+        textP1.stdout(),
+        /#13\s+trn_hub_long_13.*status=failed.*error=harness_error:/u,
+      );
+      assert.match(
+        textP1.stdout(),
+        /#30\s+trn_hub_long_30.*divergence=fallback_model:/u,
+      );
+      const p1LastLine = textP1.stdout().trim().split(/\r?\n/u).at(-1) ?? "";
+      assert.match(p1LastLine, /^NextCursor: \S+$/u);
+
+      const textP2 = testRuntime({
+        args: [
+          "turns",
+          longSession.sessionId,
+          "--cursor",
+          p1.nextCursor,
+          "--output",
+          "text",
+        ],
+        env,
+      });
+      assert.equal(await runCli(textP2.runtime), 0);
+      assert.equal(textP2.stdout().includes("NextCursor:"), false);
+
+      // Cross-session cursor, malformed cursor, limit 1001, and STAR_MANAGED.
+      const crossRun = testRuntime({
+        args: ["turns", otherSession.sessionId, "--cursor", p1.nextCursor],
+        env,
+      });
+      assert.equal(await runCli(crossRun.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(crossRun.stderr()).data.code,
+        "BAD_REQUEST",
+      );
+
+      const badCursorRun = testRuntime({
+        args: ["turns", longSession.sessionId, "--cursor", "invalid"],
+        env,
+      });
+      assert.equal(await runCli(badCursorRun.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(badCursorRun.stderr()).data.code,
+        "BAD_REQUEST",
+      );
+
+      const overLimitRun = testRuntime({
+        args: ["turns", longSession.sessionId, "--limit", "1001"],
+        env,
+      });
+      assert.equal(await runCli(overLimitRun.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(overLimitRun.stderr()).data.code,
+        "BAD_REQUEST",
+      );
+      assert.match(overLimitRun.stderr(), /1000/u);
+
+      const managedRun = testRuntime({
+        args: ["turns", longSession.sessionId],
+        env: { ...env, STAR_MANAGED: "1" },
+      });
+      assert.equal(await runCli(managedRun.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(managedRun.stderr()).data.code,
+        "MANAGED_RECURSION_FORBIDDEN",
       );
     },
   );

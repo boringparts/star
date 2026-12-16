@@ -15,6 +15,7 @@ import {
   type TranscriptEntryIndex,
   type TranscriptRecord,
   type TranscriptToolCall,
+  type TurnsPageResponse,
   type UsageLedgerEntry,
 } from "@star/protocol";
 
@@ -702,6 +703,49 @@ export function presentLocalExportText(payload: ExportSessionResult) {
   ];
   for (const relPath of payload.attachmentPaths) {
     lines.push(`  File: ${toSingleSafeLine(relPath, "-")}`);
+  }
+  return text.lines(lines);
+}
+
+/** Formats a paginated turn summary list without prompt/result bodies. */
+export function presentLocalTurnsText(payload: TurnsPageResponse) {
+  const lines: [string, ...string[]] = [
+    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No turns recorded for this session.");
+    return text.lines(lines);
+  }
+  for (const t of payload.items) {
+    const parts: string[] = [
+      `#${String(t.turnSeq)} ${t.turnId}`,
+      `status=${t.status}`,
+      `startedAt=${t.startedAt}`,
+      `endedAt=${t.endedAt ?? "-"}`,
+      `gap=${String(t.hasTranscriptGap)}`,
+      `prompt=${t.hasPromptText ? "yes" : "no"}`,
+      `result=${t.hasResultText ? "yes" : "no"}`,
+    ];
+    if (t.targetDivergence !== undefined) {
+      const obs = t.targetDivergence.observed;
+      const obsParts = [
+        ...(obs.model !== undefined ? [`model=${obs.model}`] : []),
+        ...(obs.effort !== undefined ? [`effort=${obs.effort}`] : []),
+      ];
+      const divDetail = `${t.targetDivergence.reason ?? "target_diverged"}:${obsParts.join(",") || "observed"}`;
+      parts.push(
+        `divergence=${toSingleSafeLine(divDetail, "target_diverged")}`,
+      );
+    }
+    if (t.error !== undefined) {
+      parts.push(
+        `error=${t.error.code}:${toSingleSafeLine(t.error.message, t.error.code)}`,
+      );
+    }
+    lines.push(parts.join("  "));
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
 }

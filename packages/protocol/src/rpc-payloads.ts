@@ -44,6 +44,7 @@ import {
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
   turnSchema,
+  turnSummarySchema,
 } from "./session.ts";
 import {
   effortSchema,
@@ -224,6 +225,13 @@ export const toolDetailQuerySchema = z.object({
   toolCallId: toolCallIdSchema,
 });
 export type ToolDetailQuery = z.output<typeof toolDetailQuerySchema>;
+
+export const turnsPageResponseSchema = z.object({
+  sessionId: sessionIdSchema,
+  items: z.array(turnSummarySchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type TurnsPageResponse = z.output<typeof turnsPageResponseSchema>;
 
 export const sessionListQuerySchema = z
   .object({

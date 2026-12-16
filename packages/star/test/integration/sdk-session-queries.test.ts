@@ -18,7 +18,10 @@ import {
   StarClientError,
 } from "@boringparts/star";
 import { createStarClient as createStarClientFromSubpath } from "@boringparts/star/client";
-import { LOCAL_IPC_PROTOCOL_VERSION } from "@star/protocol";
+import {
+  LOCAL_IPC_PROTOCOL_VERSION,
+  turnsPageResponseSchema,
+} from "@star/protocol";
 import { z } from "zod";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
@@ -1711,6 +1714,580 @@ void describe("@boringparts/star/client SDK session queries and CLI parity", () 
 
           await sdk.closeSession({ sessionId: created.session.sessionId });
           await sdk.closeSession({ sessionId: idle.session.sessionId });
+        },
+      );
+    },
+  );
+
+  void it(
+    "paginates session turns via SDK and star turns CLI (>50 turns), preserves turn 30 lookup via star status, isolates sessions, and handles empty/unknown/interrupted/failed/closed/invalid-cursor cases",
+    { timeout: 120_000 },
+    async (t) => {
+      await withIsolatedTestEnv(
+        t,
+        {
+          fakeConfig: {
+            harnessVersion: "0.8.8",
+            authenticated: true,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["low", "high"],
+                defaultEffort: "low",
+                enabled: true,
+              },
+            ],
+            turns: [
+              {
+                matchPromptIncludes: "turn-history-30-",
+                resultText: "REPLY_FOR_TURN_30_EXACT",
+                observedTarget: {
+                  model: "acme/diverged-model",
+                  effort: "high",
+                  provider: "acme",
+                },
+              },
+              {
+                matchPromptIncludes: "turn-history-fail",
+                updates: [
+                  {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "msg_partial_fail",
+                    content: {
+                      type: "text",
+                      text: "PARTIAL_NATIVE_OUTPUT_BEFORE_FAIL",
+                    },
+                  },
+                ],
+                failTurn: {
+                  rpcCode: -32603,
+                  message: "synthetic adapter failure",
+                },
+              },
+              {
+                matchPromptIncludes: "turn-history-hang-partial",
+                updates: [
+                  {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "msg_partial_interrupt",
+                    content: {
+                      type: "text",
+                      text: "PARTIAL_BEFORE_INTERRUPT",
+                    },
+                  },
+                ],
+                hangUntilInterrupt: true,
+                interruptDelayMs: 20,
+              },
+              {
+                matchPromptIncludes: "turn-history-hang",
+                hangUntilInterrupt: true,
+                interruptDelayMs: 20,
+              },
+              {
+                matchPromptIncludes: "turn-history-",
+                resultText: "REPLY_FOR_GENERIC_TURN",
+              },
+            ],
+          },
+        },
+        async (envCtx) => {
+          const sdk = createStarClientFromSubpath({
+            env: envCtx.env,
+            cwd: envCtx.repoDir,
+          });
+
+          // CLI schema & help contracts for `turns`: v7 schema, structured/text only, no internal terms.
+          const turnsHelp = await runSourceCliCommand({
+            args: ["turns", "--help"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(turnsHelp.exitCode, 0, turnsHelp.stderr);
+          assert.match(turnsHelp.stdout, /--limit <n>/u);
+          assert.match(turnsHelp.stdout, /--cursor <nextCursor>/u);
+          assert.doesNotMatch(turnsHelp.stdout, /(sqlite|hono|ipc|outbox)/iu);
+
+          const turnsSchemaRun = await runSourceCliCommand({
+            args: ["turns", "--schema"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(turnsSchemaRun.exitCode, 0, turnsSchemaRun.stderr);
+          const turnsSchemaDoc = JSON.parse(turnsSchemaRun.stdout) as {
+            readonly schemaVersion: string;
+            readonly outputs: {
+              readonly default: string;
+              readonly modes: Record<string, unknown>;
+            };
+          };
+          assert.equal(turnsSchemaDoc.schemaVersion, "7");
+          assert.equal(turnsSchemaDoc.outputs.default, "structured");
+          assert.deepStrictEqual(
+            Object.keys(turnsSchemaDoc.outputs.modes).toSorted(),
+            ["structured", "text"],
+          );
+
+          // Usage failures (exit 2) even under `--output text`.
+          for (const badArgs of [
+            ["turns", "ses_dummy", "--limit", "0"],
+            ["turns", "ses_dummy", "--limit", "-1"],
+            ["turns", "ses_dummy", "--limit", "abc"],
+            ["turns", "ses_dummy", "--limit", "0", "--output", "text"],
+            ["turns", "ses_dummy", "--cursor", ""],
+          ]) {
+            const badUsage = await runSourceCliCommand({
+              args: badArgs,
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(
+              badUsage.exitCode,
+              2,
+              `Expected exit 2 for ${JSON.stringify(badArgs)}, got ${String(badUsage.exitCode)}: ${badUsage.stderr}`,
+            );
+            assert.equal(badUsage.stdout, "");
+          }
+
+          // Unknown session -> 404 SESSION_NOT_FOUND (CLI exit 1 notFound, even with bad cursor).
+          const missingCli = await runSourceCliCommand({
+            args: [
+              "turns",
+              "ses_missing_turns",
+              "--cursor",
+              "not-valid-cursor",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(missingCli.exitCode, 1, missingCli.stderr);
+          assert.equal(missingCli.stdout, "");
+          const missingParsed = parseStructuredFailure(missingCli.stderr);
+          assert.equal(missingParsed.variant, "notFound");
+          assert.equal(missingParsed.data.id, "ses_missing_turns");
+          assert.match(missingParsed.data.message, /not found/iu);
+
+          await assert.rejects(
+            () =>
+              sdk.listTurns({
+                sessionId: "ses_missing_turns",
+                cursor: "not-valid-cursor",
+              }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "not_found" &&
+              err.code === "SESSION_NOT_FOUND",
+          );
+
+          // Known empty session -> empty items without nextCursor.
+          const emptySession = await sdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+          });
+          const emptyStatusText = await runSourceCliCommand({
+            args: [
+              "status",
+              emptySession.session.sessionId,
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(emptyStatusText.exitCode, 0, emptyStatusText.stderr);
+          assert.match(emptyStatusText.stdout, /turns=0/u);
+          assert.match(emptyStatusText.stdout, /Latest Turn: none/u);
+
+          const emptyTurnsSdk = await sdk.listTurns({
+            sessionId: emptySession.session.sessionId,
+          });
+          assert.deepStrictEqual(emptyTurnsSdk, {
+            sessionId: emptySession.session.sessionId,
+            items: [],
+          });
+          const emptyTurnsCli = await runSourceCliCommand({
+            args: ["turns", emptySession.session.sessionId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(emptyTurnsCli.exitCode, 0, emptyTurnsCli.stderr);
+          assert.deepStrictEqual(
+            parseStructuredData(emptyTurnsCli.stdout).data,
+            emptyTurnsSdk,
+          );
+          const emptyTurnsText = await runSourceCliCommand({
+            args: ["turns", emptySession.session.sessionId, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(emptyTurnsText.exitCode, 0, emptyTurnsText.stderr);
+          assert.equal(emptyTurnsText.stdout.includes("NextCursor:"), false);
+
+          // Create session A with 55 turns (including interrupted & failed turns) and session B with 2 turns.
+          const sessionA = await sdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+          });
+          const sidA = sessionA.session.sessionId;
+          let turn30Id = "";
+          let interruptedTurnId = "";
+          let interruptedPartialTurnId = "";
+          let failedTurnId = "";
+          const largeMarker = "LARGE_PROMPT_BODY_MARKER_08_".repeat(6);
+
+          for (let seq = 1; seq <= 55; seq += 1) {
+            if (seq === 12 || seq === 14) {
+              const promptPrefix =
+                seq === 14 ? "turn-history-hang-partial" : "turn-history-hang";
+              const hung = await sdk.sendTurn({
+                sessionId: sidA,
+                prompt: `${promptPrefix}-${largeMarker}`,
+              });
+              await sdk.interrupt({
+                sessionId: sidA,
+                turnId: hung.turn.turnId,
+              });
+              const settled = await sdk.waitForTurns({
+                ids: [hung.turn.turnId],
+                timeoutMs: 10_000,
+              });
+              assert.equal(settled.turns[0]?.status, "interrupted");
+              if (seq === 12) {
+                interruptedTurnId = hung.turn.turnId;
+              } else {
+                interruptedPartialTurnId = hung.turn.turnId;
+              }
+              continue;
+            }
+            if (seq === 13) {
+              const failed = await sdk.sendTurnAndWait({
+                sessionId: sidA,
+                prompt: `turn-history-fail-${largeMarker}`,
+              });
+              assert.equal(failed.wait.turns[0]?.status, "failed");
+              failedTurnId = failed.turn.turnId;
+              continue;
+            }
+            const prompt =
+              seq === 30
+                ? `turn-history-30-specific-prompt-${largeMarker}`
+                : `turn-history-${String(seq)}-${largeMarker}`;
+            const sent = await sdk.sendTurnAndWait({
+              sessionId: sidA,
+              prompt,
+            });
+            assert.equal(sent.wait.turns[0]?.status, "completed");
+            if (seq === 30) {
+              turn30Id = sent.turn.turnId;
+            }
+          }
+
+          const sessionB = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            prompt: "turn-history-other-session-1",
+          });
+          await sdk.sendTurnAndWait({
+            sessionId: sessionB.session.sessionId,
+            prompt: "turn-history-other-session-2",
+          });
+
+          // Verify `star status <sessionId>` reports turnCount=55 & latestTurnId/Status in both structured & text.
+          const statusAStruct = await runSourceCliCommand({
+            args: ["status", sidA],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(statusAStruct.exitCode, 0, statusAStruct.stderr);
+          const statusAData = parseStructuredData<{
+            readonly session: {
+              readonly turnCount: number;
+              readonly latestTurnId?: string;
+              readonly latestTurnStatus?: string;
+            };
+          }>(statusAStruct.stdout).data;
+          assert.equal(statusAData.session.turnCount, 55);
+          assert.ok(statusAData.session.latestTurnId !== undefined);
+          assert.equal(statusAData.session.latestTurnStatus, "completed");
+
+          const statusAText = await runSourceCliCommand({
+            args: ["status", sidA, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(statusAText.exitCode, 0, statusAText.stderr);
+          assert.match(statusAText.stdout, /turns=55/u);
+          assert.ok(
+            statusAText.stdout.includes(
+              `Latest Turn ${statusAData.session.latestTurnId}: completed`,
+            ),
+          );
+
+          // Default page (50): returns turnSeq 1..50, no body leaks, finds turn 30.
+          const p1Cli = await runSourceCliCommand({
+            args: ["turns", sidA],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(p1Cli.exitCode, 0, p1Cli.stderr);
+          assert.equal(p1Cli.stdout.includes(largeMarker), false);
+          assert.equal(p1Cli.stdout.includes("REPLY_FOR_TURN_30_EXACT"), false);
+          const p1Envelope = parseStructuredData<unknown>(p1Cli.stdout);
+          const p1 = turnsPageResponseSchema.parse(p1Envelope.data);
+          assert.equal(p1.sessionId, sidA);
+          assert.equal(p1.items.length, 50);
+          assert.ok(p1.nextCursor !== undefined);
+          assert.deepStrictEqual(
+            p1.items.map((item) => item.turnSeq),
+            Array.from({ length: 50 }, (_, i) => i + 1),
+          );
+          assert.equal(
+            p1.items.some((item) => item.sessionId !== sidA),
+            false,
+          );
+
+          const p1Sdk = await sdk.listTurns({ sessionId: sidA });
+          assert.deepStrictEqual(p1Sdk, p1);
+
+          // Check interrupted & failed turns in page 1 do not fabricate answers.
+          const t12Summary = p1.items.find(
+            (item) => item.turnId === interruptedTurnId,
+          )!;
+          assert.equal(t12Summary.status, "interrupted");
+          assert.equal(t12Summary.hasPromptText, true);
+          assert.equal(t12Summary.hasResultText, false);
+          assert.equal(t12Summary.error?.code, "interrupted");
+
+          const t13Summary = p1.items.find(
+            (item) => item.turnId === failedTurnId,
+          )!;
+          assert.equal(t13Summary.status, "failed");
+          assert.equal(t13Summary.hasPromptText, true);
+          assert.equal(t13Summary.hasResultText, false);
+          assert.equal(t13Summary.hasTranscriptGap, true);
+          assert.equal(t13Summary.error?.code, "harness_error");
+
+          const t14Summary = p1.items.find(
+            (item) => item.turnId === interruptedPartialTurnId,
+          )!;
+          assert.equal(t14Summary.status, "interrupted");
+          assert.equal(t14Summary.hasPromptText, true);
+          assert.equal(t14Summary.hasResultText, true);
+          assert.equal(t14Summary.error?.code, "interrupted");
+
+          // Turn 30 found on page 1 -> `star status <turn30Id>` retrieves turn 30's exact prompt & reply even after turns 31..55 exist.
+          const foundTurn30 = p1.items.find((item) => item.turnSeq === 30)!;
+          assert.equal(foundTurn30.turnId, turn30Id);
+          assert.ok(foundTurn30.targetDivergence !== undefined);
+
+          const turn30StatusCli = await runSourceCliCommand({
+            args: ["status", turn30Id],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(turn30StatusCli.exitCode, 0, turn30StatusCli.stderr);
+          const turn30Data = parseStructuredData<{
+            readonly turn: {
+              readonly turnId: string;
+              readonly turnSeq: number;
+              readonly status: string;
+              readonly promptText?: string;
+              readonly resultText?: string;
+            };
+          }>(turn30StatusCli.stdout).data;
+          assert.equal(turn30Data.turn.turnId, turn30Id);
+          assert.equal(turn30Data.turn.turnSeq, 30);
+          assert.equal(turn30Data.turn.status, "completed");
+          assert.equal(
+            turn30Data.turn.promptText,
+            `turn-history-30-specific-prompt-${largeMarker}`,
+          );
+          assert.equal(turn30Data.turn.resultText, "REPLY_FOR_TURN_30_EXACT");
+
+          const turn30StatusText = await runSourceCliCommand({
+            args: ["status", turn30Id, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(turn30StatusText.exitCode, 0, turn30StatusText.stderr);
+          assert.ok(
+            turn30StatusText.stdout.includes(
+              `Prompt: turn-history-30-specific-prompt-${largeMarker}`,
+            ),
+          );
+          assert.ok(
+            turn30StatusText.stdout.includes("Result: REPLY_FOR_TURN_30_EXACT"),
+          );
+
+          // Native interrupted & failed turn status keeps native available fields without fabricating resultText.
+          const interruptedStatus = await sdk.getTurnStatus({
+            turnId: interruptedTurnId,
+          });
+          assert.equal(interruptedStatus.turn.status, "interrupted");
+          assert.equal(interruptedStatus.turn.resultText, undefined);
+          assert.equal(interruptedStatus.turn.error?.code, "interrupted");
+
+          const failedStatus = await sdk.getTurnStatus({
+            turnId: failedTurnId,
+          });
+          assert.equal(failedStatus.turn.status, "failed");
+          assert.equal(failedStatus.turn.resultText, undefined);
+          assert.equal(failedStatus.turn.error?.code, "harness_error");
+
+          const interruptedPartialStatus = await sdk.getTurnStatus({
+            turnId: interruptedPartialTurnId,
+          });
+          assert.equal(interruptedPartialStatus.turn.status, "interrupted");
+          assert.equal(
+            interruptedPartialStatus.turn.resultText,
+            "PARTIAL_BEFORE_INTERRUPT",
+          );
+          assert.equal(
+            interruptedPartialStatus.turn.error?.code,
+            "interrupted",
+          );
+
+          // Page 2 with cursor: returns 51..55 without nextCursor, zero gaps/duplicates.
+          const p2Cli = await runSourceCliCommand({
+            args: ["turns", sidA, "--cursor", p1.nextCursor],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(p2Cli.exitCode, 0, p2Cli.stderr);
+          const p2 = turnsPageResponseSchema.parse(
+            parseStructuredData(p2Cli.stdout).data,
+          );
+          assert.deepStrictEqual(
+            p2.items.map((item) => item.turnSeq),
+            [51, 52, 53, 54, 55],
+          );
+          assert.equal(p2.nextCursor, undefined);
+
+          // Text output with custom limit prints NextCursor on page 1 and omits it on last page.
+          const textP1 = await runSourceCliCommand({
+            args: ["turns", sidA, "--limit", "15", "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(textP1.exitCode, 0, textP1.stderr);
+          assert.match(textP1.stdout, /^#1\s+trn_/mu);
+          assert.match(textP1.stdout, /error=interrupted:/u);
+          assert.match(textP1.stdout, /error=harness_error:/u);
+          const textCursorLine =
+            textP1.stdout.trim().split(/\r?\n/u).at(-1) ?? "";
+          assert.match(textCursorLine, /^NextCursor: \S+$/u);
+
+          const textDefault = await runSourceCliCommand({
+            args: ["turns", sidA, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(textDefault.exitCode, 0, textDefault.stderr);
+          assert.match(textDefault.stdout, /#30\s+trn_.*divergence=/u);
+          const defaultCursorLine =
+            textDefault.stdout.trim().split(/\r?\n/u).at(-1) ?? "";
+          assert.match(defaultCursorLine, /^NextCursor: \S+$/u);
+
+          const textLast = await runSourceCliCommand({
+            args: [
+              "turns",
+              sidA,
+              "--cursor",
+              p1.nextCursor,
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(textLast.exitCode, 0, textLast.stderr);
+          assert.equal(textLast.stdout.includes("NextCursor:"), false);
+
+          // Cross-session cursor & invalid cursors & limit > 1000 fail cleanly.
+          const crossCursorCli = await runSourceCliCommand({
+            args: [
+              "turns",
+              sessionB.session.sessionId,
+              "--cursor",
+              p1.nextCursor,
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(crossCursorCli.exitCode, 1);
+          assert.equal(
+            parseStructuredFailure(crossCursorCli.stderr).data.code,
+            "INVALID_CURSOR",
+          );
+
+          const badCursorCli = await runSourceCliCommand({
+            args: ["turns", sidA, "--cursor", "not-a-valid-cursor"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(badCursorCli.exitCode, 1);
+          assert.equal(
+            parseStructuredFailure(badCursorCli.stderr).data.code,
+            "INVALID_CURSOR",
+          );
+
+          const overLimitCli = await runSourceCliCommand({
+            args: ["turns", sidA, "--limit", "1001"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(overLimitCli.exitCode, 1);
+          assert.equal(
+            parseStructuredFailure(overLimitCli.stderr).data.code,
+            "INVALID_ARGUMENT",
+          );
+
+          for (const badSdkInput of [
+            { sessionId: sidA, limit: 0 },
+            { sessionId: sidA, limit: 1001 },
+            { sessionId: sidA, cursor: "   " },
+          ]) {
+            await assert.rejects(
+              () => sdk.listTurns(badSdkInput),
+              (err: unknown) =>
+                isStarClientError(err) &&
+                err.category === "invalid_argument" &&
+                err.code === "INVALID_ARGUMENT",
+            );
+          }
+
+          // Closed session remains queryable via `star turns` and `star status <turn30Id>`.
+          await sdk.closeSession({ sessionId: sidA });
+          const closedTurns = await sdk.listTurns({
+            sessionId: sidA,
+            limit: 20,
+            cursor: p1.nextCursor,
+          });
+          assert.deepStrictEqual(
+            closedTurns.items.map((item) => item.turnSeq),
+            [51, 52, 53, 54, 55],
+          );
+          const closedTurn30 = await sdk.getTurnStatus({ turnId: turn30Id });
+          assert.equal(closedTurn30.turn.resultText, "REPLY_FOR_TURN_30_EXACT");
+
+          // STAR_MANAGED guard.
+          const managedTurns = await runSourceCliCommand({
+            args: ["turns", sidA],
+            cwd: envCtx.repoDir,
+            env: { ...envCtx.env, STAR_MANAGED: "1" },
+          });
+          assert.equal(managedTurns.exitCode, 1);
+          assert.equal(
+            parseStructuredFailure(managedTurns.stderr).data.code,
+            "MANAGED_RECURSION_FORBIDDEN",
+          );
+
+          await sdk.closeSession({ sessionId: emptySession.session.sessionId });
+          await sdk.closeSession({ sessionId: sessionB.session.sessionId });
         },
       );
     },

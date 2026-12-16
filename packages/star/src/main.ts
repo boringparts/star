@@ -54,6 +54,7 @@ import {
   executeToolCommand,
   executeToolsCommand,
   executeTranscriptCommand,
+  executeTurnsCommand,
   executeWaitCommand,
   fetchModelsCatalog,
   streamSessionMilestones,
@@ -72,6 +73,7 @@ import {
   presentLocalToolDetailText,
   presentLocalToolsText,
   presentLocalTranscriptText,
+  presentLocalTurnsText,
   presentModelsText,
   presentQuotaText,
 } from "./cli/presenters.ts";
@@ -130,6 +132,8 @@ import {
   transcriptInputSchema,
   transcriptOutputSchema,
   turnStatusOutputSchema,
+  turnsInputSchema,
+  turnsOutputSchema,
   waitInputSchema,
   waitOutputSchema,
 } from "./cli/schemas.ts";
@@ -2345,6 +2349,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
                           ),
                         );
                       }
+                    } else {
+                      lines.push("Latest Turn: none");
                     }
                     return text.lines(lines);
                   },
@@ -2389,13 +2395,21 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         `TurnError: code=${payload.turn.error.code} message=${toSingleSafeLine(payload.turn.error.message, "Turn failed.")}`,
                       );
                     }
+                    if (payload.turn.promptText !== undefined) {
+                      for (const line of toSafeTextLines(
+                        payload.turn.promptText,
+                        "(empty prompt)",
+                      )) {
+                        lines.push(`Prompt: ${line}`);
+                      }
+                    }
                     if (payload.turn.resultText !== undefined) {
-                      lines.push(
-                        ...toSafeTextLines(
-                          payload.turn.resultText,
-                          "(empty result)",
-                        ),
-                      );
+                      for (const line of toSafeTextLines(
+                        payload.turn.resultText,
+                        "(empty result)",
+                      )) {
+                        lines.push(`Result: ${line}`);
+                      }
                     }
                     return text.lines(lines);
                   },
@@ -2609,6 +2623,141 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   },
                 },
                 failures: {
+                  managedForbidden: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("turns")({
+        kind: "command",
+        parent: "star",
+        name: "turns",
+        description:
+          "List compact paginated turn summaries for a session in ascending turn order.",
+        helpSupplement: text.lines([
+          "Pagination & lookup scope:",
+          "  Orders turns ascending by `turnSeq` (default `--limit 50`, max 1000) and emits `nextCursor` when additional pages exist; pass `nextCursor` via `--cursor` verbatim to continue.",
+          "  Summaries omit prompt/result bodies, transcripts, tool details, milestones, and usage ledgers; inspect any selected turn in full with `star status <turnId>`. Connects to or auto-starts the local node daemon on demand.",
+        ]),
+        examples: [
+          {
+            input: {
+              sessionId: "ses_1",
+              limit: "50",
+            },
+          },
+        ],
+        fields: {
+          sessionId: {
+            kind: "positional",
+            placeholder: "sessionId",
+            description: "Session identifier.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of turn summaries per page (1-1000; default: 50).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description: "Opaque nextCursor returned by a previous turns call.",
+          },
+        },
+        input: turnsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                turns: {
+                  description: "Paginated session turn summaries",
+                  exitCode: 0,
+                  schema: turnsOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "No session matched the given ID",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested turn listing from a star-managed session is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              rejected: {
+                description: "Invalid pagination limit or cursor rejected",
+                exitCode: 1,
+                schema: daemonFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Turn listing failed due to unexpected response or local node transport error",
+                exitCode: 1,
+                schema: daemonFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTurnsCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id: input.sessionId,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                const payload = buildDaemonFailurePayload(res);
+                if (
+                  res.category === "invalid_argument" ||
+                  res.category === "config_conflict" ||
+                  res.category === "node_conflict" ||
+                  res.category === "state_conflict"
+                ) {
+                  return outcome.failure.rejected(payload);
+                }
+                return outcome.failure.requestFailed(payload);
+              }
+              return outcome.data.turns({
+                sessionId: res.data.sessionId,
+                items: [...res.data.items],
+                ...(res.data.nextCursor !== undefined
+                  ? { nextCursor: res.data.nextCursor }
+                  : {}),
+              });
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  turns: presentLocalTurnsText,
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
                   managedForbidden: formatFailureTextLine,
                   rejected: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
