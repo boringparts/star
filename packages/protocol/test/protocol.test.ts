@@ -30,6 +30,7 @@ import {
   daemonStopResultSchema,
   doctorCallerEnvInputSchema,
   doctorCallerEnvSummarySchema,
+  doctorOverallStatusSchema,
   ignoredLegacyUnknownTurnSchema,
   deriveAgentSessionSummary,
   executionTargetSchema,
@@ -65,6 +66,7 @@ import {
   mergeObservedTargetsForExport,
   milestoneControlEventSchema,
   milestoneEventSchema,
+  modelsQuerySchema,
   normalizeExportAttachmentRef,
   portableExportRecordSchema,
   milestonesQuerySchema,
@@ -2151,5 +2153,37 @@ void describe("@star/protocol domain contracts", () => {
         },
       });
     }
+  });
+
+  void it("supports optional harness filter in modelsQuerySchema and 'unknown' in doctorOverallStatusSchema", () => {
+    for (const status of [
+      "ready",
+      "degraded",
+      "unhealthy",
+      "unknown",
+    ] as const) {
+      assert.equal(doctorOverallStatusSchema.parse(status), status);
+    }
+    assert.equal(doctorOverallStatusSchema.safeParse("other").success, false);
+
+    assert.deepStrictEqual(modelsQuerySchema.parse({ cwd: "/tmp/repo" }), {
+      cwd: "/tmp/repo",
+    });
+    assert.deepStrictEqual(
+      modelsQuerySchema.parse({
+        cwd: "/tmp/repo",
+        refresh: "true",
+        harness: "codex",
+      }),
+      {
+        cwd: "/tmp/repo",
+        refresh: "true",
+        harness: "codex",
+      },
+    );
+    assert.equal(
+      modelsQuerySchema.safeParse({ cwd: "/tmp/repo", harness: "" }).success,
+      false,
+    );
   });
 });

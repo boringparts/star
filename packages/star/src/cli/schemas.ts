@@ -50,6 +50,7 @@ import { z } from "zod";
 export const modelsInputSchema = z.object({
   cwd: z.string().min(1).optional(),
   refresh: z.boolean().default(false),
+  harness: harnessSchema.optional(),
 });
 
 export const modelsOutputSchema = modelsResponseSchema;

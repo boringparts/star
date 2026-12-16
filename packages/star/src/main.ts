@@ -1164,6 +1164,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Behavior:",
           "  Uses the cached directory-scoped model catalog by default (`--no-refresh` / default); pass `--refresh` to re-probe local harness binaries.",
+          "  Pass `--harness <harness>` to probe and filter strictly to that single harness without starting other harnesses; scoped queries never create a full snapshot for `doctor --no-refresh` or Hub telemetry.",
           "  Connects to or auto-starts the local node daemon on demand and fails cleanly under `STAR_MANAGED`.",
         ]),
         fields: {
@@ -1173,6 +1174,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
             placeholder: "dir",
             description:
               "Working directory used when probing harness catalogs.",
+          },
+          harness: {
+            kind: "valueOption",
+            longOption: "--harness",
+            placeholder: "harness",
+            description:
+              "Probe and return catalog entries only for this harness without starting other harnesses.",
           },
           refresh: {
             kind: "flag",
@@ -3865,7 +3873,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Inspect node diagnostics covering harnesses, worker pool, storage, config, and archive sync (probes harnesses by default; --no-refresh is strictly passive).",
         helpSupplement: text.lines([
           "Default mode (--refresh): starts the local node daemon if stopped, actively probes local harness binaries in --cwd, and updates the directory-scoped cached diagnostics snapshot.",
-          "Passive mode (--no-refresh): strictly passive and never starts a stopped daemon or probes harnesses; when stopped, inspects only on-disk config, permissions, worktree ownership, and any cached snapshot for --cwd.",
+          "Passive mode (--no-refresh): strictly passive and never starts a stopped daemon or probes harnesses; when stopped, inspects only on-disk config, permissions, worktree ownership, and any cached snapshot for --cwd. When running without a full catalog snapshot for --cwd and no known blocking fault, reports overallStatus=unknown (ok=false).",
         ]),
         fields: {
           cwd: {

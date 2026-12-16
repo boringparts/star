@@ -462,6 +462,10 @@ export function presentDoctorText(payload: DoctorResponse) {
     lines.push(
       `SnapshotNote: ${toSingleSafeLine(payload.snapshotMessage, payload.snapshotMessage)}`,
     );
+  } else if (overallLabel === "unknown") {
+    lines.push(
+      "SnapshotNote: Harnesses have not been probed for this directory yet; run 'star doctor' to probe harnesses.",
+    );
   }
   if (payload.harnessesSummary !== undefined) {
     const hs = payload.harnessesSummary;

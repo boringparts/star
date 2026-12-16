@@ -281,6 +281,7 @@ export const doctorOverallStatusSchema = z.enum([
   "ready",
   "degraded",
   "unhealthy",
+  "unknown",
 ]);
 export type DoctorOverallStatus = z.output<typeof doctorOverallStatusSchema>;
 
