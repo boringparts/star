@@ -3615,17 +3615,46 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "ledger",
         description:
-          "Inspect the sparse per-turn usage ledger for a local session without fabricating missing values.",
+          "Inspect the sparse usage ledger for a local session or turn with opaque cursor pagination.",
         helpSupplement: text.lines([
           "Sparse accounting:",
-          "  Reports directly observed token, cost, duration, and linked quota snapshots stored on this node per turn; unavailable metrics remain omitted rather than estimated or interpolated.",
+          "  Lists directly observed token, cost, currency/source, cached/reasoning usage, incomplete flags, and per-page linked quota snapshots sorted by observedAt ascending then ledgerId ascending (default limit=50, max 1000).",
+          "  Accepts a session ID or turn ID without multiplying entries by transcript count or loading full transcripts; missing metrics remain unknown rather than zero-filled or estimated.",
           "  Connects to or auto-starts the local node daemon on demand.",
         ]),
+        examples: [
+          {
+            input: {
+              id: "ses_example",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_example",
+            },
+            outputMode: "text",
+          },
+        ],
         fields: {
-          sessionId: {
+          id: {
             kind: "positional",
-            placeholder: "sessionId",
-            description: "Session ID.",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of usage ledger entries per page (1-1000; daemon default: 50).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous `star ledger` call.",
           },
         },
         input: ledgerInputSchema,
@@ -3636,7 +3665,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               variants: {
                 ledger: {
                   description:
-                    "Sparse per-turn usage ledger and linked quota snapshots",
+                    "Paginated sparse usage ledger entries and per-page linked quota snapshots",
                   exitCode: 0,
                   schema: ledgerOutputSchema,
                 },
@@ -3644,7 +3673,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             },
             failures: {
               notFound: {
-                description: "No session matched the given ID",
+                description: "No session or turn matched the given ID",
                 exitCode: 1,
                 schema: notFoundFailurePayloadSchema,
               },
@@ -3656,7 +3685,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               requestFailed: {
                 description:
-                  "Usage ledger lookup failed due to invalid input, unexpected response, or local node error",
+                  "Usage ledger lookup failed due to invalid cursor/limit, unexpected response, or local node error",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
@@ -3665,7 +3694,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               const res = await executeLedgerCommand(dependencies, input);
               if (res.kind === "not_found") {
                 return outcome.failure.notFound({
-                  id: input.sessionId,
+                  id: input.id,
                   message: res.message,
                 });
               }

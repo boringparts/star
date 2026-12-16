@@ -66,6 +66,7 @@ import {
   isManagedSubagentEnv,
   isSafeRelativeExportPath,
   invokeRequestSchema,
+  ledgerPageResponseSchema,
   LOCAL_IPC_PROTOCOL_VERSION,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
@@ -2685,6 +2686,80 @@ void describe("@star/protocol domain contracts", () => {
     );
     assert.notEqual(unknownContent.input.state, "empty");
     assert.equal(unknownContent.input.completeness, "unknown");
+  });
+
+  void it("validates paginated usage ledger responses and removes unpaginated sessionLedgerResponseSchema", () => {
+    assert.equal("sessionLedgerResponseSchema" in protocolExports, false);
+    const now = "2026-12-16T04:00:00Z";
+    const sessionPage = ledgerPageResponseSchema.parse({
+      sessionId: "ses_ledger_1",
+      items: [
+        {
+          ledgerId: "ldg_1",
+          nodeId: "node-a",
+          sessionId: "ses_ledger_1",
+          turnId: "trn_1",
+          harness: "opencode",
+          provider: "minimax",
+          model: "minimax/m2",
+          observedAt: now,
+          tokens: {
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            reasoningOutputTokens: 0,
+            totalTokens: 0,
+          },
+          usageIncomplete: false,
+          cost: {
+            rawAmount: 0,
+            currency: "USD",
+            source: "harness_reported_actual",
+          },
+          quotaSnapshotId: "qta_1",
+        },
+      ],
+      quotaSnapshots: [
+        {
+          snapshotId: "qta_1",
+          nodeId: "node-a",
+          harness: "opencode",
+          observedAt: now,
+          windows: [],
+        },
+      ],
+      nextCursor: "opaque_cursor_1",
+    });
+    assert.equal(sessionPage.turnId, undefined);
+    assert.equal(sessionPage.items[0]?.tokens?.inputTokens, 0);
+    assert.equal(sessionPage.items[0]?.tokens?.outputTokens, undefined);
+    assert.equal(sessionPage.items[0]?.cost?.rawAmount, 0);
+    assert.equal(sessionPage.nextCursor, "opaque_cursor_1");
+
+    const emptyTurnPage = ledgerPageResponseSchema.parse({
+      sessionId: "ses_ledger_1",
+      turnId: "trn_2",
+      items: [],
+      quotaSnapshots: [],
+    });
+    assert.equal(emptyTurnPage.turnId, "trn_2");
+    assert.deepStrictEqual(emptyTurnPage.items, []);
+    assert.deepStrictEqual(emptyTurnPage.quotaSnapshots, []);
+    assert.equal(emptyTurnPage.nextCursor, undefined);
+
+    assert.throws(() =>
+      ledgerPageResponseSchema.parse({
+        sessionId: "ses_ledger_1",
+        items: [],
+      }),
+    );
+    assert.throws(() =>
+      ledgerPageResponseSchema.parse({
+        sessionId: "ses_ledger_1",
+        items: [],
+        quotaSnapshots: [],
+        nextCursor: "",
+      }),
+    );
   });
 
   void it("projects compact turnSummarySchema without bodies and validates paginationQuerySchema and turnsPageResponseSchema", () => {

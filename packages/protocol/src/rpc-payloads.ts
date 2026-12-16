@@ -481,14 +481,14 @@ export type SessionTranscriptResponse = z.output<
   typeof sessionTranscriptResponseSchema
 >;
 
-export const sessionLedgerResponseSchema = z.object({
+export const ledgerPageResponseSchema = z.object({
   sessionId: sessionIdSchema,
+  turnId: turnIdSchema.optional(),
   items: z.array(usageLedgerEntrySchema),
-  quotaSnapshots: z.array(quotaSnapshotSchema).default([]),
+  quotaSnapshots: z.array(quotaSnapshotSchema),
+  nextCursor: z.string().min(1).optional(),
 });
-export type SessionLedgerResponse = z.output<
-  typeof sessionLedgerResponseSchema
->;
+export type LedgerPageResponse = z.output<typeof ledgerPageResponseSchema>;
 
 export const doctorCallerEnvInputSchema = z.object({
   archiveMode: archiveModeSchema,

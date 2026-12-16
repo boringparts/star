@@ -383,6 +383,8 @@ void test(
   type InvokeAndWaitInput,
   type InvokeAndWaitResult,
   type InvokeResult,
+  type LedgerPageResponse,
+  type ListLedgerInput,
   type ListModelsInput,
   type ListSessionsResponse,
   type ListTurnsInput,
@@ -397,7 +399,6 @@ void test(
   type SendTurnAndWaitInput,
   type SendTurnAndWaitResult,
   type SendTurnResult,
-  type SessionLedgerResponse,
   type SessionStatusResponse,
   type SessionTranscriptIndexResponse,
   type StarClient,
@@ -595,10 +596,13 @@ async function exerciseTypes(): Promise<void> {
         void fileRes.outputPath;
       }
     }
-    const ledger: SessionLedgerResponse = await client.getSessionLedger({
-      sessionId: first.sessionId,
-    });
+    const ledgerInput: ListLedgerInput = {
+      id: first.sessionId,
+      limit: 10,
+    };
+    const ledger: LedgerPageResponse = await client.listLedger(ledgerInput);
     void ledger.quotaSnapshots;
+    void ledger.nextCursor;
     const exportInput: ExportSessionInput = {
       sessionId: first.sessionId,
       outputDir: "/tmp/export-out",
@@ -1186,11 +1190,14 @@ const ledgerCli = JSON.parse(
     encoding: "utf8",
   }),
 );
-const ledgerSdk = await sdk.getSessionLedger({ sessionId });
+const ledgerSdk = await sdk.listLedger({ sessionId });
 assert.deepStrictEqual(ledgerCli.data, ledgerSdk);
 assert.equal(ledgerSdk.items.length, 1);
 assert.equal(ledgerSdk.items[0].turnId, turnId);
 assert.equal(ledgerSdk.items[0].cost, undefined);
+const ledgerTurnSdk = await sdk.listLedger({ id: turnId });
+assert.equal(ledgerTurnSdk.turnId, turnId);
+assert.deepStrictEqual(ledgerTurnSdk.items, ledgerSdk.items);
 
 const packedExportSdkDir = path.join(path.dirname(repoDir), "packed-export-sdk");
 const packedExportCliDir = path.join(path.dirname(repoDir), "packed-export-cli");

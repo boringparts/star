@@ -1042,19 +1042,33 @@ export function createDaemonApp(
     .get(
       "/v1/sessions/:sessionId/ledger",
       zValidator("param", sessionIdParamSchema),
+      zValidator("query", paginationQuerySchema),
       (c) => {
         const { sessionId } = c.req.valid("param");
-        const ledger = coordinator.getSessionLedger(sessionId);
-        if (ledger === undefined) {
-          return c.json(
-            {
-              code: "SESSION_NOT_FOUND",
-              message: `Session '${sessionId}' not found.`,
-            },
-            404,
-          );
+        const query = c.req.valid("query");
+        const outcome = coordinator.listSessionLedgerChecked(sessionId, query);
+        if (!outcome.ok) {
+          return outcome.error.status === 404
+            ? c.json(outcome.error.body, 404)
+            : c.json(outcome.error.body, 400);
         }
-        return c.json(ledger, 200);
+        return c.json(outcome.body, 200);
+      },
+    )
+    .get(
+      "/v1/turns/:turnId/ledger",
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (c) => {
+        const { turnId } = c.req.valid("param");
+        const query = c.req.valid("query");
+        const outcome = coordinator.listTurnLedgerChecked(turnId, query);
+        if (!outcome.ok) {
+          return outcome.error.status === 404
+            ? c.json(outcome.error.body, 404)
+            : c.json(outcome.error.body, 400);
+        }
+        return c.json(outcome.body, 200);
       },
     )
     .get(

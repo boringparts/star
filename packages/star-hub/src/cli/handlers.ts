@@ -8,6 +8,7 @@ import {
   hubSessionDetailResponseSchema,
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
+  ledgerPageResponseSchema,
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
   transcriptRecordSchema,
@@ -21,6 +22,7 @@ import {
   type HubSessionDetailResponse,
   type HubSessionsResponse,
   type HubTurnDetailResponse,
+  type LedgerPageResponse,
   type MilestoneEvent,
   type ToolCallDetailResponse,
   type ToolsPageResponse,
@@ -579,6 +581,95 @@ export async function executeTurnCommand(
   );
 }
 
+async function executeScopedHubQuery<T>(options: {
+  readonly id: string;
+  readonly fetchBySession: () => Promise<HubQueryResult<T>>;
+  readonly fetchByTurn: () => Promise<HubQueryResult<T>>;
+}): Promise<HubQueryResult<T>> {
+  if (options.id.startsWith("trn_")) {
+    const first = await options.fetchByTurn();
+    if (
+      first.kind === "failure" &&
+      first.statusCode === 404 &&
+      first.serverCode === "TURN_NOT_FOUND"
+    ) {
+      const second = await options.fetchBySession();
+      if (
+        second.kind === "failure" &&
+        second.statusCode === 404 &&
+        second.serverCode === "SESSION_NOT_FOUND"
+      ) {
+        return first;
+      }
+      return second;
+    }
+    return first;
+  }
+
+  const first = await options.fetchBySession();
+  if (
+    first.kind === "failure" &&
+    first.statusCode === 404 &&
+    first.serverCode === "SESSION_NOT_FOUND"
+  ) {
+    const second = await options.fetchByTurn();
+    if (
+      second.kind === "failure" &&
+      second.statusCode === 404 &&
+      second.serverCode === "TURN_NOT_FOUND"
+    ) {
+      return first;
+    }
+    return second;
+  }
+  return first;
+}
+
+/** Queries `GET /api/v1/{sessions/:id|turns/:id}/ledger` via `hc<HubApi>` with prefix-hint fallback. */
+export async function executeLedgerCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly id: string;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<LedgerPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const query = {
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      };
+      const init = requestInit(headers, signal);
+      return executeScopedHubQuery({
+        id: input.id,
+        fetchBySession: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v1.sessions[":sessionId"].ledger.$get(
+              { param: { sessionId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: ledgerPageResponseSchema,
+          }),
+        fetchByTurn: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v1.turns[":turnId"].ledger.$get(
+              { param: { turnId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: ledgerPageResponseSchema,
+          }),
+      });
+    },
+  );
+}
+
 export type HubMilestoneStreamItem =
   | { readonly kind: "milestone"; readonly event: MilestoneEvent }
   | HubConnectionFailure;
@@ -765,64 +856,29 @@ export async function executeToolsCommand(
         ...(input.limit !== undefined ? { limit: input.limit } : {}),
       };
       const init = requestInit(headers, signal);
-      const fetchBySession = async () =>
-        parseHubJsonResponse({
-          response: await client.api.v1.sessions[":sessionId"].tools.$get(
-            { param: { sessionId: input.id }, query },
-            init,
-          ),
-          baseUrl,
-          signal,
-          schema: toolsPageResponseSchema,
-        });
-      const fetchByTurn = async () =>
-        parseHubJsonResponse({
-          response: await client.api.v1.turns[":turnId"].tools.$get(
-            { param: { turnId: input.id }, query },
-            init,
-          ),
-          baseUrl,
-          signal,
-          schema: toolsPageResponseSchema,
-        });
-
-      if (input.id.startsWith("trn_")) {
-        const first = await fetchByTurn();
-        if (
-          first.kind === "failure" &&
-          first.statusCode === 404 &&
-          first.serverCode === "TURN_NOT_FOUND"
-        ) {
-          const second = await fetchBySession();
-          if (
-            second.kind === "failure" &&
-            second.statusCode === 404 &&
-            second.serverCode === "SESSION_NOT_FOUND"
-          ) {
-            return first;
-          }
-          return second;
-        }
-        return first;
-      }
-
-      const first = await fetchBySession();
-      if (
-        first.kind === "failure" &&
-        first.statusCode === 404 &&
-        first.serverCode === "SESSION_NOT_FOUND"
-      ) {
-        const second = await fetchByTurn();
-        if (
-          second.kind === "failure" &&
-          second.statusCode === 404 &&
-          second.serverCode === "TURN_NOT_FOUND"
-        ) {
-          return first;
-        }
-        return second;
-      }
-      return first;
+      return executeScopedHubQuery({
+        id: input.id,
+        fetchBySession: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v1.sessions[":sessionId"].tools.$get(
+              { param: { sessionId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: toolsPageResponseSchema,
+          }),
+        fetchByTurn: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v1.turns[":turnId"].tools.$get(
+              { param: { turnId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: toolsPageResponseSchema,
+          }),
+      });
     },
   );
 }
@@ -846,64 +902,29 @@ export async function executeToolCommand(
     async ({ client, baseUrl, headers, signal }) => {
       const query = { toolCallId: input.toolCallId };
       const init = requestInit(headers, signal);
-      const fetchBySession = async () =>
-        parseHubJsonResponse({
-          response: await client.api.v1.sessions[":sessionId"].tool.$get(
-            { param: { sessionId: input.id }, query },
-            init,
-          ),
-          baseUrl,
-          signal,
-          schema: toolCallDetailResponseSchema,
-        });
-      const fetchByTurn = async () =>
-        parseHubJsonResponse({
-          response: await client.api.v1.turns[":turnId"].tool.$get(
-            { param: { turnId: input.id }, query },
-            init,
-          ),
-          baseUrl,
-          signal,
-          schema: toolCallDetailResponseSchema,
-        });
-
-      if (input.id.startsWith("trn_")) {
-        const first = await fetchByTurn();
-        if (
-          first.kind === "failure" &&
-          first.statusCode === 404 &&
-          first.serverCode === "TURN_NOT_FOUND"
-        ) {
-          const second = await fetchBySession();
-          if (
-            second.kind === "failure" &&
-            second.statusCode === 404 &&
-            second.serverCode === "SESSION_NOT_FOUND"
-          ) {
-            return first;
-          }
-          return second;
-        }
-        return first;
-      }
-
-      const first = await fetchBySession();
-      if (
-        first.kind === "failure" &&
-        first.statusCode === 404 &&
-        first.serverCode === "SESSION_NOT_FOUND"
-      ) {
-        const second = await fetchByTurn();
-        if (
-          second.kind === "failure" &&
-          second.statusCode === 404 &&
-          second.serverCode === "TURN_NOT_FOUND"
-        ) {
-          return first;
-        }
-        return second;
-      }
-      return first;
+      return executeScopedHubQuery({
+        id: input.id,
+        fetchBySession: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v1.sessions[":sessionId"].tool.$get(
+              { param: { sessionId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: toolCallDetailResponseSchema,
+          }),
+        fetchByTurn: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v1.turns[":turnId"].tool.$get(
+              { param: { turnId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: toolCallDetailResponseSchema,
+          }),
+      });
     },
   );
 }

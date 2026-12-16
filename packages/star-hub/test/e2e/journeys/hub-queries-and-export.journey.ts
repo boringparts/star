@@ -8,14 +8,15 @@ import {
 } from "node:fs";
 import path from "node:path";
 
-import type {
-  HubDiagnostics,
-  HubExportRecord,
-  HubModelsResponse,
-  HubNodesResponse,
-  HubSessionDetailResponse,
-  HubSessionsResponse,
-  TranscriptRecord,
+import {
+  ledgerPageResponseSchema,
+  type HubDiagnostics,
+  type HubExportRecord,
+  type HubModelsResponse,
+  type HubNodesResponse,
+  type HubSessionDetailResponse,
+  type HubSessionsResponse,
+  type TranscriptRecord,
 } from "@star/protocol";
 
 import {
@@ -262,22 +263,37 @@ const journey: CliJourney = {
         },
       },
       {
-        name: "14: logs session includes session-level null-turnId milestones",
+        name: "14: ledger session query",
+        args: ["ledger", "ses_alpha_multi"],
+        env: envHubA,
+      },
+      {
+        name: "15: ledger empty turn query",
+        args: ["ledger", "trn_alpha_2"],
+        env: envHubA,
+      },
+      {
+        name: "16: ledger text zero vs missing",
+        args: ["ledger", "trn_unknown_1", "--output", "text"],
+        env: envHubA,
+      },
+      {
+        name: "17: logs session includes session-level null-turnId milestones",
         args: ["logs", "ses_alpha_multi"],
         env: envHubA,
       },
       {
-        name: "15: logs turn-scoped text with --after-seq",
+        name: "18: logs turn-scoped text with --after-seq",
         args: ["logs", "trn_alpha_1", "--after-seq", "1", "--output", "text"],
         env: envHubA,
       },
       {
-        name: "16: logs empty session returns streamSuccess with zero records",
+        name: "19: logs empty session returns streamSuccess with zero records",
         args: ["logs", "ses_beta_1"],
         env: envHubA,
       },
       {
-        name: "17: logs unknown ID fails with notFound",
+        name: "20: logs unknown ID fails with notFound",
         args: ["logs", "ses_missing_journey"],
         env: envHubA,
       },
@@ -400,10 +416,32 @@ const journey: CliJourney = {
       readToken: state.hubA.readToken,
     });
 
-    // 14: logs session includes session.created/session.closed (turnId undefined) and ends with streamSuccess.
-    assert.equal(results[14]?.exitCode, 0, results[14]?.stderr);
-    assert.equal(results[14]?.stderr, "");
-    const logsSessionLines = (results[14]?.stdout ?? "")
+    // 14-16: ledger session, empty turn, and text zero-vs-missing assertions.
+    assert.equal(results[14]?.exitCode, 0);
+    const ledgerSession = ledgerPageResponseSchema.parse(
+      parseEnvelopeData(results[14]?.stdout ?? ""),
+    );
+    assert.equal(ledgerSession.items.length, 1);
+    assert.equal(ledgerSession.items[0]?.ledgerId, "ldg_alpha_1");
+    assert.equal(ledgerSession.quotaSnapshots[0]?.snapshotId, "qsn_alpha_oc");
+
+    assert.equal(results[15]?.exitCode, 0);
+    const ledgerEmptyTurn = ledgerPageResponseSchema.parse(
+      parseEnvelopeData(results[15]?.stdout ?? ""),
+    );
+    assert.equal(ledgerEmptyTurn.turnId, "trn_alpha_2");
+    assert.deepStrictEqual(ledgerEmptyTurn.items, []);
+    assert.deepStrictEqual(ledgerEmptyTurn.quotaSnapshots, []);
+
+    assert.equal(results[16]?.exitCode, 0);
+    assert.ok((results[16]?.stdout ?? "").includes("out=0"));
+    assert.ok((results[16]?.stdout ?? "").includes("cost=unknown"));
+    assert.ok((results[16]?.stdout ?? "").includes("incomplete=true"));
+
+    // 17: logs session includes session.created/session.closed (turnId undefined) and ends with streamSuccess.
+    assert.equal(results[17]?.exitCode, 0, results[17]?.stderr);
+    assert.equal(results[17]?.stderr, "");
+    const logsSessionLines = (results[17]?.stdout ?? "")
       .trim()
       .split(/\r?\n/u)
       .filter(Boolean)
@@ -432,15 +470,15 @@ const journey: CliJourney = {
       ],
     );
 
-    // 15: logs turn-scoped text mode prints [seq=2] line without JSON.
-    assert.equal(results[15]?.exitCode, 0, results[15]?.stderr);
-    assert.equal(results[15]?.stderr, "");
-    assert.match(results[15]?.stdout ?? "", /^\[seq=2\] .*Turn 1 accepted$/mu);
-    assert.equal((results[15]?.stdout ?? "").includes("streamSuccess"), false);
+    // 18: logs turn-scoped text mode prints [seq=2] line without JSON.
+    assert.equal(results[18]?.exitCode, 0, results[18]?.stderr);
+    assert.equal(results[18]?.stderr, "");
+    assert.match(results[18]?.stdout ?? "", /^\[seq=2\] .*Turn 1 accepted$/mu);
+    assert.equal((results[18]?.stdout ?? "").includes("streamSuccess"), false);
 
-    // 16: empty milestones stream returns 0 records and 1 streamSuccess.
-    assert.equal(results[16]?.exitCode, 0, results[16]?.stderr);
-    const emptyLogsLines = (results[16]?.stdout ?? "")
+    // 19: empty milestones stream returns 0 records and 1 streamSuccess.
+    assert.equal(results[19]?.exitCode, 0, results[19]?.stderr);
+    const emptyLogsLines = (results[19]?.stdout ?? "")
       .trim()
       .split(/\r?\n/u)
       .filter(Boolean)
@@ -448,10 +486,10 @@ const journey: CliJourney = {
     assert.equal(emptyLogsLines.filter((l) => l.kind === "record").length, 0);
     assert.equal(emptyLogsLines.at(-1)?.kind, "streamSuccess");
 
-    // 17: unknown ID fails exit 1 without streamSuccess.
-    assert.equal(results[17]?.exitCode, 1);
-    assert.equal((results[17]?.stdout ?? "").includes("streamSuccess"), false);
-    assert.match(results[17]?.stderr ?? "", /NOT_FOUND/u);
+    // 20: unknown ID fails exit 1 without streamSuccess.
+    assert.equal(results[20]?.exitCode, 1);
+    assert.equal((results[20]?.stdout ?? "").includes("streamSuccess"), false);
+    assert.match(results[20]?.stderr ?? "", /NOT_FOUND/u);
 
     // STOP BOTH HUBS completely before moving and verifying exported directories offline!
     await state.hubA.stop();

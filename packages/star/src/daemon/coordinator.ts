@@ -36,6 +36,7 @@ import {
   type InterruptResponse,
   type InvokeRequest,
   type InvokeResponse,
+  type LedgerPageResponse,
   type MilestoneEvent,
   type ModelsResponse,
   type ObservedTarget,
@@ -50,7 +51,6 @@ import {
   type SendTurnRequest,
   type SendTurnResponse,
   type SessionDetailResponse,
-  type SessionLedgerResponse,
   type SessionListQuery,
   type SessionListResponse,
   type SessionStatusResponse,
@@ -6048,22 +6048,96 @@ export class DaemonCoordinator {
     return { ok: true, found };
   }
 
-  getSessionLedger(sessionId: string): SessionLedgerResponse | undefined {
+  listSessionLedgerChecked(
+    sessionId: string,
+    query: PaginationQuery,
+  ):
+    | { readonly ok: true; readonly body: LedgerPageResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 400 | 404;
+          readonly body: DaemonErrorBody;
+        };
+      } {
     if (this.#storage.getSession(sessionId) === undefined) {
-      return undefined;
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
     }
-    const items = [...this.#storage.getSessionUsageLedger(sessionId)];
-    const snapshotIds = items
-      .map((entry) => entry.quotaSnapshotId)
-      .filter((id): id is string => id !== undefined);
-    const quotaSnapshots = [
-      ...this.#storage.getQuotaSnapshotsByIds(snapshotIds),
-    ];
-    return {
+    const result = this.#storage.listUsageLedgerPage({
+      scope: "session",
       sessionId,
-      items,
-      quotaSnapshots,
-    };
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+    });
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: result.code,
+            message: result.message,
+          },
+        },
+      };
+    }
+    return { ok: true, body: result.page };
+  }
+
+  listTurnLedgerChecked(
+    turnId: string,
+    query: PaginationQuery,
+  ):
+    | { readonly ok: true; readonly body: LedgerPageResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 400 | 404;
+          readonly body: DaemonErrorBody;
+        };
+      } {
+    const turn = this.#storage.getTurn(turnId);
+    if (turn === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TURN_NOT_FOUND",
+            message: `Turn '${turnId}' not found.`,
+          },
+        },
+      };
+    }
+    const result = this.#storage.listUsageLedgerPage({
+      scope: "turn",
+      sessionId: turn.sessionId,
+      turnId,
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+    });
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: result.code,
+            message: result.message,
+          },
+        },
+      };
+    }
+    return { ok: true, body: result.page };
   }
 
   /**
