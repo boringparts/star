@@ -56,11 +56,12 @@ import {
   hubNodeDetailResponseSchema,
   hubNodesQuerySchema,
   hubNodesResponseSchema,
+  hubRecordCountsSchema,
   hubSessionDetailResponseSchema,
   hubSessionsQuerySchema,
   hubSessionsResponseSchema,
-  hubTranscriptSliceQuerySchema,
   hubTurnDetailResponseSchema,
+  hubTurnSessionContextSchema,
   isExportRecordGap,
   isExportRecordIncomplete,
   isManagedSubagentEnv,
@@ -840,9 +841,10 @@ void describe("@star/protocol domain contracts", () => {
       nodeIdParamSchema.parse({ nodeId: "node-alpha" }).nodeId,
       "node-alpha",
     );
-    assert.deepStrictEqual(
-      hubTranscriptSliceQuerySchema.parse({ cursor: "10", limit: "25" }),
-      { cursor: 10, limit: 25 },
+    assert.equal(
+      "hubTranscriptSliceQuerySchema" in protocolExports,
+      false,
+      "hubTranscriptSliceQuerySchema must be removed from @star/protocol",
     );
 
     // RawCatalog must accept multi-provider same-name models while rejecting credentials/connection config.
@@ -1080,30 +1082,129 @@ void describe("@star/protocol domain contracts", () => {
       false,
     );
 
+    const counts = hubRecordCountsSchema.parse({
+      toolCallsCount: 2,
+      transcriptEntriesCount: 5,
+      transcriptGapsCount: 1,
+      milestonesCount: 3,
+      usageLedgerCount: 1,
+    });
+    assert.equal(counts.milestonesCount, 3);
+    assert.equal(
+      hubRecordCountsSchema.safeParse({
+        toolCallsCount: -1,
+        transcriptEntriesCount: 0,
+        transcriptGapsCount: 0,
+        milestonesCount: 0,
+        usageLedgerCount: 0,
+      }).success,
+      false,
+    );
+
+    const turnWithBodies = {
+      ...turn,
+      promptText: "Large prompt body",
+      resultText: "Large result body",
+    };
     const sessionDetail = hubSessionDetailResponseSchema.parse({
       session,
-      turns: [turn],
-      latestTurn: turn,
-      toolCalls: [],
-      transcriptEntries: [],
-      transcriptEntriesTotalCount: 0,
-      transcriptGapsCount: 0,
-      milestones: [],
-      usageLedger: [],
+      nodeLastHeartbeatAt: now,
+      latestTurn: toTurnSummary(turnWithBodies),
+      turnsCount: 1,
+      ...counts,
     });
     assert.equal(sessionDetail.session.summaryStatus, "idle");
+    assert.equal(sessionDetail.nodeLastHeartbeatAt, now);
+    assert.equal(sessionDetail.turnsCount, 1);
+    assert.equal(sessionDetail.latestTurn?.turnId, "trn_hub_1");
+    assert.equal(sessionDetail.latestTurn?.hasPromptText, true);
+    assert.equal(sessionDetail.latestTurn?.hasResultText, true);
+    assert.equal("promptText" in (sessionDetail.latestTurn ?? {}), false);
+    assert.equal("resultText" in (sessionDetail.latestTurn ?? {}), false);
+    for (const forbiddenKey of [
+      "turns",
+      "toolCalls",
+      "transcriptEntries",
+      "transcriptEntriesTotalCount",
+      "nextTranscriptCursor",
+      "milestones",
+      "usageLedger",
+    ] as const) {
+      assert.equal(forbiddenKey in sessionDetail, false);
+    }
+
+    const emptySessionDetail = hubSessionDetailResponseSchema.parse({
+      session: {
+        ...session,
+        summaryStatus: "created" as const,
+        turnCount: 0,
+        latestTurnId: undefined,
+        latestTurnStatus: undefined,
+      },
+      turnsCount: 0,
+      toolCallsCount: 0,
+      transcriptEntriesCount: 0,
+      transcriptGapsCount: 0,
+      milestonesCount: 1,
+      usageLedgerCount: 0,
+    });
+    assert.equal(emptySessionDetail.turnsCount, 0);
+    assert.equal(emptySessionDetail.latestTurn, undefined);
+
+    const sessionContext = hubTurnSessionContextSchema.parse({
+      sessionId: session.sessionId,
+      nodeId: session.nodeId,
+      lifecycle: session.lifecycle,
+      executionTarget: session.executionTarget,
+      effortSelection: session.effortSelection,
+      workspace: session.workspace,
+      archiveMode: session.archiveMode,
+      archiveHubUrl: session.archiveHubUrl,
+      summaryStatus: "idle",
+      latestTurnId: "trn_later",
+      latestTurnStatus: "running",
+    });
+    assert.equal("summaryStatus" in sessionContext, false);
+    assert.equal("latestTurnId" in sessionContext, false);
+    assert.equal("latestTurnStatus" in sessionContext, false);
 
     const turnDetail = hubTurnDetailResponseSchema.parse({
-      session,
-      turn,
-      toolCalls: [],
-      transcriptEntries: [],
-      transcriptEntriesTotalCount: 0,
+      sessionContext,
+      nodeLastHeartbeatAt: now,
+      turn: turnWithBodies,
+      toolCallsCount: 1,
+      transcriptEntriesCount: 3,
       transcriptGapsCount: 0,
-      milestones: [],
-      usageLedger: [],
+      milestonesCount: 2,
+      usageLedgerCount: 1,
     });
     assert.equal(turnDetail.turn.turnId, "trn_hub_1");
+    assert.equal(turnDetail.turn.promptText, "Large prompt body");
+    assert.equal(turnDetail.turn.resultText, "Large result body");
+    assert.equal(turnDetail.nodeLastHeartbeatAt, now);
+    for (const forbiddenKey of [
+      "session",
+      "toolCalls",
+      "transcriptEntries",
+      "transcriptEntriesTotalCount",
+      "nextTranscriptCursor",
+      "milestones",
+      "usageLedger",
+    ] as const) {
+      assert.equal(forbiddenKey in turnDetail, false);
+    }
+    assert.equal(
+      hubTurnDetailResponseSchema.safeParse({
+        session,
+        turn,
+        toolCallsCount: 0,
+        transcriptEntriesCount: 0,
+        transcriptGapsCount: 0,
+        milestonesCount: 0,
+        usageLedgerCount: 0,
+      }).success,
+      false,
+    );
   });
 
   void it("validates Hub query, pagination, export record, and safe attachment export path contracts", () => {

@@ -23,7 +23,11 @@ import {
   hubSessionDetailResponseSchema,
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
+  ledgerPageResponseSchema,
+  toolsPageResponseSchema,
+  transcriptPageResponseSchema,
   transcriptRecordSchema,
+  turnsPageResponseSchema,
 } from "@star/protocol";
 
 import { installCliPackages, type InstalledClis } from "./cli-install.ts";
@@ -1412,23 +1416,27 @@ export async function runJointArtifactAcceptance(
 
     const hubBPrimaryDetail = await runStarHub(
       hubB,
-      ["session", sesHubB.session.sessionId, "--limit", "500"],
+      ["session", sesHubB.session.sessionId],
       "hubB primary session detail after restart",
       (raw) => hubSessionDetailResponseSchema.parse(raw),
     );
-    assert.equal(hubBPrimaryDetail.turns.length, 1);
+    assert.equal(hubBPrimaryDetail.turnsCount, 1);
 
     const hubBRecoveryDetail = await runStarHub(
       hubB,
-      ["session", ephemRecoverySes.session.sessionId, "--limit", "500"],
+      ["session", ephemRecoverySes.session.sessionId],
       "hubB recovery session detail after restart",
       (raw) => hubSessionDetailResponseSchema.parse(raw),
     );
-    assert.equal(hubBRecoveryDetail.turns.length, 1);
+    assert.equal(hubBRecoveryDetail.turnsCount, 1);
+    const hubBRecoveryTranscript = await runStarHub(
+      hubB,
+      ["transcript", ephemRecoverySes.session.sessionId, "--limit", "500"],
+      "hubB recovery session transcript after restart",
+      (raw) => transcriptPageResponseSchema.parse(raw),
+    );
     assert.ok(
-      hubBRecoveryDetail.transcriptEntries.some(
-        (entry) => entry.kind === "attachment",
-      ),
+      hubBRecoveryTranscript.items.some((entry) => entry.kind === "attachment"),
     );
 
     const hubBExportDir = path.join(nodeCtx.rootDir, "hub-b-export");
@@ -1716,14 +1724,39 @@ export async function runJointArtifactAcceptance(
 
     const sessionDetail = await runStarHub(
       hubA,
-      ["session", sessionId, "--limit", "500"],
+      ["session", sessionId],
       "session detail",
       (raw) => hubSessionDetailResponseSchema.parse(raw),
     );
-    assert.equal(sessionDetail.turns.length, 2);
-    assert.ok(sessionDetail.toolCalls.length >= 2);
+    assert.equal(sessionDetail.turnsCount, 2);
+    assert.equal(sessionDetail.latestTurn?.turnId, turn2Id);
+    assert.ok(sessionDetail.toolCallsCount >= 2);
     assert.ok(sessionDetail.transcriptGapsCount >= 1);
-    assert.ok(sessionDetail.usageLedger.length >= 2);
+    assert.ok(sessionDetail.usageLedgerCount >= 2);
+
+    const turnsPage = await runStarHub(
+      hubA,
+      ["turns", sessionId],
+      "session turns",
+      (raw) => turnsPageResponseSchema.parse(raw),
+    );
+    assert.equal(turnsPage.items.length, 2);
+
+    const toolsPage = await runStarHub(
+      hubA,
+      ["tools", sessionId],
+      "session tools",
+      (raw) => toolsPageResponseSchema.parse(raw),
+    );
+    assert.ok(toolsPage.items.length >= 2);
+
+    const ledgerPage = await runStarHub(
+      hubA,
+      ["ledger", sessionId],
+      "session ledger",
+      (raw) => ledgerPageResponseSchema.parse(raw),
+    );
+    assert.ok(ledgerPage.items.length >= 2);
 
     const turn1Detail = await runStarHub(
       hubA,
@@ -1732,6 +1765,8 @@ export async function runJointArtifactAcceptance(
       (raw) => hubTurnDetailResponseSchema.parse(raw),
     );
     assert.equal(turn1Detail.turn.turnId, turn1Id);
+    assert.equal(turn1Detail.sessionContext.sessionId, sessionId);
+    assert.equal("summaryStatus" in turn1Detail.sessionContext, false);
     const turn2Detail = await runStarHub(
       hubA,
       ["turn", turn2Id],
@@ -1837,13 +1872,17 @@ export async function runJointArtifactAcceptance(
     assert.equal(hubLogsUnknownId.exitCode, 1);
     assert.equal(hubLogsUnknownId.stdout.includes("streamSuccess"), false);
 
-    const assistantIndex = sessionDetail.transcriptEntries.find(
+    const transcriptPage = await runStarHub(
+      hubA,
+      ["transcript", sessionId, "--limit", "500"],
+      "session transcript",
+      (raw) => transcriptPageResponseSchema.parse(raw),
+    );
+    const assistantIndex = transcriptPage.items.find(
       (entry) => entry.kind === "assistant_message",
     );
-    const gapIndex = sessionDetail.transcriptEntries.find(
-      (entry) => entry.kind === "gap",
-    );
-    const attachmentIndex = sessionDetail.transcriptEntries.find(
+    const gapIndex = transcriptPage.items.find((entry) => entry.kind === "gap");
+    const attachmentIndex = transcriptPage.items.find(
       (entry) => entry.kind === "attachment",
     );
     assert.ok(assistantIndex !== undefined);
@@ -2034,7 +2073,28 @@ export async function runJointArtifactAcceptance(
         "env-only star-hub session",
         (raw) => hubSessionDetailResponseSchema.parse(raw),
       );
-      const envAssistantIdx = envSessionDetail.transcriptEntries.find(
+      assert.equal(envSessionDetail.turnsCount, 2);
+
+      const envTranscriptCli = await runCliSubprocess(
+        starHubBinPath,
+        ["transcript", sessionId, "--limit", "500"],
+        {
+          cwd: standaloneEmptyDir,
+          env: envHubVars,
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(
+        envTranscriptCli.exitCode,
+        0,
+        envTranscriptCli.stderr || envTranscriptCli.stdout,
+      );
+      const envTranscript = parseCliDataEnvelope(
+        envTranscriptCli.stdout,
+        "env-only star-hub transcript",
+        (raw) => transcriptPageResponseSchema.parse(raw),
+      );
+      const envAssistantIdx = envTranscript.items.find(
         (e) => e.kind === "assistant_message",
       );
       assert.ok(envAssistantIdx !== undefined);

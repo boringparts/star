@@ -12,7 +12,10 @@ import {
   hubSessionDetailResponseSchema,
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
+  toolsPageResponseSchema,
+  transcriptPageResponseSchema,
   transcriptRecordSchema,
+  turnsPageResponseSchema,
   type CatalogModel,
   type DaemonDiagnostics,
   type ObservedTarget,
@@ -1184,31 +1187,50 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
       for (const [pathKey, info] of completedPaths) {
         const sessDetail = await runStarHub(
-          ["session", info.sessionId, "--limit", "1000"],
+          ["session", info.sessionId],
           `session ${pathKey}`,
           (raw) => hubSessionDetailResponseSchema.parse(raw),
         );
         assert.equal(
-          sessDetail.turns.length,
+          sessDetail.turnsCount,
           2,
           `${pathKey}: expected 2 turns on Hub`,
         );
-        assert.ok(
-          sessDetail.turns.every((turn) => turn.status === "completed"),
-          `${pathKey}: expected all Hub session turns to be 'completed', got ${sessDetail.turns.map((t) => `${t.turnId}=${t.status}`).join(", ")}`,
+        const sessTurns = await runStarHub(
+          ["turns", info.sessionId],
+          `turns ${pathKey}`,
+          (raw) => turnsPageResponseSchema.parse(raw),
+        );
+        assert.equal(
+          sessTurns.items.length,
+          2,
+          `${pathKey}: expected 2 turn summaries on Hub`,
         );
         assert.ok(
-          sessDetail.toolCalls.length >= 2,
-          `${pathKey}: expected >= 2 toolCalls on Hub session, got ${String(sessDetail.toolCalls.length)}`,
+          sessTurns.items.every((turn) => turn.status === "completed"),
+          `${pathKey}: expected all Hub session turns to be 'completed', got ${sessTurns.items.map((t) => `${t.turnId}=${t.status}`).join(", ")}`,
+        );
+        assert.ok(
+          sessDetail.toolCallsCount >= 2,
+          `${pathKey}: expected >= 2 toolCalls on Hub session, got ${String(sessDetail.toolCallsCount)}`,
+        );
+        const sessTools = await runStarHub(
+          ["tools", info.sessionId, "--limit", "1000"],
+          `tools ${pathKey}`,
+          (raw) => toolsPageResponseSchema.parse(raw),
+        );
+        assert.ok(
+          sessTools.items.length >= 2,
+          `${pathKey}: expected >= 2 tools items on Hub session, got ${String(sessTools.items.length)}`,
         );
 
         const t1Detail = await runStarHub(
-          ["turn", info.turn1Id, "--limit", "1000"],
+          ["turn", info.turn1Id],
           `turn1 ${pathKey}`,
           (raw) => hubTurnDetailResponseSchema.parse(raw),
         );
         const t2Detail = await runStarHub(
-          ["turn", info.turn2Id, "--limit", "1000"],
+          ["turn", info.turn2Id],
           `turn2 ${pathKey}`,
           (raw) => hubTurnDetailResponseSchema.parse(raw),
         );
@@ -1225,15 +1247,20 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
           `${pathKey}: Hub turn2 expected status 'completed', got '${t2Detail.turn.status}'`,
         );
         assert.ok(
-          t1Detail.toolCalls.length >= 1,
-          `${pathKey}: expected >= 1 toolCall on Hub turn1, got ${String(t1Detail.toolCalls.length)}`,
+          t1Detail.toolCallsCount >= 1,
+          `${pathKey}: expected >= 1 toolCall on Hub turn1, got ${String(t1Detail.toolCallsCount)}`,
         );
         assert.ok(
-          t2Detail.toolCalls.length >= 1,
-          `${pathKey}: expected >= 1 toolCall on Hub turn2, got ${String(t2Detail.toolCalls.length)}`,
+          t2Detail.toolCallsCount >= 1,
+          `${pathKey}: expected >= 1 toolCall on Hub turn2, got ${String(t2Detail.toolCallsCount)}`,
         );
 
-        const firstPromptEntry = sessDetail.transcriptEntries.find(
+        const sessTranscript = await runStarHub(
+          ["transcript", info.sessionId, "--limit", "1000"],
+          `transcript ${pathKey}`,
+          (raw) => transcriptPageResponseSchema.parse(raw),
+        );
+        const firstPromptEntry = sessTranscript.items.find(
           (item) => item.kind === "user_prompt",
         );
         if (firstPromptEntry !== undefined) {
@@ -1245,16 +1272,16 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
           assert.equal(entryDetail.entryId, firstPromptEntry.entryId);
         }
 
-        const attachmentsInSession = sessDetail.transcriptEntries.filter(
+        const attachmentsInSession = sessTranscript.items.filter(
           (item) => item.attachment !== undefined,
         ).length;
         const existing = reportByPath.get(pathKey)!;
         reportByPath.set(pathKey, {
           ...existing,
           hubArchiveVerified: true,
-          hubToolCallsCount: sessDetail.toolCalls.length,
-          hubTurn1ToolCallsCount: t1Detail.toolCalls.length,
-          hubTurn2ToolCallsCount: t2Detail.toolCalls.length,
+          hubToolCallsCount: sessDetail.toolCallsCount,
+          hubTurn1ToolCallsCount: t1Detail.toolCallsCount,
+          hubTurn2ToolCallsCount: t2Detail.toolCallsCount,
           hubAttachmentsCount: attachmentsInSession,
         });
       }

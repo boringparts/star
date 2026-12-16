@@ -18,7 +18,12 @@ import {
   hubDiagnosticsSchema,
   hubExportRecordSchema,
   hubMilestonesListResponseSchema,
+  hubSessionDetailResponseSchema,
+  hubTurnDetailResponseSchema,
   isSafeRelativeExportPath,
+  ledgerPageResponseSchema,
+  toolsPageResponseSchema,
+  transcriptPageResponseSchema,
   turnsPageResponseSchema,
 } from "@star/protocol";
 import { hc } from "hono/client";
@@ -164,19 +169,36 @@ export async function verifyHubRpcCompileContracts(
   if (sessionRes.status === 200) {
     const detail = await sessionRes.json();
     assert.equal(detail.session.sessionId, "ses_1");
+    assert.equal(typeof detail.turnsCount, "number");
     // @ts-expect-error nonExistentField does not exist on HubSessionDetailResponse
     const badSessionField: unknown = detail.nonExistentField;
     assert.equal(badSessionField, undefined);
-  } else if (sessionRes.status === 400) {
-    const err = await sessionRes.json();
-    assert.equal(typeof err.code, "string");
-    // @ts-expect-error nonExistentValidationProp does not exist on ValidationErrorBody
-    const badValField: unknown = err.nonExistentValidationProp;
-    assert.equal(badValField, undefined);
+    // @ts-expect-error turns array was removed from HubSessionDetailResponse
+    const badTurnsField: unknown = detail.turns;
+    assert.equal(badTurnsField, undefined);
   }
 
   await client.api.v1.sessions[":sessionId"].$get(
+    // @ts-expect-error slice query parameters are removed from Hub session detail
     { param: { sessionId: "ses_1" }, query: { cursor: "0", limit: "10" } },
+    { headers: makeAuthHeaders(READ_TOKEN) },
+  );
+
+  const turnRes = await client.api.v1.turns[":turnId"].$get(
+    { param: { turnId: "trn_1" } },
+    { headers: makeAuthHeaders(READ_TOKEN) },
+  );
+  if (turnRes.status === 200) {
+    const turnDetail = await turnRes.json();
+    assert.equal(turnDetail.turn.turnId, "trn_1");
+    // @ts-expect-error session was replaced by sessionContext on HubTurnDetailResponse
+    const badTurnSession: unknown = turnDetail.session;
+    assert.equal(badTurnSession, undefined);
+  }
+
+  await client.api.v1.turns[":turnId"].$get(
+    // @ts-expect-error slice query parameters are removed from Hub turn detail
+    { param: { turnId: "trn_1" }, query: { cursor: "0", limit: "10" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
 
@@ -191,6 +213,12 @@ export async function verifyHubRpcCompileContracts(
     // @ts-expect-error nonExistentNodesProp does not exist on HubNodesResponse
     const badNodesProp: unknown = nodesBody.nonExistentNodesProp;
     assert.equal(badNodesProp, undefined);
+  } else if (nodesRes.status === 400) {
+    const err = await nodesRes.json();
+    assert.equal(typeof err.code, "string");
+    // @ts-expect-error nonExistentValidationProp does not exist on ValidationErrorBody
+    const badValField: unknown = err.nonExistentValidationProp;
+    assert.equal(badValField, undefined);
   }
 
   const modelsRes = await client.api.v1.models.$get(
@@ -1137,33 +1165,118 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(lateFinalRes.status, 200);
 
-      // 6. Readback verification with READ_TOKEN.
+      // 6. Readback verification with READ_TOKEN (slim details + on-demand drill-down endpoints).
       const sessionRes = await client.api.v1.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_multi_1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(sessionRes.status, 200);
       if (sessionRes.status === 200) {
-        const detail = await sessionRes.json();
+        const rawDetail = (await sessionRes.json()) as Record<string, unknown>;
+        const detail = hubSessionDetailResponseSchema.parse(rawDetail);
         // Closed session with failed Turn 2 must derive summaryStatus = "closed", while Turn 2 stays "failed".
         assert.equal(detail.session.summaryStatus, "closed");
-        assert.equal(detail.turns[0]?.status, "completed");
-        assert.equal(detail.turns[1]?.status, "failed");
+        assert.equal(detail.nodeLastHeartbeatAt, t3);
+        assert.equal(detail.turnsCount, 2);
+        assert.equal(detail.latestTurn?.turnId, "trn_m2");
+        assert.equal(detail.latestTurn?.status, "failed");
+        assert.equal(detail.toolCallsCount, 2);
+        assert.equal(detail.transcriptEntriesCount, 8);
         assert.equal(detail.transcriptGapsCount, 1);
-        const childToolCall = detail.toolCalls.find(
+        assert.equal(detail.milestonesCount, 2);
+        assert.equal(detail.usageLedgerCount, 1);
+        for (const forbiddenKey of [
+          "turns",
+          "toolCalls",
+          "transcriptEntries",
+          "transcriptEntriesTotalCount",
+          "nextTranscriptCursor",
+          "milestones",
+          "usageLedger",
+        ]) {
+          assert.equal(forbiddenKey in rawDetail, false);
+        }
+      }
+
+      const sessionTurnsRes = await client.api.v1.sessions[
+        ":sessionId"
+      ].turns.$get(
+        { param: { sessionId: "ses_multi_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(sessionTurnsRes.status, 200);
+      if (sessionTurnsRes.status === 200) {
+        const turnsPage = turnsPageResponseSchema.parse(
+          await sessionTurnsRes.json(),
+        );
+        assert.equal(turnsPage.items[0]?.status, "completed");
+        assert.equal(turnsPage.items[1]?.status, "failed");
+      }
+
+      const sessionToolsRes = await client.api.v1.sessions[
+        ":sessionId"
+      ].tools.$get(
+        { param: { sessionId: "ses_multi_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(sessionToolsRes.status, 200);
+      if (sessionToolsRes.status === 200) {
+        const toolsPage = toolsPageResponseSchema.parse(
+          await sessionToolsRes.json(),
+        );
+        const childToolCall = toolsPage.items.find(
           (tc) => tc.toolCallId === "tc_child",
         );
         assert.equal(childToolCall?.parentToolCallId, "tc_parent");
+      }
+
+      const sessionLedgerRes = await client.api.v1.sessions[
+        ":sessionId"
+      ].ledger.$get(
+        { param: { sessionId: "ses_multi_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(sessionLedgerRes.status, 200);
+      if (sessionLedgerRes.status === 200) {
+        const ledgerPage = ledgerPageResponseSchema.parse(
+          await sessionLedgerRes.json(),
+        );
         assert.equal(
-          detail.usageLedger[0]?.cost?.source,
+          ledgerPage.items[0]?.cost?.source,
           "harness_reported_actual",
         );
-        assert.equal(detail.milestones.length, 2);
+      }
+
+      const sessionMilestonesRes = await client.api.v1.sessions[
+        ":sessionId"
+      ].milestones.$get(
+        { param: { sessionId: "ses_multi_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(sessionMilestonesRes.status, 200);
+      if (sessionMilestonesRes.status === 200) {
+        const milResp = hubMilestonesListResponseSchema.parse(
+          await sessionMilestonesRes.json(),
+        );
+        assert.equal(milResp.milestones.length, 2);
+      }
+
+      const sessionTranscriptRes = await client.api.v1.sessions[
+        ":sessionId"
+      ].transcript.$get(
+        { param: { sessionId: "ses_multi_1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(sessionTranscriptRes.status, 200);
+      if (sessionTranscriptRes.status === 200) {
+        const txPage = transcriptPageResponseSchema.parse(
+          await sessionTranscriptRes.json(),
+        );
         assert.deepStrictEqual(
-          detail.transcriptEntries.map((entry) => entry.sequence),
+          txPage.items.map((entry) => entry.sequence),
           [1, 2, 3, 4, 5, 6, 7, 8],
         );
-        const finalIndex = detail.transcriptEntries.find(
+        const finalIndex = txPage.items.find(
           (entry) => entry.entryId === "ent_s_final",
         );
         assert.deepStrictEqual(finalIndex?.replacesEquivalentEntryIds, [
@@ -1171,24 +1284,18 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         ]);
       }
 
-      // Transcript pagination slice & turn readback checks.
-      const pagedSessionRes = await client.api.v1.sessions[":sessionId"].$get(
-        {
-          param: { sessionId: "ses_multi_1" },
-          query: { cursor: "3", limit: "2" },
-        },
+      // Querying session detail with legacy ?cursor=...&limit=... ignores slicing and returns slim overview only.
+      const legacyQueryRes = await fetch(
+        `${hub.baseUrl}/api/v1/sessions/ses_multi_1?cursor=3&limit=2`,
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
-      assert.equal(pagedSessionRes.status, 200);
-      if (pagedSessionRes.status === 200) {
-        const paged = await pagedSessionRes.json();
-        assert.deepStrictEqual(
-          paged.transcriptEntries.map((entry) => entry.sequence),
-          [4, 5],
-        );
-        assert.equal(paged.transcriptEntriesTotalCount, 8);
-        assert.equal(paged.nextTranscriptCursor, "5");
-      }
+      assert.equal(legacyQueryRes.status, 200);
+      const legacyQueryBody = (await legacyQueryRes.json()) as Record<
+        string,
+        unknown
+      >;
+      assert.equal("transcriptEntries" in legacyQueryBody, false);
+      assert.equal("nextTranscriptCursor" in legacyQueryBody, false);
 
       const turn2Res = await client.api.v1.turns[":turnId"].$get(
         { param: { turnId: "trn_m2" } },
@@ -1196,12 +1303,21 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(turn2Res.status, 200);
       if (turn2Res.status === 200) {
-        const turn2Detail = await turn2Res.json();
+        const rawTurn2 = (await turn2Res.json()) as Record<string, unknown>;
+        const turn2Detail = hubTurnDetailResponseSchema.parse(rawTurn2);
+        assert.equal(turn2Detail.sessionContext.sessionId, "ses_multi_1");
+        assert.equal(turn2Detail.sessionContext.lifecycle, "closed");
+        assert.equal("session" in rawTurn2, false);
+        assert.equal(
+          "summaryStatus" in
+            (rawTurn2.sessionContext as Record<string, unknown>),
+          false,
+        );
         assert.equal(turn2Detail.turn.status, "failed");
         assert.equal(turn2Detail.turn.error?.code, "rate_limited");
         assert.equal(turn2Detail.turn.hasTranscriptGap, true);
         assert.equal(turn2Detail.transcriptGapsCount, 1);
-        assert.equal(turn2Detail.milestones[0]?.milestoneId, "mil_2");
+        assert.equal(turn2Detail.milestonesCount, 1);
       }
 
       // Immutable conflicts on usageLedger and terminal turn preserve original records.
@@ -1258,9 +1374,20 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       if (turn1VerifyRes.status === 200) {
         const turn1Detail = await turn1VerifyRes.json();
         assert.equal(turn1Detail.turn.status, "completed");
-        assert.equal(turn1Detail.usageLedger[0]?.cost?.rawAmount, 0.0025);
+        assert.equal(turn1Detail.usageLedgerCount, 1);
+      }
+      const turn1LedgerRes = await client.api.v1.turns[":turnId"].ledger.$get(
+        { param: { turnId: "trn_m1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(turn1LedgerRes.status, 200);
+      if (turn1LedgerRes.status === 200) {
+        const turn1Ledger = ledgerPageResponseSchema.parse(
+          await turn1LedgerRes.json(),
+        );
+        assert.equal(turn1Ledger.items[0]?.cost?.rawAmount, 0.0025);
         assert.equal(
-          turn1Detail.usageLedger[0]?.cost?.source,
+          turn1Ledger.items[0]?.cost?.source,
           "harness_reported_actual",
         );
       }
@@ -1604,7 +1731,17 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         const turnDetail = await afterStaleTurn.json();
         assert.equal(turnDetail.turn.status, "completed");
         assert.equal(turnDetail.turn.resultText, "final completed result");
-        assert.equal(turnDetail.session.summaryStatus, "idle");
+        assert.equal(turnDetail.sessionContext.lifecycle, "open");
+        assert.equal("summaryStatus" in turnDetail.sessionContext, false);
+      }
+      const afterStaleSession = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_r1" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(afterStaleSession.status, 200);
+      if (afterStaleSession.status === 200) {
+        const sesDetail = await afterStaleSession.json();
+        assert.equal(sesDetail.session.summaryStatus, "idle");
       }
 
       const afterStaleNode = await client.api.v1.nodes[":nodeId"].$get(
@@ -1698,7 +1835,16 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       if (offlineTurnRes.status === 200) {
         const offlineTurn = await offlineTurnRes.json();
         assert.equal(offlineTurn.turn.status, "unknown");
-        assert.equal(offlineTurn.session.summaryStatus, "unknown");
+        assert.equal(offlineTurn.sessionContext.lifecycle, "open");
+      }
+      const offlineSessionRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_r2_offline" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(offlineSessionRes.status, 200);
+      if (offlineSessionRes.status === 200) {
+        const offlineSession = await offlineSessionRes.json();
+        assert.equal(offlineSession.session.summaryStatus, "unknown");
       }
 
       // 4. Node rebuilt with same nodeId reports empty catalog & empty sessions -> archived history survives!
@@ -2264,7 +2410,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(rerouteSessionRes.status, 200);
       if (rerouteSessionRes.status === 200) {
         const detail = await rerouteSessionRes.json();
-        assert.equal(detail.turns.length, 1);
+        assert.equal(detail.turnsCount, 1);
         assert.equal(detail.session.executionTarget.harness, "codex");
       }
 
@@ -4373,29 +4519,31 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         );
       }
 
-      // getSessionDetail and getTurnDetail toolCalls must sort by UTC instant ASC.
-      const tzSesDetailRes = await client.api.v1.sessions[":sessionId"].$get(
+      // Paginated tools endpoint must sort by UTC instant ASC.
+      const tzSesToolsRes = await client.api.v1.sessions[
+        ":sessionId"
+      ].tools.$get(
         { param: { sessionId: "ses_tz_oldest" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
-      assert.equal(tzSesDetailRes.status, 200);
-      if (tzSesDetailRes.status === 200) {
-        const detail = await tzSesDetailRes.json();
+      assert.equal(tzSesToolsRes.status, 200);
+      if (tzSesToolsRes.status === 200) {
+        const toolsPage = await tzSesToolsRes.json();
         assert.deepStrictEqual(
-          detail.toolCalls.map((tc) => tc.toolCallId),
+          toolsPage.items.map((tc) => tc.toolCallId),
           ["tc_tz_1", "tc_tz_2", "tc_tz_3", "tc_tz_4"],
         );
       }
 
-      const tzTurnDetailRes = await client.api.v1.turns[":turnId"].$get(
+      const tzTurnToolsRes = await client.api.v1.turns[":turnId"].tools.$get(
         { param: { turnId: "trn_ses_tz_oldest" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
-      assert.equal(tzTurnDetailRes.status, 200);
-      if (tzTurnDetailRes.status === 200) {
-        const detail = await tzTurnDetailRes.json();
+      assert.equal(tzTurnToolsRes.status, 200);
+      if (tzTurnToolsRes.status === 200) {
+        const toolsPage = await tzTurnToolsRes.json();
         assert.deepStrictEqual(
-          detail.toolCalls.map((tc) => tc.toolCallId),
+          toolsPage.items.map((tc) => tc.toolCallId),
           ["tc_tz_1", "tc_tz_2", "tc_tz_3", "tc_tz_4"],
         );
       }
@@ -4602,7 +4750,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       if (turnDetailRes.status === 200) {
         const turnDetail = await turnDetailRes.json();
         assert.deepStrictEqual(turnDetail.turn.targetDivergence, divergence);
-        assert.equal(turnDetail.milestones[0]?.kind, "target_diverged");
+        assert.equal(turnDetail.milestonesCount, 1);
       }
 
       const sesDetailRes = await client.api.v1.sessions[":sessionId"].$get(
@@ -4613,7 +4761,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       if (sesDetailRes.status === 200) {
         const sesDetail = await sesDetailRes.json();
         assert.deepStrictEqual(
-          sesDetail.turns[0]?.targetDivergence,
+          sesDetail.latestTurn?.targetDivergence,
           divergence,
         );
       }
@@ -5511,4 +5659,572 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     assert.deepStrictEqual(emptyAfterBody.milestones, []);
     assert.equal(emptyAfterBody.hasMore, false);
   });
+
+  void it(
+    "keeps Hub session and turn detail payloads constant-sized across growing history, excludes latest-turn state from historical turns, handles empty sessions, and preserves drill-down parity",
+    { timeout: 30_000 },
+    async (t) => {
+      const dir = mkdtempSync(path.join(tmpdir(), "star-hub-slim-details-"));
+      const storage = new HubStorage({ dbPath: path.join(dir, "hub.sqlite") });
+      const app = createHubApp({
+        storage,
+        ingestToken: INGEST_TOKEN,
+        readToken: READ_TOKEN,
+      });
+      const server = serve({
+        fetch: app.fetch,
+        port: 0,
+        hostname: "127.0.0.1",
+      });
+      const baseUrl = await new Promise<string>((resolve) => {
+        server.once("listening", () => {
+          const addr = server.address();
+          if (addr === null || typeof addr === "string") {
+            throw new Error("Expected TCP address");
+          }
+          resolve(`http://127.0.0.1:${String(addr.port)}`);
+        });
+      });
+      t.after(() => {
+        server.close();
+        storage.close();
+        rmSync(dir, { recursive: true, force: true });
+      });
+
+      const client = hc<HubApi>(baseUrl);
+      const t0 = "2026-12-16T01:00:00.000Z";
+      const target = { harness: "codex", model: "gpt-5.4" };
+      const ws = {
+        mode: "inherit" as const,
+        requestedCwd: "/repo",
+        effectiveCwd: "/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+
+      // 1. Seed a known empty session with a session-level null-turnId milestone.
+      const emptyIngest = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-slim",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_slim_empty"),
+                session: {
+                  sessionId: "ses_slim_empty",
+                  nodeId: "node-slim",
+                  lifecycle: "open",
+                  summaryStatus: "created",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 0,
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [
+              {
+                factHash: sha256Hex("mil_slim_empty_created"),
+                milestone: {
+                  milestoneId: "mil_slim_empty_created",
+                  sessionId: "ses_slim_empty",
+                  sequence: 1,
+                  kind: "session.created",
+                  observedAt: t0,
+                  summary: "Empty session created",
+                },
+              },
+            ],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(emptyIngest.status, 200);
+
+      const emptySesRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_slim_empty" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(emptySesRes.status, 200);
+      const emptySes = hubSessionDetailResponseSchema.parse(
+        await emptySesRes.json(),
+      );
+      assert.equal(emptySes.turnsCount, 0);
+      assert.equal(emptySes.latestTurn, undefined);
+      assert.equal(emptySes.milestonesCount, 1);
+      assert.equal(emptySes.toolCallsCount, 0);
+      assert.equal(emptySes.transcriptEntriesCount, 0);
+      assert.equal(emptySes.transcriptGapsCount, 0);
+      assert.equal(emptySes.usageLedgerCount, 0);
+      assert.equal(emptySes.nodeLastHeartbeatAt, t0);
+
+      // 2. Seed a multi-turn session with Turn 1 (completed), then append 60 more turns with large prompts/replies/tools/entries/ledger.
+      const turn1Prompt = "TURN_1_SPECIFIC_PROMPT_ALPHA";
+      const turn1Reply = "TURN_1_SPECIFIC_REPLY_OMEGA";
+      const turn1PromptBuf = Buffer.from(turn1Prompt, "utf8");
+      const turn1ReplyBuf = Buffer.from(turn1Reply, "utf8");
+
+      const firstBatch = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-slim",
+            sentAt: t0,
+            blobs: [
+              {
+                blobHash: sha256Hex(turn1PromptBuf),
+                byteLength: turn1PromptBuf.byteLength,
+                encoding: "base64",
+                contentBase64: turn1PromptBuf.toString("base64"),
+              },
+              {
+                blobHash: sha256Hex(turn1ReplyBuf),
+                byteLength: turn1ReplyBuf.byteLength,
+                encoding: "base64",
+                contentBase64: turn1ReplyBuf.toString("base64"),
+              },
+            ],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_slim_long_v1"),
+                session: {
+                  sessionId: "ses_slim_long",
+                  nodeId: "node-slim",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_slim_001",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex("trn_slim_001"),
+                turn: {
+                  turnId: "trn_slim_001",
+                  sessionId: "ses_slim_long",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  promptText: turn1Prompt,
+                  resultText: turn1Reply,
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t0,
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: sha256Hex("ent_slim_1"),
+                entry: {
+                  entryId: "ent_slim_1",
+                  sessionId: "ses_slim_long",
+                  sequence: 1,
+                  turnId: "trn_slim_001",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentBlobHash: sha256Hex(turn1PromptBuf),
+                  byteLength: turn1PromptBuf.byteLength,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [
+              {
+                factHash: sha256Hex("tc_slim_1"),
+                toolCall: {
+                  toolCallId: "tc_slim_1",
+                  sessionId: "ses_slim_long",
+                  turnId: "trn_slim_001",
+                  toolName: "read_file",
+                  status: "completed",
+                  startedAt: t0,
+                  endedAt: t0,
+                  durationMs: 5,
+                  inputEntryId: "ent_slim_1",
+                  completeness: "complete",
+                },
+              },
+            ],
+            milestones: [
+              {
+                factHash: sha256Hex("mil_slim_ses_created"),
+                milestone: {
+                  milestoneId: "mil_slim_ses_created",
+                  sessionId: "ses_slim_long",
+                  sequence: 1,
+                  kind: "session.created",
+                  observedAt: t0,
+                  summary: "Long session created",
+                },
+              },
+              {
+                factHash: canonicalSha256({
+                  milestoneId: "mil_slim_t1",
+                  sessionId: "ses_slim_long",
+                  sequence: 2,
+                  turnId: "trn_slim_001",
+                  kind: "turn.status_changed",
+                  turnStatus: "completed",
+                  observedAt: t0,
+                  summary: "Turn 1 completed",
+                }),
+                milestone: {
+                  milestoneId: "mil_slim_t1",
+                  sessionId: "ses_slim_long",
+                  sequence: 2,
+                  turnId: "trn_slim_001",
+                  kind: "turn.status_changed",
+                  turnStatus: "completed",
+                  observedAt: t0,
+                  summary: "Turn 1 completed",
+                },
+              },
+            ],
+            usageLedger: [
+              {
+                factHash: sha256Hex("ldg_slim_1"),
+                entry: {
+                  ledgerId: "ldg_slim_1",
+                  nodeId: "node-slim",
+                  sessionId: "ses_slim_long",
+                  turnId: "trn_slim_001",
+                  harness: "codex",
+                  observedAt: t0,
+                  tokens: { totalTokens: 120 },
+                },
+              },
+            ],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(firstBatch.status, 200);
+
+      const initialSesText = await (
+        await client.api.v1.sessions[":sessionId"].$get(
+          { param: { sessionId: "ses_slim_long" } },
+          { headers: makeAuthHeaders(READ_TOKEN) },
+        )
+      ).text();
+      const initialTurn1Text = await (
+        await client.api.v1.turns[":turnId"].$get(
+          { param: { turnId: "trn_slim_001" } },
+          { headers: makeAuthHeaders(READ_TOKEN) },
+        )
+      ).text();
+
+      // Append 60 more turns with multi-KB prompts, replies, tool calls, transcript entries, gaps, milestones, and ledger rows.
+      const largeSecret = "UNRELATED_LARGE_HISTORY_BODY_".repeat(120);
+      const largeBuf = Buffer.from(largeSecret, "utf8");
+      const largeHash = sha256Hex(largeBuf);
+      const tLater = "2026-12-16T02:00:00.000Z";
+      const extraTurns: HubIngestBatchRequest["turns"][number][] = [];
+      const extraEntries: HubIngestBatchRequest["transcriptEntries"][number][] =
+        [];
+      const extraTools: HubIngestBatchRequest["toolCalls"][number][] = [];
+      const extraMilestones: HubIngestBatchRequest["milestones"][number][] = [];
+      const extraLedger: HubIngestBatchRequest["usageLedger"][number][] = [];
+      let seqCounter = 2;
+      let milSeqCounter = 3;
+
+      for (let i = 2; i <= 61; i += 1) {
+        const turnId = `trn_slim_${String(i).padStart(3, "0")}`;
+        const isLast = i === 61;
+        const promptBody = isLast
+          ? `FINAL_TURN_PROMPT_SHOULD_NOT_LEAK_${largeSecret}`
+          : `TURN_${String(i)}_PROMPT_${largeSecret}`;
+        const replyBody = isLast
+          ? `FINAL_TURN_REPLY_SHOULD_NOT_LEAK_${largeSecret}`
+          : `TURN_${String(i)}_REPLY_${largeSecret}`;
+        const turnObj = {
+          turnId,
+          sessionId: "ses_slim_long",
+          turnSeq: i,
+          status: isLast ? ("failed" as const) : ("completed" as const),
+          requestedTarget: target,
+          effortSelection: "harness_default" as const,
+          promptText: promptBody,
+          ...(isLast ? {} : { resultText: replyBody }),
+          ...(isLast
+            ? {
+                error: {
+                  code: "rate_limited" as const,
+                  message: "FINAL_TURN_FAILURE_SHOULD_NOT_LEAK",
+                },
+              }
+            : {}),
+          hasTranscriptGap: isLast,
+          startedAt: tLater,
+          endedAt: tLater,
+        };
+        extraTurns.push({ factHash: canonicalSha256(turnObj), turn: turnObj });
+
+        const ent1 = {
+          entryId: `ent_slim_${String(seqCounter)}`,
+          sessionId: "ses_slim_long",
+          sequence: seqCounter++,
+          turnId,
+          observedAt: tLater,
+          source: "harness" as const,
+          harness: "codex",
+          kind: "assistant_message" as const,
+          role: "final" as const,
+          contentBlobHash: largeHash,
+          byteLength: largeBuf.byteLength,
+          completeness: "complete" as const,
+        };
+        extraEntries.push({ factHash: canonicalSha256(ent1), entry: ent1 });
+
+        if (isLast) {
+          const gapEnt = {
+            entryId: `ent_slim_gap_${String(i)}`,
+            sessionId: "ses_slim_long",
+            sequence: seqCounter++,
+            turnId,
+            observedAt: tLater,
+            source: "star" as const,
+            kind: "gap" as const,
+            role: "gap" as const,
+            byteLength: 0,
+            completeness: "missing_gap" as const,
+            summary: "Final turn stream gap",
+          };
+          extraEntries.push({
+            factHash: canonicalSha256(gapEnt),
+            entry: gapEnt,
+          });
+        }
+
+        const tcObj = {
+          toolCallId: `tc_slim_${String(i)}`,
+          sessionId: "ses_slim_long",
+          turnId,
+          toolName: "exec_command",
+          status: "completed" as const,
+          startedAt: tLater,
+          endedAt: tLater,
+          durationMs: 10,
+          completeness: "complete" as const,
+        };
+        extraTools.push({ factHash: canonicalSha256(tcObj), toolCall: tcObj });
+
+        const milObj = {
+          milestoneId: `mil_slim_${String(i)}`,
+          sessionId: "ses_slim_long",
+          sequence: milSeqCounter++,
+          turnId,
+          kind: "turn.status_changed" as const,
+          turnStatus: isLast ? ("failed" as const) : ("completed" as const),
+          observedAt: tLater,
+          summary: `Turn ${String(i)} settled`,
+        };
+        extraMilestones.push({
+          factHash: canonicalSha256(milObj),
+          milestone: milObj,
+        });
+
+        const ldgObj = {
+          ledgerId: `ldg_slim_${String(i)}`,
+          nodeId: "node-slim",
+          sessionId: "ses_slim_long",
+          turnId,
+          harness: "codex",
+          observedAt: tLater,
+          tokens: { totalTokens: 100 + i },
+        };
+        extraLedger.push({ factHash: canonicalSha256(ldgObj), entry: ldgObj });
+      }
+      const sesClosedMil = {
+        milestoneId: "mil_slim_ses_closed",
+        sessionId: "ses_slim_long",
+        sequence: milSeqCounter++,
+        kind: "session.closed" as const,
+        observedAt: tLater,
+        summary: "Long session closed",
+      };
+      extraMilestones.push({
+        factHash: canonicalSha256(sesClosedMil),
+        milestone: sesClosedMil,
+      });
+
+      const allExtraBlobs = new Map<string, Buffer>([[largeHash, largeBuf]]);
+      for (const item of extraTurns) {
+        if (item.turn.promptText !== undefined) {
+          const buf = Buffer.from(item.turn.promptText, "utf8");
+          allExtraBlobs.set(sha256Hex(buf), buf);
+        }
+        if (item.turn.resultText !== undefined) {
+          const buf = Buffer.from(item.turn.resultText, "utf8");
+          allExtraBlobs.set(sha256Hex(buf), buf);
+        }
+      }
+
+      const bulkIngest = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-slim",
+            sentAt: tLater,
+            blobs: [...allExtraBlobs.entries()].map(([blobHash, buf]) => ({
+              blobHash,
+              byteLength: buf.byteLength,
+              encoding: "base64" as const,
+              contentBase64: buf.toString("base64"),
+            })),
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_slim_long_closed"),
+                session: {
+                  sessionId: "ses_slim_long",
+                  nodeId: "node-slim",
+                  lifecycle: "closed",
+                  summaryStatus: "closed",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace: ws,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 61,
+                  latestTurnId: "trn_slim_061",
+                  latestTurnStatus: "failed",
+                  createdAt: t0,
+                  updatedAt: tLater,
+                  closedAt: tLater,
+                },
+              },
+            ],
+            turns: extraTurns,
+            transcriptEntries: extraEntries,
+            toolCalls: extraTools,
+            milestones: extraMilestones,
+            usageLedger: extraLedger,
+            quotaSnapshots: [],
+          },
+        },
+        { headers: makeAuthHeaders(INGEST_TOKEN) },
+      );
+      assert.equal(bulkIngest.status, 200);
+
+      // Re-fetch session detail & Turn 1 detail after appending 60 turns + large history:
+      // neither payload grows with history, neither leaks unrelated body text, and Turn 1 never leaks final turn state.
+      const finalSesRes = await client.api.v1.sessions[":sessionId"].$get(
+        { param: { sessionId: "ses_slim_long" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(finalSesRes.status, 200);
+      const finalSesText = await finalSesRes.text();
+      assert.equal(
+        finalSesText.includes("UNRELATED_LARGE_HISTORY_BODY_"),
+        false,
+      );
+      assert.equal(
+        finalSesText.includes("FINAL_TURN_PROMPT_SHOULD_NOT_LEAK"),
+        false,
+      );
+      assert.equal(
+        finalSesText.includes("FINAL_TURN_REPLY_SHOULD_NOT_LEAK"),
+        false,
+      );
+      assert.equal(finalSesText.includes(turn1Prompt), false);
+      assert.equal(finalSesText.includes(turn1Reply), false);
+      assert.ok(
+        Math.abs(
+          Buffer.byteLength(finalSesText, "utf8") -
+            Buffer.byteLength(initialSesText, "utf8"),
+        ) < 512,
+        `Session detail byte size must stay constant across 60 appended turns: initial=${String(Buffer.byteLength(initialSesText, "utf8"))} final=${String(Buffer.byteLength(finalSesText, "utf8"))}`,
+      );
+
+      const finalSesDetail = hubSessionDetailResponseSchema.parse(
+        JSON.parse(finalSesText),
+      );
+      assert.equal(finalSesDetail.turnsCount, 61);
+      assert.equal(finalSesDetail.toolCallsCount, 61);
+      assert.equal(finalSesDetail.transcriptEntriesCount, 62);
+      assert.equal(finalSesDetail.transcriptGapsCount, 1);
+      // Includes 2 session-level null-turnId milestones + 61 per-turn milestones.
+      assert.equal(finalSesDetail.milestonesCount, 63);
+      assert.equal(finalSesDetail.usageLedgerCount, 61);
+      assert.equal(finalSesDetail.latestTurn?.turnId, "trn_slim_061");
+      assert.equal(finalSesDetail.latestTurn?.status, "failed");
+      assert.equal(finalSesDetail.latestTurn?.hasPromptText, true);
+      assert.equal(finalSesDetail.latestTurn?.hasResultText, false);
+      assert.equal(
+        finalSesDetail.latestTurn?.error?.message,
+        "FINAL_TURN_FAILURE_SHOULD_NOT_LEAK",
+      );
+
+      const finalTurn1Res = await client.api.v1.turns[":turnId"].$get(
+        { param: { turnId: "trn_slim_001" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(finalTurn1Res.status, 200);
+      const finalTurn1Text = await finalTurn1Res.text();
+      assert.equal(
+        finalTurn1Text.includes("UNRELATED_LARGE_HISTORY_BODY_"),
+        false,
+      );
+      assert.equal(
+        finalTurn1Text.includes("FINAL_TURN_PROMPT_SHOULD_NOT_LEAK"),
+        false,
+      );
+      assert.equal(
+        finalTurn1Text.includes("FINAL_TURN_FAILURE_SHOULD_NOT_LEAK"),
+        false,
+      );
+      assert.equal(finalTurn1Text.includes("trn_slim_061"), false);
+      assert.equal(finalTurn1Text.includes("summaryStatus"), false);
+      assert.equal(finalTurn1Text.includes("latestTurnId"), false);
+      assert.equal(finalTurn1Text.includes("latestTurnStatus"), false);
+      assert.ok(
+        Math.abs(
+          Buffer.byteLength(finalTurn1Text, "utf8") -
+            Buffer.byteLength(initialTurn1Text, "utf8"),
+        ) < 64,
+        "Turn 1 detail byte size must stay constant after appending 60 turns",
+      );
+
+      const finalTurn1Detail = hubTurnDetailResponseSchema.parse(
+        JSON.parse(finalTurn1Text),
+      );
+      assert.equal(finalTurn1Detail.sessionContext.sessionId, "ses_slim_long");
+      assert.equal(finalTurn1Detail.sessionContext.lifecycle, "closed");
+      assert.equal(finalTurn1Detail.turn.turnId, "trn_slim_001");
+      assert.equal(finalTurn1Detail.turn.status, "completed");
+      assert.equal(finalTurn1Detail.turn.promptText, turn1Prompt);
+      assert.equal(finalTurn1Detail.turn.resultText, turn1Reply);
+      assert.equal(finalTurn1Detail.toolCallsCount, 1);
+      assert.equal(finalTurn1Detail.transcriptEntriesCount, 1);
+      assert.equal(finalTurn1Detail.transcriptGapsCount, 0);
+      assert.equal(finalTurn1Detail.milestonesCount, 1);
+      assert.equal(finalTurn1Detail.usageLedgerCount, 1);
+    },
+  );
 });

@@ -10,6 +10,8 @@ import {
   presentEntryDetailText,
   presentNodeDetailText,
   presentSessionDetailText,
+  presentTranscriptText,
+  presentTurnDetailText,
 } from "../../src/cli/presenters.ts";
 import {
   toSafeTextLines,
@@ -120,6 +122,48 @@ export async function verifyStarHubRpcContracts(
     const body = await turnToolRes.json();
     assert.equal(typeof body.sessionId, "string");
   }
+
+  const sessionDetailRes = await client.api.v1.sessions[":sessionId"].$get(
+    { param: { sessionId: "ses_1" } },
+    { headers },
+  );
+  if (sessionDetailRes.status === 200) {
+    const body = await sessionDetailRes.json();
+    assert.equal(typeof body.turnsCount, "number");
+    // @ts-expect-error turns array must not exist on HubSessionDetailResponse
+    const badTurns: unknown = body.turns;
+    assert.equal(badTurns, undefined);
+    // @ts-expect-error transcriptEntries must not exist on HubSessionDetailResponse
+    const badEntries: unknown = body.transcriptEntries;
+    assert.equal(badEntries, undefined);
+  }
+
+  await client.api.v1.sessions[":sessionId"].$get({
+    param: { sessionId: "ses_1" },
+    // @ts-expect-error Hub session detail endpoint no longer accepts slice query params
+    query: { cursor: "0", limit: "10" },
+  });
+
+  const turnDetailRes = await client.api.v1.turns[":turnId"].$get(
+    { param: { turnId: "trn_1" } },
+    { headers },
+  );
+  if (turnDetailRes.status === 200) {
+    const body = await turnDetailRes.json();
+    assert.equal(typeof body.sessionContext.lifecycle, "string");
+    // @ts-expect-error full session object must not exist on HubTurnDetailResponse
+    const badSession: unknown = body.session;
+    assert.equal(badSession, undefined);
+    // @ts-expect-error summaryStatus must not exist on sessionContext
+    const badSummary: unknown = body.sessionContext.summaryStatus;
+    assert.equal(badSummary, undefined);
+  }
+
+  await client.api.v1.turns[":turnId"].$get({
+    param: { turnId: "trn_1" },
+    // @ts-expect-error Hub turn detail endpoint no longer accepts slice query params
+    query: { cursor: "0", limit: "10" },
+  });
   // Negative compile-time assertions for misspelled query params, missing params, and bad methods.
   await client.api.v1.nodes.$get({
     // @ts-expect-error misspelled query parameter `node` instead of `nodeId`
@@ -564,19 +608,13 @@ void describe("star-hub RPC contract and connection helpers", () => {
       },
     ];
 
-    const sessionText = presentSessionDetailText({
-      session: baseSession,
-      turns: [],
-      toolCalls: [],
-      transcriptEntries: entries,
-      transcriptEntriesTotalCount: entries.length,
-      transcriptGapsCount: 1,
-      milestones: [],
-      usageLedger: [],
+    const transcriptText = presentTranscriptText({
+      sessionId: "ses_thought",
+      items: entries,
     }).lines.join("\n");
 
     const lineFor = (entryId: string): string => {
-      const found = sessionText
+      const found = transcriptText
         .split("\n")
         .find((line) => line.includes(` ${entryId} `));
       assert.ok(found !== undefined, `Missing line for ${entryId}`);
@@ -649,6 +687,71 @@ void describe("star-hub RPC contract and connection helpers", () => {
       presentEntryDetailText(missingBodyRecord).lines.join("\n");
     assert.equal(missingBodyText.includes("full-text"), false);
     assert.match(missingBodyText, /^Content: \(none\)$/mu);
+
+    // Compact session & turn presenters show counts, gaps, snapshot times, and follow-up IDs without history arrays.
+    const emptySessionText = presentSessionDetailText({
+      session: {
+        ...baseSession,
+        summaryStatus: "created",
+        turnCount: 0,
+      },
+      nodeLastHeartbeatAt: t0,
+      turnsCount: 0,
+      toolCallsCount: 0,
+      transcriptEntriesCount: 0,
+      transcriptGapsCount: 0,
+      milestonesCount: 1,
+      usageLedgerCount: 0,
+    }).lines.join("\n");
+    assert.match(emptySessionText, /Session ses_thought:/u);
+    assert.match(
+      emptySessionText,
+      /nodeLastHeartbeatAt=2026-12-13T10:00:00\.000Z/u,
+    );
+    assert.match(emptySessionText, /turns=0/u);
+    assert.match(emptySessionText, /milestones=1/u);
+    assert.match(emptySessionText, /LatestTurn: none/u);
+    assert.match(emptySessionText, /star-hub turns ses_thought/u);
+
+    const turnDetailText = presentTurnDetailText({
+      sessionContext: {
+        sessionId: baseSession.sessionId,
+        nodeId: baseSession.nodeId,
+        lifecycle: baseSession.lifecycle,
+        executionTarget: baseSession.executionTarget,
+        effortSelection: baseSession.effortSelection,
+        workspace: baseSession.workspace,
+        archiveMode: baseSession.archiveMode,
+      },
+      nodeLastHeartbeatAt: t0,
+      turn: {
+        turnId: "trn_1",
+        sessionId: "ses_thought",
+        turnSeq: 1,
+        status: "completed",
+        requestedTarget: baseSession.executionTarget,
+        effortSelection: "harness_default",
+        promptText: "First prompt",
+        resultText: "First reply",
+        hasTranscriptGap: false,
+        startedAt: t0,
+        endedAt: t0,
+      },
+      toolCallsCount: 2,
+      transcriptEntriesCount: 5,
+      transcriptGapsCount: 0,
+      milestonesCount: 3,
+      usageLedgerCount: 1,
+    }).lines.join("\n");
+    assert.match(turnDetailText, /Turn #1 \(trn_1\):/u);
+    assert.match(turnDetailText, /session=ses_thought/u);
+    assert.match(turnDetailText, /Prompt: First prompt/u);
+    assert.match(turnDetailText, /Result: First reply/u);
+    assert.match(turnDetailText, /toolCalls=2/u);
+    assert.match(turnDetailText, /star-hub transcript trn_1/u);
+    assert.equal(turnDetailText.includes("summaryStatus"), false);
+    assert.equal(turnDetailText.includes("latestTurnId"), false);
+    assert.equal(turnDetailText.includes("latestTurnStatus"), false);
   });
 
   void it("preserves field-level validation issues in readHubHttpFailure ahead of generic error parsing", async () => {

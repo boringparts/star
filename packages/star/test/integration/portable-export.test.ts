@@ -165,10 +165,10 @@ async function waitForHubSessionSynced(options: {
     );
     if (res.status === 200) {
       const detail = await res.json();
-      lastDetail = `lifecycle=${detail.session.lifecycle} entries=${String(detail.transcriptEntries.length)}`;
+      lastDetail = `lifecycle=${detail.session.lifecycle} entries=${String(detail.transcriptEntriesCount)}`;
       if (
         detail.session.lifecycle === options.expectedLifecycle &&
-        detail.transcriptEntries.length === options.expectedEntriesCount
+        detail.transcriptEntriesCount === options.expectedEntriesCount
       ) {
         return;
       }

@@ -469,7 +469,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Lists only sessions archived to this Hub (local_only sessions and pending archive uploads not yet acknowledged by this Hub do not appear). Summaries omit turns, tool calls, and transcript bodies.",
           "Filter semantics: --harness matches executionTarget.harness; --model matches executionTarget.model or session observedTarget.model; --provider matches session observedTarget.provider when reported, falling back to archived turns' observedTarget.provider only when the session has no observedTarget.provider (sessions with no reported observed provider do not match --provider).",
-          "Pagination uses opaque nextCursor strings sorted by createdAt descending then sessionId ascending (server default limit=50, max 1000), distinct from integer sequence cursors used by session and turn.",
+          "Pagination uses opaque nextCursor strings sorted by createdAt descending then sessionId ascending (server default limit=50, max 1000).",
         ]),
         examples: [
           {
@@ -660,19 +660,23 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "session",
         description:
-          "Inspect session details, requested vs observed targets, turns, tool calls, usage ledger, and sliced transcript index.",
+          "Inspect an archived session overview, latest turn summary, record counts, and gap count without embedded history arrays.",
         helpSupplement: text.lines([
-          "Always returns full archived arrays for turns, toolCalls, milestones, and usageLedger; --cursor and --limit slice transcriptEntries only.",
-          "Unlike list commands, omitting --limit returns all archived transcript index entries (no default 50 cap), and --cursor takes a non-negative integer sequence (pass nextTranscriptCursor to resume with sequence > cursor).",
-          "Transcript index entries omit contentText and nativePayload; fetch full bodies with star-hub entry <entryId> and inline bytes with star-hub attachment <attachmentId> --out <file>. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Returns only the archived session object, nodeLastHeartbeatAt, a compact latestTurn summary (omitted for empty sessions), turnsCount, and aggregate counts (toolCallsCount, transcriptEntriesCount, transcriptGapsCount, milestonesCount including session-level null-turnId milestones, usageLedgerCount).",
+          "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds turns, toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
+          "Drill down with returned IDs via `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, and `star-hub transcript <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
             input: {
               sessionId: "ses_1",
-              cursor: "50",
-              limit: "100",
             },
+          },
+          {
+            input: {
+              sessionId: "ses_1",
+            },
+            outputMode: "text",
           },
         ],
         fields: {
@@ -680,20 +684,6 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             kind: "positional",
             placeholder: "sessionId",
             description: "Session identifier.",
-          },
-          cursor: {
-            kind: "valueOption",
-            longOption: "--cursor",
-            placeholder: "seq",
-            description:
-              "Non-negative integer sequence cursor; returns transcriptEntries with sequence > cursor (pass nextTranscriptCursor to continue).",
-          },
-          limit: {
-            kind: "valueOption",
-            longOption: "--limit",
-            placeholder: "n",
-            description:
-              "Maximum number of transcript index entries to return (omit to return all archived entries).",
           },
           ...connectionFields,
         },
@@ -745,19 +735,23 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "starHub",
         name: "turn",
         description:
-          "Inspect a single archived turn, its tool calls, sparse usage ledger, and sliced transcript index.",
+          "Inspect a single archived turn (targets, status, prompt, result or error), static session context, and per-turn record counts.",
         helpSupplement: text.lines([
-          "Always returns full archived arrays for toolCalls, milestones, and usageLedger in this turn; --cursor and --limit slice transcriptEntries only.",
-          "Unlike list commands, omitting --limit returns all archived transcript index entries for the turn (no default 50 cap), and --cursor takes a non-negative integer sequence (pass nextTranscriptCursor to resume with sequence > cursor).",
-          "Transcript index entries omit contentText and nativePayload; fetch full bodies with star-hub entry <entryId> and inline bytes with star-hub attachment <attachmentId> --out <file>. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Returns static sessionContext (omitting summaryStatus, latestTurnId, and latestTurnStatus so inspecting an earlier turn never mixes in latest-turn state), nodeLastHeartbeatAt, the single archived turn (including promptText, resultText, error, and hasTranscriptGap), and per-turn counts.",
+          "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
+          "Drill down with returned IDs via `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
             input: {
               turnId: "trn_1",
-              cursor: "0",
-              limit: "50",
             },
+          },
+          {
+            input: {
+              turnId: "trn_1",
+            },
+            outputMode: "text",
           },
         ],
         fields: {
@@ -765,20 +759,6 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             kind: "positional",
             placeholder: "turnId",
             description: "Turn identifier.",
-          },
-          cursor: {
-            kind: "valueOption",
-            longOption: "--cursor",
-            placeholder: "seq",
-            description:
-              "Non-negative integer sequence cursor; returns transcriptEntries with sequence > cursor (pass nextTranscriptCursor to continue).",
-          },
-          limit: {
-            kind: "valueOption",
-            longOption: "--limit",
-            placeholder: "n",
-            description:
-              "Maximum number of transcript index entries to return for this turn (omit to return all archived entries).",
           },
           ...connectionFields,
         },

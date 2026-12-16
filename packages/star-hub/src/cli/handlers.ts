@@ -522,8 +522,6 @@ export async function executeSessionCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
     readonly sessionId: string;
-    readonly cursor?: string | undefined;
-    readonly limit?: string | undefined;
   },
 ): Promise<HubQueryResult<HubSessionDetailResponse>> {
   return withHubRequest(
@@ -533,10 +531,6 @@ export async function executeSessionCommand(
       const res = await client.api.v1.sessions[":sessionId"].$get(
         {
           param: { sessionId: input.sessionId },
-          query: {
-            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-            ...(input.limit !== undefined ? { limit: input.limit } : {}),
-          },
         },
         requestInit(headers, signal),
       );
@@ -555,8 +549,6 @@ export async function executeTurnCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
     readonly turnId: string;
-    readonly cursor?: string | undefined;
-    readonly limit?: string | undefined;
   },
 ): Promise<HubQueryResult<HubTurnDetailResponse>> {
   return withHubRequest(
@@ -566,10 +558,6 @@ export async function executeTurnCommand(
       const res = await client.api.v1.turns[":turnId"].$get(
         {
           param: { turnId: input.turnId },
-          query: {
-            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-            ...(input.limit !== undefined ? { limit: input.limit } : {}),
-          },
         },
         requestInit(headers, signal),
       );
