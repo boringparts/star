@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -25,10 +26,9 @@ import {
   TEST_READ_TOKEN,
 } from "../support/hub-test-harness.ts";
 
-const TEST_IDENTITY = cliCommandIdentity({
-  bin: { "star-hub": "./dist/cli.js" },
-  version: "0.1.1",
-});
+const TEST_IDENTITY = cliCommandIdentity(
+  createRequire(import.meta.url)("../../package.json"),
+);
 
 function createCaptureRuntime(options: {
   readonly args: readonly string[];

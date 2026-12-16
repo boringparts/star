@@ -47,8 +47,10 @@ async function installCli(root: string, bin: "star" | "star-hub") {
         ...process.env,
         HOME: home,
         npm_config_cache: path.join(home, "cache"),
+        // Bound single stalled registry sockets below the child timeout so npm retries recover cleanly.
+        npm_config_fetch_timeout: "45000",
       },
-      timeout: 120_000,
+      timeout: 240_000,
     },
   );
 

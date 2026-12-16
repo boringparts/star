@@ -15,20 +15,38 @@ import path from "node:path";
 import {
   agentSessionSchema,
   catalogModelSchema,
+  closeReceiptSchema,
   doctorResponseSchema,
   gcResponseSchema,
   harnessHealthSchema,
+  ledgerPageResponseSchema,
   milestoneEventSchema,
+  sessionListResponseSchema,
+  toolCallDetailResponseSchema,
+  toolsPageResponseSchema,
+  transcriptPageResponseSchema,
+  transcriptRecordSchema,
   turnSchema,
+  turnsPageResponseSchema,
+  turnStatusResponseSchema,
   waitResponseSchema,
   workspaceSchema,
   type AgentSession,
   type CatalogModel,
+  type CloseReceipt,
   type DoctorResponse,
   type GcResponse,
   type HarnessHealth,
+  type LedgerPageResponse,
   type MilestoneEvent,
+  type SessionListResponse,
+  type ToolCallDetailResponse,
+  type ToolsPageResponse,
+  type TranscriptPageResponse,
+  type TranscriptRecord,
   type Turn,
+  type TurnsPageResponse,
+  type TurnStatusResponse,
   type WaitResponse,
   type Workspace,
 } from "@star/protocol";
@@ -112,9 +130,20 @@ export type StarInterruptData = {
   readonly status: string;
 };
 
-export type StarCloseData = {
-  readonly session: AgentSession;
-  readonly worktreeRetained: boolean;
+export type StarCloseData = CloseReceipt;
+
+export type StarCliFailureEnvelope = {
+  readonly kind: "failure";
+  readonly variant?: string;
+  readonly data: Record<string, unknown>;
+};
+
+export type StarCliUsageFailureEnvelope = {
+  readonly kind: "usageFailure";
+  readonly command: string;
+  readonly issues: readonly Record<string, unknown>[];
+  readonly usage: string;
+  readonly helpArgv: readonly string[];
 };
 
 export type ExpectedRetainedWorktree = {
@@ -413,20 +442,17 @@ export async function runCliSubprocess(
   });
 }
 
-/**
- * Unwraps and validates the schemaVersion 3 CLI JSON output envelope (`kind: "data"`).
- */
-export function parseCliDataEnvelope<T>(
-  stdout: string,
+function parseCliEnvelopeRecord(
+  raw: string,
   label: string,
-  parser: (data: unknown) => T,
-): T {
+  streamName: "stdout" | "stderr",
+): Record<string, unknown> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(stdout);
+    parsed = JSON.parse(raw);
   } catch (error) {
     throw new Error(
-      `Failed to parse JSON output for ${label}: ${error instanceof Error ? error.message : String(error)}\nstdout=${stdout}`,
+      `Failed to parse JSON output for ${label}: ${error instanceof Error ? error.message : String(error)}\n${streamName}=${raw}`,
       { cause: error },
     );
   }
@@ -436,12 +462,92 @@ export function parseCliDataEnvelope<T>(
     "3",
     `Expected schemaVersion 3 for ${label}, got ${String(record.schemaVersion)}`,
   );
+  return record;
+}
+
+/**
+ * Unwraps and validates the schemaVersion 3 CLI JSON output envelope (`kind: "data"`).
+ */
+export function parseCliDataEnvelope<T>(
+  stdout: string,
+  label: string,
+  parser: (data: unknown) => T,
+): T {
+  const record = parseCliEnvelopeRecord(stdout, label, "stdout");
   assert.equal(
     record.kind,
     "data",
     `Expected kind=data for ${label}, got ${String(record.kind)}: ${stdout}`,
   );
   return parser(record.data);
+}
+
+/**
+ * Unwraps and validates a schemaVersion 3 CLI structured failure JSON envelope
+ * from `stderr`.
+ */
+export function parseCliFailureEnvelope(
+  stderr: string,
+  label: string,
+): StarCliFailureEnvelope {
+  const record = parseCliEnvelopeRecord(stderr, label, "stderr");
+  assert.equal(
+    record.outputMode,
+    "structured",
+    `Expected outputMode=structured for ${label}, got ${String(record.outputMode)}`,
+  );
+  const kind = expectString(record.kind, `${label}.kind`);
+  assert.equal(
+    kind,
+    "failure",
+    `Expected kind=failure for ${label}, got ${kind}`,
+  );
+  const variant =
+    typeof record.variant === "string" ? record.variant : undefined;
+  return {
+    kind: "failure",
+    ...(variant !== undefined ? { variant } : {}),
+    data: expectRecord(record.data, `${label}.data`),
+  };
+}
+
+/**
+ * Unwraps and validates a schemaVersion 3 CLI `usageFailure` JSON envelope from
+ * `stderr`.
+ */
+export function parseCliUsageFailureEnvelope(
+  stderr: string,
+  label: string,
+): StarCliUsageFailureEnvelope {
+  const record = parseCliEnvelopeRecord(stderr, label, "stderr");
+  assert.equal(
+    record.kind,
+    "usageFailure",
+    `Expected kind=usageFailure for ${label}, got ${String(record.kind)}`,
+  );
+  const command = expectString(record.command, `${label}.command`);
+  const usage = expectString(record.usage, `${label}.usage`);
+  assert.ok(
+    Array.isArray(record.issues) && record.issues.length > 0,
+    `${label}.issues must be a non-empty array`,
+  );
+  const issues = record.issues.map((issue, index) =>
+    expectRecord(issue, `${label}.issues[${String(index)}]`),
+  );
+  assert.ok(
+    Array.isArray(record.helpArgv),
+    `${label}.helpArgv must be an array`,
+  );
+  const helpArgv = record.helpArgv.map((arg, index) =>
+    expectString(arg, `${label}.helpArgv[${String(index)}]`),
+  );
+  return {
+    kind: "usageFailure",
+    command,
+    issues,
+    usage,
+    helpArgv,
+  };
 }
 
 export function parseDoctorOutput(stdout: string): StarDoctorData {
@@ -546,6 +652,78 @@ export function parseSessionStatusOutput(
   });
 }
 
+export function parseTurnStatusOutput(
+  stdout: string,
+  label: string,
+): TurnStatusResponse {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    turnStatusResponseSchema.parse(raw),
+  );
+}
+
+export function parseListOutput(
+  stdout: string,
+  label = "star list",
+): SessionListResponse {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    sessionListResponseSchema.parse(raw),
+  );
+}
+
+export function parseTurnsPageOutput(
+  stdout: string,
+  label: string,
+): TurnsPageResponse {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    turnsPageResponseSchema.parse(raw),
+  );
+}
+
+export function parseToolsPageOutput(
+  stdout: string,
+  label: string,
+): ToolsPageResponse {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    toolsPageResponseSchema.parse(raw),
+  );
+}
+
+export function parseToolDetailOutput(
+  stdout: string,
+  label: string,
+): ToolCallDetailResponse {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    toolCallDetailResponseSchema.parse(raw),
+  );
+}
+
+export function parseTranscriptPageOutput(
+  stdout: string,
+  label: string,
+): TranscriptPageResponse {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    transcriptPageResponseSchema.parse(raw),
+  );
+}
+
+export function parseLedgerPageOutput(
+  stdout: string,
+  label: string,
+): LedgerPageResponse {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    ledgerPageResponseSchema.parse(raw),
+  );
+}
+
+export function parseEntryOutput(
+  stdout: string,
+  label: string,
+): TranscriptRecord {
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    transcriptRecordSchema.parse(raw),
+  );
+}
+
 export function parseInterruptOutput(
   stdout: string,
   label: string,
@@ -561,16 +739,9 @@ export function parseInterruptOutput(
 }
 
 export function parseCloseOutput(stdout: string, label: string): StarCloseData {
-  return parseCliDataEnvelope(stdout, label, (raw) => {
-    const obj = expectRecord(raw, `${label}.data`);
-    return {
-      session: agentSessionSchema.parse(obj.session),
-      worktreeRetained: expectBoolean(
-        obj.worktreeRetained,
-        `${label}.worktreeRetained`,
-      ),
-    };
-  });
+  return parseCliDataEnvelope(stdout, label, (raw) =>
+    closeReceiptSchema.parse(raw),
+  );
 }
 
 export function parseAttachmentDownloadOutput(
