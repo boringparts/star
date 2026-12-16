@@ -10,6 +10,7 @@ import {
   type HubSessionsResponse,
   type HubTurnDetailResponse,
   type LedgerPageResponse,
+  type MilestoneEvent,
   type QuotaSnapshot,
   type ToolCall,
   type ToolCallDetailResponse,
@@ -612,6 +613,15 @@ export function presentLedgerText(payload: LedgerPageResponse) {
     lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
+}
+
+export function presentMilestoneLine(event: MilestoneEvent) {
+  return text.line(
+    toSingleSafeLine(
+      `[seq=${String(event.sequence)}] ${event.observedAt} ${event.kind}: ${event.summary}`,
+      `[seq=${String(event.sequence)}] ${event.kind}`,
+    ),
+  );
 }
 
 export function presentToolsText(payload: ToolsPageResponse) {

@@ -11,6 +11,7 @@ import {
 } from "@boringparts/cli-contract";
 import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
 import {
+  DEFAULT_MILESTONES_TAIL,
   formatManagedSubagentCliFailure,
   isManagedSubagentEnv,
   isTerminalTurnStatus,
@@ -74,6 +75,7 @@ import {
   presentLocalToolsText,
   presentLocalTranscriptText,
   presentLocalTurnsText,
+  presentMilestoneLine,
   presentModelsText,
   presentQuotaText,
 } from "./cli/presenters.ts";
@@ -2856,7 +2858,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 ...(input.tail !== undefined
                   ? { tail: Number(input.tail) }
                   : input.afterSeq === undefined
-                    ? { tail: 50 }
+                    ? { tail: DEFAULT_MILESTONES_TAIL }
                     : {}),
                 ...(input.afterSeq !== undefined
                   ? { afterSeq: Number(input.afterSeq) }
@@ -2917,13 +2919,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable milestone lines",
                 records: {
-                  milestone: (event) =>
-                    text.line(
-                      toSingleSafeLine(
-                        `[#${String(event.sequence)}] ${event.observedAt} ${event.kind}: ${event.summary}`,
-                        `[#${String(event.sequence)}] ${event.kind}`,
-                      ),
-                    ),
+                  milestone: presentMilestoneLine,
                   control: (control) =>
                     text.line(
                       toSingleSafeLine(

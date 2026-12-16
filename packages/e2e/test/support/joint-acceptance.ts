@@ -38,6 +38,7 @@ import {
   parseDoctorOutput,
   parseExportSummaryOutput,
   parseMilestoneLogEvents,
+  parseMilestoneLogStream,
   parseModelsOutput,
   parseSendOutput,
   parseSessionStatusOutput,
@@ -520,7 +521,14 @@ export async function runJointArtifactAcceptance(
     });
     assert.equal(hubHelpCli.exitCode, 0, hubHelpCli.stderr);
     assert.equal(hubHelpCli.stderr, "");
-    for (const cmd of ["nodes", "sessions", "session", "entry", "export"]) {
+    for (const cmd of [
+      "nodes",
+      "sessions",
+      "session",
+      "logs",
+      "entry",
+      "export",
+    ]) {
       assert.ok(hubHelpCli.stdout.includes(cmd), `Missing ${cmd} in --help`);
     }
 
@@ -1068,6 +1076,81 @@ export async function runJointArtifactAcceptance(
       sessionIds: [sessionId, sdkToCli.session.sessionId],
       redactSecrets: secrets,
     });
+
+    // Capture local `star logs` streams across session (including session.created/session.closed),
+    // turn-scoped, --tail, and --after-seq slices to compare 1:1 against `star-hub logs` after daemon stop.
+    const localSessionLogsAllRes = await runCliSubprocess(
+      starBinPath,
+      ["logs", sessionId, "--after-seq", "0"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(
+      localSessionLogsAllRes.exitCode,
+      0,
+      localSessionLogsAllRes.stderr,
+    );
+    const localSessionLogsAll = parseMilestoneLogStream(
+      localSessionLogsAllRes.stdout,
+      "local star logs session --after-seq 0",
+    );
+    assert.equal(localSessionLogsAll.streamSuccessCount, 1);
+    assert.equal(localSessionLogsAll.lastKind, "streamSuccess");
+    assert.ok(
+      localSessionLogsAll.events.some(
+        (m) => m.kind === "session.created" && m.turnId === undefined,
+      ),
+    );
+    assert.ok(
+      localSessionLogsAll.events.some(
+        (m) => m.kind === "session.closed" && m.turnId === undefined,
+      ),
+    );
+
+    const localTurn1LogsRes = await runCliSubprocess(
+      starBinPath,
+      ["logs", turn1Id, "--after-seq", "0"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(localTurn1LogsRes.exitCode, 0, localTurn1LogsRes.stderr);
+    const localTurn1Logs = parseMilestoneLogStream(
+      localTurn1LogsRes.stdout,
+      "local star logs turn1",
+    );
+    assert.equal(localTurn1Logs.streamSuccessCount, 1);
+    assert.equal(
+      localTurn1Logs.events.every((m) => m.turnId === turn1Id),
+      true,
+    );
+
+    const localLogsTailRes = await runCliSubprocess(
+      starBinPath,
+      ["logs", sessionId, "--tail", "3"],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(localLogsTailRes.exitCode, 0, localLogsTailRes.stderr);
+    const localLogsTail = parseMilestoneLogStream(
+      localLogsTailRes.stdout,
+      "local star logs --tail 3",
+    );
+    assert.equal(localLogsTail.streamSuccessCount, 1);
+    assert.equal(localLogsTail.events.length, 3);
+
+    const resumeSeqBoundary = localTurn1Logs.events.at(-1)!.sequence;
+    const localLogsResumeRes = await runCliSubprocess(
+      starBinPath,
+      ["logs", sessionId, "--after-seq", String(resumeSeqBoundary)],
+      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(localLogsResumeRes.exitCode, 0, localLogsResumeRes.stderr);
+    const localLogsResume = parseMilestoneLogStream(
+      localLogsResumeRes.stdout,
+      "local star logs --after-seq",
+    );
+    assert.equal(localLogsResume.streamSuccessCount, 1);
+    assert.equal(
+      localLogsResume.events.every((m) => m.sequence > resumeSeqBoundary),
+      true,
+    );
 
     const queryHubBAfterConfirm = await runCliSubprocess(
       starHubBinPath,
@@ -1650,6 +1733,102 @@ export async function runJointArtifactAcceptance(
     );
     assert.equal(turn2Detail.turn.turnId, turn2Id);
     assert.equal(turn2Detail.turn.hasTranscriptGap, true);
+
+    // Cross-end logs parity AFTER source daemon has stopped cleanly and Hub restarted:
+    // parse both `star logs` and `star-hub logs` stdout via the exact same JSONL parser.
+    const hubABaseUrl = hubA.baseUrl;
+    const hubAReadToken = hubA.readToken;
+    const starHubEnv = nodeCtx.starHubEnv;
+    const runHubLogs = (args: readonly string[]) =>
+      runCliSubprocess(
+        starHubBinPath,
+        ["logs", ...args, "--hub-url", hubABaseUrl, "--token", hubAReadToken],
+        {
+          cwd: starHubInstallDir,
+          env: starHubEnv,
+          redactSecrets: secrets,
+        },
+      );
+
+    const hubSessionLogsAllRes = await runHubLogs([
+      sessionId,
+      "--after-seq",
+      "0",
+    ]);
+    assert.equal(hubSessionLogsAllRes.exitCode, 0, hubSessionLogsAllRes.stderr);
+    const hubSessionLogsAll = parseMilestoneLogStream(
+      hubSessionLogsAllRes.stdout,
+      "star-hub logs session --after-seq 0",
+    );
+    assert.equal(hubSessionLogsAll.streamSuccessCount, 1);
+    assert.equal(hubSessionLogsAll.lastKind, "streamSuccess");
+    assert.deepStrictEqual(
+      hubSessionLogsAll.events,
+      localSessionLogsAll.events,
+    );
+
+    const hubTurn1LogsRes = await runHubLogs([turn1Id, "--after-seq", "0"]);
+    assert.equal(hubTurn1LogsRes.exitCode, 0, hubTurn1LogsRes.stderr);
+    const hubTurn1Logs = parseMilestoneLogStream(
+      hubTurn1LogsRes.stdout,
+      "star-hub logs turn1",
+    );
+    assert.equal(hubTurn1Logs.streamSuccessCount, 1);
+    assert.deepStrictEqual(hubTurn1Logs.events, localTurn1Logs.events);
+
+    const hubLogsTailRes = await runHubLogs([sessionId, "--tail", "3"]);
+    assert.equal(hubLogsTailRes.exitCode, 0, hubLogsTailRes.stderr);
+    const hubLogsTail = parseMilestoneLogStream(
+      hubLogsTailRes.stdout,
+      "star-hub logs --tail 3",
+    );
+    assert.equal(hubLogsTail.streamSuccessCount, 1);
+    assert.deepStrictEqual(hubLogsTail.events, localLogsTail.events);
+
+    const hubLogsResumeRes = await runHubLogs([
+      sessionId,
+      "--after-seq",
+      String(resumeSeqBoundary),
+    ]);
+    assert.equal(hubLogsResumeRes.exitCode, 0, hubLogsResumeRes.stderr);
+    const hubLogsResume = parseMilestoneLogStream(
+      hubLogsResumeRes.stdout,
+      "star-hub logs --after-seq",
+    );
+    assert.equal(hubLogsResume.streamSuccessCount, 1);
+    assert.deepStrictEqual(hubLogsResume.events, localLogsResume.events);
+
+    const hubLogsEmptyRes = await runHubLogs([
+      sessionId,
+      "--after-seq",
+      "999999",
+    ]);
+    assert.equal(hubLogsEmptyRes.exitCode, 0, hubLogsEmptyRes.stderr);
+    const hubLogsEmpty = parseMilestoneLogStream(
+      hubLogsEmptyRes.stdout,
+      "star-hub logs empty",
+    );
+    assert.equal(hubLogsEmpty.events.length, 0);
+    assert.equal(hubLogsEmpty.streamSuccessCount, 1);
+
+    const hubLogsTextRes = await runHubLogs([
+      sessionId,
+      "--tail",
+      "2",
+      "--output",
+      "text",
+    ]);
+    assert.equal(hubLogsTextRes.exitCode, 0, hubLogsTextRes.stderr);
+    assert.match(hubLogsTextRes.stdout, /^\[seq=\d+\]/mu);
+    assert.equal(hubLogsTextRes.stdout.includes("streamSuccess"), false);
+
+    const hubLogsFollowRejected = await runHubLogs([sessionId, "--follow"]);
+    assert.equal(hubLogsFollowRejected.exitCode, 2);
+    assert.equal(hubLogsFollowRejected.stdout, "");
+
+    const hubLogsUnknownId = await runHubLogs(["ses_unknown_e2e_999"]);
+    assert.equal(hubLogsUnknownId.exitCode, 1);
+    assert.equal(hubLogsUnknownId.stdout.includes("streamSuccess"), false);
 
     const assistantIndex = sessionDetail.transcriptEntries.find(
       (entry) => entry.kind === "assistant_message",

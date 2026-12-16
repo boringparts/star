@@ -12,6 +12,9 @@ import {
   hubTurnDetailResponseSchema,
   isoTimestampSchema,
   ledgerPageResponseSchema,
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
+  milestoneEventSchema,
   modelSchema,
   nodeIdSchema,
   providerSchema,
@@ -101,6 +104,39 @@ export const ledgerInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const logsInputSchema = z.object({
+  id: urlSafeIdSchema,
+  tail: z
+    .string()
+    .regex(/^[1-9]\d*$/u, "Must be a positive integer.")
+    .refine(
+      (value) => {
+        const parsed = Number(value);
+        return (
+          Number.isSafeInteger(parsed) &&
+          parsed >= 1 &&
+          parsed <= MAX_MILESTONES_TAIL
+        );
+      },
+      `Must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+    )
+    .optional(),
+  afterSeq: z
+    .string()
+    .regex(/^\d+$/u, "Must be a non-negative integer.")
+    .refine((value) => {
+      const parsed = Number(value);
+      return (
+        Number.isSafeInteger(parsed) &&
+        parsed >= 0 &&
+        parsed <= MAX_MILESTONE_AFTER_SEQ
+      );
+    }, "Must be a non-negative safe integer.")
+    .optional(),
+  ...connectionInputShape,
+});
+
+export const milestoneRecordSchema = milestoneEventSchema;
 export const toolsInputSchema = z.object({
   id: urlSafeIdSchema,
   cursor: z.string().min(1).optional(),

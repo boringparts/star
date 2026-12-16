@@ -30,9 +30,9 @@ export type HubConnectionFailure = {
     | "EXPORT_FAILED"
     | "EXPORT_INCOMPLETE"
     | "EXPORT_DESTINATION_EXISTS";
-  readonly serverCode?: string;
   readonly message: string;
   readonly statusCode?: number;
+  readonly serverCode?: string;
 };
 
 export type ResolvedHubConnection =

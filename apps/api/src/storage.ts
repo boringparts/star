@@ -13,14 +13,17 @@ import {
   canonicalJsonEqual,
   canonicalSha256,
   daemonDiagnosticsSchema,
+  DEFAULT_MILESTONES_TAIL,
   DEFAULT_PAGE_LIMIT,
-  MAX_PAGE_LIMIT,
   deriveAgentSessionSummary,
   effortSelectionSchema,
   executionTargetSchema,
   executionTargetsEqual,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
+  MAX_PAGE_LIMIT,
   mergeNodeHarnesses,
   mergeObservedTargetsForExport,
   milestoneKindSchema,
@@ -52,6 +55,8 @@ import {
   type HubIngestBatchAck,
   type HubIngestBatchRequest,
   type HubIngestFactKind,
+  type HubMilestonesListResponse,
+  type HubMilestonesQuery,
   type HubModelsQuery,
   type HubModelsResponse,
   type HubNodeDetailResponse,
@@ -829,6 +834,9 @@ export class HubStorage {
 
       CREATE INDEX IF NOT EXISTS idx_hub_milestones_turn_seq
         ON hub_milestones (turn_id, sequence ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_milestones_session_turn_seq
+        ON hub_milestones (session_id, turn_id, sequence ASC);
 
       CREATE TABLE IF NOT EXISTS hub_usage_ledger (
         ledger_id TEXT PRIMARY KEY,
@@ -3416,6 +3424,110 @@ export class HubStorage {
       items,
       quotaSnapshots,
       ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
+  }
+
+  getSessionMilestones(
+    sessionId: string,
+    query: HubMilestonesQuery = {},
+  ): HubMilestonesListResponse | undefined {
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    return this.#queryMilestones({ sessionId, query });
+  }
+
+  getTurnMilestones(
+    turnId: string,
+    query: HubMilestonesQuery = {},
+  ): HubMilestonesListResponse | undefined {
+    const rawTurn = this.#db
+      .prepare("SELECT session_id FROM hub_turns WHERE turn_id = ?")
+      .get(turnId);
+    if (rawTurn === undefined) {
+      return undefined;
+    }
+    const sessionId = reqStr(asPlainRow(rawTurn), "session_id");
+    return this.#queryMilestones({ sessionId, turnId, query });
+  }
+
+  #queryMilestones(options: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly query: HubMilestonesQuery;
+  }): HubMilestonesListResponse {
+    const { sessionId, turnId, query } = options;
+    if (
+      query.tail !== undefined &&
+      (!Number.isSafeInteger(query.tail) ||
+        query.tail < 1 ||
+        query.tail > MAX_MILESTONES_TAIL)
+    ) {
+      throw new RangeError(
+        `tail must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+      );
+    }
+    if (
+      query.afterSeq !== undefined &&
+      (!Number.isSafeInteger(query.afterSeq) ||
+        query.afterSeq < 0 ||
+        query.afterSeq > MAX_MILESTONE_AFTER_SEQ)
+    ) {
+      throw new RangeError("afterSeq must be a non-negative safe integer.");
+    }
+
+    const conditions = ["session_id = ?"];
+    const params: SQLInputValue[] = [sessionId];
+    if (turnId !== undefined) {
+      conditions.push("turn_id = ?");
+      params.push(turnId);
+    }
+    if (query.afterSeq !== undefined) {
+      conditions.push("sequence > ?");
+      params.push(query.afterSeq);
+    }
+    const whereClause = conditions.join(" AND ");
+    const baseHeader = {
+      sessionId,
+      ...(turnId !== undefined ? { turnId } : {}),
+    };
+
+    if (query.tail !== undefined || query.afterSeq === undefined) {
+      const effectiveTail = query.tail ?? DEFAULT_MILESTONES_TAIL;
+      const rows = this.#db
+        .prepare(
+          `SELECT * FROM hub_milestones WHERE ${whereClause} ORDER BY sequence DESC LIMIT ?`,
+        )
+        .all(...params, effectiveTail)
+        .map((row) => this.#projectMilestone(asPlainRow(row)));
+      return {
+        ...baseHeader,
+        milestones: rows.toReversed(),
+        hasMore: false,
+      };
+    }
+
+    const batchLimit = MAX_PAGE_LIMIT;
+    const batchRows = this.#db
+      .prepare(
+        `SELECT * FROM hub_milestones WHERE ${whereClause} ORDER BY sequence ASC LIMIT ?`,
+      )
+      .all(...params, batchLimit + 1)
+      .map((row) => this.#projectMilestone(asPlainRow(row)));
+    const hasMore = batchRows.length > batchLimit;
+    const milestones = hasMore ? batchRows.slice(0, batchLimit) : batchRows;
+    const lastMilestone = milestones.at(-1);
+
+    return {
+      ...baseHeader,
+      milestones,
+      hasMore,
+      ...(hasMore && lastMilestone !== undefined
+        ? { nextAfterSeq: lastMilestone.sequence }
+        : {}),
     };
   }
 

@@ -1431,4 +1431,225 @@ void describe("HubStorage SQLite archive engine", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("queries archived milestones by session or turn with afterSeq-before-tail, default 50 tail, and ascending batch pagination", () => {
+    const { dir, dbPath } = makeTempDbPath();
+    const storage = new HubStorage({ dbPath });
+    try {
+      const t0 = "2026-12-16T00:00:00.000Z";
+      const milestones: HubIngestBatchRequest["milestones"][number][] = [
+        {
+          factHash: sha256Hex("mil_s_created"),
+          milestone: {
+            milestoneId: "mil_s_created",
+            sessionId: "ses_mil_1",
+            sequence: 1,
+            kind: "session.created",
+            observedAt: t0,
+            summary: "Session created",
+          },
+        },
+      ];
+      for (let seq = 2; seq <= 1005; seq += 1) {
+        const turnId = seq <= 500 ? "trn_mil_1" : "trn_mil_2";
+        milestones.push({
+          factHash: sha256Hex(`mil_s_${String(seq)}`),
+          milestone: {
+            milestoneId: `mil_s_${String(seq)}`,
+            sessionId: "ses_mil_1",
+            sequence: seq,
+            turnId,
+            kind: "message.completed",
+            observedAt: t0,
+            summary: `Milestone ${String(seq)}`,
+          },
+        });
+      }
+      milestones.push({
+        factHash: sha256Hex("mil_s_closed"),
+        milestone: {
+          milestoneId: "mil_s_closed",
+          sessionId: "ses_mil_1",
+          sequence: 1006,
+          kind: "session.closed",
+          observedAt: t0,
+          summary: "Session closed",
+        },
+      });
+
+      const ingested = storage.ingestBatch({
+        nodeId: "node-mil-1",
+        sentAt: t0,
+        blobs: [],
+        attachments: [],
+        sessions: [
+          {
+            factHash: sha256Hex("ses_mil_1"),
+            session: {
+              sessionId: "ses_mil_1",
+              nodeId: "node-mil-1",
+              lifecycle: "closed",
+              summaryStatus: "closed",
+              executionTarget: { harness: "mcode", model: "acme/model" },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: "/tmp/w",
+                effectiveCwd: "/tmp/w",
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              archiveMode: "hub",
+              archiveHubUrl: "http://127.0.0.1:4310",
+              nativeContextRecoverable: true,
+              turnCount: 2,
+              latestTurnId: "trn_mil_2",
+              latestTurnStatus: "completed",
+              createdAt: t0,
+              updatedAt: t0,
+              closedAt: t0,
+            },
+          },
+          {
+            factHash: sha256Hex("ses_mil_empty"),
+            session: {
+              sessionId: "ses_mil_empty",
+              nodeId: "node-mil-1",
+              lifecycle: "open",
+              summaryStatus: "created",
+              executionTarget: { harness: "mcode", model: "acme/model" },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: "/tmp/w",
+                effectiveCwd: "/tmp/w",
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              archiveMode: "hub",
+              archiveHubUrl: "http://127.0.0.1:4310",
+              nativeContextRecoverable: true,
+              turnCount: 0,
+              createdAt: t0,
+              updatedAt: t0,
+            },
+          },
+        ],
+        turns: [
+          {
+            factHash: sha256Hex("trn_mil_1"),
+            turn: {
+              turnId: "trn_mil_1",
+              sessionId: "ses_mil_1",
+              turnSeq: 1,
+              status: "completed",
+              requestedTarget: { harness: "mcode", model: "acme/model" },
+              effortSelection: "harness_default",
+              hasTranscriptGap: false,
+              startedAt: t0,
+              endedAt: t0,
+            },
+          },
+          {
+            factHash: sha256Hex("trn_mil_2"),
+            turn: {
+              turnId: "trn_mil_2",
+              sessionId: "ses_mil_1",
+              turnSeq: 2,
+              status: "completed",
+              requestedTarget: { harness: "mcode", model: "acme/model" },
+              effortSelection: "harness_default",
+              hasTranscriptGap: false,
+              startedAt: t0,
+              endedAt: t0,
+            },
+          },
+        ],
+        transcriptEntries: [],
+        toolCalls: [],
+        milestones,
+        usageLedger: [],
+        quotaSnapshots: [],
+      });
+      assert.equal(ingested.ok, true);
+
+      assert.equal(storage.getSessionMilestones("ses_missing", {}), undefined);
+      assert.equal(storage.getTurnMilestones("trn_missing", {}), undefined);
+
+      // Default omits tail & afterSeq -> latest 50 ascending, including session.closed (turnId undefined).
+      const defaultSession = storage.getSessionMilestones("ses_mil_1", {});
+      assert.ok(defaultSession !== undefined);
+      assert.equal(defaultSession.milestones.length, 50);
+      assert.equal(defaultSession.milestones[0]?.sequence, 957);
+      assert.equal(defaultSession.milestones.at(-1)?.sequence, 1006);
+      assert.equal(defaultSession.milestones.at(-1)?.kind, "session.closed");
+      assert.equal(defaultSession.milestones.at(-1)?.turnId, undefined);
+      assert.equal(defaultSession.hasMore, false);
+
+      // afterSeq without tail streams >1000 items across batches in ascending order without truncation at 50.
+      const batch1 = storage.getSessionMilestones("ses_mil_1", { afterSeq: 0 });
+      assert.ok(batch1 !== undefined);
+      assert.equal(batch1.milestones.length, 1000);
+      assert.equal(batch1.milestones[0]?.sequence, 1);
+      assert.equal(batch1.milestones[0]?.kind, "session.created");
+      assert.equal(batch1.milestones.at(-1)?.sequence, 1000);
+      assert.equal(batch1.hasMore, true);
+      assert.equal(batch1.nextAfterSeq, 1000);
+
+      const batch2 = storage.getSessionMilestones("ses_mil_1", {
+        afterSeq: batch1.nextAfterSeq,
+      });
+      assert.ok(batch2 !== undefined);
+      assert.deepStrictEqual(
+        batch2.milestones.map((m) => m.sequence),
+        [1001, 1002, 1003, 1004, 1005, 1006],
+      );
+      assert.equal(batch2.hasMore, false);
+      assert.equal(batch2.nextAfterSeq, undefined);
+
+      // Turn-scoped query strictly excludes session-level (turnId IS NULL) and other turns.
+      const turn1 = storage.getTurnMilestones("trn_mil_1", { afterSeq: 0 });
+      assert.ok(turn1 !== undefined);
+      assert.equal(turn1.sessionId, "ses_mil_1");
+      assert.equal(turn1.turnId, "trn_mil_1");
+      assert.equal(turn1.milestones.length, 499);
+      assert.equal(turn1.milestones[0]?.sequence, 2);
+      assert.equal(turn1.milestones.at(-1)?.sequence, 500);
+      assert.equal(
+        turn1.milestones.every((m) => m.turnId === "trn_mil_1"),
+        true,
+      );
+
+      // afterSeq is applied BEFORE tail.
+      const turn1Tail = storage.getTurnMilestones("trn_mil_1", {
+        afterSeq: 495,
+        tail: 3,
+      });
+      assert.ok(turn1Tail !== undefined);
+      assert.deepStrictEqual(
+        turn1Tail.milestones.map((m) => m.sequence),
+        [498, 499, 500],
+      );
+
+      // Existing session with 0 milestones returns empty array cleanly.
+      const emptySession = storage.getSessionMilestones("ses_mil_empty", {});
+      assert.deepStrictEqual(emptySession, {
+        sessionId: "ses_mil_empty",
+        milestones: [],
+        hasMore: false,
+      });
+
+      assert.throws(
+        () => storage.getSessionMilestones("ses_mil_1", { tail: 0 }),
+        RangeError,
+      );
+      assert.throws(
+        () => storage.getSessionMilestones("ses_mil_1", { afterSeq: -1 }),
+        RangeError,
+      );
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
