@@ -2379,12 +2379,29 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "list",
         description:
-          "List active agent sessions for the current repository (or across repositories).",
+          "List agent sessions for the current repository (or across repositories) with optional harness, status, and pagination filters.",
         helpSupplement: text.lines([
-          "Filtering & daemon:",
+          "Filtering & pagination:",
           "  Defaults to open sessions belonging to `--cwd`'s main repository (or the current directory). Use `--include-closed` to include closed/aborted sessions, `--all-repos` for all repositories, or `--all` for both.",
+          "  Filter by `--harness <harness>` and derived session summary `--status <summaryStatus>` (e.g. created, running, stopping, unknown, idle, interrupted, failed, lost, closed, aborted). Querying `--status closed` or `--status aborted` includes closed/aborted sessions automatically without requiring `--include-closed`. Turn-only statuses such as `completed` are not valid session summary filters.",
+          "  Results are ordered newest-first (`createdAt` descending, `sessionId` descending) and paginated after filtering (default `--limit 50`, max 1000); pass `nextCursor` via `--cursor` verbatim to resume.",
           "  Connects to or auto-starts the local node daemon on demand.",
         ]),
+        examples: [
+          {
+            input: {
+              harness: "codex",
+              status: "idle",
+              limit: "20",
+            },
+          },
+          {
+            input: {
+              allRepos: true,
+              status: "closed",
+            },
+          },
+        ],
         fields: {
           cwd: {
             kind: "valueOption",
@@ -2407,6 +2424,33 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--all",
             description:
               "Include sessions across all repositories and closed/aborted sessions.",
+          },
+          harness: {
+            kind: "valueOption",
+            longOption: "--harness",
+            placeholder: "harness",
+            description:
+              "Filter sessions by requested harness (e.g. codex, agy, opencode, mcode).",
+          },
+          status: {
+            kind: "valueOption",
+            longOption: "--status",
+            placeholder: "summaryStatus",
+            description:
+              "Filter by derived session summary status (created, running, stopping, unknown, idle, interrupted, failed, lost, closed, aborted).",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of sessions per page (1-1000; default: 50).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description: "Opaque nextCursor returned by a previous list call.",
           },
         },
         usageConstraints: [
@@ -2498,10 +2542,16 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     if (payload.items.length === 0) {
                       return text.line("No matching agent sessions.");
                     }
-                    const lines = payload.items.map(
-                      (s) =>
-                        `${s.sessionId}  ${s.summaryStatus}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}`,
-                    );
+                    const lines = payload.items.map((s) => {
+                      const turnPart =
+                        s.latestTurnId !== undefined
+                          ? ` turn=${s.latestTurnId}`
+                          : "";
+                      return `${s.sessionId}  summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}`;
+                    });
+                    if (payload.nextCursor !== undefined) {
+                      lines.push(`NextCursor: ${payload.nextCursor}`);
+                    }
                     const first = lines[0]!;
                     return text.lines([first, ...lines.slice(1)]);
                   },

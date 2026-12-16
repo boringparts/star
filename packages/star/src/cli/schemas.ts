@@ -169,11 +169,23 @@ export const sessionStatusOutputSchema = sessionStatusResponseSchema;
 
 export const turnStatusOutputSchema = turnStatusResponseSchema;
 
+const positiveIntStringSchema = z
+  .string()
+  .regex(/^[1-9]\d*$/u, "Must be a positive integer.")
+  .refine((value) => {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed >= 1;
+  }, "Must be a positive safe integer.");
+
 export const listInputSchema = z.object({
   cwd: z.string().min(1).optional(),
   allRepos: z.boolean().default(false),
   includeClosed: z.boolean().default(false),
   all: z.boolean().default(false),
+  harness: harnessSchema.optional(),
+  status: agentSessionSummaryStatusSchema.optional(),
+  limit: positiveIntStringSchema.optional(),
+  cursor: z.string().min(1).optional(),
 });
 
 export const listOutputSchema = sessionListResponseSchema;

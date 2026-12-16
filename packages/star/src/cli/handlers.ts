@@ -1,6 +1,7 @@
 import {
   transcriptAttachmentRefSchema,
   type AgentSession,
+  type AgentSessionSummaryStatus,
   type DaemonStatusResult,
   type DaemonStopResult,
   type DoctorResponse,
@@ -538,6 +539,10 @@ export async function executeListCommand(
     readonly allRepos: boolean;
     readonly includeClosed: boolean;
     readonly all: boolean;
+    readonly harness?: string | undefined;
+    readonly status?: AgentSessionSummaryStatus | undefined;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
   },
 ): Promise<ListCommandResult> {
   try {
@@ -547,6 +552,10 @@ export async function executeListCommand(
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         ...(input.allRepos || input.all ? { allRepos: true } : {}),
         ...(input.includeClosed || input.all ? { includeClosed: true } : {}),
+        ...(input.harness !== undefined ? { harness: input.harness } : {}),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.limit !== undefined ? { limit: Number(input.limit) } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     );

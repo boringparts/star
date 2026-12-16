@@ -3613,6 +3613,12 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(sp2.items.length, 2);
       assert.equal(sp2.nextCursor, undefined);
 
+      const paddedCursorRes = await client.api.v1.sessions.$get(
+        { query: { cursor: `${sp1.nextCursor}=`, limit: "2" } },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(paddedCursorRes.status, 400);
+
       const lostSessionsRes = await client.api.v1.sessions.$get(
         {
           query: {
