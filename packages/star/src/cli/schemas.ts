@@ -50,6 +50,7 @@ import { z } from "zod";
 export const modelsInputSchema = z.object({
   cwd: z.string().min(1).optional(),
   refresh: z.boolean().default(false),
+  harness: harnessSchema.optional(),
 });
 
 export const modelsOutputSchema = modelsResponseSchema;
@@ -80,7 +81,8 @@ export const createOutputSchema = z.object({
 
 export const sendInputSchema = z.object({
   id: sessionIdSchema,
-  prompt: z.string().min(1),
+  prompt: z.string().min(1).optional(),
+  promptStdin: z.boolean().default(false),
   detach: z.boolean().default(false),
   requestId: requestIdSchema.optional(),
 });
@@ -91,7 +93,8 @@ export const invokeInputSchema = z.object({
   effort: effortSchema.optional(),
   workspace: workspaceModeSchema,
   cwd: z.string().min(1).optional(),
-  prompt: z.string().min(1),
+  prompt: z.string().min(1).optional(),
+  promptStdin: z.boolean().default(false),
   detach: z.boolean().default(false),
   requestId: requestIdSchema.optional(),
   localOnly: z.boolean().default(false),

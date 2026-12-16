@@ -458,11 +458,11 @@ void describe("Dispatch receipts, target verification, and requestId recovery ac
           turnExecLogPath,
           models: [],
         });
-        // (c) Restart daemon with a different/invalid STAR_HUB_URL env!
+        // (c) Restart daemon with a different/invalid STAR_HUB_INGEST_URL env!
         await envCtx.stopDaemonGracefully();
         const changedHubEnv = {
           ...envCtx.env,
-          STAR_HUB_URL: "http://127.0.0.1:49999",
+          STAR_HUB_INGEST_URL: "http://127.0.0.1:49999",
           STAR_HUB_INGEST_TOKEN: "tok-hub-change",
         };
         const sdkAfterHubChange = createStarClientFromSubpath({
@@ -1209,7 +1209,7 @@ void describe("Dispatch receipts, target verification, and requestId recovery ac
         t,
         {
           extraEnv: {
-            STAR_HUB_URL: "http://127.0.0.1:4310",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4310",
             STAR_HUB_INGEST_TOKEN: "tok-dispatch-hub",
           },
         },
@@ -1358,13 +1358,13 @@ void describe("Dispatch receipts, target verification, and requestId recovery ac
           );
           assert.equal(readdirSync(`${sessionsFile}.d`).length, 1);
 
-          // Restart daemon with an INVALID STAR_HUB_URL:
+          // Restart daemon with an INVALID STAR_HUB_INGEST_URL:
           // (a) existing requestId STILL recovers original hub archiveMode & archiveHubUrl;
           // (b) genuine new request fails cleanly with config_conflict (`INVALID_HUB_URL`).
           await envCtx.stopDaemonGracefully();
           const invalidHubEnv = {
             ...envCtx.env,
-            STAR_HUB_URL: "not-a-valid-url",
+            STAR_HUB_INGEST_URL: "not-a-valid-url",
           };
           const invalidHubSdk = createStarClientFromSubpath({
             env: invalidHubEnv,

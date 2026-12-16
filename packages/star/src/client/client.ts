@@ -288,7 +288,7 @@ function validateArchiveDispatchOptions(
       category: "invalid_argument",
       code: "ARCHIVE_OVERRIDE_FORBIDDEN",
       message: allowLocalOnly
-        ? "Per-session Hub URL overrides (archiveMode, archiveHubUrl, hubUrl) are not supported. Use node setup, matching STAR_HUB_* variables, or `localOnly: true`."
+        ? "Per-session Hub URL overrides (archiveMode, archiveHubUrl, hubUrl) are not supported. Use node setup, matching STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN, or `localOnly: true`."
         : "Cannot change archiveMode, archiveHubUrl, or localOnly on an existing session.",
       retryable: false,
     });
@@ -553,8 +553,7 @@ async function readHttpError(
         code === "NODE_CONFIG_MISSING" ||
         code === "UNAPPLIED_NODE_CONFIG" ||
         code === "ARCHIVE_DESTINATION_CONFLICT" ||
-        code === "INCOMPLETE_HUB_ENV_PAIR" ||
-        code === "HUB_READ_TOKEN_CANNOT_ARCHIVE")
+        code === "INCOMPLETE_HUB_ENV_PAIR")
     ) {
       return new StarClientError({
         category: "config_conflict",
@@ -2178,6 +2177,19 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       assertNotAborted(callOptions?.signal);
       const refresh =
         validateOptionalBoolean(input?.refresh, "refresh") ?? false;
+      let validatedHarness: string | undefined;
+      if (input?.harness !== undefined) {
+        const parsedHarness = harnessSchema.safeParse(input.harness);
+        if (!parsedHarness.success) {
+          throw new StarClientError({
+            category: "invalid_argument",
+            code: "INVALID_ARGUMENT",
+            message: `Invalid harness filter '${String(input.harness)}'.`,
+            retryable: false,
+          });
+        }
+        validatedHarness = parsedHarness.data;
+      }
       const resolvedCwd = validateDirectoryCwd(
         options?.cwd,
         input?.cwd,
@@ -2192,6 +2204,9 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               query: {
                 cwd: resolvedCwd,
                 refresh: refresh ? "true" : "false",
+                ...(validatedHarness !== undefined
+                  ? { harness: validatedHarness }
+                  : {}),
               },
             },
             callOptions?.signal !== undefined

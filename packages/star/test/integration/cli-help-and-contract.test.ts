@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { z } from "zod";
+
 import {
   packageRoot,
   runSourceCliCommand,
@@ -579,6 +581,44 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         } finally {
           rmSync(coldSockDir, { recursive: true, force: true });
         }
+
+        // Verify `models --harness` is projected in help and input schema, and rejects empty `--harness ""` with usageFailure (exit 2).
+        const modelsHelp = await runSourceCliCommand({
+          args: ["models", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(modelsHelp.exitCode, 0, modelsHelp.stderr);
+        assert.match(modelsHelp.stdout, /--harness/u);
+
+        const modelsInputSchema = await runSourceCliCommand({
+          args: ["models", "--schema=input"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(modelsInputSchema.exitCode, 0, modelsInputSchema.stderr);
+        const modelsInputDoc = z
+          .object({
+            input: z.object({
+              inputSchema: z.object({
+                properties: z.object({
+                  harness: z.object({ type: z.string() }),
+                }),
+              }),
+            }),
+          })
+          .parse(JSON.parse(modelsInputSchema.stdout));
+        assert.equal(
+          modelsInputDoc.input.inputSchema.properties.harness.type,
+          "string",
+        );
+
+        const emptyHarnessCli = await runSourceCliCommand({
+          args: ["models", "--harness", ""],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(emptyHarnessCli.exitCode, 2);
       });
     },
   );
@@ -945,7 +985,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           "local_only",
         );
 
-        // STAR_HUB_READ_TOKEN conflict rejected unless --local-only is passed.
+        // Query-only / legacy Hub env vars do not interfere with unconfigured create;
+        // incomplete STAR_HUB_INGEST_URL without STAR_HUB_INGEST_TOKEN is rejected unless --local-only is passed.
         const conflictCreate = await runSourceCliCommand({
           args: [
             "create",
@@ -959,16 +1000,17 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4399",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4399",
             STAR_HUB_READ_TOKEN: "tok_read_wrong",
           },
         });
         assert.equal(conflictCreate.exitCode, 1);
-        assert.equal(
-          parseJsonStderr<{ readonly code: string }>(conflictCreate.stderr).data
-            .code,
-          "HUB_READ_TOKEN_CANNOT_ARCHIVE",
-        );
+        const conflictErr = parseJsonStderr<{
+          readonly code: string;
+          readonly message: string;
+        }>(conflictCreate.stderr);
+        assert.equal(conflictErr.data.code, "INCOMPLETE_HUB_ENV_PAIR");
+        assert.match(conflictErr.data.message, /--token-stdin/u);
 
         const localOverrideCreate = await runSourceCliCommand({
           args: [
@@ -984,7 +1026,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4399",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4399",
             STAR_HUB_READ_TOKEN: "tok_read_wrong",
           },
         });
@@ -2148,7 +2190,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4410",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4410",
           },
         });
         assert.equal(unpairedUrl.exitCode, 1);
@@ -2194,7 +2236,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4410",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4410",
             STAR_HUB_INGEST_TOKEN: "tok_pair_123",
           },
         });
@@ -2219,7 +2261,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         };
         const ephHubEnv = {
           ...ephBaseEnv,
-          STAR_HUB_URL: "http://127.0.0.1:4420",
+          STAR_HUB_INGEST_URL: "http://127.0.0.1:4420",
           STAR_HUB_INGEST_TOKEN: "tok_eph_4420",
         };
         try {
@@ -2275,7 +2317,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             cwd: envCtx.repoDir,
             env: {
               ...ephBaseEnv,
-              STAR_HUB_URL: "http://127.0.0.1:4499",
+              STAR_HUB_INGEST_URL: "http://127.0.0.1:4499",
               STAR_HUB_INGEST_TOKEN: "tok_eph_4420",
             },
           });
@@ -2430,6 +2472,245 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           });
         } finally {
           rmSync(ephSockDir, { recursive: true, force: true });
+        }
+      });
+    },
+  );
+
+  void it(
+    "enforces mutually exclusive --prompt / --prompt-stdin contract on invoke and send in help, schema, and usage validation without touching stdin or daemon",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        for (const cmd of ["invoke", "send"] as const) {
+          const helpRes = await runSourceCliCommand({
+            args: [cmd, "--help"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(helpRes.exitCode, 0, helpRes.stderr);
+          assert.match(helpRes.stdout, /--prompt-stdin/u);
+          assert.match(helpRes.stdout, /--prompt, -p/u);
+          assert.match(
+            helpRes.stdout,
+            /Constraints[\s\S]*Specify exactly 1 of --prompt, --prompt-stdin\./u,
+          );
+          assert.doesNotMatch(helpRes.stdout, /--prompt-file/u);
+
+          const summaryRes = await runSourceCliCommand({
+            args: [cmd, "--schema"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(summaryRes.exitCode, 0, summaryRes.stderr);
+          const summaryDoc = JSON.parse(summaryRes.stdout) as {
+            readonly schemaVersion: string;
+            readonly fields: readonly {
+              readonly key: string;
+              readonly longOption?: string;
+              readonly shortAlias?: string;
+            }[];
+            readonly usageConstraints: readonly {
+              readonly kind: string;
+              readonly fields?: readonly string[];
+              readonly min?: number;
+              readonly max?: number;
+            }[];
+          };
+          assert.equal(summaryDoc.schemaVersion, "7");
+          assert.ok(
+            summaryDoc.fields.some(
+              (f) =>
+                f.key === "promptStdin" && f.longOption === "--prompt-stdin",
+            ),
+          );
+          assert.ok(
+            summaryDoc.fields.some(
+              (f) =>
+                f.key === "prompt" &&
+                f.longOption === "--prompt" &&
+                f.shortAlias === "-p",
+            ),
+          );
+          assert.ok(
+            summaryDoc.usageConstraints.some(
+              (c) =>
+                c.kind === "count" &&
+                c.min === 1 &&
+                c.max === 1 &&
+                Array.isArray(c.fields) &&
+                c.fields.length === 2 &&
+                c.fields.includes("prompt") &&
+                c.fields.includes("promptStdin"),
+            ),
+          );
+
+          const inputSchemaRes = await runSourceCliCommand({
+            args: [cmd, "--schema=input"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(inputSchemaRes.exitCode, 0, inputSchemaRes.stderr);
+          const inputDoc = JSON.parse(inputSchemaRes.stdout) as {
+            readonly schemaVersion: string;
+            readonly usageConstraints: readonly {
+              readonly kind: string;
+              readonly fields?: readonly string[];
+              readonly min?: number;
+              readonly max?: number;
+            }[];
+            readonly input: {
+              readonly inputSchema: {
+                readonly required?: readonly string[];
+                readonly allOf?: readonly unknown[];
+                readonly properties: {
+                  readonly promptStdin?: { readonly default?: unknown };
+                };
+              };
+            };
+          };
+          assert.equal(inputDoc.schemaVersion, "7");
+          assert.equal(
+            inputDoc.input.inputSchema.properties.promptStdin?.default,
+            false,
+          );
+          assert.equal(
+            inputDoc.input.inputSchema.required?.includes("prompt") ?? false,
+            false,
+          );
+          assert.equal(
+            inputDoc.input.inputSchema.required?.includes("promptStdin") ??
+              false,
+            false,
+          );
+          assert.ok(
+            Array.isArray(inputDoc.input.inputSchema.allOf) &&
+              inputDoc.input.inputSchema.allOf.length >= 1,
+          );
+          assert.ok(
+            inputDoc.usageConstraints.some(
+              (c) =>
+                c.kind === "count" &&
+                c.min === 1 &&
+                c.max === 1 &&
+                Array.isArray(c.fields) &&
+                c.fields.includes("prompt") &&
+                c.fields.includes("promptStdin"),
+            ),
+          );
+        }
+
+        const coldStateDir = path.join(envCtx.rootDir, "prompt-usage-cold");
+        const coldSockDir = mkdtempSync(path.join(tmpdir(), "puc-"));
+        const coldEnv = {
+          ...envCtx.env,
+          STAR_STATE_DIR: coldStateDir,
+          STAR_SOCKET_PATH: path.join(coldSockDir, "d.sock"),
+        };
+        try {
+          const invalidCases: readonly (readonly string[])[] = [
+            // Neither --prompt nor --prompt-stdin
+            [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+            ["send", "ses_dummy"],
+            // Both --prompt/-p and --prompt-stdin
+            [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "inline",
+              "--prompt-stdin",
+            ],
+            [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt",
+              "inline",
+              "--prompt-stdin",
+              "--output",
+              "text",
+            ],
+            ["send", "ses_dummy", "-p", "inline", "--prompt-stdin"],
+            [
+              "send",
+              "ses_dummy",
+              "--prompt",
+              "inline",
+              "--prompt-stdin",
+              "--output",
+              "text",
+            ],
+            // No prompt file option
+            [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-file",
+              "prompt.txt",
+            ],
+            ["send", "ses_dummy", "--prompt-file", "prompt.txt"],
+          ];
+
+          for (const args of invalidCases) {
+            let stdinReadAttempted = false;
+            const spyStdin: AsyncIterable<string> = {
+              [Symbol.asyncIterator]() {
+                stdinReadAttempted = true;
+                return {
+                  async next() {
+                    return { value: undefined, done: true };
+                  },
+                };
+              },
+            };
+            const res = await runSourceCliCommand({
+              args,
+              cwd: envCtx.repoDir,
+              env: coldEnv,
+              stdin: spyStdin,
+            });
+            assert.equal(
+              res.exitCode,
+              2,
+              `Expected exit 2 for ${JSON.stringify(args)}, got ${String(res.exitCode)} stderr=${res.stderr}`,
+            );
+            assert.equal(res.stdout, "");
+            assert.equal(
+              stdinReadAttempted,
+              false,
+              `Usage error must not read stdin for ${JSON.stringify(args)}`,
+            );
+            const errDoc = JSON.parse(res.stderr) as {
+              readonly schemaVersion: string;
+              readonly kind: string;
+            };
+            assert.equal(errDoc.schemaVersion, "3");
+            assert.equal(errDoc.kind, "usageFailure");
+          }
+          assert.equal(existsSync(coldStateDir), false);
+        } finally {
+          rmSync(coldSockDir, { recursive: true, force: true });
         }
       });
     },

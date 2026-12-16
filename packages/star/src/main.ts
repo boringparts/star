@@ -1113,6 +1113,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         choices: "{usage} (choices: {choices})",
         default: "{usage} (default: {value})",
         choicesAndDefault: "{usage} (choices: {choices}, default: {value})",
+        countExactly: "Specify exactly {count} of {fields}.",
         countAtLeast: "Specify at least {min} of {fields}.",
         countAtMost: "Specify at most {max} of {fields}.",
         effects: "{left}; {right}",
@@ -1149,7 +1150,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "",
           "Environment & output:",
           "  Node path/identity overrides: `STAR_STATE_DIR`, `STAR_WORKTREES_DIR`, `STAR_SOCKET_PATH`, `STAR_NODE_NAME`.",
-          "  Archive precedence & env: persisted Hub URL configured via `star setup` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
+          "  Archive precedence & env: persisted Hub URL configured via `star setup` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
           "  Output defaults to structured JSON (`--output structured`); pass `--output text` for human-readable output, or `--schema` to inspect full structured contracts.",
         ]),
       },
@@ -1163,6 +1164,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Behavior:",
           "  Uses the cached directory-scoped model catalog by default (`--no-refresh` / default); pass `--refresh` to re-probe local harness binaries.",
+          "  Pass `--harness <harness>` to probe and filter strictly to that single harness without starting other harnesses; scoped queries never create a full snapshot for `doctor --no-refresh` or Hub telemetry.",
           "  Connects to or auto-starts the local node daemon on demand and fails cleanly under `STAR_MANAGED`.",
         ]),
         fields: {
@@ -1172,6 +1174,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
             placeholder: "dir",
             description:
               "Working directory used when probing harness catalogs.",
+          },
+          harness: {
+            kind: "valueOption",
+            longOption: "--harness",
+            placeholder: "harness",
+            description:
+              "Probe and return catalog entries only for this harness without starting other harnesses.",
           },
           refresh: {
             kind: "flag",
@@ -1282,8 +1291,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
           "",
           "Archive destination & configuration:",
-          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured.",
-          "  Caller env vars never override a running daemon or persisted Hub: they must be paired and match the running daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), and also fail on `STAR_HUB_READ_TOKEN` misuse or unapplied/corrupt config. `--local-only` is the sole per-session switch for `local_only`.",
+          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured.",
+          "  Caller env vars never override a running daemon or persisted Hub: they must be paired and match the running daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), or fail on unapplied/corrupt config. `--local-only` is the sole per-session switch for `local_only`.",
           "",
           "Idempotency & boundary:",
           "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, localOnly}` (excluding Git `HEAD` and caller env). Replays matching that tuple return the existing session (`reused: true`), whereas cross-operation reuse or mismatched tuple arguments fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
@@ -1443,7 +1452,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--prompt",
             shortAlias: "-p",
             placeholder: "text",
-            description: "Prompt text for the turn.",
+            description:
+              "Prompt text for the turn (specify either --prompt/-p or --prompt-stdin).",
+          },
+          promptStdin: {
+            kind: "flag",
+            longOption: "--prompt-stdin",
+            description:
+              "Read raw prompt text verbatim from piped or redirected stdin (mutually exclusive with --prompt / -p).",
           },
           detach: {
             kind: "flag",
@@ -1459,14 +1475,38 @@ function createStarCliContract(identity: CliCommandIdentity) {
               "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {sessionId, prompt} (excludes --detach).",
           },
         },
+        usageConstraints: [
+          {
+            kind: "count",
+            fields: ["prompt", "promptStdin"],
+            min: 1,
+            max: 1,
+          },
+        ],
+        examples: [
+          {
+            input: {
+              id: "ses_example",
+              prompt: "Continue implementing tests",
+            },
+          },
+          {
+            input: {
+              id: "ses_example",
+              promptStdin: true,
+              detach: true,
+            },
+          },
+        ],
         helpSupplement: text.lines([
           "Behavior, context & workspace:",
           "  Reuses the session's fixed execution target, workspace, and archive destination. Rejects closed sessions (`SESSION_CLOSED`) or concurrent active/unknown turns (`ACTIVE_TURN_RUNNING`).",
           "  Follow-up turns (after turn 1) require the session to remain `open` with `nativeContextRecoverable: true` (verify via `star status <sessionId>`); otherwise `send` fails with `CONTEXT_UNRECOVERABLE`—harvest workspace deliverables and start a new session instead. Interrupts or abnormal settlements (`interrupted`, `failed`, `lost`) never roll back partial files already written to the workspace.",
           "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed`. With `--detach`, exits 0 on durable dispatch acceptance (`sessionId`, `turnId`); retrieve outcome via `star wait <turnId>` or `star status <turnId>`.",
           "",
-          "Idempotency & boundary:",
-          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{sessionId, prompt}` (excluding `--detach`). If a foreground `send` loses its receipt before recording `turnId`, replaying the same `sessionId`, `--prompt`, and `--request-id` WITH `--detach` safely returns the existing `{sessionId, turnId, status}` (`reused: true`) without re-dispatching; mismatched `{sessionId, prompt}` or cross-operation reuse fails with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
+          "Prompt input & idempotency:",
+          "  Specify exactly one of `--prompt`/`-p` or `--prompt-stdin`. `--prompt-stdin` reads raw UTF-8 text verbatim (preserving leading/trailing whitespace and trailing newlines) and rejects empty or interactive TTY stdin.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{sessionId, prompt}` (excluding `--detach` and input source). If a foreground `send` loses its receipt before recording `turnId`, replaying the same `sessionId`, resolved prompt text, and `--request-id` WITH `--detach` (switching freely between `--prompt` and `--prompt-stdin`) safely returns the existing `{sessionId, turnId, status}` (`reused: true`) without re-dispatching; mismatched `{sessionId, prompt}` or cross-operation reuse fails with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
         ]),
         input: sendInputSchema,
         outputs: (mode) => {
@@ -1607,7 +1647,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--prompt",
             shortAlias: "-p",
             placeholder: "text",
-            description: "Prompt text for the initial turn.",
+            description:
+              "Prompt text for the initial turn (specify either --prompt/-p or --prompt-stdin).",
+          },
+          promptStdin: {
+            kind: "flag",
+            longOption: "--prompt-stdin",
+            description:
+              "Read raw prompt text verbatim from piped or redirected stdin (mutually exclusive with --prompt / -p).",
           },
           detach: {
             kind: "flag",
@@ -1629,14 +1676,23 @@ function createStarCliContract(identity: CliCommandIdentity) {
               "Sole per-session switch to keep this session strictly local (`local_only`), overriding persisted/env Hub settings and archival conflicts.",
           },
         },
+        usageConstraints: [
+          {
+            kind: "count",
+            fields: ["prompt", "promptStdin"],
+            min: 1,
+            max: 1,
+          },
+        ],
         helpSupplement: text.lines([
           "Workspace & archive destination:",
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
-          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. Caller env vars never override a running daemon or persisted Hub: they must be paired and match the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), and also fail on `STAR_HUB_READ_TOKEN` misuse or unapplied/corrupt config; `--local-only` is the sole per-session switch for `local_only`.",
+          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. Caller env vars never override a running daemon or persisted Hub: they must be paired and match the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), or fail on unapplied/corrupt config; `--local-only` is the sole per-session switch for `local_only`.",
           "",
-          "Acceptance vs completion & idempotency:",
+          "Prompt input, acceptance & idempotency:",
+          "  Specify exactly one of `--prompt`/`-p` or `--prompt-stdin`. `--prompt-stdin` reads raw UTF-8 text verbatim (preserving leading/trailing whitespace and trailing newlines) and rejects empty or interactive TTY stdin.",
           "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed` (failing on non-completed settlement or local abort signal). With `--detach`, exits 0 on durable dispatch acceptance (`sessionId`, `turnId`); retrieve settlement via `star wait <turnId>` or `star status <turnId>`.",
-          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, prompt, localOnly}` (excluding `--detach`, Git `HEAD`, and caller env). If a foreground `invoke` loses its receipt, replaying the exact same `--request-id` and canonical tuple WITH `--detach` safely retrieves the existing `{sessionId, turnId, status}` (`reused: true`) without starting a duplicate turn; mismatched tuple fields or cross-operation reuse fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, prompt, localOnly}` (excluding `--detach`, Git `HEAD`, caller env, and input source). If a foreground `invoke` loses its receipt, replaying the exact same `--request-id` and canonical tuple WITH `--detach` (switching freely between `--prompt` and `--prompt-stdin`) safely retrieves the existing `{sessionId, turnId, status}` (`reused: true`) without starting a duplicate turn; mismatched tuple fields or cross-operation reuse fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
           {
@@ -1657,6 +1713,15 @@ function createStarCliContract(identity: CliCommandIdentity) {
               workspace: "inherit",
               prompt: "Summarize repository layout",
               localOnly: true,
+            },
+          },
+          {
+            input: {
+              harness: "codex",
+              model: "gpt-5.3-codex",
+              workspace: "worktree",
+              promptStdin: true,
+              detach: true,
             },
           },
         ],
@@ -3826,7 +3891,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Inspect node diagnostics covering harnesses, worker pool, storage, config, and archive sync (probes harnesses by default; --no-refresh is strictly passive).",
         helpSupplement: text.lines([
           "Default mode (--refresh): starts the local node daemon if stopped, actively probes local harness binaries in --cwd, and updates the directory-scoped cached diagnostics snapshot.",
-          "Passive mode (--no-refresh): strictly passive and never starts a stopped daemon or probes harnesses; when stopped, inspects only on-disk config, permissions, worktree ownership, and any cached snapshot for --cwd.",
+          "Passive mode (--no-refresh): strictly passive and never starts a stopped daemon or probes harnesses; when stopped, inspects only on-disk config, permissions, worktree ownership, and any cached snapshot for --cwd. When running without a full catalog snapshot for --cwd and no known blocking fault, reports overallStatus=unknown (ok=false).",
         ]),
         fields: {
           cwd: {

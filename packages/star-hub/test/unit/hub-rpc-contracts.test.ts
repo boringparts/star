@@ -117,20 +117,44 @@ void describe("star-hub RPC contract and connection helpers", () => {
     assert.equal(typeof verifyStarHubRpcContracts, "function");
   });
 
-  void it("enforces --hub-url priority, rejects missing/invalid URLs without fallback, and resolves tokens", () => {
+  void it("enforces --hub-url priority, rejects missing/invalid URLs without fallback, ignores legacy/ingest env vars, and resolves read tokens", () => {
     const missing = resolveHubConnection({ env: {} });
     assert.equal(missing.ok, false);
     if (!missing.ok) {
       assert.equal(missing.failure.code, "MISSING_HUB_URL");
       assert.match(missing.failure.message, /--hub-url/u);
-      assert.match(missing.failure.message, /STAR_HUB_URL/u);
+      assert.match(missing.failure.message, /STAR_HUB_READ_URL/u);
+      assert.equal(missing.failure.message.includes("STAR_HUB_URL"), false);
+    }
+
+    const legacyAndIngestIgnored = resolveHubConnection({
+      env: {
+        STAR_HUB_URL: "http://127.0.0.1:4310",
+        STAR_HUB_INGEST_URL: "http://127.0.0.1:4311",
+        STAR_HUB_INGEST_TOKEN: "ingest-only-token",
+      },
+    });
+    assert.equal(legacyAndIngestIgnored.ok, false);
+    if (!legacyAndIngestIgnored.ok) {
+      assert.equal(legacyAndIngestIgnored.failure.code, "MISSING_HUB_URL");
+    }
+
+    const ingestTokenIgnored = resolveHubConnection({
+      env: {
+        STAR_HUB_READ_URL: "http://127.0.0.1:4310",
+        STAR_HUB_INGEST_TOKEN: "ingest-only-token",
+      },
+    });
+    assert.equal(ingestTokenIgnored.ok, true);
+    if (ingestTokenIgnored.ok) {
+      assert.equal(ingestTokenIgnored.headers.authorization, undefined);
     }
 
     const overrideValid = resolveHubConnection({
       hubUrl: "http://127.0.0.1:4999/",
       token: "cli-token",
       env: {
-        STAR_HUB_URL: "http://127.0.0.1:4310",
+        STAR_HUB_READ_URL: "http://127.0.0.1:4310",
         STAR_HUB_READ_TOKEN: "env-token",
       },
     });
@@ -142,7 +166,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
 
     const invalidOverrideDoesNotFallback = resolveHubConnection({
       hubUrl: "ftp://invalid-scheme",
-      env: { STAR_HUB_URL: "http://127.0.0.1:4310" },
+      env: { STAR_HUB_READ_URL: "http://127.0.0.1:4310" },
     });
     assert.equal(invalidOverrideDoesNotFallback.ok, false);
     if (!invalidOverrideDoesNotFallback.ok) {
@@ -152,9 +176,23 @@ void describe("star-hub RPC contract and connection helpers", () => {
       );
     }
 
+    const unparseableUrl = resolveHubConnection({
+      hubUrl: "not-a-valid-url",
+      env: { STAR_HUB_READ_URL: "http://127.0.0.1:4310" },
+    });
+    assert.equal(unparseableUrl.ok, false);
+    if (!unparseableUrl.ok) {
+      assert.equal(unparseableUrl.failure.code, "INVALID_HUB_URL");
+      assert.match(unparseableUrl.failure.message, /STAR_HUB_READ_URL/u);
+      assert.equal(
+        unparseableUrl.failure.message.includes("STAR_HUB_URL"),
+        false,
+      );
+    }
+
     const envFallback = resolveHubConnection({
       env: {
-        STAR_HUB_URL: "http://127.0.0.1:4310/",
+        STAR_HUB_READ_URL: "http://127.0.0.1:4310/",
         STAR_HUB_READ_TOKEN: "env-read-token",
       },
     });
@@ -172,7 +210,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
     ]) {
       const viaArg = resolveHubConnection({
         hubUrl: badQueryOrHash,
-        env: { STAR_HUB_URL: "http://127.0.0.1:4310" },
+        env: { STAR_HUB_READ_URL: "http://127.0.0.1:4310" },
       });
       assert.equal(
         viaArg.ok,
@@ -184,7 +222,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
       }
 
       const viaEnv = resolveHubConnection({
-        env: { STAR_HUB_URL: badQueryOrHash },
+        env: { STAR_HUB_READ_URL: badQueryOrHash },
       });
       assert.equal(viaEnv.ok, false);
       if (!viaEnv.ok) {

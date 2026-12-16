@@ -112,7 +112,6 @@ export const callerArchiveIntentSchema = z.strictObject({
     .regex(/^[0-9a-f]{16,64}$/iu)
     .optional(),
   ingestTokenError: z.string().min(1).optional(),
-  readTokenPresent: z.boolean(),
 });
 
 export type CallerArchiveIntent = z.infer<typeof callerArchiveIntentSchema>;
@@ -171,6 +170,7 @@ export type SendTurnResponse = InvokeResponse;
 export const modelsQuerySchema = z.object({
   cwd: z.string().min(1),
   refresh: z.enum(["true", "false"]).optional(),
+  harness: harnessSchema.optional(),
 });
 export type ModelsQuery = z.output<typeof modelsQuerySchema>;
 
@@ -433,7 +433,6 @@ export const doctorCallerEnvInputSchema = z.object({
   archiveMode: archiveModeSchema,
   hubUrl: z.string().min(1).optional(),
   hasIngestToken: z.boolean(),
-  hasReadToken: z.boolean(),
   ingestTokenFingerprint: z.string().min(1).optional(),
   nodeName: z.string().min(1).optional(),
   configError: z.string().min(1).optional(),
