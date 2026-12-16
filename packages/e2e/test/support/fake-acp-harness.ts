@@ -130,6 +130,7 @@ function notify(method, params) {
 let sessionSeq = 0;
 let turnSeq = 0;
 const sessions = new Map();
+const activeCancels = new Map();
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
@@ -203,6 +204,13 @@ rl.on("line", (line) => {
     return;
   }
 
+  if (method === "session/cancel") {
+    const sid = params.sessionId;
+    const cancel = activeCancels.get(sid);
+    if (cancel) cancel();
+    return;
+  }
+
   if (method === "session/prompt") {
     const sid = params.sessionId;
     const state = sessions.get(sid) || readSession(sid) || { cwd: process.cwd(), effort: "medium", history: [] };
@@ -222,89 +230,181 @@ rl.on("line", (line) => {
       priorHistory.length > 0
         ? " [resumed:" + String(priorHistory.length) + ":" + priorHistory.join("|") + "]"
         : "";
-    state.history.push(prompt);
-    writeSession(sid, state);
 
-    appendFileSync(
-      path.join(state.cwd, "fake-worktree.log"),
-      sid + ":" + turnTag + ":" + prompt + "\\n",
-      "utf8",
-    );
+    const startedMatch = /\\[STARTED_FILE:([^\\]\\r\\n]+)\\]/u.exec(prompt);
+    if (startedMatch && startedMatch[1]) {
+      mkdirSync(path.dirname(startedMatch[1]), { recursive: true });
+      writeFileSync(startedMatch[1], prompt, "utf8");
+    }
 
-    notify("session/update", {
-      sessionId: sid,
-      update: {
-        sessionUpdate: "tool_call",
-        toolCallId,
-        title: "workspace_append",
-        kind: "execute",
-        status: "pending",
-        rawInput: { file: "fake-worktree.log", turnTag },
-      },
+    let cancelled = false;
+    let resolveCancel;
+    const cancelPromise = new Promise((resolve) => {
+      resolveCancel = resolve;
     });
-    notify("session/update", {
-      sessionId: sid,
-      update: {
-        sessionUpdate: "tool_call_update",
-        toolCallId,
-        status: "completed",
-        rawOutput: { output: "Recorded " + turnTag + " in worktree log" },
-      },
+    activeCancels.set(sid, () => {
+      cancelled = true;
+      if (resolveCancel) resolveCancel();
     });
-    notify("session/update", {
-      sessionId: sid,
-      update: {
-        sessionUpdate: "agent_message_chunk",
-        messageId: "msg-" + sid + "-" + turnTag,
-        content: {
-          type: "text",
-          text: "Fake ACP response (" + turnTag + "): " + prompt + resumeMarker,
-        },
-      },
-    });
-    if (prompt.includes("[INLINE_ATTACHMENT]")) {
-      notify("session/update", {
-        sessionId: sid,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          messageId: "att-" + sid + "-" + turnTag,
-          content: {
-            type: "resource",
-            resource: {
-              uri: "file:///" + ATT_NAME,
-              mimeType: "application/octet-stream",
-              blob: ATT_B64,
+
+    void (async () => {
+      try {
+        const waitMatch = /\\[WAIT_FOR_FILE:([^\\]\\r\\n]+)\\]/u.exec(prompt);
+        if (waitMatch && waitMatch[1]) {
+          const latchPath = waitMatch[1];
+          while (!existsSync(latchPath) && !cancelled) {
+            await Promise.race([
+              new Promise((resolve) => setTimeout(resolve, 25)),
+              cancelPromise,
+            ]);
+          }
+          if (cancelled) {
+            reply(id, { stopReason: "cancelled" });
+            return;
+          }
+        }
+
+        state.history.push(prompt);
+        writeSession(sid, state);
+
+        appendFileSync(
+          path.join(state.cwd, "fake-worktree.log"),
+          sid + ":" + turnTag + ":" + prompt + "\\n",
+          "utf8",
+        );
+
+        notify("session/update", {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId,
+            title: "workspace_append",
+            kind: "execute",
+            status: "pending",
+            rawInput: { file: "fake-worktree.log", turnTag },
+          },
+        });
+        notify("session/update", {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId,
+            status: "completed",
+            rawOutput: { output: "Recorded " + turnTag + " in worktree log" },
+          },
+        });
+
+        if (prompt.includes("[TOOL_DETAILS_GAP]")) {
+          const childToolCallId = toolCallId + "-child";
+          notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: childToolCallId,
+              parentToolCallId: toolCallId,
+              title: "child_truncated_probe",
+              kind: "read",
+              status: "pending",
+              rawInput: { childAction: "inspect_subtask", parentToolCallId: toolCallId },
+            },
+          });
+          notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: childToolCallId,
+              parentToolCallId: toolCallId,
+              status: "completed",
+              omittedBytes: 256,
+              _meta: { truncated: true, omittedBytes: 256 },
+              rawOutput: { partial: "truncated-child-output" },
+            },
+          });
+
+          const unlinkedToolCallId = toolCallId + "-unlinked";
+          notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: unlinkedToolCallId,
+              title: "unlinked_output_probe",
+              kind: "execute",
+              status: "completed",
+              rawInput: { probe: "missing-output-evidence" },
+            },
+          });
+        }
+
+        if (prompt.includes("[FAIL_TURN]")) {
+          send({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32603,
+              message: "Controlled fake ACP turn failure",
+            },
+          });
+          return;
+        }
+
+        notify("session/update", {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "msg-" + sid + "-" + turnTag,
+            content: {
+              type: "text",
+              text: "Fake ACP response (" + turnTag + "): " + prompt + resumeMarker,
             },
           },
-        },
-      });
-    }
-    const hasTranscriptGap = prompt.includes("[CONTROLLED_GAP]");
-    if (hasTranscriptGap) {
-      notify("session/update", {
-        sessionId: sid,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          messageId: "gap-" + sid + "-" + turnTag,
-          omittedBytes: 128,
-          _meta: {
-            transcriptGap: true,
-            gapSummary: "Controlled transcript gap sample for acceptance verification",
+        });
+        if (prompt.includes("[INLINE_ATTACHMENT]")) {
+          notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "att-" + sid + "-" + turnTag,
+              content: {
+                type: "resource",
+                resource: {
+                  uri: "file:///" + ATT_NAME,
+                  mimeType: "application/octet-stream",
+                  blob: ATT_B64,
+                },
+              },
+            },
+          });
+        }
+        const hasTranscriptGap = prompt.includes("[CONTROLLED_GAP]");
+        if (hasTranscriptGap) {
+          notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "gap-" + sid + "-" + turnTag,
+              omittedBytes: 128,
+              _meta: {
+                transcriptGap: true,
+                gapSummary: "Controlled transcript gap sample for acceptance verification",
+              },
+              content: { type: "text", text: "" },
+            },
+          });
+        }
+        reply(id, {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 100,
+            cachedReadTokens: 10,
+            outputTokens: 42,
+            thoughtTokens: 5,
+            totalTokens: 157,
           },
-          content: { type: "text", text: "" },
-        },
-      });
-    }
-    reply(id, {
-      stopReason: "end_turn",
-      usage: {
-        inputTokens: 100,
-        cachedReadTokens: 10,
-        outputTokens: 42,
-        thoughtTokens: 5,
-        totalTokens: 157,
-      },
-    });
+        });
+      } finally {
+        activeCancels.delete(sid);
+      }
+    })();
     return;
   }
 
@@ -317,9 +417,15 @@ rl.on("line", (line) => {
 
 function buildFakeAgyScript(): string {
   return `#!${process.execPath}
+import { appendFileSync, mkdirSync } from "node:fs";
+import path from "node:path";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
+if (process.env.STAR_FAKE_AGY_PROBE_LOG) {
+  mkdirSync(path.dirname(process.env.STAR_FAKE_AGY_PROBE_LOG), { recursive: true });
+  appendFileSync(process.env.STAR_FAKE_AGY_PROBE_LOG, JSON.stringify(args) + "\\n", "utf8");
+}
 if (args.includes("--version")) {
   process.stdout.write("agy 1.5.30\\n");
   process.exit(0);
