@@ -151,11 +151,10 @@ void describe("External Git worktree manager", () => {
         "export const x = 1;\n",
       );
 
-      const defaultBranchRef = execFileSync(
-        "git",
-        ["symbolic-ref", "HEAD"],
-        { cwd: repoDir, encoding: "utf8" },
-      ).trim();
+      const defaultBranchRef = execFileSync("git", ["symbolic-ref", "HEAD"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      }).trim();
 
       // Cleanup worktree cleanly: commit is already protected by the default local branch.
       const reclaimed = await reclaimWorktreeIfSafe({
@@ -212,10 +211,7 @@ void describe("External Git worktree manager", () => {
       });
       assert.equal(rStaged.worktreeRetained, true);
       assert.equal(rStaged.retentionReason, "dirty_workspace");
-      assert.equal(
-        rStaged.retentionDetail?.includes("git -C"),
-        true,
-      );
+      assert.equal(rStaged.retentionDetail?.includes("git -C"), true);
       assert.equal(existsSync(sStaged.workspace.worktreePath!), true);
 
       // 2. Unstaged tracked modification protects worktree
@@ -404,7 +400,7 @@ void describe("External Git worktree manager", () => {
 
       const extracted = execFileSync(
         "git",
-        ["show", `${rPreserved.reclamation!.preservedGitRef}:result.txt`],
+        ["show", `${rPreserved.reclamation.preservedGitRef}:result.txt`],
         { cwd: repoDir, encoding: "utf8" },
       );
       assert.equal(extracted, "committed-payload\n");

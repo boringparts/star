@@ -925,7 +925,7 @@ rl.on("line", (line) => {
   );
 
   void it(
-    "keeps repeated close --keep-worktree on terminal unretained sessions idempotent without flipping keepWorktree, clearing dirty state, or re-emitting milestones",
+    "keeps repeated close --keep-worktree on terminal unretained sessions idempotent without flipping keepWorktree, clearing reclamation evidence, or re-emitting milestones",
     { timeout: 30_000 },
     async () => {
       const rootDir = mkdtempSync(path.join(tmpdir(), "star-sm-close-idem-"));
@@ -1024,8 +1024,13 @@ rl.on("line", (line) => {
           assert.equal(firstClose.body.worktreeRetained, false);
           assert.equal(firstClose.body.session.workspace.keepWorktree, false);
           assert.equal("dirty" in firstClose.body.session.workspace, false);
-          assert.equal("headCommit" in firstClose.body.session.workspace, false);
-          assert.ok(firstClose.body.session.workspace.reclamation !== undefined);
+          assert.equal(
+            "headCommit" in firstClose.body.session.workspace,
+            false,
+          );
+          assert.ok(
+            firstClose.body.session.workspace.reclamation !== undefined,
+          );
           assert.equal(
             firstClose.body.session.workspace.reclamation.commitHash,
             created.body.session.workspace.baseCommit,

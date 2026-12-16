@@ -361,14 +361,15 @@ exec ${JSON.stringify(realGit)} "$@"
         );
         assert.ok(
           close1Data.worktreeRetainedDetail !== undefined &&
-            close1Data.worktreeRetainedDetail.includes(wt1),
+            close1Data.worktreeRetainedDetail.includes(wt1) &&
+            close1Data.worktreeRetainedDetail.includes("git -C"),
         );
         assert.equal(
           readFileSync(precious1, "utf8"),
           "must-survive-status-failure\n",
         );
 
-        // Text mode also surfaces retention reason and path.
+        // Text mode also surfaces retention reason, path, and manual verification guidance.
         const close1Text = await runSourceCliCommand({
           args: ["close", s1.sessionId, "--output", "text"],
           cwd: ctx.repoDir,
@@ -377,6 +378,7 @@ exec ${JSON.stringify(realGit)} "$@"
         assert.equal(close1Text.exitCode, 0, close1Text.stderr);
         assert.equal(close1Text.stdout.includes(wt1), true);
         assert.equal(close1Text.stdout.includes("git_inspection_failed"), true);
+        assert.equal(close1Text.stdout.includes("git -C"), true);
 
         // Forced close (`close --force` and `kill`) also retains when live Git inspection fails.
         const kill2 = await runSourceCliCommand({
@@ -420,6 +422,7 @@ exec ${JSON.stringify(realGit)} "$@"
         );
         assert.equal(entry1?.reason, "git_inspection_failed");
         assert.ok(entry1?.detail.includes(wt1));
+        assert.ok(entry1?.detail.includes("git -C"));
         assert.equal(
           readFileSync(precious1, "utf8"),
           "must-survive-status-failure\n",
@@ -513,7 +516,9 @@ exec ${JSON.stringify(realGit)} "$@"
           readonly worktreeRetained: boolean;
           readonly worktreePath?: string;
           readonly worktreeRetainedReason?: string;
+          readonly worktreeRetainedDetail?: string;
           readonly preservedGitRef?: string;
+          readonly reclamation?: unknown;
         }>(closeRefFail.stdout).data;
         assert.equal(closeRefFailData.worktreeRetained, true);
         assert.equal(closeRefFailData.worktreePath, wtCommit);
@@ -521,7 +526,12 @@ exec ${JSON.stringify(realGit)} "$@"
           closeRefFailData.worktreeRetainedReason,
           "ref_preservation_failed",
         );
+        assert.ok(
+          closeRefFailData.worktreeRetainedDetail?.includes(wtCommit) &&
+            closeRefFailData.worktreeRetainedDetail?.includes("git -C"),
+        );
         assert.equal(closeRefFailData.preservedGitRef, undefined);
+        assert.equal(closeRefFailData.reclamation, undefined);
         assert.equal(
           readFileSync(path.join(wtCommit, "artifact.txt"), "utf8"),
           "unbranched-commit-content\n",
@@ -539,6 +549,13 @@ exec ${JSON.stringify(realGit)} "$@"
         const gcPreservedData = parseJsonData<{
           readonly removedWorktreePaths: readonly string[];
           readonly preservedGitRefs: readonly string[];
+          readonly reclaimedWorktrees: readonly {
+            readonly sessionId: string;
+            readonly worktreePath: string;
+            readonly reclaimedAt: string;
+            readonly commitHash: string;
+            readonly preservedGitRef: string;
+          }[];
         }>(gcPreserved.stdout).data;
         assert.equal(
           gcPreservedData.removedWorktreePaths.includes(wtCommit),
@@ -548,6 +565,16 @@ exec ${JSON.stringify(realGit)} "$@"
         assert.equal(
           gcPreservedData.preservedGitRefs.includes(expectedRef),
           true,
+        );
+        const gcReclaimedEntry = gcPreservedData.reclaimedWorktrees.find(
+          (entry) => entry.sessionId === sCommit.sessionId,
+        );
+        assert.equal(gcReclaimedEntry?.worktreePath, wtCommit);
+        assert.equal(gcReclaimedEntry?.preservedGitRef, expectedRef);
+        assert.ok(
+          gcReclaimedEntry !== undefined &&
+            gcReclaimedEntry.commitHash.length >= 7 &&
+            Date.parse(gcReclaimedEntry.reclaimedAt) > 0,
         );
         assert.equal(
           git(ctx.repoDir, "show", `${expectedRef}:artifact.txt`),
@@ -1180,7 +1207,7 @@ exec ${JSON.stringify(realGit)} "$@"
           git(
             ctx.repoDir,
             "show",
-            `${statusAData.session.workspace.reclamation!.preservedGitRef}:b3-collab.txt`,
+            `${statusAData.session.workspace.reclamation.preservedGitRef}:b3-collab.txt`,
           ),
           "collab-commit",
         );
@@ -2038,10 +2065,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
           env: ctx.env,
         });
         assert.equal(closeB2Text.exitCode, 0, closeB2Text.stderr);
-        assert.equal(
-          closeB2Text.stdout.includes("ReclamationHistory"),
-          true,
-        );
+        assert.equal(closeB2Text.stdout.includes("ReclamationHistory"), true);
         assert.equal(
           closeB2Text.stdout.includes(`preservedGitRef=${expectedRefA}`),
           true,

@@ -3571,4 +3571,171 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(childStderr, "");
     },
   );
+
+  void it(
+    "renders BaseCommit and historical worktree ReclamationHistory without headCommit or dirty on session and turn queries",
+    { timeout: 30_000 },
+    async (t) => {
+      const server = await startBuiltHubServer();
+      t.after(() => server.stop());
+      const sessionId = "ses_hub_reclaimed_1";
+      const turnId = "trn_hub_reclaimed_1";
+      const entryId = "ent_hub_reclaimed_1";
+      const t0 = "2026-12-16T00:00:00.000Z";
+      const t1 = "2026-12-16T00:05:00.000Z";
+      const replyBytes = Buffer.from("Reclaimed session reply", "utf8");
+      const replyHash = sha256Hex(replyBytes);
+
+      const client = hc<HubApi>(server.baseUrl);
+      const ingestRes = await client.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-reclaimed-hub",
+            sentAt: t1,
+            blobs: [
+              {
+                blobHash: replyHash,
+                byteLength: replyBytes.byteLength,
+                encoding: "base64",
+                contentBase64: replyBytes.toString("base64"),
+              },
+            ],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_hub_reclaimed_1_v2"),
+                session: {
+                  sessionId,
+                  nodeId: "node-reclaimed-hub",
+                  lifecycle: "closed",
+                  summaryStatus: "closed",
+                  executionTarget: {
+                    harness: "codex",
+                    model: "gpt-5-codex",
+                  },
+                  effortSelection: "harness_default",
+                  workspace: {
+                    mode: "worktree",
+                    requestedCwd: "/workspace/repo",
+                    effectiveCwd: "/data/worktrees/repo/ses_hub_reclaimed_1",
+                    worktreePath: "/data/worktrees/repo/ses_hub_reclaimed_1",
+                    baseCommit: "1111aaaa",
+                    keepWorktree: false,
+                    worktreeRetained: false,
+                    reclamation: {
+                      reclaimedAt: t1,
+                      commitHash: "9999ffff",
+                      preservedGitRef: "refs/heads/feature/saved-work",
+                    },
+                  },
+                  archiveMode: "hub",
+                  archiveHubUrl: server.baseUrl,
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: turnId,
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t1,
+                  closedAt: t1,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex(turnId),
+                turn: {
+                  turnId,
+                  sessionId,
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: {
+                    harness: "codex",
+                    model: "gpt-5-codex",
+                  },
+                  effortSelection: "harness_default",
+                  promptText: "Run task",
+                  resultText: "Reclaimed session reply",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t1,
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: sha256Hex(entryId),
+                entry: {
+                  entryId,
+                  sessionId,
+                  sequence: 1,
+                  turnId,
+                  observedAt: t1,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "assistant_message",
+                  role: "final",
+                  contentBlobHash: replyHash,
+                  byteLength: replyBytes.byteLength,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: { authorization: `Bearer ${server.ingestToken}` } },
+      );
+      assert.equal(ingestRes.status, 200);
+
+      const hubEnv = {
+        STAR_HUB_READ_URL: server.baseUrl,
+        STAR_HUB_READ_TOKEN: server.readToken,
+      };
+
+      const sessionJsonRun = testRuntime({
+        args: ["session", sessionId],
+        env: hubEnv,
+      });
+      assert.equal(await runCli(sessionJsonRun.runtime), 0);
+      const sessionJson = parseStructuredData<HubSessionDetailResponse>(
+        sessionJsonRun.stdout(),
+      );
+      assert.equal(sessionJson.session.workspace.baseCommit, "1111aaaa");
+      assert.equal(sessionJson.session.workspace.worktreeRetained, false);
+      assert.deepStrictEqual(sessionJson.session.workspace.reclamation, {
+        reclaimedAt: t1,
+        commitHash: "9999ffff",
+        preservedGitRef: "refs/heads/feature/saved-work",
+      });
+      assert.equal("headCommit" in sessionJson.session.workspace, false);
+      assert.equal("dirty" in sessionJson.session.workspace, false);
+
+      const sessionTextRun = testRuntime({
+        args: ["session", sessionId, "--output", "text"],
+        env: hubEnv,
+      });
+      assert.equal(await runCli(sessionTextRun.runtime), 0);
+      assert.match(sessionTextRun.stdout(), /BaseCommit: 1111aaaa/u);
+      assert.match(
+        sessionTextRun.stdout(),
+        /ReclamationHistory \(historical worktree reclamation evidence, not live Git state\): reclaimedAt=2026-12-16T00:05:00\.000Z commitHash=9999ffff preservedGitRef=refs\/heads\/feature\/saved-work/u,
+      );
+      assert.equal(sessionTextRun.stdout().includes("headCommit"), false);
+      assert.equal(sessionTextRun.stdout().includes("Dirty:"), false);
+
+      const turnTextRun = testRuntime({
+        args: ["turn", turnId, "--output", "text"],
+        env: hubEnv,
+      });
+      assert.equal(await runCli(turnTextRun.runtime), 0);
+      assert.match(turnTextRun.stdout(), /BaseCommit: 1111aaaa/u);
+      assert.match(
+        turnTextRun.stdout(),
+        /ReclamationHistory \(historical worktree reclamation evidence, not live Git state\):/u,
+      );
+    },
+  );
 });
