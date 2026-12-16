@@ -404,8 +404,9 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
           "rerouted-provider",
         );
 
-        const txOutcome = coordinator.getSessionTranscriptChecked(
+        const txOutcome = coordinator.listSessionTranscriptChecked(
           inv.body.session.sessionId,
+          {},
         );
         assert.equal(txOutcome.ok, true);
         if (!txOutcome.ok) return;
@@ -710,12 +711,21 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         if (!w1.ok) return;
         assert.equal(w1.body.turns[0]?.status, "completed");
 
-        const tx1Outcome = coordinator.getSessionTranscriptChecked(
+        const tx1Outcome = coordinator.listSessionTranscriptChecked(
           inv1.body.session.sessionId,
+          {},
+        );
+        const tools1Outcome = coordinator.listSessionToolCallsChecked(
+          inv1.body.session.sessionId,
+          {},
         );
         assert.equal(tx1Outcome.ok, true);
-        if (!tx1Outcome.ok) return;
-        const tx1 = tx1Outcome.body;
+        assert.equal(tools1Outcome.ok, true);
+        if (!tx1Outcome.ok || !tools1Outcome.ok) return;
+        const tx1 = {
+          ...tx1Outcome.body,
+          toolCalls: tools1Outcome.body.items,
+        };
 
         // cmd_eq: 2 deltas + final collapsed into 1 final output entry (plus 1 input entry)
         const eqEntries = tx1.items.filter((i) => i.nativeItemId === "cmd_eq");
@@ -813,8 +823,9 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
           timeoutMs: 5000,
         });
         assert.equal(w2.ok, true);
-        const tx2Outcome = coordinator.getSessionTranscriptChecked(
+        const tx2Outcome = coordinator.listSessionTranscriptChecked(
           inv2.body.session.sessionId,
+          {},
         );
         assert.equal(tx2Outcome.ok, true);
         if (!tx2Outcome.ok) return;

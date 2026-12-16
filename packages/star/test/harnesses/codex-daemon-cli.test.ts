@@ -759,15 +759,22 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
                     param: { sessionId: runningSess.sessionId },
                     query: {},
                   });
-                  if (hangTxRes.status === 200) {
+                  const hangToolsRes = await client.v1.sessions[
+                    ":sessionId"
+                  ].tools.$get({
+                    param: { sessionId: runningSess.sessionId },
+                    query: {},
+                  });
+                  if (hangTxRes.status === 200 && hangToolsRes.status === 200) {
                     const hangTx = await hangTxRes.json();
+                    const hangTools = await hangToolsRes.json();
                     const hasThought = hangTx.items.some(
                       (i) => i.nativeItemId === "rs_cli_int",
                     );
                     const hasComment = hangTx.items.some(
                       (i) => i.nativeItemId === "msg_cli_int_comm",
                     );
-                    const hasStartedTool = hangTx.toolCalls.some(
+                    const hasStartedTool = hangTools.items.some(
                       (tc) =>
                         tc.toolCallId === "call_cli_hang" &&
                         tc.status === "started",
@@ -823,7 +830,15 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
               ),
               "Expected pre-interrupt commentary message to survive itemsView=notLoaded",
             );
-            const interruptedTool = afterIntTx.toolCalls.find(
+            const afterIntToolsRes = await client.v1.sessions[
+              ":sessionId"
+            ].tools.$get({
+              param: { sessionId: errData.data.sessionId },
+              query: {},
+            });
+            assert.equal(afterIntToolsRes.status, 200);
+            const afterIntTools = await afterIntToolsRes.json();
+            const interruptedTool = afterIntTools.items.find(
               (tc) => tc.toolCallId === "call_cli_hang",
             );
             assert.equal(interruptedTool?.status, "interrupted");
@@ -1124,12 +1139,19 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
                 param: { sessionId: created.sessionId },
                 query: { turnId: t2Id },
               });
-              if (txRes.status === 200) {
+              const toolsRes = await clientBeforeRestart.v1.turns[
+                ":turnId"
+              ].tools.$get({
+                param: { turnId: t2Id },
+                query: {},
+              });
+              if (txRes.status === 200 && toolsRes.status === 200) {
                 const tx = await txRes.json();
+                const toolsPage = await toolsRes.json();
                 const hasComment = tx.items.some(
                   (i) => i.nativeItemId === "msg_wt_t2_comm",
                 );
-                const hasTool = tx.toolCalls.some(
+                const hasTool = toolsPage.items.some(
                   (tc) =>
                     tc.toolCallId === "call_wt_t2_hang" &&
                     tc.status === "started",

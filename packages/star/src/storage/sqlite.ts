@@ -74,6 +74,7 @@ import {
   type TranscriptEntryIndex,
   type TranscriptEntryKind,
   type TranscriptEntryRole,
+  type TranscriptPageResponse,
   type TranscriptRecord,
   type TranscriptToolCall,
   type Turn,
@@ -435,6 +436,13 @@ const toolsCursorSchema = z.strictObject({
   toolCallId: z.string().min(1),
 });
 
+const transcriptCursorSchema = z.strictObject({
+  kind: z.literal("transcript"),
+  scope: z.enum(["session", "turn"]),
+  scopeId: z.string().min(1),
+  sequence: z.number().int().positive(),
+});
+
 const ledgerCursorSchema = z.strictObject({
   kind: z.literal("ledger"),
   scope: z.enum(["session", "turn"]),
@@ -443,6 +451,37 @@ const ledgerCursorSchema = z.strictObject({
   ledgerId: z.string().min(1),
 });
 
+function decodeScopedPaginationCursor<
+  Schema extends z.ZodType<{
+    readonly scope: "session" | "turn";
+    readonly scopeId: string;
+  }>,
+>(
+  cursor: string,
+  schema: Schema,
+  expectedScope: "session" | "turn",
+  expectedScopeId: string,
+):
+  | { readonly ok: true; readonly data: z.output<Schema> }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_CURSOR";
+      readonly message: string;
+    } {
+  const parsed = decodeCanonicalCursor(cursor, schema);
+  if (
+    parsed === undefined ||
+    parsed.scope !== expectedScope ||
+    parsed.scopeId !== expectedScopeId
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_CURSOR",
+      message: "Invalid pagination cursor.",
+    };
+  }
+  return { ok: true, data: parsed };
+}
 export type LocalToolCallLookupOutcome =
   | { readonly kind: "ok"; readonly detail: ToolCallDetailResponse }
   | { readonly kind: "tool_call_not_found" }
@@ -872,6 +911,9 @@ export class StarStorage {
 
       CREATE INDEX IF NOT EXISTS idx_transcript_session_seq
         ON transcript_entries (session_id, sequence);
+
+      CREATE INDEX IF NOT EXISTS idx_transcript_session_turn_seq
+        ON transcript_entries (session_id, turn_id, sequence);
 
       CREATE INDEX IF NOT EXISTS idx_transcript_item_group
         ON transcript_entries (session_id, turn_id, harness, native_item_id, kind, sequence);
@@ -5821,97 +5863,104 @@ export class StarStorage {
       .map((row) => this.#projectMilestone(asPlainRow(row)));
   }
 
-  getSessionTranscript(
-    sessionId: string,
-    turnId?: string,
-  ): {
-    readonly items: readonly TranscriptEntryIndex[];
-    readonly uniqueBlobCount: number;
-    readonly totalBlobBytes: number;
-    readonly toolCalls: readonly TranscriptToolCall[];
-  } {
+  /**
+   * Lists transcript entry index items for a session or turn in `sequence ASC`
+   * order using native SQL keyset pagination (`LIMIT limit + 1`).
+   */
+  listTranscriptPage(options: {
+    readonly scope: "session" | "turn";
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly limit?: number;
+    readonly cursor?: string;
+  }):
+    | { readonly ok: true; readonly page: TranscriptPageResponse }
+    | {
+        readonly ok: false;
+        readonly code: "INVALID_CURSOR" | "INVALID_ARGUMENT";
+        readonly message: string;
+      } {
     this.flushDeferredGapsIfSpaceAvailable();
-    const entriesRaw =
-      turnId !== undefined
-        ? this.#db
-            .prepare(
-              "SELECT * FROM transcript_entries WHERE session_id = ? AND turn_id = ? ORDER BY sequence ASC",
-            )
-            .all(sessionId, turnId)
-        : this.#db
-            .prepare(
-              "SELECT * FROM transcript_entries WHERE session_id = ? ORDER BY sequence ASC",
-            )
-            .all(sessionId);
-
-    const items = entriesRaw.map((row) =>
-      this.#projectTranscriptEntryIndex(asPlainRow(row)),
-    );
-    const blobStats = asPlainRow(
-      this.#db
-        .prepare(
-          turnId !== undefined
-            ? `SELECT COUNT(DISTINCT tb.blob_hash) AS cnt, COALESCE(SUM(tb.byte_length), 0) AS bytes
-               FROM transcript_blobs tb
-               WHERE tb.blob_hash IN (
-                 SELECT blob_hash FROM transcript_entries WHERE session_id = ? AND turn_id = ? AND blob_hash IS NOT NULL
-                 UNION
-                 SELECT blob_hash FROM transcript_attachments WHERE session_id = ? AND turn_id = ? AND blob_hash IS NOT NULL
-               )`
-            : `SELECT COUNT(DISTINCT tb.blob_hash) AS cnt, COALESCE(SUM(tb.byte_length), 0) AS bytes
-               FROM transcript_blobs tb
-               WHERE tb.blob_hash IN (
-                 SELECT blob_hash FROM transcript_entries WHERE session_id = ? AND blob_hash IS NOT NULL
-                 UNION
-                 SELECT blob_hash FROM transcript_attachments WHERE session_id = ? AND blob_hash IS NOT NULL
-               )`,
-        )
-        .get(
-          ...(turnId !== undefined
-            ? [sessionId, turnId, sessionId, turnId]
-            : [sessionId, sessionId]),
-        ),
-    );
-    const toolCallsRaw =
-      turnId !== undefined
-        ? this.#db
-            .prepare(
-              "SELECT * FROM tool_calls WHERE session_id = ? AND turn_id = ? ORDER BY started_at ASC, rowid ASC",
-            )
-            .all(sessionId, turnId)
-        : this.#db
-            .prepare(
-              "SELECT * FROM tool_calls WHERE session_id = ? ORDER BY started_at ASC, rowid ASC",
-            )
-            .all(sessionId);
-
-    const projectedToolCalls = toolCallsRaw.map((row) =>
-      this.#projectToolCall(asPlainRow(row)),
-    );
-    const childrenByParent = new Map<string, string[]>();
-    for (const tc of projectedToolCalls) {
-      if (tc.parentToolCallId === undefined) {
-        continue;
-      }
-      const existing = childrenByParent.get(tc.parentToolCallId);
-      if (existing !== undefined) {
-        existing.push(tc.toolCallId);
-      } else {
-        childrenByParent.set(tc.parentToolCallId, [tc.toolCallId]);
-      }
+    if (
+      options.limit !== undefined &&
+      (!Number.isSafeInteger(options.limit) ||
+        options.limit < 1 ||
+        options.limit > MAX_PAGE_LIMIT)
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_ARGUMENT",
+        message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
+      };
     }
-    const toolCalls: readonly TranscriptToolCall[] = projectedToolCalls.map(
-      (tc) => ({
-        ...tc,
-        childToolCallIds: childrenByParent.get(tc.toolCallId) ?? [],
-      }),
-    );
+
+    const expectedScopeId =
+      options.scope === "turn"
+        ? (options.turnId ?? options.sessionId)
+        : options.sessionId;
+    let cursorKey: z.output<typeof transcriptCursorSchema> | undefined;
+    if (options.cursor !== undefined) {
+      const decoded = decodeScopedPaginationCursor(
+        options.cursor,
+        transcriptCursorSchema,
+        options.scope,
+        expectedScopeId,
+      );
+      if (!decoded.ok) {
+        return decoded;
+      }
+      cursorKey = decoded.data;
+    }
+
+    const effectiveLimit = options.limit ?? DEFAULT_PAGE_LIMIT;
+    const clauses: string[] = ["session_id = ?"];
+    const params: SQLInputValue[] = [options.sessionId];
+    if (options.scope === "turn" && options.turnId !== undefined) {
+      clauses.push("turn_id = ?");
+      params.push(options.turnId);
+    }
+    if (cursorKey !== undefined) {
+      clauses.push("sequence > ?");
+      params.push(cursorKey.sequence);
+    }
+    params.push(effectiveLimit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM transcript_entries
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY sequence ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+    const items = pageRows.map((row) => this.#projectTranscriptEntryIndex(row));
+    const nextCursor =
+      hasMore && items.length > 0
+        ? Buffer.from(
+            JSON.stringify({
+              kind: "transcript",
+              scope: options.scope,
+              scopeId: expectedScopeId,
+              sequence: items.at(-1)!.sequence,
+            }),
+            "utf8",
+          ).toString("base64url")
+        : undefined;
 
     return {
-      items,
-      uniqueBlobCount: reqNum(blobStats, "cnt"),
-      totalBlobBytes: reqNum(blobStats, "bytes"),
-      toolCalls,
+      ok: true,
+      page: {
+        sessionId: options.sessionId,
+        ...(options.scope === "turn" && options.turnId !== undefined
+          ? { turnId: options.turnId }
+          : {}),
+        items,
+        ...(nextCursor !== undefined ? { nextCursor } : {}),
+      },
     };
   }
 
@@ -5951,39 +6000,16 @@ export class StarStorage {
         : options.sessionId;
     let cursorKey: z.output<typeof toolsCursorSchema> | undefined;
     if (options.cursor !== undefined) {
-      try {
-        const decoded = Buffer.from(options.cursor, "base64url").toString(
-          "utf8",
-        );
-        if (
-          Buffer.from(decoded, "utf8").toString("base64url") !== options.cursor
-        ) {
-          return {
-            ok: false,
-            code: "INVALID_CURSOR",
-            message: "Invalid pagination cursor.",
-          };
-        }
-        const parsed = toolsCursorSchema.safeParse(JSON.parse(decoded));
-        if (
-          !parsed.success ||
-          parsed.data.scope !== options.scope ||
-          parsed.data.scopeId !== expectedScopeId
-        ) {
-          return {
-            ok: false,
-            code: "INVALID_CURSOR",
-            message: "Invalid pagination cursor.",
-          };
-        }
-        cursorKey = parsed.data;
-      } catch {
-        return {
-          ok: false,
-          code: "INVALID_CURSOR",
-          message: "Invalid pagination cursor.",
-        };
+      const decoded = decodeScopedPaginationCursor(
+        options.cursor,
+        toolsCursorSchema,
+        options.scope,
+        expectedScopeId,
+      );
+      if (!decoded.ok) {
+        return decoded;
       }
+      cursorKey = decoded.data;
     }
 
     const effectiveLimit = options.limit ?? DEFAULT_PAGE_LIMIT;

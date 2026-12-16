@@ -148,13 +148,20 @@ type InstalledStarClient = {
       readonly archiveHubUrl?: string;
     };
   }>;
-  getSessionTranscript(input: { readonly sessionId: string }): Promise<{
+  listTranscript(input: {
+    readonly id?: string;
+    readonly sessionId?: string;
+    readonly turnId?: string;
+    readonly limit?: number;
+    readonly cursor?: string;
+  }): Promise<{
     readonly items: readonly {
       readonly entryId: string;
       readonly kind: string;
       readonly turnId?: string;
       readonly attachment?: { readonly attachmentId: string };
     }[];
+    readonly nextCursor?: string;
   }>;
   getTranscriptEntry(input: {
     readonly entryId: string;
@@ -879,7 +886,7 @@ export async function runJointArtifactAcceptance(
       `Expected nativeSessionId starting with native-acp-, got ${String(observedNativeId)}`,
     );
 
-    const sdkTx1 = await sdk.getSessionTranscript({ sessionId });
+    const sdkTx1 = await sdk.listTranscript({ sessionId });
     const attIndex1 = sdkTx1.items.find((i) => i.attachment !== undefined);
     assert.ok(
       attIndex1?.attachment !== undefined,
@@ -1023,7 +1030,7 @@ export async function runJointArtifactAcceptance(
     );
 
     // Confirm fake ACP session/resume preserved prior turn memory under the new daemon process.
-    const txAfterRestart = await sdk.getSessionTranscript({
+    const txAfterRestart = await sdk.listTranscript({
       sessionId,
     });
     const turn2AssistantIdx = txAfterRestart.items.find(

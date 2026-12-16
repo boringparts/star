@@ -462,23 +462,19 @@ export const turnDetailResponseSchema = z.object({
 });
 export type TurnDetailResponse = z.output<typeof turnDetailResponseSchema>;
 
-export const sessionTranscriptQuerySchema = z.object({
+export const transcriptPageQuerySchema = paginationQuerySchema.extend({
   turnId: turnIdSchema.optional(),
 });
-export type SessionTranscriptQuery = z.output<
-  typeof sessionTranscriptQuerySchema
->;
+export type TranscriptPageQuery = z.output<typeof transcriptPageQuerySchema>;
 
-export const sessionTranscriptResponseSchema = z.object({
+export const transcriptPageResponseSchema = z.object({
   sessionId: sessionIdSchema,
   turnId: turnIdSchema.optional(),
   items: z.array(transcriptEntryIndexSchema),
-  uniqueBlobCount: z.number().int().nonnegative(),
-  totalBlobBytes: z.number().int().nonnegative(),
-  toolCalls: z.array(transcriptToolCallSchema),
+  nextCursor: z.string().min(1).optional(),
 });
-export type SessionTranscriptResponse = z.output<
-  typeof sessionTranscriptResponseSchema
+export type TranscriptPageResponse = z.output<
+  typeof transcriptPageResponseSchema
 >;
 
 export const ledgerPageResponseSchema = z.object({

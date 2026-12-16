@@ -54,11 +54,12 @@ import {
   type SessionListQuery,
   type SessionListResponse,
   type SessionStatusResponse,
-  type SessionTranscriptResponse,
   type TargetDivergence,
   type ToolCallDetailResponse,
   type ToolsPageResponse,
   type TranscriptAttachmentRef,
+  type TranscriptPageQuery,
+  type TranscriptPageResponse,
   type TranscriptRecord,
   type Turn,
   type TurnDetailResponse,
@@ -5660,15 +5661,15 @@ export class DaemonCoordinator {
     };
   }
 
-  getSessionTranscriptChecked(
+  listSessionTranscriptChecked(
     sessionId: string,
-    turnId?: string,
+    query: TranscriptPageQuery,
   ):
-    | { readonly ok: true; readonly body: SessionTranscriptResponse }
+    | { readonly ok: true; readonly body: TranscriptPageResponse }
     | {
         readonly ok: false;
         readonly error: {
-          readonly status: 404 | 409;
+          readonly status: 400 | 404 | 409;
           readonly body: DaemonErrorBody;
         };
       } {
@@ -5684,8 +5685,8 @@ export class DaemonCoordinator {
         },
       };
     }
-    if (turnId !== undefined) {
-      const turn = this.#storage.getTurn(turnId);
+    if (query.turnId !== undefined) {
+      const turn = this.#storage.getTurn(query.turnId);
       if (turn === undefined) {
         return {
           ok: false,
@@ -5693,7 +5694,7 @@ export class DaemonCoordinator {
             status: 404,
             body: {
               code: "TURN_NOT_FOUND",
-              message: `Turn '${turnId}' not found.`,
+              message: `Turn '${query.turnId}' not found.`,
             },
           },
         };
@@ -5705,26 +5706,81 @@ export class DaemonCoordinator {
             status: 409,
             body: {
               code: "TURN_SESSION_MISMATCH",
-              message: `Turn '${turnId}' belongs to session '${turn.sessionId}', not '${sessionId}'.`,
+              message: `Turn '${query.turnId}' belongs to session '${turn.sessionId}', not '${sessionId}'.`,
               existingSessionId: turn.sessionId,
-              existingTurnId: turnId,
+              existingTurnId: query.turnId,
             },
           },
         };
       }
     }
-    const result = this.#storage.getSessionTranscript(sessionId, turnId);
-    return {
-      ok: true,
-      body: {
-        sessionId,
-        ...(turnId !== undefined ? { turnId } : {}),
-        items: [...result.items],
-        uniqueBlobCount: result.uniqueBlobCount,
-        totalBlobBytes: result.totalBlobBytes,
-        toolCalls: [...result.toolCalls],
-      },
-    };
+    const result = this.#storage.listTranscriptPage({
+      scope: query.turnId !== undefined ? "turn" : "session",
+      sessionId,
+      ...(query.turnId !== undefined ? { turnId: query.turnId } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+    });
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: result.code,
+            message: result.message,
+          },
+        },
+      };
+    }
+    return { ok: true, body: result.page };
+  }
+
+  listTurnTranscriptChecked(
+    turnId: string,
+    query: PaginationQuery,
+  ):
+    | { readonly ok: true; readonly body: TranscriptPageResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 400 | 404;
+          readonly body: DaemonErrorBody;
+        };
+      } {
+    const turn = this.#storage.getTurn(turnId);
+    if (turn === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TURN_NOT_FOUND",
+            message: `Turn '${turnId}' not found.`,
+          },
+        },
+      };
+    }
+    const result = this.#storage.listTranscriptPage({
+      scope: "turn",
+      sessionId: turn.sessionId,
+      turnId,
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+    });
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: result.code,
+            message: result.message,
+          },
+        },
+      };
+    }
+    return { ok: true, body: result.page };
   }
 
   listSessionToolCallsChecked(

@@ -17,6 +17,7 @@ import {
   type ToolCallSection,
   type ToolsPageResponse,
   type TranscriptEntryIndex,
+  type TranscriptPageResponse,
   type TranscriptRecord,
   type TranscriptToolCall,
   type Turn,
@@ -298,6 +299,36 @@ function classifyThoughtPresentation(
   return `thought (text-available, ${entry.completeness})`;
 }
 
+function formatTranscriptEntryLine(entry: TranscriptEntryIndex): string {
+  const kindLabel = classifyThoughtPresentation(entry, entry.byteLength > 0);
+  const omitted =
+    entry.omittedBytes !== undefined
+      ? ` omittedBytes=${String(entry.omittedBytes)}`
+      : "";
+  const tool =
+    entry.toolCallId !== undefined
+      ? ` toolCall=${entry.toolCallId} parentToolCall=${entry.parentToolCallId ?? "root"}`
+      : "";
+  const nativeInfo =
+    entry.nativeType !== undefined
+      ? ` nativeType=${toSingleSafeLine(entry.nativeType, "-")}`
+      : "";
+  const attInfo =
+    entry.attachment !== undefined
+      ? ` attachment=${entry.attachment.attachmentId}(${entry.attachment.delivery}${entry.attachment.externalUri !== undefined ? ` uri=${toSingleSafeLine(entry.attachment.externalUri, "-")}` : ""})`
+      : "";
+  const summaryInfo =
+    entry.summary !== undefined
+      ? ` summary=${toSingleSafeLine(entry.summary, "-")}`
+      : "";
+  const replacesInfo =
+    entry.replacesEquivalentEntryIds !== undefined &&
+    entry.replacesEquivalentEntryIds.length > 0
+      ? ` replaces=${entry.replacesEquivalentEntryIds.join(",")}`
+      : "";
+  return `  [#${String(entry.sequence)}] ${entry.entryId} turn=${entry.turnId ?? "-"} source=${entry.source} harness=${entry.harness ?? "-"}(${entry.harnessVersion ?? "-"}) kind=${kindLabel} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${nativeInfo}${tool}${attInfo}${replacesInfo}${summaryInfo}`;
+}
+
 function formatTranscriptIndexLines(
   entries: readonly TranscriptEntryIndex[],
   totalCount: number,
@@ -306,30 +337,7 @@ function formatTranscriptIndexLines(
   const header = `TranscriptEntries: showing=${String(entries.length)} total=${String(totalCount)}${nextCursor !== undefined ? ` nextCursor=${nextCursor}` : ""}`;
   const lines: string[] = [header];
   for (const entry of entries) {
-    const kindLabel = classifyThoughtPresentation(entry, entry.byteLength > 0);
-    const omitted =
-      entry.omittedBytes !== undefined
-        ? ` omittedBytes=${String(entry.omittedBytes)}`
-        : "";
-    const tool =
-      entry.toolCallId !== undefined
-        ? ` toolCall=${entry.toolCallId} parentToolCall=${entry.parentToolCallId ?? "root"}`
-        : "";
-    const nativeInfo =
-      entry.nativeType !== undefined
-        ? ` nativeType=${toSingleSafeLine(entry.nativeType, "-")}`
-        : "";
-    const attInfo =
-      entry.attachment !== undefined
-        ? ` attachment=${entry.attachment.attachmentId}(${entry.attachment.delivery}${entry.attachment.externalUri !== undefined ? ` uri=${toSingleSafeLine(entry.attachment.externalUri, "-")}` : ""})`
-        : "";
-    const summaryInfo =
-      entry.summary !== undefined
-        ? ` summary=${toSingleSafeLine(entry.summary, "-")}`
-        : "";
-    lines.push(
-      `  [#${String(entry.sequence)}] ${entry.entryId} turn=${entry.turnId ?? "-"} source=${entry.source} harness=${entry.harness ?? "-"}(${entry.harnessVersion ?? "-"}) kind=${kindLabel} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${nativeInfo}${tool}${attInfo}${summaryInfo}`,
-    );
+    lines.push(formatTranscriptEntryLine(entry));
   }
   return lines;
 }
@@ -668,6 +676,25 @@ export function presentToolDetailText(payload: ToolCallDetailResponse) {
     lines.push(
       `  RelatedEntry [#${String(entry.sequence)}] ${entry.entryId}: kind=${entry.kind} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${summaryInfo}`,
     );
+  }
+  return text.lines(lines);
+}
+
+export function presentTranscriptText(payload: TranscriptPageResponse) {
+  const turnLabel =
+    payload.turnId !== undefined ? ` turn=${payload.turnId}` : "";
+  const lines: [string, ...string[]] = [
+    `Transcript: session=${payload.sessionId}${turnLabel} count=${String(payload.items.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  (no transcript entries recorded yet)");
+  } else {
+    for (const entry of payload.items) {
+      lines.push(formatTranscriptEntryLine(entry));
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
 }

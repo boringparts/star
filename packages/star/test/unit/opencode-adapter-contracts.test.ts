@@ -587,8 +587,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           assert.equal(waited.body.satisfied, true);
           assert.equal(waited.body.turns[0]?.hasTranscriptGap, true);
 
-          const txOutcome = coordinator.getSessionTranscriptChecked(
+          const txOutcome = coordinator.listSessionTranscriptChecked(
             invoked.body.session.sessionId,
+            {},
           );
           assert.equal(txOutcome.ok, true);
           if (!txOutcome.ok) return;
@@ -2113,12 +2114,21 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           if (!waited.ok) return;
           assert.equal(waited.body.turns[0]?.status, "completed");
 
-          const txOutcome = coordinator.getSessionTranscriptChecked(
+          const txOutcome = coordinator.listSessionTranscriptChecked(
             invoked.body.session.sessionId,
+            {},
+          );
+          const toolsOutcome = coordinator.listSessionToolCallsChecked(
+            invoked.body.session.sessionId,
+            {},
           );
           assert.equal(txOutcome.ok, true);
-          if (!txOutcome.ok) return;
-          const tx = txOutcome.body;
+          assert.equal(toolsOutcome.ok, true);
+          if (!txOutcome.ok || !toolsOutcome.ok) return;
+          const tx = {
+            ...txOutcome.body,
+            toolCalls: toolsOutcome.body.items,
+          };
 
           // Check deltas had completeness="unknown" + nativePayload, and tool.input deltas were recorded.
           const textDeltas = tx.items.filter(

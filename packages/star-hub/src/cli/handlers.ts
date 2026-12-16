@@ -11,6 +11,7 @@ import {
   ledgerPageResponseSchema,
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
+  transcriptPageResponseSchema,
   transcriptRecordSchema,
   turnsPageResponseSchema,
   type AgentSessionSummaryStatus,
@@ -26,6 +27,7 @@ import {
   type MilestoneEvent,
   type ToolCallDetailResponse,
   type ToolsPageResponse,
+  type TranscriptPageResponse,
   type TranscriptRecord,
   type TurnsPageResponse,
 } from "@star/protocol";
@@ -586,6 +588,8 @@ async function executeScopedHubQuery<T>(options: {
   readonly fetchBySession: () => Promise<HubQueryResult<T>>;
   readonly fetchByTurn: () => Promise<HubQueryResult<T>>;
 }): Promise<HubQueryResult<T>> {
+  // Prefix-hint dual lookup only falls back when the primary endpoint confirms
+  // the session or turn itself does not exist (never on tool-level 404 or 409).
   if (options.id.startsWith("trn_")) {
     const first = await options.fetchByTurn();
     if (
@@ -923,6 +927,50 @@ export async function executeToolCommand(
             baseUrl,
             signal,
             schema: toolCallDetailResponseSchema,
+          }),
+      });
+    },
+  );
+}
+
+/** Queries `GET /api/v1/{sessions/:id|turns/:id}/transcript` via `hc<HubApi>` with prefix-hint fallback. */
+export async function executeTranscriptCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly id: string;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<TranscriptPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const query = {
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      };
+      const init = requestInit(headers, signal);
+      return await executeScopedHubQuery({
+        id: input.id,
+        fetchBySession: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v1.sessions[
+              ":sessionId"
+            ].transcript.$get({ param: { sessionId: input.id }, query }, init),
+            baseUrl,
+            signal,
+            schema: transcriptPageResponseSchema,
+          }),
+        fetchByTurn: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v1.turns[":turnId"].transcript.$get(
+              { param: { turnId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: transcriptPageResponseSchema,
           }),
       });
     },

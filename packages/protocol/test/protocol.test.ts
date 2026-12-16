@@ -94,6 +94,9 @@ import {
   toolDetailQuerySchema,
   toolsPageResponseSchema,
   toTurnSummary,
+  transcriptEntryIndexSchema,
+  transcriptPageQuerySchema,
+  transcriptPageResponseSchema,
   transcriptRecordSchema,
   turnIdSchema,
   turnSchema,
@@ -2686,6 +2689,143 @@ void describe("@star/protocol domain contracts", () => {
     );
     assert.notEqual(unknownContent.input.state, "empty");
     assert.equal(unknownContent.input.completeness, "unknown");
+  });
+
+  void it("validates paginated transcript index responses, preserves equivalence/tool/attachment/gap fields, and excludes contentText or bundled arrays", () => {
+    const now = "2026-12-16T00:00:00.000Z";
+    assert.deepStrictEqual(
+      transcriptPageQuerySchema.parse({
+        turnId: "trn_page_1",
+        limit: "50",
+        cursor: "cur_abc",
+      }),
+      {
+        turnId: "trn_page_1",
+        limit: 50,
+        cursor: "cur_abc",
+      },
+    );
+    assert.equal(
+      transcriptPageQuerySchema.safeParse({ limit: "0" }).success,
+      false,
+    );
+    assert.equal(
+      transcriptPageQuerySchema.safeParse({ limit: "1001" }).success,
+      false,
+    );
+    assert.equal(
+      transcriptPageQuerySchema.safeParse({ cursor: "" }).success,
+      false,
+    );
+
+    const deltaItem = transcriptEntryIndexSchema.parse({
+      entryId: "ent_delta_1",
+      sessionId: "ses_tx_1",
+      sequence: 1,
+      turnId: "trn_tx_1",
+      observedAt: now,
+      source: "harness",
+      harness: "codex",
+      harnessVersion: "0.177.0",
+      kind: "assistant_message",
+      nativeType: "agent_message_delta",
+      nativeItemId: "msg_1",
+      role: "delta",
+      contentBlobHash: sha256("hi "),
+      byteLength: 3,
+      completeness: "unknown",
+      contentText: "hi ",
+      nativePayload: { raw: true },
+    });
+    assert.equal("contentText" in deltaItem, false);
+    assert.equal("nativePayload" in deltaItem, false);
+
+    const finalWithEquivalence = transcriptEntryIndexSchema.parse({
+      entryId: "ent_final_1",
+      sessionId: "ses_tx_1",
+      sequence: 2,
+      turnId: "trn_tx_1",
+      observedAt: now,
+      source: "harness",
+      harness: "codex",
+      harnessVersion: "0.177.0",
+      kind: "assistant_message",
+      nativeType: "agent_message",
+      nativeItemId: "msg_1",
+      role: "final",
+      contentBlobHash: sha256("hi there"),
+      replacesEquivalentEntryIds: ["ent_delta_1"],
+      byteLength: 8,
+      completeness: "complete",
+    });
+    assert.deepStrictEqual(finalWithEquivalence.replacesEquivalentEntryIds, [
+      "ent_delta_1",
+    ]);
+
+    const toolAndAttachmentItem = transcriptEntryIndexSchema.parse({
+      entryId: "ent_att_1",
+      sessionId: "ses_tx_1",
+      sequence: 3,
+      turnId: "trn_tx_1",
+      observedAt: now,
+      source: "harness",
+      kind: "attachment",
+      toolCallId: "tc_1",
+      parentToolCallId: "tc_parent",
+      role: "standalone",
+      byteLength: 16,
+      completeness: "truncated_by_harness",
+      omittedBytes: 64,
+      summary: "Truncated attachment output",
+      attachment: {
+        attachmentId: "att_1",
+        delivery: "inline_bytes",
+        mediaType: "text/plain",
+        originalName: "out.txt",
+        byteLength: 16,
+        sha256: sha256("0123456789abcdef"),
+      },
+    });
+    assert.equal(toolAndAttachmentItem.toolCallId, "tc_1");
+    assert.equal(toolAndAttachmentItem.parentToolCallId, "tc_parent");
+    assert.equal(toolAndAttachmentItem.attachment?.attachmentId, "att_1");
+    assert.equal(toolAndAttachmentItem.omittedBytes, 64);
+
+    const gapItem = transcriptEntryIndexSchema.parse({
+      entryId: "ent_gap_1",
+      sessionId: "ses_tx_1",
+      sequence: 4,
+      observedAt: now,
+      source: "star",
+      kind: "gap",
+      role: "gap",
+      byteLength: 0,
+      completeness: "missing_gap",
+      summary: "Harness stream interrupted",
+    });
+
+    const page = transcriptPageResponseSchema.parse({
+      sessionId: "ses_tx_1",
+      turnId: "trn_tx_1",
+      items: [deltaItem, finalWithEquivalence, toolAndAttachmentItem, gapItem],
+      nextCursor: "opaque_cursor_1",
+      turns: [{ should: "strip" }],
+      toolCalls: [{ should: "strip" }],
+      milestones: [{ should: "strip" }],
+      usageLedger: [{ should: "strip" }],
+      uniqueBlobCount: 2,
+      totalBlobBytes: 11,
+    });
+    assert.equal(page.sessionId, "ses_tx_1");
+    assert.equal(page.turnId, "trn_tx_1");
+    assert.equal(page.items.length, 4);
+    assert.equal(page.nextCursor, "opaque_cursor_1");
+    assert.equal("turns" in page, false);
+    assert.equal("toolCalls" in page, false);
+    assert.equal("milestones" in page, false);
+    assert.equal("usageLedger" in page, false);
+    assert.equal("uniqueBlobCount" in page, false);
+    assert.equal("totalBlobBytes" in page, false);
   });
 
   void it("validates paginated usage ledger responses and removes unpaginated sessionLedgerResponseSchema", () => {

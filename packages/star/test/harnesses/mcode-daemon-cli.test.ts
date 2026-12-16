@@ -165,16 +165,16 @@ void describe("Real star CLI + daemon driving real mcode 0.8.8", () => {
         assert.equal(milestoneLines.length > 0, true);
 
         const client = await ctx.getDaemonClient();
-        const txRes = await client.v1.sessions[":sessionId"].transcript.$get({
+        const toolsRes = await client.v1.sessions[":sessionId"].tools.$get({
           param: { sessionId: invoked.sessionId },
           query: {},
         });
-        assert.equal(txRes.status, 200);
-        const txData = await txRes.json();
-        const runCodeTool = txData.toolCalls.find(
+        assert.equal(toolsRes.status, 200);
+        const toolsData = await toolsRes.json();
+        const runCodeTool = toolsData.items.find(
           (t) => t.toolName === "run_code",
         );
-        const readTool = txData.toolCalls.find((t) => t.toolName === "read");
+        const readTool = toolsData.items.find((t) => t.toolName === "read");
         assert.ok(runCodeTool !== undefined);
         assert.ok(readTool !== undefined);
         assert.equal(readTool.parentToolCallId, runCodeTool.toolCallId);

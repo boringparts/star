@@ -16,6 +16,7 @@ import {
   type HubNodesResponse,
   type HubSessionDetailResponse,
   type HubSessionsResponse,
+  type TranscriptPageResponse,
   type TranscriptRecord,
 } from "@star/protocol";
 
@@ -297,6 +298,11 @@ const journey: CliJourney = {
         args: ["logs", "ses_missing_journey"],
         env: envHubA,
       },
+      {
+        name: "21: transcript page on demand without bundled session arrays",
+        args: ["transcript", "ses_alpha_multi", "--limit", "2"],
+        env: envHubA,
+      },
     ];
   },
 
@@ -490,6 +496,19 @@ const journey: CliJourney = {
     assert.equal(results[20]?.exitCode, 1);
     assert.equal((results[20]?.stdout ?? "").includes("streamSuccess"), false);
     assert.match(results[20]?.stderr ?? "", /NOT_FOUND/u);
+
+    // 21: transcript page returns native cursor page without bundled detail arrays.
+    assert.equal(results[21]?.exitCode, 0);
+    const transcriptPage = parseEnvelopeData<TranscriptPageResponse>(
+      results[21]?.stdout ?? "",
+    );
+    assert.equal(transcriptPage.sessionId, "ses_alpha_multi");
+    assert.equal(transcriptPage.items.length, 2);
+    assert.equal(typeof transcriptPage.nextCursor, "string");
+    assert.equal(Object.hasOwn(transcriptPage, "turns"), false);
+    assert.equal(Object.hasOwn(transcriptPage, "toolCalls"), false);
+    assert.equal(Object.hasOwn(transcriptPage, "milestones"), false);
+    assert.equal(Object.hasOwn(transcriptPage, "usageLedger"), false);
 
     // STOP BOTH HUBS completely before moving and verifying exported directories offline!
     await state.hubA.stop();

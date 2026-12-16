@@ -58,7 +58,6 @@ import type {
   SessionArchiveSyncStatus,
   SessionListResponse,
   SessionStatusResponse,
-  SessionTranscriptResponse,
   TargetDivergence,
   TokenUsage,
   ToolCall,
@@ -73,6 +72,7 @@ import type {
   TranscriptEntryIndex,
   TranscriptEntryKind,
   TranscriptEntryRole,
+  TranscriptPageResponse,
   TranscriptRecord,
   TranscriptToolCall,
   Turn,
@@ -152,7 +152,6 @@ export type {
   SessionArchiveSyncStatus,
   SessionListResponse,
   SessionStatusResponse,
-  SessionTranscriptResponse,
   TargetDivergence,
   TokenUsage,
   ToolCall,
@@ -167,6 +166,7 @@ export type {
   TranscriptEntryIndex,
   TranscriptEntryKind,
   TranscriptEntryRole,
+  TranscriptPageResponse,
   TranscriptRecord,
   TranscriptToolCall,
   Turn,
@@ -281,10 +281,15 @@ export type GetStatusInput = {
 /** Discriminated union returned by `StarClient.getStatus`. */
 export type StatusResult = SessionStatusResponse | TurnStatusResponse;
 
-/** Input for querying a session's ordered transcript index and tool links. */
-export type GetSessionTranscriptInput = {
-  readonly sessionId: SessionId;
-  readonly turnId?: TurnId;
+/** Input for listing transcript entry index items scoped to a session or turn with opaque cursor pagination. */
+export type ListTranscriptInput = {
+  readonly id?: string | undefined;
+  readonly sessionId?: SessionId | undefined;
+  readonly turnId?: TurnId | undefined;
+  /** Maximum number of transcript entries per page (`1..1000`, defaults to `50`). */
+  readonly limit?: number | undefined;
+  /** Opaque `nextCursor` string returned by a previous `listTranscript` call. */
+  readonly cursor?: string | undefined;
 };
 
 /** Input for listing tool calls scoped to a session or turn with opaque cursor pagination. */
@@ -306,15 +311,6 @@ export type GetToolCallInput = {
   /** Session-scoped native tool call identifier (may contain `/`, `:`, or `..`). */
   readonly toolCallId: ToolCallId;
 };
-
-/** Input for querying transcript index by either session ID or turn ID. */
-export type GetTranscriptInput = {
-  readonly id: string;
-  readonly turnId?: TurnId;
-};
-
-/** Ordered local transcript index and tool call associations. */
-export type SessionTranscriptIndexResponse = SessionTranscriptResponse;
 
 /** Input for querying a single full transcript entry record. */
 export type GetTranscriptEntryInput = {
@@ -693,15 +689,11 @@ export interface StarClient {
     options?: RequestCallOptions,
   ): Promise<ToolCallDetailResponse>;
 
-  getSessionTranscript(
-    input: GetSessionTranscriptInput,
+  /** Lists transcript entry index items for a session or turn with keyset pagination (default limit 50, max 1000). */
+  listTranscript(
+    input: ListTranscriptInput,
     options?: RequestCallOptions,
-  ): Promise<SessionTranscriptIndexResponse>;
-
-  getTranscript(
-    input: GetTranscriptInput,
-    options?: RequestCallOptions,
-  ): Promise<SessionTranscriptIndexResponse>;
+  ): Promise<TranscriptPageResponse>;
 
   getTranscriptEntry(
     input: GetTranscriptEntryInput,

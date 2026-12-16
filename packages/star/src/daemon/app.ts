@@ -20,8 +20,8 @@ import {
   sessionIdParamSchema,
   sessionIdSchema,
   sessionListQuerySchema,
-  sessionTranscriptQuerySchema,
   toolDetailQuerySchema,
+  transcriptPageQuerySchema,
   turnIdParamSchema,
   waitRequestSchema,
   type MilestoneControlEvent,
@@ -900,18 +900,38 @@ export function createDaemonApp(
     .get(
       "/v1/sessions/:sessionId/transcript",
       zValidator("param", sessionIdParamSchema),
-      zValidator("query", sessionTranscriptQuerySchema),
+      zValidator("query", transcriptPageQuerySchema),
       (c) => {
         const { sessionId } = c.req.valid("param");
-        const { turnId } = c.req.valid("query");
-        const outcome = coordinator.getSessionTranscriptChecked(
+        const query = c.req.valid("query");
+        const outcome = coordinator.listSessionTranscriptChecked(
           sessionId,
-          turnId,
+          query,
         );
+        if (!outcome.ok) {
+          if (outcome.error.status === 404) {
+            return c.json(outcome.error.body, 404);
+          }
+          if (outcome.error.status === 409) {
+            return c.json(outcome.error.body, 409);
+          }
+          return c.json(outcome.error.body, 400);
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
+    .get(
+      "/v1/turns/:turnId/transcript",
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (c) => {
+        const { turnId } = c.req.valid("param");
+        const query = c.req.valid("query");
+        const outcome = coordinator.listTurnTranscriptChecked(turnId, query);
         if (!outcome.ok) {
           return outcome.error.status === 404
             ? c.json(outcome.error.body, 404)
-            : c.json(outcome.error.body, 409);
+            : c.json(outcome.error.body, 400);
         }
         return c.json(outcome.body, 200);
       },

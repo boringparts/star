@@ -546,6 +546,74 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
+      "/api/v1/sessions/:sessionId/transcript",
+      requireReadAuth,
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (context) => {
+        const { sessionId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listSessionTranscript(sessionId, query);
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${sessionId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          if (error instanceof InvalidCursorError) {
+            return context.json(
+              {
+                code: "VALIDATION_ERROR" as const,
+                message: error.message,
+              },
+              400,
+            );
+          }
+          throw error;
+        }
+      },
+    )
+    .get(
+      "/api/v1/turns/:turnId/transcript",
+      requireReadAuth,
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (context) => {
+        const { turnId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listTurnTranscript(turnId, query);
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "TURN_NOT_FOUND",
+                message: `Turn '${turnId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          if (error instanceof InvalidCursorError) {
+            return context.json(
+              {
+                code: "VALIDATION_ERROR" as const,
+                message: error.message,
+              },
+              400,
+            );
+          }
+          throw error;
+        }
+      },
+    )
+    .get(
       "/api/v1/transcript-entries/:entryId",
       requireReadAuth,
       zValidator("param", entryIdParamSchema),

@@ -32,12 +32,12 @@ import {
   sessionIdSchema,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
-  sessionTranscriptResponseSchema,
   targetDivergenceSchema,
   toolCallDetailResponseSchema,
   toolCallIdSchema,
   toolsPageResponseSchema,
   transcriptAttachmentRefSchema,
+  transcriptPageResponseSchema,
   transcriptRecordSchema,
   turnErrorSchema,
   turnIdSchema,
@@ -384,9 +384,11 @@ export const toolOutputSchema = toolCallDetailResponseSchema;
 export const transcriptInputSchema = z.object({
   id: urlSafeIdSchema,
   turn: turnIdSchema.optional(),
+  limit: positiveIntStringSchema.optional(),
+  cursor: z.string().min(1).optional(),
 });
 
-export const transcriptOutputSchema = sessionTranscriptResponseSchema;
+export const transcriptOutputSchema = transcriptPageResponseSchema;
 
 export const entryInputSchema = z.object({
   entryId: entryIdSchema,

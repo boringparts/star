@@ -22,6 +22,7 @@ import {
   toolCallDetailResponseSchema,
   toolCallIdSchema,
   toolsPageResponseSchema,
+  transcriptPageResponseSchema,
   transcriptRecordSchema,
   turnIdSchema,
   turnsPageResponseSchema,
@@ -150,6 +151,13 @@ export const toolInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const transcriptInputSchema = z.object({
+  id: urlSafeIdSchema,
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
 export const entryDetailInputSchema = z.object({
   entryId: entryIdSchema,
   ...connectionInputShape,
@@ -185,6 +193,7 @@ export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
 export const ledgerOutputSchema = ledgerPageResponseSchema;
 export const toolsOutputSchema = toolsPageResponseSchema;
 export const toolOutputSchema = toolCallDetailResponseSchema;
+export const transcriptOutputSchema = transcriptPageResponseSchema;
 export const entryDetailOutputSchema = transcriptRecordSchema;
 export const diagnosticsOutputSchema = hubDiagnosticsSchema;
 
