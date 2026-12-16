@@ -63,6 +63,7 @@ import {
   type HubSessionsQuery,
   type HubSessionsResponse,
   type HubTurnDetailResponse,
+  type LedgerPageResponse,
   type MilestoneEvent,
   type ObservedTarget,
   type PaginationQuery,
@@ -150,6 +151,14 @@ const toolsCursorSchema = z.strictObject({
   scopeId: z.string().min(1),
   startedAtMs: z.number().int(),
   toolCallId: z.string().min(1),
+});
+
+const ledgerCursorSchema = z.strictObject({
+  kind: z.literal("ledger"),
+  scope: z.enum(["session", "turn"]),
+  scopeId: z.string().min(1),
+  observedAtMs: z.number().int(),
+  ledgerId: z.string().min(1),
 });
 
 export class InvalidCursorError extends Error {
@@ -2940,7 +2949,7 @@ export class HubStorage {
         entry.model ?? null,
         entry.nativeStepId ?? null,
         entry.observedAt,
-        Date.parse(entry.observedAt),
+        toEpochMs(entry.observedAt),
         entry.tokens !== undefined ? JSON.stringify(entry.tokens) : null,
         entry.usageIncomplete === undefined
           ? null
@@ -3267,6 +3276,136 @@ export class HubStorage {
       transcriptGapsCount,
       milestones,
       usageLedger,
+    };
+  }
+
+  /** Lists sparse usage ledger entries for a session in `(observed_at_ms ASC, ledger_id ASC)` order using native SQL keyset pagination. */
+  listSessionLedger(
+    sessionId: string,
+    query: PaginationQuery,
+  ): LedgerPageResponse | undefined {
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    return this.#queryLedgerPage({
+      scope: "session",
+      scopeId: sessionId,
+      sessionId,
+      turnId: undefined,
+      query,
+    });
+  }
+
+  /** Lists sparse usage ledger entries for a single turn in `(observed_at_ms ASC, ledger_id ASC)` order using native SQL keyset pagination. */
+  listTurnLedger(
+    turnId: string,
+    query: PaginationQuery,
+  ): LedgerPageResponse | undefined {
+    const rawTurn = this.#db
+      .prepare("SELECT session_id FROM hub_turns WHERE turn_id = ?")
+      .get(turnId);
+    if (rawTurn === undefined) {
+      return undefined;
+    }
+    const sessionId = reqStr(asPlainRow(rawTurn), "session_id");
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    return this.#queryLedgerPage({
+      scope: "turn",
+      scopeId: turnId,
+      sessionId,
+      turnId,
+      query,
+    });
+  }
+
+  #queryLedgerPage(options: {
+    readonly scope: "session" | "turn";
+    readonly scopeId: string;
+    readonly sessionId: string;
+    readonly turnId: string | undefined;
+    readonly query: PaginationQuery;
+  }): LedgerPageResponse {
+    const effectiveLimit = Math.min(
+      options.query.limit ?? DEFAULT_PAGE_LIMIT,
+      MAX_PAGE_LIMIT,
+    );
+    const cursorKey =
+      options.query.cursor !== undefined
+        ? decodeCursor(options.query.cursor, ledgerCursorSchema)
+        : undefined;
+    if (
+      cursorKey !== undefined &&
+      (cursorKey.scope !== options.scope ||
+        cursorKey.scopeId !== options.scopeId)
+    ) {
+      throw new InvalidCursorError();
+    }
+
+    const clauses: string[] = ["session_id = ?"];
+    const params: SQLInputValue[] = [options.sessionId];
+    if (options.turnId !== undefined) {
+      clauses.push("turn_id = ?");
+      params.push(options.turnId);
+    }
+    if (cursorKey !== undefined) {
+      clauses.push(
+        "(observed_at_ms > ? OR (observed_at_ms = ? AND ledger_id > ?))",
+      );
+      params.push(
+        cursorKey.observedAtMs,
+        cursorKey.observedAtMs,
+        cursorKey.ledgerId,
+      );
+    }
+    params.push(effectiveLimit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM hub_usage_ledger
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY observed_at_ms ASC, ledger_id ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+    const items = pageRows.map((row) => this.#projectUsageLedger(row));
+    const snapshotIds = items
+      .map((item) => item.quotaSnapshotId)
+      .filter((id): id is string => id !== undefined);
+    const quotaSnapshots = this.#getQuotaSnapshotsByIds(snapshotIds);
+
+    let nextCursor: string | undefined;
+    if (hasMore && pageRows.length > 0) {
+      const lastRow = pageRows.at(-1)!;
+      const lastEntry = items.at(-1)!;
+      const lastObservedAtMs =
+        optNum(lastRow, "observed_at_ms") ?? toEpochMs(lastEntry.observedAt);
+      nextCursor = encodeCursor({
+        kind: "ledger",
+        scope: options.scope,
+        scopeId: options.scopeId,
+        observedAtMs: lastObservedAtMs,
+        ledgerId: lastEntry.ledgerId,
+      });
+    }
+
+    return {
+      sessionId: options.sessionId,
+      ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+      items,
+      quotaSnapshots,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
     };
   }
 
@@ -4126,6 +4265,63 @@ export class HubStorage {
     };
   }
 
+  #projectQuotaSnapshotRow(row: SqlRow): QuotaSnapshot {
+    const authError = optStr(row, "auth_error");
+    const rateLimitError = optStr(row, "rate_limit_error");
+    const windows =
+      parseJsonWithSchema(
+        optStr(row, "windows_json"),
+        quotaWindowsArraySchema,
+      ) ?? [];
+    return {
+      snapshotId: reqStr(row, "snapshot_id"),
+      nodeId: reqStr(row, "node_id"),
+      harness: reqStr(row, "harness"),
+      observedAt: reqStr(row, "observed_at"),
+      ...(authError !== undefined ? { authError } : {}),
+      ...(rateLimitError !== undefined ? { rateLimitError } : {}),
+      windows,
+    };
+  }
+
+  #getQuotaSnapshotsByIds(snapshotIds: readonly string[]): QuotaSnapshot[] {
+    const uniqueIds = [...new Set(snapshotIds)];
+    if (uniqueIds.length === 0) {
+      return [];
+    }
+    const collected: {
+      readonly observedAtMs: number;
+      readonly snapshot: QuotaSnapshot;
+    }[] = [];
+    const chunkSize = 500;
+    for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+      const chunk = uniqueIds.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.#db
+        .prepare(
+          `SELECT * FROM hub_quota_snapshots
+           WHERE snapshot_id IN (${placeholders})`,
+        )
+        .all(...chunk)
+        .map(asPlainRow);
+      for (const row of rows) {
+        const snapshot = this.#projectQuotaSnapshotRow(row);
+        collected.push({
+          observedAtMs:
+            optNum(row, "observed_at_ms") ?? toEpochMs(snapshot.observedAt),
+          snapshot,
+        });
+      }
+    }
+    return collected
+      .toSorted(
+        (left, right) =>
+          left.observedAtMs - right.observedAtMs ||
+          compareStrings(left.snapshot.snapshotId, right.snapshot.snapshotId),
+      )
+      .map((entry) => entry.snapshot);
+  }
+
   #getLatestQuotaSnapshotsForNode(nodeId: string): QuotaSnapshot[] {
     const rows = this.#db
       .prepare(
@@ -4142,22 +4338,7 @@ export class HubStorage {
       if (latestByHarness.has(harness)) {
         continue;
       }
-      const authError = optStr(row, "auth_error");
-      const rateLimitError = optStr(row, "rate_limit_error");
-      const windows =
-        parseJsonWithSchema(
-          optStr(row, "windows_json"),
-          quotaWindowsArraySchema,
-        ) ?? [];
-      latestByHarness.set(harness, {
-        snapshotId: reqStr(row, "snapshot_id"),
-        nodeId: reqStr(row, "node_id"),
-        harness,
-        observedAt: reqStr(row, "observed_at"),
-        ...(authError !== undefined ? { authError } : {}),
-        ...(rateLimitError !== undefined ? { rateLimitError } : {}),
-        windows,
-      });
+      latestByHarness.set(harness, this.#projectQuotaSnapshotRow(row));
     }
 
     return [...latestByHarness.values()].toSorted((a, b) =>

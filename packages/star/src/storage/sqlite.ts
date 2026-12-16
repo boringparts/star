@@ -55,6 +55,7 @@ import {
   type HubIngestFactKind,
   type HubOutboxAuthState,
   type HubOutboxSyncStatus,
+  type LedgerPageResponse,
   type MilestoneEvent,
   type MilestoneKind,
   type ObservedTarget,
@@ -430,6 +431,14 @@ const toolsCursorSchema = z.strictObject({
   scopeId: z.string().min(1),
   startedAtMs: z.number().int(),
   toolCallId: z.string().min(1),
+});
+
+const ledgerCursorSchema = z.strictObject({
+  kind: z.literal("ledger"),
+  scope: z.enum(["session", "turn"]),
+  scopeId: z.string().min(1),
+  observedAtMs: z.number().int(),
+  ledgerId: z.string().min(1),
 });
 
 export type LocalToolCallLookupOutcome =
@@ -884,6 +893,7 @@ export class StarStorage {
         model TEXT,
         native_step_id TEXT,
         observed_at TEXT NOT NULL,
+        observed_at_ms INTEGER,
         tokens_json TEXT,
         usage_incomplete INTEGER,
         cost_json TEXT,
@@ -1020,6 +1030,36 @@ export class StarStorage {
 
       CREATE INDEX IF NOT EXISTS idx_transcript_session_turn_tool_seq
         ON transcript_entries (session_id, turn_id, tool_call_id, sequence ASC);
+    `);
+
+    this.#ensureColumn("usage_ledger", "observed_at_ms", "INTEGER");
+
+    const legacyUsageRows = this.#db
+      .prepare(
+        "SELECT ledger_id, observed_at FROM usage_ledger WHERE observed_at_ms IS NULL",
+      )
+      .all()
+      .map(asPlainRow);
+    if (legacyUsageRows.length > 0) {
+      this.#inImmediateTransaction(() => {
+        const updateStmt = this.#db.prepare(
+          "UPDATE usage_ledger SET observed_at_ms = ? WHERE ledger_id = ?",
+        );
+        for (const row of legacyUsageRows) {
+          updateStmt.run(
+            toEpochMs(reqStr(row, "observed_at")),
+            reqStr(row, "ledger_id"),
+          );
+        }
+      });
+    }
+
+    this.#db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_usage_ledger_session_order
+        ON usage_ledger (session_id, observed_at_ms ASC, ledger_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_usage_ledger_turn_order
+        ON usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
     `);
   }
 
@@ -3455,9 +3495,9 @@ export class StarStorage {
         .prepare(
           `INSERT INTO usage_ledger (
             ledger_id, node_id, session_id, turn_id, harness, harness_version,
-            provider, model, native_step_id, observed_at, tokens_json,
+            provider, model, native_step_id, observed_at, observed_at_ms, tokens_json,
             usage_incomplete, cost_json, quota_snapshot_id, native_usage_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           ledgerId,
@@ -3470,6 +3510,7 @@ export class StarStorage {
           entry.model ?? null,
           entry.nativeStepId ?? null,
           entry.observedAt,
+          toEpochMs(entry.observedAt),
           entry.tokens !== undefined ? JSON.stringify(entry.tokens) : null,
           entry.usageIncomplete === undefined
             ? null
@@ -6146,49 +6187,189 @@ export class StarStorage {
     };
   }
 
+  /**
+   * Lists sparse usage ledger entries for a session or turn in
+   * `(observed_at_ms ASC, ledger_id ASC)` order using native SQL keyset
+   * pagination (`LIMIT limit + 1`) and attaches deduplicated linked quota snapshots.
+   */
+  listUsageLedgerPage(options: {
+    readonly scope: "session" | "turn";
+    readonly sessionId: string;
+    readonly turnId?: string;
+    readonly limit?: number;
+    readonly cursor?: string;
+  }):
+    | { readonly ok: true; readonly page: LedgerPageResponse }
+    | {
+        readonly ok: false;
+        readonly code: "INVALID_CURSOR" | "INVALID_ARGUMENT";
+        readonly message: string;
+      } {
+    if (
+      options.limit !== undefined &&
+      (!Number.isSafeInteger(options.limit) ||
+        options.limit < 1 ||
+        options.limit > MAX_PAGE_LIMIT)
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_ARGUMENT",
+        message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
+      };
+    }
+
+    const expectedScopeId =
+      options.scope === "turn"
+        ? (options.turnId ?? options.sessionId)
+        : options.sessionId;
+    let cursorKey: z.output<typeof ledgerCursorSchema> | undefined;
+    if (options.cursor !== undefined) {
+      try {
+        const decoded = Buffer.from(options.cursor, "base64url").toString(
+          "utf8",
+        );
+        if (
+          Buffer.from(decoded, "utf8").toString("base64url") !== options.cursor
+        ) {
+          return {
+            ok: false,
+            code: "INVALID_CURSOR",
+            message: "Invalid pagination cursor.",
+          };
+        }
+        const parsed = ledgerCursorSchema.safeParse(JSON.parse(decoded));
+        if (
+          !parsed.success ||
+          parsed.data.scope !== options.scope ||
+          parsed.data.scopeId !== expectedScopeId
+        ) {
+          return {
+            ok: false,
+            code: "INVALID_CURSOR",
+            message: "Invalid pagination cursor.",
+          };
+        }
+        cursorKey = parsed.data;
+      } catch {
+        return {
+          ok: false,
+          code: "INVALID_CURSOR",
+          message: "Invalid pagination cursor.",
+        };
+      }
+    }
+
+    const effectiveLimit = options.limit ?? DEFAULT_PAGE_LIMIT;
+    const clauses: string[] = ["session_id = ?"];
+    const params: SQLInputValue[] = [options.sessionId];
+    if (options.scope === "turn" && options.turnId !== undefined) {
+      clauses.push("turn_id = ?");
+      params.push(options.turnId);
+    }
+    if (cursorKey !== undefined) {
+      clauses.push(
+        "(observed_at_ms > ? OR (observed_at_ms = ? AND ledger_id > ?))",
+      );
+      params.push(
+        cursorKey.observedAtMs,
+        cursorKey.observedAtMs,
+        cursorKey.ledgerId,
+      );
+    }
+    params.push(effectiveLimit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM usage_ledger
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY observed_at_ms ASC, ledger_id ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+    const items = pageRows.map((row) => this.#projectUsageLedgerRow(row));
+    const snapshotIds = items
+      .map((item) => item.quotaSnapshotId)
+      .filter((id): id is string => id !== undefined);
+    const quotaSnapshots = [...this.getQuotaSnapshotsByIds(snapshotIds)];
+
+    let nextCursor: string | undefined;
+    if (hasMore && pageRows.length > 0) {
+      const lastRow = pageRows.at(-1)!;
+      const lastItem = items.at(-1)!;
+      const lastObservedAtMs =
+        optNum(lastRow, "observed_at_ms") ?? toEpochMs(lastItem.observedAt);
+      nextCursor = Buffer.from(
+        JSON.stringify({
+          kind: "ledger",
+          scope: options.scope,
+          scopeId: expectedScopeId,
+          observedAtMs: lastObservedAtMs,
+          ledgerId: lastItem.ledgerId,
+        }),
+        "utf8",
+      ).toString("base64url");
+    }
+
+    return {
+      ok: true,
+      page: {
+        sessionId: options.sessionId,
+        ...(options.scope === "turn" && options.turnId !== undefined
+          ? { turnId: options.turnId }
+          : {}),
+        items,
+        quotaSnapshots,
+        ...(nextCursor !== undefined ? { nextCursor } : {}),
+      },
+    };
+  }
+
+  #projectUsageLedgerRow(plain: SqlRow): UsageLedgerEntry {
+    const harnessVersion = optStr(plain, "harness_version");
+    const provider = optStr(plain, "provider");
+    const model = optStr(plain, "model");
+    const nativeStepId = optStr(plain, "native_step_id");
+    const tokens = parseJsonWithSchema(
+      optStr(plain, "tokens_json"),
+      tokenUsageSchema,
+    );
+    const usageIncomplete = optBool(plain, "usage_incomplete");
+    const cost = parseJsonWithSchema(
+      optStr(plain, "cost_json"),
+      usageCostSchema,
+    );
+    const quotaSnapshotId = optStr(plain, "quota_snapshot_id");
+    const nativeUsage = parseJsonUnknown(optStr(plain, "native_usage_json"));
+    return {
+      ledgerId: reqStr(plain, "ledger_id"),
+      nodeId: reqStr(plain, "node_id"),
+      sessionId: reqStr(plain, "session_id"),
+      turnId: reqStr(plain, "turn_id"),
+      harness: reqStr(plain, "harness"),
+      ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+      ...(provider !== undefined ? { provider } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(nativeStepId !== undefined ? { nativeStepId } : {}),
+      observedAt: reqStr(plain, "observed_at"),
+      ...(tokens !== undefined ? { tokens } : {}),
+      ...(usageIncomplete !== undefined ? { usageIncomplete } : {}),
+      ...(cost !== undefined ? { cost } : {}),
+      ...(quotaSnapshotId !== undefined ? { quotaSnapshotId } : {}),
+      ...(nativeUsage !== undefined ? { nativeUsage } : {}),
+    };
+  }
+
   getSessionUsageLedger(sessionId: string): readonly UsageLedgerEntry[] {
     return this.#db
       .prepare(
-        "SELECT * FROM usage_ledger WHERE session_id = ? ORDER BY observed_at ASC, rowid ASC",
+        "SELECT * FROM usage_ledger WHERE session_id = ? ORDER BY observed_at_ms ASC, ledger_id ASC",
       )
       .all(sessionId)
-      .map((row) => {
-        const plain = asPlainRow(row);
-        const harnessVersion = optStr(plain, "harness_version");
-        const provider = optStr(plain, "provider");
-        const model = optStr(plain, "model");
-        const nativeStepId = optStr(plain, "native_step_id");
-        const tokens = parseJsonWithSchema(
-          optStr(plain, "tokens_json"),
-          tokenUsageSchema,
-        );
-        const usageIncomplete = optBool(plain, "usage_incomplete");
-        const cost = parseJsonWithSchema(
-          optStr(plain, "cost_json"),
-          usageCostSchema,
-        );
-        const quotaSnapshotId = optStr(plain, "quota_snapshot_id");
-        const nativeUsage = parseJsonUnknown(
-          optStr(plain, "native_usage_json"),
-        );
-        return {
-          ledgerId: reqStr(plain, "ledger_id"),
-          nodeId: reqStr(plain, "node_id"),
-          sessionId: reqStr(plain, "session_id"),
-          turnId: reqStr(plain, "turn_id"),
-          harness: reqStr(plain, "harness"),
-          ...(harnessVersion !== undefined ? { harnessVersion } : {}),
-          ...(provider !== undefined ? { provider } : {}),
-          ...(model !== undefined ? { model } : {}),
-          ...(nativeStepId !== undefined ? { nativeStepId } : {}),
-          observedAt: reqStr(plain, "observed_at"),
-          ...(tokens !== undefined ? { tokens } : {}),
-          ...(usageIncomplete !== undefined ? { usageIncomplete } : {}),
-          ...(cost !== undefined ? { cost } : {}),
-          ...(quotaSnapshotId !== undefined ? { quotaSnapshotId } : {}),
-          ...(nativeUsage !== undefined ? { nativeUsage } : {}),
-        };
-      });
+      .map((row) => this.#projectUsageLedgerRow(asPlainRow(row)));
   }
 
   getQuotaSnapshotsByIds(
@@ -6198,15 +6379,31 @@ export class StarStorage {
     if (uniqueIds.length === 0) {
       return [];
     }
-    const placeholders = uniqueIds.map(() => "?").join(", ");
-    return this.#db
-      .prepare(
-        `SELECT * FROM quota_snapshots
-         WHERE snapshot_id IN (${placeholders})
-         ORDER BY observed_at ASC, rowid ASC`,
-      )
-      .all(...uniqueIds)
-      .map((row) => this.#projectQuotaSnapshotRow(asPlainRow(row)));
+    const collected: QuotaSnapshot[] = [];
+    const chunkSize = 500;
+    for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+      const chunk = uniqueIds.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.#db
+        .prepare(
+          `SELECT * FROM quota_snapshots
+           WHERE snapshot_id IN (${placeholders})`,
+        )
+        .all(...chunk)
+        .map((row) => this.#projectQuotaSnapshotRow(asPlainRow(row)));
+      collected.push(...rows);
+    }
+    return collected.toSorted((left, right) => {
+      const diff = toEpochMs(left.observedAt) - toEpochMs(right.observedAt);
+      if (diff !== 0) {
+        return diff;
+      }
+      return left.snapshotId < right.snapshotId
+        ? -1
+        : left.snapshotId > right.snapshotId
+          ? 1
+          : 0;
+    });
   }
 
   #projectQuotaSnapshotRow(row: SqlRow): QuotaSnapshot {

@@ -233,6 +233,7 @@ void describe("Transcript completeness, folding, and invoke requestId idempotenc
         // First-turn usage ledger must also retain non-empty harnessVersion.
         const ledgerRes = await client.v1.sessions[":sessionId"].ledger.$get({
           param: { sessionId: completed.data.sessionId },
+          query: {},
         });
         assert.equal(ledgerRes.status, 200);
         const ledger = await ledgerRes.json();

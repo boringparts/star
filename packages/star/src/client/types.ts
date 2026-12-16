@@ -39,6 +39,7 @@ import type {
   IgnoredLegacyUnknownTurn,
   InterruptResponse,
   KnownHarness,
+  LedgerPageResponse,
   MilestoneControlEvent,
   MilestoneControlType,
   MilestoneEvent,
@@ -55,7 +56,6 @@ import type {
   ReclaimedWorktreeEntry,
   RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
-  SessionLedgerResponse,
   SessionListResponse,
   SessionStatusResponse,
   SessionTranscriptResponse,
@@ -131,6 +131,7 @@ export type {
   IgnoredLegacyUnknownTurn,
   InterruptResponse,
   KnownHarness,
+  LedgerPageResponse,
   MilestoneControlEvent,
   MilestoneControlType,
   MilestoneEvent,
@@ -147,7 +148,6 @@ export type {
   ReclaimedWorktreeEntry,
   RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
-  SessionLedgerResponse,
   SessionListResponse,
   SessionStatusResponse,
   SessionTranscriptResponse,
@@ -343,9 +343,15 @@ export type AttachmentDeliveryResult =
   | GetAttachmentBytesResult
   | GetAttachmentFileResult;
 
-/** Input for querying a session's sparse usage ledger and linked quota snapshots. */
-export type GetSessionLedgerInput = {
-  readonly sessionId: SessionId;
+/** Input for listing sparse usage ledger entries and linked quota snapshots for a session or turn. */
+export type ListLedgerInput = {
+  readonly id?: string | undefined;
+  readonly sessionId?: SessionId | undefined;
+  readonly turnId?: TurnId | undefined;
+  /** Maximum number of usage ledger entries per page (`1..1000`, defaults to `50`). */
+  readonly limit?: number | undefined;
+  /** Opaque `nextCursor` string returned by a previous `listLedger` call. */
+  readonly cursor?: string | undefined;
 };
 
 /** Input for atomically exporting a local session as a portable offline bundle. */
@@ -695,10 +701,11 @@ export interface StarClient {
     options?: RequestCallOptions,
   ): Promise<AttachmentDeliveryResult>;
 
-  getSessionLedger(
-    input: GetSessionLedgerInput,
+  /** Lists sparse usage ledger entries and per-page linked quota snapshots for a session or turn with keyset pagination (default limit 50, max 1000). */
+  listLedger(
+    input: ListLedgerInput,
     options?: RequestCallOptions,
-  ): Promise<SessionLedgerResponse>;
+  ): Promise<LedgerPageResponse>;
 
   /**
    * Exports a local session as an offline bundle to `input.outputDir`.

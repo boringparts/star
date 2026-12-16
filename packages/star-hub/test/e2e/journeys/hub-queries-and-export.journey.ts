@@ -8,14 +8,15 @@ import {
 } from "node:fs";
 import path from "node:path";
 
-import type {
-  HubDiagnostics,
-  HubExportRecord,
-  HubModelsResponse,
-  HubNodesResponse,
-  HubSessionDetailResponse,
-  HubSessionsResponse,
-  TranscriptRecord,
+import {
+  ledgerPageResponseSchema,
+  type HubDiagnostics,
+  type HubExportRecord,
+  type HubModelsResponse,
+  type HubNodesResponse,
+  type HubSessionDetailResponse,
+  type HubSessionsResponse,
+  type TranscriptRecord,
 } from "@star/protocol";
 
 import {
@@ -261,6 +262,21 @@ const journey: CliJourney = {
           STAR_HUB_READ_TOKEN: state.hubA.ingestToken,
         },
       },
+      {
+        name: "14: ledger session query",
+        args: ["ledger", "ses_alpha_multi"],
+        env: envHubA,
+      },
+      {
+        name: "15: ledger empty turn query",
+        args: ["ledger", "trn_alpha_2"],
+        env: envHubA,
+      },
+      {
+        name: "16: ledger text zero vs missing",
+        args: ["ledger", "trn_unknown_1", "--output", "text"],
+        env: envHubA,
+      },
     ];
   },
 
@@ -379,6 +395,28 @@ const journey: CliJourney = {
       ingestToken: state.hubA.ingestToken,
       readToken: state.hubA.readToken,
     });
+
+    // 14-16: ledger session, empty turn, and text zero-vs-missing assertions.
+    assert.equal(results[14]?.exitCode, 0);
+    const ledgerSession = ledgerPageResponseSchema.parse(
+      parseEnvelopeData(results[14]?.stdout ?? ""),
+    );
+    assert.equal(ledgerSession.items.length, 1);
+    assert.equal(ledgerSession.items[0]?.ledgerId, "ldg_alpha_1");
+    assert.equal(ledgerSession.quotaSnapshots[0]?.snapshotId, "qsn_alpha_oc");
+
+    assert.equal(results[15]?.exitCode, 0);
+    const ledgerEmptyTurn = ledgerPageResponseSchema.parse(
+      parseEnvelopeData(results[15]?.stdout ?? ""),
+    );
+    assert.equal(ledgerEmptyTurn.turnId, "trn_alpha_2");
+    assert.deepStrictEqual(ledgerEmptyTurn.items, []);
+    assert.deepStrictEqual(ledgerEmptyTurn.quotaSnapshots, []);
+
+    assert.equal(results[16]?.exitCode, 0);
+    assert.ok((results[16]?.stdout ?? "").includes("out=0"));
+    assert.ok((results[16]?.stdout ?? "").includes("cost=unknown"));
+    assert.ok((results[16]?.stdout ?? "").includes("incomplete=true"));
 
     // STOP BOTH HUBS completely before moving and verifying exported directories offline!
     await state.hubA.stop();

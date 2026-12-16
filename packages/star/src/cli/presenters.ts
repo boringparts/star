@@ -2,11 +2,11 @@ import { text } from "@boringparts/cli-contract";
 import {
   transcriptRecordSchema,
   type DoctorResponse,
+  type LedgerPageResponse,
   type ModelsResponse,
   type QuotaResponse,
   type QuotaSnapshot,
   type QuotaWindow,
-  type SessionLedgerResponse,
   type SessionTranscriptResponse,
   type ToolCallDetailResponse,
   type ToolCallSection,
@@ -347,19 +347,35 @@ export function presentLocalAttachmentFailureText(payload: {
   return text.lines(lines);
 }
 
+function formatOptionalTokenCount(value: number | undefined): string {
+  return value !== undefined ? String(value) : "unknown";
+}
+
 function formatUsageEntryLine(u: UsageLedgerEntry): string {
   const t = u.tokens;
-  const tokenSummary =
+  const tokenPart =
     t !== undefined
-      ? `in=${t.inputTokens !== undefined ? String(t.inputTokens) : "-"} cached=${t.cachedInputTokens !== undefined ? String(t.cachedInputTokens) : "-"} cacheWrite=${t.cacheWriteInputTokens !== undefined ? String(t.cacheWriteInputTokens) : "-"} out=${t.outputTokens !== undefined ? String(t.outputTokens) : "-"} reasoning=${t.reasoningOutputTokens !== undefined ? String(t.reasoningOutputTokens) : "-"} total=${t.totalTokens !== undefined ? String(t.totalTokens) : "-"}`
-      : "none";
+      ? `tokens=[in=${formatOptionalTokenCount(t.inputTokens)} cached=${formatOptionalTokenCount(t.cachedInputTokens)} cacheWrite=${formatOptionalTokenCount(t.cacheWriteInputTokens)} out=${formatOptionalTokenCount(t.outputTokens)} reasoning=${formatOptionalTokenCount(t.reasoningOutputTokens)} total=${formatOptionalTokenCount(t.totalTokens)}]`
+      : "tokens=unknown";
   const costSummary =
     u.cost !== undefined
-      ? `${String(u.cost.rawAmount)} ${u.cost.currency} (${u.cost.source})`
-      : "-";
+      ? `${String(u.cost.rawAmount)} ${toSingleSafeLine(u.cost.currency, "unknown")} (${u.cost.source})`
+      : "unknown";
   const stepPart =
-    u.nativeStepId !== undefined ? ` nativeStep=${u.nativeStepId}` : "";
-  return `  Usage ${u.ledgerId} (turn=${u.turnId}): observedAt=${u.observedAt} harness=${u.harness} version=${u.harnessVersion ?? "-"} provider=${u.provider ?? "-"} model=${u.model ?? "-"}${stepPart} tokens=[${tokenSummary}] incomplete=${u.usageIncomplete !== undefined ? String(u.usageIncomplete) : "-"} cost=${costSummary} quotaSnapshot=${u.quotaSnapshotId ?? "-"}`;
+    u.nativeStepId !== undefined
+      ? ` nativeStep=${toSingleSafeLine(u.nativeStepId, "unknown")}`
+      : "";
+  const version =
+    u.harnessVersion !== undefined
+      ? toSingleSafeLine(u.harnessVersion, "unknown")
+      : "unknown";
+  const provider =
+    u.provider !== undefined
+      ? toSingleSafeLine(u.provider, "unknown")
+      : "unknown";
+  const model =
+    u.model !== undefined ? toSingleSafeLine(u.model, "unknown") : "unknown";
+  return `  Usage ${u.ledgerId} (turn=${u.turnId}): observedAt=${u.observedAt} harness=${u.harness} version=${version} provider=${provider} model=${model}${stepPart} ${tokenPart} incomplete=${u.usageIncomplete !== undefined ? String(u.usageIncomplete) : "unknown"} cost=${costSummary} quotaSnapshot=${u.quotaSnapshotId ?? "none"}`;
 }
 
 function formatLinkedQuotaSnapshotLines(snapshot: QuotaSnapshot): string[] {
@@ -401,9 +417,11 @@ function formatLinkedQuotaSnapshotLines(snapshot: QuotaSnapshot): string[] {
   return lines;
 }
 
-export function presentLocalLedgerText(payload: SessionLedgerResponse) {
+export function presentLocalLedgerText(payload: LedgerPageResponse) {
+  const turnLabel =
+    payload.turnId !== undefined ? ` turn=${payload.turnId}` : "";
   const lines: [string, ...string[]] = [
-    `UsageLedger: session=${payload.sessionId} entries=${String(payload.items.length)} linkedQuotaSnapshots=${String(payload.quotaSnapshots.length)}`,
+    `UsageLedger: session=${payload.sessionId}${turnLabel} entries=${String(payload.items.length)} linkedQuotaSnapshots=${String(payload.quotaSnapshots.length)}`,
   ];
   if (payload.items.length === 0) {
     lines.push("  (no usage ledger entries recorded)");
@@ -419,6 +437,9 @@ export function presentLocalLedgerText(payload: SessionLedgerResponse) {
   }
   for (const snapshot of payload.quotaSnapshots) {
     lines.push(...formatLinkedQuotaSnapshotLines(snapshot));
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
 }

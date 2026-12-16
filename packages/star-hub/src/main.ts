@@ -21,6 +21,7 @@ import {
   executeDiagnosticsCommand,
   executeEntryCommand,
   executeExportCommand,
+  executeLedgerCommand,
   executeModelsCommand,
   executeNodeCommand,
   executeNodesCommand,
@@ -36,6 +37,7 @@ import {
   presentDiagnosticsText,
   presentEntryDetailText,
   presentExportText,
+  presentLedgerText,
   presentModelsText,
   presentNodeDetailText,
   presentNodesText,
@@ -55,6 +57,8 @@ import {
   exportInputSchema,
   exportOutputSchema,
   hubFailurePayloadSchema,
+  ledgerInputSchema,
+  ledgerOutputSchema,
   modelsInputSchema,
   modelsOutputSchema,
   nodeDetailInputSchema,
@@ -708,6 +712,97 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: { turn: presentTurnDetailText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ledger")({
+        kind: "command",
+        parent: "starHub",
+        name: "ledger",
+        description:
+          "Inspect archived sparse usage ledger entries for a session or turn with opaque cursor pagination.",
+        helpSupplement: text.lines([
+          "Lists directly observed usage ledger records for a session ID or turn ID sorted by observedAt ascending then ledgerId ascending (server default limit=50, max 1000).",
+          "Preserves native token breakdowns (including cached and reasoning counts), currency and cost source, incomplete markers, and per-page linked quota snapshots without fabricating missing values or multiplying rows by transcript length.",
+          "Queries only archived Hub data and remains usable after the originating node stops. Exits 1 (notFound / NOT_FOUND) if the target session or turn is absent on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous ledger call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of usage ledger entries per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: ledgerInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                ledger: {
+                  description:
+                    "Paginated archived sparse usage ledger entries and per-page linked quota snapshots",
+                  exitCode: 0,
+                  schema: ledgerOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeLedgerCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.ledger(res.data)
+                : mapHubFailure(res, outcome, input.id);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { ledger: presentLedgerText },
                 failures: {
                   notFound: formatFailureLine,
                   requestFailed: formatFailureLine,
