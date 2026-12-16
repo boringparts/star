@@ -726,19 +726,22 @@ export async function executeWaitCommand(
   input: {
     readonly all?: boolean | undefined;
     readonly any?: boolean | undefined;
+    readonly timeoutMs?: string | undefined;
     readonly targets: readonly string[];
   },
 ): Promise<WaitCommandResult> {
   try {
     const client = createStarClient({ cwd: deps.cwd, env: deps.env });
     const mode = input.any === true ? ("any" as const) : ("all" as const);
+    const timeoutMs =
+      input.timeoutMs !== undefined
+        ? Number(input.timeoutMs)
+        : deps.waitTimeoutMs;
     const result = await client.waitForTurns(
       {
         ids: input.targets,
         mode,
-        ...(deps.waitTimeoutMs !== undefined
-          ? { timeoutMs: deps.waitTimeoutMs }
-          : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     );
