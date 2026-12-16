@@ -1032,6 +1032,113 @@ void describe("Unified portable offline export across local daemon and Hub", () 
               err.code === "EXPORT_INCOMPLETE",
           );
 
+          // --strict on unrelated-only directory rejects gapped session without creating export artifacts or altering unrelated files.
+          const strictProtectedDir = path.join(
+            exportWorkRoot,
+            "strict-unrelated-only",
+          );
+          mkdirSync(strictProtectedDir, { recursive: true });
+          writeFileSync(
+            path.join(strictProtectedDir, "unrelated.txt"),
+            "unrelated-file-must-survive",
+            "utf8",
+          );
+          const strictFailCli = await runSourceCliCommand({
+            args: [
+              "export",
+              "--session",
+              syncedSessionId,
+              "--out",
+              strictProtectedDir,
+              "--strict",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(strictFailCli.exitCode, 1);
+          const strictFailure = parseStructured<{ readonly code: string }>(
+            strictFailCli.stderr,
+          );
+          assert.equal(strictFailure.variant, "conflict");
+          assert.equal(strictFailure.data.code, "EXPORT_INCOMPLETE");
+          assert.equal(
+            existsSync(path.join(strictProtectedDir, "transcript.jsonl")),
+            false,
+          );
+          assert.equal(
+            existsSync(path.join(strictProtectedDir, "attachments")),
+            false,
+          );
+          assert.equal(
+            readFileSync(
+              path.join(strictProtectedDir, "unrelated.txt"),
+              "utf8",
+            ),
+            "unrelated-file-must-survive",
+          );
+
+          // Existing empty directory and unrelated-only directory succeed for both non-empty and 0-record (--strict) exports.
+          const emptyExistingDir = path.join(
+            exportWorkRoot,
+            "existing-empty-ok",
+          );
+          mkdirSync(emptyExistingDir, { recursive: true });
+          const emptyDirRes = await client.exportSession({
+            sessionId: emptySessionId,
+            outputDir: emptyExistingDir,
+            strict: true,
+          });
+          assert.equal(emptyDirRes.recordsCount, 0);
+          assert.equal(emptyDirRes.complete, true);
+          assert.equal(
+            readFileSync(
+              path.join(emptyExistingDir, "transcript.jsonl"),
+              "utf8",
+            ),
+            "",
+          );
+          assert.equal(
+            existsSync(path.join(emptyExistingDir, "attachments")),
+            false,
+          );
+
+          const siblingOnlyDir = path.join(
+            exportWorkRoot,
+            "existing-sibling-only-ok",
+          );
+          mkdirSync(siblingOnlyDir, { recursive: true });
+          writeFileSync(
+            path.join(siblingOnlyDir, "unrelated.txt"),
+            "sibling-kept",
+            "utf8",
+          );
+          const siblingEmptyCli = await runSourceCliCommand({
+            args: [
+              "export",
+              "--session",
+              emptySessionId,
+              "--out",
+              siblingOnlyDir,
+              "--strict",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(siblingEmptyCli.exitCode, 0, siblingEmptyCli.stderr);
+          assert.equal(
+            readFileSync(path.join(siblingOnlyDir, "transcript.jsonl"), "utf8"),
+            "",
+          );
+          assert.equal(
+            readFileSync(path.join(siblingOnlyDir, "unrelated.txt"), "utf8"),
+            "sibling-kept",
+          );
+          assert.equal(
+            existsSync(path.join(siblingOnlyDir, "attachments")),
+            false,
+          );
+
+          // Destination conflict protection: refuse overwriting existing transcript.jsonl or attachments (including empty items, unrelated same-name items, and symlinks) for both non-empty and 0-record exports.
           const protectedDir = path.join(exportWorkRoot, "protected-existing");
           mkdirSync(path.join(protectedDir, "attachments"), {
             recursive: true,
@@ -1054,24 +1161,44 @@ void describe("Unified portable offline export across local daemon and Hub", () 
             "utf8",
           );
 
-          const strictFailCli = await runSourceCliCommand({
-            args: [
-              "export",
-              "--session",
-              syncedSessionId,
-              "--out",
-              protectedDir,
-              "--strict",
-            ],
-            cwd: envCtx.repoDir,
-            env: envCtx.env,
-          });
-          assert.equal(strictFailCli.exitCode, 1);
-          const strictFailure = parseStructured<{ readonly code: string }>(
-            strictFailCli.stderr,
-          );
-          assert.equal(strictFailure.variant, "conflict");
-          assert.equal(strictFailure.data.code, "EXPORT_INCOMPLETE");
+          for (const targetSession of [syncedSessionId, emptySessionId]) {
+            for (const useStrict of [false, true]) {
+              const conflictCli = await runSourceCliCommand({
+                args: [
+                  "export",
+                  "--session",
+                  targetSession,
+                  "--out",
+                  protectedDir,
+                  ...(useStrict ? ["--strict"] : []),
+                ],
+                cwd: envCtx.repoDir,
+                env: envCtx.env,
+              });
+              assert.equal(conflictCli.exitCode, 1);
+              const conflictParsed = parseStructured<{ readonly code: string }>(
+                conflictCli.stderr,
+              );
+              assert.equal(conflictParsed.variant, "conflict");
+              assert.equal(
+                conflictParsed.data.code,
+                "EXPORT_DESTINATION_EXISTS",
+              );
+
+              await assert.rejects(
+                () =>
+                  client.exportSession({
+                    sessionId: targetSession,
+                    outputDir: protectedDir,
+                    ...(useStrict ? { strict: true } : {}),
+                  }),
+                (err) =>
+                  isStarClientError(err) &&
+                  err.category === "state_conflict" &&
+                  err.code === "EXPORT_DESTINATION_EXISTS",
+              );
+            }
+          }
           assert.equal(
             readFileSync(path.join(protectedDir, "transcript.jsonl"), "utf8"),
             oldTranscript,
@@ -1085,27 +1212,137 @@ void describe("Unified portable offline export across local daemon and Hub", () 
             unrelatedContent,
           );
 
-          // Overwrite replace on non-strict succeeds and keeps unrelated files intact.
-          const overwriteCli = await runSourceCliCommand({
+          const conflictTextCli = await runSourceCliCommand({
             args: [
               "export",
               "--session",
-              syncedSessionId,
+              cleanStrictSessionId,
               "--out",
               protectedDir,
+              "--output",
+              "text",
             ],
             cwd: envCtx.repoDir,
             env: envCtx.env,
           });
-          assert.equal(overwriteCli.exitCode, 0, overwriteCli.stderr);
-          assert.equal(
-            readFileSync(path.join(protectedDir, "unrelated.txt"), "utf8"),
-            unrelatedContent,
+          assert.equal(conflictTextCli.exitCode, 1);
+          assert.match(
+            conflictTextCli.stderr,
+            /\[EXPORT_DESTINATION_EXISTS\]/u,
+          );
+
+          // Protect empty transcript.jsonl, empty attachments/, same-name unrelated file/dir, and symlinked items.
+          const emptyFileConflictDir = path.join(
+            exportWorkRoot,
+            "empty-file-conflict",
+          );
+          mkdirSync(emptyFileConflictDir, { recursive: true });
+          writeFileSync(
+            path.join(emptyFileConflictDir, "transcript.jsonl"),
+            "",
+            "utf8",
+          );
+          await assert.rejects(
+            () =>
+              client.exportSession({
+                sessionId: syncedSessionId,
+                outputDir: emptyFileConflictDir,
+              }),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "state_conflict" &&
+              err.code === "EXPORT_DESTINATION_EXISTS",
           );
           assert.equal(
-            existsSync(path.join(protectedDir, "attachments", "old.bin")),
+            readFileSync(
+              path.join(emptyFileConflictDir, "transcript.jsonl"),
+              "utf8",
+            ),
+            "",
+          );
+          assert.equal(
+            existsSync(path.join(emptyFileConflictDir, "attachments")),
             false,
           );
+
+          const emptyAttDirConflict = path.join(
+            exportWorkRoot,
+            "empty-att-dir-conflict",
+          );
+          mkdirSync(path.join(emptyAttDirConflict, "attachments"), {
+            recursive: true,
+          });
+          const emptyAttCli = await runSourceCliCommand({
+            args: [
+              "export",
+              "--session",
+              emptySessionId,
+              "--out",
+              emptyAttDirConflict,
+              "--strict",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(emptyAttCli.exitCode, 1);
+          assert.equal(
+            parseStructured<{ readonly code: string }>(emptyAttCli.stderr).data
+              .code,
+            "EXPORT_DESTINATION_EXISTS",
+          );
+          assert.equal(
+            existsSync(path.join(emptyAttDirConflict, "transcript.jsonl")),
+            false,
+          );
+
+          const unrelatedNamedAttDir = path.join(
+            exportWorkRoot,
+            "unrelated-named-att",
+          );
+          mkdirSync(unrelatedNamedAttDir, { recursive: true });
+          writeFileSync(
+            path.join(unrelatedNamedAttDir, "attachments"),
+            "KEEP_UNRELATED_ATT_FILE",
+            "utf8",
+          );
+          await assert.rejects(
+            () =>
+              client.exportSession({
+                sessionId: emptySessionId,
+                outputDir: unrelatedNamedAttDir,
+              }),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "state_conflict" &&
+              err.code === "EXPORT_DESTINATION_EXISTS",
+          );
+          assert.equal(
+            readFileSync(
+              path.join(unrelatedNamedAttDir, "attachments"),
+              "utf8",
+            ),
+            "KEEP_UNRELATED_ATT_FILE",
+          );
+
+          const symItemTarget = path.join(exportWorkRoot, "sym-item-target");
+          writeFileSync(symItemTarget, "DO_NOT_TOUCH", "utf8");
+          const symItemDir = path.join(exportWorkRoot, "sym-item-conflict");
+          mkdirSync(symItemDir, { recursive: true });
+          symlinkSync(symItemTarget, path.join(symItemDir, "transcript.jsonl"));
+          await assert.rejects(
+            () =>
+              client.exportSession({
+                sessionId: cleanStrictSessionId,
+                outputDir: symItemDir,
+              }),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "state_conflict" &&
+              err.code === "EXPORT_DESTINATION_EXISTS",
+          );
+          assert.equal(readFileSync(symItemTarget, "utf8"), "DO_NOT_TOUCH");
+
+          assert.deepStrictEqual(readdirSyncInWorkdir(exportWorkRoot), []);
 
           // Symlink destination rejection via CLI & SDK.
           const symDest = path.join(exportWorkRoot, "sym-dest");
@@ -1506,19 +1743,8 @@ void describe("Unified portable offline export across local daemon and Hub", () 
       t.after(stopSocket);
 
       const targetDir = path.join(workDir, "target-out");
-      mkdirSync(path.join(targetDir, "attachments"), { recursive: true });
-      const initialJsonl = '{"preserved_before_neg":true}\n';
-      const initialAtt = Buffer.from("preserved-attachment");
+      mkdirSync(targetDir, { recursive: true });
       const initialUnrelated = "must-remain-untouched";
-      writeFileSync(
-        path.join(targetDir, "transcript.jsonl"),
-        initialJsonl,
-        "utf8",
-      );
-      writeFileSync(
-        path.join(targetDir, "attachments", "existing.bin"),
-        initialAtt,
-      );
       writeFileSync(path.join(targetDir, "keep.txt"), initialUnrelated, "utf8");
 
       const client = createStarClient({
@@ -1621,14 +1847,14 @@ void describe("Unified portable offline export across local daemon and Hub", () 
           `Expected export endpoint to be called for '${scenario.name}'`,
         );
         assert.equal(
-          readFileSync(path.join(targetDir, "transcript.jsonl"), "utf8"),
-          initialJsonl,
-          `transcript.jsonl was altered on '${scenario.name}'`,
+          existsSync(path.join(targetDir, "transcript.jsonl")),
+          false,
+          `transcript.jsonl was created on '${scenario.name}'`,
         );
-        assert.deepStrictEqual(
-          readFileSync(path.join(targetDir, "attachments", "existing.bin")),
-          initialAtt,
-          `existing attachment was altered on '${scenario.name}'`,
+        assert.equal(
+          existsSync(path.join(targetDir, "attachments")),
+          false,
+          `attachments dir was created on '${scenario.name}'`,
         );
         assert.equal(
           readFileSync(path.join(targetDir, "keep.txt"), "utf8"),
@@ -1642,6 +1868,58 @@ void describe("Unified portable offline export across local daemon and Hub", () 
           `Unexpected staging/backup dir left behind on '${scenario.name}': ${siblingTemps.join(",")}`,
         );
       }
+
+      // Pre-flight conflict check rejects before contacting daemon (zero exportHits).
+      const preflightConflictDir = path.join(workDir, "preflight-conflict");
+      mkdirSync(path.join(preflightConflictDir, "attachments"), {
+        recursive: true,
+      });
+      const initialJsonl = '{"preserved_before_neg":true}\n';
+      const initialAtt = Buffer.from("preserved-attachment");
+      writeFileSync(
+        path.join(preflightConflictDir, "transcript.jsonl"),
+        initialJsonl,
+        "utf8",
+      );
+      writeFileSync(
+        path.join(preflightConflictDir, "attachments", "existing.bin"),
+        initialAtt,
+      );
+      writeFileSync(
+        path.join(preflightConflictDir, "keep.txt"),
+        initialUnrelated,
+        "utf8",
+      );
+      const hitsBeforeConflict = scenarioState.exportHits;
+      await assert.rejects(
+        () =>
+          client.exportSession({
+            sessionId: "ses_neg_1",
+            outputDir: preflightConflictDir,
+          }),
+        (err) =>
+          isStarClientError(err) &&
+          err.category === "state_conflict" &&
+          err.code === "EXPORT_DESTINATION_EXISTS",
+      );
+      assert.equal(scenarioState.exportHits, hitsBeforeConflict);
+      assert.equal(
+        readFileSync(
+          path.join(preflightConflictDir, "transcript.jsonl"),
+          "utf8",
+        ),
+        initialJsonl,
+      );
+      assert.deepStrictEqual(
+        readFileSync(
+          path.join(preflightConflictDir, "attachments", "existing.bin"),
+        ),
+        initialAtt,
+      );
+      assert.equal(
+        readFileSync(path.join(preflightConflictDir, "keep.txt"), "utf8"),
+        initialUnrelated,
+      );
     },
   );
 

@@ -646,6 +646,12 @@ export interface StarClient {
     options?: RequestCallOptions,
   ): Promise<SessionLedgerResponse>;
 
+  /**
+   * Exports a local session as an offline bundle to `input.outputDir`.
+   * Rejects destinations already containing `transcript.jsonl` or `attachments`
+   * with `StarClientError` (`category: "state_conflict"`,
+   * `code: "EXPORT_DESTINATION_EXISTS"`) without overwriting existing items.
+   */
   exportSession(
     input: ExportSessionInput,
     options?: RequestCallOptions,

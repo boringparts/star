@@ -894,8 +894,8 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           "Stream filtered JSONL transcripts and inline attachments to a portable offline directory.",
         helpSupplement: text.lines([
           "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each transcript entry's observedAt (inclusive closed range) rather than session createdAt or turn startedAt.",
-          "Stages transcript.jsonl and verified inline attachments before committing. On success, replaces transcript.jsonl and attachments/ under --out while keeping unrelated sibling files; rejects symlinks anywhere in --out or its ancestors, and leaves existing files untouched on failure or abort.",
-          "Matching zero records is valid and succeeds with exit 0 (recordsCount: 0, empty transcript.jsonl, clearing any prior exported attachments/). external_reference attachments stay reference-only in transcript.jsonl and are never fetched.",
+          "Stages transcript.jsonl and verified inline attachments before committing to a new directory or one without transcript.jsonl or attachments/. Refuses with EXPORT_DESTINATION_EXISTS (without overwriting) if transcript.jsonl or attachments already exists under --out (including empty items or symlinks); keeps unrelated sibling files intact, rejects symlinks in --out or its ancestors, and leaves existing files untouched on failure or abort.",
+          "Matching zero records into a non-conflicting directory is valid and succeeds with exit 0 (recordsCount: 0, empty transcript.jsonl). external_reference attachments stay reference-only in transcript.jsonl and are never fetched.",
           "--strict inspects only records actually exported from this Hub under active filters (and their associated turns, tool calls, and sessions) for gaps, truncation, interruption, or lost/unknown state; passing --strict (including 0 records) does not prove nodes have no local_only sessions, pending archive uploads not yet acknowledged by this Hub, or excluded entries.",
         ]),
         examples: [
@@ -921,7 +921,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             longOption: "--out",
             placeholder: "dir",
             description:
-              "Output directory; commit replaces transcript.jsonl and attachments/ while keeping unrelated sibling files (rejects symlinks).",
+              "Output directory where transcript.jsonl and attachments/ are written (refuses existing transcript.jsonl or attachments without overwriting; keeps unrelated sibling files; rejects symlinks).",
           },
           node: {
             kind: "valueOption",
