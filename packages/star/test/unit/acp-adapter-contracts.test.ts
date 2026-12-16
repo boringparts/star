@@ -1774,10 +1774,24 @@ void describe("acp-adapter contracts", () => {
       if (!wait.ok) return;
       assert.equal(wait.body.turns[0]?.status, "completed");
 
-      const tx = storage.getSessionTranscript(
-        inv.body.session.sessionId,
-        inv.body.turn.turnId,
-      );
+      const txRes = storage.listTranscriptPage({
+        scope: "turn",
+        sessionId: inv.body.session.sessionId,
+        turnId: inv.body.turn.turnId,
+      });
+      assert.equal(txRes.ok, true);
+      if (!txRes.ok) return;
+      const toolsRes = storage.listToolCallsPage({
+        scope: "turn",
+        sessionId: inv.body.session.sessionId,
+        turnId: inv.body.turn.turnId,
+      });
+      assert.equal(toolsRes.ok, true);
+      if (!toolsRes.ok) return;
+      const tx = {
+        items: txRes.page.items,
+        toolCalls: toolsRes.page.items,
+      };
 
       // 1. Placeholder `{}` then real `{ path: "sample.txt" }` -> tool_calls.input_entry_id points to `{ path: "sample.txt" }` and completeness is `complete`.
       const placeholderTc = tx.toolCalls.find(

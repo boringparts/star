@@ -385,6 +385,7 @@ void test(
   type InvokeResult,
   type ListModelsInput,
   type ListSessionsResponse,
+  type ListTranscriptInput,
   type MilestoneControlEvent,
   type MilestoneStreamFrame,
   type ModelsResponse,
@@ -398,10 +399,10 @@ void test(
   type SendTurnResult,
   type SessionLedgerResponse,
   type SessionStatusResponse,
-  type SessionTranscriptIndexResponse,
   type StarClient,
   type SubscribeMilestonesInput,
   type TranscriptEntryDetailResponse,
+  type TranscriptPageResponse,
   type TurnStatusResponse,
   type WaitForTurnsInput,
   type WaitResponse,
@@ -558,12 +559,16 @@ async function exerciseTypes(): Promise<void> {
     const retainedReason: WorktreeRetentionReason | undefined =
       receipt.worktreeRetainedReason;
     void retainedReason;
-    const tx: SessionTranscriptIndexResponse =
-      await client.getSessionTranscript({ sessionId: first.sessionId });
-    const txByAny: SessionTranscriptIndexResponse = await rootClient.getTranscript({
+    const txInput: ListTranscriptInput = {
+      sessionId: first.sessionId,
+      limit: 50,
+    };
+    const tx: TranscriptPageResponse = await client.listTranscript(txInput);
+    const txByAny: TranscriptPageResponse = await rootClient.listTranscript({
       id: first.sessionId,
+      limit: 50,
     });
-    void txByAny.toolCalls[0]?.childToolCallIds;
+    void txByAny.nextCursor;
     const firstEntry = tx.items[0];
     if (firstEntry !== undefined) {
       const detail: TranscriptEntryDetailResponse =
@@ -1119,7 +1124,7 @@ const closedTxCli = JSON.parse(
     encoding: "utf8",
   }),
 );
-const closedTxSdk = await sdk.getTranscript({ id: turnId });
+const closedTxSdk = await sdk.listTranscript({ id: turnId });
 assert.deepStrictEqual(closedTxCli.data, closedTxSdk);
 assert.equal(closedTxSdk.items.length > 0, true);
 

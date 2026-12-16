@@ -189,10 +189,13 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
         });
         assert.equal(emptyTxRes.status, 200);
         const emptyTx = await emptyTxRes.json();
-        assert.deepStrictEqual(emptyTx.items, []);
-        assert.deepStrictEqual(emptyTx.toolCalls, []);
-        assert.equal(emptyTx.uniqueBlobCount, 0);
-        assert.equal(emptyTx.totalBlobBytes, 0);
+        assert.deepStrictEqual(emptyTx, {
+          sessionId: sEmptyId,
+          items: [],
+        });
+        assert.equal("toolCalls" in emptyTx, false);
+        assert.equal("uniqueBlobCount" in emptyTx, false);
+        assert.equal("totalBlobBytes" in emptyTx, false);
 
         const emptyLedgerRes = await client.v1.sessions[
           ":sessionId"
@@ -265,7 +268,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
         });
         assert.equal(mismatchTurnTx.status, 409);
 
-        // Turn-filtered transcript includes only Turn 1 items, Turn 1 blob counts, and childToolCallIds.
+        // Turn-filtered transcript includes only Turn 1 items without bundled toolCalls/blob totals; tools endpoint returns Turn 1 toolCalls.
         const t1TxRes = await client.v1.sessions[":sessionId"].transcript.$get({
           param: { sessionId: s1Id },
           query: { turnId: t1Id },
@@ -278,31 +281,32 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
             readonly entryId: string;
             readonly turnId?: string;
             readonly kind: string;
+            readonly byteLength: number;
             readonly attachment?: {
               readonly attachmentId: string;
               readonly delivery: string;
             };
           }[];
-          readonly uniqueBlobCount: number;
-          readonly totalBlobBytes: number;
-          readonly toolCalls: readonly {
-            readonly toolCallId: string;
-            readonly turnId: string;
-            readonly parentToolCallId?: string;
-            readonly childToolCallIds?: readonly string[];
-          }[];
         };
+        assert.equal("toolCalls" in t1Tx, false);
+        assert.equal("turns" in t1Tx, false);
         assert.equal(t1Tx.turnId, t1Id);
         assert.ok(t1Tx.items.length > 0);
         assert.equal(
           t1Tx.items.every((item) => item.turnId === t1Id),
           true,
         );
+        const t1ToolsRes = await client.v1.turns[":turnId"].tools.$get({
+          param: { turnId: t1Id },
+          query: {},
+        });
+        assert.equal(t1ToolsRes.status, 200);
+        const t1Tools = await t1ToolsRes.json();
         assert.equal(
-          t1Tx.toolCalls.every((tc) => tc.turnId === t1Id),
+          t1Tools.items.every((tc) => tc.turnId === t1Id),
           true,
         );
-        const parentTc = t1Tx.toolCalls.find(
+        const parentTc = t1Tools.items.find(
           (tc) => tc.toolCallId === "tc_parent_1",
         );
         assert.deepStrictEqual(parentTc?.childToolCallIds, ["tc_child_1"]);
@@ -315,7 +319,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
         });
         assert.equal(fullTxRes.status, 200);
         const fullTx = await fullTxRes.json();
-        assert.ok(t1Tx.totalBlobBytes < fullTx.totalBlobBytes);
+        assert.ok(t1Tx.items.length < fullTx.items.length);
 
         // Milestone sequence must never resolve as an entryId.
         const seqOneRes = await client.v1["transcript-entries"][
@@ -480,8 +484,8 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
         process.env.STAR_MANAGED = "1";
 
         for (const call of [
-          () => sdkManagedLater.getSessionTranscript({ sessionId: "ses_1" }),
-          () => sdkManagedLater.getTranscript({ id: "trn_1" }),
+          () => sdkManagedLater.listTranscript({ sessionId: "ses_1" }),
+          () => sdkManagedLater.listTranscript({ id: "trn_1" }),
           () => sdkManagedLater.getTranscriptEntry({ entryId: "ent_1" }),
           () =>
             sdkManagedLater.getAttachment({
@@ -522,8 +526,8 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
       });
       for (const badId of [".", ".."]) {
         for (const call of [
-          () => sdkNoDaemon.getSessionTranscript({ sessionId: badId }),
-          () => sdkNoDaemon.getTranscript({ id: badId }),
+          () => sdkNoDaemon.listTranscript({ sessionId: badId }),
+          () => sdkNoDaemon.listTranscript({ id: badId }),
           () => sdkNoDaemon.getTranscriptEntry({ entryId: badId }),
           () => sdkNoDaemon.getAttachment({ attachmentId: badId }),
           () => sdkNoDaemon.getSessionLedger({ sessionId: badId }),
@@ -787,7 +791,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
 
       attMode = "bad_json_tx";
       await assert.rejects(
-        () => mockSdk.getSessionTranscript({ sessionId: "ses_mock" }),
+        () => mockSdk.listTranscript({ sessionId: "ses_mock" }),
         (err: unknown) =>
           isStarClientError(err) && err.category === "invalid_response",
       );
@@ -1548,7 +1552,7 @@ process.stdin.resume();
         assert.equal(emptyTxCli.exitCode, 0, emptyTxCli.stderr);
         assert.deepStrictEqual(
           JSON.parse(emptyTxCli.stdout).data,
-          await sdk.getSessionTranscript({ sessionId: emptySid }),
+          await sdk.listTranscript({ sessionId: emptySid }),
         );
         const emptyTxText = await runSourceCliCommand({
           args: ["transcript", emptySid, "--output", "text"],
@@ -1622,7 +1626,7 @@ process.stdin.resume();
           const fullTxData = JSON.parse(fullTxCli.stdout).data;
           assert.deepStrictEqual(
             fullTxData,
-            await sdk.getTranscript({ id: acpSid }),
+            await sdk.listTranscript({ id: acpSid }),
           );
           assert.equal(fullTxCli.stdout.includes("ZZZZZZZZZZ"), false);
 
@@ -1653,17 +1657,13 @@ process.stdin.resume();
                 readonly externalUri?: string;
               };
             }[];
-            readonly toolCalls: readonly {
-              readonly toolCallId: string;
-              readonly turnId: string;
-              readonly parentToolCallId?: string;
-              readonly childToolCallIds: readonly string[];
-            }[];
           };
+          assert.equal("toolCalls" in t1Data, false);
+          assert.equal("turns" in t1Data, false);
           assert.deepStrictEqual(t1Data, JSON.parse(t1ByFlag.stdout).data);
           assert.deepStrictEqual(
             t1Data,
-            await sdk.getSessionTranscript({
+            await sdk.listTranscript({
               sessionId: acpSid,
               turnId: acpT1,
             }),
@@ -1673,18 +1673,19 @@ process.stdin.resume();
             t1Data.items.every((i) => i.turnId === acpT1),
             true,
           );
+          const t1Tools = await sdk.listToolCalls({ turnId: acpT1 });
           assert.equal(
-            t1Data.toolCalls.every((tc) => tc.turnId === acpT1),
+            t1Tools.items.every((tc) => tc.turnId === acpT1),
             true,
           );
           assert.equal(
-            t1Data.toolCalls.some((tc) => tc.toolCallId === "tc_acp_p2"),
+            t1Tools.items.some((tc) => tc.toolCallId === "tc_acp_p2"),
             false,
           );
-          const parentTc = t1Data.toolCalls.find(
+          const parentTc = t1Tools.items.find(
             (tc) => tc.toolCallId === "tc_acp_p1",
           );
-          const childTc = t1Data.toolCalls.find(
+          const childTc = t1Tools.items.find(
             (tc) => tc.toolCallId === "tc_acp_c1",
           );
           assert.deepStrictEqual(parentTc?.childToolCallIds, ["tc_acp_c1"]);
@@ -2073,7 +2074,7 @@ process.stdin.resume();
         // Wait briefly until interrupted delta entries are persisted before interrupting.
         const waitDeadline = Date.now() + 5000;
         while (Date.now() < waitDeadline) {
-          const t2Tx = await sdk.getSessionTranscript({
+          const t2Tx = await sdk.listTranscript({
             sessionId: codexSid,
             turnId: codexT2,
           });
@@ -2096,7 +2097,7 @@ process.stdin.resume();
         });
         assert.equal(waitRes.exitCode, 0, waitRes.stderr);
 
-        const codexTx = await sdk.getSessionTranscript({ sessionId: codexSid });
+        const codexTx = await sdk.listTranscript({ sessionId: codexSid });
         const summaryIdx = codexTx.items.find(
           (i) => i.kind === "thought_summary",
         );
@@ -2186,7 +2187,7 @@ process.stdin.resume();
         });
         assert.equal(killCodex.exitCode, 0, killCodex.stderr);
 
-        const abortedTx = await sdk.getSessionTranscript({
+        const abortedTx = await sdk.listTranscript({
           sessionId: codexSid,
         });
         assert.ok(abortedTx.items.length >= 4);

@@ -1759,7 +1759,7 @@ rl.on("line", (line) => {
             continuedA.turn.observedTarget?.nativeSessionId,
             recoverableTurn1.turn.observedTarget?.nativeSessionId,
           );
-          const transcriptA = await sdk.getSessionTranscript({
+          const transcriptA = await sdk.listTranscript({
             sessionId: sessionAId,
           });
           const assistantItemsA = transcriptA.items.filter(

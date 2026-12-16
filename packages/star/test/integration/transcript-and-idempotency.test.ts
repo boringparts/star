@@ -239,13 +239,19 @@ void describe("Transcript completeness, folding, and invoke requestId idempotenc
         assert.equal(ledger.items.length, 1);
         assert.equal(ledger.items[0]?.harnessVersion, "2.1.0");
 
-        // Verify parent-child toolCalls.
-        const childTool = tx.toolCalls.find(
+        // Verify parent-child toolCalls via paginated tools endpoint.
+        const toolsAllRes = await client.v1.sessions[":sessionId"].tools.$get({
+          param: { sessionId: completed.data.sessionId },
+          query: {},
+        });
+        assert.equal(toolsAllRes.status, 200);
+        const toolsAll = await toolsAllRes.json();
+        const childTool = toolsAll.items.find(
           (tc) => tc.toolCallId === "tc_child",
         );
         assert.equal(childTool?.parentToolCallId, "tc_parent");
         assert.equal(childTool?.completeness, "truncated_by_harness");
-        const parentTool = tx.toolCalls.find(
+        const parentTool = toolsAll.items.find(
           (tc) => tc.toolCallId === "tc_parent",
         );
         assert.equal(parentTool?.completeness, "empty");
@@ -263,7 +269,7 @@ void describe("Transcript completeness, folding, and invoke requestId idempotenc
             expectedOutput: { fileBody: "# test repo\n" },
           },
         ]) {
-          const tc = tx.toolCalls.find(
+          const tc = toolsAll.items.find(
             (item) => item.toolCallId === expectedTool.toolCallId,
           );
           assert.ok(tc !== undefined, `Missing ${expectedTool.toolCallId}`);
@@ -574,7 +580,14 @@ rl.on("line", (line) => {
         const eqEntries = tx.items.filter((i) => i.nativeItemId === "eq-item");
         assert.equal(eqEntries.length, 1);
         assert.equal(eqEntries[0]?.role, "final");
-        assert.equal(tx.uniqueBlobCount, 9);
+        assert.equal(
+          new Set(
+            tx.items
+              .map((i) => i.contentBlobHash)
+              .filter((h) => h !== undefined),
+          ).size,
+          9,
+        );
 
         // Interleaved delta-only entries remain in observed sequence order.
         const interleaveEntries = tx.items.filter(
@@ -598,7 +611,13 @@ rl.on("line", (line) => {
         );
 
         // Two identical tool calls keep separate records while sharing content blob hash.
-        const dupToolCalls = tx.toolCalls.filter(
+        const toolsRes = await client.v1.sessions[":sessionId"].tools.$get({
+          param: { sessionId: foldSid },
+          query: {},
+        });
+        assert.equal(toolsRes.status, 200);
+        const toolsPage = await toolsRes.json();
+        const dupToolCalls = toolsPage.items.filter(
           (tc) => tc.toolCallId === "dup_1" || tc.toolCallId === "dup_2",
         );
         assert.equal(dupToolCalls.length, 2);

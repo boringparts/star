@@ -15,6 +15,7 @@ import type {
   HubNodesResponse,
   HubSessionDetailResponse,
   HubSessionsResponse,
+  TranscriptPageResponse,
   TranscriptRecord,
 } from "@star/protocol";
 
@@ -261,6 +262,11 @@ const journey: CliJourney = {
           STAR_HUB_READ_TOKEN: state.hubA.ingestToken,
         },
       },
+      {
+        name: "14: transcript page on demand without bundled session arrays",
+        args: ["transcript", "ses_alpha_multi", "--limit", "2"],
+        env: envHubA,
+      },
     ];
   },
 
@@ -379,6 +385,19 @@ const journey: CliJourney = {
       ingestToken: state.hubA.ingestToken,
       readToken: state.hubA.readToken,
     });
+
+    // 14: transcript page returns native cursor page without bundled detail arrays.
+    assert.equal(results[14]?.exitCode, 0);
+    const transcriptPage = parseEnvelopeData<TranscriptPageResponse>(
+      results[14]?.stdout ?? "",
+    );
+    assert.equal(transcriptPage.sessionId, "ses_alpha_multi");
+    assert.equal(transcriptPage.items.length, 2);
+    assert.equal(typeof transcriptPage.nextCursor, "string");
+    assert.equal(Object.hasOwn(transcriptPage, "turns"), false);
+    assert.equal(Object.hasOwn(transcriptPage, "toolCalls"), false);
+    assert.equal(Object.hasOwn(transcriptPage, "milestones"), false);
+    assert.equal(Object.hasOwn(transcriptPage, "usageLedger"), false);
 
     // STOP BOTH HUBS completely before moving and verifying exported directories offline!
     await state.hubA.stop();

@@ -12,10 +12,10 @@ import {
   type SessionArchiveSyncStatus,
   type SessionLedgerResponse,
   type SessionStatusResponse,
-  type SessionTranscriptResponse,
   type ToolCallDetailResponse,
   type ToolsPageResponse,
   type TranscriptAttachmentRef,
+  type TranscriptPageResponse,
   type TranscriptRecord,
   type Turn,
   type TurnStatusResponse,
@@ -1487,7 +1487,7 @@ export async function executeToolCommand(
 }
 
 export type TranscriptCommandResult =
-  | { readonly kind: "ok"; readonly data: SessionTranscriptResponse }
+  | { readonly kind: "ok"; readonly data: TranscriptPageResponse }
   | {
       readonly kind: "not_found";
       readonly code: string;
@@ -1509,14 +1509,22 @@ export type TranscriptCommandResult =
 
 export async function executeTranscriptCommand(
   deps: StarCliDependencies,
-  input: { readonly id: string; readonly turn?: string | undefined },
+  input: {
+    readonly id: string;
+    readonly turn?: string | undefined;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
+  },
 ): Promise<TranscriptCommandResult> {
   try {
     const client = createStarClient({ cwd: deps.cwd, env: deps.env });
-    const data = await client.getTranscript(
+    const limit = input.limit !== undefined ? Number(input.limit) : undefined;
+    const data = await client.listTranscript(
       {
         id: input.id,
         ...(input.turn !== undefined ? { turnId: input.turn } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     );

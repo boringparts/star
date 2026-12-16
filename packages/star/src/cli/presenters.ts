@@ -7,12 +7,12 @@ import {
   type QuotaSnapshot,
   type QuotaWindow,
   type SessionLedgerResponse,
-  type SessionTranscriptResponse,
   type ToolCallDetailResponse,
   type ToolCallSection,
   type ToolsPageResponse,
   type TranscriptAttachmentRef,
   type TranscriptEntryIndex,
+  type TranscriptPageResponse,
   type TranscriptRecord,
   type TranscriptToolCall,
   type UsageLedgerEntry,
@@ -205,52 +205,53 @@ export function presentLocalToolDetailText(payload: ToolCallDetailResponse) {
   return text.lines(lines);
 }
 
-export function presentLocalTranscriptText(payload: SessionTranscriptResponse) {
+export function presentLocalTranscriptText(payload: TranscriptPageResponse) {
   const turnLabel =
     payload.turnId !== undefined ? ` turn=${payload.turnId}` : "";
   const lines: [string, ...string[]] = [
-    `Transcript: session=${payload.sessionId}${turnLabel} entries=${String(payload.items.length)} toolCalls=${String(payload.toolCalls.length)} uniqueBlobs=${String(payload.uniqueBlobCount)} totalBlobBytes=${String(payload.totalBlobBytes)}`,
+    `Transcript: session=${payload.sessionId}${turnLabel} count=${String(payload.items.length)}`,
   ];
-
-  for (const tc of payload.toolCalls) {
-    lines.push(formatToolCallLine(tc));
-  }
 
   if (payload.items.length === 0) {
     lines.push("  (no transcript entries recorded yet)");
-    return text.lines(lines);
+  } else {
+    for (const entry of payload.items) {
+      const kindLabel = classifyThoughtPresentation(
+        entry,
+        entry.byteLength > 0,
+      );
+      const omitted =
+        entry.omittedBytes !== undefined
+          ? ` omittedBytes=${String(entry.omittedBytes)}`
+          : "";
+      const tool =
+        entry.toolCallId !== undefined
+          ? ` toolCall=${entry.toolCallId} parentToolCall=${entry.parentToolCallId ?? "root"}`
+          : "";
+      const nativeInfo =
+        entry.nativeType !== undefined
+          ? ` nativeType=${toSingleSafeLine(entry.nativeType, "-")}`
+          : "";
+      const attInfo =
+        entry.attachment !== undefined
+          ? ` attachment=${entry.attachment.attachmentId}(${entry.attachment.delivery}${entry.attachment.externalUri !== undefined ? ` uri=${toSingleSafeLine(entry.attachment.externalUri, "-")}` : ""})`
+          : "";
+      const summaryInfo =
+        entry.summary !== undefined
+          ? ` summary=${toSingleSafeLine(entry.summary, "-")}`
+          : "";
+      const replacesInfo =
+        entry.replacesEquivalentEntryIds !== undefined &&
+        entry.replacesEquivalentEntryIds.length > 0
+          ? ` replaces=${entry.replacesEquivalentEntryIds.join(",")}`
+          : "";
+      lines.push(
+        `  [#${String(entry.sequence)}] ${entry.entryId} turn=${entry.turnId ?? "-"} source=${entry.source} harness=${entry.harness ?? "-"}(${entry.harnessVersion ?? "-"}) kind=${kindLabel} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${nativeInfo}${tool}${attInfo}${replacesInfo}${summaryInfo}`,
+      );
+    }
   }
-
-  for (const entry of payload.items) {
-    const kindLabel = classifyThoughtPresentation(entry, entry.byteLength > 0);
-    const omitted =
-      entry.omittedBytes !== undefined
-        ? ` omittedBytes=${String(entry.omittedBytes)}`
-        : "";
-    const tool =
-      entry.toolCallId !== undefined
-        ? ` toolCall=${entry.toolCallId} parentToolCall=${entry.parentToolCallId ?? "root"}`
-        : "";
-    const nativeInfo =
-      entry.nativeType !== undefined
-        ? ` nativeType=${toSingleSafeLine(entry.nativeType, "-")}`
-        : "";
-    const attInfo =
-      entry.attachment !== undefined
-        ? ` attachment=${entry.attachment.attachmentId}(${entry.attachment.delivery}${entry.attachment.externalUri !== undefined ? ` uri=${toSingleSafeLine(entry.attachment.externalUri, "-")}` : ""})`
-        : "";
-    const summaryInfo =
-      entry.summary !== undefined
-        ? ` summary=${toSingleSafeLine(entry.summary, "-")}`
-        : "";
-    const replacesInfo =
-      entry.replacesEquivalentEntryIds !== undefined &&
-      entry.replacesEquivalentEntryIds.length > 0
-        ? ` replaces=${entry.replacesEquivalentEntryIds.join(",")}`
-        : "";
-    lines.push(
-      `  [#${String(entry.sequence)}] ${entry.entryId} turn=${entry.turnId ?? "-"} source=${entry.source} harness=${entry.harness ?? "-"}(${entry.harnessVersion ?? "-"}) kind=${kindLabel} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${nativeInfo}${tool}${attInfo}${replacesInfo}${summaryInfo}`,
-    );
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
 }

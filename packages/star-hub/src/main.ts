@@ -28,6 +28,7 @@ import {
   executeSessionsCommand,
   executeToolCommand,
   executeToolsCommand,
+  executeTranscriptCommand,
   executeTurnCommand,
   type HubQueryResult,
 } from "./cli/handlers.ts";
@@ -43,6 +44,7 @@ import {
   presentSessionsText,
   presentToolDetailText,
   presentToolsText,
+  presentTranscriptText,
   presentTurnDetailText,
 } from "./cli/presenters.ts";
 import {
@@ -70,6 +72,8 @@ import {
   toolOutputSchema,
   toolsInputSchema,
   toolsOutputSchema,
+  transcriptInputSchema,
+  transcriptOutputSchema,
   turnDetailInputSchema,
   turnDetailOutputSchema,
 } from "./cli/schemas.ts";
@@ -891,6 +895,97 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                 failures: {
                   notFound: formatFailureLine,
                   conflict: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("transcript")({
+        kind: "command",
+        parent: "starHub",
+        name: "transcript",
+        description:
+          "List archived transcript index entries for a session or turn with opaque cursor pagination.",
+        helpSupplement: text.lines([
+          "Lists archived transcript entry summaries scoped to a session ID or turn ID in original sequence ascending order (server default limit=50, max 1000) without bundling turns, toolCalls, milestones, or usageLedger arrays.",
+          "Preserves all stored delta/final fragments, replacesEquivalentEntryIds, toolCallId/parentToolCallId links, attachment locators, and gaps; inspect full records with `star-hub entry <entryId>`, attachments with `star-hub attachment <attachmentId> --out <file>`, or tool calls with `star-hub tool <id> <toolCallId>`.",
+          "Exits 1 (notFound / NOT_FOUND) if the target session or turn is absent on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous transcript call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of transcript entries per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: transcriptInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                transcript: {
+                  description:
+                    "Paginated archived transcript index entries in sequence ascending order",
+                  exitCode: 0,
+                  schema: transcriptOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTranscriptCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.transcript(res.data)
+                : mapHubFailure(res, outcome, input.id);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { transcript: presentTranscriptText },
+                failures: {
+                  notFound: formatFailureLine,
                   requestFailed: formatFailureLine,
                 },
               }),

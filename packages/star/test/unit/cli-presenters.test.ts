@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { TranscriptRecord } from "@star/protocol";
+import type { TranscriptPageResponse, TranscriptRecord } from "@star/protocol";
 
 import {
   presentLocalEntryText,
   presentLocalExportText,
+  presentLocalTranscriptText,
 } from "../../src/cli/presenters.ts";
 
 function renderEntry(record: TranscriptRecord): string {
@@ -136,5 +137,64 @@ void describe("CLI local transcript presenters", () => {
       output.includes("downloaded=1 externalReferences=1 totalBytes=42"),
     );
     assert.ok(output.includes("attachments/att_1-deadbeef-note.txt"));
+  });
+
+  void it("renders paginated transcript index with locator fields and NextCursor without bundled arrays", () => {
+    const base = {
+      sessionId: "ses_1",
+      turnId: "trn_1",
+      observedAt: "2026-12-16T00:00:00.000Z",
+      source: "harness" as const,
+      harness: "codex" as const,
+      harnessVersion: "0.177.0",
+    };
+    const page: TranscriptPageResponse = {
+      sessionId: "ses_1",
+      turnId: "trn_1",
+      items: [
+        {
+          ...base,
+          entryId: "ent_1",
+          sequence: 1,
+          kind: "assistant_message",
+          role: "delta",
+          byteLength: 5,
+          completeness: "unknown",
+        },
+        {
+          ...base,
+          entryId: "ent_2",
+          sequence: 2,
+          kind: "assistant_message",
+          role: "final",
+          replacesEquivalentEntryIds: ["ent_1"],
+          byteLength: 5,
+          completeness: "complete",
+          toolCallId: "tc_1",
+          attachment: {
+            attachmentId: "att_1",
+            delivery: "inline_bytes",
+          },
+          summary: "Final with locator metadata",
+        },
+      ],
+      nextCursor: "cur_next_page",
+    };
+    const textOut = presentLocalTranscriptText(page).lines.join("\n");
+    assert.ok(textOut.includes("[#1] ent_1"));
+    assert.ok(textOut.includes("[#2] ent_2"));
+    assert.ok(textOut.includes("turn=trn_1"));
+    assert.ok(textOut.includes("replaces=ent_1"));
+    assert.ok(textOut.includes("toolCall=tc_1"));
+    assert.ok(textOut.includes("attachment=att_1(inline_bytes)"));
+    assert.ok(textOut.includes("summary=Final with locator metadata"));
+    assert.ok(textOut.includes("NextCursor: cur_next_page"));
+
+    const emptyOut = presentLocalTranscriptText({
+      sessionId: "ses_empty",
+      items: [],
+    }).lines.join("\n");
+    assert.ok(emptyOut.includes("no transcript entries"));
+    assert.equal(emptyOut.includes("NextCursor:"), false);
   });
 });

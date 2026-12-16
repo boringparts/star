@@ -30,9 +30,9 @@ import {
   sessionLedgerResponseSchema,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
-  sessionTranscriptResponseSchema,
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
+  transcriptPageResponseSchema,
   transcriptRecordSchema,
   turnStatusResponseSchema,
   urlSafeIdSchema,
@@ -100,11 +100,9 @@ import type {
   GetQuotaInput,
   GetSessionLedgerInput,
   GetSessionStatusInput,
-  GetSessionTranscriptInput,
   GetStatusInput,
   GetToolCallInput,
   GetTranscriptEntryInput,
-  GetTranscriptInput,
   GetTurnStatusInput,
   HubOutboxSyncStatus,
   InterruptInput,
@@ -119,6 +117,7 @@ import type {
   ListSessionsInput,
   ListSessionsResponse,
   ListToolCallsInput,
+  ListTranscriptInput,
   MilestoneStreamFrame,
   NodeSetupInput,
   NodeSetupResult,
@@ -129,7 +128,6 @@ import type {
   SendTurnResult,
   SessionLedgerResponse,
   SessionStatusResponse,
-  SessionTranscriptIndexResponse,
   StarClient,
   StarClientOptions,
   StatusResult,
@@ -137,6 +135,7 @@ import type {
   ToolCallDetailResponse,
   ToolsPageResponse,
   TranscriptEntryDetailResponse,
+  TranscriptPageResponse,
   Turn,
   TurnStatusResponse,
   WaitForTurnsInput,
@@ -940,6 +939,113 @@ function parseMilestoneSseFrame(
   };
 }
 
+function validatePaginationOptions(input: {
+  readonly limit?: number | undefined;
+  readonly cursor?: string | undefined;
+}) {
+  if (
+    input.limit !== undefined &&
+    (!Number.isSafeInteger(input.limit) ||
+      input.limit < 1 ||
+      input.limit > MAX_PAGE_LIMIT)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
+      retryable: false,
+    });
+  }
+  if (
+    input.cursor !== undefined &&
+    (typeof input.cursor !== "string" || input.cursor.length === 0)
+  ) {
+    throw new StarClientError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Option 'cursor' must be a non-empty string.",
+      retryable: false,
+    });
+  }
+  return {
+    ...(input.limit !== undefined ? { limit: String(input.limit) } : {}),
+    ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+  };
+}
+
+async function resolveScopedByIdWithPrefixHint<T>(
+  targetId: string,
+  fetchBySession: (sessionId: string) => Promise<T>,
+  fetchByTurn: (turnId: string) => Promise<T>,
+): Promise<T> {
+  validateUrlSafeIdentifier(targetId, "Target ID");
+  if (targetId.startsWith("trn_")) {
+    try {
+      return await fetchByTurn(targetId);
+    } catch (error) {
+      if (
+        !isStarClientError(error) ||
+        error.category !== "not_found" ||
+        error.code !== "TURN_NOT_FOUND"
+      ) {
+        throw error;
+      }
+    }
+    try {
+      return await fetchBySession(targetId);
+    } catch (error) {
+      if (
+        isStarClientError(error) &&
+        error.category === "not_found" &&
+        error.code === "SESSION_NOT_FOUND"
+      ) {
+        throw new StarClientError({
+          category: "not_found",
+          code: "TURN_NOT_FOUND",
+          status: 404,
+          message: `Turn '${targetId}' not found.`,
+          retryable: false,
+        });
+      }
+      throw error;
+    }
+  }
+
+  try {
+    return await fetchBySession(targetId);
+  } catch (error) {
+    if (
+      !isStarClientError(error) ||
+      error.category !== "not_found" ||
+      error.code !== "SESSION_NOT_FOUND"
+    ) {
+      throw error;
+    }
+  }
+  try {
+    return await fetchByTurn(targetId);
+  } catch (error) {
+    if (
+      isStarClientError(error) &&
+      error.category === "not_found" &&
+      error.code === "TURN_NOT_FOUND"
+    ) {
+      throw new StarClientError({
+        category: "not_found",
+        code: targetId.startsWith("ses_")
+          ? "SESSION_NOT_FOUND"
+          : "TARGET_NOT_FOUND",
+        status: 404,
+        message: targetId.startsWith("ses_")
+          ? `Session '${targetId}' not found.`
+          : `No session or turn found for '${targetId}'.`,
+        retryable: false,
+      });
+    }
+    throw error;
+  }
+}
+
 /**
  * Creates a typed client bound to the local `star` node daemon via IPC.
  *
@@ -1245,32 +1351,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
             : undefined,
         ),
       interruptResponseSchema,
-    );
-  };
-  const getSessionTranscript = async (
-    input: GetSessionTranscriptInput,
-    callOptions?: RequestCallOptions,
-  ): Promise<SessionTranscriptIndexResponse> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
-    assertNotAborted(callOptions?.signal);
-    validateUrlSafeIdentifier(input.sessionId, "Session ID");
-    if (input.turnId !== undefined) {
-      validateUrlSafeIdentifier(input.turnId, "Turn ID");
-    }
-
-    return await withRpcTransport(
-      callOptions?.signal,
-      (daemon) =>
-        daemon.v1.sessions[":sessionId"].transcript.$get(
-          {
-            param: { sessionId: input.sessionId },
-            query: input.turnId !== undefined ? { turnId: input.turnId } : {},
-          },
-          callOptions?.signal !== undefined
-            ? { init: { signal: callOptions.signal } }
-            : undefined,
-        ),
-      sessionTranscriptResponseSchema,
     );
   };
 
@@ -2706,35 +2786,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           retryable: false,
         });
       }
-      if (
-        input.limit !== undefined &&
-        (!Number.isSafeInteger(input.limit) ||
-          input.limit < 1 ||
-          input.limit > MAX_PAGE_LIMIT)
-      ) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "INVALID_ARGUMENT",
-          message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
-          retryable: false,
-        });
-      }
-      if (
-        input.cursor !== undefined &&
-        (typeof input.cursor !== "string" || input.cursor.length === 0)
-      ) {
-        throw new StarClientError({
-          category: "invalid_argument",
-          code: "INVALID_ARGUMENT",
-          message: "Option 'cursor' must be a non-empty string.",
-          retryable: false,
-        });
-      }
-
-      const query = {
-        ...(input.limit !== undefined ? { limit: String(input.limit) } : {}),
-        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-      };
+      const query = validatePaginationOptions(input);
       const reqOptions =
         callOptions?.signal !== undefined
           ? { init: { signal: callOptions.signal } }
@@ -2770,73 +2822,11 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         return await fetchByTurn(input.turnId);
       }
 
-      const targetId = input.id!;
-      validateUrlSafeIdentifier(targetId, "Target ID");
-      if (targetId.startsWith("trn_")) {
-        try {
-          return await fetchByTurn(targetId);
-        } catch (error) {
-          if (
-            !isStarClientError(error) ||
-            error.category !== "not_found" ||
-            error.code !== "TURN_NOT_FOUND"
-          ) {
-            throw error;
-          }
-        }
-        try {
-          return await fetchBySession(targetId);
-        } catch (error) {
-          if (
-            isStarClientError(error) &&
-            error.category === "not_found" &&
-            error.code === "SESSION_NOT_FOUND"
-          ) {
-            throw new StarClientError({
-              category: "not_found",
-              code: "TURN_NOT_FOUND",
-              status: 404,
-              message: `Turn '${targetId}' not found.`,
-              retryable: false,
-            });
-          }
-          throw error;
-        }
-      }
-
-      try {
-        return await fetchBySession(targetId);
-      } catch (error) {
-        if (
-          !isStarClientError(error) ||
-          error.category !== "not_found" ||
-          error.code !== "SESSION_NOT_FOUND"
-        ) {
-          throw error;
-        }
-      }
-      try {
-        return await fetchByTurn(targetId);
-      } catch (error) {
-        if (
-          isStarClientError(error) &&
-          error.category === "not_found" &&
-          error.code === "TURN_NOT_FOUND"
-        ) {
-          throw new StarClientError({
-            category: "not_found",
-            code: targetId.startsWith("ses_")
-              ? "SESSION_NOT_FOUND"
-              : "TARGET_NOT_FOUND",
-            status: 404,
-            message: targetId.startsWith("ses_")
-              ? `Session '${targetId}' not found.`
-              : `No session or turn found for '${targetId}'.`,
-            retryable: false,
-          });
-        }
-        throw error;
-      }
+      return await resolveScopedByIdWithPrefixHint(
+        input.id!,
+        fetchBySession,
+        fetchByTurn,
+      );
     },
 
     async getToolCall(
@@ -2984,87 +2974,162 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       }
     },
 
-    getSessionTranscript,
-
-    async getTranscript(
-      input: GetTranscriptInput,
+    async listTranscript(
+      input: ListTranscriptInput,
       callOptions?: RequestCallOptions,
-    ): Promise<SessionTranscriptIndexResponse> {
+    ): Promise<TranscriptPageResponse> {
       assertNotManagedCaller(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
-      validateUrlSafeIdentifier(input.id, "Target ID");
-      if (input.turnId !== undefined) {
-        validateUrlSafeIdentifier(input.turnId, "Turn ID");
+
+      if (input.id !== undefined && input.sessionId !== undefined) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "CONFLICTING_OPTIONS",
+          message: "Cannot combine 'id' and 'sessionId'.",
+          retryable: false,
+        });
+      }
+      if (
+        input.id === undefined &&
+        input.sessionId === undefined &&
+        input.turnId === undefined
+      ) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "INVALID_ARGUMENT",
+          message: "Specify 'id', 'sessionId', or 'turnId'.",
+          retryable: false,
+        });
       }
 
-      if (input.id.startsWith("trn_")) {
-        if (input.turnId !== undefined && input.turnId !== input.id) {
+      const paginationQuery = validatePaginationOptions(input);
+      const reqOptions =
+        callOptions?.signal !== undefined
+          ? { init: { signal: callOptions.signal } }
+          : undefined;
+
+      const fetchBySession = (sessionId: string, turnId?: string) =>
+        withRpcTransport(
+          callOptions?.signal,
+          (daemon) =>
+            daemon.v1.sessions[":sessionId"].transcript.$get(
+              {
+                param: { sessionId },
+                query: {
+                  ...paginationQuery,
+                  ...(turnId !== undefined ? { turnId } : {}),
+                },
+              },
+              reqOptions,
+            ),
+          transcriptPageResponseSchema,
+        );
+      const fetchByTurn = (turnId: string) =>
+        withRpcTransport(
+          callOptions?.signal,
+          (daemon) =>
+            daemon.v1.turns[":turnId"].transcript.$get(
+              { param: { turnId }, query: paginationQuery },
+              reqOptions,
+            ),
+          transcriptPageResponseSchema,
+        );
+
+      if (input.sessionId !== undefined) {
+        validateUrlSafeIdentifier(input.sessionId, "Session ID");
+        if (input.turnId !== undefined) {
+          validateUrlSafeIdentifier(input.turnId, "Turn ID");
+        }
+        return await fetchBySession(input.sessionId, input.turnId);
+      }
+
+      if (input.id === undefined) {
+        validateUrlSafeIdentifier(input.turnId!, "Turn ID");
+        return await fetchByTurn(input.turnId!);
+      }
+
+      const targetId = input.id;
+      validateUrlSafeIdentifier(targetId, "Target ID");
+      if (input.turnId === undefined) {
+        return await resolveScopedByIdWithPrefixHint(
+          targetId,
+          (sid) => fetchBySession(sid),
+          fetchByTurn,
+        );
+      }
+
+      validateUrlSafeIdentifier(input.turnId, "Turn ID");
+      if (targetId.startsWith("trn_")) {
+        if (input.turnId !== targetId) {
           throw new StarClientError({
             category: "invalid_argument",
             code: "TARGET_MISMATCH",
-            message: `Positional turn '${input.id}' does not match turn '${input.turnId}'.`,
+            message: `Positional turn '${targetId}' does not match turn '${input.turnId}'.`,
             retryable: false,
           });
         }
-        const turnStatus = await getTurnStatus(
-          { turnId: input.id },
-          callOptions,
-        );
-        return await getSessionTranscript(
-          {
-            sessionId: turnStatus.session.sessionId,
-            turnId: input.id,
-          },
-          callOptions,
-        );
+        try {
+          return await fetchByTurn(targetId);
+        } catch (error) {
+          if (
+            !isStarClientError(error) ||
+            error.category !== "not_found" ||
+            error.code !== "TURN_NOT_FOUND"
+          ) {
+            throw error;
+          }
+        }
+        try {
+          return await fetchBySession(targetId, input.turnId);
+        } catch (error) {
+          if (
+            isStarClientError(error) &&
+            error.category === "not_found" &&
+            error.code === "SESSION_NOT_FOUND"
+          ) {
+            throw new StarClientError({
+              category: "not_found",
+              code: "TURN_NOT_FOUND",
+              status: 404,
+              message: `Turn '${targetId}' not found.`,
+              retryable: false,
+            });
+          }
+          throw error;
+        }
       }
 
       try {
-        return await getSessionTranscript(
-          {
-            sessionId: input.id,
-            ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
-          },
-          callOptions,
-        );
+        return await fetchBySession(targetId, input.turnId);
       } catch (error) {
         if (
           !isStarClientError(error) ||
           error.category !== "not_found" ||
           error.code !== "SESSION_NOT_FOUND" ||
-          input.id.startsWith("ses_")
+          targetId.startsWith("ses_")
         ) {
           throw error;
         }
       }
 
       try {
-        const turnStatus = await getTurnStatus(
-          { turnId: input.id },
-          callOptions,
-        );
-        if (input.turnId !== undefined && input.turnId !== input.id) {
-          throw new StarClientError({
-            category: "invalid_argument",
-            code: "TARGET_MISMATCH",
-            message: `Positional turn '${input.id}' does not match turn '${input.turnId}'.`,
-            retryable: false,
-          });
+        if (input.turnId === targetId) {
+          return await fetchByTurn(targetId);
         }
-        return await getSessionTranscript(
-          {
-            sessionId: turnStatus.session.sessionId,
-            turnId: input.id,
-          },
-          callOptions,
-        );
+        await getTurnStatus({ turnId: targetId }, callOptions);
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "TARGET_MISMATCH",
+          message: `Positional turn '${targetId}' does not match turn '${input.turnId}'.`,
+          retryable: false,
+        });
       } catch (error) {
         if (isStarClientError(error) && error.category === "not_found") {
           throw new StarClientError({
             category: "not_found",
             code: "TARGET_NOT_FOUND",
             status: 404,
-            message: `No session or turn found for '${input.id}'.`,
+            message: `No session or turn found for '${targetId}'.`,
             retryable: false,
           });
         }

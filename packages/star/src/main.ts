@@ -3045,13 +3045,27 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "transcript",
         description:
-          "Inspect the ordered local transcript index and tool call links for a session or turn.",
+          "List the ordered local transcript index for a session or turn with opaque cursor pagination.",
         helpSupplement: text.lines([
-          "Local transcript scope:",
-          "  Returns ordered local transcript entry summaries, tool-call links, and any detected gaps recorded on this node for a session or turn (combine a session ID with `--turn` to filter to one turn).",
-          "  Follow up with `star entry <entryId>` for full entry content and payloads, or `star attachment <attachmentId> --out <file>` to extract locally retained inline attachments.",
+          "Local transcript index:",
+          "  Pages stored transcript entry summaries in original sequence ascending order (default limit=50, max 1000) without bundling full entry bodies, tool call payloads, turns, milestones, or usage ledger records.",
+          "  Combine a session ID with `--turn <turnId>` to verify turn ownership and scope to that turn; follow up with `star entry <entryId>`, `star attachment <attachmentId> --out <file>`, or `star tool <id> <toolCallId>`.",
           "  Connects to or auto-starts the local node daemon on demand and does not download remote Hub history.",
         ]),
+        examples: [
+          {
+            input: {
+              id: "ses_example",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_example",
+            },
+            outputMode: "text",
+          },
+        ],
         fields: {
           id: {
             kind: "positional",
@@ -3063,7 +3077,21 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--turn",
             placeholder: "turnId",
             description:
-              "Filter transcript entries and tool calls to a specific turn within the session.",
+              "Filter transcript entries to a specific turn within the session (verified for ownership).",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of transcript entries per page (1-1000; daemon default: 50).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous `star transcript` call.",
           },
         },
         input: transcriptInputSchema,
@@ -3074,7 +3102,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               variants: {
                 transcript: {
                   description:
-                    "Ordered transcript index entries and tool call links",
+                    "Paginated transcript index entries in sequence ascending order",
                   exitCode: 0,
                   schema: transcriptOutputSchema,
                 },

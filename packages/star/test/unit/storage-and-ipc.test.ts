@@ -260,10 +260,20 @@ void describe("IPC endpoint and SQLite storage", () => {
         contentText: "world",
         completeness: "unknown",
       });
-      const beforeFoldTx = storage.getSessionTranscript(
-        first.session.sessionId,
+      const beforeFoldTx = storage.listTranscriptPage({
+        scope: "session",
+        sessionId: first.session.sessionId,
+      });
+      assert.equal(beforeFoldTx.ok, true);
+      if (!beforeFoldTx.ok) throw new Error("Expected transcript page");
+      assert.equal(
+        new Set(
+          beforeFoldTx.page.items
+            .map((i) => i.contentBlobHash)
+            .filter((h) => h !== undefined),
+        ).size,
+        3,
       );
-      assert.equal(beforeFoldTx.uniqueBlobCount, 3);
 
       storage.appendTranscriptEntry({
         sessionId: first.session.sessionId,
@@ -278,17 +288,28 @@ void describe("IPC endpoint and SQLite storage", () => {
         extraFields: { customVendorTag: "v1" },
       });
 
-      const tx = storage.getSessionTranscript(first.session.sessionId);
-      const assistantEntries = tx.items.filter(
+      const tx = storage.listTranscriptPage({
+        scope: "session",
+        sessionId: first.session.sessionId,
+      });
+      assert.equal(tx.ok, true);
+      if (!tx.ok) throw new Error("Expected transcript page");
+      const assistantEntries = tx.page.items.filter(
         (item) => item.kind === "assistant_message",
       );
       assert.equal(assistantEntries.length, 1);
       assert.equal(assistantEntries[0]?.role, "final");
-      assert.equal(tx.uniqueBlobCount, 2);
+      assert.equal(
+        new Set(
+          tx.page.items
+            .map((i) => i.contentBlobHash)
+            .filter((h) => h !== undefined),
+        ).size,
+        2,
+      );
       const expectedFoldedBlobBytes =
         Buffer.byteLength("hello", "utf8") +
         Buffer.byteLength("Hello world", "utf8");
-      assert.equal(tx.totalBlobBytes, expectedFoldedBlobBytes);
       assert.equal(
         storage.getStorageAndOutboxStats().storage.blobBytes,
         expectedFoldedBlobBytes,
@@ -986,10 +1007,15 @@ void describe("IPC endpoint and SQLite storage", () => {
       const deadOwnership = storage.getTurnOwnership("trn_v1_unk_dead");
       assert.equal(deadOwnership?.ownerDaemonInstanceId, undefined);
       assert.equal(deadOwnership?.dispatchState, "confirmed");
+      const deadTx = storage.listTranscriptPage({
+        scope: "session",
+        sessionId: "ses_v1_unk_dead",
+      });
+      assert.equal(deadTx.ok, true);
       assert.equal(
-        storage
-          .getSessionTranscript("ses_v1_unk_dead")
-          .items.filter((i) => i.kind === "gap").length,
+        deadTx.ok
+          ? deadTx.page.items.filter((i) => i.kind === "gap").length
+          : -1,
         1,
       );
 
@@ -1000,10 +1026,15 @@ void describe("IPC endpoint and SQLite storage", () => {
         unvOwnership?.unknownDetail ?? "",
         /start time|legacy|verified/iu,
       );
+      const unvTx1 = storage.listTranscriptPage({
+        scope: "session",
+        sessionId: "ses_v1_unk_unverified",
+      });
+      assert.equal(unvTx1.ok, true);
       assert.equal(
-        storage
-          .getSessionTranscript("ses_v1_unk_unverified")
-          .items.filter((i) => i.kind === "gap").length,
+        unvTx1.ok
+          ? unvTx1.page.items.filter((i) => i.kind === "gap").length
+          : -1,
         1,
       );
       assert.equal(
@@ -1015,10 +1046,15 @@ void describe("IPC endpoint and SQLite storage", () => {
       const reverifyUnv = storage.reverifyTurn("trn_v1_unk_unverified");
       assert.equal(reverifyUnv?.changed, false);
       assert.equal(reverifyUnv?.turn.status, "unknown");
+      const unvTx2 = storage.listTranscriptPage({
+        scope: "session",
+        sessionId: "ses_v1_unk_unverified",
+      });
+      assert.equal(unvTx2.ok, true);
       assert.equal(
-        storage
-          .getSessionTranscript("ses_v1_unk_unverified")
-          .items.filter((i) => i.kind === "gap").length,
+        unvTx2.ok
+          ? unvTx2.page.items.filter((i) => i.kind === "gap").length
+          : -1,
         1,
       );
       assert.equal(
@@ -1256,10 +1292,15 @@ void describe("IPC endpoint and SQLite storage", () => {
       const stillAlive = storage3.reverifyTurn(twoStep.turn.turnId);
       assert.equal(stillAlive?.changed, false);
       assert.equal(stillAlive?.turn.status, "unknown");
+      const aliveTx = storage3.listTranscriptPage({
+        scope: "session",
+        sessionId: twoStep.session.sessionId,
+      });
+      assert.equal(aliveTx.ok, true);
       assert.equal(
-        storage3
-          .getSessionTranscript(twoStep.session.sessionId)
-          .items.filter((i) => i.kind === "gap").length,
+        aliveTx.ok
+          ? aliveTx.page.items.filter((i) => i.kind === "gap").length
+          : -1,
         1,
       );
 
@@ -1269,10 +1310,15 @@ void describe("IPC endpoint and SQLite storage", () => {
       const converged = storage3.reverifyTurn(twoStep.turn.turnId);
       assert.equal(converged?.changed, true);
       assert.equal(converged?.turn.status, "lost");
+      const convergedTx = storage3.listTranscriptPage({
+        scope: "session",
+        sessionId: twoStep.session.sessionId,
+      });
+      assert.equal(convergedTx.ok, true);
       assert.equal(
-        storage3
-          .getSessionTranscript(twoStep.session.sessionId)
-          .items.filter((i) => i.kind === "gap").length,
+        convergedTx.ok
+          ? convergedTx.page.items.filter((i) => i.kind === "gap").length
+          : -1,
         1,
       );
       // Terminal state stays lost forever

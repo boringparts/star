@@ -74,6 +74,7 @@ import {
   type ToolsPageResponse,
   type TranscriptAttachmentRef,
   type TranscriptEntryIndex,
+  type TranscriptPageResponse,
   type TranscriptRecord,
   type TranscriptToolCall,
   type Turn,
@@ -149,6 +150,13 @@ const toolsCursorSchema = z.strictObject({
   scopeId: z.string().min(1),
   startedAtMs: z.number().int(),
   toolCallId: z.string().min(1),
+});
+
+const transcriptCursorSchema = z.strictObject({
+  kind: z.literal("transcript"),
+  scope: z.enum(["session", "turn"]),
+  scopeId: z.string().min(1),
+  sequence: z.number().int().positive(),
 });
 
 export class InvalidCursorError extends Error {
@@ -784,6 +792,9 @@ export class HubStorage {
 
       CREATE INDEX IF NOT EXISTS idx_hub_transcript_turn_seq
         ON hub_transcript_entries (turn_id, sequence ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_transcript_session_turn_seq
+        ON hub_transcript_entries (session_id, turn_id, sequence ASC);
 
       CREATE TABLE IF NOT EXISTS hub_milestones (
         milestone_id TEXT PRIMARY KEY,
@@ -3292,6 +3303,119 @@ export class HubStorage {
       turnId,
       query,
     });
+  }
+
+  /** Lists transcript index entries for a session in `sequence ASC` order using native SQL keyset pagination. */
+  listSessionTranscript(
+    sessionId: string,
+    query: PaginationQuery,
+  ): TranscriptPageResponse | undefined {
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    return this.#queryTranscriptPage({
+      scope: "session",
+      scopeId: sessionId,
+      sessionId,
+      turnId: undefined,
+      query,
+    });
+  }
+
+  /** Lists transcript index entries for a single turn in `sequence ASC` order using native SQL keyset pagination. */
+  listTurnTranscript(
+    turnId: string,
+    query: PaginationQuery,
+  ): TranscriptPageResponse | undefined {
+    const rawTurn = this.#db
+      .prepare("SELECT session_id FROM hub_turns WHERE turn_id = ?")
+      .get(turnId);
+    if (rawTurn === undefined) {
+      return undefined;
+    }
+    const sessionId = reqStr(asPlainRow(rawTurn), "session_id");
+    const rawSession = this.#db
+      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (rawSession === undefined) {
+      return undefined;
+    }
+    return this.#queryTranscriptPage({
+      scope: "turn",
+      scopeId: turnId,
+      sessionId,
+      turnId,
+      query,
+    });
+  }
+
+  #queryTranscriptPage(options: {
+    readonly scope: "session" | "turn";
+    readonly scopeId: string;
+    readonly sessionId: string;
+    readonly turnId: string | undefined;
+    readonly query: PaginationQuery;
+  }): TranscriptPageResponse {
+    const effectiveLimit = Math.min(
+      options.query.limit ?? DEFAULT_PAGE_LIMIT,
+      MAX_PAGE_LIMIT,
+    );
+    const cursorKey =
+      options.query.cursor !== undefined
+        ? decodeCursor(options.query.cursor, transcriptCursorSchema)
+        : undefined;
+    if (
+      cursorKey !== undefined &&
+      (cursorKey.scope !== options.scope ||
+        cursorKey.scopeId !== options.scopeId)
+    ) {
+      throw new InvalidCursorError();
+    }
+
+    const clauses: string[] = ["session_id = ?"];
+    const params: SQLInputValue[] = [options.sessionId];
+    if (options.turnId !== undefined) {
+      clauses.push("turn_id = ?");
+      params.push(options.turnId);
+    }
+    if (cursorKey !== undefined) {
+      clauses.push("sequence > ?");
+      params.push(cursorKey.sequence);
+    }
+    params.push(effectiveLimit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM hub_transcript_entries
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY sequence ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+    const items = pageRows.map((row) => this.#projectTranscriptEntryIndex(row));
+    const nextCursor =
+      hasMore && items.length > 0
+        ? encodeCursor({
+            kind: "transcript",
+            scope: options.scope,
+            scopeId: options.scopeId,
+            sequence: items.at(-1)!.sequence,
+          })
+        : undefined;
+
+    return {
+      sessionId: options.sessionId,
+      ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
   }
 
   /** Resolves one tool call detail within a session by `(sessionId, toolCallId)`. */
