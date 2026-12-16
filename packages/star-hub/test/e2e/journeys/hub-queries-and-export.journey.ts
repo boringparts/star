@@ -261,6 +261,26 @@ const journey: CliJourney = {
           STAR_HUB_READ_TOKEN: state.hubA.ingestToken,
         },
       },
+      {
+        name: "14: logs session includes session-level null-turnId milestones",
+        args: ["logs", "ses_alpha_multi"],
+        env: envHubA,
+      },
+      {
+        name: "15: logs turn-scoped text with --after-seq",
+        args: ["logs", "trn_alpha_1", "--after-seq", "1", "--output", "text"],
+        env: envHubA,
+      },
+      {
+        name: "16: logs empty session returns streamSuccess with zero records",
+        args: ["logs", "ses_beta_1"],
+        env: envHubA,
+      },
+      {
+        name: "17: logs unknown ID fails with notFound",
+        args: ["logs", "ses_missing_journey"],
+        env: envHubA,
+      },
     ];
   },
 
@@ -379,6 +399,59 @@ const journey: CliJourney = {
       ingestToken: state.hubA.ingestToken,
       readToken: state.hubA.readToken,
     });
+
+    // 14: logs session includes session.created/session.closed (turnId undefined) and ends with streamSuccess.
+    assert.equal(results[14]?.exitCode, 0, results[14]?.stderr);
+    assert.equal(results[14]?.stderr, "");
+    const logsSessionLines = (results[14]?.stdout ?? "")
+      .trim()
+      .split(/\r?\n/u)
+      .filter(Boolean)
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            readonly kind: string;
+            readonly data?: {
+              readonly sequence?: number;
+              readonly kind?: string;
+              readonly turnId?: string;
+            };
+          },
+      );
+    assert.equal(logsSessionLines.at(-1)?.kind, "streamSuccess");
+    const sessionMilestones = logsSessionLines
+      .filter((l) => l.kind === "record")
+      .map((l) => l.data!);
+    assert.deepStrictEqual(
+      sessionMilestones.map((m) => [m.sequence, m.kind, m.turnId]),
+      [
+        [1, "session.created", undefined],
+        [2, "turn.accepted", "trn_alpha_1"],
+        [3, "turn.status_changed", "trn_alpha_2"],
+        [4, "session.closed", undefined],
+      ],
+    );
+
+    // 15: logs turn-scoped text mode prints [seq=2] line without JSON.
+    assert.equal(results[15]?.exitCode, 0, results[15]?.stderr);
+    assert.equal(results[15]?.stderr, "");
+    assert.match(results[15]?.stdout ?? "", /^\[seq=2\] .*Turn 1 accepted$/mu);
+    assert.equal((results[15]?.stdout ?? "").includes("streamSuccess"), false);
+
+    // 16: empty milestones stream returns 0 records and 1 streamSuccess.
+    assert.equal(results[16]?.exitCode, 0, results[16]?.stderr);
+    const emptyLogsLines = (results[16]?.stdout ?? "")
+      .trim()
+      .split(/\r?\n/u)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { readonly kind: string });
+    assert.equal(emptyLogsLines.filter((l) => l.kind === "record").length, 0);
+    assert.equal(emptyLogsLines.at(-1)?.kind, "streamSuccess");
+
+    // 17: unknown ID fails exit 1 without streamSuccess.
+    assert.equal(results[17]?.exitCode, 1);
+    assert.equal((results[17]?.stdout ?? "").includes("streamSuccess"), false);
+    assert.match(results[17]?.stderr ?? "", /NOT_FOUND/u);
 
     // STOP BOTH HUBS completely before moving and verifying exported directories offline!
     await state.hubA.stop();

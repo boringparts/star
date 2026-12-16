@@ -17,6 +17,7 @@ import {
   canonicalSha256,
   hubDiagnosticsSchema,
   hubExportRecordSchema,
+  hubMilestonesListResponseSchema,
   isSafeRelativeExportPath,
   turnsPageResponseSchema,
 } from "@star/protocol";
@@ -5195,5 +5196,319 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         "VALIDATION_ERROR",
       );
     }
+  });
+
+  void it("serves readAuth-protected session and turn milestone endpoints with strict scoping, afterSeq-before-tail, and incremental batching", async (t) => {
+    const server = await startTempHubServer();
+    t.after(async () => {
+      await server.close();
+    });
+    const client = hc<HubApi>(server.baseUrl);
+    const t0 = "2026-12-16T01:00:00.000Z";
+    const secretTranscriptText = "SECRET_TRANSCRIPT_BODY_NEVER_IN_LOGS";
+    const secretBuf = Buffer.from(secretTranscriptText, "utf8");
+    const secretHash = sha256Hex(secretBuf);
+
+    const milestones: HubIngestBatchRequest["milestones"][number][] = [
+      {
+        factHash: sha256Hex("mil_api_1"),
+        milestone: {
+          milestoneId: "mil_api_1",
+          sessionId: "ses_api_mil",
+          sequence: 1,
+          kind: "session.created",
+          observedAt: t0,
+          summary: "Session created",
+        },
+      },
+    ];
+    for (let seq = 2; seq <= 61; seq += 1) {
+      const turnId = seq <= 31 ? "trn_api_mil_1" : "trn_api_mil_2";
+      milestones.push({
+        factHash: sha256Hex(`mil_api_${String(seq)}`),
+        milestone: {
+          milestoneId: `mil_api_${String(seq)}`,
+          sessionId: "ses_api_mil",
+          sequence: seq,
+          turnId,
+          kind: "message.completed",
+          observedAt: t0,
+          summary: `Event ${String(seq)}`,
+        },
+      });
+    }
+    milestones.push({
+      factHash: sha256Hex("mil_api_62"),
+      milestone: {
+        milestoneId: "mil_api_62",
+        sessionId: "ses_api_mil",
+        sequence: 62,
+        kind: "session.closed",
+        observedAt: t0,
+        summary: "Session closed",
+      },
+    });
+
+    const ingestRes = await client.api.v1.ingest.batch.$post(
+      {
+        json: {
+          nodeId: "node-api-mil",
+          sentAt: t0,
+          blobs: [
+            {
+              blobHash: secretHash,
+              byteLength: secretBuf.byteLength,
+              encoding: "base64",
+              contentBase64: secretBuf.toString("base64"),
+            },
+          ],
+          attachments: [],
+          sessions: [
+            {
+              factHash: sha256Hex("ses_api_mil"),
+              session: {
+                sessionId: "ses_api_mil",
+                nodeId: "node-api-mil",
+                lifecycle: "closed",
+                summaryStatus: "closed",
+                executionTarget: { harness: "mcode", model: "acme/model" },
+                effortSelection: "harness_default",
+                workspace: {
+                  mode: "inherit",
+                  requestedCwd: "/tmp/w",
+                  effectiveCwd: "/tmp/w",
+                  keepWorktree: false,
+                  worktreeRetained: false,
+                },
+                archiveMode: "hub",
+                archiveHubUrl: server.baseUrl,
+                nativeContextRecoverable: true,
+                turnCount: 2,
+                latestTurnId: "trn_api_mil_2",
+                latestTurnStatus: "completed",
+                createdAt: t0,
+                updatedAt: t0,
+                closedAt: t0,
+              },
+            },
+          ],
+          turns: [
+            {
+              factHash: sha256Hex("trn_api_mil_1"),
+              turn: {
+                turnId: "trn_api_mil_1",
+                sessionId: "ses_api_mil",
+                turnSeq: 1,
+                status: "completed",
+                requestedTarget: { harness: "mcode", model: "acme/model" },
+                effortSelection: "harness_default",
+                promptText: "SECRET_PROMPT_TEXT",
+                resultText: "SECRET_RESULT_TEXT",
+                hasTranscriptGap: false,
+                startedAt: t0,
+                endedAt: t0,
+              },
+            },
+            {
+              factHash: sha256Hex("trn_api_mil_2"),
+              turn: {
+                turnId: "trn_api_mil_2",
+                sessionId: "ses_api_mil",
+                turnSeq: 2,
+                status: "completed",
+                requestedTarget: { harness: "mcode", model: "acme/model" },
+                effortSelection: "harness_default",
+                hasTranscriptGap: false,
+                startedAt: t0,
+                endedAt: t0,
+              },
+            },
+          ],
+          transcriptEntries: [
+            {
+              factHash: sha256Hex("ent_api_mil_1"),
+              entry: {
+                entryId: "ent_api_mil_1",
+                sessionId: "ses_api_mil",
+                sequence: 1,
+                turnId: "trn_api_mil_1",
+                observedAt: t0,
+                source: "harness",
+                harness: "mcode",
+                kind: "assistant_message",
+                role: "final",
+                contentBlobHash: secretHash,
+                byteLength: secretBuf.byteLength,
+                completeness: "complete",
+              },
+            },
+          ],
+          toolCalls: [
+            {
+              factHash: sha256Hex("tc_api_mil_1"),
+              toolCall: {
+                toolCallId: "tc_api_mil_1",
+                sessionId: "ses_api_mil",
+                turnId: "trn_api_mil_1",
+                toolName: "run_shell",
+                status: "completed",
+                completeness: "complete",
+                startedAt: t0,
+                endedAt: t0,
+              },
+            },
+          ],
+          milestones,
+          usageLedger: [
+            {
+              factHash: sha256Hex("ldg_api_mil_1"),
+              entry: {
+                ledgerId: "ldg_api_mil_1",
+                nodeId: "node-api-mil",
+                sessionId: "ses_api_mil",
+                turnId: "trn_api_mil_1",
+                harness: "mcode",
+                observedAt: t0,
+                tokens: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+              },
+            },
+          ],
+          quotaSnapshots: [],
+        },
+      },
+      { headers: makeAuthHeaders(INGEST_TOKEN) },
+    );
+    assert.equal(ingestRes.status, 200);
+
+    // Auth enforcement: unauthenticated -> 401, ingest token -> 403.
+    const unauthSession = await client.api.v1.sessions[
+      ":sessionId"
+    ].milestones.$get({ param: { sessionId: "ses_api_mil" } });
+    assert.equal(unauthSession.status, 401);
+
+    const ingestOnTurn = await client.api.v1.turns[":turnId"].milestones.$get(
+      { param: { turnId: "trn_api_mil_1" } },
+      { headers: makeAuthHeaders(INGEST_TOKEN) },
+    );
+    assert.equal(ingestOnTurn.status, 403);
+
+    // Missing session/turn -> 404 with exact codes.
+    const missingSes = await client.api.v1.sessions[
+      ":sessionId"
+    ].milestones.$get(
+      { param: { sessionId: "ses_unknown" } },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(missingSes.status, 404);
+    assert.deepStrictEqual(await missingSes.json(), {
+      code: "SESSION_NOT_FOUND",
+      message: "Session 'ses_unknown' not found.",
+    });
+
+    const missingTrn = await client.api.v1.turns[":turnId"].milestones.$get(
+      { param: { turnId: "trn_unknown" } },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(missingTrn.status, 404);
+    assert.deepStrictEqual(await missingTrn.json(), {
+      code: "TURN_NOT_FOUND",
+      message: "Turn 'trn_unknown' not found.",
+    });
+
+    // Invalid query parameters -> 400 VALIDATION_ERROR.
+    for (const badQuery of [
+      { tail: "0" },
+      { tail: "-1" },
+      { tail: "1000001" },
+      { afterSeq: "-1" },
+      { afterSeq: "abc" },
+    ]) {
+      const badRes = await client.api.v1.sessions[":sessionId"].milestones.$get(
+        { param: { sessionId: "ses_api_mil" }, query: badQuery },
+        { headers: makeAuthHeaders(READ_TOKEN) },
+      );
+      assert.equal(badRes.status, 400);
+    }
+
+    // Default session query returns latest 50 in ascending order, including session.closed.
+    const sesDefaultRes = await client.api.v1.sessions[
+      ":sessionId"
+    ].milestones.$get(
+      { param: { sessionId: "ses_api_mil" } },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(sesDefaultRes.status, 200);
+    const sesDefaultRawText = await sesDefaultRes.text();
+    assert.equal(sesDefaultRawText.includes(secretTranscriptText), false);
+    assert.equal(sesDefaultRawText.includes("SECRET_PROMPT_TEXT"), false);
+    assert.equal(sesDefaultRawText.includes("SECRET_RESULT_TEXT"), false);
+    assert.equal(sesDefaultRawText.includes("ldg_api_mil_1"), false);
+    assert.equal(sesDefaultRawText.includes("tc_api_mil_1"), false);
+    assert.equal(sesDefaultRawText.includes("ent_api_mil_1"), false);
+
+    const sesDefault = hubMilestonesListResponseSchema.parse(
+      JSON.parse(sesDefaultRawText),
+    );
+    assert.equal(sesDefault.sessionId, "ses_api_mil");
+    assert.equal(sesDefault.turnId, undefined);
+    assert.equal(sesDefault.milestones.length, 50);
+    assert.equal(sesDefault.milestones[0]?.sequence, 13);
+    assert.equal(sesDefault.milestones.at(-1)?.sequence, 62);
+    assert.equal(sesDefault.milestones.at(-1)?.kind, "session.closed");
+    assert.equal(sesDefault.milestones.at(-1)?.turnId, undefined);
+
+    // afterSeq without tail returns >50 milestones without truncating to 50.
+    const sesAllAfterZeroRes = await client.api.v1.sessions[
+      ":sessionId"
+    ].milestones.$get(
+      { param: { sessionId: "ses_api_mil" }, query: { afterSeq: "0" } },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(sesAllAfterZeroRes.status, 200);
+    const sesAllAfterZero = hubMilestonesListResponseSchema.parse(
+      await sesAllAfterZeroRes.json(),
+    );
+    assert.equal(sesAllAfterZero.milestones.length, 62);
+    assert.equal(sesAllAfterZero.milestones[0]?.kind, "session.created");
+    assert.equal(sesAllAfterZero.milestones[0]?.turnId, undefined);
+    assert.equal(sesAllAfterZero.hasMore, false);
+
+    // Turn query strictly scopes to turn 1 and applies afterSeq before tail.
+    const turn1Res = await client.api.v1.turns[":turnId"].milestones.$get(
+      {
+        param: { turnId: "trn_api_mil_1" },
+        query: { afterSeq: "10", tail: "5" },
+      },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(turn1Res.status, 200);
+    const turn1Body = hubMilestonesListResponseSchema.parse(
+      await turn1Res.json(),
+    );
+    assert.equal(turn1Body.sessionId, "ses_api_mil");
+    assert.equal(turn1Body.turnId, "trn_api_mil_1");
+    assert.deepStrictEqual(
+      turn1Body.milestones.map((m) => m.sequence),
+      [27, 28, 29, 30, 31],
+    );
+    assert.equal(
+      turn1Body.milestones.every((m) => m.turnId === "trn_api_mil_1"),
+      true,
+    );
+
+    // Empty matches on existing session/turn return 200 with [].
+    const emptyAfterRes = await client.api.v1.turns[":turnId"].milestones.$get(
+      {
+        param: { turnId: "trn_api_mil_1" },
+        query: { afterSeq: "999999" },
+      },
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(emptyAfterRes.status, 200);
+    const emptyAfterBody = hubMilestonesListResponseSchema.parse(
+      await emptyAfterRes.json(),
+    );
+    assert.deepStrictEqual(emptyAfterBody.milestones, []);
+    assert.equal(emptyAfterBody.hasMore, false);
   });
 });

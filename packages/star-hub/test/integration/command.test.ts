@@ -22,14 +22,17 @@ import type { HubApi } from "@star/api/rpc";
 import {
   buildSafeAttachmentExportPath,
   hubExportRecordSchema,
+  milestoneEventSchema,
   type HubDiagnostics,
   type HubExportRecord,
+  type HubIngestBatchRequest,
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
   type HubSessionDetailResponse,
   type HubSessionsResponse,
   type HubTurnDetailResponse,
+  type MilestoneEvent,
   type TranscriptRecord,
   turnsPageResponseSchema,
 } from "@star/protocol";
@@ -108,6 +111,47 @@ function parseStructuredFailure(stderr: string): {
   return { variant: envelope.variant, data: envelope.data };
 }
 
+function parseMilestoneJsonlOutput(stdout: string): {
+  readonly headerCount: number;
+  readonly milestones: readonly MilestoneEvent[];
+  readonly streamSuccessCount: number;
+  readonly lastKind: string | undefined;
+} {
+  const lines = stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  let headerCount = 0;
+  let streamSuccessCount = 0;
+  let lastKind: string | undefined;
+  const milestones: MilestoneEvent[] = [];
+  for (const line of lines) {
+    const parsed = JSON.parse(line) as {
+      readonly schemaVersion?: string;
+      readonly kind: string;
+      readonly variant?: string;
+      readonly data?: unknown;
+    };
+    lastKind = parsed.kind;
+    if (parsed.kind === "stream") {
+      assert.equal(parsed.schemaVersion, "3");
+      headerCount += 1;
+      continue;
+    }
+    if (parsed.kind === "record") {
+      assert.equal(parsed.variant, "milestone");
+      milestones.push(milestoneEventSchema.parse(parsed.data));
+      continue;
+    }
+    if (parsed.kind === "streamSuccess") {
+      streamSuccessCount += 1;
+      continue;
+    }
+    assert.fail(`Unexpected JSONL stream entry kind: ${parsed.kind}`);
+  }
+  return { headerCount, milestones, streamSuccessCount, lastKind };
+}
+
 function extractHarnessLines(textOut: string): string[] {
   return textOut.split("\n").filter((line) => line.startsWith("  Harness "));
 }
@@ -159,6 +203,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         "sessions",
         "session",
         "turn",
+        "logs",
         "entry",
         "attachment",
         "diagnostics",
@@ -183,7 +228,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         false,
       );
 
-      for (const cmd of ["nodes", "models", "sessions", "export"]) {
+      for (const cmd of ["nodes", "models", "sessions", "logs", "export"]) {
         const summary = testRuntime({ args: [cmd, "--schema"] });
         assert.equal(await runCli(summary.runtime), 0);
         const doc = JSON.parse(summary.stdout()) as {
@@ -205,6 +250,16 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         ["nodes", "--json"],
         ["nodes", "--output=json"],
         ["nodes", "--schema=success:json"],
+        ["logs", "ses_1", "--follow"],
+        ["logs", "ses_1", "-f"],
+        ["logs", "ses_1", "--tail", "0"],
+        ["logs", "ses_1", "--tail", "-1"],
+        ["logs", "ses_1", "--tail", "abc"],
+        ["logs", "ses_1", "--tail", "1000001"],
+        ["logs", "ses_1", "--after-seq", "-1"],
+        ["logs", "ses_1", "--after-seq", "abc"],
+        ["logs", "ses_1", "--after-seq", "9007199254740992"],
+        ["logs", "."],
       ]) {
         const invalid = testRuntime({ args: badArgs });
         assert.equal(
@@ -3570,6 +3625,508 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       });
       assert.equal(exitCode, 0, childStderr);
       assert.equal(childStderr, "");
+    },
+  );
+
+  void it(
+    "streams archived milestones via star-hub logs with prefix dual lookup, scoping, batch continuation, partial-failure safety, empty streams, and text mode",
+    { timeout: 60_000 },
+    async (t) => {
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        await hub.stop();
+      });
+
+      const env = {
+        STAR_HUB_READ_URL: hub.baseUrl,
+        STAR_HUB_READ_TOKEN: hub.readToken,
+      };
+      const t0 = "2026-12-16T02:00:00.000Z";
+      const secretBody = "SECRET_BODY_DO_NOT_LEAK_IN_LOGS";
+      const secretBuf = Buffer.from(secretBody, "utf8");
+      const secretHash = sha256Hex(secretBuf);
+
+      const milestones: HubIngestBatchRequest["milestones"][number][] = [
+        {
+          factHash: sha256Hex("hub_log_1"),
+          milestone: {
+            milestoneId: "hub_log_1",
+            sessionId: "ses_hub_logs_1",
+            sequence: 1,
+            kind: "session.created",
+            observedAt: t0,
+            summary: "Session created",
+          },
+        },
+      ];
+      for (let seq = 2; seq <= 1050; seq += 1) {
+        const turnId = seq <= 550 ? "trn_hub_logs_1" : "trn_hub_logs_2";
+        milestones.push({
+          factHash: sha256Hex(`hub_log_${String(seq)}`),
+          milestone: {
+            milestoneId: `hub_log_${String(seq)}`,
+            sessionId: "ses_hub_logs_1",
+            sequence: seq,
+            turnId,
+            kind: "message.completed",
+            observedAt: t0,
+            summary: `Archived milestone ${String(seq)}`,
+          },
+        });
+      }
+      milestones.push({
+        factHash: sha256Hex("hub_log_1051"),
+        milestone: {
+          milestoneId: "hub_log_1051",
+          sessionId: "ses_hub_logs_1",
+          sequence: 1051,
+          kind: "session.closed",
+          observedAt: t0,
+          summary: "Session closed",
+        },
+      });
+
+      const hubApi = hc<HubApi>(hub.baseUrl);
+      const ingestRes = await hubApi.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-hub-logs",
+            sentAt: t0,
+            blobs: [
+              {
+                blobHash: secretHash,
+                byteLength: secretBuf.byteLength,
+                encoding: "base64",
+                contentBase64: secretBuf.toString("base64"),
+              },
+            ],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_hub_logs_1"),
+                session: {
+                  sessionId: "ses_hub_logs_1",
+                  nodeId: "node-hub-logs",
+                  lifecycle: "closed",
+                  summaryStatus: "closed",
+                  executionTarget: { harness: "mcode", model: "acme/model" },
+                  effortSelection: "harness_default",
+                  workspace: {
+                    mode: "inherit",
+                    requestedCwd: "/tmp/w",
+                    effectiveCwd: "/tmp/w",
+                    keepWorktree: false,
+                    worktreeRetained: false,
+                  },
+                  archiveMode: "hub",
+                  archiveHubUrl: hub.baseUrl,
+                  nativeContextRecoverable: true,
+                  turnCount: 2,
+                  latestTurnId: "trn_hub_logs_2",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t0,
+                  closedAt: t0,
+                },
+              },
+              {
+                factHash: sha256Hex("ses_hub_logs_empty"),
+                session: {
+                  sessionId: "ses_hub_logs_empty",
+                  nodeId: "node-hub-logs",
+                  lifecycle: "open",
+                  summaryStatus: "created",
+                  executionTarget: { harness: "mcode", model: "acme/model" },
+                  effortSelection: "harness_default",
+                  workspace: {
+                    mode: "inherit",
+                    requestedCwd: "/tmp/w",
+                    effectiveCwd: "/tmp/w",
+                    keepWorktree: false,
+                    worktreeRetained: false,
+                  },
+                  archiveMode: "hub",
+                  archiveHubUrl: hub.baseUrl,
+                  nativeContextRecoverable: false,
+                  turnCount: 0,
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+              {
+                factHash: sha256Hex("trn_custom_session"),
+                session: {
+                  sessionId: "trn_custom_session",
+                  nodeId: "node-hub-logs",
+                  lifecycle: "open",
+                  summaryStatus: "created",
+                  executionTarget: { harness: "mcode", model: "acme/model" },
+                  effortSelection: "harness_default",
+                  workspace: {
+                    mode: "inherit",
+                    requestedCwd: "/tmp/w",
+                    effectiveCwd: "/tmp/w",
+                    keepWorktree: false,
+                    worktreeRetained: false,
+                  },
+                  archiveMode: "hub",
+                  archiveHubUrl: hub.baseUrl,
+                  nativeContextRecoverable: false,
+                  turnCount: 0,
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex("trn_hub_logs_1"),
+                turn: {
+                  turnId: "trn_hub_logs_1",
+                  sessionId: "ses_hub_logs_1",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: { harness: "mcode", model: "acme/model" },
+                  effortSelection: "harness_default",
+                  promptText: "SECRET_PROMPT",
+                  resultText: "SECRET_RESULT",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t0,
+                },
+              },
+              {
+                factHash: sha256Hex("trn_hub_logs_2"),
+                turn: {
+                  turnId: "trn_hub_logs_2",
+                  sessionId: "ses_hub_logs_1",
+                  turnSeq: 2,
+                  status: "completed",
+                  requestedTarget: { harness: "mcode", model: "acme/model" },
+                  effortSelection: "harness_default",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t0,
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factHash: sha256Hex("ent_hub_logs_1"),
+                entry: {
+                  entryId: "ent_hub_logs_1",
+                  sessionId: "ses_hub_logs_1",
+                  sequence: 1,
+                  turnId: "trn_hub_logs_1",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "mcode",
+                  kind: "assistant_message",
+                  role: "final",
+                  contentBlobHash: secretHash,
+                  byteLength: secretBuf.byteLength,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [
+              {
+                factHash: sha256Hex("tc_hub_logs_1"),
+                toolCall: {
+                  toolCallId: "tc_hub_logs_1",
+                  sessionId: "ses_hub_logs_1",
+                  turnId: "trn_hub_logs_1",
+                  toolName: "run_shell",
+                  status: "completed",
+                  completeness: "complete",
+                  startedAt: t0,
+                  endedAt: t0,
+                },
+              },
+            ],
+            milestones: [
+              ...milestones,
+              {
+                factHash: sha256Hex("hub_log_trn_custom_ses"),
+                milestone: {
+                  milestoneId: "hub_log_trn_custom_ses",
+                  sessionId: "trn_custom_session",
+                  sequence: 1,
+                  kind: "session.created",
+                  observedAt: t0,
+                  summary: "Custom trn_-prefixed session",
+                },
+              },
+            ],
+            usageLedger: [
+              {
+                factHash: sha256Hex("ldg_hub_logs_1"),
+                entry: {
+                  ledgerId: "ldg_hub_logs_1",
+                  nodeId: "node-hub-logs",
+                  sessionId: "ses_hub_logs_1",
+                  turnId: "trn_hub_logs_1",
+                  harness: "mcode",
+                  observedAt: t0,
+                  tokens: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
+                },
+              },
+            ],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(ingestRes.status, 200);
+
+      // 1. Default session logs -> latest 50 ascending, includes session.closed (turnId undefined), 1 streamSuccess.
+      const defaultRun = testRuntime({
+        args: ["logs", "ses_hub_logs_1"],
+        env,
+      });
+      assert.equal(await runCli(defaultRun.runtime), 0, defaultRun.stderr());
+      assert.equal(defaultRun.stderr(), "");
+      assert.equal(defaultRun.stdout().includes(secretBody), false);
+      assert.equal(defaultRun.stdout().includes("SECRET_PROMPT"), false);
+      assert.equal(defaultRun.stdout().includes("ldg_hub_logs_1"), false);
+      assert.equal(defaultRun.stdout().includes("tc_hub_logs_1"), false);
+      const defaultParsed = parseMilestoneJsonlOutput(defaultRun.stdout());
+      assert.equal(defaultParsed.headerCount, 1);
+      assert.equal(defaultParsed.streamSuccessCount, 1);
+      assert.equal(defaultParsed.lastKind, "streamSuccess");
+      assert.equal(defaultParsed.milestones.length, 50);
+      assert.equal(defaultParsed.milestones[0]?.sequence, 1002);
+      assert.equal(defaultParsed.milestones.at(-1)?.sequence, 1051);
+      assert.equal(defaultParsed.milestones.at(-1)?.kind, "session.closed");
+      assert.equal(defaultParsed.milestones.at(-1)?.turnId, undefined);
+
+      // 2. --after-seq 0 without --tail streams all 1051 records across multiple batches without duplicates or truncation.
+      const allRun = testRuntime({
+        args: ["logs", "ses_hub_logs_1", "--after-seq", "0"],
+        env,
+      });
+      assert.equal(await runCli(allRun.runtime), 0, allRun.stderr());
+      const allParsed = parseMilestoneJsonlOutput(allRun.stdout());
+      assert.equal(allParsed.streamSuccessCount, 1);
+      assert.equal(allParsed.milestones.length, 1051);
+      assert.equal(allParsed.milestones[0]?.kind, "session.created");
+      assert.equal(allParsed.milestones[0]?.turnId, undefined);
+      assert.equal(allParsed.milestones.at(-1)?.sequence, 1051);
+      for (let i = 1; i < allParsed.milestones.length; i += 1) {
+        assert.equal(
+          allParsed.milestones[i]!.sequence,
+          allParsed.milestones[i - 1]!.sequence + 1,
+        );
+      }
+
+      // 3. Resume from last seq never replays boundary item.
+      const resumeRun = testRuntime({
+        args: ["logs", "ses_hub_logs_1", "--after-seq", "1048"],
+        env,
+      });
+      assert.equal(await runCli(resumeRun.runtime), 0, resumeRun.stderr());
+      const resumeParsed = parseMilestoneJsonlOutput(resumeRun.stdout());
+      assert.deepStrictEqual(
+        resumeParsed.milestones.map((m) => m.sequence),
+        [1049, 1050, 1051],
+      );
+
+      // 4. Turn query strictly scopes to trn_hub_logs_1, applies afterSeq before tail.
+      const turnTailRun = testRuntime({
+        args: ["logs", "trn_hub_logs_1", "--after-seq", "500", "--tail", "4"],
+        env,
+      });
+      assert.equal(await runCli(turnTailRun.runtime), 0, turnTailRun.stderr());
+      const turnTailParsed = parseMilestoneJsonlOutput(turnTailRun.stdout());
+      assert.deepStrictEqual(
+        turnTailParsed.milestones.map((m) => m.sequence),
+        [547, 548, 549, 550],
+      );
+      assert.equal(
+        turnTailParsed.milestones.every((m) => m.turnId === "trn_hub_logs_1"),
+        true,
+      );
+
+      // 5. Empty stream (existing session with 0 milestones or after-seq past end) -> 0 records + 1 streamSuccess.
+      for (const emptyArgs of [
+        ["logs", "ses_hub_logs_empty"],
+        ["logs", "ses_hub_logs_1", "--after-seq", "999999"],
+      ]) {
+        const emptyRun = testRuntime({ args: emptyArgs, env });
+        assert.equal(await runCli(emptyRun.runtime), 0, emptyRun.stderr());
+        const emptyParsed = parseMilestoneJsonlOutput(emptyRun.stdout());
+        assert.equal(emptyParsed.headerCount, 1);
+        assert.equal(emptyParsed.milestones.length, 0);
+        assert.equal(emptyParsed.streamSuccessCount, 1);
+      }
+
+      // 6. Prefix-hinted trn_ fallback onto /sessions/:id/milestones when /turns/:id/milestones returns 404 TURN_NOT_FOUND.
+      const customTrnSessionRun = testRuntime({
+        args: ["logs", "trn_custom_session"],
+        env,
+      });
+      assert.equal(
+        await runCli(customTrnSessionRun.runtime),
+        0,
+        customTrnSessionRun.stderr(),
+      );
+      const customTrnParsed = parseMilestoneJsonlOutput(
+        customTrnSessionRun.stdout(),
+      );
+      assert.equal(customTrnParsed.milestones.length, 1);
+      assert.equal(
+        customTrnParsed.milestones[0]?.milestoneId,
+        "hub_log_trn_custom_ses",
+      );
+
+      // 7. Unknown ID -> exit 1 notFound, no streamSuccess on stdout.
+      const missingRun = testRuntime({
+        args: ["logs", "ses_not_found_999"],
+        env,
+      });
+      assert.equal(await runCli(missingRun.runtime), 1);
+      assert.equal(missingRun.stdout().includes("streamSuccess"), false);
+      const missingFail = parseStructuredFailure(missingRun.stderr());
+      assert.equal(missingFail.variant, "notFound");
+      assert.equal(missingFail.data.code, "NOT_FOUND");
+
+      // 8. Text mode prints [seq=<n>] lines and appends zero JSON; empty text outputs "".
+      const textRun = testRuntime({
+        args: ["logs", "trn_hub_logs_1", "--tail", "2", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(textRun.runtime), 0, textRun.stderr());
+      assert.equal(textRun.stderr(), "");
+      assert.equal(textRun.stdout().includes("streamSuccess"), false);
+      assert.equal(textRun.stdout().includes('"kind"'), false);
+      assert.deepStrictEqual(textRun.stdout().trim().split(/\r?\n/u), [
+        `[seq=549] ${t0} message.completed: Archived milestone 549`,
+        `[seq=550] ${t0} message.completed: Archived milestone 550`,
+      ]);
+
+      const emptyTextRun = testRuntime({
+        args: ["logs", "ses_hub_logs_empty", "--output", "text"],
+        env,
+      });
+      assert.equal(
+        await runCli(emptyTextRun.runtime),
+        0,
+        emptyTextRun.stderr(),
+      );
+      assert.equal(emptyTextRun.stdout(), "");
+      assert.equal(emptyTextRun.stderr(), "");
+
+      // 9. Mock server verifies strict 404 code gating (non-matching 404 code does NOT fall back)
+      //    and mid-batch failure preserves written stdout records without emitting streamSuccess.
+      const requestedPaths: string[] = [];
+      let mockMode: "wrong_404_code" | "mid_batch_fail" = "wrong_404_code";
+      const secretMockToken = "secret-mock-read-token-abc";
+      const mockServer = http.createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        requestedPaths.push(`${url.pathname}${url.search}`);
+        if (mockMode === "wrong_404_code") {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              code: "OTHER_NOT_FOUND",
+              message: "Route or other entity missing.",
+            }),
+          );
+          return;
+        }
+        const afterSeqParam = url.searchParams.get("afterSeq");
+        if (afterSeqParam === "0") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              sessionId: "ses_partial",
+              milestones: [
+                {
+                  milestoneId: "mil_p_1",
+                  sessionId: "ses_partial",
+                  sequence: 1,
+                  kind: "session.created",
+                  observedAt: t0,
+                  summary: "Batch 1 item 1",
+                },
+                {
+                  milestoneId: "mil_p_2",
+                  sessionId: "ses_partial",
+                  sequence: 2,
+                  kind: "message.completed",
+                  observedAt: t0,
+                  summary: "Batch 1 item 2",
+                },
+              ],
+              hasMore: true,
+              nextAfterSeq: 2,
+            }),
+          );
+          return;
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            code: "UNAUTHORIZED",
+            message: `Token expired for ${secretMockToken}`,
+          }),
+        );
+      });
+      await new Promise<void>((resolve) =>
+        mockServer.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const mockAddr = mockServer.address();
+        assert.ok(mockAddr !== null && typeof mockAddr !== "string");
+        const mockEnv = {
+          STAR_HUB_READ_URL: `http://127.0.0.1:${String(mockAddr.port)}`,
+          STAR_HUB_READ_TOKEN: secretMockToken,
+        };
+
+        // Must NOT fall back when 404 code is not SESSION_NOT_FOUND / TURN_NOT_FOUND.
+        const noFallbackSes = testRuntime({
+          args: ["logs", "ses_wrong_code"],
+          env: mockEnv,
+        });
+        assert.equal(await runCli(noFallbackSes.runtime), 1);
+        assert.deepStrictEqual(requestedPaths, [
+          "/api/v1/sessions/ses_wrong_code/milestones",
+        ]);
+
+        requestedPaths.length = 0;
+        const noFallbackTrn = testRuntime({
+          args: ["logs", "trn_wrong_code"],
+          env: mockEnv,
+        });
+        assert.equal(await runCli(noFallbackTrn.runtime), 1);
+        assert.deepStrictEqual(requestedPaths, [
+          "/api/v1/turns/trn_wrong_code/milestones",
+        ]);
+
+        // Mid-batch failure preserves batch 1 records on stdout, omits streamSuccess, redacts token, exits 1.
+        requestedPaths.length = 0;
+        mockMode = "mid_batch_fail";
+        const partialRun = testRuntime({
+          args: ["logs", "ses_partial", "--after-seq", "0"],
+          env: mockEnv,
+        });
+        assert.equal(await runCli(partialRun.runtime), 1);
+        assert.equal(partialRun.stdout().includes("streamSuccess"), false);
+        const partialParsed = parseMilestoneJsonlOutput(partialRun.stdout());
+        assert.deepStrictEqual(
+          partialParsed.milestones.map((m) => m.sequence),
+          [1, 2],
+        );
+        assert.equal(partialParsed.streamSuccessCount, 0);
+        assert.equal(partialRun.stderr().includes(secretMockToken), false);
+        assert.match(partialRun.stderr(), /\[REDACTED\]/u);
+        assert.equal(
+          parseStructuredFailure(partialRun.stderr()).data.code,
+          "UNAUTHORIZED",
+        );
+      } finally {
+        await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      }
     },
   );
 

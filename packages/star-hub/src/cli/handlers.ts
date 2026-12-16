@@ -1,6 +1,7 @@
 import {
   hubDiagnosticsSchema,
   hubExportJsonlQuerySchema,
+  hubMilestonesListResponseSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
@@ -13,12 +14,14 @@ import {
   turnsPageResponseSchema,
   type AgentSessionSummaryStatus,
   type HubDiagnostics,
+  type HubMilestonesListResponse,
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
   type HubSessionDetailResponse,
   type HubSessionsResponse,
   type HubTurnDetailResponse,
+  type MilestoneEvent,
   type ToolCallDetailResponse,
   type ToolsPageResponse,
   type TranscriptRecord,
@@ -574,6 +577,174 @@ export async function executeTurnCommand(
       });
     },
   );
+}
+
+export type HubMilestoneStreamItem =
+  | { readonly kind: "milestone"; readonly event: MilestoneEvent }
+  | HubConnectionFailure;
+
+/**
+ * Streams archived milestones from `GET /api/v1/{sessions|turns}/:id/milestones`
+ * using prefix-hinted dual lookup and automatic ascending batch continuation
+ * when `--after-seq` is given without `--tail`.
+ */
+export async function* streamHubMilestones(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly id: string;
+    readonly tail?: string | undefined;
+    readonly afterSeq?: string | undefined;
+  },
+): AsyncGenerator<HubMilestoneStreamItem, void, void> {
+  const conn = resolveHubConnection({
+    hubUrl: input.hubUrl,
+    token: input.token,
+    env: deps.env,
+  });
+  if (!conn.ok) {
+    yield conn.failure;
+    return;
+  }
+
+  const fail = (failure: HubConnectionFailure): HubConnectionFailure =>
+    redactHubFailure(failure, conn.headers);
+
+  if (deps.signal?.aborted) {
+    yield fail(createAbortedFailure(conn.baseUrl));
+    return;
+  }
+
+  const fetchMilestonePage = async (
+    scope: "session" | "turn",
+    afterSeqValue: string | undefined,
+  ): Promise<HubQueryResult<HubMilestonesListResponse>> => {
+    const query = {
+      ...(input.tail !== undefined ? { tail: input.tail } : {}),
+      ...(afterSeqValue !== undefined ? { afterSeq: afterSeqValue } : {}),
+    };
+    try {
+      const res =
+        scope === "turn"
+          ? await conn.client.api.v1.turns[":turnId"].milestones.$get(
+              { param: { turnId: input.id }, query },
+              requestInit(conn.headers, deps.signal),
+            )
+          : await conn.client.api.v1.sessions[":sessionId"].milestones.$get(
+              { param: { sessionId: input.id }, query },
+              requestInit(conn.headers, deps.signal),
+            );
+      return await parseHubJsonResponse({
+        response: res,
+        baseUrl: conn.baseUrl,
+        signal: deps.signal,
+        schema: hubMilestonesListResponseSchema,
+      });
+    } catch (error) {
+      return mapHubRequestException(error, conn.baseUrl, deps.signal);
+    }
+  };
+
+  const primaryScope = input.id.startsWith("trn_") ? "turn" : "session";
+  const fallbackScope = primaryScope === "turn" ? "session" : "turn";
+  const fallbackOnCode =
+    primaryScope === "turn" ? "TURN_NOT_FOUND" : "SESSION_NOT_FOUND";
+
+  let resolvedScope: "session" | "turn" = primaryScope;
+  let pageResult = await fetchMilestonePage(primaryScope, input.afterSeq);
+  if (pageResult.kind === "failure") {
+    if (
+      pageResult.statusCode === 404 &&
+      pageResult.serverCode === fallbackOnCode
+    ) {
+      const fallbackResult = await fetchMilestonePage(
+        fallbackScope,
+        input.afterSeq,
+      );
+      if (fallbackResult.kind === "failure") {
+        if (
+          fallbackResult.statusCode === 404 &&
+          (fallbackResult.serverCode === "TURN_NOT_FOUND" ||
+            fallbackResult.serverCode === "SESSION_NOT_FOUND")
+        ) {
+          yield fail({
+            kind: "failure",
+            code: "NOT_FOUND",
+            statusCode: 404,
+            serverCode: fallbackResult.serverCode,
+            message: `No session or turn found for '${input.id}'.`,
+          });
+          return;
+        }
+        yield fail(fallbackResult);
+        return;
+      }
+      resolvedScope = fallbackScope;
+      pageResult = fallbackResult;
+    } else {
+      yield fail(pageResult);
+      return;
+    }
+  }
+
+  const shouldAutoContinue =
+    input.afterSeq !== undefined && input.tail === undefined;
+  let currentAfterSeq =
+    input.afterSeq !== undefined ? Number(input.afterSeq) : undefined;
+  let page = pageResult.data;
+
+  while (true) {
+    for (const event of page.milestones) {
+      if (deps.signal?.aborted) {
+        yield fail(createAbortedFailure(conn.baseUrl));
+        return;
+      }
+      if (currentAfterSeq !== undefined && event.sequence <= currentAfterSeq) {
+        yield fail({
+          kind: "failure",
+          code: "INVALID_RESPONSE",
+          statusCode: 200,
+          message: `Hub at '${conn.baseUrl}' returned out-of-order milestone sequence ${String(event.sequence)}.`,
+        });
+        return;
+      }
+      yield { kind: "milestone", event };
+    }
+
+    if (!shouldAutoContinue || page.hasMore !== true) {
+      return;
+    }
+
+    const nextAfterSeq = page.nextAfterSeq;
+    if (
+      page.milestones.length === 0 ||
+      nextAfterSeq === undefined ||
+      (currentAfterSeq !== undefined && nextAfterSeq <= currentAfterSeq)
+    ) {
+      yield fail({
+        kind: "failure",
+        code: "INVALID_RESPONSE",
+        statusCode: 200,
+        message: `Hub at '${conn.baseUrl}' returned a non-advancing milestone cursor.`,
+      });
+      return;
+    }
+
+    currentAfterSeq = nextAfterSeq;
+    if (deps.signal?.aborted) {
+      yield fail(createAbortedFailure(conn.baseUrl));
+      return;
+    }
+
+    const nextResult = await fetchMilestonePage(
+      resolvedScope,
+      String(currentAfterSeq),
+    );
+    if (nextResult.kind === "failure") {
+      yield fail(nextResult);
+      return;
+    }
+    page = nextResult.data;
+  }
 }
 
 /** Queries `GET /api/v1/{sessions/:id|turns/:id}/tools` via `hc<HubApi>` with prefix-hint fallback. */

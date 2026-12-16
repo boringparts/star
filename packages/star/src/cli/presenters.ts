@@ -2,6 +2,7 @@ import { text } from "@boringparts/cli-contract";
 import {
   transcriptRecordSchema,
   type DoctorResponse,
+  type MilestoneEvent,
   type ModelsResponse,
   type QuotaResponse,
   type QuotaSnapshot,
@@ -693,6 +694,15 @@ export function presentDoctorText(payload: DoctorResponse) {
     lines.push(`Harness ${h.harness}${ver}: ${h.status}${msg}`);
   }
   return text.lines(lines);
+}
+
+export function presentMilestoneLine(event: MilestoneEvent) {
+  return text.line(
+    toSingleSafeLine(
+      `[seq=${String(event.sequence)}] ${event.observedAt} ${event.kind}: ${event.summary}`,
+      `[seq=${String(event.sequence)}] ${event.kind}`,
+    ),
+  );
 }
 
 export function presentLocalExportText(payload: ExportSessionResult) {

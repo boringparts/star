@@ -3069,6 +3069,87 @@ rl.on("line", (line) => {
             "gap-degraded turn synced cleanly to Hub while locally capacity-blocked",
           );
 
+          // Local `star logs` and Hub milestone endpoints must return identical ordered milestones (including null turnId).
+          const localLogsAll = await runSourceCliCommand({
+            args: ["logs", d2.sessionId, "--after-seq", "0"],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(localLogsAll.exitCode, 0, localLogsAll.stderr);
+          const localAllLines = localLogsAll.stdout
+            .trim()
+            .split(/\r?\n/u)
+            .filter(Boolean)
+            .map(
+              (line) =>
+                JSON.parse(line) as {
+                  readonly kind: string;
+                  readonly data?: unknown;
+                },
+            );
+          assert.equal(localAllLines.at(-1)?.kind, "streamSuccess");
+          const localAllEvents = localAllLines
+            .filter((item) => item.kind === "record")
+            .map((item) => item.data);
+
+          const hubSesMilRes = await hubRead.api.v1.sessions[
+            ":sessionId"
+          ].milestones.$get({
+            param: { sessionId: d2.sessionId },
+            query: { afterSeq: "0" },
+          });
+          assert.equal(hubSesMilRes.status, 200);
+          const hubSesMil = (await hubSesMilRes.json()) as {
+            readonly milestones: readonly {
+              readonly turnId?: string;
+              readonly kind: string;
+              readonly sequence: number;
+            }[];
+          };
+          assert.deepStrictEqual(hubSesMil.milestones, localAllEvents);
+          assert.equal(
+            hubSesMil.milestones.some(
+              (m) => m.kind === "session.closed" && m.turnId === undefined,
+            ),
+            true,
+          );
+
+          const localTurnLogs = await runSourceCliCommand({
+            args: ["logs", d2.turnId, "--after-seq", "0"],
+            cwd: hubDaemon.repoDir,
+            env: hubDaemon.env,
+          });
+          assert.equal(localTurnLogs.exitCode, 0, localTurnLogs.stderr);
+          const localTurnEvents = localTurnLogs.stdout
+            .trim()
+            .split(/\r?\n/u)
+            .filter(Boolean)
+            .map(
+              (line) =>
+                JSON.parse(line) as {
+                  readonly kind: string;
+                  readonly data?: unknown;
+                },
+            )
+            .filter((item) => item.kind === "record")
+            .map((item) => item.data);
+
+          const hubTrnMilRes = await hubRead.api.v1.turns[
+            ":turnId"
+          ].milestones.$get({
+            param: { turnId: d2.turnId },
+            query: { afterSeq: "0" },
+          });
+          assert.equal(hubTrnMilRes.status, 200);
+          const hubTrnMil = (await hubTrnMilRes.json()) as {
+            readonly milestones: readonly { readonly turnId?: string }[];
+          };
+          assert.deepStrictEqual(hubTrnMil.milestones, localTurnEvents);
+          assert.equal(
+            hubTrnMil.milestones.every((m) => m.turnId === d2.turnId),
+            true,
+          );
+
           // 4. Restore capacity -> node resumes accepting turns!
           hubFreeBytes.value = 50_000;
           const resumedSend = await runSourceCliCommand({

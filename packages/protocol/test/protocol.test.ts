@@ -32,6 +32,7 @@ import {
   daemonStopBlockerSchema,
   daemonStopHttpResponseSchema,
   daemonStopResultSchema,
+  DEFAULT_MILESTONES_TAIL,
   doctorCallerEnvInputSchema,
   doctorCallerEnvSummarySchema,
   doctorOverallStatusSchema,
@@ -48,6 +49,8 @@ import {
   hubHealthzResponseSchema,
   hubIngestBatchAckSchema,
   hubIngestBatchRequestSchema,
+  hubMilestonesListResponseSchema,
+  hubMilestonesQuerySchema,
   hubModelsQuerySchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
@@ -1634,6 +1637,100 @@ void describe("@star/protocol domain contracts", () => {
         sessionId: "ses_1",
         lastSeq: -1,
         reason: "bad",
+      }).success,
+      false,
+    );
+  });
+
+  void it("validates hub milestone query bounds and response payload envelope", () => {
+    assert.equal(DEFAULT_MILESTONES_TAIL, 50);
+
+    assert.deepStrictEqual(hubMilestonesQuerySchema.parse({}), {});
+    assert.deepStrictEqual(
+      hubMilestonesQuerySchema.parse({
+        tail: "1",
+        afterSeq: "0",
+      }),
+      {
+        tail: 1,
+        afterSeq: 0,
+      },
+    );
+    assert.deepStrictEqual(
+      hubMilestonesQuerySchema.parse({
+        tail: String(MAX_MILESTONES_TAIL),
+        afterSeq: String(MAX_MILESTONE_AFTER_SEQ),
+      }),
+      {
+        tail: MAX_MILESTONES_TAIL,
+        afterSeq: MAX_MILESTONE_AFTER_SEQ,
+      },
+    );
+
+    for (const badTail of [
+      "0",
+      "-1",
+      "1.5",
+      "abc",
+      "01",
+      "1000001",
+      "1000000000000000000000",
+    ]) {
+      assert.equal(
+        hubMilestonesQuerySchema.safeParse({ tail: badTail }).success,
+        false,
+        `Expected Hub tail=${badTail} to fail`,
+      );
+    }
+
+    for (const badAfterSeq of [
+      "-1",
+      "1.5",
+      "abc",
+      "9007199254740992",
+      "1000000000000000000000",
+    ]) {
+      assert.equal(
+        hubMilestonesQuerySchema.safeParse({ afterSeq: badAfterSeq }).success,
+        false,
+        `Expected Hub afterSeq=${badAfterSeq} to fail`,
+      );
+    }
+
+    const parsedResponse = hubMilestonesListResponseSchema.parse({
+      sessionId: "ses_1",
+      turnId: "trn_1",
+      milestones: [
+        {
+          milestoneId: "mil_1",
+          sessionId: "ses_1",
+          sequence: 1,
+          turnId: "trn_1",
+          kind: "turn.accepted",
+          observedAt: "2026-12-16T00:00:00.000Z",
+          summary: "Turn 1 accepted",
+        },
+      ],
+      hasMore: true,
+      nextAfterSeq: 1,
+    });
+    assert.equal(parsedResponse.milestones.length, 1);
+    assert.equal(parsedResponse.hasMore, true);
+    assert.equal(parsedResponse.nextAfterSeq, 1);
+
+    assert.equal(
+      hubMilestonesListResponseSchema.safeParse({
+        sessionId: "ses_1",
+        milestones: [],
+        hasMore: false,
+      }).success,
+      true,
+    );
+    assert.equal(
+      hubMilestonesListResponseSchema.safeParse({
+        sessionId: "ses_1",
+        milestones: [],
+        nextAfterSeq: -1,
       }).success,
       false,
     );
