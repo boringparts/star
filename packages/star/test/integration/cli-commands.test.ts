@@ -21,6 +21,7 @@ import {
   type IsolatedTestEnv,
   packageRoot,
   runSourceCliCommand,
+  spawnCliProcess,
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
 
@@ -2827,6 +2828,1214 @@ process.stdin.on("end", () => {
           hubProc.kill("SIGTERM");
           await new Promise((r) => hubProc.once("close", r));
           rmSync(hubTempDir, { recursive: true, force: true });
+        }
+      });
+    },
+  );
+
+  void it(
+    "dispatches verbatim multiline, quoted, non-ASCII, and trailing-newline prompts via --prompt-stdin for invoke and send (foreground and --detach)",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const turnExecLogPath = path.join(envCtx.rootDir, "turn-exec.jsonl");
+        const trickyPrompt =
+          '   leading spaces\nline 2 \'single\' and "double" quotes\n```ts\nconst greeting = "你好世界 🌍";\n```\ntrailing spaces   \n\n';
+        const sendFgPrompt =
+          "  follow-up line1\r\nline2 'ok' \"yes\" 日本語 🚀\n";
+        const subprocInvokePrompt = "\tindented\n```\ncode block\n```\nend\n";
+        const subprocSendPrompt = "  subproc send\nwith trailing newline\n";
+
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          turnExecLogPath,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: trickyPrompt,
+              resultText: "matched-tricky-exact",
+            },
+            {
+              matchPrompt: sendFgPrompt,
+              resultText: "matched-send-fg-exact",
+            },
+            {
+              matchPrompt: subprocInvokePrompt,
+              resultText: "matched-subproc-invoke-exact",
+            },
+            {
+              matchPrompt: subprocSendPrompt,
+              resultText: "matched-subproc-send-exact",
+            },
+            {
+              failTurn: {
+                rpcCode: -32602,
+                message: "prompt did not match verbatim",
+              },
+            },
+          ],
+        });
+
+        // 1. Chunked Uint8Array stream splitting multibyte UTF-8 characters on invoke --detach.
+        const rawBytes = Buffer.from(trickyPrompt, "utf8");
+        const chunkedUtf8Stdin: AsyncIterable<Uint8Array> = {
+          async *[Symbol.asyncIterator]() {
+            const step = 7;
+            for (let offset = 0; offset < rawBytes.length; offset += step) {
+              yield rawBytes.subarray(
+                offset,
+                Math.min(offset + step, rawBytes.length),
+              );
+            }
+          },
+        };
+
+        const detInvoke = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "--prompt-stdin",
+            "--detach",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: chunkedUtf8Stdin,
+        });
+        assert.equal(detInvoke.exitCode, 0, detInvoke.stderr);
+        const detInvokeParsed = parseStructuredData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly status: string;
+        }>(detInvoke.stdout);
+        assert.equal(detInvokeParsed.variant, "accepted");
+
+        const waitDetInvoke = await runSourceCliCommand({
+          args: ["wait", detInvokeParsed.data.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitDetInvoke.exitCode, 0, waitDetInvoke.stderr);
+
+        const statusDetInvoke = await runSourceCliCommand({
+          args: ["status", detInvokeParsed.data.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusDetInvoke.exitCode, 0, statusDetInvoke.stderr);
+        const statusDetData = parseStructuredData<{
+          readonly turn: {
+            readonly status: string;
+            readonly promptText?: string;
+            readonly resultText?: string;
+          };
+        }>(statusDetInvoke.stdout).data;
+        assert.equal(statusDetData.turn.status, "completed");
+        assert.equal(statusDetData.turn.promptText, trickyPrompt);
+        assert.equal(statusDetData.turn.resultText, "matched-tricky-exact");
+
+        const transcriptRes = await runSourceCliCommand({
+          args: ["transcript", detInvokeParsed.data.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(transcriptRes.exitCode, 0, transcriptRes.stderr);
+        const userEntryIndex = parseStructuredData<{
+          readonly items: readonly {
+            readonly entryId: string;
+            readonly kind: string;
+            readonly turnId?: string;
+          }[];
+        }>(transcriptRes.stdout).data.items.find(
+          (e) =>
+            e.kind === "user_prompt" &&
+            e.turnId === detInvokeParsed.data.turnId,
+        );
+        assert.ok(userEntryIndex !== undefined);
+        const entryRes = await runSourceCliCommand({
+          args: [
+            "entry",
+            userEntryIndex.entryId,
+            "--session",
+            detInvokeParsed.data.sessionId,
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(entryRes.exitCode, 0, entryRes.stderr);
+        assert.equal(
+          parseStructuredData<{ readonly contentText?: string }>(
+            entryRes.stdout,
+          ).data.contentText,
+          trickyPrompt,
+        );
+
+        // 2. Foreground `send` on that existing session via --prompt-stdin (preserving CRLF + trailing newline).
+        const fgSend = await runSourceCliCommand({
+          args: ["send", detInvokeParsed.data.sessionId, "--prompt-stdin"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: sendFgPrompt,
+        });
+        assert.equal(fgSend.exitCode, 0, fgSend.stderr);
+        const fgSendParsed = parseStructuredData<{
+          readonly turnId: string;
+          readonly status: string;
+          readonly resultText?: string;
+        }>(fgSend.stdout);
+        assert.equal(fgSendParsed.variant, "completed");
+        assert.equal(fgSendParsed.data.resultText, "matched-send-fg-exact");
+
+        const statusFgSend = await runSourceCliCommand({
+          args: ["status", fgSendParsed.data.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusFgSend.exitCode, 0, statusFgSend.stderr);
+        assert.equal(
+          parseStructuredData<{
+            readonly turn: { readonly promptText?: string };
+          }>(statusFgSend.stdout).data.turn.promptText,
+          sendFgPrompt,
+        );
+
+        // 3. Real subprocess piping via spawnCliProcess: foreground `invoke` and `--detach` `send`.
+        const cliEntry = path.join(packageRoot, "src", "cli.ts");
+        const nodePrefix = [
+          "--disable-warning=ExperimentalWarning",
+          "--conditions=source",
+          cliEntry,
+        ];
+        const subInvoke = await spawnCliProcess({
+          executable: process.execPath,
+          prefix: nodePrefix,
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "--prompt-stdin",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: subprocInvokePrompt,
+        });
+        assert.equal(subInvoke.exitCode, 0, subInvoke.stderr);
+        const subInvokeData = parseStructuredData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly resultText?: string;
+        }>(subInvoke.stdout).data;
+        assert.equal(subInvokeData.resultText, "matched-subproc-invoke-exact");
+
+        const createdRes = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(createdRes.exitCode, 0, createdRes.stderr);
+        const createdSid = parseStructuredData<{ readonly sessionId: string }>(
+          createdRes.stdout,
+        ).data.sessionId;
+
+        const subSendDetach = await spawnCliProcess({
+          executable: process.execPath,
+          prefix: nodePrefix,
+          args: ["send", createdSid, "--prompt-stdin", "--detach"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: subprocSendPrompt,
+        });
+        assert.equal(subSendDetach.exitCode, 0, subSendDetach.stderr);
+        const subSendData = parseStructuredData<{ readonly turnId: string }>(
+          subSendDetach.stdout,
+        ).data;
+        const waitSubSend = await runSourceCliCommand({
+          args: ["wait", subSendData.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitSubSend.exitCode, 0, waitSubSend.stderr);
+
+        const execLog = readFileSync(turnExecLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                readonly sessionId: string;
+                readonly prompt: string;
+              },
+          );
+        assert.deepStrictEqual(
+          execLog.map((entry) => entry.prompt),
+          [trickyPrompt, sendFgPrompt, subprocInvokePrompt, subprocSendPrompt],
+        );
+
+        for (const sid of [
+          detInvokeParsed.data.sessionId,
+          subInvokeData.sessionId,
+          createdSid,
+        ]) {
+          const closed = await runSourceCliCommand({
+            args: ["close", sid],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closed.exitCode, 0, closed.stderr);
+        }
+      });
+    },
+  );
+
+  void it(
+    "rejects empty, TTY, oversized, failing, managed, and aborted --prompt-stdin inputs without dispatching turns",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const turnExecLogPath = path.join(envCtx.rootDir, "reject-exec.jsonl");
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          turnExecLogPath,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [{ resultText: "should-not-execute" }],
+        });
+
+        // Create an open session so we can verify `send --prompt-stdin` rejection leaves turnCount=0.
+        const created = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(created.exitCode, 0, created.stderr);
+        const sessionId = parseStructuredData<{ readonly sessionId: string }>(
+          created.stdout,
+        ).data.sessionId;
+
+        const coldStateDir = path.join(envCtx.rootDir, "stdin-reject-cold");
+        const coldSockDir = mkdtempSync(path.join(tmpdir(), "src-"));
+        const coldEnv = {
+          ...envCtx.env,
+          STAR_STATE_DIR: coldStateDir,
+          STAR_SOCKET_PATH: path.join(coldSockDir, "d.sock"),
+        };
+
+        try {
+          // 1. Empty 0-byte stdin (string, empty AsyncIterable, subprocess empty pipe, subprocess closed/ignored stdin).
+          const emptyIter: AsyncIterable<Uint8Array> = {
+            async *[Symbol.asyncIterator]() {
+              yield new Uint8Array(0);
+            },
+          };
+          for (const emptyInput of ["", emptyIter]) {
+            const emptyInvoke = await runSourceCliCommand({
+              args: [
+                "invoke",
+                "--harness",
+                "mcode",
+                "--model",
+                "acme/shared-model",
+                "--workspace",
+                "inherit",
+                "--prompt-stdin",
+              ],
+              cwd: envCtx.repoDir,
+              env: coldEnv,
+              stdin: emptyInput,
+            });
+            assert.equal(emptyInvoke.exitCode, 1);
+            assert.equal(emptyInvoke.stdout, "");
+            const err = JSON.parse(emptyInvoke.stderr) as {
+              readonly variant: string;
+              readonly data: { readonly code: string };
+            };
+            assert.equal(err.variant, "rejected");
+            assert.equal(err.data.code, "INVALID_ARGUMENT");
+          }
+
+          const emptySendText = await runSourceCliCommand({
+            args: ["send", sessionId, "--prompt-stdin", "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdin: "",
+          });
+          assert.equal(emptySendText.exitCode, 1);
+          assert.equal(emptySendText.stdout, "");
+          assert.throws(() => JSON.parse(emptySendText.stderr));
+          assert.match(emptySendText.stderr, /empty/iu);
+
+          // Real subprocess with empty stdin and with ignored stdin (/dev/null EOF).
+          const cliEntry = path.join(packageRoot, "src", "cli.ts");
+          const nodePrefix = [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            cliEntry,
+          ];
+          const subEmpty = await spawnCliProcess({
+            executable: process.execPath,
+            prefix: nodePrefix,
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-stdin",
+            ],
+            cwd: envCtx.repoDir,
+            env: coldEnv,
+            stdin: "",
+          });
+          assert.equal(subEmpty.exitCode, 1);
+          assert.equal(
+            (
+              JSON.parse(subEmpty.stderr) as {
+                readonly data: { readonly code: string };
+              }
+            ).data.code,
+            "INVALID_ARGUMENT",
+          );
+
+          const subIgnored = await spawnCliProcess({
+            executable: process.execPath,
+            prefix: nodePrefix,
+            args: ["send", sessionId, "--prompt-stdin"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(subIgnored.exitCode, 1);
+          assert.equal(
+            (
+              JSON.parse(subIgnored.stderr) as {
+                readonly data: { readonly code: string };
+              }
+            ).data.code,
+            "INVALID_ARGUMENT",
+          );
+
+          // 2. Interactive TTY stdin must reject immediately without reading or hanging.
+          let ttyIteratorCalled = false;
+          const ttyStdin = Object.assign(
+            {
+              [Symbol.asyncIterator]() {
+                ttyIteratorCalled = true;
+                return {
+                  async next() {
+                    return { value: undefined, done: true as const };
+                  },
+                };
+              },
+            },
+            { isTTY: true },
+          );
+          const ttyInvoke = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-stdin",
+            ],
+            cwd: envCtx.repoDir,
+            env: coldEnv,
+            stdin: ttyStdin,
+          });
+          assert.equal(ttyInvoke.exitCode, 1);
+          assert.equal(ttyIteratorCalled, false);
+          assert.equal(
+            (
+              JSON.parse(ttyInvoke.stderr) as {
+                readonly data: { readonly code: string };
+              }
+            ).data.code,
+            "INVALID_ARGUMENT",
+          );
+
+          const ttySend = await runSourceCliCommand({
+            args: ["send", sessionId, "--prompt-stdin"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdin: ttyStdin,
+          });
+          assert.equal(ttySend.exitCode, 1);
+          assert.equal(ttyIteratorCalled, false);
+
+          // 3. Stream read error after partial chunk fails with exit 1 (never 70) and never leaks partial content.
+          const failingStdin: AsyncIterable<string> = {
+            [Symbol.asyncIterator]() {
+              let count = 0;
+              return {
+                async next() {
+                  count += 1;
+                  if (count === 1) {
+                    return {
+                      value: "partial_prompt_secret_marker_",
+                      done: false,
+                    };
+                  }
+                  throw new Error("simulated stdin EIO");
+                },
+                async return() {
+                  return { value: undefined, done: true };
+                },
+              };
+            },
+          };
+          const streamErrInvoke = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-stdin",
+            ],
+            cwd: envCtx.repoDir,
+            env: coldEnv,
+            stdin: failingStdin,
+          });
+          assert.equal(streamErrInvoke.exitCode, 1);
+          assert.equal(
+            streamErrInvoke.stderr.includes("partial_prompt_secret_marker_"),
+            false,
+          );
+          assert.equal(
+            (
+              JSON.parse(streamErrInvoke.stderr) as {
+                readonly data: { readonly code: string };
+              }
+            ).data.code,
+            "INVALID_ARGUMENT",
+          );
+
+          // 4. Oversized stdin (> 16 MiB) stops stream and rejects without dispatching.
+          let oversizedReturned = false;
+          const bigChunk = new Uint8Array(4 * 1024 * 1024);
+          const oversizedStdin: AsyncIterable<Uint8Array> = {
+            [Symbol.asyncIterator]() {
+              let count = 0;
+              return {
+                async next() {
+                  count += 1;
+                  if (count <= 5) {
+                    return { value: bigChunk, done: false };
+                  }
+                  return { value: undefined, done: true };
+                },
+                async return() {
+                  oversizedReturned = true;
+                  return { value: undefined, done: true };
+                },
+              };
+            },
+          };
+          const oversizedRes = await runSourceCliCommand({
+            args: ["send", sessionId, "--prompt-stdin"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdin: oversizedStdin,
+          });
+          assert.equal(oversizedRes.exitCode, 1);
+          assert.equal(oversizedReturned, true);
+          assert.equal(
+            (
+              JSON.parse(oversizedRes.stderr) as {
+                readonly data: { readonly code: string };
+              }
+            ).data.code,
+            "INVALID_ARGUMENT",
+          );
+
+          // 5. Pre-accept AbortSignal (already aborted + mid-read abort on hanging stream + subprocess SIGTERM).
+          const preAborted = new AbortController();
+          preAborted.abort("SIGINT");
+          let preAbortedStreamRead = false;
+          const preAbortRes = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-stdin",
+            ],
+            cwd: envCtx.repoDir,
+            env: coldEnv,
+            signal: preAborted.signal,
+            stdin: {
+              [Symbol.asyncIterator]() {
+                preAbortedStreamRead = true;
+                return {
+                  async next() {
+                    return { value: "unused", done: false };
+                  },
+                };
+              },
+            },
+          });
+          assert.equal(preAbortRes.exitCode, 1);
+          assert.equal(preAbortedStreamRead, false);
+          const preAbortBody = JSON.parse(preAbortRes.stderr) as {
+            readonly variant: string;
+            readonly data: { readonly code: string };
+          };
+          assert.equal(preAbortBody.variant, "aborted");
+          assert.equal(preAbortBody.data.code, "OPERATION_ABORTED");
+
+          const midReadAc = new AbortController();
+          let midReadReturned = false;
+          const hangingStdin: AsyncIterable<string> = {
+            [Symbol.asyncIterator]() {
+              let count = 0;
+              let cancelPending: (() => void) | undefined;
+              return {
+                async next() {
+                  count += 1;
+                  if (count === 1) {
+                    return { value: "partial_hanging_prompt", done: false };
+                  }
+                  return await new Promise<IteratorResult<string>>(
+                    (resolve) => {
+                      cancelPending = () =>
+                        resolve({ value: undefined, done: true });
+                    },
+                  );
+                },
+                async return() {
+                  midReadReturned = true;
+                  cancelPending?.();
+                  return { value: undefined, done: true };
+                },
+              };
+            },
+          };
+          const midAbortPromise = runSourceCliCommand({
+            args: ["send", sessionId, "--prompt-stdin"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdin: hangingStdin,
+            signal: midReadAc.signal,
+          });
+          setTimeout(() => midReadAc.abort("SIGTERM"), 25);
+          const midAbortRes = await midAbortPromise;
+          assert.equal(midAbortRes.exitCode, 1);
+          assert.equal(midReadReturned, true);
+          const midAbortBody = JSON.parse(midAbortRes.stderr) as {
+            readonly variant: string;
+            readonly data: { readonly code: string };
+          };
+          assert.equal(midAbortBody.variant, "aborted");
+          assert.equal(midAbortBody.data.code, "OPERATION_ABORTED");
+
+          // Subprocess open stdin pipe + SIGTERM exits cleanly with exitCode 1 (not hanging or 70).
+          const preloadPath = path.join(
+            envCtx.rootDir,
+            "prompt-stdin-preload.mjs",
+          );
+          writeFileSync(
+            preloadPath,
+            [
+              'import fs from "node:fs";',
+              'process.stdin.once("newListener", (event) => {',
+              '  if (event === "readable" || event === "data") {',
+              "    setImmediate(() => {",
+              '      fs.writeSync(3, "ready\\n");',
+              "    });",
+              "  }",
+              "});",
+              "",
+            ].join("\n"),
+            "utf8",
+          );
+          const subChild = spawn(
+            process.execPath,
+            [
+              "--disable-warning=ExperimentalWarning",
+              "--conditions=source",
+              "--import",
+              preloadPath,
+              cliEntry,
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-stdin",
+            ],
+            {
+              cwd: envCtx.repoDir,
+              env: coldEnv,
+              stdio: ["pipe", "pipe", "pipe", "pipe"],
+            },
+          );
+          let subStdout = "";
+          let subStderr = "";
+          subChild.stdout?.setEncoding("utf8");
+          subChild.stderr?.setEncoding("utf8");
+          subChild.stdout?.on("data", (chunk: string) => {
+            subStdout += chunk;
+          });
+          subChild.stderr?.on("data", (chunk: string) => {
+            subStderr += chunk;
+          });
+          const readyPipe = subChild.stdio[3];
+          const sigtermExit = await new Promise<{
+            readonly code: number | null;
+            readonly signal: NodeJS.Signals | null;
+          }>((resolve, reject) => {
+            const killer = setTimeout(() => {
+              subChild.kill("SIGKILL");
+              reject(
+                new Error(
+                  "CLI subprocess hung on --prompt-stdin read after SIGTERM",
+                ),
+              );
+            }, 10_000);
+            let readyBuf = "";
+            let signaled = false;
+            readyPipe?.on("data", (chunk: unknown) => {
+              readyBuf += Buffer.isBuffer(chunk)
+                ? chunk.toString("utf8")
+                : String(chunk);
+              if (!signaled && readyBuf.includes("ready")) {
+                signaled = true;
+                subChild.kill("SIGTERM");
+              }
+            });
+            subChild.once("error", (err) => {
+              clearTimeout(killer);
+              reject(err);
+            });
+            subChild.once("close", (code, sig) => {
+              clearTimeout(killer);
+              resolve({ code, signal: sig });
+            });
+          });
+          assert.equal(sigtermExit.signal, null);
+          assert.equal(
+            sigtermExit.code,
+            1,
+            `stdout=${subStdout} stderr=${subStderr}`,
+          );
+          const subAbortBody = JSON.parse(subStderr) as {
+            readonly variant: string;
+            readonly data: { readonly code: string };
+          };
+          assert.equal(subAbortBody.variant, "aborted");
+          assert.equal(subAbortBody.data.code, "OPERATION_ABORTED");
+
+          // 6. Existing inline `-p ""` validation still exits 2 (usageFailure).
+          for (const emptyFlagArgs of [
+            [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "-p",
+              "",
+            ],
+            ["send", sessionId, "-p", ""],
+          ]) {
+            const emptyFlagRes = await runSourceCliCommand({
+              args: emptyFlagArgs,
+              cwd: envCtx.repoDir,
+              env: coldEnv,
+            });
+            assert.equal(emptyFlagRes.exitCode, 2);
+            assert.equal(
+              (JSON.parse(emptyFlagRes.stderr) as { readonly kind: string })
+                .kind,
+              "usageFailure",
+            );
+          }
+
+          // 7. STAR_MANAGED=1 / "true" + --output text still rejects prior to parsing or reading stdin.
+          let managedStdinRead = false;
+          const managedStdinSpy: AsyncIterable<string> = {
+            [Symbol.asyncIterator]() {
+              managedStdinRead = true;
+              return {
+                async next() {
+                  return {
+                    value: "managed_secret_prompt",
+                    done: false as const,
+                  };
+                },
+              };
+            },
+          };
+          for (const managedArgs of [
+            [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-stdin",
+            ],
+            ["send", sessionId, "--prompt-stdin", "--output", "text"],
+          ]) {
+            const managedRes = await runSourceCliCommand({
+              args: managedArgs,
+              cwd: envCtx.repoDir,
+              env: { ...coldEnv, STAR_MANAGED: "true" },
+              stdin: managedStdinSpy,
+            });
+            assert.equal(managedRes.exitCode, 1);
+            assert.equal(managedRes.stdout, "");
+            assert.equal(managedStdinRead, false);
+            const managedErr = JSON.parse(managedRes.stderr) as {
+              readonly schemaVersion: string;
+              readonly outputMode: string;
+              readonly variant: string;
+              readonly data: { readonly code: string };
+            };
+            assert.equal(managedErr.schemaVersion, "3");
+            assert.equal(managedErr.outputMode, "structured");
+            assert.equal(managedErr.variant, "managedForbidden");
+            assert.equal(managedErr.data.code, "MANAGED_RECURSION_FORBIDDEN");
+          }
+
+          // Verify zero daemon/turn side effects occurred across all rejected cases.
+          assert.equal(existsSync(coldStateDir), false);
+          assert.equal(existsSync(turnExecLogPath), false);
+          const sesStatus = await runSourceCliCommand({
+            args: ["status", sessionId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(sesStatus.exitCode, 0, sesStatus.stderr);
+          assert.equal(
+            parseStructuredData<{
+              readonly session: { readonly turnCount: number };
+            }>(sesStatus.stdout).data.session.turnCount,
+            0,
+          );
+        } finally {
+          rmSync(coldSockDir, { recursive: true, force: true });
+        }
+
+        const closeRes = await runSourceCliCommand({
+          args: ["close", sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+      });
+    },
+  );
+
+  void it(
+    "preserves --request-id idempotency across --prompt and --prompt-stdin switches and rejects character or trailing-newline mutations",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const turnExecLogPath = path.join(envCtx.rootDir, "idemp-exec.jsonl");
+        const invokePromptWithNl =
+          "line-one\nline-two 'quoted' \"here\"\ntrailing\n";
+        const invokePromptWithoutNl =
+          "line-one\nline-two 'quoted' \"here\"\ntrailing";
+        const invokePromptEditedChar =
+          "line-one\nline-two 'quoted' \"here\"\ntrailing!\n";
+        const sendPromptWithNl = "send-alpha\nsend-beta\n";
+        const sendPromptWithoutNl = "send-alpha\nsend-beta";
+        const sendPromptExtraNl = "send-alpha\nsend-beta\n\n";
+        const sendPromptTwo = "send-gamma\ndelta\n";
+
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          turnExecLogPath,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: invokePromptWithNl,
+              resultText: "invoke-idemp-ok",
+            },
+            {
+              matchPrompt: sendPromptWithNl,
+              resultText: "send-idemp-ok",
+            },
+            {
+              matchPrompt: sendPromptTwo,
+              resultText: "send-two-ok",
+            },
+          ],
+        });
+
+        // 1. invoke: `-p` -> `--prompt-stdin` replay (foreground & --detach), conflict on stripped trailing newline or edited char.
+        const inv1 = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            invokePromptWithNl,
+            "--request-id",
+            "req-idemp-invoke-1",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(inv1.exitCode, 0, inv1.stderr);
+        const inv1Data = parseStructuredData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly reused: boolean;
+          readonly idempotentReplay: boolean;
+        }>(inv1.stdout).data;
+        assert.equal(inv1Data.reused, false);
+        assert.equal(inv1Data.idempotentReplay, false);
+
+        for (const extraFlags of [[], ["--detach"]] as const) {
+          const replayViaStdin = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-stdin",
+              "--request-id",
+              "req-idemp-invoke-1",
+              ...extraFlags,
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdin: invokePromptWithNl,
+          });
+          assert.equal(replayViaStdin.exitCode, 0, replayViaStdin.stderr);
+          const replayData = parseStructuredData<{
+            readonly sessionId: string;
+            readonly turnId: string;
+            readonly reused: boolean;
+            readonly idempotentReplay: boolean;
+          }>(replayViaStdin.stdout).data;
+          assert.equal(replayData.sessionId, inv1Data.sessionId);
+          assert.equal(replayData.turnId, inv1Data.turnId);
+          assert.equal(replayData.reused, true);
+          assert.equal(replayData.idempotentReplay, true);
+        }
+
+        for (const mutatedPrompt of [
+          invokePromptWithoutNl,
+          invokePromptEditedChar,
+        ]) {
+          const conflictInvoke = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt-stdin",
+              "--request-id",
+              "req-idemp-invoke-1",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+            stdin: mutatedPrompt,
+          });
+          assert.equal(conflictInvoke.exitCode, 1);
+          const conflictBody = JSON.parse(conflictInvoke.stderr) as {
+            readonly variant: string;
+            readonly data: {
+              readonly code: string;
+              readonly sessionId?: string;
+              readonly turnId?: string;
+            };
+          };
+          assert.equal(conflictBody.variant, "conflict");
+          assert.equal(conflictBody.data.code, "IDEMPOTENCY_CONFLICT");
+          assert.equal(conflictBody.data.sessionId, inv1Data.sessionId);
+          assert.equal(conflictBody.data.turnId, inv1Data.turnId);
+        }
+
+        // 2. invoke reverse direction: `--prompt-stdin` -> `--prompt`.
+        const inv2 = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "--prompt-stdin",
+            "--request-id",
+            "req-idemp-invoke-2",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: invokePromptWithNl,
+        });
+        assert.equal(inv2.exitCode, 0, inv2.stderr);
+        const inv2Data = parseStructuredData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly reused: boolean;
+        }>(inv2.stdout).data;
+        assert.equal(inv2Data.reused, false);
+        assert.notEqual(inv2Data.sessionId, inv1Data.sessionId);
+
+        const replayInv2ViaFlag = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "--prompt",
+            invokePromptWithNl,
+            "--request-id",
+            "req-idemp-invoke-2",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(replayInv2ViaFlag.exitCode, 0, replayInv2ViaFlag.stderr);
+        const replayInv2Data = parseStructuredData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly reused: boolean;
+          readonly idempotentReplay: boolean;
+        }>(replayInv2ViaFlag.stdout).data;
+        assert.equal(replayInv2Data.sessionId, inv2Data.sessionId);
+        assert.equal(replayInv2Data.turnId, inv2Data.turnId);
+        assert.equal(replayInv2Data.reused, true);
+        assert.equal(replayInv2Data.idempotentReplay, true);
+
+        // 3. send on existing session: `--prompt-stdin` -> `--prompt` replay, and conflict on newline mutation.
+        const send1 = await runSourceCliCommand({
+          args: [
+            "send",
+            inv1Data.sessionId,
+            "--prompt-stdin",
+            "--request-id",
+            "req-idemp-send-1",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: sendPromptWithNl,
+        });
+        assert.equal(send1.exitCode, 0, send1.stderr);
+        const send1Data = parseStructuredData<{
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly reused: boolean;
+        }>(send1.stdout).data;
+        assert.equal(send1Data.reused, false);
+
+        for (const extraFlags of [[], ["--detach"]] as const) {
+          const replaySendViaFlag = await runSourceCliCommand({
+            args: [
+              "send",
+              inv1Data.sessionId,
+              "--prompt",
+              sendPromptWithNl,
+              "--request-id",
+              "req-idemp-send-1",
+              ...extraFlags,
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(replaySendViaFlag.exitCode, 0, replaySendViaFlag.stderr);
+          const replayData = parseStructuredData<{
+            readonly sessionId: string;
+            readonly turnId: string;
+            readonly reused: boolean;
+            readonly idempotentReplay: boolean;
+          }>(replaySendViaFlag.stdout).data;
+          assert.equal(replayData.sessionId, inv1Data.sessionId);
+          assert.equal(replayData.turnId, send1Data.turnId);
+          assert.equal(replayData.reused, true);
+          assert.equal(replayData.idempotentReplay, true);
+        }
+
+        const conflictSendFlag = await runSourceCliCommand({
+          args: [
+            "send",
+            inv1Data.sessionId,
+            "-p",
+            sendPromptWithoutNl,
+            "--request-id",
+            "req-idemp-send-1",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(conflictSendFlag.exitCode, 1);
+        assert.equal(
+          (
+            JSON.parse(conflictSendFlag.stderr) as {
+              readonly variant: string;
+              readonly data: { readonly code: string };
+            }
+          ).data.code,
+          "IDEMPOTENCY_CONFLICT",
+        );
+
+        const conflictSendExtraNl = await runSourceCliCommand({
+          args: [
+            "send",
+            inv1Data.sessionId,
+            "--prompt-stdin",
+            "--request-id",
+            "req-idemp-send-1",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: sendPromptExtraNl,
+        });
+        assert.equal(conflictSendExtraNl.exitCode, 1);
+        assert.equal(
+          (
+            JSON.parse(conflictSendExtraNl.stderr) as {
+              readonly data: { readonly code: string };
+            }
+          ).data.code,
+          "IDEMPOTENCY_CONFLICT",
+        );
+
+        // 4. send reverse direction: `-p` -> `--prompt-stdin`.
+        const send2 = await runSourceCliCommand({
+          args: [
+            "send",
+            inv1Data.sessionId,
+            "-p",
+            sendPromptTwo,
+            "--request-id",
+            "req-idemp-send-2",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(send2.exitCode, 0, send2.stderr);
+        const send2Data = parseStructuredData<{
+          readonly turnId: string;
+          readonly reused: boolean;
+        }>(send2.stdout).data;
+        assert.equal(send2Data.reused, false);
+
+        const replaySend2Stdin = await runSourceCliCommand({
+          args: [
+            "send",
+            inv1Data.sessionId,
+            "--prompt-stdin",
+            "--request-id",
+            "req-idemp-send-2",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: sendPromptTwo,
+        });
+        assert.equal(replaySend2Stdin.exitCode, 0, replaySend2Stdin.stderr);
+        const replaySend2Data = parseStructuredData<{
+          readonly turnId: string;
+          readonly reused: boolean;
+          readonly idempotentReplay: boolean;
+        }>(replaySend2Stdin.stdout).data;
+        assert.equal(replaySend2Data.turnId, send2Data.turnId);
+        assert.equal(replaySend2Data.reused, true);
+        assert.equal(replaySend2Data.idempotentReplay, true);
+
+        // Confirm exactly 4 turn executions happened (no duplicate dispatches on any replay or conflict).
+        const execPrompts = readFileSync(turnExecLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .map(
+            (line) => (JSON.parse(line) as { readonly prompt: string }).prompt,
+          );
+        assert.deepStrictEqual(execPrompts, [
+          invokePromptWithNl,
+          invokePromptWithNl,
+          sendPromptWithNl,
+          sendPromptTwo,
+        ]);
+
+        for (const sid of [inv1Data.sessionId, inv2Data.sessionId]) {
+          const closeRes = await runSourceCliCommand({
+            args: ["close", sid],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closeRes.exitCode, 0, closeRes.stderr);
         }
       });
     },
