@@ -222,7 +222,6 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
         HOME: homeDir,
         STAR_FAKE_ACP_CONFIG: fakeCfgPath,
       });
-      delete baseEnv.STAR_HUB_URL;
 
       let daemon1Pid: number | undefined;
 
@@ -524,7 +523,6 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
         HOME: homeDir,
       });
       delete baseEnv.STAR_NODE_NAME;
-      delete baseEnv.STAR_HUB_URL;
 
       const pids: number[] = [];
       t.after(async () => {
@@ -627,7 +625,6 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
         STAR_SOCKET_PATH: sockPath,
         STAR_NODE_NAME: "sdk-daemon-node",
       });
-      delete env.STAR_HUB_URL;
 
       const pidsToStop: number[] = [];
       t.after(async () => {
@@ -1127,7 +1124,6 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
         STAR_SOCKET_PATH: sockPath,
       });
       delete env.STAR_NODE_NAME;
-      delete env.STAR_HUB_URL;
 
       const pidsToStop: number[] = [];
       t.after(async () => {
@@ -1484,7 +1480,6 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
         STAR_SOCKET_PATH: sockPath,
       });
       delete baseEnv.STAR_NODE_NAME;
-      delete baseEnv.STAR_HUB_URL;
 
       const pidsToStop: number[] = [];
       t.after(async () => {
@@ -1676,7 +1671,6 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
         STAR_SOCKET_PATH: sockPath,
         STAR_NODE_NAME: "cli-rpc-node",
       });
-      delete env.STAR_HUB_URL;
 
       const pidsToStop: number[] = [];
       t.after(async () => {

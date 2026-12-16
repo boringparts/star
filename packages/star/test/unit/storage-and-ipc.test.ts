@@ -20,6 +20,7 @@ import { describe, it } from "node:test";
 
 import { canonicalSha256, portableExportRecordSchema } from "@star/protocol";
 
+import { buildManagedHarnessEnv } from "../../src/adapters/env.ts";
 import { createDaemonApp } from "../../src/daemon/app.ts";
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import {
@@ -103,12 +104,16 @@ void describe("IPC endpoint and SQLite storage", () => {
     );
   });
 
-  void it("strips host STAR_WORKTREES_DIR, STAR_STATE_DIR, and STAR_SOCKET_PATH in sanitizeIsolatedBaseEnv before applying overrides", () => {
+  void it("strips host STAR_WORKTREES_DIR, STAR_STATE_DIR, STAR_SOCKET_PATH, and STAR_HUB_* in sanitizeIsolatedBaseEnv and buildManagedHarnessEnv", () => {
     const cleaned = sanitizeIsolatedBaseEnv({
       PATH: "/usr/bin",
       STAR_WORKTREES_DIR: "/host/leaked-worktrees",
       STAR_STATE_DIR: "/host/leaked-state",
       STAR_SOCKET_PATH: "/host/leaked.sock",
+      STAR_HUB_INGEST_URL: "http://host-hub-ingest.local",
+      STAR_HUB_INGEST_TOKEN: "tok-ingest",
+      STAR_HUB_READ_URL: "http://host-hub-read.local",
+      STAR_HUB_READ_TOKEN: "tok-read",
       STAR_HUB_URL: "http://host-hub.local",
       STAR_MANAGED: "1",
       STAR_FAKE_ACP_CONFIG: "/host/fake.json",
@@ -117,9 +122,31 @@ void describe("IPC endpoint and SQLite storage", () => {
     assert.equal(cleaned.STAR_WORKTREES_DIR, undefined);
     assert.equal(cleaned.STAR_STATE_DIR, undefined);
     assert.equal(cleaned.STAR_SOCKET_PATH, undefined);
+    assert.equal(cleaned.STAR_HUB_INGEST_URL, undefined);
+    assert.equal(cleaned.STAR_HUB_INGEST_TOKEN, undefined);
+    assert.equal(cleaned.STAR_HUB_READ_URL, undefined);
+    assert.equal(cleaned.STAR_HUB_READ_TOKEN, undefined);
     assert.equal(cleaned.STAR_HUB_URL, undefined);
     assert.equal(cleaned.STAR_MANAGED, undefined);
     assert.equal(cleaned.STAR_FAKE_ACP_CONFIG, undefined);
+
+    const managedEnv = buildManagedHarnessEnv({
+      PATH: "/usr/bin",
+      STAR_HUB_INGEST_URL: "http://hub-a.local",
+      STAR_HUB_INGEST_TOKEN: "tok-ingest-secret",
+      STAR_HUB_READ_URL: "http://hub-b.local",
+      STAR_HUB_READ_TOKEN: "tok-read-secret",
+      STAR_HUB_EXTRA: "extra-secret",
+      CODEX_THREAD_ID: "parent-thread",
+    });
+    assert.equal(managedEnv.PATH, "/usr/bin");
+    assert.equal(managedEnv.STAR_MANAGED, "1");
+    assert.equal(managedEnv.STAR_HUB_INGEST_URL, undefined);
+    assert.equal(managedEnv.STAR_HUB_INGEST_TOKEN, undefined);
+    assert.equal(managedEnv.STAR_HUB_READ_URL, undefined);
+    assert.equal(managedEnv.STAR_HUB_READ_TOKEN, undefined);
+    assert.equal(managedEnv.STAR_HUB_EXTRA, undefined);
+    assert.equal(managedEnv.CODEX_THREAD_ID, undefined);
 
     const withOverrides = sanitizeIsolatedBaseEnv(
       {

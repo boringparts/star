@@ -999,8 +999,6 @@ export function inspectCallerArchiveEnv(
   const ingestTokenFingerprint = hasIngestToken
     ? fingerprintToken(rawIngest)
     : undefined;
-  const rawRead = env.STAR_HUB_READ_TOKEN;
-  const hasReadToken = typeof rawRead === "string" && rawRead.trim().length > 0;
   const nodeNameCheck = validateNodeNameEnv(env);
   const errors: string[] = [];
   if (!archive.ok) {
@@ -1016,7 +1014,6 @@ export function inspectCallerArchiveEnv(
       ? { hubUrl: archive.archiveHubUrl }
       : {}),
     hasIngestToken,
-    hasReadToken,
     ...(ingestTokenFingerprint !== undefined ? { ingestTokenFingerprint } : {}),
     ...(nodeNameCheck.ok && nodeNameCheck.nodeName !== undefined
       ? { nodeName: nodeNameCheck.nodeName }
@@ -1095,11 +1092,11 @@ export function buildDoctorConfigReport(options: {
   if (options.callerEnv.archiveMode === "hub") {
     if (options.effective.archiveMode !== "hub") {
       diffReasons.push(
-        `caller env sets STAR_HUB_URL='${options.callerEnv.hubUrl ?? ""}' while effective archiveMode is local_only`,
+        `caller env sets STAR_HUB_INGEST_URL='${options.callerEnv.hubUrl ?? ""}' while effective archiveMode is local_only`,
       );
     } else if (options.callerEnv.hubUrl !== options.effective.archiveHubUrl) {
       diffReasons.push(
-        `caller STAR_HUB_URL '${options.callerEnv.hubUrl ?? ""}' differs from effective archiveHubUrl '${options.effective.archiveHubUrl ?? ""}'`,
+        `caller STAR_HUB_INGEST_URL '${options.callerEnv.hubUrl ?? ""}' differs from effective archiveHubUrl '${options.effective.archiveHubUrl ?? ""}'`,
       );
     } else if (
       options.callerEnv.hasIngestToken &&

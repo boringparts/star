@@ -512,6 +512,7 @@ export class DaemonCoordinator {
         }
       >;
       observedAt: string;
+      hasFullSnapshot: boolean;
     }
   >();
   readonly #telemetryCatalogByCwd = new Map<string, RawCatalog>();
@@ -736,10 +737,48 @@ export class DaemonCoordinator {
                 daemonEnv: this.#daemonEnv,
                 adapters: this.#adapters,
               }).then((catalog) => {
-                const withCwd: RawCatalog = {
+                let withCwd: RawCatalog = {
                   ...catalog,
                   observedCwd: warmCwd,
                 };
+                const cachedEntries =
+                  this.#cachedCatalogByCwd.get(warmCwd)?.entries;
+                if (cachedEntries !== undefined && cachedEntries.size > 0) {
+                  const newerEntries = [...cachedEntries.entries()].filter(
+                    ([, entry]) =>
+                      entry.outcome.health.observedAt > withCwd.observedAt,
+                  );
+                  if (newerEntries.length > 0) {
+                    const replaced = new Set(newerEntries.map(([h]) => h));
+                    const latestObservedAt = newerEntries.reduce(
+                      (acc, [, entry]) =>
+                        entry.outcome.health.observedAt > acc
+                          ? entry.outcome.health.observedAt
+                          : acc,
+                      withCwd.observedAt,
+                    );
+                    withCwd = {
+                      ...withCwd,
+                      observedAt: latestObservedAt,
+                      harnesses: [
+                        ...withCwd.harnesses.filter(
+                          (h) => !replaced.has(h.harness),
+                        ),
+                        ...newerEntries.map(
+                          ([, entry]) => entry.outcome.health,
+                        ),
+                      ],
+                      models: [
+                        ...withCwd.models.filter(
+                          (m) => !replaced.has(m.harness),
+                        ),
+                        ...newerEntries.flatMap(
+                          ([, entry]) => entry.outcome.models,
+                        ),
+                      ],
+                    };
+                  }
+                }
                 this.#telemetryCatalogByCwd.set(warmCwd, withCwd);
                 this.#nodeReportedCwd = warmCwd;
                 this.#nodeReportedAt = withCwd.observedAt;
@@ -1156,7 +1195,7 @@ export class DaemonCoordinator {
     const telemetryCatalog = this.#telemetryCatalogByCwd.get(resolvedCwd);
 
     let catalog: RawCatalog | undefined;
-    if (dirCache !== undefined) {
+    if (dirCache !== undefined && dirCache.hasFullSnapshot) {
       const harnesses: HarnessHealth[] = [];
       const models: CatalogModel[] = [];
       for (const cached of dirCache.entries.values()) {
@@ -1538,7 +1577,6 @@ export class DaemonCoordinator {
       | "INVALID_HUB_URL"
       | "INVALID_HUB_INGEST_TOKEN"
       | "INCOMPLETE_HUB_ENV_PAIR"
-      | "HUB_READ_TOKEN_CANNOT_ARCHIVE"
       | "NODE_CONFIG_CORRUPT"
       | undefined;
 
@@ -2276,7 +2314,7 @@ export class DaemonCoordinator {
 
   #readCachedDirectoryCatalog(resolvedCwd: string): RawCatalog | undefined {
     const dirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
-    if (dirCache === undefined) {
+    if (dirCache === undefined || !dirCache.hasFullSnapshot) {
       return undefined;
     }
     const harnesses: HarnessHealth[] = [];
@@ -2297,21 +2335,37 @@ export class DaemonCoordinator {
   async #probeModelsForResolvedCwd(options: {
     readonly resolvedCwd: string;
     readonly refresh: boolean;
+    readonly harness?: string | undefined;
     readonly signal?: AbortSignal;
   }): Promise<RawCatalog> {
     throwIfAborted(options.signal);
     const start = performance.now();
-    const harnessNames: string[] = [...knownHarnessValues];
-    for (const extra of this.#adapters.keys()) {
-      if (!harnessNames.includes(extra)) {
-        harnessNames.push(extra);
+    const isFullProbe = options.harness === undefined;
+    const harnessNames: string[] =
+      options.harness !== undefined
+        ? [options.harness]
+        : [...knownHarnessValues];
+    if (options.harness === undefined) {
+      for (const extra of this.#adapters.keys()) {
+        if (!harnessNames.includes(extra)) {
+          harnessNames.push(extra);
+        }
       }
     }
 
     const existingDirCache = this.#cachedCatalogByCwd.get(options.resolvedCwd);
-    // Stage concurrent probe updates on a copy so an aborted call never leaves
-    // a partially mutated cache entry behind.
-    const targetEntries = new Map(existingDirCache?.entries);
+    // Stage probed updates separately so scoped queries merge cleanly into
+    // existing directory snapshots without clobbering sibling harnesses or
+    // promoting a partial cache into a full snapshot.
+    const updatedEntries = new Map<
+      string,
+      | {
+          readonly outcome: HarnessProbeOutcome;
+          readonly revision: number;
+          readonly monitored: boolean;
+        }
+      | undefined
+    >();
 
     let anyReprobed = false;
     const outcomes = await Promise.all(
@@ -2320,7 +2374,7 @@ export class DaemonCoordinator {
         const adapter = this.#adapters.get(harness);
         const monitored = adapter?.isCatalogMonitored?.() ?? true;
         const rev = adapter?.getCatalogRevision?.() ?? 0;
-        const cached = targetEntries.get(harness);
+        const cached = existingDirCache?.entries.get(harness);
         if (
           !options.refresh &&
           monitored &&
@@ -2330,7 +2384,6 @@ export class DaemonCoordinator {
         ) {
           return cached.outcome;
         }
-        anyReprobed = true;
         const outcome = await probeSingleHarness({
           harness,
           cwd: options.resolvedCwd,
@@ -2341,14 +2394,26 @@ export class DaemonCoordinator {
         });
         throwIfAborted(options.signal);
         if (outcome === undefined) {
-          targetEntries.delete(harness);
-          return undefined;
+          if (isFullProbe) {
+            updatedEntries.set(harness, undefined);
+            return undefined;
+          }
+          return {
+            health: {
+              harness,
+              status: "not_found",
+              message: `Unknown harness '${harness}'; no adapter is registered.`,
+              observedAt: new Date().toISOString(),
+            },
+            models: [],
+          } satisfies HarnessProbeOutcome;
         }
+        anyReprobed = true;
         const postMonitored = adapter?.isCatalogMonitored?.() ?? true;
         // Retain the latest probed outcome for background Hub telemetry even
         // when the adapter released its ephemeral lease, while marking
         // `monitored` so subsequent getModelsChecked() calls still re-probe live.
-        targetEntries.set(harness, {
+        updatedEntries.set(harness, {
           outcome,
           revision: adapter?.getCatalogRevision?.() ?? 0,
           monitored: postMonitored,
@@ -2359,35 +2424,60 @@ export class DaemonCoordinator {
     );
     throwIfAborted(options.signal);
 
+    const latestCache = this.#cachedCatalogByCwd.get(options.resolvedCwd);
     const observedAt =
-      anyReprobed || existingDirCache === undefined
+      anyReprobed || latestCache === undefined
         ? new Date().toISOString()
-        : existingDirCache.observedAt;
+        : latestCache.observedAt;
 
-    if (existingDirCache === undefined) {
-      const concurrentCache = this.#cachedCatalogByCwd.get(options.resolvedCwd);
-      if (concurrentCache === undefined) {
-        this.#cachedCatalogByCwd.set(options.resolvedCwd, {
-          entries: targetEntries,
-          observedAt,
-        });
-      } else {
-        const mergedEntries = new Map(concurrentCache.entries);
-        for (const [harness, entry] of targetEntries.entries()) {
-          if (!mergedEntries.has(harness)) {
-            mergedEntries.set(harness, entry);
-          }
+    if (
+      latestCache === undefined
+        ? updatedEntries.size > 0 || isFullProbe
+        : anyReprobed || (isFullProbe && !latestCache.hasFullSnapshot)
+    ) {
+      const mergedEntries = new Map(latestCache?.entries);
+      for (const [harness, entry] of updatedEntries.entries()) {
+        if (entry === undefined) {
+          mergedEntries.delete(harness);
+        } else {
+          mergedEntries.set(harness, entry);
         }
-        this.#cachedCatalogByCwd.set(options.resolvedCwd, {
-          entries: mergedEntries,
+      }
+      this.#cachedCatalogByCwd.set(options.resolvedCwd, {
+        entries: mergedEntries,
+        observedAt,
+        hasFullSnapshot: (latestCache?.hasFullSnapshot ?? false) || isFullProbe,
+      });
+    }
+
+    if (updatedEntries.size > 0) {
+      const existingTelemetry = this.#telemetryCatalogByCwd.get(
+        options.resolvedCwd,
+      );
+      if (existingTelemetry !== undefined) {
+        const replacedHarnesses = new Set(updatedEntries.keys());
+        const refreshedEntries = [...updatedEntries.values()].filter(
+          (entry): entry is NonNullable<typeof entry> => entry !== undefined,
+        );
+        const nextHarnesses = [
+          ...existingTelemetry.harnesses.filter(
+            (h) => !replacedHarnesses.has(h.harness),
+          ),
+          ...refreshedEntries.map((entry) => entry.outcome.health),
+        ];
+        const nextModels = [
+          ...existingTelemetry.models.filter(
+            (m) => !replacedHarnesses.has(m.harness),
+          ),
+          ...refreshedEntries.flatMap((entry) => entry.outcome.models),
+        ];
+        this.#telemetryCatalogByCwd.set(options.resolvedCwd, {
+          ...existingTelemetry,
           observedAt,
+          harnesses: nextHarnesses,
+          models: nextModels,
         });
       }
-    } else if (anyReprobed) {
-      this.#cachedCatalogByCwd.set(options.resolvedCwd, {
-        entries: targetEntries,
-        observedAt,
-      });
     }
 
     const harnesses: HarnessHealth[] = [];
@@ -2420,6 +2510,7 @@ export class DaemonCoordinator {
   async getModelsChecked(options: {
     readonly cwd: string;
     readonly refresh: boolean;
+    readonly harness?: string | undefined;
     readonly signal?: AbortSignal;
   }): Promise<
     | { readonly ok: true; readonly data: ModelsResponse }
@@ -2442,6 +2533,7 @@ export class DaemonCoordinator {
     const catalog = await this.#probeModelsForResolvedCwd({
       resolvedCwd,
       refresh: options.refresh,
+      ...(options.harness !== undefined ? { harness: options.harness } : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
     const archive = this.getArchiveConfig();
@@ -2539,6 +2631,8 @@ export class DaemonCoordinator {
         snapshotAvailable = true;
         snapshotStatus = "cached";
       } else {
+        const hasPartialScopedCache =
+          this.#cachedCatalogByCwd.get(observedCwd) !== undefined;
         catalog = {
           nodeId: this.#storage.nodeId,
           observedAt: new Date().toISOString(),
@@ -2548,8 +2642,9 @@ export class DaemonCoordinator {
         };
         snapshotAvailable = false;
         snapshotStatus = "missing_cold_cache";
-        snapshotMessage =
-          "No cached harness snapshot available for this directory; run 'star doctor' to probe harnesses.";
+        snapshotMessage = hasPartialScopedCache
+          ? "Harnesses have not been probed as a full catalog snapshot for this directory yet (only a scoped harness cache exists); run 'star doctor' to probe all harnesses."
+          : "Harnesses have not been probed for this directory yet (no cached harness snapshot available); run 'star doctor' to probe harnesses.";
       }
     }
 
@@ -2628,14 +2723,13 @@ export class DaemonCoordinator {
     const anyReady = snapshotAvailable && readyCount > 0;
     const archiveConfig = this.getArchiveConfig();
     const hasBlockingError =
-      !snapshotAvailable ||
       diagnostics.storage.capacityBlocked ||
       worktreeOwnership.status === "conflict" ||
       this.#configState === "corrupt" ||
       diskConfig.kind === "corrupt" ||
       identityAnchor.kind === "corrupt" ||
       !archiveConfig.ok ||
-      readyCount === 0;
+      (snapshotAvailable && readyCount === 0);
     const canDispatch =
       anyReady &&
       !diagnostics.storage.capacityBlocked &&
@@ -2684,13 +2778,15 @@ export class DaemonCoordinator {
 
     const overallStatus: DoctorOverallStatus = hasBlockingError
       ? "unhealthy"
-      : unavailableCount > 0 ||
-          configResult.warnings.length > 0 ||
-          hasPendingConfigChanges ||
-          configResult.configReport.callerEnv.differsFromEffective
-        ? "degraded"
-        : "ready";
-    const ok = overallStatus !== "unhealthy";
+      : !snapshotAvailable
+        ? "unknown"
+        : unavailableCount > 0 ||
+            configResult.warnings.length > 0 ||
+            hasPendingConfigChanges ||
+            configResult.configReport.callerEnv.differsFromEffective
+          ? "degraded"
+          : "ready";
+    const ok = overallStatus === "ready" || overallStatus === "degraded";
 
     return {
       ok: true,
@@ -3874,7 +3970,7 @@ export class DaemonCoordinator {
         if (existing.turnCount === 0) {
           // First turn validates strictly against the target fixed at `create`,
           // preserving the session's frozen archiveMode / archiveHubUrl even if
-          // node STAR_HUB_URL later changes or becomes invalid.
+          // node STAR_HUB_INGEST_URL later changes or becomes invalid.
           const validTarget = await this.#validateTargetForDirectory({
             harness: existing.executionTarget.harness,
             model: existing.executionTarget.model,
@@ -5252,7 +5348,10 @@ export class DaemonCoordinator {
 
   async listSessions(query: SessionListQuery): Promise<ListSessionsOutcome> {
     const allRepos = query.allRepos === "true";
-    const includeClosed = query.includeClosed === "true";
+    const effectiveIncludeClosed =
+      query.includeClosed === "true" ||
+      query.status === "closed" ||
+      query.status === "aborted";
 
     if (allRepos && query.cwd !== undefined) {
       return {
@@ -5305,7 +5404,7 @@ export class DaemonCoordinator {
       ...(repoRoot !== undefined ? { repoRoot } : {}),
       ...(resolvedCwd !== undefined ? { requestedCwd: resolvedCwd } : {}),
       allRepos,
-      includeClosed,
+      includeClosed: effectiveIncludeClosed,
       ...(query.status !== undefined ? { status: query.status } : {}),
       ...(query.harness !== undefined ? { harness: query.harness } : {}),
       ...(query.limit !== undefined ? { limit: query.limit } : {}),

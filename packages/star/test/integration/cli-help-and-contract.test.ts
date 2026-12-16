@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { z } from "zod";
+
 import {
   packageRoot,
   runSourceCliCommand,
@@ -84,6 +86,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         );
         assert.match(helpRes.stdout, /NO_TURNS_IN_SESSION|no turns/iu);
         assert.match(helpRes.stdout, /unknown/iu);
+        assert.match(helpRes.stdout, /--timeout-ms <ms>/u);
         assert.match(helpRes.stdout, /Examples/u);
 
         const inputSchemaRes = await runSourceCliCommand({
@@ -98,7 +101,9 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
               readonly properties: {
                 readonly all: { readonly default?: unknown };
                 readonly any: { readonly default?: unknown };
+                readonly timeoutMs?: { readonly type?: unknown };
               };
+              readonly required?: readonly string[];
             };
           };
         };
@@ -109,6 +114,91 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         assert.equal(
           inputDoc.input.inputSchema.properties.any.default,
           undefined,
+        );
+        assert.equal(
+          inputDoc.input.inputSchema.properties.timeoutMs?.type,
+          "string",
+        );
+        assert.equal(
+          inputDoc.input.inputSchema.required?.includes("timeoutMs") ?? false,
+          false,
+        );
+
+        // Foreground `invoke` and `send` MUST NOT expose `--timeout-ms` / `timeoutMs`.
+        for (const cmd of ["invoke", "send"] as const) {
+          const cmdHelp = await runSourceCliCommand({
+            args: [cmd, "--help"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cmdHelp.exitCode, 0);
+          assert.equal(cmdHelp.stdout.includes("--timeout-ms"), false);
+
+          const cmdSchema = await runSourceCliCommand({
+            args: [cmd, "--schema=input"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(cmdSchema.exitCode, 0);
+          const cmdSchemaDoc = JSON.parse(cmdSchema.stdout) as {
+            readonly input: {
+              readonly inputSchema: {
+                readonly properties: Record<string, unknown>;
+              };
+            };
+          };
+          assert.equal(
+            "timeoutMs" in cmdSchemaDoc.input.inputSchema.properties,
+            false,
+          );
+        }
+
+        for (const rejectedCmdArgs of [
+          [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "hi",
+            "--timeout-ms",
+            "100",
+          ],
+          ["send", "ses_dummy", "-p", "hi", "--timeout-ms", "100"],
+          ["wait", "ses_dummy", "--timeout-ms", "0"],
+          ["wait", "ses_dummy", "--timeout-ms=-1"],
+          ["wait", "ses_dummy", "--timeout-ms", "abc"],
+          ["wait", "ses_dummy", "--timeout-ms", "1.5"],
+          ["wait", "ses_dummy", "--timeout-ms", "01"],
+          ["wait", "ses_dummy", "--timeout-ms", "9007199254740992"],
+          ["wait", "ses_dummy", "--timeout-ms", ""],
+          ["wait", "ses_dummy", "--timeout-ms", "10ms"],
+          ["wait", "ses_dummy", "--timeout-ms", "0", "--output", "text"],
+        ]) {
+          const badTimeoutRes = await runSourceCliCommand({
+            args: rejectedCmdArgs,
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(
+            badTimeoutRes.exitCode,
+            2,
+            `Expected usageFailure exit 2 for ${JSON.stringify(rejectedCmdArgs)}, got ${String(badTimeoutRes.exitCode)}: ${badTimeoutRes.stderr}`,
+          );
+          assert.equal(badTimeoutRes.stdout, "");
+          const usageDoc = JSON.parse(badTimeoutRes.stderr) as {
+            readonly schemaVersion: string;
+            readonly kind: string;
+          };
+          assert.equal(usageDoc.schemaVersion, "3");
+          assert.equal(usageDoc.kind, "usageFailure");
+        }
+        assert.equal(
+          existsSync(path.join(envCtx.stateDir, "star.sqlite")),
+          false,
         );
 
         const summarySchemaRes = await runSourceCliCommand({
@@ -491,6 +581,44 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         } finally {
           rmSync(coldSockDir, { recursive: true, force: true });
         }
+
+        // Verify `models --harness` is projected in help and input schema, and rejects empty `--harness ""` with usageFailure (exit 2).
+        const modelsHelp = await runSourceCliCommand({
+          args: ["models", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(modelsHelp.exitCode, 0, modelsHelp.stderr);
+        assert.match(modelsHelp.stdout, /--harness/u);
+
+        const modelsInputSchema = await runSourceCliCommand({
+          args: ["models", "--schema=input"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(modelsInputSchema.exitCode, 0, modelsInputSchema.stderr);
+        const modelsInputDoc = z
+          .object({
+            input: z.object({
+              inputSchema: z.object({
+                properties: z.object({
+                  harness: z.object({ type: z.string() }),
+                }),
+              }),
+            }),
+          })
+          .parse(JSON.parse(modelsInputSchema.stdout));
+        assert.equal(
+          modelsInputDoc.input.inputSchema.properties.harness.type,
+          "string",
+        );
+
+        const emptyHarnessCli = await runSourceCliCommand({
+          args: ["models", "--harness", ""],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(emptyHarnessCli.exitCode, 2);
       });
     },
   );
@@ -857,7 +985,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           "local_only",
         );
 
-        // STAR_HUB_READ_TOKEN conflict rejected unless --local-only is passed.
+        // Query-only / legacy Hub env vars do not interfere with unconfigured create;
+        // incomplete STAR_HUB_INGEST_URL without STAR_HUB_INGEST_TOKEN is rejected unless --local-only is passed.
         const conflictCreate = await runSourceCliCommand({
           args: [
             "create",
@@ -871,16 +1000,17 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4399",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4399",
             STAR_HUB_READ_TOKEN: "tok_read_wrong",
           },
         });
         assert.equal(conflictCreate.exitCode, 1);
-        assert.equal(
-          parseJsonStderr<{ readonly code: string }>(conflictCreate.stderr).data
-            .code,
-          "HUB_READ_TOKEN_CANNOT_ARCHIVE",
-        );
+        const conflictErr = parseJsonStderr<{
+          readonly code: string;
+          readonly message: string;
+        }>(conflictCreate.stderr);
+        assert.equal(conflictErr.data.code, "INCOMPLETE_HUB_ENV_PAIR");
+        assert.match(conflictErr.data.message, /--token-stdin/u);
 
         const localOverrideCreate = await runSourceCliCommand({
           args: [
@@ -896,7 +1026,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4399",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4399",
             STAR_HUB_READ_TOKEN: "tok_read_wrong",
           },
         });
@@ -2069,7 +2199,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4410",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4410",
           },
         });
         assert.equal(unpairedUrl.exitCode, 1);
@@ -2115,7 +2245,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4410",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4410",
             STAR_HUB_INGEST_TOKEN: "tok_pair_123",
           },
         });
@@ -2140,7 +2270,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         };
         const ephHubEnv = {
           ...ephBaseEnv,
-          STAR_HUB_URL: "http://127.0.0.1:4420",
+          STAR_HUB_INGEST_URL: "http://127.0.0.1:4420",
           STAR_HUB_INGEST_TOKEN: "tok_eph_4420",
         };
         try {
@@ -2196,7 +2326,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             cwd: envCtx.repoDir,
             env: {
               ...ephBaseEnv,
-              STAR_HUB_URL: "http://127.0.0.1:4499",
+              STAR_HUB_INGEST_URL: "http://127.0.0.1:4499",
               STAR_HUB_INGEST_TOKEN: "tok_eph_4420",
             },
           });

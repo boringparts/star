@@ -191,7 +191,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
           );
         }
       }
-      const archiveCfg = resolveArchiveConfig({ STAR_HUB_URL: testCase.input });
+      const archiveCfg = resolveArchiveConfig({
+        STAR_HUB_INGEST_URL: testCase.input,
+      });
       assert.equal(archiveCfg.ok, false);
       if (!archiveCfg.ok) {
         for (const secret of testCase.secrets) {
@@ -210,7 +212,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
     });
     assert.deepStrictEqual(
       resolveArchiveConfig({
-        STAR_HUB_URL: "http://127.0.0.1:4310/",
+        STAR_HUB_INGEST_URL: "http://127.0.0.1:4310/",
         STAR_HUB_INGEST_TOKEN: "tok_test_env",
       }),
       {
@@ -221,7 +223,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
     );
     assert.equal(
       resolveArchiveConfig({
-        STAR_HUB_URL: "http://127.0.0.1:4310?a=1",
+        STAR_HUB_INGEST_URL: "http://127.0.0.1:4310?a=1",
       }).ok,
       false,
     );
@@ -1971,7 +1973,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: `${hubA}/`,
+          STAR_HUB_INGEST_URL: `${hubA}/`,
           STAR_HUB_INGEST_TOKEN: tokenA,
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -2014,7 +2016,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_URL: hubB,
           STAR_HUB_INGEST_TOKEN: tokenB,
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -2213,7 +2215,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_URL: hubB,
           STAR_HUB_INGEST_TOKEN: tokenB,
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -2281,7 +2283,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         await coordB.shutdown();
       }
 
-      // 2c. Restart in local_only mode (no STAR_HUB_URL) with stale missing_token row on retired Hub A:
+      // 2c. Restart in local_only mode (no STAR_HUB_INGEST_URL) with stale missing_token row on retired Hub A:
       //     top-level outbox.lastSyncError must also not leak the retired missing_token error.
       const storageLocal = new StarStorage({
         dbPath,
@@ -2364,7 +2366,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_URL: hubB,
           STAR_HUB_INGEST_TOKEN: tokenB,
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -2478,7 +2480,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_URL: hubB,
           STAR_HUB_INGEST_TOKEN: tokenB,
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -2597,7 +2599,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_URL: hubB,
           STAR_HUB_INGEST_TOKEN: tokenB,
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -2695,7 +2697,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_URL: hubA,
           STAR_HUB_INGEST_TOKEN: tokenA,
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -2829,7 +2831,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_URL: hubB,
           STAR_HUB_INGEST_TOKEN: "tok-b",
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -2929,7 +2931,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_URL: hubB,
           STAR_HUB_INGEST_TOKEN: "tok-b",
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -3303,7 +3305,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_URL: hubA,
           STAR_HUB_INGEST_TOKEN: "tok_ephem_a",
           STAR_HUB_SYNC_INTERVAL_MS: "60000",
         },
@@ -3566,7 +3568,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
     }
   });
 
-  void it("requires paired STAR_HUB_URL and STAR_HUB_INGEST_TOKEN, rejects read-only token alone, and builds sanitized callerArchiveIntent", () => {
+  void it("requires paired STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN, ignores query/legacy Hub vars, and builds sanitized callerArchiveIntent", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-env-intent-"));
     try {
       const secretIngest = "super_secret_ingest_token_xyz";
@@ -3578,7 +3580,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
       assert.deepStrictEqual(
         resolveArchiveConfig({
-          STAR_HUB_URL: "http://127.0.0.1:4310/",
+          STAR_HUB_INGEST_URL: "http://127.0.0.1:4310/",
           STAR_HUB_INGEST_TOKEN: secretIngest,
         }),
         {
@@ -3589,8 +3591,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
       );
       assert.deepStrictEqual(
         resolveArchiveConfig({
-          STAR_HUB_URL: "http://127.0.0.1:4310/",
+          STAR_HUB_INGEST_URL: "http://127.0.0.1:4310/",
           STAR_HUB_INGEST_TOKEN: secretIngest,
+          STAR_HUB_READ_URL: "http://127.0.0.1:4999/",
           STAR_HUB_READ_TOKEN: secretRead,
         }),
         {
@@ -3599,13 +3602,56 @@ void describe("Outbox storage and OutboxSyncer", () => {
           archiveHubUrl: "http://127.0.0.1:4310",
         },
       );
+      assert.deepStrictEqual(
+        resolveArchiveConfig({
+          STAR_HUB_READ_TOKEN: secretRead,
+        }),
+        {
+          ok: true,
+          archiveMode: "local_only",
+        },
+      );
+      assert.deepStrictEqual(
+        resolveArchiveConfig({
+          STAR_HUB_READ_URL: "http://127.0.0.1:4999/",
+          STAR_HUB_READ_TOKEN: secretRead,
+        }),
+        {
+          ok: true,
+          archiveMode: "local_only",
+        },
+      );
+      assert.deepStrictEqual(
+        resolveArchiveConfig({
+          STAR_HUB_URL: "http://127.0.0.1:4999/",
+        }),
+        {
+          ok: true,
+          archiveMode: "local_only",
+        },
+      );
+
+      const legacyUrlWithToken = resolveArchiveConfig({
+        STAR_HUB_URL: "http://127.0.0.1:4310/",
+        STAR_HUB_INGEST_TOKEN: secretIngest,
+      });
+      assert.equal(legacyUrlWithToken.ok, false);
+      if (!legacyUrlWithToken.ok) {
+        assert.equal(legacyUrlWithToken.code, "INCOMPLETE_HUB_ENV_PAIR");
+        assert.equal(
+          legacyUrlWithToken.message.includes("STAR_HUB_URL"),
+          false,
+        );
+        assert.match(legacyUrlWithToken.message, /--token-stdin/u);
+      }
 
       const urlOnly = resolveArchiveConfig({
-        STAR_HUB_URL: "http://127.0.0.1:4310/",
+        STAR_HUB_INGEST_URL: "http://127.0.0.1:4310/",
       });
       assert.equal(urlOnly.ok, false);
       if (!urlOnly.ok) {
         assert.equal(urlOnly.code, "INCOMPLETE_HUB_ENV_PAIR");
+        assert.match(urlOnly.message, /--token-stdin/u);
       }
 
       const ingestOnly = resolveArchiveConfig({
@@ -3614,35 +3660,37 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.equal(ingestOnly.ok, false);
       if (!ingestOnly.ok) {
         assert.equal(ingestOnly.code, "INCOMPLETE_HUB_ENV_PAIR");
+        assert.match(ingestOnly.message, /--token-stdin/u);
         assert.equal(ingestOnly.message.includes(secretIngest), false);
       }
 
-      const readOnly = resolveArchiveConfig({
-        STAR_HUB_READ_TOKEN: secretRead,
-      });
-      assert.equal(readOnly.ok, false);
-      if (!readOnly.ok) {
-        assert.equal(readOnly.code, "HUB_READ_TOKEN_CANNOT_ARCHIVE");
-        assert.match(readOnly.message, /star-hub/u);
-        assert.match(readOnly.message, /--hub-url/u);
-        assert.match(readOnly.message, /STAR_HUB_INGEST_TOKEN/u);
-        assert.match(readOnly.message, /star setup/u);
-        assert.equal(readOnly.message.includes(secretRead), false);
-      }
-
       const urlPlusRead = resolveArchiveConfig({
-        STAR_HUB_URL: "http://127.0.0.1:4310",
+        STAR_HUB_INGEST_URL: "http://127.0.0.1:4310",
+        STAR_HUB_READ_URL: "http://127.0.0.1:4999",
         STAR_HUB_READ_TOKEN: secretRead,
       });
       assert.equal(urlPlusRead.ok, false);
       if (!urlPlusRead.ok) {
-        assert.equal(urlPlusRead.code, "HUB_READ_TOKEN_CANNOT_ARCHIVE");
+        assert.equal(urlPlusRead.code, "INCOMPLETE_HUB_ENV_PAIR");
+        assert.match(urlPlusRead.message, /--token-stdin/u);
         assert.equal(urlPlusRead.message.includes(secretRead), false);
       }
 
+      const readOnlyIntent = buildCallerArchiveIntent({
+        STAR_HUB_READ_URL: "http://127.0.0.1:4999",
+        STAR_HUB_READ_TOKEN: secretRead,
+        STAR_HUB_URL: "http://127.0.0.1:4888",
+      });
+      assert.deepStrictEqual(readOnlyIntent, {
+        hubUrlPresent: false,
+        ingestTokenPresent: false,
+      });
+      assert.equal("readTokenPresent" in readOnlyIntent, false);
+
       const validIntent = buildCallerArchiveIntent({
-        STAR_HUB_URL: "  HTTPS://Hub.Example.COM:8443/prefix/// ",
+        STAR_HUB_INGEST_URL: "  HTTPS://Hub.Example.COM:8443/prefix/// ",
         STAR_HUB_INGEST_TOKEN: secretIngest,
+        STAR_HUB_READ_URL: "http://127.0.0.1:4999",
         STAR_HUB_READ_TOKEN: secretRead,
       });
       assert.deepStrictEqual(validIntent, {
@@ -3650,7 +3698,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
         hubUrl: "https://hub.example.com:8443/prefix",
         ingestTokenPresent: true,
         ingestTokenFingerprint: fingerprintToken(secretIngest),
-        readTokenPresent: true,
       });
       assert.equal(JSON.stringify(validIntent).includes(secretIngest), false);
       assert.equal(JSON.stringify(validIntent).includes(secretRead), false);
@@ -3686,7 +3733,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
 
       for (const tc of invalidTokenCases) {
         const cfgInvalid = resolveArchiveConfig({
-          STAR_HUB_URL: "http://127.0.0.1:4310",
+          STAR_HUB_INGEST_URL: "http://127.0.0.1:4310",
           STAR_HUB_INGEST_TOKEN: tc.token,
         });
         assert.equal(cfgInvalid.ok, false);
@@ -3702,7 +3749,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         }
 
         const intentInvalid = buildCallerArchiveIntent({
-          STAR_HUB_URL: "http://127.0.0.1:4310",
+          STAR_HUB_INGEST_URL: "http://127.0.0.1:4310",
           STAR_HUB_INGEST_TOKEN: tc.token,
         });
         assert.equal(intentInvalid.ingestTokenPresent, true);
@@ -3719,32 +3766,36 @@ void describe("Outbox storage and OutboxSyncer", () => {
       }
 
       const credIntent = buildCallerArchiveIntent({
-        STAR_HUB_URL: "https://admin:top_secret_pw@hub.example.com",
+        STAR_HUB_INGEST_URL: "https://admin:top_secret_pw@hub.example.com",
       });
       assert.equal(credIntent.hubUrlPresent, true);
       assert.equal(credIntent.hubUrl, "<invalid>");
       assert.ok(credIntent.hubUrlError);
       assert.equal(JSON.stringify(credIntent).includes("top_secret_pw"), false);
 
-      // Cold summarizeDaemonConfig matches incomplete env pair semantics cleanly.
+      // Cold summarizeDaemonConfig matches incomplete env pair semantics and ignores query vars cleanly.
       const realDir = realpathSync(dir);
       const coldIncomplete = summarizeDaemonConfig({
         stateDirRealpath: realDir,
-        env: { STAR_HUB_URL: "http://127.0.0.1:4310" },
+        env: { STAR_HUB_INGEST_URL: "http://127.0.0.1:4310" },
       });
       assert.equal(coldIncomplete.archiveMode, "local_only");
       assert.equal(coldIncomplete.effectiveSource, "none");
       assert.ok(coldIncomplete.archiveConfigError);
       assert.match(coldIncomplete.archiveConfigError, /STAR_HUB_INGEST_TOKEN/u);
+      assert.match(coldIncomplete.archiveConfigError, /--token-stdin/u);
 
       const coldReadOnly = summarizeDaemonConfig({
         stateDirRealpath: realDir,
-        env: { STAR_HUB_READ_TOKEN: secretRead },
+        env: {
+          STAR_HUB_READ_URL: "http://127.0.0.1:4999",
+          STAR_HUB_READ_TOKEN: secretRead,
+          STAR_HUB_URL: "http://127.0.0.1:4888",
+        },
       });
       assert.equal(coldReadOnly.archiveMode, "local_only");
       assert.equal(coldReadOnly.effectiveSource, "none");
-      assert.ok(coldReadOnly.archiveConfigError);
-      assert.equal(coldReadOnly.archiveConfigError.includes(secretRead), false);
+      assert.equal(coldReadOnly.archiveConfigError, undefined);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -3986,7 +4037,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           HOME: dir,
           STAR_STATE_DIR: dir,
           STAR_DISABLE_AGY_QUOTA: "1",
-          STAR_HUB_URL: liveHubUrl,
+          STAR_HUB_INGEST_URL: liveHubUrl,
           STAR_HUB_INGEST_TOKEN: tokenA,
           STAR_HUB_SYNC_INTERVAL_MS: "50",
         },

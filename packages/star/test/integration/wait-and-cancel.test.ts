@@ -20,6 +20,7 @@ import { resolveStarPaths } from "../../src/shared/paths.ts";
 import {
   packageRoot,
   runSourceCliCommand,
+  spawnCliProcess,
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
 
@@ -574,7 +575,9 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
           waitTimeoutMs: 5000,
         });
         assert.equal(cliWaitUnknownText.exitCode, 1);
+        assert.match(cliWaitUnknownText.stderr, /satisfied=false/);
         assert.match(cliWaitUnknownText.stderr, /blockedByUnknown=true/);
+        assert.match(cliWaitUnknownText.stderr, /timedOut=false/);
         assert.match(cliWaitUnknownText.stderr, /UnverifiedTargets:/);
 
         // mode: "any" with [unknown, running] waits for the running turn and returns timedOut: true if timeoutMs elapses first,
@@ -2022,6 +2025,828 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
         false,
         "Already-aborted settleSignal must not initiate blocking status readbacks",
       );
+    },
+  );
+
+  void it(
+    "enforces wait --timeout-ms as an overall deadline without interrupting targets, preserves pinning and --any pendingTurnIds, settles all terminal statuses, and distinguishes unknown vs timeout",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const gateA1 = path.join(envCtx.rootDir, "deadline-a1.gate");
+        const intMarkerA1 = path.join(envCtx.rootDir, "deadline-a1.int");
+        const gateC1 = path.join(envCtx.rootDir, "deadline-c1.gate");
+        const gateC2 = path.join(envCtx.rootDir, "deadline-c2.gate");
+        const gateD1 = path.join(envCtx.rootDir, "deadline-d1.gate");
+        const gateE1 = path.join(envCtx.rootDir, "deadline-e1.gate");
+        const gateInt = path.join(envCtx.rootDir, "deadline-int.gate");
+
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "dl-a1",
+              waitForFileBeforeTurnComplete: gateA1,
+              interruptStartedFile: intMarkerA1,
+              resultText: "DL_A1_DONE",
+            },
+            {
+              matchPrompt: "dl-c1",
+              waitForFileBeforeTurnComplete: gateC1,
+              resultText: "DL_C1_DONE",
+            },
+            {
+              matchPrompt: "dl-c2",
+              waitForFileBeforeTurnComplete: gateC2,
+              resultText: "DL_C2_DONE",
+            },
+            {
+              matchPrompt: "dl-d1",
+              waitForFileBeforeTurnComplete: gateD1,
+              resultText: "DL_D1_DONE",
+            },
+            {
+              matchPrompt: "dl-e1",
+              waitForFileBeforeTurnComplete: gateE1,
+              resultText: "DL_E1_DONE",
+            },
+            {
+              matchPrompt: "dl-fail",
+              failTurn: {
+                rpcCode: 500,
+                message: "simulated deadline wait failure",
+              },
+            },
+            {
+              matchPrompt: "dl-int",
+              waitForFileBeforeTurnComplete: gateInt,
+              hangUntilInterrupt: true,
+            },
+            {
+              matchPrompt: "dl-orphan",
+              hangUntilInterrupt: true,
+              ignoreInterrupt: true,
+              keepAliveOnStdinEof: true,
+            },
+          ],
+        });
+
+        const sdk = createStarClientFromSubpath({
+          env: envCtx.env,
+          cwd: envCtx.repoDir,
+        });
+        const daemonClient = await envCtx.getDaemonClient();
+
+        // 1. SDK rejects invalid numeric timeoutMs values (non-integer, non-finite, unsafe overflow).
+        for (const badTimeout of [
+          0,
+          -1,
+          1.5,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          Number.MAX_SAFE_INTEGER + 1,
+        ]) {
+          await assert.rejects(
+            () =>
+              sdk.waitForTurns({
+                ids: ["ses_valid"],
+                timeoutMs: badTimeout,
+              }),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "invalid_argument" &&
+              err.code === "INVALID_ARGUMENT",
+          );
+        }
+
+        // 2. Single turn & session deadline via CLI + SDK overall deadline across poll slices without interrupting.
+        const invA = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "-p",
+            "dl-a1",
+            "--detach",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(invA.exitCode, 0, invA.stderr);
+        const invAData = (
+          JSON.parse(invA.stdout) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly turnId: string;
+            };
+          }
+        ).data;
+
+        // 2a. SDK: overall deadline across multiple short pollSlices (40ms * N >= 180ms) AND short overall deadline truncating a long pollSlice (30_000ms).
+        const multiSliceStart = Date.now();
+        const multiSliceTimeout = await sdk.waitForTurns({
+          ids: [invAData.turnId],
+          pollSliceMs: 40,
+          timeoutMs: 180,
+        });
+        const multiSliceElapsed = Date.now() - multiSliceStart;
+        assert.equal(multiSliceTimeout.satisfied, false);
+        assert.equal(multiSliceTimeout.timedOut, true);
+        assert.equal(multiSliceTimeout.blockedByUnknown, false);
+        assert.deepStrictEqual(multiSliceTimeout.pendingTurnIds, [
+          invAData.turnId,
+        ]);
+        assert.ok(
+          multiSliceElapsed >= 175,
+          `Expected multi-slice overall deadline >= 180ms (not single 40ms slice), got ${String(multiSliceElapsed)}ms`,
+        );
+
+        const longSliceStart = Date.now();
+        const longSliceTimeout = await sdk.waitForTurns({
+          ids: [invAData.turnId],
+          pollSliceMs: 30_000,
+          timeoutMs: 120,
+        });
+        assert.equal(longSliceTimeout.satisfied, false);
+        assert.equal(longSliceTimeout.timedOut, true);
+        assert.ok(
+          Date.now() - longSliceStart < 5000,
+          "Overall timeoutMs must bound long pollSliceMs instead of waiting 30s",
+        );
+
+        // 2b. CLI `star wait <turnId> --timeout-ms 120` & `star wait <sessionId> --timeout-ms 120` exit 1 (`unsettled`) without interrupting.
+        for (const target of [invAData.turnId, invAData.sessionId] as const) {
+          const waitTimeoutCli = await runSourceCliCommand({
+            args: ["wait", target, "--timeout-ms", "120"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(waitTimeoutCli.exitCode, 1);
+          assert.equal(waitTimeoutCli.stdout, "");
+          const errDoc = JSON.parse(waitTimeoutCli.stderr) as {
+            readonly variant: string;
+            readonly data: {
+              readonly satisfied: boolean;
+              readonly timedOut: boolean;
+              readonly blockedByUnknown: boolean;
+              readonly pendingTurnIds: readonly string[];
+              readonly turns: readonly {
+                readonly turnId: string;
+                readonly status: string;
+              }[];
+            };
+          };
+          assert.equal(errDoc.variant, "unsettled");
+          assert.equal(errDoc.data.satisfied, false);
+          assert.equal(errDoc.data.timedOut, true);
+          assert.equal(errDoc.data.blockedByUnknown, false);
+          assert.deepStrictEqual(errDoc.data.pendingTurnIds, [invAData.turnId]);
+          assert.equal(errDoc.data.turns[0]?.turnId, invAData.turnId);
+          assert.equal(errDoc.data.turns[0]?.status, "running");
+        }
+
+        // Verify zero interrupt requests were sent and the same turn is still running.
+        assert.equal(existsSync(intMarkerA1), false);
+        const statusStillRunning = await runSourceCliCommand({
+          args: ["status", invAData.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusStillRunning.exitCode, 0, statusStillRunning.stderr);
+        assert.equal(
+          (
+            JSON.parse(statusStillRunning.stdout) as {
+              readonly data: { readonly turn: { readonly status: string } };
+            }
+          ).data.turn.status,
+          "running",
+        );
+        const logsBeforeRelease = await runSourceCliCommand({
+          args: ["logs", invAData.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(logsBeforeRelease.exitCode, 0);
+        assert.equal(
+          logsBeforeRelease.stdout.includes("interrupt_requested"),
+          false,
+        );
+
+        // Release gate, then call `star wait` WITHOUT `--timeout-ms` (default behavior) -> exits 0 with completed result.
+        writeFileSync(gateA1, "go\n", "utf8");
+        const waitAfterRelease = await runSourceCliCommand({
+          args: ["wait", invAData.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitAfterRelease.exitCode, 0, waitAfterRelease.stderr);
+        const waitAfterReleaseData = (
+          JSON.parse(waitAfterRelease.stdout) as {
+            readonly data: {
+              readonly satisfied: boolean;
+              readonly timedOut: boolean;
+              readonly pendingTurnIds: readonly string[];
+              readonly turns: readonly {
+                readonly turnId: string;
+                readonly status: string;
+                readonly resultText?: string;
+              }[];
+            };
+          }
+        ).data;
+        assert.equal(waitAfterReleaseData.satisfied, true);
+        assert.equal(waitAfterReleaseData.timedOut, false);
+        assert.deepStrictEqual(waitAfterReleaseData.pendingTurnIds, []);
+        assert.equal(waitAfterReleaseData.turns[0]?.turnId, invAData.turnId);
+        assert.equal(waitAfterReleaseData.turns[0]?.status, "completed");
+        assert.equal(waitAfterReleaseData.turns[0]?.resultText, "DL_A1_DONE");
+
+        // 3. Multi-target default `all` vs `--any`, target pinning across follow-up send, and `--any` continuation via `pendingTurnIds`.
+        const invC = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "dl-c1",
+        });
+        const invD = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "dl-d1",
+        });
+        const invE = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "dl-e1",
+        });
+
+        const multiAllTimeout = await runSourceCliCommand({
+          args: [
+            "wait",
+            invC.session.sessionId,
+            invD.turn.turnId,
+            "--timeout-ms",
+            "120",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(multiAllTimeout.exitCode, 1);
+        const multiAllTimeoutData = (
+          JSON.parse(multiAllTimeout.stderr) as {
+            readonly data: {
+              readonly mode: string;
+              readonly satisfied: boolean;
+              readonly timedOut: boolean;
+              readonly pendingTurnIds: readonly string[];
+            };
+          }
+        ).data;
+        assert.equal(multiAllTimeoutData.mode, "all");
+        assert.equal(multiAllTimeoutData.satisfied, false);
+        assert.equal(multiAllTimeoutData.timedOut, true);
+        assert.deepStrictEqual(multiAllTimeoutData.pendingTurnIds, [
+          invC.turn.turnId,
+          invD.turn.turnId,
+        ]);
+
+        // Pinning check: start `wait <ses_C> <trn_D1> --timeout-ms 15000`, settle C1 & dispatch running C2, then settle D1.
+        const pinnedAllPromise = runSourceCliCommand({
+          args: [
+            "wait",
+            invC.session.sessionId,
+            invD.turn.turnId,
+            "--timeout-ms",
+            "15000",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        await waitForCondition(async () => {
+          const res = await daemonClient.v1.turns.waiters.$get();
+          if (res.status !== 200) return undefined;
+          const payload = await res.json();
+          return payload.turnIds.includes(invC.turn.turnId) &&
+            payload.turnIds.includes(invD.turn.turnId)
+            ? true
+            : undefined;
+        });
+
+        writeFileSync(gateC1, "go\n", "utf8");
+        await waitForCondition(async () => {
+          const st = await sdk.getTurnStatus({ turnId: invC.turn.turnId });
+          return st.turn.status === "completed" ? true : undefined;
+        });
+        const sentC2 = await sdk.sendTurn({
+          sessionId: invC.session.sessionId,
+          prompt: "dl-c2",
+        });
+        writeFileSync(gateD1, "go\n", "utf8");
+
+        const pinnedAllRes = await pinnedAllPromise;
+        assert.equal(pinnedAllRes.exitCode, 0, pinnedAllRes.stderr);
+        const pinnedAllData = (
+          JSON.parse(pinnedAllRes.stdout) as {
+            readonly data: {
+              readonly satisfied: boolean;
+              readonly turns: readonly { readonly turnId: string }[];
+            };
+          }
+        ).data;
+        assert.equal(pinnedAllData.satisfied, true);
+        assert.deepStrictEqual(
+          pinnedAllData.turns.map((turn) => turn.turnId),
+          [invC.turn.turnId, invD.turn.turnId],
+        );
+        assert.equal(
+          (await sdk.getTurnStatus({ turnId: sentC2.turn.turnId })).turn.status,
+          "running",
+        );
+
+        // `--any` mode: timeout when both running, then satisfy when C2 completes while E1 keeps running, then continue waiting via returned `pendingTurnIds`.
+        const anyTimeoutCli = await runSourceCliCommand({
+          args: [
+            "wait",
+            "--any",
+            invC.session.sessionId,
+            invE.turn.turnId,
+            "--timeout-ms",
+            "120",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(anyTimeoutCli.exitCode, 1);
+        const anyTimeoutData = (
+          JSON.parse(anyTimeoutCli.stderr) as {
+            readonly data: {
+              readonly mode: string;
+              readonly satisfied: boolean;
+              readonly timedOut: boolean;
+              readonly pendingTurnIds: readonly string[];
+            };
+          }
+        ).data;
+        assert.equal(anyTimeoutData.mode, "any");
+        assert.equal(anyTimeoutData.satisfied, false);
+        assert.equal(anyTimeoutData.timedOut, true);
+        assert.deepStrictEqual(anyTimeoutData.pendingTurnIds, [
+          sentC2.turn.turnId,
+          invE.turn.turnId,
+        ]);
+
+        const anyWaitPromise = runSourceCliCommand({
+          args: [
+            "wait",
+            "--any",
+            invC.session.sessionId,
+            invE.turn.turnId,
+            "--timeout-ms",
+            "15000",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        await waitForCondition(async () => {
+          const res = await daemonClient.v1.turns.waiters.$get();
+          if (res.status !== 200) return undefined;
+          const payload = await res.json();
+          return payload.turnIds.includes(sentC2.turn.turnId) &&
+            payload.turnIds.includes(invE.turn.turnId)
+            ? true
+            : undefined;
+        });
+        writeFileSync(gateC2, "go\n", "utf8");
+        const anyWaitRes = await anyWaitPromise;
+        assert.equal(anyWaitRes.exitCode, 0, anyWaitRes.stderr);
+        const anyWaitData = (
+          JSON.parse(anyWaitRes.stdout) as {
+            readonly data: {
+              readonly mode: string;
+              readonly satisfied: boolean;
+              readonly timedOut: boolean;
+              readonly pendingTurnIds: readonly string[];
+              readonly turns: readonly {
+                readonly turnId: string;
+                readonly status: string;
+              }[];
+            };
+          }
+        ).data;
+        assert.equal(anyWaitData.mode, "any");
+        assert.equal(anyWaitData.satisfied, true);
+        assert.equal(anyWaitData.timedOut, false);
+        assert.deepStrictEqual(anyWaitData.pendingTurnIds, [invE.turn.turnId]);
+        assert.equal(
+          anyWaitData.turns.find((x) => x.turnId === sentC2.turn.turnId)
+            ?.status,
+          "completed",
+        );
+
+        // E1 is still running and its returned pendingTurnId can be waited on directly.
+        assert.equal(
+          (await sdk.getTurnStatus({ turnId: invE.turn.turnId })).turn.status,
+          "running",
+        );
+        const pendingId = anyWaitData.pendingTurnIds[0]!;
+        const followUpTimeout = await runSourceCliCommand({
+          args: ["wait", pendingId, "--timeout-ms", "120"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(followUpTimeout.exitCode, 1);
+
+        writeFileSync(gateE1, "go\n", "utf8");
+        const followUpDone = await runSourceCliCommand({
+          args: ["wait", pendingId, "--timeout-ms", "5000"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(followUpDone.exitCode, 0, followUpDone.stderr);
+
+        // 4. All 4 terminal statuses (`completed`, `failed`, `interrupted`, `lost`) satisfy wait (exit 0) preserving status & error,
+        //    and `unknown` (`blockedByUnknown: true, timedOut: false`) is distinguished from timeout.
+        const failedInv = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "dl-fail",
+        });
+        await sdk.waitForTurns({ ids: [failedInv.turn.turnId] });
+
+        const intInv = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "dl-int",
+        });
+        await sdk.interrupt({ id: intInv.turn.turnId });
+        const intDone = await runSourceCliCommand({
+          args: ["wait", intInv.turn.turnId, "--timeout-ms", "5000"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(intDone.exitCode, 0, intDone.stderr);
+
+        const orphanInv = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "dl-orphan",
+        });
+        const orphanPid = await waitForCondition(async () => {
+          const diag = await envCtx.readDiagnostics();
+          return diag?.workerPool.managedProcesses.find(
+            (proc) => proc.activeSessions > 0,
+          )?.pid;
+        });
+
+        // Cleanly close settled sessions before killing daemon to create the `unknown` -> `lost` scenario.
+        for (const sid of [
+          invAData.sessionId,
+          invC.session.sessionId,
+          invD.session.sessionId,
+          invE.session.sessionId,
+        ]) {
+          await sdk.closeSession({ sessionId: sid });
+        }
+
+        await envCtx.killDaemonForcefully();
+
+        // While orphan worker is still alive, wait returns immediately (`blockedByUnknown: true, timedOut: false`).
+        const unkStart = Date.now();
+        const waitUnkCli = await runSourceCliCommand({
+          args: ["wait", orphanInv.turn.turnId, "--timeout-ms", "5000"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitUnkCli.exitCode, 1);
+        assert.ok(
+          Date.now() - unkStart < 3000,
+          "blockedByUnknown must return immediately without waiting for timeoutMs",
+        );
+        const unkData = (
+          JSON.parse(waitUnkCli.stderr) as {
+            readonly data: {
+              readonly satisfied: boolean;
+              readonly blockedByUnknown: boolean;
+              readonly timedOut: boolean;
+              readonly unknownTurnIds: readonly string[];
+            };
+          }
+        ).data;
+        assert.equal(unkData.satisfied, false);
+        assert.equal(unkData.blockedByUnknown, true);
+        assert.equal(unkData.timedOut, false);
+        assert.deepStrictEqual(unkData.unknownTurnIds, [orphanInv.turn.turnId]);
+
+        // Kill orphan worker so `wait` settles `unknown` -> `lost`, then verify all 4 terminal statuses together.
+        try {
+          process.kill(-orphanPid, "SIGKILL");
+        } catch {
+          process.kill(orphanPid, "SIGKILL");
+        }
+        await waitForCondition(() => {
+          try {
+            process.kill(orphanPid, 0);
+            return undefined;
+          } catch {
+            return true;
+          }
+        });
+
+        const sdkAfterRestart = createStarClientFromSubpath({
+          env: envCtx.env,
+          cwd: envCtx.repoDir,
+        });
+        const settledAllFour = await runSourceCliCommand({
+          args: [
+            "wait",
+            invAData.turnId,
+            failedInv.turn.turnId,
+            intInv.turn.turnId,
+            orphanInv.turn.turnId,
+            "--timeout-ms",
+            "5000",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(settledAllFour.exitCode, 0, settledAllFour.stderr);
+        const allFourData = (
+          JSON.parse(settledAllFour.stdout) as {
+            readonly data: {
+              readonly satisfied: boolean;
+              readonly timedOut: boolean;
+              readonly blockedByUnknown: boolean;
+              readonly turns: readonly {
+                readonly turnId: string;
+                readonly status: string;
+                readonly error?: {
+                  readonly code: string;
+                  readonly message: string;
+                };
+              }[];
+            };
+          }
+        ).data;
+        assert.equal(allFourData.satisfied, true);
+        assert.equal(allFourData.timedOut, false);
+        assert.equal(allFourData.blockedByUnknown, false);
+
+        const byId = new Map(
+          allFourData.turns.map((turn) => [turn.turnId, turn]),
+        );
+        assert.equal(byId.get(invAData.turnId)?.status, "completed");
+        assert.equal(byId.get(failedInv.turn.turnId)?.status, "failed");
+        assert.ok(
+          byId
+            .get(failedInv.turn.turnId)
+            ?.error?.message.includes("simulated deadline wait failure"),
+        );
+        assert.equal(byId.get(intInv.turn.turnId)?.status, "interrupted");
+        assert.equal(byId.get(orphanInv.turn.turnId)?.status, "lost");
+        assert.ok(byId.get(orphanInv.turn.turnId)?.error?.code !== undefined);
+
+        for (const sid of [
+          failedInv.session.sessionId,
+          intInv.session.sessionId,
+          orphanInv.session.sessionId,
+        ]) {
+          await sdkAfterRestart.closeSession({ sessionId: sid });
+        }
+      });
+    },
+  );
+
+  void it(
+    "renders clear text output for wait deadline timeouts, pending turns, unknown blockers, and terminal errors, and honors --timeout-ms in a real CLI process",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const textGate = path.join(envCtx.rootDir, "text-wait.gate");
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "text-done",
+              resultText: "DONE",
+            },
+            {
+              matchPrompt: "text-gated",
+              waitForFileBeforeTurnComplete: textGate,
+              resultText: "RELEASED",
+            },
+            {
+              matchPrompt: "text-fail",
+              failTurn: {
+                rpcCode: 500,
+                message: "boom in\nwait text",
+              },
+            },
+          ],
+        });
+
+        const sdk = createStarClientFromSubpath({
+          env: envCtx.env,
+          cwd: envCtx.repoDir,
+        });
+        const doneInv = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "text-done",
+        });
+        await sdk.waitForTurns({ ids: [doneInv.turn.turnId] });
+
+        const failInv = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "text-fail",
+        });
+        const waitedFail = await sdk.waitForTurns({
+          ids: [failInv.turn.turnId],
+        });
+
+        const gatedInv = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "text-gated",
+        });
+
+        // 1. Timeout text output clearly identifies satisfied=false, timedOut=true, blockedByUnknown=false, PendingTurns, and per-turn statuses.
+        const timeoutText = await runSourceCliCommand({
+          args: [
+            "wait",
+            doneInv.turn.turnId,
+            gatedInv.turn.turnId,
+            "--timeout-ms",
+            "120",
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(timeoutText.exitCode, 1);
+        assert.equal(timeoutText.stdout, "");
+        assert.match(timeoutText.stderr, /satisfied=false/);
+        assert.match(timeoutText.stderr, /timedOut=true/);
+        assert.match(timeoutText.stderr, /blockedByUnknown=false/);
+        const pendingLine = timeoutText.stderr
+          .split("\n")
+          .find((line) => line.startsWith("PendingTurns:"));
+        assert.ok(
+          pendingLine !== undefined,
+          `Expected PendingTurns line in:\n${timeoutText.stderr}`,
+        );
+        assert.ok(pendingLine.includes(gatedInv.turn.turnId));
+        assert.equal(pendingLine.includes(doneInv.turn.turnId), false);
+        assert.ok(
+          timeoutText.stderr.includes(
+            `${doneInv.turn.turnId} (${doneInv.session.sessionId}): completed`,
+          ),
+        );
+        assert.ok(
+          timeoutText.stderr.includes(
+            `${gatedInv.turn.turnId} (${gatedInv.session.sessionId}): running`,
+          ),
+        );
+
+        // 2. `--any` satisfied while another turn stays running lists PendingTurns in text stdout.
+        const anyText = await runSourceCliCommand({
+          args: [
+            "wait",
+            "--any",
+            doneInv.turn.turnId,
+            gatedInv.turn.turnId,
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(anyText.exitCode, 0, anyText.stderr);
+        assert.equal(anyText.stderr, "");
+        assert.match(anyText.stdout, /satisfied=true/);
+        assert.match(anyText.stdout, /timedOut=false/);
+        assert.match(anyText.stdout, /blockedByUnknown=false/);
+        const anyPendingLine = anyText.stdout
+          .split("\n")
+          .find((line) => line.startsWith("PendingTurns:"));
+        assert.ok(
+          anyPendingLine !== undefined &&
+            anyPendingLine.includes(gatedInv.turn.turnId),
+          `Expected PendingTurns in --any stdout:\n${anyText.stdout}`,
+        );
+
+        // 3. Real spawned CLI subprocess (`src/cli.ts`) honors `--timeout-ms` and falls back to full wait when omitted.
+        const cliScript = path.join(packageRoot, "src", "cli.ts");
+        const realSpawnTimeout = await spawnCliProcess({
+          executable: process.execPath,
+          prefix: [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            cliScript,
+          ],
+          args: ["wait", gatedInv.turn.turnId, "--timeout-ms", "120"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(realSpawnTimeout.exitCode, 1);
+        assert.equal(
+          (
+            JSON.parse(realSpawnTimeout.stderr) as {
+              readonly data: {
+                readonly satisfied: boolean;
+                readonly timedOut: boolean;
+                readonly pendingTurnIds: readonly string[];
+              };
+            }
+          ).data.timedOut,
+          true,
+        );
+
+        writeFileSync(textGate, "go\n", "utf8");
+        const realSpawnDone = await spawnCliProcess({
+          executable: process.execPath,
+          prefix: [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            cliScript,
+          ],
+          args: ["wait", gatedInv.turn.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(realSpawnDone.exitCode, 0, realSpawnDone.stderr);
+
+        // 4. Settled text output with failed turn displays turn error code and sanitized single-line message.
+        const settledText = await runSourceCliCommand({
+          args: [
+            "wait",
+            doneInv.turn.turnId,
+            failInv.turn.turnId,
+            gatedInv.turn.turnId,
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(settledText.exitCode, 0, settledText.stderr);
+        assert.match(settledText.stdout, /satisfied=true/);
+        assert.match(settledText.stdout, /timedOut=false/);
+        assert.equal(settledText.stdout.includes("PendingTurns:"), false);
+        assert.ok(
+          settledText.stdout.includes(
+            `${failInv.turn.turnId} (${failInv.session.sessionId}): failed`,
+          ),
+        );
+        assert.ok(
+          settledText.stdout.includes("boom in wait text"),
+          `Expected sanitized turn error message in:\n${settledText.stdout}`,
+        );
+        assert.ok(
+          settledText.stdout.includes(waitedFail.turns[0]!.error!.code),
+          `Expected turn error code in:\n${settledText.stdout}`,
+        );
+
+        for (const sid of [
+          doneInv.session.sessionId,
+          failInv.session.sessionId,
+          gatedInv.session.sessionId,
+        ]) {
+          await sdk.closeSession({ sessionId: sid });
+        }
+      });
     },
   );
 });

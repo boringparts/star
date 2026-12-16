@@ -51,9 +51,15 @@ export function buildManagedHarnessEnv(
   daemonEnv: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
   const cleaned = stripParentAgentPollution(daemonEnv);
+  delete cleaned.STAR_HUB_INGEST_URL;
   delete cleaned.STAR_HUB_INGEST_TOKEN;
+  delete cleaned.STAR_HUB_READ_URL;
   delete cleaned.STAR_HUB_READ_TOKEN;
-  delete cleaned.STAR_HUB_URL;
+  for (const key of Object.keys(cleaned)) {
+    if (key.startsWith("STAR_HUB_")) {
+      delete cleaned[key];
+    }
+  }
   cleaned.STAR_MANAGED = "1";
   return cleaned;
 }

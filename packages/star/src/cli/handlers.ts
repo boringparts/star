@@ -1,6 +1,7 @@
 import {
   transcriptAttachmentRefSchema,
   type AgentSession,
+  type AgentSessionSummaryStatus,
   type DaemonStatusResult,
   type DaemonStopResult,
   type DoctorResponse,
@@ -77,13 +78,18 @@ async function runCliSdkCall<T>(
 
 export async function fetchModelsCatalog(
   deps: StarCliDependencies,
-  input: { readonly cwd?: string | undefined; readonly refresh: boolean },
+  input: {
+    readonly cwd?: string | undefined;
+    readonly refresh: boolean;
+    readonly harness?: string | undefined;
+  },
 ): Promise<CliSdkResult<ModelsResponse>> {
   return await runCliSdkCall(deps, (client) =>
     client.listModels(
       {
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         refresh: input.refresh,
+        ...(input.harness !== undefined ? { harness: input.harness } : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     ),
@@ -534,6 +540,10 @@ export async function executeListCommand(
     readonly allRepos: boolean;
     readonly includeClosed: boolean;
     readonly all: boolean;
+    readonly harness?: string | undefined;
+    readonly status?: AgentSessionSummaryStatus | undefined;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
   },
 ): Promise<ListCommandResult> {
   try {
@@ -543,6 +553,10 @@ export async function executeListCommand(
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         ...(input.allRepos || input.all ? { allRepos: true } : {}),
         ...(input.includeClosed || input.all ? { includeClosed: true } : {}),
+        ...(input.harness !== undefined ? { harness: input.harness } : {}),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.limit !== undefined ? { limit: Number(input.limit) } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     );
@@ -722,19 +736,22 @@ export async function executeWaitCommand(
   input: {
     readonly all?: boolean | undefined;
     readonly any?: boolean | undefined;
+    readonly timeoutMs?: string | undefined;
     readonly targets: readonly string[];
   },
 ): Promise<WaitCommandResult> {
   try {
     const client = createStarClient({ cwd: deps.cwd, env: deps.env });
     const mode = input.any === true ? ("any" as const) : ("all" as const);
+    const timeoutMs =
+      input.timeoutMs !== undefined
+        ? Number(input.timeoutMs)
+        : deps.waitTimeoutMs;
     const result = await client.waitForTurns(
       {
         ids: input.targets,
         mode,
-        ...(deps.waitTimeoutMs !== undefined
-          ? { timeoutMs: deps.waitTimeoutMs }
-          : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     );

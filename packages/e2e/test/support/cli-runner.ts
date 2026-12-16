@@ -762,7 +762,7 @@ export async function createIsolatedNodeContext(options: {
     starEnv.STAR_HUB_SYNC_INTERVAL_MS = String(options.syncIntervalMs ?? 200);
     if (options.initialHubMode !== "unconfigured") {
       starEnv.STAR_NODE_NAME = nodeId;
-      starEnv.STAR_HUB_URL = options.hub.baseUrl;
+      starEnv.STAR_HUB_INGEST_URL = options.hub.baseUrl;
       starEnv.STAR_HUB_INGEST_TOKEN = options.hub.ingestToken;
     }
 

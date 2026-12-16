@@ -114,7 +114,6 @@ export const callerArchiveIntentSchema = z.strictObject({
     .regex(/^[0-9a-f]{16,64}$/iu)
     .optional(),
   ingestTokenError: z.string().min(1).optional(),
-  readTokenPresent: z.boolean(),
 });
 
 export type CallerArchiveIntent = z.infer<typeof callerArchiveIntentSchema>;
@@ -173,6 +172,7 @@ export type SendTurnResponse = InvokeResponse;
 export const modelsQuerySchema = z.object({
   cwd: z.string().min(1),
   refresh: z.enum(["true", "false"]).optional(),
+  harness: harnessSchema.optional(),
 });
 export type ModelsQuery = z.output<typeof modelsQuerySchema>;
 
@@ -190,11 +190,18 @@ export const modelsResponseSchema = z.object({
 });
 export type ModelsResponse = z.output<typeof modelsResponseSchema>;
 
-const sessionPageLimitQuerySchema = z
+export const DEFAULT_PAGE_LIMIT = 50;
+export const MAX_PAGE_LIMIT = 1000;
+
+export const pageLimitQuerySchema = z
   .string()
   .regex(/^[1-9]\d*$/u, "limit must be a positive integer.")
   .transform(Number)
-  .refine((value) => value <= 1000, "limit must not exceed 1000.")
+  .refine(
+    (value) =>
+      Number.isSafeInteger(value) && value >= 1 && value <= MAX_PAGE_LIMIT,
+    `limit must not exceed ${String(MAX_PAGE_LIMIT)}.`,
+  )
   .optional();
 
 export const sessionListQuerySchema = z
@@ -204,7 +211,7 @@ export const sessionListQuerySchema = z
     includeClosed: z.enum(["true", "false"]).optional(),
     status: agentSessionSummaryStatusSchema.optional(),
     harness: harnessSchema.optional(),
-    limit: sessionPageLimitQuerySchema,
+    limit: pageLimitQuerySchema,
     cursor: z.string().min(1).optional(),
   })
   .refine((query) => !(query.allRepos === "true" && query.cwd !== undefined), {
@@ -437,7 +444,6 @@ export const doctorCallerEnvInputSchema = z.object({
   archiveMode: archiveModeSchema,
   hubUrl: z.string().min(1).optional(),
   hasIngestToken: z.boolean(),
-  hasReadToken: z.boolean(),
   ingestTokenFingerprint: z.string().min(1).optional(),
   nodeName: z.string().min(1).optional(),
   configError: z.string().min(1).optional(),
@@ -678,17 +684,10 @@ export const turnIdParamSchema = z.object({
   turnId: turnIdSchema,
 });
 
-const hubPageLimitQuerySchema = z
-  .string()
-  .regex(/^[1-9]\d*$/u, "limit must be a positive integer.")
-  .transform(Number)
-  .refine((value) => value <= 1000, "limit must not exceed 1000.")
-  .optional();
-
 export const hubNodesQuerySchema = z.object({
   nodeId: nodeIdSchema.optional(),
   cursor: z.string().min(1).optional(),
-  limit: hubPageLimitQuerySchema,
+  limit: pageLimitQuerySchema,
 });
 export type HubNodesQuery = z.output<typeof hubNodesQuerySchema>;
 
@@ -719,7 +718,7 @@ export const hubModelsQuerySchema = z.object({
   provider: providerSchema.optional(),
   model: modelSchema.optional(),
   cursor: z.string().min(1).optional(),
-  limit: hubPageLimitQuerySchema,
+  limit: pageLimitQuerySchema,
 });
 export type HubModelsQuery = z.output<typeof hubModelsQuerySchema>;
 
@@ -744,7 +743,7 @@ export const hubSessionsQuerySchema = z.object({
   provider: providerSchema.optional(),
   model: modelSchema.optional(),
   cursor: z.string().min(1).optional(),
-  limit: hubPageLimitQuerySchema,
+  limit: pageLimitQuerySchema,
 });
 export type HubSessionsQuery = z.output<typeof hubSessionsQuerySchema>;
 

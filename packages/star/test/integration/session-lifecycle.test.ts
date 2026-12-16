@@ -1705,7 +1705,7 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
   );
 
   void it(
-    "reclaims clean orphan worktrees via star gc, freezes STAR_HUB_URL archiveMode on create/invoke across restarts, and refreshes live inherit status",
+    "reclaims clean orphan worktrees via star gc, freezes STAR_HUB_INGEST_URL archiveMode on create/invoke across restarts, and refreshes live inherit status",
     { timeout: 90_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (ctx) => {
@@ -1874,7 +1874,7 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
           true,
         );
 
-        // 3. `STAR_HUB_URL` validation and creation-time archive destination fixation across daemon restarts.
+        // 3. `STAR_HUB_INGEST_URL` validation and creation-time archive destination fixation across daemon restarts.
         const invLocal = await runSourceCliCommand({
           args: [
             "invoke",
@@ -1899,11 +1899,11 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         assert.equal(invLocalData.archiveMode, "local_only");
         assert.equal(invLocalData.archiveHubUrl, undefined);
 
-        // Restart daemon with invalid STAR_HUB_URL -> create & invoke MUST reject clearly!
+        // Restart daemon with invalid STAR_HUB_INGEST_URL -> create & invoke MUST reject clearly!
         await ctx.stopDaemonGracefully();
         const invalidHubEnv = {
           ...ctx.env,
-          STAR_HUB_URL: "ftp://bad-hub:4100",
+          STAR_HUB_INGEST_URL: "ftp://bad-hub:4100",
         };
         const badCreate = await runSourceCliCommand({
           args: [
@@ -1946,12 +1946,12 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
           "INVALID_HUB_URL",
         );
 
-        // Restart daemon with valid STAR_HUB_URL -> models shows hub; old local_only session & follow-up send stay local_only; new create & invoke fix hub + archiveHubUrl!
+        // Restart daemon with valid STAR_HUB_INGEST_URL -> models shows hub; old local_only session & follow-up send stay local_only; new create & invoke fix hub + archiveHubUrl!
         await ctx.stopDaemonGracefully();
         const hubOneUrl = "http://127.0.0.1:4100";
         const hubOneEnv = {
           ...ctx.env,
-          STAR_HUB_URL: `${hubOneUrl}/`,
+          STAR_HUB_INGEST_URL: `${hubOneUrl}/`,
           STAR_HUB_INGEST_TOKEN: "tok-hub-one",
         };
 
@@ -2038,11 +2038,11 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         assert.equal(invokeHubData.archiveMode, "hub");
         assert.equal(invokeHubData.archiveHubUrl, hubOneUrl);
 
-        // Restart daemon with a different STAR_HUB_URL, then with cleared STAR_HUB_URL -> existing sessions NEVER change archive destinations!
+        // Restart daemon with a different STAR_HUB_INGEST_URL, then with cleared STAR_HUB_INGEST_URL -> existing sessions NEVER change archive destinations!
         await ctx.stopDaemonGracefully();
         const hubTwoEnv = {
           ...ctx.env,
-          STAR_HUB_URL: "https://hub-two.example.com:8443/api",
+          STAR_HUB_INGEST_URL: "https://hub-two.example.com:8443/api",
         };
         const sendHubAfterChange = await runSourceCliCommand({
           args: ["send", createHubData.sessionId, "-p", "after-hub-changed"],
@@ -2058,7 +2058,7 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         assert.equal(sendHubChangedData.archiveHubUrl, hubOneUrl);
 
         await ctx.stopDaemonGracefully();
-        const clearedEnv = { ...ctx.env, STAR_HUB_URL: "" };
+        const clearedEnv = { ...ctx.env, STAR_HUB_INGEST_URL: "" };
         for (const sid of [createHubData.sessionId, invokeHubData.sessionId]) {
           const st = await runSourceCliCommand({
             args: ["status", sid],

@@ -964,7 +964,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             proxyA.setMode("down");
             const hubAEnv: Record<string, string> = {
               ...envCtx.env,
-              STAR_HUB_URL: proxyA.proxyUrl,
+              STAR_HUB_INGEST_URL: proxyA.proxyUrl,
               STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
             };
 
@@ -1526,7 +1526,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             );
 
             // Phase 3: Queue offline turn 2 on sidCodex AND create an unstarted session on Hub A (with trailing slash)
-            // while Hub A rejects with 401, then switch STAR_HUB_URL to Hub B (distinct INGEST_TOKEN_B, missing INGEST_TOKEN_A).
+            // while Hub A rejects with 401, then switch STAR_HUB_INGEST_URL to Hub B (distinct INGEST_TOKEN_B, missing INGEST_TOKEN_A).
             // Hub A MUST receive zero unauthorized/cross-token requests and record missing_token;
             // unstarted Hub A session STILL executes first turn bound to Hub A;
             // then restore Hub A token and verify out-of-order recovery & full convergence!
@@ -1543,7 +1543,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               cwd: envCtx.repoDir,
               env: {
                 ...hubAEnv,
-                STAR_HUB_URL: `${proxyA.proxyUrl}/`,
+                STAR_HUB_INGEST_URL: `${proxyA.proxyUrl}/`,
               },
             });
             assert.equal(createdUnderA.exitCode, 0, createdUnderA.stderr);
@@ -1571,7 +1571,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             proxyA.setMode("out_of_order_once");
             const hubBEnv = {
               ...envCtx.env,
-              STAR_HUB_URL: `${proxyB.proxyUrl}/`,
+              STAR_HUB_INGEST_URL: `${proxyB.proxyUrl}/`,
               STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_B,
             };
 
@@ -2083,7 +2083,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               storage,
               daemonEnv: {
                 ...envCtx.env,
-                STAR_HUB_URL: proxyA.proxyUrl,
+                STAR_HUB_INGEST_URL: proxyA.proxyUrl,
                 STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
               },
               dbInitMs: 1,
@@ -2140,7 +2140,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 cwd: envCtx.repoDir,
                 env: {
                   ...envCtx.env,
-                  STAR_HUB_URL: proxyA.proxyUrl,
+                  STAR_HUB_INGEST_URL: proxyA.proxyUrl,
                   STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
                 },
               });
@@ -2499,7 +2499,7 @@ rl.on("line", (line) => {
                 gatedBinDir,
                 ...(gatedSanitizedPath ? [gatedSanitizedPath] : []),
               ].join(path.delimiter),
-              STAR_HUB_URL: hub.baseUrl,
+              STAR_HUB_INGEST_URL: hub.baseUrl,
               STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
               STAR_HUB_SYNC_INTERVAL_MS: "100",
             },
@@ -2744,9 +2744,6 @@ rl.on("line", (line) => {
           STAR_MIN_FREE_BYTES: "10000",
           ...opts.extraEnv,
         });
-        if (opts.extraEnv?.STAR_HUB_URL === undefined) {
-          delete env.STAR_HUB_URL;
-        }
 
         const paths = resolveStarPaths(env, homeDir);
         const storage = new StarStorage({
@@ -2801,7 +2798,7 @@ rl.on("line", (line) => {
           label: "hub",
           freeBytesRef: hubFreeBytes,
           extraEnv: {
-            STAR_HUB_URL: proxy.proxyUrl,
+            STAR_HUB_INGEST_URL: proxy.proxyUrl,
             STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
             STAR_HUB_SYNC_INTERVAL_MS: "100",
           },
@@ -3274,7 +3271,7 @@ rl.on("line", (line) => {
             PATH: sqlFullPath,
             MINIMAX_DATA_DIR: path.join(sqlFullDir, "minimax-data"),
             STAR_DISABLE_AGY_QUOTA: "1",
-            STAR_HUB_URL: hub.baseUrl,
+            STAR_HUB_INGEST_URL: hub.baseUrl,
             STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
             STAR_HUB_SYNC_INTERVAL_MS: "100",
             STAR_FAKE_ACP_CONFIG: sqlFullCfg,
@@ -3290,7 +3287,7 @@ rl.on("line", (line) => {
             cwd: sqlFullDir,
             prompt: "full-hub-gap",
             callerArchiveIntent: buildCallerArchiveIntent({
-              STAR_HUB_URL: hub.baseUrl,
+              STAR_HUB_INGEST_URL: hub.baseUrl,
               STAR_HUB_INGEST_TOKEN: INGEST_TOKEN_A,
             }),
           });

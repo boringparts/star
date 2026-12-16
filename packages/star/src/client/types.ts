@@ -220,12 +220,19 @@ export type DispatchAndWaitCallOptions = RequestCallOptions & {
 
 /** Filter and pagination inputs for listing local agent sessions. */
 export type ListSessionsInput = {
+  /** Working directory used to match the main repository (incompatible with `allRepos: true`). */
   readonly cwd?: string;
+  /** List sessions across all repositories instead of scoping to `cwd`. */
   readonly allRepos?: boolean;
+  /** Include closed and aborted sessions (automatically enabled when `status` is `"closed"` or `"aborted"`). */
   readonly includeClosed?: boolean;
+  /** Filter by derived session summary status (`created`, `idle`, `closed`, `aborted`, etc.). */
   readonly status?: SessionStatus;
+  /** Filter by requested target harness identifier. */
   readonly harness?: HarnessId;
+  /** Maximum number of sessions per page (`1..1000`, defaults to `50`). */
   readonly limit?: number;
+  /** Opaque `nextCursor` string returned by a previous `listSessions` call. */
   readonly cursor?: string;
 };
 
@@ -524,6 +531,8 @@ export type ListModelsInput = {
   readonly cwd?: string | undefined;
   /** Bypass cached directory catalog and force live harness probing. */
   readonly refresh?: boolean | undefined;
+  /** Optional harness identifier; scopes probing and returned catalog strictly to that harness. */
+  readonly harness?: HarnessId | undefined;
 };
 
 /** Input for inspecting node diagnostics passively or with live harness probing. */
@@ -565,6 +574,7 @@ export interface StarClient {
     options?: RequestCallOptions,
   ): Promise<QuotaResponse>;
 
+  /** Lists local agent sessions with repository/harness/summary-status filters and keyset cursor pagination (default limit 50, max 1000). */
   listSessions(
     input?: ListSessionsInput,
     options?: RequestCallOptions,

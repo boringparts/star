@@ -956,4 +956,763 @@ void describe("@boringparts/star/client SDK session queries and CLI parity", () 
       }
     },
   );
+
+  void it(
+    "exposes list --harness, --status, --limit, --cursor contracts and rejects invalid filters, limits, and cursors",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const listInputSchemaRes = await runSourceCliCommand({
+          args: ["list", "--schema=input"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(listInputSchemaRes.exitCode, 0, listInputSchemaRes.stderr);
+        const listSchemaDoc = z
+          .object({
+            input: z.object({
+              inputSchema: z.object({
+                properties: z.object({
+                  harness: z.object({ type: z.string() }),
+                  status: z.object({
+                    type: z.string(),
+                    enum: z.array(z.string()),
+                  }),
+                  limit: z.object({ type: z.string() }),
+                  cursor: z.object({ type: z.string() }),
+                }),
+              }),
+            }),
+          })
+          .parse(JSON.parse(listInputSchemaRes.stdout));
+        assert.deepStrictEqual(
+          listSchemaDoc.input.inputSchema.properties.status.enum,
+          [
+            "created",
+            "running",
+            "stopping",
+            "unknown",
+            "idle",
+            "interrupted",
+            "failed",
+            "lost",
+            "closed",
+            "aborted",
+          ],
+        );
+
+        const usageFailureSchema = z.object({
+          schemaVersion: z.string(),
+          kind: z.string(),
+        });
+
+        // Usage failures (exit code 2) for turn-only status, invalid limits, and empty harness/cursor.
+        for (const badArgs of [
+          ["list", "--status", "completed"],
+          ["list", "--status", "active"],
+          ["list", "--limit", "0"],
+          ["list", "--limit", "-1"],
+          ["list", "--limit", "abc"],
+          ["list", "--harness", ""],
+          ["list", "--cursor", ""],
+        ]) {
+          const badCli = await runSourceCliCommand({
+            args: badArgs,
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(
+            badCli.exitCode,
+            2,
+            `Expected exitCode=2 for ${JSON.stringify(badArgs)}, stderr=${badCli.stderr}`,
+          );
+          assert.equal(badCli.stdout, "");
+          const usageDoc = usageFailureSchema.parse(JSON.parse(badCli.stderr));
+          assert.equal(usageDoc.schemaVersion, "3");
+          assert.equal(usageDoc.kind, "usageFailure");
+        }
+
+        // Limit above 1000 is rejected by SDK/domain validation (exit code 1, INVALID_ARGUMENT).
+        const overMaxCli = await runSourceCliCommand({
+          args: ["list", "--limit", "1001"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(overMaxCli.exitCode, 1, overMaxCli.stderr);
+        assert.equal(overMaxCli.stdout, "");
+        const overMaxFailure = parseStructuredFailure(overMaxCli.stderr);
+        assert.equal(overMaxFailure.variant, "rejected");
+        assert.equal(overMaxFailure.data.code, "INVALID_ARGUMENT");
+
+        // Invalid pagination cursor fails cleanly (exit code 1, INVALID_CURSOR).
+        const badCursorCli = await runSourceCliCommand({
+          args: ["list", "--cursor", "not-a-valid-cursor"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(badCursorCli.exitCode, 1, badCursorCli.stderr);
+        assert.equal(badCursorCli.stdout, "");
+        const badCursorFailure = parseStructuredFailure(badCursorCli.stderr);
+        assert.equal(badCursorFailure.variant, "rejected");
+        assert.equal(badCursorFailure.data.code, "INVALID_CURSOR");
+
+        // Under --output text, usage errors still write structured v3 usageFailure (exit 2),
+        // while domain/cursor errors format text failures (exit 1).
+        const textUsageFail = await runSourceCliCommand({
+          args: ["list", "--output", "text", "--status", "completed"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(textUsageFail.exitCode, 2);
+        assert.equal(textUsageFail.stdout, "");
+        assert.equal(
+          usageFailureSchema.parse(JSON.parse(textUsageFail.stderr)).kind,
+          "usageFailure",
+        );
+
+        const textCursorFail = await runSourceCliCommand({
+          args: ["list", "--output", "text", "--cursor", "not-a-valid-cursor"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(textCursorFail.exitCode, 1);
+        assert.equal(textCursorFail.stdout, "");
+        assert.match(textCursorFail.stderr, /\[INVALID_CURSOR\]/u);
+
+        // SDK invalid arguments & invalid cursor.
+        const sdk = createStarClientFromSubpath({
+          env: envCtx.env,
+          cwd: envCtx.repoDir,
+        });
+        for (const badInput of [
+          { limit: 0 },
+          { limit: -1 },
+          { limit: 1001 },
+          { limit: 1.5 },
+          { harness: "" },
+          { harness: "   " },
+          { cursor: "" },
+          { cursor: "   " },
+        ]) {
+          await assert.rejects(
+            () => sdk.listSessions(badInput),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.category === "invalid_argument" &&
+              err.code === "INVALID_ARGUMENT",
+          );
+        }
+
+        await assert.rejects(
+          // @ts-expect-error turn-only status "completed" must also fail runtime validation if bypassed in JS
+          () => sdk.listSessions({ status: "completed" }),
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "invalid_argument" &&
+            err.code === "INVALID_ARGUMENT",
+        );
+
+        await assert.rejects(
+          () => sdk.listSessions({ cursor: "not-a-valid-cursor" }),
+          (err: unknown) =>
+            isStarClientError(err) &&
+            err.category === "invalid_argument" &&
+            err.code === "INVALID_CURSOR",
+        );
+      });
+    },
+  );
+
+  void it(
+    "filters sessions across harnesses, directories, and statuses before pagination, auto-reveals closed/aborted, and paginates >50 sessions without gaps or duplicates",
+    { timeout: 120_000 },
+    async (t) => {
+      await withIsolatedTestEnv(
+        t,
+        {
+          installMcode: true,
+          installAgy: true,
+          fakeConfig: {
+            authenticated: true,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["low"],
+                defaultEffort: "low",
+                enabled: true,
+              },
+            ],
+            turns: [
+              { matchPrompt: "turn-ok", resultText: "TURN_OK" },
+              {
+                matchPrompt: "turn-fail",
+                failTurn: { rpcCode: 500, message: "simulated fail" },
+              },
+              {
+                matchPrompt: "turn-hang",
+                hangUntilInterrupt: true,
+                interruptDelayMs: 25,
+              },
+            ],
+          },
+        },
+        async (envCtx) => {
+          const secondRepo = path.join(envCtx.rootDir, "second-repo");
+          mkdirSync(secondRepo, { recursive: true });
+          execFileSync("git", ["init", "-q"], { cwd: secondRepo });
+
+          const sdk = createStarClientFromSubpath({
+            env: envCtx.env,
+            cwd: envCtx.repoDir,
+          });
+
+          // 1. mcode in repoDir: created, idle (x2), failed, closed (after completed turn), aborted
+          const mcodeCreated = await sdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          });
+          const mcodeIdle1 = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "turn-ok",
+          });
+          const mcodeIdle2 = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "turn-ok",
+          });
+          const mcodeFailed = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "turn-fail",
+          });
+          assert.equal(mcodeFailed.turn.status, "failed");
+
+          const mcodeClosedInv = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "turn-ok",
+          });
+          await sdk.closeSession({
+            sessionId: mcodeClosedInv.session.sessionId,
+          });
+
+          const mcodeAbortedInv = await sdk.invoke({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "turn-hang",
+          });
+          const killRes = await runSourceCliCommand({
+            args: ["kill", mcodeAbortedInv.session.sessionId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(killRes.exitCode, 0, killRes.stderr);
+
+          // 2. agy in repoDir: idle, closed (no turns), plus 45 created sessions (>50 total!)
+          const agyIdle = await sdk.invokeAndWait({
+            harness: "agy",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "turn-ok",
+          });
+          const agyClosedCreate = await sdk.createSession({
+            harness: "agy",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          });
+          await sdk.closeSession({
+            sessionId: agyClosedCreate.session.sessionId,
+          });
+
+          const agyExtraIds: string[] = [];
+          for (let i = 0; i < 45; i += 1) {
+            const created = await sdk.createSession({
+              harness: "agy",
+              model: "acme/shared-model",
+              workspace: "inherit",
+              cwd: envCtx.repoDir,
+            });
+            agyExtraIds.push(created.session.sessionId);
+          }
+
+          // 3. mcode & agy in secondRepo: idle (mcode), closed (mcode), created (agy)
+          const secondMcodeIdle = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: secondRepo,
+            prompt: "turn-ok",
+          });
+          const secondMcodeClosed = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: secondRepo,
+            prompt: "turn-ok",
+          });
+          await sdk.closeSession({
+            sessionId: secondMcodeClosed.session.sessionId,
+          });
+          const secondAgyCreated = await sdk.createSession({
+            harness: "agy",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: secondRepo,
+          });
+
+          const totalSessionsCount = 56; // 6 mcode repo + 47 agy repo + 3 secondRepo
+
+          // Default page size is 50 across all sessions (`star list --all`).
+          const defaultPage1Cli = await runSourceCliCommand({
+            args: ["list", "--all"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(defaultPage1Cli.exitCode, 0, defaultPage1Cli.stderr);
+          const defaultPage1 = parseStructuredData<{
+            readonly items: readonly { readonly sessionId: string }[];
+            readonly nextCursor?: string;
+          }>(defaultPage1Cli.stdout).data;
+          assert.equal(defaultPage1.items.length, 50);
+          assert.ok(defaultPage1.nextCursor !== undefined);
+
+          const defaultPage2Cli = await runSourceCliCommand({
+            args: ["list", "--all", "--cursor", defaultPage1.nextCursor],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(defaultPage2Cli.exitCode, 0, defaultPage2Cli.stderr);
+          const defaultPage2 = parseStructuredData<{
+            readonly items: readonly { readonly sessionId: string }[];
+            readonly nextCursor?: string;
+          }>(defaultPage2Cli.stdout).data;
+          assert.equal(defaultPage2.items.length, totalSessionsCount - 50);
+          assert.equal(defaultPage2.nextCursor, undefined);
+
+          const combinedAllIds = [
+            ...defaultPage1.items.map((s) => s.sessionId),
+            ...defaultPage2.items.map((s) => s.sessionId),
+          ];
+          assert.equal(new Set(combinedAllIds).size, totalSessionsCount);
+
+          // Explicit `--status closed` and `--status aborted` MUST return closed/aborted sessions WITHOUT `--include-closed`.
+          const closedRepoCli = await runSourceCliCommand({
+            args: ["list", "--status", "closed"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closedRepoCli.exitCode, 0, closedRepoCli.stderr);
+          const closedRepoIds = parseStructuredData<{
+            readonly items: readonly {
+              readonly sessionId: string;
+              readonly summaryStatus: string;
+              readonly latestTurnId?: string;
+              readonly latestTurnStatus?: string;
+            }[];
+          }>(closedRepoCli.stdout).data.items;
+          assert.deepStrictEqual(
+            closedRepoIds.map((s) => s.sessionId),
+            [
+              agyClosedCreate.session.sessionId,
+              mcodeClosedInv.session.sessionId,
+            ],
+          );
+          assert.equal(closedRepoIds[0]?.summaryStatus, "closed");
+          assert.equal(closedRepoIds[0]?.latestTurnStatus, undefined);
+          assert.equal(closedRepoIds[1]?.summaryStatus, "closed");
+          assert.equal(closedRepoIds[1]?.latestTurnStatus, "completed");
+
+          const closedAllReposCli = await runSourceCliCommand({
+            args: ["list", "--all-repos", "--status", "closed"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(closedAllReposCli.exitCode, 0, closedAllReposCli.stderr);
+          assert.deepStrictEqual(
+            parseStructuredData<{
+              readonly items: readonly { readonly sessionId: string }[];
+            }>(closedAllReposCli.stdout).data.items.map((s) => s.sessionId),
+            [
+              secondMcodeClosed.session.sessionId,
+              agyClosedCreate.session.sessionId,
+              mcodeClosedInv.session.sessionId,
+            ],
+          );
+
+          const abortedCli = await runSourceCliCommand({
+            args: ["list", "--status", "aborted"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(abortedCli.exitCode, 0, abortedCli.stderr);
+          assert.deepStrictEqual(
+            parseStructuredData<{
+              readonly items: readonly { readonly sessionId: string }[];
+            }>(abortedCli.stdout).data.items.map((s) => s.sessionId),
+            [mcodeAbortedInv.session.sessionId],
+          );
+
+          // Default `star list` without `--include-closed`/`--all`/`--status closed|aborted` still hides closed/aborted.
+          const defaultRepoIds = (
+            await sdk.listSessions({ cwd: envCtx.repoDir, limit: 100 })
+          ).items.map((s) => s.sessionId);
+          assert.equal(
+            defaultRepoIds.includes(mcodeClosedInv.session.sessionId),
+            false,
+          );
+          assert.equal(
+            defaultRepoIds.includes(agyClosedCreate.session.sessionId),
+            false,
+          );
+          assert.equal(
+            defaultRepoIds.includes(mcodeAbortedInv.session.sessionId),
+            false,
+          );
+          assert.equal(
+            defaultRepoIds.includes(secondAgyCreated.session.sessionId),
+            false,
+          );
+
+          // Combined filtering (`--all-repos --harness mcode --status idle`) happens BEFORE pagination (`--limit 2` across 2 pages).
+          const mcodeIdleP1Cli = await runSourceCliCommand({
+            args: [
+              "list",
+              "--all-repos",
+              "--harness",
+              "mcode",
+              "--status",
+              "idle",
+              "--limit",
+              "2",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(mcodeIdleP1Cli.exitCode, 0, mcodeIdleP1Cli.stderr);
+          const mcodeIdleP1 = parseStructuredData<{
+            readonly items: readonly {
+              readonly sessionId: string;
+              readonly summaryStatus: string;
+              readonly latestTurnStatus?: string;
+            }[];
+            readonly nextCursor?: string;
+          }>(mcodeIdleP1Cli.stdout).data;
+          assert.equal(mcodeIdleP1.items.length, 2);
+          assert.ok(mcodeIdleP1.nextCursor !== undefined);
+
+          const mcodeIdleP2Cli = await runSourceCliCommand({
+            args: [
+              "list",
+              "--all-repos",
+              "--harness",
+              "mcode",
+              "--status",
+              "idle",
+              "--limit",
+              "2",
+              "--cursor",
+              mcodeIdleP1.nextCursor,
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(mcodeIdleP2Cli.exitCode, 0, mcodeIdleP2Cli.stderr);
+          const mcodeIdleP2 = parseStructuredData<{
+            readonly items: readonly { readonly sessionId: string }[];
+            readonly nextCursor?: string;
+          }>(mcodeIdleP2Cli.stdout).data;
+          assert.equal(mcodeIdleP2.items.length, 1);
+          assert.equal(mcodeIdleP2.nextCursor, undefined);
+          assert.deepStrictEqual(
+            [
+              ...mcodeIdleP1.items.map((s) => s.sessionId),
+              ...mcodeIdleP2.items.map((s) => s.sessionId),
+            ],
+            [
+              secondMcodeIdle.session.sessionId,
+              mcodeIdle2.session.sessionId,
+              mcodeIdle1.session.sessionId,
+            ],
+          );
+
+          // Filter by harness + status + current repo (`--cwd secondRepo --harness agy --status created`).
+          const secondAgyCli = await runSourceCliCommand({
+            args: [
+              "list",
+              "--cwd",
+              secondRepo,
+              "--harness",
+              "agy",
+              "--status",
+              "created",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(secondAgyCli.exitCode, 0, secondAgyCli.stderr);
+          assert.deepStrictEqual(
+            parseStructuredData<{
+              readonly items: readonly { readonly sessionId: string }[];
+            }>(secondAgyCli.stdout).data.items.map((s) => s.sessionId),
+            [secondAgyCreated.session.sessionId],
+          );
+
+          // Suppress unused variables check while documenting full dataset.
+          assert.ok(
+            mcodeCreated.session.sessionId &&
+              agyIdle.session.sessionId &&
+              agyExtraIds.length === 45,
+          );
+
+          // Reject foreign/tampered cursor payloads (e.g. Hub sessions cursor or extra properties).
+          const foreignCursor = Buffer.from(
+            JSON.stringify({
+              kind: "sessions",
+              createdAtMs: 1,
+              createdAt: "2026-12-16T00:00:00.000Z",
+              sessionId: "ses_1",
+            }),
+            "utf8",
+          ).toString("base64url");
+          const extraKeyCursor = Buffer.from(
+            JSON.stringify({
+              c: "2026-12-16T00:00:00.000Z",
+              s: "ses_1",
+              extra: 1,
+            }),
+            "utf8",
+          ).toString("base64url");
+          for (const badCursor of [foreignCursor, extraKeyCursor]) {
+            await assert.rejects(
+              () => sdk.listSessions({ allRepos: true, cursor: badCursor }),
+              (err: unknown) =>
+                isStarClientError(err) &&
+                err.category === "invalid_argument" &&
+                err.code === "INVALID_CURSOR",
+            );
+          }
+
+          // Clean up open sessions so test env exits cleanly.
+          for (const sid of [
+            mcodeCreated.session.sessionId,
+            mcodeIdle1.session.sessionId,
+            mcodeIdle2.session.sessionId,
+            mcodeFailed.session.sessionId,
+            agyIdle.session.sessionId,
+            secondMcodeIdle.session.sessionId,
+            secondAgyCreated.session.sessionId,
+            ...agyExtraIds,
+          ]) {
+            await sdk.closeSession({ sessionId: sid });
+          }
+        },
+      );
+    },
+  );
+
+  void it(
+    "distinguishes session summaryStatus from latestTurnStatus in both structured and text outputs and emits NextCursor in text mode",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(
+        t,
+        {
+          fakeConfig: {
+            harnessVersion: "0.8.8",
+            authenticated: true,
+            models: [
+              {
+                model: "acme/shared-model",
+                provider: "acme",
+                supportedEfforts: ["low"],
+                defaultEffort: "low",
+                enabled: true,
+              },
+            ],
+            turns: [
+              { matchPrompt: "turn-ok", resultText: "OK" },
+              {
+                matchPrompt: "turn-hang",
+                hangUntilInterrupt: true,
+                interruptDelayMs: 25,
+              },
+            ],
+          },
+        },
+        async (envCtx) => {
+          const sdk = createStarClientFromSubpath({
+            env: envCtx.env,
+            cwd: envCtx.repoDir,
+          });
+
+          const created = await sdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+          });
+          const idle = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            prompt: "turn-ok",
+          });
+          const closedDone = await sdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            prompt: "turn-ok",
+          });
+          await sdk.closeSession({ sessionId: closedDone.session.sessionId });
+
+          const abortedInv = await sdk.invoke({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            prompt: "turn-hang",
+          });
+          const killCli = await runSourceCliCommand({
+            args: ["kill", abortedInv.session.sessionId],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(killCli.exitCode, 0, killCli.stderr);
+
+          // Structured list exposes summaryStatus, latestTurnId, and latestTurnStatus directly.
+          const structuredAll = await runSourceCliCommand({
+            args: ["list", "--include-closed"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(structuredAll.exitCode, 0, structuredAll.stderr);
+          const structuredItems = parseStructuredData<{
+            readonly items: readonly {
+              readonly sessionId: string;
+              readonly summaryStatus: string;
+              readonly latestTurnId?: string;
+              readonly latestTurnStatus?: string;
+            }[];
+          }>(structuredAll.stdout).data.items;
+          const byId = new Map(structuredItems.map((s) => [s.sessionId, s]));
+          assert.equal(
+            byId.get(created.session.sessionId)?.summaryStatus,
+            "created",
+          );
+          assert.equal(
+            byId.get(created.session.sessionId)?.latestTurnId,
+            undefined,
+          );
+          assert.equal(
+            byId.get(created.session.sessionId)?.latestTurnStatus,
+            undefined,
+          );
+          assert.equal(byId.get(idle.session.sessionId)?.summaryStatus, "idle");
+          assert.equal(
+            byId.get(idle.session.sessionId)?.latestTurnId,
+            idle.turn.turnId,
+          );
+          assert.equal(
+            byId.get(idle.session.sessionId)?.latestTurnStatus,
+            "completed",
+          );
+          assert.equal(
+            byId.get(closedDone.session.sessionId)?.summaryStatus,
+            "closed",
+          );
+          assert.equal(
+            byId.get(closedDone.session.sessionId)?.latestTurnStatus,
+            "completed",
+          );
+          assert.equal(
+            byId.get(abortedInv.session.sessionId)?.summaryStatus,
+            "aborted",
+          );
+
+          // Text output distinguishes summary vs latestTurn and prints `NextCursor: <cursor>` at the end.
+          const page1Text = await runSourceCliCommand({
+            args: [
+              "list",
+              "--include-closed",
+              "--limit",
+              "2",
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(page1Text.exitCode, 0, page1Text.stderr);
+          const p1Lines = page1Text.stdout.trim().split(/\r?\n/u);
+          const nextCursorLine = p1Lines.at(-1) ?? "";
+          assert.match(nextCursorLine, /^NextCursor: \S+$/u);
+          const cursorFromText = nextCursorLine.slice("NextCursor: ".length);
+
+          assert.ok(
+            page1Text.stdout.includes(
+              `${abortedInv.session.sessionId}  summary=aborted latestTurn=${abortedInv.turn.status} turn=${abortedInv.turn.turnId}`,
+            ) ||
+              page1Text.stdout.includes(
+                `${abortedInv.session.sessionId}  summary=aborted latestTurn=interrupted turn=${abortedInv.turn.turnId}`,
+              ) ||
+              page1Text.stdout.includes(
+                `${abortedInv.session.sessionId}  summary=aborted latestTurn=`,
+              ),
+          );
+          assert.ok(
+            page1Text.stdout.includes(
+              `${closedDone.session.sessionId}  summary=closed latestTurn=completed turn=${closedDone.turn.turnId}`,
+            ),
+            `Unexpected closed line in:\n${page1Text.stdout}`,
+          );
+
+          const page2Text = await runSourceCliCommand({
+            args: [
+              "list",
+              "--include-closed",
+              "--limit",
+              "2",
+              "--cursor",
+              cursorFromText,
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(page2Text.exitCode, 0, page2Text.stderr);
+          assert.equal(page2Text.stdout.includes("NextCursor:"), false);
+          assert.ok(
+            page2Text.stdout.includes(
+              `${idle.session.sessionId}  summary=idle latestTurn=completed turn=${idle.turn.turnId}`,
+            ),
+            `Unexpected idle line in:\n${page2Text.stdout}`,
+          );
+          assert.ok(
+            page2Text.stdout.includes(
+              `${created.session.sessionId}  summary=created latestTurn=none`,
+            ),
+            `Unexpected created line in:\n${page2Text.stdout}`,
+          );
+
+          await sdk.closeSession({ sessionId: created.session.sessionId });
+          await sdk.closeSession({ sessionId: idle.session.sessionId });
+        },
+      );
+    },
+  );
 });
