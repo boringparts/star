@@ -79,6 +79,7 @@ import {
   type Turn,
   type TurnStatus,
   type UsageLedgerEntry,
+  type Workspace,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -693,6 +694,9 @@ export class HubStorage {
         observed_effort TEXT,
         observed_native_session_id TEXT,
         workspace_json TEXT NOT NULL,
+        reclaimed_at TEXT,
+        reclaimed_commit_hash TEXT,
+        preserved_git_ref TEXT,
         archive_mode TEXT NOT NULL,
         archive_hub_url TEXT,
         native_context_recoverable INTEGER NOT NULL,
@@ -834,6 +838,9 @@ export class HubStorage {
         ON hub_usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
     `);
 
+    this.#ensureColumn("hub_sessions", "reclaimed_at", "TEXT");
+    this.#ensureColumn("hub_sessions", "reclaimed_commit_hash", "TEXT");
+    this.#ensureColumn("hub_sessions", "preserved_git_ref", "TEXT");
     this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
     this.#ensureColumn(
       "hub_transcript_entries",
@@ -1620,11 +1627,12 @@ export class HubStorage {
             session_id, fact_hash, node_id, lifecycle, harness, model, effort,
             effort_selection, observed_harness_version, observed_provider,
             observed_model, observed_effort, observed_native_session_id,
-            workspace_json, archive_mode, archive_hub_url,
+            workspace_json, reclaimed_at, reclaimed_commit_hash, preserved_git_ref,
+            archive_mode, archive_hub_url,
             native_context_recoverable, reported_turn_count,
             reported_latest_turn_id, reported_latest_turn_status,
             created_at, updated_at, closed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           session.sessionId,
@@ -1641,6 +1649,9 @@ export class HubStorage {
           incomingObserved?.effort ?? null,
           incomingObserved?.nativeSessionId ?? null,
           JSON.stringify(session.workspace),
+          session.workspace.reclamation?.reclaimedAt ?? null,
+          session.workspace.reclamation?.commitHash ?? null,
+          session.workspace.reclamation?.preservedGitRef ?? null,
           session.archiveMode,
           session.archiveHubUrl ?? null,
           session.nativeContextRecoverable ? 1 : 0,
@@ -1790,12 +1801,18 @@ export class HubStorage {
           `UPDATE hub_sessions SET
             fact_hash = ?,
             workspace_json = ?,
+            reclaimed_at = ?,
+            reclaimed_commit_hash = ?,
+            preserved_git_ref = ?,
             updated_at = ?
            WHERE session_id = ?`,
         )
         .run(
           mergedClosedHash,
           JSON.stringify(session.workspace),
+          session.workspace.reclamation?.reclaimedAt ?? null,
+          session.workspace.reclamation?.commitHash ?? null,
+          session.workspace.reclamation?.preservedGitRef ?? null,
           session.updatedAt,
           session.sessionId,
         );
@@ -2009,6 +2026,9 @@ export class HubStorage {
           observed_effort = ?,
           observed_native_session_id = ?,
           workspace_json = ?,
+          reclaimed_at = ?,
+          reclaimed_commit_hash = ?,
+          preserved_git_ref = ?,
           native_context_recoverable = ?,
           reported_turn_count = ?,
           reported_latest_turn_id = ?,
@@ -2026,6 +2046,9 @@ export class HubStorage {
         mergedObserved?.effort ?? null,
         mergedObserved?.nativeSessionId ?? null,
         JSON.stringify(mergedSession.workspace),
+        mergedSession.workspace.reclamation?.reclaimedAt ?? null,
+        mergedSession.workspace.reclamation?.commitHash ?? null,
+        mergedSession.workspace.reclamation?.preservedGitRef ?? null,
         nextRecoverable ? 1 : 0,
         nextTurnCount,
         nextLatestTurnId ?? null,
@@ -4166,6 +4189,32 @@ export class HubStorage {
     };
   }
 
+  #projectSessionWorkspace(row: SqlRow): Workspace {
+    const parsedWorkspace = parseJsonWithSchema(
+      reqStr(row, "workspace_json"),
+      workspaceSchema,
+    )!;
+    const reclaimedAt = optStr(row, "reclaimed_at");
+    const reclaimedCommitHash = optStr(row, "reclaimed_commit_hash");
+    const preservedGitRef = optStr(row, "preserved_git_ref");
+    if (
+      parsedWorkspace.reclamation === undefined &&
+      reclaimedAt !== undefined &&
+      reclaimedCommitHash !== undefined &&
+      preservedGitRef !== undefined
+    ) {
+      return {
+        ...parsedWorkspace,
+        reclamation: {
+          reclaimedAt,
+          commitHash: reclaimedCommitHash,
+          preservedGitRef,
+        },
+      };
+    }
+    return parsedWorkspace;
+  }
+
   #projectSessionRowWithoutTurns(row: SqlRow): AgentSession {
     const sessionId = reqStr(row, "session_id");
     const lifecycle: AgentSessionLifecycle = agentSessionLifecycleSchema.parse(
@@ -4180,10 +4229,7 @@ export class HubStorage {
         : undefined;
     const effort = optStr(row, "effort");
     const observedTarget = this.#projectObservedTarget(row);
-    const workspace = parseJsonWithSchema(
-      reqStr(row, "workspace_json"),
-      workspaceSchema,
-    )!;
+    const workspace = this.#projectSessionWorkspace(row);
     const archiveHubUrl = optStr(row, "archive_hub_url");
     const closedAt = optStr(row, "closed_at");
 
@@ -4278,10 +4324,7 @@ export class HubStorage {
 
     const effort = optStr(row, "effort");
     const observedTarget = this.#projectObservedTarget(row);
-    const workspace = parseJsonWithSchema(
-      reqStr(row, "workspace_json"),
-      workspaceSchema,
-    )!;
+    const workspace = this.#projectSessionWorkspace(row);
     const archiveHubUrl = optStr(row, "archive_hub_url");
     const closedAt = optStr(row, "closed_at");
 

@@ -40,7 +40,6 @@ import {
   turnStatusSchema,
   usageCostSchema,
   usageLedgerEntrySchema,
-  workspaceDirtyStateSchema,
   type AgentSession,
   type AgentSessionLifecycle,
   type AgentSessionSummaryStatus,
@@ -80,8 +79,8 @@ import {
   type TurnStatus,
   type UsageLedgerEntry,
   type Workspace,
-  type WorkspaceDirtyState,
   type WorkspaceMode,
+  type WorktreeReclamationEvidence,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -267,11 +266,9 @@ export type AcceptSendResult =
 export type FinalizeCloseSessionInput = {
   readonly sessionId: string;
   readonly lifecycle: "closed" | "aborted";
-  readonly headCommit?: string;
-  readonly dirty?: WorkspaceDirtyState;
   readonly keepWorktree: boolean;
   readonly worktreeRetained: boolean;
-  readonly preservedGitRef?: string;
+  readonly reclamation?: WorktreeReclamationEvidence;
   readonly settleUnknownTurn?: boolean;
 };
 
@@ -719,10 +716,10 @@ export class StarStorage {
         repo_relative_cwd TEXT,
         worktree_path TEXT,
         base_commit TEXT,
-        head_commit TEXT,
-        dirty_json TEXT,
         keep_worktree INTEGER NOT NULL,
         worktree_retained INTEGER NOT NULL,
+        reclaimed_at TEXT,
+        reclaimed_commit_hash TEXT,
         preserved_git_ref TEXT,
         archive_mode TEXT NOT NULL,
         archive_hub_url TEXT,
@@ -964,6 +961,9 @@ export class StarStorage {
     this.#db.exec(
       "CREATE INDEX IF NOT EXISTS idx_sessions_inherited_worktree ON sessions (inherited_worktree_path)",
     );
+    this.#ensureColumn("sessions", "reclaimed_at", "TEXT");
+    this.#ensureColumn("sessions", "reclaimed_commit_hash", "TEXT");
+    this.#ensureColumn("sessions", "preserved_git_ref", "TEXT");
     this.#ensureColumn("turns", "owner_daemon_instance_id", "TEXT");
     this.#ensureColumn(
       "turns",
@@ -1729,12 +1729,19 @@ export class StarStorage {
     const repoRelativeCwd = optStr(row, "repo_relative_cwd");
     const worktreePath = optStr(row, "worktree_path");
     const baseCommit = optStr(row, "base_commit");
-    const headCommit = optStr(row, "head_commit");
-    const dirty = parseJsonWithSchema(
-      optStr(row, "dirty_json"),
-      workspaceDirtyStateSchema,
-    );
+    const reclaimedAt = optStr(row, "reclaimed_at");
+    const reclaimedCommitHash = optStr(row, "reclaimed_commit_hash");
     const preservedGitRef = optStr(row, "preserved_git_ref");
+    const reclamation =
+      reclaimedAt !== undefined &&
+      reclaimedCommitHash !== undefined &&
+      preservedGitRef !== undefined
+        ? {
+            reclaimedAt,
+            commitHash: reclaimedCommitHash,
+            preservedGitRef,
+          }
+        : undefined;
     const archiveHubUrl = optStr(row, "archive_hub_url");
     const closedAt = optStr(row, "closed_at");
 
@@ -1758,11 +1765,9 @@ export class StarStorage {
         ...(repoRelativeCwd !== undefined ? { repoRelativeCwd } : {}),
         ...(worktreePath !== undefined ? { worktreePath } : {}),
         ...(baseCommit !== undefined ? { baseCommit } : {}),
-        ...(headCommit !== undefined ? { headCommit } : {}),
-        ...(dirty !== undefined ? { dirty } : {}),
         keepWorktree: reqBool(row, "keep_worktree"),
         worktreeRetained: reqBool(row, "worktree_retained"),
-        ...(preservedGitRef !== undefined ? { preservedGitRef } : {}),
+        ...(reclamation !== undefined ? { reclamation } : {}),
       },
       archiveMode: parseArchiveMode(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
@@ -2243,8 +2248,9 @@ export class StarStorage {
         `INSERT INTO sessions (
           session_id, node_id, lifecycle, harness, model, effort, effort_selection,
           workspace_mode, requested_cwd, effective_cwd, repo_root, repo_relative_cwd,
-          worktree_path, inherited_worktree_path, base_commit, head_commit, dirty_json,
-          keep_worktree, worktree_retained, preserved_git_ref,
+          worktree_path, inherited_worktree_path, base_commit,
+          keep_worktree, worktree_retained,
+          reclaimed_at, reclaimed_commit_hash, preserved_git_ref,
           archive_mode, archive_hub_url, native_context_recoverable,
           turn_seq_counter, transcript_seq_counter, milestone_seq_counter,
           created_at, updated_at
@@ -2265,13 +2271,11 @@ export class StarStorage {
         options.workspace.worktreePath ?? null,
         options.inheritedWorktreePath ?? null,
         options.workspace.baseCommit ?? null,
-        options.workspace.headCommit ?? null,
-        options.workspace.dirty !== undefined
-          ? JSON.stringify(options.workspace.dirty)
-          : null,
         options.workspace.keepWorktree ? 1 : 0,
         options.workspace.worktreeRetained ? 1 : 0,
-        options.workspace.preservedGitRef ?? null,
+        options.workspace.reclamation?.reclaimedAt ?? null,
+        options.workspace.reclamation?.commitHash ?? null,
+        options.workspace.reclamation?.preservedGitRef ?? null,
         options.archiveMode,
         options.archiveHubUrl ?? null,
         options.turnSeqCounter,
@@ -4663,20 +4667,20 @@ export class StarStorage {
         this.#db
           .prepare(
             `UPDATE sessions SET
-              head_commit = COALESCE(?, head_commit),
-              dirty_json = COALESCE(?, dirty_json),
               keep_worktree = ?,
               worktree_retained = ?,
+              reclaimed_at = COALESCE(?, reclaimed_at),
+              reclaimed_commit_hash = COALESCE(?, reclaimed_commit_hash),
               preserved_git_ref = COALESCE(?, preserved_git_ref),
               updated_at = ?
              WHERE session_id = ?`,
           )
           .run(
-            input.headCommit ?? null,
-            input.dirty !== undefined ? JSON.stringify(input.dirty) : null,
             nextKeepWorktree ? 1 : 0,
             input.worktreeRetained ? 1 : 0,
-            input.preservedGitRef ?? null,
+            input.reclamation?.reclaimedAt ?? null,
+            input.reclamation?.commitHash ?? null,
+            input.reclamation?.preservedGitRef ?? null,
             closedUpdatedAt,
             input.sessionId,
           );
@@ -4751,10 +4755,10 @@ export class StarStorage {
         .prepare(
           `UPDATE sessions SET
             lifecycle = ?,
-            head_commit = COALESCE(?, head_commit),
-            dirty_json = ?,
             keep_worktree = ?,
             worktree_retained = ?,
+            reclaimed_at = COALESCE(?, reclaimed_at),
+            reclaimed_commit_hash = COALESCE(?, reclaimed_commit_hash),
             preserved_git_ref = COALESCE(?, preserved_git_ref),
             closed_at = ?,
             updated_at = ?
@@ -4762,11 +4766,11 @@ export class StarStorage {
         )
         .run(
           input.lifecycle,
-          input.headCommit ?? null,
-          input.dirty !== undefined ? JSON.stringify(input.dirty) : null,
           input.keepWorktree ? 1 : 0,
           input.worktreeRetained ? 1 : 0,
-          input.preservedGitRef ?? null,
+          input.reclamation?.reclaimedAt ?? null,
+          input.reclamation?.commitHash ?? null,
+          input.reclamation?.preservedGitRef ?? null,
           observedAt,
           finalSessionUpdatedAt,
           input.sessionId,
@@ -4893,11 +4897,9 @@ export class StarStorage {
   updateSessionWorkspace(
     sessionId: string,
     patch: {
-      readonly headCommit?: string;
-      readonly dirty?: WorkspaceDirtyState | null;
       readonly keepWorktree?: boolean;
       readonly worktreeRetained?: boolean;
-      readonly preservedGitRef?: string;
+      readonly reclamation?: WorktreeReclamationEvidence;
     },
   ): AgentSession | undefined {
     return this.#inImmediateTransaction(() => {
@@ -4908,18 +4910,6 @@ export class StarStorage {
         return undefined;
       }
       const existing = asPlainRow(existingRaw);
-      const nextHeadCommit =
-        patch.headCommit !== undefined
-          ? patch.headCommit
-          : (optStr(existing, "head_commit") ?? null);
-      const prevHeadCommit = optStr(existing, "head_commit") ?? null;
-      const prevDirtyJson = optStr(existing, "dirty_json") ?? null;
-      const nextDirtyJson =
-        patch.dirty === undefined
-          ? prevDirtyJson
-          : patch.dirty === null
-            ? null
-            : JSON.stringify(patch.dirty);
       const prevKeepWorktree = reqNum(existing, "keep_worktree");
       const nextKeepWorktree =
         patch.keepWorktree === undefined
@@ -4934,17 +4924,28 @@ export class StarStorage {
           : patch.worktreeRetained
             ? 1
             : 0;
+      const prevReclaimedAt = optStr(existing, "reclaimed_at") ?? null;
+      const nextReclaimedAt =
+        patch.reclamation !== undefined
+          ? patch.reclamation.reclaimedAt
+          : prevReclaimedAt;
+      const prevReclaimedCommitHash =
+        optStr(existing, "reclaimed_commit_hash") ?? null;
+      const nextReclaimedCommitHash =
+        patch.reclamation !== undefined
+          ? patch.reclamation.commitHash
+          : prevReclaimedCommitHash;
       const prevPreservedGitRef = optStr(existing, "preserved_git_ref") ?? null;
       const nextPreservedGitRef =
-        patch.preservedGitRef !== undefined
-          ? patch.preservedGitRef
+        patch.reclamation !== undefined
+          ? patch.reclamation.preservedGitRef
           : prevPreservedGitRef;
 
       if (
-        nextHeadCommit === prevHeadCommit &&
-        nextDirtyJson === prevDirtyJson &&
         nextKeepWorktree === prevKeepWorktree &&
         nextWorktreeRetained === prevWorktreeRetained &&
+        nextReclaimedAt === prevReclaimedAt &&
+        nextReclaimedCommitHash === prevReclaimedCommitHash &&
         nextPreservedGitRef === prevPreservedGitRef
       ) {
         return this.#projectSession(existing);
@@ -4954,19 +4955,19 @@ export class StarStorage {
       this.#db
         .prepare(
           `UPDATE sessions SET
-            head_commit = ?,
-            dirty_json = ?,
             keep_worktree = ?,
             worktree_retained = ?,
+            reclaimed_at = ?,
+            reclaimed_commit_hash = ?,
             preserved_git_ref = ?,
             updated_at = ?
            WHERE session_id = ?`,
         )
         .run(
-          nextHeadCommit,
-          nextDirtyJson,
           nextKeepWorktree,
           nextWorktreeRetained,
+          nextReclaimedAt,
+          nextReclaimedCommitHash,
           nextPreservedGitRef,
           updatedAt,
           sessionId,

@@ -96,6 +96,7 @@ export type {
   QuotaSnapshot,
   QuotaWindow,
   QuotaWindowScope,
+  ReclaimedWorktreeEntry,
   RequestCallOptions,
   RetainedWorktreeEntry,
   SendTurnAndWaitInput,
@@ -147,7 +148,7 @@ export type {
   WaitForTurnsInput,
   WaitResponse,
   Workspace,
-  WorkspaceDirtyState,
   WorkspaceMode,
+  WorktreeReclamationEvidence,
   WorktreeRetentionReason,
 } from "./types.ts";

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -833,7 +833,16 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
         assert.equal(invOk.turn.resultText, "COMB_FAST_DONE");
         assert.equal(invOk.wait.satisfied, true);
         assert.equal(invOk.session.summaryStatus, "idle");
-        assert.equal(invOk.session.workspace.dirty?.untrackedProtected, true);
+        assert.equal("dirty" in invOk.session.workspace, false);
+        assert.equal("headCommit" in invOk.session.workspace, false);
+        assert.ok(invOk.session.workspace.baseCommit !== undefined);
+        assert.equal(
+          execFileSync("git", ["status", "--porcelain"], {
+            cwd: invOk.session.workspace.effectiveCwd,
+            encoding: "utf8",
+          }).trim(),
+          "?? output.txt",
+        );
 
         // Failed turn resolves in SDK `sendTurnAndWait` with `wait.satisfied: true` & `turn.status: "failed"`,
         // while foreground CLI `star send` exits 1 with `turnFailed`.

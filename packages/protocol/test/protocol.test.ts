@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import * as protocolExports from "@star/protocol";
 import {
   agentSessionSchema,
   assembleExportRecord,
@@ -15,6 +16,7 @@ import {
   canonicalizeValue,
   canDispatchTurn,
   callerArchiveIntentSchema,
+  closeReceiptSchema,
   closeRequestSchema,
   configApplyRequestSchema,
   configApplyResponseSchema,
@@ -78,6 +80,7 @@ import {
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   rawCatalogSchema,
+  reclaimedWorktreeEntrySchema,
   sendTurnRequestSchema,
   sendTurnResponseSchema,
   sessionIdSchema,
@@ -89,6 +92,8 @@ import {
   turnSchema,
   urlSafeIdSchema,
   usageLedgerEntrySchema,
+  workspaceSchema,
+  worktreeReclamationEvidenceSchema,
   type AgentSessionLifecycle,
   type AgentSessionSummaryStatus,
   type TurnStatus,
@@ -697,8 +702,98 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(closeParsed.force, true);
     assert.equal(closeParsed.keepWorktree, true);
 
+    assert.equal("workspaceDirtyStateSchema" in protocolExports, false);
+
+    const parsedWs = workspaceSchema.parse({
+      mode: "worktree",
+      requestedCwd: "/tmp/repo",
+      effectiveCwd: "/tmp/wt/ses_c1",
+      worktreePath: "/tmp/wt/ses_c1",
+      baseCommit: "abc123",
+      headCommit: "def456",
+      dirty: {
+        staged: true,
+        unstaged: false,
+        untrackedProtected: false,
+        ignoredOnly: false,
+      },
+      preservedGitRef: "refs/star/sessions/ses_c1",
+      keepWorktree: false,
+      worktreeRetained: false,
+      reclamation: {
+        reclaimedAt: now,
+        commitHash: "def456",
+        preservedGitRef: "refs/star/sessions/ses_c1",
+      },
+    });
+    assert.equal("headCommit" in parsedWs, false);
+    assert.equal("dirty" in parsedWs, false);
+    assert.equal("preservedGitRef" in parsedWs, false);
+    assert.deepStrictEqual(parsedWs.reclamation, {
+      reclaimedAt: now,
+      commitHash: "def456",
+      preservedGitRef: "refs/star/sessions/ses_c1",
+    });
+
+    assert.equal(
+      worktreeReclamationEvidenceSchema.safeParse({
+        reclaimedAt: "not-iso",
+        commitHash: "abc123",
+        preservedGitRef: "refs/heads/main",
+      }).success,
+      false,
+    );
+    assert.equal(
+      worktreeReclamationEvidenceSchema.safeParse({
+        reclaimedAt: now,
+        commitHash: "",
+        preservedGitRef: "refs/heads/main",
+      }).success,
+      false,
+    );
+
+    const closeReceipt = closeReceiptSchema.parse({
+      session: {
+        ...createdRes.session,
+        lifecycle: "closed",
+        summaryStatus: "closed",
+        workspace: parsedWs,
+        closedAt: now,
+      },
+      worktreeRetained: false,
+      preservedGitRef: "refs/star/sessions/ses_c1",
+      reclamation: {
+        reclaimedAt: now,
+        commitHash: "def456",
+        preservedGitRef: "refs/star/sessions/ses_c1",
+      },
+    });
+    assert.equal(closeReceipt.reclamation?.commitHash, "def456");
+
     const gcReq = gcRequestSchema.parse({ idleWorkerMaxAgeMs: 5000 });
     assert.equal(gcReq.idleWorkerMaxAgeMs, 5000);
+
+    const reclaimedEntry = reclaimedWorktreeEntrySchema.parse({
+      sessionId: "ses_old",
+      worktreePath: "/tmp/wt/ses_old",
+      reclaimedAt: now,
+      commitHash: "abc999",
+      preservedGitRef: "refs/star/sessions/ses_old",
+    });
+    assert.equal(reclaimedEntry.commitHash, "abc999");
+
+    assert.equal(
+      gcResponseSchema.safeParse({
+        nodeId: "node-a",
+        observedAt: now,
+        evictedWorkerCount: 1,
+        evictedWorkerPids: [4321],
+        removedWorktreePaths: ["/tmp/wt/ses_old"],
+        retainedWorktreePaths: ["/tmp/wt/ses_dirty"],
+        preservedGitRefs: ["refs/star/sessions/ses_old"],
+      }).success,
+      false,
+    );
 
     const gcRes = gcResponseSchema.parse({
       nodeId: "node-a",
@@ -708,8 +803,11 @@ void describe("@star/protocol domain contracts", () => {
       removedWorktreePaths: ["/tmp/wt/ses_old"],
       retainedWorktreePaths: ["/tmp/wt/ses_dirty"],
       preservedGitRefs: ["refs/star/sessions/ses_old"],
+      reclaimedWorktrees: [reclaimedEntry],
     });
     assert.equal(gcRes.evictedWorkerCount, 1);
+    assert.equal(gcRes.reclaimedWorktrees.length, 1);
+    assert.equal(gcRes.reclaimedWorktrees[0]?.commitHash, "abc999");
   });
 
   void it("validates Hub ingest, ack/unconfirmed/conflict, readback, diagnostics, and credential-free RawCatalog contracts", () => {

@@ -85,13 +85,13 @@ function formatWorkspaceLines(ws: Workspace): string[] {
   if (ws.worktreePath !== undefined) {
     lines.push(`WorktreePath: ${toSingleSafeLine(ws.worktreePath, "-")}`);
   }
-  if (ws.baseCommit !== undefined || ws.headCommit !== undefined) {
-    lines.push(
-      `Commits: baseCommit=${ws.baseCommit ?? "-"} headCommit=${ws.headCommit ?? "-"}`,
-    );
+  if (ws.baseCommit !== undefined) {
+    lines.push(`BaseCommit: ${ws.baseCommit}`);
   }
-  if (ws.preservedGitRef !== undefined) {
-    lines.push(`PreservedGitRef: ${ws.preservedGitRef}`);
+  if (ws.reclamation !== undefined) {
+    lines.push(
+      `ReclamationHistory (historical worktree reclamation evidence, not live Git state): reclaimedAt=${ws.reclamation.reclaimedAt} commitHash=${ws.reclamation.commitHash} preservedGitRef=${toSingleSafeLine(ws.reclamation.preservedGitRef, "-")}`,
+    );
   }
   return lines;
 }

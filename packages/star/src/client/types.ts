@@ -52,6 +52,7 @@ import type {
   QuotaSnapshot,
   QuotaWindow,
   QuotaWindowScope,
+  ReclaimedWorktreeEntry,
   RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
   SessionLedgerResponse,
@@ -84,8 +85,8 @@ import type {
   UsageLedgerEntry,
   WaitResponse,
   Workspace,
-  WorkspaceDirtyState,
   WorkspaceMode,
+  WorktreeReclamationEvidence,
   WorktreeRetentionReason,
 } from "@star/protocol";
 
@@ -143,6 +144,7 @@ export type {
   QuotaSnapshot,
   QuotaWindow,
   QuotaWindowScope,
+  ReclaimedWorktreeEntry,
   RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
   SessionLedgerResponse,
@@ -175,8 +177,8 @@ export type {
   UsageLedgerEntry,
   WaitResponse,
   Workspace,
-  WorkspaceDirtyState,
   WorkspaceMode,
+  WorktreeReclamationEvidence,
   WorktreeRetentionReason,
 };
 
