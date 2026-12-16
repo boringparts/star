@@ -3,6 +3,7 @@ import {
   entryIdParamSchema,
   hubExportJsonlQuerySchema,
   hubIngestBatchRequestSchema,
+  hubMilestonesQuerySchema,
   hubModelsQuerySchema,
   hubNodesQuerySchema,
   hubSessionsQuerySchema,
@@ -246,6 +247,48 @@ export function createHubApp(options: HubAppOptions) {
           );
         }
         return context.json(detail, 200);
+      },
+    )
+    .get(
+      "/api/v1/sessions/:sessionId/milestones",
+      requireReadAuth,
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", hubMilestonesQuerySchema),
+      (context) => {
+        const { sessionId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        const response = storage.getSessionMilestones(sessionId, query);
+        if (response === undefined) {
+          return context.json(
+            {
+              code: "SESSION_NOT_FOUND",
+              message: `Session '${sessionId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(response, 200);
+      },
+    )
+    .get(
+      "/api/v1/turns/:turnId/milestones",
+      requireReadAuth,
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", hubMilestonesQuerySchema),
+      (context) => {
+        const { turnId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        const response = storage.getTurnMilestones(turnId, query);
+        if (response === undefined) {
+          return context.json(
+            {
+              code: "TURN_NOT_FOUND",
+              message: `Turn '${turnId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(response, 200);
       },
     )
     .get(

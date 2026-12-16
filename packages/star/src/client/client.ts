@@ -3042,40 +3042,64 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           );
         } else {
           const targetId = input.id;
-          if (targetId.startsWith("trn_")) {
-            response = await fetchRaw(signal, (daemon) =>
+          const fetchTurnMilestones = () =>
+            fetchRaw(signal, (daemon) =>
               daemon.v1.turns[":turnId"].milestones.$get(
                 { param: { turnId: targetId }, query: baseQuery },
                 reqOptions,
               ),
             );
-          } else {
-            response = await fetchRaw(signal, (daemon) =>
+          const fetchSessionMilestones = () =>
+            fetchRaw(signal, (daemon) =>
               daemon.v1.sessions[":sessionId"].milestones.$get(
                 { param: { sessionId: targetId }, query: baseQuery },
                 reqOptions,
               ),
             );
-            if (response.status === 404) {
-              await response.body?.cancel().catch(() => {});
-              response = await fetchRaw(signal, (daemon) =>
-                daemon.v1.turns[":turnId"].milestones.$get(
-                  { param: { turnId: targetId }, query: baseQuery },
-                  reqOptions,
-                ),
-              );
-              if (response.status === 404) {
-                await response.body?.cancel().catch(() => {});
-                throw new StarClientError({
-                  category: "not_found",
-                  code: "TARGET_NOT_FOUND",
-                  status: 404,
-                  message: `No session or turn found for '${targetId}'.`,
-                  retryable: false,
-                });
-              }
+          const queryWithFallback = async (queryOpts: {
+            readonly primary: () => Promise<Response>;
+            readonly fallback: () => Promise<Response>;
+            readonly fallbackOnCode: "TURN_NOT_FOUND" | "SESSION_NOT_FOUND";
+          }): Promise<Response> => {
+            const firstResponse = await queryOpts.primary();
+            if (firstResponse.status !== 404) {
+              return firstResponse;
             }
-          }
+            const firstErr = await readHttpError(firstResponse, signal);
+            if (firstErr.code !== queryOpts.fallbackOnCode) {
+              throw firstErr;
+            }
+            const secondResponse = await queryOpts.fallback();
+            if (secondResponse.status !== 404) {
+              return secondResponse;
+            }
+            const secondErr = await readHttpError(secondResponse, signal);
+            if (
+              secondErr.code === "TURN_NOT_FOUND" ||
+              secondErr.code === "SESSION_NOT_FOUND"
+            ) {
+              throw new StarClientError({
+                category: "not_found",
+                code: "TARGET_NOT_FOUND",
+                status: 404,
+                message: `No session or turn found for '${targetId}'.`,
+                retryable: false,
+              });
+            }
+            throw secondErr;
+          };
+
+          response = targetId.startsWith("trn_")
+            ? await queryWithFallback({
+                primary: fetchTurnMilestones,
+                fallback: fetchSessionMilestones,
+                fallbackOnCode: "TURN_NOT_FOUND",
+              })
+            : await queryWithFallback({
+                primary: fetchSessionMilestones,
+                fallback: fetchTurnMilestones,
+                fallbackOnCode: "SESSION_NOT_FOUND",
+              });
         }
 
         if (response.status !== 200) {

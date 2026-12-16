@@ -902,6 +902,24 @@ process.exit(res.status ?? 1);
         assert.equal(resumedText.exitCode, 0, resumedText.stderr);
         assert.equal(resumedText.stderr, "");
         assert.ok(resumedText.stdout.includes("Turn 2 accepted"));
+        assert.match(resumedText.stdout, /^\[seq=\d+\]/mu);
+        assert.equal(resumedText.stdout.includes('"streamSuccess"'), false);
+
+        const emptyAfterText = await runSourceCliCommand({
+          args: [
+            "logs",
+            inv1Data.sessionId,
+            "--after-seq",
+            "999999",
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(emptyAfterText.exitCode, 0, emptyAfterText.stderr);
+        assert.equal(emptyAfterText.stdout, "");
+        assert.equal(emptyAfterText.stderr, "");
 
         // Valid empty stream (`after-seq` past end) exits 0 with streamSuccess and 0 records.
         const emptyAfter = await runSourceCliCommand({
@@ -1282,6 +1300,186 @@ process.exit(res.status ?? 1);
         assert.equal(
           midCliErr.data?.message?.includes("corrupted_mid_stream"),
           false,
+        );
+      });
+    },
+  );
+
+  void it(
+    "defaults non-follow star logs to latest 50 milestones, keeps afterSeq-before-tail and session-level null-turnId inclusion, and symmetrically falls back from trn_ to sessionId",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const sdk = createStarClient({
+          env: envCtx.env,
+          cwd: envCtx.repoDir,
+        });
+        const client = await envCtx.getDaemonClient();
+
+        const created = await client.v1.sessions.$post({
+          json: {
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+          },
+        });
+        assert.equal(created.status, 201);
+        const sessionId = (await created.json()).session.sessionId;
+        const closed = await client.v1.sessions[":sessionId"].close.$post({
+          param: { sessionId },
+          json: {},
+        });
+        assert.equal(closed.status, 200);
+
+        // Seed >50 milestones plus a custom `trn_` session ID in SQLite to verify default 50,
+        // afterSeq-before-tail ordering, and symmetric `trn_` fallback on 404 TURN_NOT_FOUND.
+        const dbPath = path.join(envCtx.stateDir, "star.sqlite");
+        const db = new DatabaseSync(dbPath, { timeout: 5000 });
+        try {
+          const insertStmt = db.prepare(
+            `INSERT INTO milestones (milestone_id, session_id, sequence, turn_id, kind, observed_at, summary)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          );
+          for (let seq = 3; seq <= 57; seq += 1) {
+            insertStmt.run(
+              `mil_extra_${String(seq)}`,
+              sessionId,
+              seq,
+              seq <= 30 ? "trn_scope_a" : null,
+              "message.completed",
+              "2026-12-16T00:00:00.000Z",
+              `Extra milestone ${String(seq)}`,
+            );
+          }
+
+          db.prepare(
+            `INSERT INTO sessions (
+              session_id, node_id, lifecycle, harness, model, effort_selection,
+              workspace_mode, requested_cwd, effective_cwd, keep_worktree, worktree_retained,
+              archive_mode, native_context_recoverable, turn_seq_counter,
+              transcript_seq_counter, milestone_seq_counter, created_at, updated_at
+            ) VALUES (?, ?, 'open', 'mcode', 'acme/shared-model', 'harness_default', 'inherit', ?, ?, 0, 0, 'local_only', 1, 0, 0, 1, ?, ?)`,
+          ).run(
+            "trn_prefixed_session",
+            "node-test",
+            envCtx.repoDir,
+            envCtx.repoDir,
+            "2026-12-16T00:00:00.000Z",
+            "2026-12-16T00:00:00.000Z",
+          );
+          insertStmt.run(
+            "mil_trn_prefixed_ses_1",
+            "trn_prefixed_session",
+            1,
+            null,
+            "session.created",
+            "2026-12-16T00:00:00.000Z",
+            "Custom trn_-prefixed session created",
+          );
+        } finally {
+          db.close();
+        }
+
+        const defaultCli = await runSourceCliCommand({
+          args: ["logs", sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(defaultCli.exitCode, 0, defaultCli.stderr);
+        const defaultLines = defaultCli.stdout
+          .trim()
+          .split(/\r?\n/u)
+          .filter(Boolean)
+          .map(
+            (l) =>
+              JSON.parse(l) as {
+                readonly kind: string;
+                readonly variant?: string;
+                readonly data?: {
+                  readonly sequence: number;
+                  readonly kind: string;
+                  readonly turnId?: string;
+                };
+              },
+          );
+        assert.equal(defaultLines[0]?.kind, "stream");
+        assert.equal(defaultLines.at(-1)?.kind, "streamSuccess");
+        const defaultRecords = defaultLines
+          .filter((l) => l.kind === "record" && l.variant === "milestone")
+          .map((l) => l.data!);
+        assert.equal(defaultRecords.length, 50);
+        assert.equal(defaultRecords[0]?.sequence, 8);
+        assert.equal(defaultRecords.at(-1)?.sequence, 57);
+        assert.equal(
+          defaultRecords.some((r) => r.turnId === undefined),
+          true,
+        );
+
+        const afterZeroCli = await runSourceCliCommand({
+          args: ["logs", sessionId, "--after-seq", "0"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(afterZeroCli.exitCode, 0, afterZeroCli.stderr);
+        const afterZeroRecords = afterZeroCli.stdout
+          .trim()
+          .split(/\r?\n/u)
+          .filter(Boolean)
+          .map(
+            (l) =>
+              JSON.parse(l) as {
+                readonly kind: string;
+                readonly data?: MilestoneEvent;
+              },
+          )
+          .filter((l) => l.kind === "record")
+          .map((l) => l.data!);
+        assert.equal(afterZeroRecords.length, 57);
+        assert.equal(afterZeroRecords[0]?.kind, "session.created");
+        assert.equal(afterZeroRecords[0]?.turnId, undefined);
+        assert.equal(afterZeroRecords[1]?.kind, "session.closed");
+        assert.equal(afterZeroRecords[1]?.turnId, undefined);
+
+        const afterTailCli = await runSourceCliCommand({
+          args: ["logs", sessionId, "--after-seq", "45", "--tail", "4"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(afterTailCli.exitCode, 0, afterTailCli.stderr);
+        const afterTailRecords = afterTailCli.stdout
+          .trim()
+          .split(/\r?\n/u)
+          .filter(Boolean)
+          .map(
+            (l) =>
+              JSON.parse(l) as {
+                readonly kind: string;
+                readonly data?: MilestoneEvent;
+              },
+          )
+          .filter((l) => l.kind === "record")
+          .map((l) => l.data!);
+        assert.deepStrictEqual(
+          afterTailRecords.map((r) => r.sequence),
+          [54, 55, 56, 57],
+        );
+
+        const trnSessionLogs = await runSourceCliCommand({
+          args: ["logs", "trn_prefixed_session"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(trnSessionLogs.exitCode, 0, trnSessionLogs.stderr);
+        const trnSessionFrames = milestonesOnly(
+          await collectFrames(
+            sdk.subscribeMilestones({ id: "trn_prefixed_session" }),
+          ),
+        );
+        assert.equal(trnSessionFrames.length, 1);
+        assert.equal(
+          trnSessionFrames[0]?.milestoneId,
+          "mil_trn_prefixed_ses_1",
         );
       });
     },

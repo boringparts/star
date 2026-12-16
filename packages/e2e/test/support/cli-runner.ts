@@ -636,6 +636,58 @@ export function parseMilestoneLogLines(stdout: string): readonly string[] {
 }
 
 /**
+ * Parses a structured JSONL `logs` stream emitted by either `star logs` or
+ * `star-hub logs`, asserting v3 `stream` header, `milestone` records, and
+ * `streamSuccess` terminal count.
+ */
+export function parseMilestoneLogStream(
+  stdout: string,
+  label: string,
+): {
+  readonly headerCount: number;
+  readonly events: readonly MilestoneEvent[];
+  readonly streamSuccessCount: number;
+  readonly lastKind: string | undefined;
+} {
+  const events: MilestoneEvent[] = [];
+  const lines = parseMilestoneLogLines(stdout);
+  let headerCount = 0;
+  let streamSuccessCount = 0;
+  let lastKind: string | undefined;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
+    const raw: unknown = JSON.parse(line);
+    const obj = expectRecord(raw, `${label}[${String(index)}]`);
+    const kind = expectString(obj.kind, `${label}[${String(index)}].kind`);
+    lastKind = kind;
+    if (kind === "stream") {
+      assert.equal(
+        obj.schemaVersion,
+        "3",
+        `${label}[${String(index)}].schemaVersion`,
+      );
+      headerCount += 1;
+      continue;
+    }
+    if (kind === "record") {
+      assert.equal(
+        obj.variant,
+        "milestone",
+        `${label}[${String(index)}].variant`,
+      );
+      events.push(milestoneEventSchema.parse(obj.data));
+      continue;
+    }
+    if (kind === "streamSuccess") {
+      streamSuccessCount += 1;
+      continue;
+    }
+    assert.fail(`${label}[${String(index)}] unexpected stream kind '${kind}'`);
+  }
+  return { headerCount, events, streamSuccessCount, lastKind };
+}
+
+/**
  * Parses `star logs` NDJSON milestone records (`data` or raw objects).
  */
 export function parseMilestoneLogEvents(

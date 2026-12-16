@@ -802,7 +802,55 @@ export async function seedPrimaryHubDataset(options: {
       },
       ...crossPageEntries,
     ],
-    milestones: [],
+    milestones: [
+      {
+        factHash: sha256Hex("mil_alpha_created"),
+        milestone: {
+          milestoneId: "mil_alpha_created",
+          sessionId: "ses_alpha_multi",
+          sequence: 1,
+          kind: "session.created",
+          observedAt: t0,
+          summary: "Session ses_alpha_multi created",
+        },
+      },
+      {
+        factHash: sha256Hex("mil_alpha_t1"),
+        milestone: {
+          milestoneId: "mil_alpha_t1",
+          sessionId: "ses_alpha_multi",
+          sequence: 2,
+          turnId: "trn_alpha_1",
+          kind: "turn.accepted",
+          observedAt: t0,
+          summary: "Turn 1 accepted",
+        },
+      },
+      {
+        factHash: sha256Hex("mil_alpha_t2"),
+        milestone: {
+          milestoneId: "mil_alpha_t2",
+          sessionId: "ses_alpha_multi",
+          sequence: 3,
+          turnId: "trn_alpha_2",
+          kind: "turn.status_changed",
+          turnStatus: "lost",
+          observedAt: t2,
+          summary: "Turn 2 lost",
+        },
+      },
+      {
+        factHash: sha256Hex("mil_alpha_closed"),
+        milestone: {
+          milestoneId: "mil_alpha_closed",
+          sessionId: "ses_alpha_multi",
+          sequence: 4,
+          kind: "session.closed",
+          observedAt: t4,
+          summary: "Session ses_alpha_multi closed",
+        },
+      },
+    ],
     usageLedger: [
       {
         factHash: sha256Hex("ldg_alpha_1"),

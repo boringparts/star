@@ -30,6 +30,7 @@ export type HubConnectionFailure = {
     | "EXPORT_DESTINATION_EXISTS";
   readonly message: string;
   readonly statusCode?: number;
+  readonly serverCode?: string;
 };
 
 export type ResolvedHubConnection =
@@ -320,11 +321,14 @@ export async function readHubHttpFailure(
     // Response may not contain a JSON body.
   }
 
+  const baseFailureFields = serverCode !== undefined ? { serverCode } : {};
+
   if (response.status === 401) {
     return {
       kind: "failure",
       code: "UNAUTHORIZED",
       statusCode: 401,
+      ...baseFailureFields,
       message: `Hub authentication failed at '${baseUrl}' (HTTP 401): ${serverMessage ?? "Missing or invalid read token."} Provide a valid --token or STAR_HUB_READ_TOKEN.`,
     };
   }
@@ -333,6 +337,7 @@ export async function readHubHttpFailure(
       kind: "failure",
       code: "FORBIDDEN",
       statusCode: 403,
+      ...baseFailureFields,
       message: `Hub access forbidden at '${baseUrl}' (HTTP 403): ${serverMessage ?? "Token lacks read-only permissions."} Use a read-only token (--token or STAR_HUB_READ_TOKEN), not an ingest token.`,
     };
   }
@@ -341,6 +346,7 @@ export async function readHubHttpFailure(
       kind: "failure",
       code: "NOT_FOUND",
       statusCode: 404,
+      ...baseFailureFields,
       message: serverMessage ?? "Requested resource was not found on the Hub.",
     };
   }
@@ -349,6 +355,7 @@ export async function readHubHttpFailure(
       kind: "failure",
       code: "UNPROCESSABLE_ENTITY",
       statusCode: 422,
+      ...baseFailureFields,
       message:
         serverMessage ??
         "Hub cannot serve inline content for an external reference.",
@@ -359,6 +366,7 @@ export async function readHubHttpFailure(
       kind: "failure",
       code: "BAD_REQUEST",
       statusCode: 400,
+      ...baseFailureFields,
       message:
         serverMessage ??
         `Hub rejected query parameters (HTTP 400)${serverCode ? ` [${serverCode}]` : ""}.`,
@@ -368,6 +376,7 @@ export async function readHubHttpFailure(
     kind: "failure",
     code: "HTTP_ERROR",
     statusCode: response.status,
+    ...baseFailureFields,
     message:
       serverMessage ??
       `Hub at '${baseUrl}' returned unexpected HTTP status ${String(response.status)}.`,

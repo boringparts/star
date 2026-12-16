@@ -11,12 +11,16 @@ import {
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
   isoTimestampSchema,
+  MAX_MILESTONE_AFTER_SEQ,
+  MAX_MILESTONES_TAIL,
+  milestoneEventSchema,
   modelSchema,
   nodeIdSchema,
   providerSchema,
   sessionIdSchema,
   transcriptRecordSchema,
   turnIdSchema,
+  urlSafeIdSchema,
   attachmentIdSchema,
 } from "@star/protocol";
 import { z } from "zod";
@@ -80,6 +84,40 @@ export const turnDetailInputSchema = z.object({
   limit: positiveIntStringSchema.optional(),
   ...connectionInputShape,
 });
+
+export const logsInputSchema = z.object({
+  id: urlSafeIdSchema,
+  tail: z
+    .string()
+    .regex(/^[1-9]\d*$/u, "Must be a positive integer.")
+    .refine(
+      (value) => {
+        const parsed = Number(value);
+        return (
+          Number.isSafeInteger(parsed) &&
+          parsed >= 1 &&
+          parsed <= MAX_MILESTONES_TAIL
+        );
+      },
+      `Must be an integer between 1 and ${String(MAX_MILESTONES_TAIL)}.`,
+    )
+    .optional(),
+  afterSeq: z
+    .string()
+    .regex(/^\d+$/u, "Must be a non-negative integer.")
+    .refine((value) => {
+      const parsed = Number(value);
+      return (
+        Number.isSafeInteger(parsed) &&
+        parsed >= 0 &&
+        parsed <= MAX_MILESTONE_AFTER_SEQ
+      );
+    }, "Must be a non-negative safe integer.")
+    .optional(),
+  ...connectionInputShape,
+});
+
+export const milestoneRecordSchema = milestoneEventSchema;
 
 export const entryDetailInputSchema = z.object({
   entryId: entryIdSchema,
