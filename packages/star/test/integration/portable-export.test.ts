@@ -285,7 +285,7 @@ void describe("Unified portable offline export across local daemon and Hub", () 
         t,
         {
           extraEnv: {
-            STAR_HUB_URL: hub.baseUrl,
+            STAR_HUB_INGEST_URL: hub.baseUrl,
             STAR_HUB_INGEST_TOKEN: TEST_HUB_INGEST_TOKEN,
             STAR_HUB_SYNC_INTERVAL_MS: "50",
           },
@@ -1932,7 +1932,7 @@ void describe("Unified portable offline export across local daemon and Hub", () 
         t,
         {
           extraEnv: {
-            STAR_HUB_URL: hub.baseUrl,
+            STAR_HUB_INGEST_URL: hub.baseUrl,
             STAR_HUB_INGEST_TOKEN: TEST_HUB_INGEST_TOKEN,
             STAR_HUB_SYNC_INTERVAL_MS: "50",
           },

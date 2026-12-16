@@ -89,8 +89,9 @@ function createSetupSandbox(prefix: string): IsolatedSetupSandbox {
 
   const base = sanitizeIsolatedBaseEnv(process.env);
   delete base.STAR_NODE_NAME;
-  delete base.STAR_HUB_URL;
+  delete base.STAR_HUB_INGEST_URL;
   delete base.STAR_HUB_INGEST_TOKEN;
+  delete base.STAR_HUB_READ_URL;
   delete base.STAR_HUB_READ_TOKEN;
   delete base.STAR_MANAGED;
   delete base.STAR_SUBAGENT_DEPTH;
@@ -1200,9 +1201,10 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       assert.ok(typeof dumpedRaw === "object" && dumpedRaw !== null);
       const dumpedEnv = Object.fromEntries(Object.entries(dumpedRaw));
       assert.equal(dumpedEnv.STAR_MANAGED, "1");
+      assert.equal(dumpedEnv.STAR_HUB_INGEST_URL, undefined);
       assert.equal(dumpedEnv.STAR_HUB_INGEST_TOKEN, undefined);
+      assert.equal(dumpedEnv.STAR_HUB_READ_URL, undefined);
       assert.equal(dumpedEnv.STAR_HUB_READ_TOKEN, undefined);
-      assert.equal(dumpedEnv.STAR_HUB_URL, undefined);
     },
   );
 
@@ -1233,10 +1235,10 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       });
       activeCleanups.push(() => hubB.stop());
 
-      // 1. Start daemon with ephemeral STAR_HUB_URL/STAR_HUB_INGEST_TOKEN while Hub A is offline, create S_ephem, and verify env secret is NEVER saved to config.json.
+      // 1. Start daemon with ephemeral STAR_HUB_INGEST_URL/STAR_HUB_INGEST_TOKEN while Hub A is offline, create S_ephem, and verify env secret is NEVER saved to config.json.
       const ephemEnv = {
         ...sb.env,
-        STAR_HUB_URL: hubAUrl,
+        STAR_HUB_INGEST_URL: hubAUrl,
         STAR_HUB_INGEST_TOKEN: tokA,
       };
       const ephemClient = createStarClient({ cwd: repo1, env: ephemEnv });
@@ -1916,7 +1918,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
   );
 
   void it(
-    "suppresses startup ephemeral STAR_HUB_URL on star setup --apply when config.json sets defaultHubUrl to null while retaining ephemeral token for existing backlog",
+    "suppresses startup ephemeral STAR_HUB_INGEST_URL on star setup --apply when config.json sets defaultHubUrl to null while retaining ephemeral token for existing backlog",
     { timeout: 60_000 },
     async () => {
       const sb = createSetupSandbox("ephem-apply");
@@ -1938,7 +1940,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
       const ephemEnv = {
         ...sb.env,
-        STAR_HUB_URL: hubA.baseUrl,
+        STAR_HUB_INGEST_URL: hubA.baseUrl,
         STAR_HUB_INGEST_TOKEN: tokA,
       };
       const ephemClient = createStarClient({ cwd: repo, env: ephemEnv });

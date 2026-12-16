@@ -341,7 +341,7 @@ export function presentModelsText(payload: ModelsResponse) {
     payload.archiveMode === "hub"
       ? `hub (${payload.archiveHubUrl ?? "configured"})`
       : payload.archiveConfigError !== undefined
-        ? `local-only (${toSingleSafeLine(payload.archiveConfigError, "invalid STAR_HUB_URL")})`
+        ? `local-only (${toSingleSafeLine(payload.archiveConfigError, "invalid STAR_HUB_INGEST_URL")})`
         : "local-only (no Hub configured)";
   const lines: [string, ...string[]] = [
     `Node: ${payload.nodeId} | Archive: ${archiveText}`,
@@ -512,7 +512,7 @@ export function presentDoctorText(payload: DoctorResponse) {
       `ConfigPersisted: state=${cr.persisted.state} mode=${cr.persisted.archiveMode}${cr.persisted.defaultHubUrl !== undefined ? ` defaultHub=${cr.persisted.defaultHubUrl}` : ""} hubs=[${cr.persisted.configuredHubUrls.join(",")}]${cr.persisted.error !== undefined ? ` error=${toSingleSafeLine(cr.persisted.error, cr.persisted.error)}` : ""}`,
     );
     lines.push(
-      `ConfigCallerEnv: mode=${cr.callerEnv.archiveMode}${cr.callerEnv.hubUrl !== undefined ? ` hub=${cr.callerEnv.hubUrl}` : ""} hasIngestToken=${String(cr.callerEnv.hasIngestToken)} hasReadToken=${String(cr.callerEnv.hasReadToken)} differsFromEffective=${String(cr.callerEnv.differsFromEffective)}${cr.callerEnv.diffReasons.length > 0 ? ` reasons=${toSingleSafeLine(cr.callerEnv.diffReasons.join("; "), "")}` : ""}`,
+      `ConfigCallerEnv: mode=${cr.callerEnv.archiveMode}${cr.callerEnv.hubUrl !== undefined ? ` hub=${cr.callerEnv.hubUrl}` : ""} hasIngestToken=${String(cr.callerEnv.hasIngestToken)} differsFromEffective=${String(cr.callerEnv.differsFromEffective)}${cr.callerEnv.diffReasons.length > 0 ? ` reasons=${toSingleSafeLine(cr.callerEnv.diffReasons.join("; "), "")}` : ""}`,
     );
     lines.push(
       `ConfigEffective: source=${cr.effective.source} mode=${cr.effective.archiveMode}${cr.effective.archiveHubUrl !== undefined ? ` hub=${cr.effective.archiveHubUrl}` : ""} pendingChanges=${String(cr.hasPendingConfigChanges)}`,

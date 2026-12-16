@@ -353,7 +353,6 @@ export const doctorCallerEnvSummarySchema = z.object({
   archiveMode: archiveModeSchema,
   hubUrl: z.string().min(1).optional(),
   hasIngestToken: z.boolean(),
-  hasReadToken: z.boolean(),
   ingestTokenFingerprint: z.string().min(1).optional(),
   nodeName: z.string().min(1).optional(),
   configError: z.string().min(1).optional(),

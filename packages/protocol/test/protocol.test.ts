@@ -28,6 +28,8 @@ import {
   daemonStopBlockerSchema,
   daemonStopHttpResponseSchema,
   daemonStopResultSchema,
+  doctorCallerEnvInputSchema,
+  doctorCallerEnvSummarySchema,
   doctorOverallStatusSchema,
   ignoredLegacyUnknownTurnSchema,
   deriveAgentSessionSummary,
@@ -506,7 +508,6 @@ void describe("@star/protocol domain contracts", () => {
       callerArchiveIntent: {
         hubUrlPresent: false,
         ingestTokenPresent: false,
-        readTokenPresent: false,
       },
     });
     assert.equal(createReq.workspace, "worktree");
@@ -535,7 +536,6 @@ void describe("@star/protocol domain contracts", () => {
         hubUrl: "http://127.0.0.1:4310",
         ingestTokenPresent: true,
         ingestTokenFingerprint: "0123456789abcdef",
-        readTokenPresent: false,
       },
     });
     assert.equal(invokeReq.localOnly, false);
@@ -545,10 +545,19 @@ void describe("@star/protocol domain contracts", () => {
         hubUrl: "http://127.0.0.1:4310",
         ingestTokenPresent: true,
         ingestTokenError: "Invalid STAR_HUB_INGEST_TOKEN.",
-        readTokenPresent: false,
       }).success,
       true,
     );
+    assert.equal(
+      callerArchiveIntentSchema.safeParse({
+        hubUrlPresent: false,
+        ingestTokenPresent: false,
+        readTokenPresent: false,
+      }).success,
+      false,
+    );
+    assert.equal("hasReadToken" in doctorCallerEnvInputSchema.shape, false);
+    assert.equal("hasReadToken" in doctorCallerEnvSummarySchema.shape, false);
     assert.equal(
       invokeRequestSchema.safeParse({
         harness: "codex",
@@ -566,7 +575,6 @@ void describe("@star/protocol domain contracts", () => {
         hubUrl: "http://127.0.0.1:4310",
         ingestTokenPresent: true,
         ingestToken: "plaintext-secret",
-        readTokenPresent: false,
       }).success,
       false,
     );
@@ -575,7 +583,6 @@ void describe("@star/protocol domain contracts", () => {
         hubUrlPresent: false,
         ingestTokenPresent: true,
         ingestTokenFingerprint: "not-hex",
-        readTokenPresent: false,
       }).success,
       false,
     );

@@ -237,43 +237,34 @@ export type ResolvedArchiveConfig =
         | "INVALID_HUB_URL"
         | "INVALID_HUB_INGEST_TOKEN"
         | "INCOMPLETE_HUB_ENV_PAIR"
-        | "HUB_READ_TOKEN_CANNOT_ARCHIVE"
         | "NODE_CONFIG_CORRUPT";
       readonly message: string;
     };
 
 function formatInvalidEnvHubUrlMessage(normalizedMessage: string): string {
-  return normalizedMessage.replace(/^Invalid Hub URL/u, "Invalid STAR_HUB_URL");
+  return normalizedMessage.replace(
+    /^Invalid Hub URL/u,
+    "Invalid STAR_HUB_INGEST_URL",
+  );
 }
 
 function formatInvalidEnvIngestTokenMessage(validationMessage: string): string {
-  return `Invalid STAR_HUB_INGEST_TOKEN: ${validationMessage} Provide a single-line printable ASCII token, unset STAR_HUB_INGEST_TOKEN, or pass \`--local-only\`.`;
+  return `Invalid STAR_HUB_INGEST_TOKEN: ${validationMessage} Provide a single-line printable ASCII token, unset STAR_HUB_INGEST_TOKEN, run \`star setup --hub-url <url> --token-stdin\`, or pass \`--local-only\`.`;
 }
 
 /**
- * Formats actionable guidance when `STAR_HUB_READ_TOKEN` is set without a valid ingest configuration.
- */
-export function formatReadTokenCannotArchiveMessage(hubUrl?: string): string {
-  if (hubUrl !== undefined) {
-    return `STAR_HUB_READ_TOKEN is a read-only token for querying a Hub (\`star-hub\`) and cannot upload or archive sessions to ${hubUrl}. Set STAR_HUB_INGEST_TOKEN (or run \`star setup --hub-url ${hubUrl}\`), pass \`--hub-url <url>\` directly to \`star-hub\` query commands instead of setting archival env vars, or pass \`--local-only\`.`;
-  }
-  return "STAR_HUB_READ_TOKEN is a read-only token for querying a Hub (`star-hub`) and cannot enable session archiving without STAR_HUB_URL and STAR_HUB_INGEST_TOKEN. Pass `--hub-url <url>` directly to `star-hub` query commands, configure archiving with STAR_HUB_INGEST_TOKEN or `star setup`, or pass `--local-only`.";
-}
-
-/**
- * Resolves and validates node archive destination from `STAR_HUB_URL`, `STAR_HUB_INGEST_TOKEN`,
- * and `STAR_HUB_READ_TOKEN`. Unset archival env vars select `local_only`; setting URL or ingest
- * token requires its pair in the same environment, and read-only tokens cannot archive.
+ * Resolves and validates node archive destination from `STAR_HUB_INGEST_URL` and
+ * `STAR_HUB_INGEST_TOKEN`. Unset archival env vars select `local_only`; setting URL or ingest
+ * token requires its pair in the same environment. Hub query variables are ignored.
  */
 export function resolveArchiveConfig(
   env: Readonly<Record<string, string | undefined>>,
 ): ResolvedArchiveConfig {
-  const raw = env.STAR_HUB_URL;
+  const raw = env.STAR_HUB_INGEST_URL;
   const hubUrlPresent = raw !== undefined && raw !== "";
   const rawIngestToken = env.STAR_HUB_INGEST_TOKEN;
   const ingestTokenPresent =
     rawIngestToken !== undefined && rawIngestToken !== "";
-  const readTokenPresent = (env.STAR_HUB_READ_TOKEN?.trim() ?? "").length > 0;
 
   let normalizedHubUrl: string | undefined;
   if (hubUrlPresent) {
@@ -305,31 +296,17 @@ export function resolveArchiveConfig(
         ok: false,
         code: "INCOMPLETE_HUB_ENV_PAIR",
         message:
-          "Incomplete Hub environment configuration: STAR_HUB_INGEST_TOKEN is set without STAR_HUB_URL. Provide both STAR_HUB_URL and STAR_HUB_INGEST_TOKEN, unset STAR_HUB_INGEST_TOKEN (or run `star setup`), or pass `--local-only`.",
-      };
-    }
-    if (readTokenPresent) {
-      return {
-        ok: false,
-        code: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
-        message: formatReadTokenCannotArchiveMessage(),
+          "Incomplete Hub environment configuration: STAR_HUB_INGEST_TOKEN is set without STAR_HUB_INGEST_URL. Provide both STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN, unset STAR_HUB_INGEST_TOKEN, run `star setup --hub-url <url> --token-stdin`, or pass `--local-only`.",
       };
     }
     return { ok: true, archiveMode: "local_only" };
   }
 
   if (!ingestTokenPresent) {
-    if (readTokenPresent) {
-      return {
-        ok: false,
-        code: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
-        message: formatReadTokenCannotArchiveMessage(normalizedHubUrl),
-      };
-    }
     return {
       ok: false,
       code: "INCOMPLETE_HUB_ENV_PAIR",
-      message: `Incomplete Hub environment configuration: STAR_HUB_URL (${normalizedHubUrl}) is set without STAR_HUB_INGEST_TOKEN. Provide both STAR_HUB_URL and STAR_HUB_INGEST_TOKEN (never mix env URL with saved disk tokens), unset STAR_HUB_URL (or run \`star setup\`), or pass \`--local-only\`.`,
+      message: `Incomplete Hub environment configuration: STAR_HUB_INGEST_URL (${normalizedHubUrl}) is set without STAR_HUB_INGEST_TOKEN. Provide both STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN (never mix env URL with saved disk tokens), unset STAR_HUB_INGEST_URL, run \`star setup --hub-url ${normalizedHubUrl} --token-stdin\`, or pass \`--local-only\`.`,
     };
   }
   return {
@@ -340,12 +317,12 @@ export function resolveArchiveConfig(
 }
 
 /**
- * Summarizes caller Hub environment variables without ever leaking plaintext tokens or URL secrets.
+ * Summarizes caller Hub ingest environment variables without ever leaking plaintext tokens or URL secrets.
  */
 export function buildCallerArchiveIntent(
   env: Readonly<Record<string, string | undefined>>,
 ): CallerArchiveIntent {
-  const rawUrl = env.STAR_HUB_URL;
+  const rawUrl = env.STAR_HUB_INGEST_URL;
   const hubUrlPresent = rawUrl !== undefined && rawUrl !== "";
   let hubUrl: string | undefined;
   let hubUrlError: string | undefined;
@@ -373,7 +350,6 @@ export function buildCallerArchiveIntent(
       ingestTokenError = formatInvalidEnvIngestTokenMessage(tokenCheck.message);
     }
   }
-  const readTokenPresent = (env.STAR_HUB_READ_TOKEN?.trim() ?? "").length > 0;
 
   return {
     hubUrlPresent,
@@ -382,6 +358,5 @@ export function buildCallerArchiveIntent(
     ingestTokenPresent,
     ...(ingestTokenFingerprint !== undefined ? { ingestTokenFingerprint } : {}),
     ...(ingestTokenError !== undefined ? { ingestTokenError } : {}),
-    readTokenPresent,
   };
 }
