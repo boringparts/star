@@ -45,7 +45,7 @@ export type ResolvedHubConnection =
     };
 
 /**
- * Resolves the Hub base URL (`--hub-url` first, then `STAR_HUB_URL`) and
+ * Resolves the Hub base URL (`--hub-url` first, then `STAR_HUB_READ_URL`) and
  * read-only bearer token (`--token` first, then `STAR_HUB_READ_TOKEN`).
  * Never falls back when an explicit override is invalid or unreachable.
  */
@@ -57,7 +57,7 @@ export function resolveHubConnection(options: {
   const rawUrl =
     options.hubUrl !== undefined
       ? options.hubUrl.trim()
-      : options.env.STAR_HUB_URL?.trim();
+      : options.env.STAR_HUB_READ_URL?.trim();
 
   if (rawUrl === undefined || rawUrl.length === 0) {
     return {
@@ -66,7 +66,7 @@ export function resolveHubConnection(options: {
         kind: "failure",
         code: "MISSING_HUB_URL",
         message:
-          "Hub URL is required. Pass --hub-url <url> or set the STAR_HUB_URL environment variable.",
+          "Hub URL is required. Pass --hub-url <url> or set the STAR_HUB_READ_URL environment variable.",
       },
     };
   }
@@ -81,7 +81,7 @@ export function resolveHubConnection(options: {
         kind: "failure",
         code: "INVALID_HUB_URL",
         message:
-          "Invalid Hub URL. Provide a valid http:// or https:// URL via --hub-url or STAR_HUB_URL.",
+          "Invalid Hub URL. Provide a valid http:// or https:// URL via --hub-url or STAR_HUB_READ_URL.",
       },
     };
   }

@@ -111,6 +111,8 @@ type InstalledStarClient = {
     readonly session: {
       readonly sessionId: string;
       readonly summaryStatus: string;
+      readonly archiveMode?: string;
+      readonly archiveHubUrl?: string;
     };
     readonly turn: { readonly turnId: string; readonly status: string };
     readonly wait: { readonly satisfied: boolean };
@@ -608,7 +610,7 @@ export async function runJointArtifactAcceptance(
         cwd: starHubInstallDir,
         env: {
           ...nodeCtx.starHubEnv,
-          STAR_HUB_URL: hubA.baseUrl,
+          STAR_HUB_READ_URL: hubA.baseUrl,
           STAR_HUB_READ_TOKEN: hubA.ingestToken,
         },
       },
@@ -735,7 +737,7 @@ export async function runJointArtifactAcceptance(
     // 3. Cross-terminal destination conflict rejection with zero session or worktree side effects.
     const conflictEnv = {
       ...nodeCtx.starEnv,
-      STAR_HUB_URL: hubB.baseUrl,
+      STAR_HUB_INGEST_URL: hubB.baseUrl,
       STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
     };
     const conflictCli = await runCliSubprocess(
@@ -778,6 +780,33 @@ export async function runJointArtifactAcceptance(
     );
     assert.deepStrictEqual(await readdir(nodeCtx.worktreesDir), []);
 
+    // Same-terminal dual-Hub isolation: query Hub B via STAR_HUB_READ_* while persisting to Hub A.
+    const dualHubSameTerminalEnv = {
+      ...nodeCtx.starEnv,
+      STAR_HUB_READ_URL: hubB.baseUrl,
+      STAR_HUB_READ_TOKEN: hubB.readToken,
+    };
+    const queryHubBInSameTerminal = await runCliSubprocess(
+      starHubBinPath,
+      ["sessions", "--node", nodeCtx.nodeId],
+      {
+        cwd: starHubInstallDir,
+        env: dualHubSameTerminalEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(
+      queryHubBInSameTerminal.exitCode,
+      0,
+      queryHubBInSameTerminal.stderr || queryHubBInSameTerminal.stdout,
+    );
+    const hubBSessionsBeforeCreate = parseCliDataEnvelope(
+      queryHubBInSameTerminal.stdout,
+      "same-terminal Hub B sessions before create",
+      (raw) => hubSessionsResponseSchema.parse(raw),
+    );
+    assert.equal(hubBSessionsBeforeCreate.items.length, 0);
+
     // 4. Cross CLI + installed SDK workflow: CLI create & send --detach -> SDK wait & inspect, plus SDK invokeAndWait -> CLI inspect.
     const createRes = await runCliSubprocess(
       starBinPath,
@@ -794,7 +823,11 @@ export async function runJointArtifactAcceptance(
         "--cwd",
         nodeCtx.repoDir,
       ],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      {
+        cwd: nodeCtx.repoDir,
+        env: dualHubSameTerminalEnv,
+        redactSecrets: secrets,
+      },
     );
     assert.equal(createRes.exitCode, 0, createRes.stderr);
     const created = parseCreateOutput(createRes.stdout);
@@ -851,7 +884,11 @@ export async function runJointArtifactAcceptance(
     const sdkLedger1 = await sdk.getSessionLedger({ sessionId });
     assert.ok(sdkLedger1.items.some((item) => item.turnId === turn1Id));
 
-    const sdkToCli = await sdk.invokeAndWait({
+    const dualHubSdk = sdkModule.createStarClient({
+      cwd: nodeCtx.repoDir,
+      env: dualHubSameTerminalEnv,
+    });
+    const sdkToCli = await dualHubSdk.invokeAndWait({
       harness: "mcode",
       model: FAKE_ACP_MODEL,
       workspace: "inherit",
@@ -859,6 +896,8 @@ export async function runJointArtifactAcceptance(
       prompt: "SDK-to-CLI invoke",
     });
     assert.equal(sdkToCli.turn.status, "completed");
+    assert.equal(sdkToCli.session.archiveMode, "hub");
+    assert.equal(sdkToCli.session.archiveHubUrl, hubA.baseUrl);
     const sdkLogsCli = await runCliSubprocess(
       starBinPath,
       ["logs", sdkToCli.session.sessionId, "--tail", "20"],
@@ -1020,6 +1059,27 @@ export async function runJointArtifactAcceptance(
       redactSecrets: secrets,
     });
 
+    const queryHubBAfterConfirm = await runCliSubprocess(
+      starHubBinPath,
+      ["sessions", "--node", nodeCtx.nodeId],
+      {
+        cwd: starHubInstallDir,
+        env: dualHubSameTerminalEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(
+      queryHubBAfterConfirm.exitCode,
+      0,
+      queryHubBAfterConfirm.stderr || queryHubBAfterConfirm.stdout,
+    );
+    const hubBSessionsAfterConfirm = parseCliDataEnvelope(
+      queryHubBAfterConfirm.stdout,
+      "same-terminal Hub B sessions after Hub A confirm",
+      (raw) => hubSessionsResponseSchema.parse(raw),
+    );
+    assert.equal(hubBSessionsAfterConfirm.items.length, 0);
+
     // 6. Local-only canary isolation: stays exportable locally and never reaches Hub A or Hub B.
     const canaryMarker = `CANARY-${randomBytes(6).toString("hex")}`;
     const localCanary = await sdk.invokeAndWait({
@@ -1143,7 +1203,7 @@ export async function runJointArtifactAcceptance(
     const ephemHubBEnv = {
       ...nodeCtx.starEnv,
       STAR_NODE_NAME: nodeCtx.nodeId,
-      STAR_HUB_URL: hubB.baseUrl,
+      STAR_HUB_INGEST_URL: hubB.baseUrl,
       STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
     };
     const ephemClient = sdkModule.createStarClient({
@@ -1717,9 +1777,25 @@ export async function runJointArtifactAcceptance(
       path.join(tmpdir(), "star-hub-env-only-"),
     );
     try {
+      const legacyUrlIgnoredCli = await runCliSubprocess(
+        starHubBinPath,
+        ["sessions", "--node", nodeCtx.nodeId],
+        {
+          cwd: standaloneEmptyDir,
+          env: {
+            ...nodeCtx.starHubEnv,
+            STAR_HUB_URL: hubA.baseUrl,
+            STAR_HUB_READ_TOKEN: hubA.readToken,
+          },
+          redactSecrets: secrets,
+        },
+      );
+      assert.equal(legacyUrlIgnoredCli.exitCode, 1);
+      assert.match(legacyUrlIgnoredCli.stderr, /MISSING_HUB_URL/u);
+
       const envHubVars = {
         ...nodeCtx.starHubEnv,
-        STAR_HUB_URL: hubA.baseUrl,
+        STAR_HUB_READ_URL: hubA.baseUrl,
         STAR_HUB_READ_TOKEN: hubA.readToken,
       };
       const envSessionsCli = await runCliSubprocess(

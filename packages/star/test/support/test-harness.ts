@@ -188,9 +188,6 @@ export async function withIsolatedTestEnv(
     STAR_FAKE_ACP_CONFIG: fakeConfigPath,
     ...options.extraEnv,
   });
-  if (options.extraEnv?.STAR_HUB_URL === undefined) {
-    delete env.STAR_HUB_URL;
-  }
 
   const getDaemonClient = async (): Promise<DaemonClient> => {
     const res = await ensureDaemonClient({ env });

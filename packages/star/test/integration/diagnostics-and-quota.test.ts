@@ -733,7 +733,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
 
           const hubEnv = {
             ...envCtx.env,
-            STAR_HUB_URL: hub.baseUrl,
+            STAR_HUB_INGEST_URL: hub.baseUrl,
             STAR_HUB_INGEST_TOKEN: "dir-ingest-tok",
           };
 
@@ -1136,7 +1136,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
 
           const callerEnv = {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:5999",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:5999",
             STAR_HUB_INGEST_TOKEN: callerToken,
             STAR_HUB_READ_TOKEN: readTokenEnv,
           };
@@ -1180,7 +1180,6 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
               readonly callerEnv: {
                 readonly hubUrl?: string;
                 readonly hasIngestToken: boolean;
-                readonly hasReadToken: boolean;
                 readonly differsFromEffective: boolean;
               };
               readonly effective: {
@@ -1222,7 +1221,8 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             "http://127.0.0.1:5999",
           );
           assert.equal(report.configReport.callerEnv.hasIngestToken, true);
-          assert.equal(report.configReport.callerEnv.hasReadToken, true);
+          assert.equal("hasReadToken" in report.configReport.callerEnv, false);
+          assert.equal(docTextRes.stdout.includes("hasReadToken"), false);
           assert.equal(
             report.configReport.callerEnv.differsFromEffective,
             true,

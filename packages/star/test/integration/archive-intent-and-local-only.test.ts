@@ -245,27 +245,57 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       };
       assert.equal(idempMismatchBody.code, "IDEMPOTENCY_CONFLICT");
 
+      // Direct IPC with query variables (STAR_HUB_READ_URL/STAR_HUB_READ_TOKEN) or legacy STAR_HUB_URL
+      // on an unconfigured daemon still runs cleanly as `local_only`.
+      for (const ignoredEnv of [
+        { STAR_HUB_READ_TOKEN: readToken },
+        { STAR_HUB_READ_URL: hubB, STAR_HUB_READ_TOKEN: readToken },
+        { STAR_HUB_URL: hubB },
+      ]) {
+        const res = await postCreate(runtime.app, {
+          callerArchiveIntent: buildCallerArchiveIntent(ignoredEnv),
+        });
+        assert.equal(res.status, 201);
+        const body = (await res.json()) as {
+          readonly session: {
+            readonly archiveMode: string;
+            readonly archiveHubUrl?: string;
+          };
+        };
+        assert.equal(body.session.archiveMode, "local_only");
+        assert.equal(body.session.archiveHubUrl, undefined);
+      }
+
       const baselineSessionCount = runtime.storage.listSessions({
         allRepos: true,
         includeClosed: true,
       }).length;
 
-      // Reject incomplete env pairs, invalid URL, read-only token, and Direction B (`none` vs paired Hub).
+      // Reject incomplete env pairs, invalid URL, invalid ingest token, and Direction B (`none` vs paired Hub).
       const conflictCases = [
         {
-          label: "STAR_HUB_URL without STAR_HUB_INGEST_TOKEN",
-          intent: buildCallerArchiveIntent({ STAR_HUB_URL: hubA }),
+          label: "STAR_HUB_INGEST_URL without STAR_HUB_INGEST_TOKEN",
+          intent: buildCallerArchiveIntent({ STAR_HUB_INGEST_URL: hubA }),
           expectedCode: "INCOMPLETE_HUB_ENV_PAIR",
         },
         {
-          label: "STAR_HUB_INGEST_TOKEN without STAR_HUB_URL",
+          label: "STAR_HUB_INGEST_TOKEN without STAR_HUB_INGEST_URL",
           intent: buildCallerArchiveIntent({ STAR_HUB_INGEST_TOKEN: tokenA }),
           expectedCode: "INCOMPLETE_HUB_ENV_PAIR",
         },
         {
-          label: "Invalid STAR_HUB_URL with credentials",
+          label:
+            "Legacy STAR_HUB_URL + STAR_HUB_INGEST_TOKEN (legacy URL ignored)",
           intent: buildCallerArchiveIntent({
-            STAR_HUB_URL: `https://user:${tokenA}@bad.invalid:9000`,
+            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_TOKEN: tokenA,
+          }),
+          expectedCode: "INCOMPLETE_HUB_ENV_PAIR",
+        },
+        {
+          label: "Invalid STAR_HUB_INGEST_URL with credentials",
+          intent: buildCallerArchiveIntent({
+            STAR_HUB_INGEST_URL: `https://user:${tokenA}@bad.invalid:9000`,
           }),
           expectedCode: "INVALID_HUB_URL",
         },
@@ -276,27 +306,22 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             hubUrl: "ftp://bad.invalid:9000",
             ingestTokenPresent: true,
             ingestTokenFingerprint: "0123456789abcdef",
-            readTokenPresent: false,
           },
           expectedCode: "INVALID_HUB_URL",
         },
         {
-          label: "STAR_HUB_READ_TOKEN alone when unconfigured",
-          intent: buildCallerArchiveIntent({ STAR_HUB_READ_TOKEN: readToken }),
-          expectedCode: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
-        },
-        {
-          label: "STAR_HUB_URL + STAR_HUB_READ_TOKEN missing ingest token",
+          label:
+            "STAR_HUB_INGEST_URL + STAR_HUB_READ_TOKEN missing ingest token",
           intent: buildCallerArchiveIntent({
-            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_URL: hubA,
             STAR_HUB_READ_TOKEN: readToken,
           }),
-          expectedCode: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
+          expectedCode: "INCOMPLETE_HUB_ENV_PAIR",
         },
         {
           label: "Direction B: local_only daemon vs paired caller Hub env",
           intent: buildCallerArchiveIntent({
-            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_URL: hubA,
             STAR_HUB_INGEST_TOKEN: tokenA,
           }),
           expectedCode: "ARCHIVE_DESTINATION_CONFLICT",
@@ -304,7 +329,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         {
           label: "Invalid STAR_HUB_INGEST_TOKEN with newline",
           intent: buildCallerArchiveIntent({
-            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_URL: hubA,
             STAR_HUB_INGEST_TOKEN: `${tokenA}_nl\ninjected`,
           }),
           expectedCode: "INVALID_HUB_INGEST_TOKEN",
@@ -312,7 +337,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         {
           label: "Invalid STAR_HUB_INGEST_TOKEN with control char",
           intent: buildCallerArchiveIntent({
-            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_URL: hubA,
             STAR_HUB_INGEST_TOKEN: `${tokenA}_ctrl\u0007`,
           }),
           expectedCode: "INVALID_HUB_INGEST_TOKEN",
@@ -320,7 +345,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         {
           label: "Invalid STAR_HUB_INGEST_TOKEN with non-ByteString char",
           intent: buildCallerArchiveIntent({
-            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_URL: hubA,
             STAR_HUB_INGEST_TOKEN: `${tokenA}_中文`,
           }),
           expectedCode: "INVALID_HUB_INGEST_TOKEN",
@@ -340,9 +365,13 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         assert.equal(body.message.includes(tokenA), false, tc.label);
         assert.equal(body.message.includes(tokenB), false, tc.label);
         assert.equal(body.message.includes(readToken), false, tc.label);
-        if (tc.expectedCode === "HUB_READ_TOKEN_CANNOT_ARCHIVE") {
-          assert.match(body.message, /--hub-url/u);
-          assert.match(body.message, /star-hub/u);
+        assert.equal(body.message.includes("STAR_HUB_URL"), false, tc.label);
+        if (
+          tc.expectedCode === "INCOMPLETE_HUB_ENV_PAIR" ||
+          tc.expectedCode === "ARCHIVE_DESTINATION_CONFLICT" ||
+          tc.expectedCode === "INVALID_HUB_INGEST_TOKEN"
+        ) {
+          assert.match(body.message, /--token-stdin/u, tc.label);
         }
         assert.equal(
           runtime.storage.listSessions({
@@ -380,7 +409,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       const replayRes = await postCreate(runtime.app, {
         requestId: "req-clean-local",
         callerArchiveIntent: buildCallerArchiveIntent({
-          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_URL: hubB,
           STAR_HUB_INGEST_TOKEN: tokenB,
         }),
       });
@@ -436,21 +465,32 @@ void describe("Archive intent adjudication and local-only isolation", () => {
 
       const persistedWithReadOnly = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_READ_URL: hubB,
           STAR_HUB_READ_TOKEN: readToken,
         }),
       });
       assert.equal(persistedWithReadOnly.status, 201);
+      assert.equal(
+        (
+          (await persistedWithReadOnly.json()) as {
+            session: { archiveHubUrl?: string };
+          }
+        ).session.archiveHubUrl,
+        hubA,
+      );
 
       const persistedMatchedEnv = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({
-          STAR_HUB_URL: `${hubA}/`,
+          STAR_HUB_INGEST_URL: `${hubA}/`,
           STAR_HUB_INGEST_TOKEN: tokenA,
         }),
       });
       assert.equal(persistedMatchedEnv.status, 201);
 
       const persistedNoTokenSplice = await postCreate(runtime.app, {
-        callerArchiveIntent: buildCallerArchiveIntent({ STAR_HUB_URL: hubA }),
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_INGEST_URL: hubA,
+        }),
       });
       assert.equal(persistedNoTokenSplice.status, 409);
       assert.equal(
@@ -460,19 +500,19 @@ void describe("Archive intent adjudication and local-only isolation", () => {
 
       const persistedUrlPlusRead = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({
-          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_URL: hubA,
           STAR_HUB_READ_TOKEN: readToken,
         }),
       });
       assert.equal(persistedUrlPlusRead.status, 409);
       assert.equal(
         ((await persistedUrlPlusRead.json()) as { code: string }).code,
-        "HUB_READ_TOKEN_CANNOT_ARCHIVE",
+        "INCOMPLETE_HUB_ENV_PAIR",
       );
 
       const persistedTokenMismatch = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({
-          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_URL: hubA,
           STAR_HUB_INGEST_TOKEN: tokenB,
         }),
       });
@@ -484,7 +524,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
 
       const persistedHubMismatch = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({
-          STAR_HUB_URL: hubB,
+          STAR_HUB_INGEST_URL: hubB,
           STAR_HUB_INGEST_TOKEN: tokenB,
         }),
       });
@@ -516,7 +556,9 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         "NODE_CONFIG_CORRUPT",
       );
       const runtimeNodeConflictHalfEnv = await postCreate(runtime.app, {
-        callerArchiveIntent: buildCallerArchiveIntent({ STAR_HUB_URL: hubB }),
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_INGEST_URL: hubB,
+        }),
       });
       assert.equal(runtimeNodeConflictHalfEnv.status, 409);
       assert.equal(
@@ -604,7 +646,9 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         "NODE_CONFIG_CORRUPT",
       );
       const coldNodeConflictHalfEnv = await postCreate(runtime.app, {
-        callerArchiveIntent: buildCallerArchiveIntent({ STAR_HUB_URL: hubA }),
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_INGEST_URL: hubA,
+        }),
       });
       assert.equal(coldNodeConflictHalfEnv.status, 409);
       assert.equal(
@@ -631,7 +675,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       // Phase 3: Remove config.json and start with `ephemeral_env` (`Direction A`).
       rmSync(path.join(stateDir, "config.json"));
       runtime = bootCoordinator({
-        STAR_HUB_URL: hubA,
+        STAR_HUB_INGEST_URL: hubA,
         STAR_HUB_INGEST_TOKEN: tokenA,
       });
       coord = runtime.coordinator;
@@ -706,7 +750,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       // Ephemeral same URL + mismatched token -> ARCHIVE_DESTINATION_CONFLICT.
       const dirATokenMismatch = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({
-          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_URL: hubA,
           STAR_HUB_INGEST_TOKEN: tokenB,
         }),
       });
@@ -719,7 +763,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       // Ephemeral matching URL + token -> allowed (201) without creating config.json.
       const dirAMatch = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({
-          STAR_HUB_URL: hubA,
+          STAR_HUB_INGEST_URL: hubA,
           STAR_HUB_INGEST_TOKEN: tokenA,
         }),
       });
@@ -736,7 +780,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       coord = undefined;
       const badDaemonToken = `${tokenA}_daemon_bad\nline2`;
       runtime = bootCoordinator({
-        STAR_HUB_URL: hubA,
+        STAR_HUB_INGEST_URL: hubA,
         STAR_HUB_INGEST_TOKEN: badDaemonToken,
       });
       coord = runtime.coordinator;
@@ -1118,6 +1162,62 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               isStarClientError(err) && err.category === "invalid_argument",
           );
 
+          // 2b. Unconfigured node ignores query variables (`STAR_HUB_READ_*`) and legacy `STAR_HUB_URL`:
+          // default create, invoke, and passive `doctor --no-refresh` succeed locally with zero config errors.
+          for (const readOrLegacyEnv of [
+            { ...ctx.env, STAR_HUB_READ_TOKEN: readTok },
+            {
+              ...ctx.env,
+              STAR_HUB_READ_URL: hubB,
+              STAR_HUB_READ_TOKEN: readTok,
+            },
+            { ...ctx.env, STAR_HUB_URL: hubB },
+          ]) {
+            const readSdk = createStarClient({
+              cwd: ctx.repoDir,
+              env: readOrLegacyEnv,
+            });
+            const localReadCreated = await readSdk.createSession({
+              harness: "mcode",
+              model: "acme/shared-model",
+              workspace: "inherit",
+            });
+            assert.equal(localReadCreated.session.archiveMode, "local_only");
+            assert.equal(localReadCreated.session.archiveHubUrl, undefined);
+
+            const readDoctorCli = await runSourceCliCommand({
+              cwd: ctx.repoDir,
+              env: readOrLegacyEnv,
+              args: ["doctor", "--no-refresh"],
+            });
+            assert.equal(readDoctorCli.exitCode, 0, readDoctorCli.stderr);
+            const docPayload = JSON.parse(readDoctorCli.stdout) as {
+              readonly data: {
+                readonly configReport?: {
+                  readonly callerEnv: {
+                    readonly archiveMode: string;
+                    readonly configError?: string;
+                  };
+                };
+              };
+            };
+            assert.equal(
+              docPayload.data.configReport?.callerEnv.archiveMode,
+              "local_only",
+            );
+            assert.equal(
+              docPayload.data.configReport?.callerEnv.configError,
+              undefined,
+            );
+            assert.equal(
+              "hasReadToken" in (docPayload.data.configReport?.callerEnv ?? {}),
+              false,
+            );
+            await readSdk.closeSession({
+              sessionId: localReadCreated.session.sessionId,
+            });
+          }
+
           const worktreeRoot = path.join(ctx.rootDir, "worktrees");
           const countWorktreeDirs = () =>
             existsSync(worktreeRoot)
@@ -1134,8 +1234,8 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           const invalidLineToken2 = `${tokenA}_bad_nl_2`;
           const conflictEnvCases = [
             {
-              name: "URL only",
-              env: { ...ctx.env, STAR_HUB_URL: hubA },
+              name: "INGEST_URL only",
+              env: { ...ctx.env, STAR_HUB_INGEST_URL: hubA },
               code: "INCOMPLETE_HUB_ENV_PAIR",
             },
             {
@@ -1144,24 +1244,28 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               code: "INCOMPLETE_HUB_ENV_PAIR",
             },
             {
-              name: "READ_TOKEN only",
-              env: { ...ctx.env, STAR_HUB_READ_TOKEN: readTok },
-              code: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
-            },
-            {
-              name: "URL + READ_TOKEN",
+              name: "Legacy STAR_HUB_URL + INGEST_TOKEN",
               env: {
                 ...ctx.env,
                 STAR_HUB_URL: hubA,
+                STAR_HUB_INGEST_TOKEN: tokenA,
+              },
+              code: "INCOMPLETE_HUB_ENV_PAIR",
+            },
+            {
+              name: "INGEST_URL + READ_TOKEN (missing INGEST_TOKEN)",
+              env: {
+                ...ctx.env,
+                STAR_HUB_INGEST_URL: hubA,
                 STAR_HUB_READ_TOKEN: readTok,
               },
-              code: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
+              code: "INCOMPLETE_HUB_ENV_PAIR",
             },
             {
               name: "Invalid URL",
               env: {
                 ...ctx.env,
-                STAR_HUB_URL: `https://admin:${tokenA}@bad.invalid:9090`,
+                STAR_HUB_INGEST_URL: `https://admin:${tokenA}@bad.invalid:9090`,
               },
               code: "INVALID_HUB_URL",
             },
@@ -1169,7 +1273,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               name: "Invalid newline INGEST_TOKEN",
               env: {
                 ...ctx.env,
-                STAR_HUB_URL: hubA,
+                STAR_HUB_INGEST_URL: hubA,
                 STAR_HUB_INGEST_TOKEN: `${invalidLineToken1}\n${invalidLineToken2}`,
               },
               code: "INVALID_HUB_INGEST_TOKEN",
@@ -1178,7 +1282,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               name: "Invalid control-char INGEST_TOKEN",
               env: {
                 ...ctx.env,
-                STAR_HUB_URL: hubA,
+                STAR_HUB_INGEST_URL: hubA,
                 STAR_HUB_INGEST_TOKEN: `${tokenA}\u0007bell`,
               },
               code: "INVALID_HUB_INGEST_TOKEN",
@@ -1187,7 +1291,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               name: "Invalid non-ByteString INGEST_TOKEN",
               env: {
                 ...ctx.env,
-                STAR_HUB_URL: hubA,
+                STAR_HUB_INGEST_URL: hubA,
                 STAR_HUB_INGEST_TOKEN: `${tokenA}_中文`,
               },
               code: "INVALID_HUB_INGEST_TOKEN",
@@ -1196,7 +1300,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               name: "Direction B paired caller vs local-only daemon",
               env: {
                 ...ctx.env,
-                STAR_HUB_URL: hubA,
+                STAR_HUB_INGEST_URL: hubA,
                 STAR_HUB_INGEST_TOKEN: tokenA,
               },
               code: "ARCHIVE_DESTINATION_CONFLICT",
@@ -1418,7 +1522,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             cwd: ctx.repoDir,
             env: {
               ...ctx.env,
-              STAR_HUB_URL: hubB,
+              STAR_HUB_INGEST_URL: hubB,
               STAR_HUB_INGEST_TOKEN: tokenB,
             },
             args: [
@@ -1509,7 +1613,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               cwd: ctx.repoDir,
               env: {
                 ...ctx.env,
-                STAR_HUB_URL: unreachableUrl,
+                STAR_HUB_INGEST_URL: unreachableUrl,
                 STAR_HUB_INGEST_TOKEN: tokenB,
               },
             });
@@ -1535,7 +1639,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
 
           const ephemEnv = {
             ...ctx.env,
-            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_URL: hubA,
             STAR_HUB_INGEST_TOKEN: tokenA,
           };
           const ephemSdk = createStarClient({
@@ -1609,7 +1713,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           );
           const halfEnvConflictSdk = createStarClient({
             cwd: ctx.repoDir,
-            env: { ...ctx.env, STAR_HUB_URL: hubA },
+            env: { ...ctx.env, STAR_HUB_INGEST_URL: hubA },
           });
           await assert.rejects(
             () =>
@@ -1657,7 +1761,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           const badTok2 = `${tokenA}_cli_bad_2`;
           const badDaemonCliEnv = {
             ...ctx.env,
-            STAR_HUB_URL: hubA,
+            STAR_HUB_INGEST_URL: hubA,
             STAR_HUB_INGEST_TOKEN: `${badTok1}\n${badTok2}`,
           };
           const doctorBadTokenCli = await runSourceCliCommand({
@@ -2522,7 +2626,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             cwd: ctx.repoDir,
             env: {
               ...ctx.env,
-              STAR_HUB_URL: hubUrl,
+              STAR_HUB_INGEST_URL: hubUrl,
               STAR_HUB_INGEST_TOKEN: hubToken,
             },
           });
@@ -2603,5 +2707,350 @@ void describe("Archive intent adjudication and local-only isolation", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  void it("archives persistently to Hub A while STAR_HUB_READ_URL/STAR_HUB_READ_TOKEN target isolated Hub B without token cross-talk or unconfigured read errors", async (t) => {
+    const startProxiedHub = async (label: string, dbDir: string) => {
+      const ingestToken = `ingest_${label}_secret_token`;
+      const readToken = `read_${label}_secret_token`;
+      const hubEntry = fileURLToPath(import.meta.resolve("@star/api/server"));
+      const hubProc = spawn(
+        process.execPath,
+        ["--disable-warning=ExperimentalWarning", hubEntry],
+        {
+          env: {
+            ...process.env,
+            PORT: "0",
+            HOST: "127.0.0.1",
+            STAR_HUB_DB_PATH: path.join(dbDir, `hub-${label}.sqlite`),
+            STAR_HUB_INGEST_TOKEN: ingestToken,
+            STAR_HUB_READ_TOKEN: readToken,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      const realUrl = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`Hub ${label} startup timeout`)),
+          15_000,
+        );
+        const rl = createInterface({ input: hubProc.stdout });
+        rl.on("line", (line) => {
+          const m = /Hub API listening on (https?:\/\/[^\s]+)/u.exec(line);
+          if (m?.[1] !== undefined) {
+            clearTimeout(timer);
+            rl.close();
+            resolve(m[1]);
+          }
+        });
+      });
+
+      const observedRequests: {
+        readonly method: string;
+        readonly url: string;
+        readonly authorization?: string;
+      }[] = [];
+
+      const proxy = createServer((req, res) => {
+        observedRequests.push({
+          method: req.method ?? "GET",
+          url: req.url ?? "/",
+          ...(req.headers.authorization !== undefined
+            ? { authorization: req.headers.authorization }
+            : {}),
+        });
+        const target = new URL(req.url ?? "/", realUrl);
+        const upstream = httpRequest(
+          target,
+          {
+            method: req.method,
+            headers: req.headers,
+          },
+          (upRes) => {
+            res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+            upRes.pipe(res);
+          },
+        );
+        upstream.on("error", (err) => {
+          res.writeHead(502, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: err.message }));
+        });
+        req.pipe(upstream);
+      });
+
+      await new Promise<void>((resolve) =>
+        proxy.listen(0, "127.0.0.1", resolve),
+      );
+      const addr = proxy.address();
+      assert.ok(addr !== null && typeof addr !== "string");
+      const proxyUrl = `http://127.0.0.1:${String(addr.port)}`;
+
+      return {
+        proxyUrl,
+        realUrl,
+        ingestToken,
+        readToken,
+        observedRequests,
+        stop: async () => {
+          await new Promise<void>((resolve) => proxy.close(() => resolve()));
+          if (hubProc.exitCode === null && hubProc.signalCode === null) {
+            hubProc.kill("SIGTERM");
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                hubProc.kill("SIGKILL");
+                resolve();
+              }, 3000);
+              hubProc.once("exit", () => {
+                clearTimeout(timer);
+                resolve();
+              });
+            });
+          }
+        },
+      };
+    };
+
+    const hubRoot = mkdtempSync(path.join(tmpdir(), "star-dual-hub-"));
+    const hubA = await startProxiedHub("a", hubRoot);
+    const hubB = await startProxiedHub("b", hubRoot);
+    t.after(async () => {
+      await hubA.stop();
+      await hubB.stop();
+      rmSync(hubRoot, { recursive: true, force: true });
+    });
+
+    await withIsolatedTestEnv(
+      t,
+      {
+        extraEnv: {
+          STAR_HUB_SYNC_INTERVAL_MS: "50",
+        },
+        fakeConfig: {
+          harnessVersion: "0.9.4",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["medium"],
+              defaultEffort: "medium",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              resultText: "dual-hub-reply",
+              usage: { inputTokens: 3, outputTokens: 5 },
+            },
+          ],
+        },
+      },
+      async (ctx) => {
+        const sameTerminalReadEnv = {
+          ...ctx.env,
+          STAR_HUB_READ_URL: hubB.proxyUrl,
+          STAR_HUB_READ_TOKEN: hubB.readToken,
+        };
+
+        // 1. Without persisted config, starting daemon + doctor --no-refresh + CLI/SDK sessions
+        // with STAR_HUB_READ_URL / STAR_HUB_READ_TOKEN (or read token alone) stays local_only with zero config errors.
+        const startRes = await runSourceCliCommand({
+          cwd: ctx.repoDir,
+          env: sameTerminalReadEnv,
+          args: ["daemon", "start"],
+        });
+        assert.equal(startRes.exitCode, 0, startRes.stderr);
+
+        const passiveDoc = await runSourceCliCommand({
+          cwd: ctx.repoDir,
+          env: { ...ctx.env, STAR_HUB_READ_TOKEN: hubB.readToken },
+          args: ["doctor", "--no-refresh"],
+        });
+        assert.equal(passiveDoc.exitCode, 0, passiveDoc.stderr);
+        const passiveDocData = (
+          JSON.parse(passiveDoc.stdout) as {
+            readonly data: {
+              readonly configReport?: {
+                readonly callerEnv: {
+                  readonly archiveMode: string;
+                  readonly configError?: string;
+                };
+              };
+            };
+          }
+        ).data;
+        assert.equal(
+          passiveDocData.configReport?.callerEnv.archiveMode,
+          "local_only",
+        );
+        assert.equal(
+          passiveDocData.configReport?.callerEnv.configError,
+          undefined,
+        );
+
+        const unconfiguredCli = await runSourceCliCommand({
+          cwd: ctx.repoDir,
+          env: sameTerminalReadEnv,
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+        });
+        assert.equal(unconfiguredCli.exitCode, 0, unconfiguredCli.stderr);
+        const unconfiguredSid = (
+          JSON.parse(unconfiguredCli.stdout) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly archiveMode: string;
+            };
+          }
+        ).data;
+        assert.equal(unconfiguredSid.archiveMode, "local_only");
+
+        const readSdk = createStarClient({
+          cwd: ctx.repoDir,
+          env: sameTerminalReadEnv,
+        });
+        const unconfiguredSend = await readSdk.sendTurnAndWait({
+          sessionId: unconfiguredSid.sessionId,
+          prompt: "local-with-read-env",
+        });
+        assert.equal(unconfiguredSend.turn.status, "completed");
+        await readSdk.closeSession({ sessionId: unconfiguredSid.sessionId });
+        assert.equal(hubA.observedRequests.length, 0);
+        assert.equal(hubB.observedRequests.length, 0);
+
+        // 2. Configure persistent archive destination to Hub A via `star setup --hub-url ... --token-stdin`.
+        const setupRes = await runSourceCliCommand({
+          cwd: ctx.repoDir,
+          env: sameTerminalReadEnv,
+          stdin: `${hubA.ingestToken}\n`,
+          args: ["setup", "--hub-url", hubA.proxyUrl, "--token-stdin"],
+        });
+        assert.equal(setupRes.exitCode, 0, setupRes.stderr);
+
+        // 3. In the same terminal (with STAR_HUB_READ_URL=B and STAR_HUB_READ_TOKEN=readB),
+        // create sessions via both CLI and SDK: Hub A receives both, Hub B receives zero.
+        const cliInvoke = await runSourceCliCommand({
+          cwd: ctx.repoDir,
+          env: sameTerminalReadEnv,
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "--prompt",
+            "cli-to-hub-a",
+          ],
+        });
+        assert.equal(cliInvoke.exitCode, 0, cliInvoke.stderr);
+        const cliData = (
+          JSON.parse(cliInvoke.stdout) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly archiveMode: string;
+              readonly archiveHubUrl?: string;
+            };
+          }
+        ).data;
+        assert.equal(cliData.archiveMode, "hub");
+        assert.equal(cliData.archiveHubUrl, hubA.proxyUrl);
+
+        const sdkInvoke = await readSdk.invokeAndWait({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          prompt: "sdk-to-hub-a",
+        });
+        assert.equal(sdkInvoke.session.archiveMode, "hub");
+        assert.equal(sdkInvoke.session.archiveHubUrl, hubA.proxyUrl);
+        assert.equal(sdkInvoke.turn.status, "completed");
+
+        // Also create an explicit `--local-only` session without disturbing Hub A sessions.
+        const localOnlyCli = await runSourceCliCommand({
+          cwd: ctx.repoDir,
+          env: sameTerminalReadEnv,
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "--local-only",
+          ],
+        });
+        assert.equal(localOnlyCli.exitCode, 0, localOnlyCli.stderr);
+        const localOnlyData = (
+          JSON.parse(localOnlyCli.stdout) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly archiveMode: string;
+            };
+          }
+        ).data;
+        assert.equal(localOnlyData.archiveMode, "local_only");
+
+        await readSdk.closeSession({ sessionId: cliData.sessionId });
+        await readSdk.closeSession({ sessionId: sdkInvoke.session.sessionId });
+        await readSdk.closeSession({ sessionId: localOnlyData.sessionId });
+
+        // Wait for Hub A to confirm both CLI and SDK sessions.
+        const confirmDeadline = Date.now() + 8000;
+        let hubASessionIds: string[] = [];
+        while (Date.now() < confirmDeadline) {
+          const res = await fetch(`${hubA.realUrl}/api/v1/sessions`, {
+            headers: { authorization: `Bearer ${hubA.readToken}` },
+          });
+          if (res.status === 200) {
+            const body = (await res.json()) as {
+              readonly items: readonly { readonly sessionId: string }[];
+            };
+            hubASessionIds = body.items.map((item) => item.sessionId);
+            if (
+              hubASessionIds.includes(cliData.sessionId) &&
+              hubASessionIds.includes(sdkInvoke.session.sessionId)
+            ) {
+              break;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+
+        assert.equal(hubASessionIds.includes(cliData.sessionId), true);
+        assert.equal(
+          hubASessionIds.includes(sdkInvoke.session.sessionId),
+          true,
+        );
+        assert.equal(hubASessionIds.includes(localOnlyData.sessionId), false);
+        assert.equal(hubASessionIds.includes(unconfiguredSid.sessionId), false);
+
+        // Hub B must receive ZERO requests from the node and hold ZERO sessions/nodes.
+        assert.equal(hubB.observedRequests.length, 0);
+        const hubBSessions = (await (
+          await fetch(`${hubB.realUrl}/api/v1/sessions`, {
+            headers: { authorization: `Bearer ${hubB.readToken}` },
+          })
+        ).json()) as { readonly items: readonly unknown[] };
+        assert.equal(hubBSessions.items.length, 0);
+
+        // Hub A ingest requests must strictly carry Hub A's ingest token, never Hub B's tokens.
+        assert.ok(hubA.observedRequests.length > 0);
+        for (const req of hubA.observedRequests) {
+          assert.equal(req.authorization, `Bearer ${hubA.ingestToken}`);
+          assert.notEqual(req.authorization, `Bearer ${hubB.readToken}`);
+          assert.notEqual(req.authorization, `Bearer ${hubB.ingestToken}`);
+        }
+      },
+    );
   });
 });

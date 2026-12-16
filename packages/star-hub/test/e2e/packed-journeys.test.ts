@@ -431,7 +431,7 @@ void test(
       // Packed binary contract & help alignment checks in isolated consumer environment.
       const packedRootHelp = runExec(packedBin, ["--help"], consumerDir);
       assert.match(packedRootHelp, /\nNotes\n/u);
-      assert.match(packedRootHelp, /STAR_HUB_URL/u);
+      assert.match(packedRootHelp, /STAR_HUB_READ_URL/u);
       assert.match(packedRootHelp, /STAR_HUB_READ_TOKEN/u);
       assert.match(packedRootHelp, /STAR_MANAGED/u);
       assert.match(packedRootHelp, /local_only/u);
@@ -519,7 +519,7 @@ void test(
             env: {
               ...isolatedEnv,
               STAR_MANAGED: "1",
-              STAR_HUB_URL: trapUrl,
+              STAR_HUB_READ_URL: trapUrl,
               STAR_HUB_READ_TOKEN: "tok_packed_managed",
             },
           });
