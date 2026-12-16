@@ -2405,9 +2405,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           !agentSessionSummaryStatusSchema.safeParse(input.status).success)
       ) {
         const statusLabel =
-          typeof input.status === "string"
-            ? input.status
-            : typeof input.status;
+          typeof input.status === "string" ? input.status : typeof input.status;
         throw new StarClientError({
           category: "invalid_argument",
           code: "INVALID_ARGUMENT",
