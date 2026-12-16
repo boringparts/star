@@ -1124,6 +1124,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         assert.match(exportHelp.stdout, /Examples/u);
         assert.match(exportHelp.stdout, /transcript\.jsonl/u);
         assert.match(exportHelp.stdout, /attachments\//u);
+        assert.match(exportHelp.stdout, /EXPORT_DESTINATION_EXISTS/u);
+        assert.doesNotMatch(exportHelp.stdout, /atomically replaces/iu);
         assert.match(exportHelp.stdout, /symlink/iu);
         assert.match(
           exportHelp.stdout,
@@ -1278,7 +1280,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           false,
         );
 
-        // 4. Runtime parity: empty 0-record session export succeeds (including with --strict), replaces only transcript.jsonl & attachments/, preserves sibling files, rejects symlinks.
+        // 4. Runtime parity: empty 0-record session export succeeds into unrelated-only dir (including with --strict), preserves sibling files, rejects existing export items (EXPORT_DESTINATION_EXISTS), and rejects symlinks.
         const emptyCreate = await runSourceCliCommand({
           args: [
             "create",
@@ -1304,17 +1306,6 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           writeFileSync(
             path.join(exportDir, "keep-unrelated.txt"),
             "preserve-me\n",
-            "utf8",
-          );
-          writeFileSync(
-            path.join(exportDir, "transcript.jsonl"),
-            "stale\n",
-            "utf8",
-          );
-          mkdirSync(path.join(exportDir, "attachments"), { recursive: true });
-          writeFileSync(
-            path.join(exportDir, "attachments", "stale.bin"),
-            "old-bytes",
             "utf8",
           );
 
@@ -1350,9 +1341,38 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             readFileSync(path.join(exportDir, "transcript.jsonl"), "utf8"),
             "",
           );
+          assert.equal(existsSync(path.join(exportDir, "attachments")), false);
+
+          // Re-exporting into directory that now contains empty transcript.jsonl is rejected with EXPORT_DESTINATION_EXISTS.
+          const conflictReExport = await runSourceCliCommand({
+            args: [
+              "export",
+              "--session",
+              emptySessionId,
+              "--out",
+              exportDir,
+              "--strict",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(conflictReExport.exitCode, 1);
           assert.equal(
-            existsSync(path.join(exportDir, "attachments", "stale.bin")),
-            false,
+            (
+              JSON.parse(conflictReExport.stderr) as {
+                readonly variant: string;
+                readonly data: { readonly code: string };
+              }
+            ).data.code,
+            "EXPORT_DESTINATION_EXISTS",
+          );
+          assert.equal(
+            readFileSync(path.join(exportDir, "keep-unrelated.txt"), "utf8"),
+            "preserve-me\n",
+          );
+          assert.equal(
+            readFileSync(path.join(exportDir, "transcript.jsonl"), "utf8"),
+            "",
           );
 
           // Symlink inside --out is rejected without mutating existing files.

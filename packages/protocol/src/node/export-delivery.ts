@@ -3,7 +3,6 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   realpathSync,
   renameSync,
   rmdirSync,
@@ -116,7 +115,6 @@ type ValidatedExportDestination = {
   readonly outDir: string;
   readonly outParentDir: string;
   readonly existingAncestor: string;
-  readonly resolvedCwd: string | undefined;
 };
 
 type StagedInlineAttachment = {
@@ -251,29 +249,6 @@ function validateAncestorDirectories(
       );
     }
   }
-}
-
-function findSymlinkOrEscapeInsideDir(
-  dirPath: string,
-  realExportRoot: string,
-): string | undefined {
-  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
-    const childPath = path.join(dirPath, entry.name);
-    if (entry.isSymbolicLink()) {
-      return childPath;
-    }
-    if (entry.isDirectory()) {
-      const realChild = realpathSync(childPath);
-      if (!realChild.startsWith(`${realExportRoot}${path.sep}`)) {
-        return childPath;
-      }
-      const nested = findSymlinkOrEscapeInsideDir(childPath, realExportRoot);
-      if (nested !== undefined) {
-        return nested;
-      }
-    }
-  }
-  return undefined;
 }
 
 function resolveWorkingDirectory(
@@ -738,10 +713,11 @@ export async function deliverSingleAttachmentToFile(
 }
 
 /**
- * Validates that `outputDir` is a safe directory destination for an offline
- * export bundle, rejecting filesystem roots, symlinks anywhere along the
- * ancestor chain from root, non-directory destinations, and symlinked or
- * escaping `transcript.jsonl` / `attachments` entries inside an existing target.
+ * Validates that `outputDir` is a safe destination for an offline export
+ * bundle, rejecting filesystem roots, symlinks along the ancestor chain or at
+ * `outputDir`, non-directory targets, and existing `transcript.jsonl` or
+ * `attachments` entries (`EXPORT_DESTINATION_EXISTS`, including empty items
+ * or symlinks). Unrelated sibling files inside an existing directory are allowed.
  */
 export function validateExportDirectoryDestination(
   outputDir: string,
@@ -845,135 +821,39 @@ export function validateExportDirectoryDestination(
       );
     }
 
-    const realOutDir = realpathSync(outDir);
     const existingTranscript = path.join(outDir, "transcript.jsonl");
-    const transcriptStat = lstatSafe(existingTranscript);
-    if (transcriptStat !== undefined) {
-      if (transcriptStat.isSymbolicLink()) {
-        throw new ExportDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Existing export file '${existingTranscript}' must not be a symbolic link.`,
-        );
-      }
-      if (transcriptStat.isDirectory()) {
-        throw new ExportDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Existing export path '${existingTranscript}' is a directory instead of a file.`,
-        );
-      }
-      if (!transcriptStat.isFile()) {
-        throw new ExportDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Existing export path '${existingTranscript}' exists and is not a regular file.`,
-        );
-      }
-    }
-
     const existingAttachments = path.join(outDir, "attachments");
-    const attStat = lstatSafe(existingAttachments);
-    if (attStat !== undefined) {
-      if (attStat.isSymbolicLink()) {
-        throw new ExportDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Export subdirectory '${existingAttachments}' must not be a symbolic link.`,
-        );
-      }
-      if (!attStat.isDirectory()) {
-        throw new ExportDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Export path '${existingAttachments}' exists and is not a directory.`,
-        );
-      }
-      const realAttDir = realpathSync(existingAttachments);
-      if (!realAttDir.startsWith(`${realOutDir}${path.sep}`)) {
-        throw new ExportDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Export subdirectory '${existingAttachments}' resolves outside '${outDir}'.`,
-        );
-      }
-      const nestedSymlink = findSymlinkOrEscapeInsideDir(
-        existingAttachments,
-        realOutDir,
+    let transcriptStat: Stats | undefined;
+    let attStat: Stats | undefined;
+    try {
+      transcriptStat = lstatSafe(existingTranscript);
+      attStat = lstatSafe(existingAttachments);
+    } catch (error) {
+      throw new ExportDeliveryError(
+        "invalid_argument",
+        "INVALID_OUTPUT_PATH",
+        `Cannot inspect export destination '${outDir}': ${formatErrorDetail(error)}`,
+        error,
       );
-      if (nestedSymlink !== undefined) {
-        throw new ExportDeliveryError(
-          "invalid_argument",
-          "INVALID_OUTPUT_PATH",
-          `Export path '${nestedSymlink}' must not be a symbolic link or escape '${outDir}'.`,
-        );
-      }
+    }
+
+    const existingNames: string[] = [];
+    if (transcriptStat !== undefined) {
+      existingNames.push("transcript.jsonl");
+    }
+    if (attStat !== undefined) {
+      existingNames.push("attachments");
+    }
+    if (existingNames.length > 0) {
+      throw new ExportDeliveryError(
+        "state_conflict",
+        "EXPORT_DESTINATION_EXISTS",
+        `Export destination '${outDir}' already contains export artifacts (${existingNames.join(", ")}); choose a new directory or remove existing export files first.`,
+      );
     }
   }
 
-  return { outDir, outParentDir, existingAncestor, resolvedCwd };
-}
-
-function replaceExportItemsInsideExistingDir(options: {
-  readonly stagingDir: string;
-  readonly outDir: string;
-  readonly backupDir: string;
-  readonly renameImpl: (oldPath: string, newPath: string) => void;
-  readonly onRollback: (backupRestored: boolean) => void;
-}): void {
-  const { stagingDir, outDir, backupDir, renameImpl, onRollback } = options;
-  const targetTranscript = path.join(outDir, "transcript.jsonl");
-  const targetAttachments = path.join(outDir, "attachments");
-  const stagedTranscript = path.join(stagingDir, "transcript.jsonl");
-  const stagedAttachments = path.join(stagingDir, "attachments");
-  const backupTranscript = path.join(backupDir, "transcript.jsonl");
-  const backupAttachments = path.join(backupDir, "attachments");
-
-  mkdirSync(backupDir, { recursive: true });
-  let movedOldTranscript = false;
-  let movedOldAttachments = false;
-  let movedNewAttachments = false;
-
-  try {
-    if (lstatSafe(targetTranscript) !== undefined) {
-      renameImpl(targetTranscript, backupTranscript);
-      movedOldTranscript = true;
-    }
-    if (lstatSafe(targetAttachments) !== undefined) {
-      renameImpl(targetAttachments, backupAttachments);
-      movedOldAttachments = true;
-    }
-    if (lstatSafe(stagedAttachments) !== undefined) {
-      renameImpl(stagedAttachments, targetAttachments);
-      movedNewAttachments = true;
-    }
-    renameImpl(stagedTranscript, targetTranscript);
-  } catch (error) {
-    let backupRestored = true;
-    if (movedNewAttachments && lstatSafe(targetAttachments) !== undefined) {
-      try {
-        renameImpl(targetAttachments, stagedAttachments);
-      } catch {
-        // Best-effort rollback of staged attachments; keep restoring backup items below.
-      }
-    }
-    if (movedOldAttachments && lstatSafe(backupAttachments) !== undefined) {
-      try {
-        renameImpl(backupAttachments, targetAttachments);
-      } catch {
-        backupRestored = false;
-      }
-    }
-    if (movedOldTranscript && lstatSafe(backupTranscript) !== undefined) {
-      try {
-        renameImpl(backupTranscript, targetTranscript);
-      } catch {
-        backupRestored = false;
-      }
-    }
-    onRollback(backupRestored);
-    throw error;
-  }
+  return { outDir, outParentDir, existingAncestor };
 }
 
 function assertAttachmentMetadataConsistent(
@@ -1037,9 +917,9 @@ export function createNdjsonExportStream(
  * byte sizes, SHA-256 digests, and optional `--strict` completeness before
  * atomically committing `transcript.jsonl` and `attachments/` into `outputDir`.
  *
- * Never synthesizes missing `relativeExportPath` values or rewrites business
- * records on the client, and leaves pre-existing valid exports and unrelated
- * files untouched on failure or cancellation.
+ * Refuses destinations that already contain `transcript.jsonl` or `attachments`
+ * (`EXPORT_DESTINATION_EXISTS`) on both pre-flight and pre-commit checks, never
+ * overwrites existing export artifacts, and leaves unrelated files untouched.
  */
 export async function deliverExportBundleToDirectory(
   options: DeliverExportBundleOptions,
@@ -1049,9 +929,6 @@ export async function deliverExportBundleToDirectory(
   let streamCancelled = false;
   let stagingDir: string | undefined;
   let stagingConsumed = false;
-  let backupDir: string | undefined;
-  let commitSucceeded = false;
-  let backupRestored = false;
   let createdParents: readonly string[] = [];
   let jsonlHandle: Awaited<ReturnType<typeof open>> | undefined;
   let outDir = "";
@@ -1072,7 +949,7 @@ export async function deliverExportBundleToDirectory(
       options.cwd,
     );
     outDir = initialValidation.outDir;
-    const { outParentDir, existingAncestor, resolvedCwd } = initialValidation;
+    const { outParentDir, existingAncestor } = initialValidation;
 
     const stagingParent =
       lstatSafe(outParentDir) !== undefined ? outParentDir : existingAncestor;
@@ -1454,93 +1331,56 @@ export async function deliverExportBundleToDirectory(
       );
     }
 
-    // Re-verify destination symlinks right before atomic commit.
+    // Re-verify destination path safety and non-conflict right before commit.
     validateExportDirectoryDestination(outDir, options.cwd);
 
     try {
       createdParents = ensureMissingParentDirs(outParentDir);
       const existingDestStat = lstatSafe(outDir);
-      const commitItemsInsideExistingDir = (): void => {
-        backupDir = mkdtempSync(
-          path.join(outParentDir, ".star-export-backup-"),
-        );
-        replaceExportItemsInsideExistingDir({
-          stagingDir: stagingDir!,
-          outDir,
-          backupDir,
-          renameImpl,
-          onRollback: (restored) => {
-            backupRestored = restored;
-          },
-        });
-        commitSucceeded = true;
-      };
-      const isDirSwapFallbackErrno = (err: unknown): boolean => {
-        const errCode = getErrnoCode(err);
-        return (
-          errCode === "EBUSY" || errCode === "EPERM" || errCode === "ENOTEMPTY"
-        );
-      };
 
       if (existingDestStat === undefined) {
         renameImpl(stagingDir, outDir);
         stagingConsumed = true;
-        commitSucceeded = true;
       } else {
-        const existingEntries = readdirSync(outDir);
-        const isCwd = resolvedCwd !== undefined && outDir === resolvedCwd;
-        const onlyExportEntries = existingEntries.every(
-          (name) => name === "transcript.jsonl" || name === "attachments",
-        );
+        const targetTranscript = path.join(outDir, "transcript.jsonl");
+        const targetAttachments = path.join(outDir, "attachments");
+        const stagedTranscript = path.join(stagingDir, "transcript.jsonl");
+        const stagedAttachments = path.join(stagingDir, "attachments");
+        let movedAttachments = false;
 
-        if (existingEntries.length === 0 && !isCwd) {
-          try {
-            renameImpl(stagingDir, outDir);
-            stagingConsumed = true;
-            commitSucceeded = true;
-          } catch (renameErr) {
-            if (!isDirSwapFallbackErrno(renameErr)) {
-              throw renameErr;
+        try {
+          if (lstatSafe(stagedAttachments) !== undefined) {
+            if (lstatSafe(targetAttachments) !== undefined) {
+              throw new ExportDeliveryError(
+                "state_conflict",
+                "EXPORT_DESTINATION_EXISTS",
+                `Export destination '${outDir}' already contains export artifacts (attachments); choose a new directory or remove existing export files first.`,
+              );
             }
-            commitItemsInsideExistingDir();
+            renameImpl(stagedAttachments, targetAttachments);
+            movedAttachments = true;
           }
-        } else if (onlyExportEntries && !isCwd) {
-          const candidateBackupDir = path.join(
-            outParentDir,
-            `.star-export-backup-${String(process.pid)}-${randomUUID()}`,
-          );
-          let swappedOutToBackup = false;
-          try {
-            renameImpl(outDir, candidateBackupDir);
-            backupDir = candidateBackupDir;
-            swappedOutToBackup = true;
-          } catch (renameErr) {
-            if (!isDirSwapFallbackErrno(renameErr)) {
-              throw renameErr;
-            }
-            commitItemsInsideExistingDir();
+          if (lstatSafe(targetTranscript) !== undefined) {
+            throw new ExportDeliveryError(
+              "state_conflict",
+              "EXPORT_DESTINATION_EXISTS",
+              `Export destination '${outDir}' already contains export artifacts (transcript.jsonl); choose a new directory or remove existing export files first.`,
+            );
           }
-          if (
-            swappedOutToBackup &&
-            !stagingConsumed &&
-            lstatSafe(outDir) === undefined
-          ) {
+          renameImpl(stagedTranscript, targetTranscript);
+        } catch (commitError) {
+          if (movedAttachments && lstatSafe(targetAttachments) !== undefined) {
             try {
-              renameImpl(stagingDir, outDir);
-              stagingConsumed = true;
-              commitSucceeded = true;
-            } catch (swapError) {
+              renameImpl(targetAttachments, stagedAttachments);
+            } catch {
               try {
-                renameImpl(backupDir!, outDir);
-                backupRestored = true;
+                rmSync(targetAttachments, { recursive: true, force: true });
               } catch {
-                // Preserve original swapError and keep backupDir so original files are not destroyed.
+                // Best-effort rollback of newly moved attachments.
               }
-              throw swapError;
             }
           }
-        } else {
-          commitItemsInsideExistingDir();
+          throw commitError;
         }
       }
     } catch (error) {
@@ -1593,13 +1433,6 @@ export async function deliverExportBundleToDirectory(
         rmSync(stagingDir, { recursive: true, force: true });
       } catch {
         // Best-effort staging cleanup.
-      }
-    }
-    if (backupDir !== undefined && (commitSucceeded || backupRestored)) {
-      try {
-        rmSync(backupDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort backup cleanup.
       }
     }
   }
