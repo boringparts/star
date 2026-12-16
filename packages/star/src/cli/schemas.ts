@@ -33,6 +33,9 @@ import {
   sessionStatusResponseSchema,
   sessionTranscriptResponseSchema,
   targetDivergenceSchema,
+  toolCallDetailResponseSchema,
+  toolCallIdSchema,
+  toolsPageResponseSchema,
   transcriptAttachmentRefSchema,
   transcriptRecordSchema,
   turnErrorSchema,
@@ -349,6 +352,21 @@ export const setupFailurePayloadSchema = daemonFailurePayloadSchema.extend({
   currentNodeId: nodeIdSchema.optional(),
   requestedNodeId: nodeIdSchema.optional(),
 });
+
+export const toolsInputSchema = z.object({
+  id: urlSafeIdSchema,
+  limit: positiveIntStringSchema.optional(),
+  cursor: z.string().min(1).optional(),
+});
+
+export const toolsOutputSchema = toolsPageResponseSchema;
+
+export const toolInputSchema = z.object({
+  id: urlSafeIdSchema,
+  toolCallId: toolCallIdSchema,
+});
+
+export const toolOutputSchema = toolCallDetailResponseSchema;
 
 export const transcriptInputSchema = z.object({
   id: urlSafeIdSchema,

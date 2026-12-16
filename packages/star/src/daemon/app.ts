@@ -14,12 +14,14 @@ import {
   LOCAL_IPC_PROTOCOL_VERSION,
   milestonesQuerySchema,
   modelsQuerySchema,
+  paginationQuerySchema,
   quotaQuerySchema,
   sendTurnRequestSchema,
   sessionIdParamSchema,
   sessionIdSchema,
   sessionListQuerySchema,
   sessionTranscriptQuerySchema,
+  toolDetailQuerySchema,
   turnIdParamSchema,
   waitRequestSchema,
   type MilestoneControlEvent,
@@ -808,6 +810,77 @@ export function createDaemonApp(
       }
       return c.json(outcome.body, 200);
     })
+    .get(
+      "/v1/sessions/:sessionId/tools",
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (c) => {
+        const { sessionId } = c.req.valid("param");
+        const query = c.req.valid("query");
+        const outcome = coordinator.listSessionToolCallsChecked(
+          sessionId,
+          query,
+        );
+        if (!outcome.ok) {
+          return outcome.error.status === 404
+            ? c.json(outcome.error.body, 404)
+            : c.json(outcome.error.body, 400);
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
+    .get(
+      "/v1/turns/:turnId/tools",
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (c) => {
+        const { turnId } = c.req.valid("param");
+        const query = c.req.valid("query");
+        const outcome = coordinator.listTurnToolCallsChecked(turnId, query);
+        if (!outcome.ok) {
+          return outcome.error.status === 404
+            ? c.json(outcome.error.body, 404)
+            : c.json(outcome.error.body, 400);
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
+    .get(
+      "/v1/sessions/:sessionId/tool",
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", toolDetailQuerySchema),
+      (c) => {
+        const { sessionId } = c.req.valid("param");
+        const { toolCallId } = c.req.valid("query");
+        const outcome = coordinator.getSessionToolCallDetailChecked(
+          sessionId,
+          toolCallId,
+        );
+        if (!outcome.ok) {
+          return c.json(outcome.error.body, 404);
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
+    .get(
+      "/v1/turns/:turnId/tool",
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", toolDetailQuerySchema),
+      (c) => {
+        const { turnId } = c.req.valid("param");
+        const { toolCallId } = c.req.valid("query");
+        const outcome = coordinator.getTurnToolCallDetailChecked(
+          turnId,
+          toolCallId,
+        );
+        if (!outcome.ok) {
+          return outcome.error.status === 404
+            ? c.json(outcome.error.body, 404)
+            : c.json(outcome.error.body, 409);
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
     .get(
       "/v1/sessions/:sessionId/transcript",
       zValidator("param", sessionIdParamSchema),

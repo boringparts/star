@@ -31,6 +31,8 @@ import {
   sessionListResponseSchema,
   sessionStatusResponseSchema,
   sessionTranscriptResponseSchema,
+  toolCallDetailResponseSchema,
+  toolsPageResponseSchema,
   transcriptRecordSchema,
   turnStatusResponseSchema,
   urlSafeIdSchema,
@@ -100,6 +102,7 @@ import type {
   GetSessionStatusInput,
   GetSessionTranscriptInput,
   GetStatusInput,
+  GetToolCallInput,
   GetTranscriptEntryInput,
   GetTranscriptInput,
   GetTurnStatusInput,
@@ -115,6 +118,7 @@ import type {
   QuotaResponse,
   ListSessionsInput,
   ListSessionsResponse,
+  ListToolCallsInput,
   MilestoneStreamFrame,
   NodeSetupInput,
   NodeSetupResult,
@@ -130,6 +134,8 @@ import type {
   StarClientOptions,
   StatusResult,
   SubscribeMilestonesInput,
+  ToolCallDetailResponse,
+  ToolsPageResponse,
   TranscriptEntryDetailResponse,
   Turn,
   TurnStatusResponse,
@@ -439,6 +445,7 @@ function extractDaemonErrorDetails(
     existingTurnId,
     sessionId,
     turnId,
+    toolCallId,
     reason,
     attachment,
     blockingTurns,
@@ -450,6 +457,7 @@ function extractDaemonErrorDetails(
     ...(existingTurnId !== undefined ? { existingTurnId } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(turnId !== undefined ? { turnId } : {}),
+    ...(toolCallId !== undefined ? { toolCallId } : {}),
     ...(reason !== undefined ? { reason } : {}),
     ...(attachment !== undefined ? { attachment } : {}),
     ...(blockingTurns !== undefined ? { blockingTurns } : {}),
@@ -2669,6 +2677,311 @@ export function createStarClient(options?: StarClientOptions): StarClient {
           ),
         gcResponseSchema,
       );
+    },
+
+    async listToolCalls(
+      input: ListToolCallsInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<ToolsPageResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+
+      const providedCount =
+        (input.id !== undefined ? 1 : 0) +
+        (input.sessionId !== undefined ? 1 : 0) +
+        (input.turnId !== undefined ? 1 : 0);
+      if (providedCount === 0) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "INVALID_ARGUMENT",
+          message: "Specify exactly one of 'id', 'sessionId', or 'turnId'.",
+          retryable: false,
+        });
+      }
+      if (providedCount > 1) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "CONFLICTING_OPTIONS",
+          message: "Specify only one of 'id', 'sessionId', or 'turnId'.",
+          retryable: false,
+        });
+      }
+      if (
+        input.limit !== undefined &&
+        (!Number.isSafeInteger(input.limit) ||
+          input.limit < 1 ||
+          input.limit > MAX_PAGE_LIMIT)
+      ) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "INVALID_ARGUMENT",
+          message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
+          retryable: false,
+        });
+      }
+      if (
+        input.cursor !== undefined &&
+        (typeof input.cursor !== "string" || input.cursor.length === 0)
+      ) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "INVALID_ARGUMENT",
+          message: "Option 'cursor' must be a non-empty string.",
+          retryable: false,
+        });
+      }
+
+      const query = {
+        ...(input.limit !== undefined ? { limit: String(input.limit) } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+      };
+      const reqOptions =
+        callOptions?.signal !== undefined
+          ? { init: { signal: callOptions.signal } }
+          : undefined;
+
+      const fetchBySession = (sessionId: string) =>
+        withRpcTransport(
+          callOptions?.signal,
+          (daemon) =>
+            daemon.v1.sessions[":sessionId"].tools.$get(
+              { param: { sessionId }, query },
+              reqOptions,
+            ),
+          toolsPageResponseSchema,
+        );
+      const fetchByTurn = (turnId: string) =>
+        withRpcTransport(
+          callOptions?.signal,
+          (daemon) =>
+            daemon.v1.turns[":turnId"].tools.$get(
+              { param: { turnId }, query },
+              reqOptions,
+            ),
+          toolsPageResponseSchema,
+        );
+
+      if (input.sessionId !== undefined) {
+        validateUrlSafeIdentifier(input.sessionId, "Session ID");
+        return await fetchBySession(input.sessionId);
+      }
+      if (input.turnId !== undefined) {
+        validateUrlSafeIdentifier(input.turnId, "Turn ID");
+        return await fetchByTurn(input.turnId);
+      }
+
+      const targetId = input.id!;
+      validateUrlSafeIdentifier(targetId, "Target ID");
+      if (targetId.startsWith("trn_")) {
+        try {
+          return await fetchByTurn(targetId);
+        } catch (error) {
+          if (
+            !isStarClientError(error) ||
+            error.category !== "not_found" ||
+            error.code !== "TURN_NOT_FOUND"
+          ) {
+            throw error;
+          }
+        }
+        try {
+          return await fetchBySession(targetId);
+        } catch (error) {
+          if (
+            isStarClientError(error) &&
+            error.category === "not_found" &&
+            error.code === "SESSION_NOT_FOUND"
+          ) {
+            throw new StarClientError({
+              category: "not_found",
+              code: "TURN_NOT_FOUND",
+              status: 404,
+              message: `Turn '${targetId}' not found.`,
+              retryable: false,
+            });
+          }
+          throw error;
+        }
+      }
+
+      try {
+        return await fetchBySession(targetId);
+      } catch (error) {
+        if (
+          !isStarClientError(error) ||
+          error.category !== "not_found" ||
+          error.code !== "SESSION_NOT_FOUND"
+        ) {
+          throw error;
+        }
+      }
+      try {
+        return await fetchByTurn(targetId);
+      } catch (error) {
+        if (
+          isStarClientError(error) &&
+          error.category === "not_found" &&
+          error.code === "TURN_NOT_FOUND"
+        ) {
+          throw new StarClientError({
+            category: "not_found",
+            code: targetId.startsWith("ses_")
+              ? "SESSION_NOT_FOUND"
+              : "TARGET_NOT_FOUND",
+            status: 404,
+            message: targetId.startsWith("ses_")
+              ? `Session '${targetId}' not found.`
+              : `No session or turn found for '${targetId}'.`,
+            retryable: false,
+          });
+        }
+        throw error;
+      }
+    },
+
+    async getToolCall(
+      input: GetToolCallInput,
+      callOptions?: RequestCallOptions,
+    ): Promise<ToolCallDetailResponse> {
+      assertNotManagedCaller(resolveEffectiveEnv());
+      assertNotAborted(callOptions?.signal);
+
+      const providedCount =
+        (input.id !== undefined ? 1 : 0) +
+        (input.sessionId !== undefined ? 1 : 0) +
+        (input.turnId !== undefined ? 1 : 0);
+      if (providedCount === 0) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "INVALID_ARGUMENT",
+          message: "Specify exactly one of 'id', 'sessionId', or 'turnId'.",
+          retryable: false,
+        });
+      }
+      if (providedCount > 1) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "CONFLICTING_OPTIONS",
+          message: "Specify only one of 'id', 'sessionId', or 'turnId'.",
+          retryable: false,
+        });
+      }
+      if (
+        typeof input.toolCallId !== "string" ||
+        input.toolCallId.length === 0
+      ) {
+        throw new StarClientError({
+          category: "invalid_argument",
+          code: "INVALID_ARGUMENT",
+          message: "Tool call ID must be a non-empty string.",
+          retryable: false,
+        });
+      }
+
+      const query = { toolCallId: input.toolCallId };
+      const reqOptions =
+        callOptions?.signal !== undefined
+          ? { init: { signal: callOptions.signal } }
+          : undefined;
+
+      const fetchBySession = (sessionId: string) =>
+        withRpcTransport(
+          callOptions?.signal,
+          (daemon) =>
+            daemon.v1.sessions[":sessionId"].tool.$get(
+              { param: { sessionId }, query },
+              reqOptions,
+            ),
+          toolCallDetailResponseSchema,
+        );
+      const fetchByTurn = (turnId: string) =>
+        withRpcTransport(
+          callOptions?.signal,
+          (daemon) =>
+            daemon.v1.turns[":turnId"].tool.$get(
+              { param: { turnId }, query },
+              reqOptions,
+            ),
+          toolCallDetailResponseSchema,
+        );
+
+      if (input.sessionId !== undefined) {
+        validateUrlSafeIdentifier(input.sessionId, "Session ID");
+        return await fetchBySession(input.sessionId);
+      }
+      if (input.turnId !== undefined) {
+        validateUrlSafeIdentifier(input.turnId, "Turn ID");
+        return await fetchByTurn(input.turnId);
+      }
+
+      const targetId = input.id!;
+      validateUrlSafeIdentifier(targetId, "Target ID");
+      // Never fall back to session on TOOL_CALL_NOT_FOUND or TOOL_CALL_TURN_MISMATCH.
+      if (targetId.startsWith("trn_")) {
+        try {
+          return await fetchByTurn(targetId);
+        } catch (error) {
+          if (
+            !isStarClientError(error) ||
+            error.category !== "not_found" ||
+            error.code !== "TURN_NOT_FOUND"
+          ) {
+            throw error;
+          }
+        }
+        try {
+          return await fetchBySession(targetId);
+        } catch (error) {
+          if (
+            isStarClientError(error) &&
+            error.category === "not_found" &&
+            error.code === "SESSION_NOT_FOUND"
+          ) {
+            throw new StarClientError({
+              category: "not_found",
+              code: "TURN_NOT_FOUND",
+              status: 404,
+              message: `Turn '${targetId}' not found.`,
+              retryable: false,
+            });
+          }
+          throw error;
+        }
+      }
+
+      try {
+        return await fetchBySession(targetId);
+      } catch (error) {
+        if (
+          !isStarClientError(error) ||
+          error.category !== "not_found" ||
+          error.code !== "SESSION_NOT_FOUND"
+        ) {
+          throw error;
+        }
+      }
+      try {
+        return await fetchByTurn(targetId);
+      } catch (error) {
+        if (
+          isStarClientError(error) &&
+          error.category === "not_found" &&
+          error.code === "TURN_NOT_FOUND"
+        ) {
+          throw new StarClientError({
+            category: "not_found",
+            code: targetId.startsWith("ses_")
+              ? "SESSION_NOT_FOUND"
+              : "TARGET_NOT_FOUND",
+            status: 404,
+            message: targetId.startsWith("ses_")
+              ? `Session '${targetId}' not found.`
+              : `No session or turn found for '${targetId}'.`,
+            retryable: false,
+          });
+        }
+        throw error;
+      }
     },
 
     getSessionTranscript,

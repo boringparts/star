@@ -39,6 +39,7 @@ import {
   type MilestoneEvent,
   type ModelsResponse,
   type ObservedTarget,
+  type PaginationQuery,
   type PortableExportRecord,
   type QuotaRefreshOutcome,
   type QuotaResponse,
@@ -54,6 +55,8 @@ import {
   type SessionStatusResponse,
   type SessionTranscriptResponse,
   type TargetDivergence,
+  type ToolCallDetailResponse,
+  type ToolsPageResponse,
   type TranscriptAttachmentRef,
   type TranscriptRecord,
   type Turn,
@@ -5677,6 +5680,207 @@ export class DaemonCoordinator {
         toolCalls: [...result.toolCalls],
       },
     };
+  }
+
+  listSessionToolCallsChecked(
+    sessionId: string,
+    query: PaginationQuery,
+  ):
+    | { readonly ok: true; readonly body: ToolsPageResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 400 | 404;
+          readonly body: DaemonErrorBody;
+        };
+      } {
+    if (this.#storage.getSession(sessionId) === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
+    }
+    const result = this.#storage.listToolCallsPage({
+      scope: "session",
+      sessionId,
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+    });
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: result.code,
+            message: result.message,
+          },
+        },
+      };
+    }
+    return { ok: true, body: result.page };
+  }
+
+  listTurnToolCallsChecked(
+    turnId: string,
+    query: PaginationQuery,
+  ):
+    | { readonly ok: true; readonly body: ToolsPageResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 400 | 404;
+          readonly body: DaemonErrorBody;
+        };
+      } {
+    const turn = this.#storage.getTurn(turnId);
+    if (turn === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TURN_NOT_FOUND",
+            message: `Turn '${turnId}' not found.`,
+          },
+        },
+      };
+    }
+    const result = this.#storage.listToolCallsPage({
+      scope: "turn",
+      sessionId: turn.sessionId,
+      turnId,
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+    });
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          body: {
+            code: result.code,
+            message: result.message,
+          },
+        },
+      };
+    }
+    return { ok: true, body: result.page };
+  }
+
+  getSessionToolCallDetailChecked(
+    sessionId: string,
+    toolCallId: string,
+  ):
+    | { readonly ok: true; readonly body: ToolCallDetailResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 404;
+          readonly body: DaemonErrorBody;
+        };
+      } {
+    if (this.#storage.getSession(sessionId) === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
+    }
+    const outcome = this.#storage.getToolCallDetail({
+      sessionId,
+      toolCallId,
+    });
+    if (outcome.kind !== "ok") {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TOOL_CALL_NOT_FOUND",
+            message: `Tool call '${toolCallId}' not found in session '${sessionId}'.`,
+            sessionId,
+            toolCallId,
+          },
+        },
+      };
+    }
+    return { ok: true, body: outcome.detail };
+  }
+
+  getTurnToolCallDetailChecked(
+    turnId: string,
+    toolCallId: string,
+  ):
+    | { readonly ok: true; readonly body: ToolCallDetailResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 404 | 409;
+          readonly body: DaemonErrorBody;
+        };
+      } {
+    const turn = this.#storage.getTurn(turnId);
+    if (turn === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TURN_NOT_FOUND",
+            message: `Turn '${turnId}' not found.`,
+          },
+        },
+      };
+    }
+    const outcome = this.#storage.getToolCallDetail({
+      sessionId: turn.sessionId,
+      turnId,
+      toolCallId,
+    });
+    if (outcome.kind === "tool_call_not_found") {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "TOOL_CALL_NOT_FOUND",
+            message: `Tool call '${toolCallId}' not found in turn '${turnId}'.`,
+            sessionId: turn.sessionId,
+            turnId,
+            toolCallId,
+          },
+        },
+      };
+    }
+    if (outcome.kind === "turn_mismatch") {
+      return {
+        ok: false,
+        error: {
+          status: 409,
+          body: {
+            code: "TOOL_CALL_TURN_MISMATCH",
+            message: `Tool call '${toolCallId}' belongs to turn '${outcome.actualTurnId}', not '${turnId}'.`,
+            sessionId: outcome.sessionId,
+            existingTurnId: outcome.actualTurnId,
+            turnId,
+            toolCallId,
+          },
+        },
+      };
+    }
+    return { ok: true, body: outcome.detail };
   }
 
   getTranscriptRecordChecked(

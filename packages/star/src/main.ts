@@ -50,6 +50,8 @@ import {
   executeSendCommand,
   executeSetupCommand,
   executeStatusCommand,
+  executeToolCommand,
+  executeToolsCommand,
   executeTranscriptCommand,
   executeWaitCommand,
   fetchModelsCatalog,
@@ -66,6 +68,8 @@ import {
   presentLocalEntryText,
   presentLocalExportText,
   presentLocalLedgerText,
+  presentLocalToolDetailText,
+  presentLocalToolsText,
   presentLocalTranscriptText,
   presentModelsText,
   presentQuotaText,
@@ -118,6 +122,10 @@ import {
   setupInputSchema,
   setupOutputSchema,
   statusInputSchema,
+  toolInputSchema,
+  toolOutputSchema,
+  toolsInputSchema,
+  toolsOutputSchema,
   transcriptInputSchema,
   transcriptOutputSchema,
   turnStatusOutputSchema,
@@ -2758,6 +2766,274 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   requestFailed: formatFailureTextLine,
                 },
                 terminal: () => text.silent,
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("tools")({
+        kind: "command",
+        parent: "star",
+        name: "tools",
+        description:
+          "List tool calls for a local session or turn with opaque cursor pagination and parent/child links.",
+        helpSupplement: text.lines([
+          "Local tool call index:",
+          "  Lists tool calls scoped to a session ID or turn ID sorted by startedAt ascending then toolCallId ascending (default limit=50, max 1000).",
+          "  Includes parent/child links (even when related calls span pages or turns) without inlining full input/output bodies; inspect one call with `star tool <id> <toolCallId>`.",
+          "  Connects to or auto-starts the local node daemon on demand and does not download remote Hub history.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_example",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_example",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of tool calls per page (1-1000; daemon default: 50).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous `star tools` call.",
+          },
+        },
+        input: toolsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                tools: {
+                  description:
+                    "Paginated tool call summaries with parent/child associations",
+                  exitCode: 0,
+                  schema: toolsOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description: "No session or turn matched the target",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested tool inspection from a managed sub-agent is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Tool call listing failed due to invalid cursor/limit, unexpected response, or local node error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeToolsCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id: input.id,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              return outcome.data.tools(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  tools: presentLocalToolsText,
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("tool")({
+        kind: "command",
+        parent: "star",
+        name: "tool",
+        description:
+          "Inspect one local tool call by session or turn scope, returning verified input, output, result, and transcript entry IDs.",
+        helpSupplement: text.lines([
+          "Ownership and evidence rules:",
+          "  Tool call IDs are scoped per session; passing a turn ID additionally verifies that the tool call belongs to that exact turn (returns conflict TOOL_CALL_TURN_MISMATCH if it belongs to another turn in the same session).",
+          "  Returns only explicitly linked input/output evidence and transcript entry IDs (never inferred from adjacent entries or names); fetch full raw entries with `star entry <entryId>`.",
+          "  Distinguishes present content, confirmed empty content, partial/interrupted output, harness truncation, known gaps, missing referenced entries (entry_not_found), and unlinked sections.",
+          "  Connects to or auto-starts the local node daemon on demand and does not download remote Hub history.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_example",
+              toolCallId: "call_1",
+            },
+          },
+          {
+            input: {
+              id: "trn_example",
+              toolCallId: "mcp/ns:run:1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          toolCallId: {
+            kind: "positional",
+            placeholder: "toolCallId",
+            description: "Session-scoped tool call identifier.",
+          },
+        },
+        input: toolInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                tool: {
+                  description:
+                    "Evidence-backed tool call detail with input, output, result, and related transcript entries",
+                  exitCode: 0,
+                  schema: toolOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: {
+                description:
+                  "Target session, turn, or tool call within that scope was not found",
+                exitCode: 1,
+                schema: notFoundFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "Tool call exists in the same session but belongs to a different turn (TOOL_CALL_TURN_MISMATCH)",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              managedForbidden: {
+                description:
+                  "Nested tool inspection from a managed sub-agent is forbidden",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              requestFailed: {
+                description:
+                  "Tool call inspection failed due to invalid input, unexpected response, or local node error",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeToolCommand(dependencies, input);
+              if (res.kind === "not_found") {
+                return outcome.failure.notFound({
+                  id:
+                    res.code === "TOOL_CALL_NOT_FOUND"
+                      ? input.toolCallId
+                      : input.id,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "conflict") {
+                return outcome.failure.conflict({
+                  code: res.code,
+                  message: res.message,
+                  ...(res.sessionId !== undefined
+                    ? { sessionId: res.sessionId }
+                    : {}),
+                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                });
+              }
+              if (res.kind === "failure") {
+                if (res.category === "managed_forbidden") {
+                  return outcome.failure.managedForbidden({
+                    code: res.code,
+                    message: res.message,
+                  });
+                }
+                return outcome.failure.requestFailed({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              return outcome.data.tool(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  tool: presentLocalToolDetailText,
+                },
+                failures: {
+                  notFound: (payload) =>
+                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  conflict: formatFailureTextLine,
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
+                },
               }),
             },
           };

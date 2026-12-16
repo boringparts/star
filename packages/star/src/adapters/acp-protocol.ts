@@ -1123,11 +1123,19 @@ export function mapAcpSessionUpdate(
       update.content,
       update.locations,
     );
+    const isConfirmedEmptyRawOutput =
+      hasOwnRawOutput &&
+      rawOutput === "" &&
+      update.content === undefined &&
+      update.locations === undefined &&
+      status === "completed";
     const outputText =
       rawExtractedOutputText ??
-      (hasOwnRawOutput || hasOwnOutputContent
-        ? undefined
-        : existing?.outputText);
+      (isConfirmedEmptyRawOutput
+        ? ""
+        : hasOwnRawOutput || hasOwnOutputContent
+          ? undefined
+          : existing?.outputText);
     const isTerminal =
       status === "completed" || status === "failed" || status === "interrupted";
     const omittedBytes = extractAcpOmittedBytes(update);
@@ -1140,11 +1148,7 @@ export function mapAcpSessionUpdate(
         : hasTruncatedMeta
           ? "truncated_by_harness"
           : isTerminal
-            ? hasOwnRawOutput &&
-              rawOutput === "" &&
-              update.content === undefined &&
-              update.locations === undefined &&
-              status === "completed"
+            ? isConfirmedEmptyRawOutput
               ? "empty"
               : "complete"
             : "unknown";
