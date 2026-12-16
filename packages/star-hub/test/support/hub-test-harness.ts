@@ -436,7 +436,6 @@ export async function seedPrimaryHubDataset(options: {
             effectiveCwd: "/data/worktrees/demo/ses_alpha_multi",
             worktreePath: "/data/worktrees/demo/ses_alpha_multi",
             baseCommit: "1111aaaa",
-            headCommit: "2222bbbb",
             keepWorktree: true,
             worktreeRetained: true,
           },

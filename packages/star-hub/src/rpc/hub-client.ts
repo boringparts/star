@@ -19,6 +19,8 @@ export type HubConnectionFailure = {
     | "UNAUTHORIZED"
     | "FORBIDDEN"
     | "NOT_FOUND"
+    | "CONFLICT"
+    | "TOOL_CALL_TURN_MISMATCH"
     | "BAD_REQUEST"
     | "UNPROCESSABLE_ENTITY"
     | "HTTP_ERROR"
@@ -321,14 +323,14 @@ export async function readHubHttpFailure(
     // Response may not contain a JSON body.
   }
 
-  const baseFailureFields = serverCode !== undefined ? { serverCode } : {};
+  const serverCodeField = serverCode !== undefined ? { serverCode } : {};
 
   if (response.status === 401) {
     return {
       kind: "failure",
       code: "UNAUTHORIZED",
+      ...serverCodeField,
       statusCode: 401,
-      ...baseFailureFields,
       message: `Hub authentication failed at '${baseUrl}' (HTTP 401): ${serverMessage ?? "Missing or invalid read token."} Provide a valid --token or STAR_HUB_READ_TOKEN.`,
     };
   }
@@ -336,8 +338,8 @@ export async function readHubHttpFailure(
     return {
       kind: "failure",
       code: "FORBIDDEN",
+      ...serverCodeField,
       statusCode: 403,
-      ...baseFailureFields,
       message: `Hub access forbidden at '${baseUrl}' (HTTP 403): ${serverMessage ?? "Token lacks read-only permissions."} Use a read-only token (--token or STAR_HUB_READ_TOKEN), not an ingest token.`,
     };
   }
@@ -345,17 +347,31 @@ export async function readHubHttpFailure(
     return {
       kind: "failure",
       code: "NOT_FOUND",
+      ...serverCodeField,
       statusCode: 404,
-      ...baseFailureFields,
       message: serverMessage ?? "Requested resource was not found on the Hub.",
+    };
+  }
+  if (response.status === 409) {
+    return {
+      kind: "failure",
+      code:
+        serverCode === "TOOL_CALL_TURN_MISMATCH"
+          ? "TOOL_CALL_TURN_MISMATCH"
+          : "CONFLICT",
+      ...serverCodeField,
+      statusCode: 409,
+      message:
+        serverMessage ??
+        `Hub rejected request due to conflict (HTTP 409)${serverCode ? ` [${serverCode}]` : ""}.`,
     };
   }
   if (response.status === 422) {
     return {
       kind: "failure",
       code: "UNPROCESSABLE_ENTITY",
+      ...serverCodeField,
       statusCode: 422,
-      ...baseFailureFields,
       message:
         serverMessage ??
         "Hub cannot serve inline content for an external reference.",
@@ -365,8 +381,8 @@ export async function readHubHttpFailure(
     return {
       kind: "failure",
       code: "BAD_REQUEST",
+      ...serverCodeField,
       statusCode: 400,
-      ...baseFailureFields,
       message:
         serverMessage ??
         `Hub rejected query parameters (HTTP 400)${serverCode ? ` [${serverCode}]` : ""}.`,
@@ -375,8 +391,8 @@ export async function readHubHttpFailure(
   return {
     kind: "failure",
     code: "HTTP_ERROR",
+    ...serverCodeField,
     statusCode: response.status,
-    ...baseFailureFields,
     message:
       serverMessage ??
       `Hub at '${baseUrl}' returned unexpected HTTP status ${String(response.status)}.`,

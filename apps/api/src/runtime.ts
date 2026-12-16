@@ -9,7 +9,9 @@ import {
   hubSessionsQuerySchema,
   hubTranscriptSliceQuerySchema,
   nodeIdParamSchema,
+  paginationQuerySchema,
   sessionIdParamSchema,
+  toolDetailQuerySchema,
   turnIdParamSchema,
 } from "@star/protocol";
 import { createNdjsonExportStream } from "@star/protocol/export-delivery";
@@ -289,6 +291,161 @@ export function createHubApp(options: HubAppOptions) {
           );
         }
         return context.json(response, 200);
+      },
+    )
+    .get(
+      "/api/v1/sessions/:sessionId/tools",
+      requireReadAuth,
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (context) => {
+        const { sessionId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listSessionToolCalls(sessionId, query);
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${sessionId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          if (error instanceof InvalidCursorError) {
+            return context.json(
+              {
+                code: "VALIDATION_ERROR" as const,
+                message: error.message,
+              },
+              400,
+            );
+          }
+          throw error;
+        }
+      },
+    )
+    .get(
+      "/api/v1/turns/:turnId/tools",
+      requireReadAuth,
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (context) => {
+        const { turnId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listTurnToolCalls(turnId, query);
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "TURN_NOT_FOUND",
+                message: `Turn '${turnId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          if (error instanceof InvalidCursorError) {
+            return context.json(
+              {
+                code: "VALIDATION_ERROR" as const,
+                message: error.message,
+              },
+              400,
+            );
+          }
+          throw error;
+        }
+      },
+    )
+    .get(
+      "/api/v1/sessions/:sessionId/tool",
+      requireReadAuth,
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", toolDetailQuerySchema),
+      (context) => {
+        const { sessionId } = context.req.valid("param");
+        const { toolCallId } = context.req.valid("query");
+        const outcome = storage.getSessionToolCallDetail(sessionId, toolCallId);
+        if (outcome.kind === "session_not_found") {
+          return context.json(
+            {
+              code: "SESSION_NOT_FOUND",
+              message: `Session '${sessionId}' not found.`,
+            },
+            404,
+          );
+        }
+        if (outcome.kind === "tool_call_not_found") {
+          return context.json(
+            {
+              code: "TOOL_CALL_NOT_FOUND",
+              message: `Tool call '${toolCallId}' not found in session '${sessionId}'.`,
+            },
+            404,
+          );
+        }
+        if (outcome.kind !== "ok") {
+          return context.json(
+            {
+              code: "TOOL_CALL_NOT_FOUND",
+              message: `Tool call '${toolCallId}' not found in session '${sessionId}'.`,
+            },
+            404,
+          );
+        }
+        return context.json(outcome.detail, 200);
+      },
+    )
+    .get(
+      "/api/v1/turns/:turnId/tool",
+      requireReadAuth,
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", toolDetailQuerySchema),
+      (context) => {
+        const { turnId } = context.req.valid("param");
+        const { toolCallId } = context.req.valid("query");
+        const outcome = storage.getTurnToolCallDetail(turnId, toolCallId);
+        if (outcome.kind === "turn_not_found") {
+          return context.json(
+            {
+              code: "TURN_NOT_FOUND",
+              message: `Turn '${turnId}' not found.`,
+            },
+            404,
+          );
+        }
+        if (outcome.kind === "tool_call_not_found") {
+          return context.json(
+            {
+              code: "TOOL_CALL_NOT_FOUND",
+              message: `Tool call '${toolCallId}' not found in turn '${turnId}'.`,
+            },
+            404,
+          );
+        }
+        if (outcome.kind === "turn_mismatch") {
+          return context.json(
+            {
+              code: "TOOL_CALL_TURN_MISMATCH",
+              message: `Tool call '${toolCallId}' belongs to turn '${outcome.actualTurnId}', not '${turnId}'.`,
+            },
+            409,
+          );
+        }
+        if (outcome.kind !== "ok") {
+          return context.json(
+            {
+              code: "TURN_NOT_FOUND",
+              message: `Turn '${turnId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(outcome.detail, 200);
       },
     )
     .get(

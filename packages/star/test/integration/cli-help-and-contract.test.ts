@@ -1064,10 +1064,19 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         const wtCloseData = parseJsonStdout<{
           readonly worktreeRetained: boolean;
           readonly preservedGitRef?: string;
+          readonly reclamation?: {
+            readonly reclaimedAt: string;
+            readonly commitHash: string;
+            readonly preservedGitRef: string;
+          };
         }>(wtClose.stdout).data;
         assert.equal(wtCloseData.worktreeRetained, false);
         assert.equal(
           wtCloseData.preservedGitRef,
+          `refs/star/sessions/${wtCreatedData.sessionId}`,
+        );
+        assert.equal(
+          wtCloseData.reclamation?.preservedGitRef,
           `refs/star/sessions/${wtCreatedData.sessionId}`,
         );
 
@@ -1339,6 +1348,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         }
 
         for (const cmd of [
+          "tools",
+          "tool",
           "transcript",
           "entry",
           "attachment",

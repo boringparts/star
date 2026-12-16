@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { isoTimestampSchema, sessionIdSchema } from "./identifiers.ts";
+
 export const workspaceModeSchema = z.enum(["worktree", "inherit"]);
 export type WorkspaceMode = z.output<typeof workspaceModeSchema>;
 
@@ -27,13 +29,28 @@ export type RetainedWorktreeEntry = z.output<
   typeof retainedWorktreeEntrySchema
 >;
 
-export const workspaceDirtyStateSchema = z.object({
-  staged: z.boolean(),
-  unstaged: z.boolean(),
-  untrackedProtected: z.boolean(),
-  ignoredOnly: z.boolean(),
+/**
+ * Historical evidence captured at the moment a derived Git worktree was
+ * reclaimed and deleted. Does not represent live repository state.
+ */
+export const worktreeReclamationEvidenceSchema = z.object({
+  reclaimedAt: isoTimestampSchema,
+  commitHash: z.string().min(1),
+  preservedGitRef: z.string().min(1),
 });
-export type WorkspaceDirtyState = z.output<typeof workspaceDirtyStateSchema>;
+export type WorktreeReclamationEvidence = z.output<
+  typeof worktreeReclamationEvidenceSchema
+>;
+
+/** Per-worktree historical reclamation record emitted by `gc`. */
+export const reclaimedWorktreeEntrySchema =
+  worktreeReclamationEvidenceSchema.extend({
+    sessionId: sessionIdSchema,
+    worktreePath: z.string().min(1),
+  });
+export type ReclaimedWorktreeEntry = z.output<
+  typeof reclaimedWorktreeEntrySchema
+>;
 
 export const workspaceSchema = z.object({
   mode: workspaceModeSchema,
@@ -43,10 +60,8 @@ export const workspaceSchema = z.object({
   repoRelativeCwd: z.string().optional(),
   worktreePath: z.string().min(1).optional(),
   baseCommit: z.string().min(1).optional(),
-  headCommit: z.string().min(1).optional(),
-  dirty: workspaceDirtyStateSchema.optional(),
   keepWorktree: z.boolean(),
   worktreeRetained: z.boolean(),
-  preservedGitRef: z.string().min(1).optional(),
+  reclamation: worktreeReclamationEvidenceSchema.optional(),
 });
 export type Workspace = z.output<typeof workspaceSchema>;

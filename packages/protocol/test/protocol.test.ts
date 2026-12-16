@@ -5,15 +5,18 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import * as protocolExports from "@star/protocol";
 import {
   agentSessionSchema,
   assembleExportRecord,
   buildSafeAttachmentExportPath,
+  buildToolCallDetail,
   canonicalJsonEqual,
   canonicalSha256,
   canonicalizeValue,
   canDispatchTurn,
   callerArchiveIntentSchema,
+  closeReceiptSchema,
   closeRequestSchema,
   configApplyRequestSchema,
   configApplyResponseSchema,
@@ -76,17 +79,24 @@ import {
   nodeIdParamSchema,
   nodeIdSchema,
   nodeSetupResultSchema,
+  paginationQuerySchema,
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   rawCatalogSchema,
+  reclaimedWorktreeEntrySchema,
   sendTurnRequestSchema,
   sendTurnResponseSchema,
   sessionIdSchema,
+  toolCallDetailResponseSchema,
+  toolDetailQuerySchema,
+  toolsPageResponseSchema,
   transcriptRecordSchema,
   turnIdSchema,
   turnSchema,
   urlSafeIdSchema,
   usageLedgerEntrySchema,
+  workspaceSchema,
+  worktreeReclamationEvidenceSchema,
   type AgentSessionLifecycle,
   type AgentSessionSummaryStatus,
   type TurnStatus,
@@ -695,8 +705,98 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(closeParsed.force, true);
     assert.equal(closeParsed.keepWorktree, true);
 
+    assert.equal("workspaceDirtyStateSchema" in protocolExports, false);
+
+    const parsedWs = workspaceSchema.parse({
+      mode: "worktree",
+      requestedCwd: "/tmp/repo",
+      effectiveCwd: "/tmp/wt/ses_c1",
+      worktreePath: "/tmp/wt/ses_c1",
+      baseCommit: "abc123",
+      headCommit: "def456",
+      dirty: {
+        staged: true,
+        unstaged: false,
+        untrackedProtected: false,
+        ignoredOnly: false,
+      },
+      preservedGitRef: "refs/star/sessions/ses_c1",
+      keepWorktree: false,
+      worktreeRetained: false,
+      reclamation: {
+        reclaimedAt: now,
+        commitHash: "def456",
+        preservedGitRef: "refs/star/sessions/ses_c1",
+      },
+    });
+    assert.equal("headCommit" in parsedWs, false);
+    assert.equal("dirty" in parsedWs, false);
+    assert.equal("preservedGitRef" in parsedWs, false);
+    assert.deepStrictEqual(parsedWs.reclamation, {
+      reclaimedAt: now,
+      commitHash: "def456",
+      preservedGitRef: "refs/star/sessions/ses_c1",
+    });
+
+    assert.equal(
+      worktreeReclamationEvidenceSchema.safeParse({
+        reclaimedAt: "not-iso",
+        commitHash: "abc123",
+        preservedGitRef: "refs/heads/main",
+      }).success,
+      false,
+    );
+    assert.equal(
+      worktreeReclamationEvidenceSchema.safeParse({
+        reclaimedAt: now,
+        commitHash: "",
+        preservedGitRef: "refs/heads/main",
+      }).success,
+      false,
+    );
+
+    const closeReceipt = closeReceiptSchema.parse({
+      session: {
+        ...createdRes.session,
+        lifecycle: "closed",
+        summaryStatus: "closed",
+        workspace: parsedWs,
+        closedAt: now,
+      },
+      worktreeRetained: false,
+      preservedGitRef: "refs/star/sessions/ses_c1",
+      reclamation: {
+        reclaimedAt: now,
+        commitHash: "def456",
+        preservedGitRef: "refs/star/sessions/ses_c1",
+      },
+    });
+    assert.equal(closeReceipt.reclamation?.commitHash, "def456");
+
     const gcReq = gcRequestSchema.parse({ idleWorkerMaxAgeMs: 5000 });
     assert.equal(gcReq.idleWorkerMaxAgeMs, 5000);
+
+    const reclaimedEntry = reclaimedWorktreeEntrySchema.parse({
+      sessionId: "ses_old",
+      worktreePath: "/tmp/wt/ses_old",
+      reclaimedAt: now,
+      commitHash: "abc999",
+      preservedGitRef: "refs/star/sessions/ses_old",
+    });
+    assert.equal(reclaimedEntry.commitHash, "abc999");
+
+    assert.equal(
+      gcResponseSchema.safeParse({
+        nodeId: "node-a",
+        observedAt: now,
+        evictedWorkerCount: 1,
+        evictedWorkerPids: [4321],
+        removedWorktreePaths: ["/tmp/wt/ses_old"],
+        retainedWorktreePaths: ["/tmp/wt/ses_dirty"],
+        preservedGitRefs: ["refs/star/sessions/ses_old"],
+      }).success,
+      false,
+    );
 
     const gcRes = gcResponseSchema.parse({
       nodeId: "node-a",
@@ -706,8 +806,11 @@ void describe("@star/protocol domain contracts", () => {
       removedWorktreePaths: ["/tmp/wt/ses_old"],
       retainedWorktreePaths: ["/tmp/wt/ses_dirty"],
       preservedGitRefs: ["refs/star/sessions/ses_old"],
+      reclaimedWorktrees: [reclaimedEntry],
     });
     assert.equal(gcRes.evictedWorkerCount, 1);
+    assert.equal(gcRes.reclaimedWorktrees.length, 1);
+    assert.equal(gcRes.reclaimedWorktrees[0]?.commitHash, "abc999");
   });
 
   void it("validates Hub ingest, ack/unconfirmed/conflict, readback, diagnostics, and credential-free RawCatalog contracts", () => {
@@ -2282,5 +2385,300 @@ void describe("@star/protocol domain contracts", () => {
       modelsQuerySchema.safeParse({ cwd: "/tmp/repo", harness: "" }).success,
       false,
     );
+  });
+
+  void it("validates tools pagination, query toolCallId with slashes/colons, and builds evidence-backed tool call details without adjacency inference", () => {
+    const now = "2026-12-16T01:00:00Z";
+    assert.deepStrictEqual(
+      paginationQuerySchema.parse({ limit: "25", cursor: "abc_cursor" }),
+      { limit: 25, cursor: "abc_cursor" },
+    );
+    assert.equal(
+      paginationQuerySchema.safeParse({ limit: "1001" }).success,
+      false,
+    );
+    assert.equal(
+      paginationQuerySchema.safeParse({ limit: "0" }).success,
+      false,
+    );
+
+    const trickyToolCallId = "call/ns:parent/../child:42";
+    assert.deepStrictEqual(
+      toolDetailQuerySchema.parse({ toolCallId: trickyToolCallId }),
+      { toolCallId: trickyToolCallId },
+    );
+    assert.equal(
+      toolDetailQuerySchema.safeParse({ toolCallId: "" }).success,
+      false,
+    );
+
+    const page = toolsPageResponseSchema.parse({
+      sessionId: "ses_tools_1",
+      turnId: "trn_tools_1",
+      items: [
+        {
+          toolCallId: trickyToolCallId,
+          sessionId: "ses_tools_1",
+          turnId: "trn_tools_1",
+          parentToolCallId: "call/root:1",
+          toolName: "exec_command",
+          status: "completed",
+          startedAt: now,
+          endedAt: now,
+          durationMs: 12,
+          inputEntryId: "ent_in",
+          outputEntryId: "ent_out",
+          completeness: "complete",
+          childToolCallIds: ["call/sub:1"],
+        },
+      ],
+      nextCursor: "opaque_cursor_1",
+    });
+    assert.equal(page.items[0]?.childToolCallIds[0], "call/sub:1");
+
+    const baseToolCall = {
+      toolCallId: trickyToolCallId,
+      sessionId: "ses_tools_1",
+      turnId: "trn_tools_1",
+      toolName: "exec_command",
+      status: "completed" as const,
+      startedAt: now,
+      endedAt: now,
+      durationMs: 25,
+      inputEntryId: "ent_in",
+      outputEntryId: "ent_out",
+      completeness: "complete" as const,
+      childToolCallIds: ["call/sub:1"],
+    };
+
+    // 1. Present input + confirmed empty output (even with ACP wrapper nativePayload)
+    //    and unrelated adjacent entries must NEVER be inferred.
+    const detailPresentEmpty = buildToolCallDetail(baseToolCall, [
+      {
+        entryId: "ent_adjacent_unlinked",
+        sessionId: "ses_tools_1",
+        sequence: 1,
+        turnId: "trn_tools_1",
+        observedAt: now,
+        source: "harness",
+        kind: "tool_call",
+        role: "standalone",
+        byteLength: 10,
+        completeness: "complete",
+        contentText: "adjacent",
+      },
+      {
+        entryId: "ent_in",
+        sessionId: "ses_tools_1",
+        sequence: 2,
+        turnId: "trn_tools_1",
+        observedAt: now,
+        source: "harness",
+        kind: "tool_call",
+        toolCallId: trickyToolCallId,
+        role: "standalone",
+        byteLength: 15,
+        completeness: "complete",
+        contentText: '{"cmd":"true"}',
+        nativePayload: { raw: "in" },
+      },
+      {
+        entryId: "ent_out",
+        sessionId: "ses_tools_1",
+        sequence: 3,
+        turnId: "trn_tools_1",
+        observedAt: now,
+        source: "harness",
+        kind: "tool_call",
+        toolCallId: trickyToolCallId,
+        role: "final",
+        byteLength: 0,
+        completeness: "empty",
+        contentText: "",
+        nativePayload: { sessionId: "acp_1", update: { rawOutput: "" } },
+      },
+    ]);
+    const parsedPresentEmpty =
+      toolCallDetailResponseSchema.parse(detailPresentEmpty);
+    assert.equal(parsedPresentEmpty.input.state, "present");
+    assert.equal(parsedPresentEmpty.input.contentText, '{"cmd":"true"}');
+    assert.equal(parsedPresentEmpty.output.state, "empty");
+    assert.equal(parsedPresentEmpty.output.contentText, "");
+    assert.deepStrictEqual(parsedPresentEmpty.transcriptEntryIds, [
+      "ent_in",
+      "ent_out",
+    ]);
+    assert.equal("contentText" in parsedPresentEmpty.relatedEntries[0]!, false);
+    assert.equal(
+      "nativePayload" in parsedPresentEmpty.relatedEntries[0]!,
+      false,
+    );
+    assert.equal(parsedPresentEmpty.result.hasKnownGap, false);
+    assert.equal(parsedPresentEmpty.result.hasTruncation, false);
+
+    // 2. Output-only tool call: input must stay unlinked (must NOT reuse outputEntryId).
+    const outputOnly = buildToolCallDetail(
+      {
+        ...baseToolCall,
+        inputEntryId: undefined,
+        outputEntryId: "ent_out_only",
+      },
+      [
+        {
+          entryId: "ent_out_only",
+          sessionId: "ses_tools_1",
+          sequence: 5,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: trickyToolCallId,
+          role: "final",
+          byteLength: 4,
+          completeness: "complete",
+          contentText: "done",
+        },
+      ],
+    );
+    assert.equal(outputOnly.input.state, "unlinked");
+    assert.equal(outputOnly.output.state, "present");
+    assert.equal(outputOnly.output.contentText, "done");
+
+    // 3. Unlinked tool call (neither inputEntryId nor outputEntryId, no explicit entries).
+    const unlinked = buildToolCallDetail(
+      {
+        ...baseToolCall,
+        inputEntryId: undefined,
+        outputEntryId: undefined,
+        status: "started",
+        endedAt: undefined,
+        durationMs: undefined,
+        completeness: "unknown",
+      },
+      [],
+    );
+    assert.equal(unlinked.input.state, "unlinked");
+    assert.equal(unlinked.output.state, "unlinked");
+    assert.deepStrictEqual(unlinked.transcriptEntryIds, []);
+
+    // 4. Truncated output + interrupted partial input.
+    const truncatedAndInterrupted = buildToolCallDetail(
+      {
+        ...baseToolCall,
+        status: "interrupted",
+        completeness: "truncated_by_harness",
+        inputEntryId: "ent_partial",
+        outputEntryId: "ent_trunc",
+      },
+      [
+        {
+          entryId: "ent_partial",
+          sessionId: "ses_tools_1",
+          sequence: 10,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: trickyToolCallId,
+          role: "delta",
+          byteLength: 5,
+          completeness: "partial_interrupted",
+          contentText: '{"c":',
+        },
+        {
+          entryId: "ent_trunc",
+          sessionId: "ses_tools_1",
+          sequence: 11,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: trickyToolCallId,
+          role: "final",
+          byteLength: 10,
+          omittedBytes: 2048,
+          completeness: "truncated_by_harness",
+          contentText: "0123456789",
+        },
+      ],
+    );
+    assert.equal(truncatedAndInterrupted.input.state, "partial");
+    assert.equal(truncatedAndInterrupted.output.state, "truncated");
+    assert.equal(truncatedAndInterrupted.output.omittedBytes, 2048);
+    assert.equal(truncatedAndInterrupted.result.hasTruncation, true);
+
+    // 5. Missing referenced entry & mismatched owner entry => entry_not_found; gap entry => gap.
+    const missingAndMismatch = buildToolCallDetail(
+      {
+        ...baseToolCall,
+        inputEntryId: "ent_other_turn",
+        outputEntryId: "ent_absent",
+        completeness: "missing_gap",
+      },
+      [
+        {
+          entryId: "ent_other_turn",
+          sessionId: "ses_tools_1",
+          sequence: 1,
+          turnId: "trn_other",
+          observedAt: now,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: trickyToolCallId,
+          role: "standalone",
+          byteLength: 5,
+          completeness: "complete",
+          contentText: "wrong",
+        },
+        {
+          entryId: "gap_1",
+          sessionId: "ses_tools_1",
+          sequence: 12,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "star",
+          kind: "gap",
+          toolCallId: trickyToolCallId,
+          role: "gap",
+          byteLength: 0,
+          omittedBytes: 512,
+          completeness: "missing_gap",
+          summary: "Tool output omitted",
+        },
+      ],
+    );
+    assert.equal(missingAndMismatch.input.state, "entry_not_found");
+    assert.equal(missingAndMismatch.input.entryId, "ent_other_turn");
+    assert.equal(missingAndMismatch.output.state, "entry_not_found");
+    assert.equal(missingAndMismatch.output.entryId, "ent_absent");
+    assert.equal(missingAndMismatch.result.hasKnownGap, true);
+    assert.deepStrictEqual(missingAndMismatch.transcriptEntryIds, ["gap_1"]);
+
+    // 6. Unknown completeness without content must NOT be reported as confirmed "empty".
+    const unknownContent = buildToolCallDetail(
+      {
+        ...baseToolCall,
+        inputEntryId: "ent_unknown",
+        outputEntryId: undefined,
+        completeness: "unknown",
+      },
+      [
+        {
+          entryId: "ent_unknown",
+          sessionId: "ses_tools_1",
+          sequence: 20,
+          turnId: "trn_tools_1",
+          observedAt: now,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: trickyToolCallId,
+          role: "standalone",
+          byteLength: 0,
+          completeness: "unknown",
+        },
+      ],
+    );
+    assert.notEqual(unknownContent.input.state, "empty");
+    assert.equal(unknownContent.input.completeness, "unknown");
   });
 });

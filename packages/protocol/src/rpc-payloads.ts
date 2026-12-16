@@ -30,6 +30,7 @@ import {
   nodeIdSchema,
   requestIdSchema,
   sessionIdSchema,
+  toolCallIdSchema,
   turnIdSchema,
   urlSafeIdSchema,
 } from "./identifiers.ts";
@@ -64,8 +65,10 @@ import {
   usageLedgerEntrySchema,
 } from "./usage.ts";
 import {
+  reclaimedWorktreeEntrySchema,
   retainedWorktreeEntrySchema,
   workspaceModeSchema,
+  worktreeReclamationEvidenceSchema,
   worktreeRetentionReasonSchema,
 } from "./workspace.ts";
 
@@ -90,6 +93,7 @@ export const daemonErrorBodySchema = z.object({
   existingTurnId: turnIdSchema.optional(),
   sessionId: sessionIdSchema.optional(),
   turnId: turnIdSchema.optional(),
+  toolCallId: toolCallIdSchema.optional(),
   reason: z.string().min(1).optional(),
   attachment: transcriptAttachmentRefSchema.optional(),
   blockingTurns: z.array(daemonStopBlockerSchema).optional(),
@@ -201,6 +205,25 @@ export const pageLimitQuerySchema = z
     `limit must not exceed ${String(MAX_PAGE_LIMIT)}.`,
   )
   .optional();
+
+export const paginationQuerySchema = z.object({
+  limit: pageLimitQuerySchema,
+  cursor: z.string().min(1).optional(),
+});
+export type PaginationQuery = z.output<typeof paginationQuerySchema>;
+
+export const toolsPageResponseSchema = z.object({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema.optional(),
+  items: z.array(transcriptToolCallSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type ToolsPageResponse = z.output<typeof toolsPageResponseSchema>;
+
+export const toolDetailQuerySchema = z.object({
+  toolCallId: toolCallIdSchema,
+});
+export type ToolDetailQuery = z.output<typeof toolDetailQuerySchema>;
 
 export const sessionListQuerySchema = z
   .object({
@@ -340,6 +363,7 @@ export const closeReceiptSchema = z.object({
   worktreeRetainedReason: worktreeRetentionReasonSchema.optional(),
   worktreeRetainedDetail: z.string().min(1).optional(),
   preservedGitRef: z.string().min(1).optional(),
+  reclamation: worktreeReclamationEvidenceSchema.optional(),
 });
 export type CloseReceipt = z.output<typeof closeReceiptSchema>;
 
@@ -357,6 +381,7 @@ export const gcResponseSchema = z.object({
   retainedWorktreePaths: z.array(z.string().min(1)),
   retainedWorktrees: z.array(retainedWorktreeEntrySchema).optional(),
   preservedGitRefs: z.array(z.string().min(1)),
+  reclaimedWorktrees: z.array(reclaimedWorktreeEntrySchema),
 });
 export type GcResponse = z.output<typeof gcResponseSchema>;
 

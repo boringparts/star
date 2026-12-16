@@ -347,35 +347,24 @@ void describe("Ordered milestones SDK and CLI journeys", () => {
   );
 
   void it(
-    "delivers ordered milestones across delayed post-turn Git check + interleaved turn 2, supports turnId scoping, afterSeq resume, abort, zero side effects, and controlled shutdown",
+    "delivers ordered milestones across Turn 1 and Turn 2 without post-turn Git refreshes, supports turnId scoping, afterSeq resume, abort, zero side effects, and controlled shutdown",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
-        // Wrap real `git` on PATH so we can:
-        // 1) log every git invocation to assert `subscribeMilestones` triggers zero git refreshes,
-        // 2) pause post-settlement git status check while dispatching turn 2 (findings §1.7).
+        // Wrap real `git` on PATH so we can log every git invocation and verify
+        // turn settlement, status checks, and `subscribeMilestones` trigger zero routine git refreshes.
         const realGit = execFileSync("which", ["git"], {
           encoding: "utf8",
         }).trim();
         const gitLogPath = path.join(envCtx.rootDir, "git-calls.log");
-        const gitStartedGate = path.join(envCtx.rootDir, "git-paused.flag");
-        const gitReleaseGate = path.join(envCtx.rootDir, "git-release.flag");
-        const gitArmGate = path.join(envCtx.rootDir, "git-arm.flag");
         const wrappedGit = path.join(envCtx.binDir, "git");
         writeFileSync(
           wrappedGit,
           `#!/usr/bin/env node
 const { spawnSync } = require("node:child_process");
-const { appendFileSync, existsSync, writeFileSync } = require("node:fs");
+const { appendFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(gitLogPath)}, JSON.stringify(args) + "\\n");
-if (existsSync(${JSON.stringify(gitArmGate)}) && args[0] === "status") {
-  writeFileSync(${JSON.stringify(gitStartedGate)}, "paused", "utf8");
-  const deadline = Date.now() + 5000;
-  while (!existsSync(${JSON.stringify(gitReleaseGate)}) && Date.now() < deadline) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
-  }
-}
 const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
 process.exit(res.status ?? 1);
 `,
@@ -430,10 +419,11 @@ process.exit(res.status ?? 1);
         const sessionId = inv1.session.sessionId;
         const turn1Id = inv1.turn.turnId;
 
-        // Arm the git delay BEFORE Turn 1 settles.
-        writeFileSync(gitArmGate, "1", "utf8");
+        // Reset git call log right after initial worktree checkout; routine turn settlement
+        // and status reads must perform zero Git invocations.
+        writeFileSync(gitLogPath, "", "utf8");
 
-        // Follow session milestones live across Turn 1 settlement -> delayed Git -> Turn 2 acceptance -> Turn 2 completion -> close.
+        // Follow session milestones live across Turn 1 settlement -> Turn 2 acceptance -> Turn 2 completion -> close.
         const liveSessionFrames: MilestoneStreamFrame[] = [];
         const followController = new AbortController();
         const followPromise = (async () => {
@@ -445,7 +435,7 @@ process.exit(res.status ?? 1);
           }
         })();
 
-        // Also follow Turn 1 in parallel by turnId only; it must finish as soon as T1 settles, BEFORE git check releases!
+        // Also follow Turn 1 in parallel by turnId only; it finishes as soon as T1 settles.
         const liveTurn1Frames = await collectFrames(
           sdk.subscribeMilestones({ turnId: turn1Id, follow: true }),
         );
@@ -458,18 +448,7 @@ process.exit(res.status ?? 1);
         assert.equal(turn1Events.at(-1)?.kind, "turn.status_changed");
         assert.equal(turn1Events.at(-1)?.turnStatus, "completed");
 
-        // Wait until Turn 1's post-settlement Git check is actively paused.
-        const gateDeadline = Date.now() + 5000;
-        while (!existsSync(gitStartedGate) && Date.now() < gateDeadline) {
-          await new Promise((r) => setTimeout(r, 15));
-        }
-        assert.equal(
-          existsSync(gitStartedGate),
-          true,
-          "Expected post-settlement Git check to pause",
-        );
-
-        // Wait briefly so session follower receives Turn 1 terminal milestone EVEN BEFORE Git check releases!
+        // Ensure session follower receives Turn 1 terminal milestone promptly.
         const t1EndWaitDeadline = Date.now() + 3000;
         while (Date.now() < t1EndWaitDeadline) {
           if (
@@ -492,10 +471,10 @@ process.exit(res.status ?? 1);
               m.turnStatus === "completed",
           ),
           true,
-          "Session follower must receive Turn 1 terminal milestone before slow Git refresh finishes",
+          "Session follower must receive Turn 1 terminal milestone",
         );
 
-        // Dispatch Turn 2 WHILE Turn 1's Git check is still blocked!
+        // Dispatch Turn 2 and verify status readbacks without invoking Git.
         const send2Res = await client.v1.sessions[":sessionId"].turns.$post({
           param: { sessionId },
           json: { prompt: "mil-turn-2" },
@@ -503,13 +482,19 @@ process.exit(res.status ?? 1);
         assert.equal(send2Res.status, 201);
         const turn2Id = (await send2Res.json()).turn.turnId;
 
-        // Release Turn 1's Git check after Turn 2 is accepted.
-        writeFileSync(gitReleaseGate, "go", "utf8");
-        rmSync(gitArmGate, { force: true });
-
         await client.v1.turns.wait.$post({
           json: { targets: [turn2Id], mode: "all", timeoutMs: 5000 },
         });
+        const statusBeforeClose = await sdk.getSessionStatus({ sessionId });
+        assert.equal(
+          statusBeforeClose.session.workspace.baseCommit,
+          inv1.session.workspace.baseCommit,
+        );
+        assert.equal(
+          readFileSync(gitLogPath, "utf8").trim(),
+          "",
+          "Routine turn settlement, wait, and status reads must trigger zero Git invocations",
+        );
         await client.v1.sessions[":sessionId"].close.$post({
           param: { sessionId },
           json: {},
@@ -564,7 +549,7 @@ process.exit(res.status ?? 1);
         const dbBefore = new DatabaseSync(dbPath, { readOnly: true });
         const sessionBefore = dbBefore
           .prepare(
-            "SELECT updated_at, dirty_json FROM sessions WHERE session_id = ?",
+            "SELECT updated_at, base_commit, worktree_retained, reclaimed_at, reclaimed_commit_hash, preserved_git_ref FROM sessions WHERE session_id = ?",
           )
           .get(sessionId);
         const outboxBefore = dbBefore
@@ -587,7 +572,7 @@ process.exit(res.status ?? 1);
         const dbAfter = new DatabaseSync(dbPath, { readOnly: true });
         const sessionAfter = dbAfter
           .prepare(
-            "SELECT updated_at, dirty_json FROM sessions WHERE session_id = ?",
+            "SELECT updated_at, base_commit, worktree_retained, reclaimed_at, reclaimed_commit_hash, preserved_git_ref FROM sessions WHERE session_id = ?",
           )
           .get(sessionId);
         const outboxAfter = dbAfter

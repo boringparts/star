@@ -13,11 +13,14 @@ import {
   type SessionLedgerResponse,
   type SessionStatusResponse,
   type SessionTranscriptResponse,
+  type ToolCallDetailResponse,
+  type ToolsPageResponse,
   type TranscriptAttachmentRef,
   type TranscriptRecord,
   type Turn,
   type TurnStatusResponse,
   type WaitResponse,
+  type WorktreeReclamationEvidence,
   type WorktreeRetentionReason,
 } from "@star/protocol";
 
@@ -800,6 +803,7 @@ export type CloseCommandResult =
       readonly worktreeRetainedReason?: WorktreeRetentionReason;
       readonly worktreeRetainedDetail?: string;
       readonly preservedGitRef?: string;
+      readonly reclamation?: WorktreeReclamationEvidence;
     }
   | { readonly kind: "not_found"; readonly message: string }
   | {
@@ -850,6 +854,9 @@ export async function executeCloseCommand(
         : {}),
       ...(receipt.preservedGitRef !== undefined
         ? { preservedGitRef: receipt.preservedGitRef }
+        : {}),
+      ...(receipt.reclamation !== undefined
+        ? { reclamation: receipt.reclamation }
         : {}),
     };
   } catch (error) {
@@ -1356,6 +1363,128 @@ export async function executeSetupCommand(
         code: error.code,
         message: error.message,
         ...(error.details !== undefined ? { details: error.details } : {}),
+      };
+    }
+    throw error;
+  }
+}
+
+export type ToolsCommandResult =
+  | { readonly kind: "ok"; readonly data: ToolsPageResponse }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeToolsCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly id: string;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
+  },
+): Promise<ToolsCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const limit = input.limit !== undefined ? Number(input.limit) : undefined;
+    const data = await client.listToolCalls(
+      {
+        id: input.id,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "ok", data };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", code: error.code, message: error.message };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+export type ToolCommandResult =
+  | { readonly kind: "ok"; readonly data: ToolCallDetailResponse }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "conflict";
+      readonly code: string;
+      readonly message: string;
+      readonly sessionId?: string;
+      readonly turnId?: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export async function executeToolCommand(
+  deps: StarCliDependencies,
+  input: { readonly id: string; readonly toolCallId: string },
+): Promise<ToolCommandResult> {
+  try {
+    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
+    const data = await client.getToolCall(
+      {
+        id: input.id,
+        toolCallId: input.toolCallId,
+      },
+      deps.signal !== undefined ? { signal: deps.signal } : undefined,
+    );
+    return { kind: "ok", data };
+  } catch (error) {
+    if (isStarClientError(error)) {
+      if (error.category === "not_found") {
+        return { kind: "not_found", code: error.code, message: error.message };
+      }
+      if (error.category === "state_conflict") {
+        const sessionId =
+          typeof error.details?.sessionId === "string"
+            ? error.details.sessionId
+            : typeof error.details?.existingSessionId === "string"
+              ? error.details.existingSessionId
+              : undefined;
+        const turnId =
+          typeof error.details?.existingTurnId === "string"
+            ? error.details.existingTurnId
+            : typeof error.details?.turnId === "string"
+              ? error.details.turnId
+              : undefined;
+        return {
+          kind: "conflict",
+          code: error.code,
+          message: error.message,
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(turnId !== undefined ? { turnId } : {}),
+        };
+      }
+      return {
+        kind: "failure",
+        category: error.category,
+        code: error.code,
+        message: error.message,
       };
     }
     throw error;
