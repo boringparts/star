@@ -1984,11 +1984,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Starts the local node daemon on demand if stopped.",
           "Target pinning: passing a session ID resolves to that session's latest turn when polling starts and remains pinned to that turn ID; a session with no turns fails with conflict (NO_TURNS_IN_SESSION).",
           "Completion semantics: exit code 0 (satisfied: true) means the stop condition was met because target turn(s) reached any terminal status (completed, failed, interrupted, or lost) — it does not guarantee task success; always inspect turns[].status.",
+          "Deadline semantics: passing `--timeout-ms <ms>` sets an overall wait deadline in positive integer milliseconds across multi-slice polls; if targets remain unsettled when the deadline expires, `wait` exits 1 (`unsettled`, `timedOut: true`, `pendingTurnIds`) without sending an interrupt request to running turns.",
           "Unknown turns & resolution: turns enter 'unknown' when execution state cannot be confirmed (`daemon_restarted`, `dispatch_ack_timeout`, `adapter_stream_disconnected`) while the worker may still be alive or unverified. Exit code 1 (unsettled, `blockedByUnknown: true`) returns `unknownTurnIds` and `unknownReasons` when `--all` includes an `unknown` turn (or `--any` has no terminal/pending turn left), or when waiting times out or the daemon shuts down. Calling `wait` or `status` re-verifies worker liveness and settles `unknown` turns automatically (to a recovered terminal outcome or `lost`) once the worker process and group have exited; inspect `star status <id>` (`unknownReason`/`unknownDetail`), or run `star close <sessionId> --force` / `star kill <sessionId>` to stop a verified single-session worker and settle the turn as `lost` (refusing with `ACTIVE_TURN_UNCONFIRMED` or `SHARED_WORKER_FORCE_CLOSE_REFUSED` if stop cannot be confirmed or the worker is shared).",
         ]),
         examples: [
           { input: { targets: ["ses_example", "trn_example"] } },
           { input: { any: true, targets: ["trn_first", "trn_second"] } },
+          { input: { timeoutMs: "5000", targets: ["ses_example"] } },
         ],
         fields: {
           all: {
@@ -2001,6 +2003,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--any",
             description: "Return as soon as any specified target settles.",
+          },
+          timeoutMs: {
+            kind: "valueOption",
+            longOption: "--timeout-ms",
+            placeholder: "ms",
+            description:
+              "Optional overall wait deadline in positive integer milliseconds (exits 1 with timedOut=true without interrupting running turns if reached).",
           },
           targets: {
             kind: "variadicPositional",
@@ -2116,6 +2125,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
             const lines: [string, ...string[]] = [
               `Wait (${payload.mode ?? "all"}): satisfied=${String(payload.satisfied)} turns=${String(payload.turns.length)} pending=${String(payload.pendingTurnIds.length)} unknown=${String(payload.unknownTurnIds.length)} blockedByUnknown=${String(payload.blockedByUnknown ?? false)} timedOut=${String(payload.timedOut ?? false)}`,
             ];
+            if (payload.pendingTurnIds.length > 0) {
+              lines.push(`PendingTurns: ${payload.pendingTurnIds.join(", ")}`);
+            }
             if (payload.unknownTurnIds.length > 0) {
               lines.push(
                 `UnverifiedTargets: ${payload.unknownTurnIds.join(", ")}`,
@@ -2130,7 +2142,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
               }
             }
             for (const turn of payload.turns) {
-              lines.push(`${turn.turnId} (${turn.sessionId}): ${turn.status}`);
+              const errorSummary =
+                turn.error !== undefined
+                  ? ` error=${turn.error.code}: ${toSingleSafeLine(turn.error.message, turn.error.code)}`
+                  : "";
+              lines.push(
+                `${turn.turnId} (${turn.sessionId}): ${turn.status}${errorSummary}`,
+              );
               lines.push(
                 ...formatTargetObservationLines({
                   observedTarget: turn.observedTarget,
