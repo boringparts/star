@@ -26,6 +26,7 @@ import {
   quotaSnapshotSchema,
   quotaWindowSchema,
   sanitizeExtraRecordFields,
+  sessionIdSchema,
   targetDivergenceSchema,
   tokenUsageSchema,
   toolCallSchema,
@@ -78,6 +79,7 @@ import {
   type Turn,
   type TurnError,
   type TurnStatus,
+  type TurnSummary,
   type UsageLedgerEntry,
   type Workspace,
   type WorkspaceMode,
@@ -615,6 +617,39 @@ function parseUnknownReason(
     return raw;
   }
   return undefined;
+}
+
+const sessionsCursorSchema = z.strictObject({
+  c: z.string().min(1),
+  s: z.string().min(1),
+});
+
+const turnsCursorSchema = z.strictObject({
+  kind: z.literal("turns"),
+  scope: z.literal("session"),
+  scopeId: sessionIdSchema,
+  turnSeq: z.number().int().positive(),
+});
+
+function decodeCanonicalCursor<Schema extends z.ZodType>(
+  raw: string,
+  schema: Schema,
+): z.output<Schema> | undefined {
+  try {
+    const decoded = Buffer.from(raw, "base64url").toString("utf8");
+    if (Buffer.from(decoded, "utf8").toString("base64url") !== raw) {
+      return undefined;
+    }
+    const parsed: unknown = JSON.parse(decoded);
+    const checked = schema.safeParse(parsed);
+    return checked.success ? checked.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function encodeCanonicalCursor(payload: Record<string, unknown>): string {
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
 /**
@@ -1672,8 +1707,7 @@ export class StarStorage {
     };
   }
 
-  #projectTurn(rawRow: SqlRow): Turn {
-    const row = asPlainRow(rawRow);
+  #projectTurnMetadata(row: SqlRow): Omit<Turn, "promptText" | "resultText"> {
     const turnId = reqStr(row, "turn_id");
     const requestedEffort = optStr(row, "requested_effort");
     const observedTarget = this.#projectObservedTarget(row);
@@ -1681,8 +1715,6 @@ export class StarStorage {
       optStr(row, "target_divergence_json"),
       targetDivergenceSchema,
     );
-    const promptText = this.#readBlobText(optStr(row, "prompt_blob_hash"));
-    const resultText = this.#readBlobText(optStr(row, "result_blob_hash"));
     const error = parseJsonWithSchema(
       optStr(row, "error_json"),
       turnErrorSchema,
@@ -1718,16 +1750,28 @@ export class StarStorage {
       ...(effectiveDivergence !== undefined
         ? { targetDivergence: effectiveDivergence }
         : {}),
-      ...(promptText !== undefined ? { promptText } : {}),
-      ...(deferred === undefined && resultText !== undefined
-        ? { resultText }
-        : {}),
       ...(effectiveError !== undefined ? { error: effectiveError } : {}),
       hasTranscriptGap:
         reqBool(row, "has_transcript_gap") ||
         this.#deferredGapTurnIds.has(turnId),
       startedAt: reqStr(row, "started_at"),
       ...(effectiveEndedAt !== undefined ? { endedAt: effectiveEndedAt } : {}),
+    };
+  }
+
+  #projectTurn(rawRow: SqlRow): Turn {
+    const row = asPlainRow(rawRow);
+    const meta = this.#projectTurnMetadata(row);
+    const promptText = this.#readBlobText(optStr(row, "prompt_blob_hash"));
+    const resultText = this.#readBlobText(optStr(row, "result_blob_hash"));
+    const deferred = this.#pendingDeferredSettlements.get(meta.turnId);
+
+    return {
+      ...meta,
+      ...(promptText !== undefined ? { promptText } : {}),
+      ...(deferred === undefined && resultText !== undefined
+        ? { resultText }
+        : {}),
     };
   }
 
@@ -5226,40 +5270,8 @@ export class StarStorage {
 
     let cursorKey: { readonly c: string; readonly s: string } | undefined;
     if (options.cursor !== undefined) {
-      try {
-        const decoded = Buffer.from(options.cursor, "base64url").toString(
-          "utf8",
-        );
-        if (
-          Buffer.from(decoded, "utf8").toString("base64url") !== options.cursor
-        ) {
-          return {
-            ok: false,
-            code: "INVALID_CURSOR",
-            message: "Invalid session list pagination cursor.",
-          };
-        }
-        const parsed: unknown = JSON.parse(decoded);
-        if (
-          typeof parsed !== "object" ||
-          parsed === null ||
-          Array.isArray(parsed) ||
-          Object.keys(parsed).length !== 2 ||
-          !("c" in parsed) ||
-          !("s" in parsed) ||
-          typeof parsed.c !== "string" ||
-          typeof parsed.s !== "string" ||
-          parsed.c.length === 0 ||
-          parsed.s.length === 0
-        ) {
-          return {
-            ok: false,
-            code: "INVALID_CURSOR",
-            message: "Invalid session list pagination cursor.",
-          };
-        }
-        cursorKey = { c: parsed.c, s: parsed.s };
-      } catch {
+      cursorKey = decodeCanonicalCursor(options.cursor, sessionsCursorSchema);
+      if (cursorKey === undefined) {
         return {
           ok: false,
           code: "INVALID_CURSOR",
@@ -5369,6 +5381,148 @@ export class StarStorage {
     }
 
     return { ok: true, items: matches };
+  }
+
+  /**
+   * Lists compact turn summaries for `sessionId` in ascending `turn_seq` order
+   * using keyset pagination (`WHERE session_id = ? AND turn_seq > ? LIMIT limit + 1`).
+   * Verifies session existence before decoding `cursor`.
+   */
+  listTurnsPage(options: {
+    readonly sessionId: string;
+    readonly limit?: number;
+    readonly cursor?: string;
+  }):
+    | {
+        readonly ok: true;
+        readonly sessionId: string;
+        readonly items: readonly TurnSummary[];
+        readonly nextCursor?: string;
+      }
+    | {
+        readonly ok: false;
+        readonly status: 400 | 404;
+        readonly code:
+          | "SESSION_NOT_FOUND"
+          | "INVALID_CURSOR"
+          | "INVALID_ARGUMENT";
+        readonly message: string;
+      } {
+    if (
+      options.limit !== undefined &&
+      (!Number.isSafeInteger(options.limit) ||
+        options.limit < 1 ||
+        options.limit > MAX_PAGE_LIMIT)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_ARGUMENT",
+        message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
+      };
+    }
+
+    if (this.getSessionHeader(options.sessionId) === undefined) {
+      return {
+        ok: false,
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: `Session '${options.sessionId}' not found.`,
+      };
+    }
+
+    let afterTurnSeq: number | undefined;
+    if (options.cursor !== undefined) {
+      const parsedCursor = decodeCanonicalCursor(
+        options.cursor,
+        turnsCursorSchema,
+      );
+      if (
+        parsedCursor === undefined ||
+        parsedCursor.scopeId !== options.sessionId
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_CURSOR",
+          message: "Invalid pagination cursor.",
+        };
+      }
+      afterTurnSeq = parsedCursor.turnSeq;
+    }
+
+    const effectiveLimit = options.limit ?? DEFAULT_PAGE_LIMIT;
+    const params: SQLInputValue[] = [options.sessionId];
+    const cursorClause =
+      afterTurnSeq !== undefined ? " AND t.turn_seq > ?" : "";
+    if (afterTurnSeq !== undefined) {
+      params.push(afterTurnSeq);
+    }
+    params.push(effectiveLimit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT
+          t.turn_id,
+          t.session_id,
+          t.turn_seq,
+          t.status,
+          t.requested_harness,
+          t.requested_model,
+          t.requested_effort,
+          t.effort_selection,
+          t.observed_harness_version,
+          t.observed_provider,
+          t.observed_model,
+          t.observed_effort,
+          t.observed_native_session_id,
+          t.target_divergence_json,
+          t.error_json,
+          t.has_transcript_gap,
+          t.started_at,
+          t.ended_at,
+          COALESCE(pb.byte_length, 0) AS prompt_byte_length,
+          COALESCE(rb.byte_length, 0) AS result_byte_length
+         FROM turns t
+         LEFT JOIN transcript_blobs pb ON pb.blob_hash = t.prompt_blob_hash
+         LEFT JOIN transcript_blobs rb ON rb.blob_hash = t.result_blob_hash
+         WHERE t.session_id = ?${cursorClause}
+         ORDER BY t.turn_seq ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+    const items: TurnSummary[] = pageRows.map((row) => {
+      const meta = this.#projectTurnMetadata(row);
+      const deferred = this.#pendingDeferredSettlements.get(meta.turnId);
+      return {
+        ...meta,
+        hasPromptText: reqNum(row, "prompt_byte_length") > 0,
+        hasResultText:
+          deferred === undefined && reqNum(row, "result_byte_length") > 0,
+      };
+    });
+
+    const last = items.at(-1);
+    const nextCursor =
+      hasMore && last !== undefined
+        ? encodeCanonicalCursor({
+            kind: "turns",
+            scope: "session",
+            scopeId: options.sessionId,
+            turnSeq: last.turnSeq,
+          })
+        : undefined;
+
+    return {
+      ok: true,
+      sessionId: options.sessionId,
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
   }
 
   getSession(sessionId: string): AgentSession | undefined {

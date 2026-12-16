@@ -27,6 +27,7 @@ import {
   quotaWindowSchema,
   rawCatalogSchema,
   sanitizeExtraRecordFields,
+  sessionIdSchema,
   targetDivergenceSchema,
   tokenUsageSchema,
   toolCallStatusRank,
@@ -79,6 +80,8 @@ import {
   type TranscriptToolCall,
   type Turn,
   type TurnStatus,
+  type TurnSummary,
+  type TurnsPageResponse,
   type UsageLedgerEntry,
   type Workspace,
 } from "@star/protocol";
@@ -159,6 +162,13 @@ const ledgerCursorSchema = z.strictObject({
   scopeId: z.string().min(1),
   observedAtMs: z.number().int(),
   ledgerId: z.string().min(1),
+});
+
+const turnsCursorSchema = z.strictObject({
+  kind: z.literal("turns"),
+  scope: z.literal("session"),
+  scopeId: sessionIdSchema,
+  turnSeq: z.number().int().positive(),
 });
 
 export class InvalidCursorError extends Error {
@@ -4005,6 +4015,94 @@ export class HubStorage {
         sessionId: item.sessionId,
       }),
     });
+  }
+
+  /**
+   * Lists paginated turn summaries for a session in ascending `turn_seq` order.
+   * Verifies session existence before validating `cursor`, returning `undefined` when absent.
+   */
+  listTurns(
+    sessionId: string,
+    query: PaginationQuery = {},
+  ): TurnsPageResponse | undefined {
+    const sessionExists = this.#db
+      .prepare("SELECT 1 FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    if (sessionExists === undefined) {
+      return undefined;
+    }
+
+    const cursorKey =
+      query.cursor !== undefined
+        ? decodeCursor(query.cursor, turnsCursorSchema)
+        : undefined;
+    if (cursorKey !== undefined && cursorKey.scopeId !== sessionId) {
+      throw new InvalidCursorError();
+    }
+
+    const limit = query.limit ?? DEFAULT_PAGE_LIMIT;
+    const params: SQLInputValue[] = [sessionId];
+    const cursorClause = cursorKey !== undefined ? " AND t.turn_seq > ?" : "";
+    if (cursorKey !== undefined) {
+      params.push(cursorKey.turnSeq);
+    }
+    params.push(limit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT
+          t.turn_id,
+          t.session_id,
+          t.turn_seq,
+          t.status,
+          t.requested_target_json,
+          t.effort_selection,
+          t.observed_harness_version,
+          t.observed_provider,
+          t.observed_model,
+          t.observed_effort,
+          t.observed_native_session_id,
+          t.target_divergence_json,
+          t.error_json,
+          t.has_transcript_gap,
+          t.started_at,
+          t.ended_at,
+          COALESCE(pb.raw_byte_length, 0) AS prompt_byte_length,
+          COALESCE(rb.raw_byte_length, 0) AS result_byte_length
+         FROM hub_turns t
+         LEFT JOIN hub_blobs pb ON pb.blob_hash = t.prompt_blob_hash
+         LEFT JOIN hub_blobs rb ON rb.blob_hash = t.result_blob_hash
+         WHERE t.session_id = ?${cursorClause}
+         ORDER BY t.turn_seq ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const items: TurnSummary[] = pageRows.map((row) => ({
+      ...this.#projectTurnMetadata(row),
+      hasPromptText: reqNum(row, "prompt_byte_length") > 0,
+      hasResultText: reqNum(row, "result_byte_length") > 0,
+    }));
+
+    const last = items.at(-1);
+    const nextCursor =
+      hasMore && last !== undefined
+        ? encodeCursor({
+            kind: "turns",
+            scope: "session",
+            scopeId: sessionId,
+            turnSeq: last.turnSeq,
+          })
+        : undefined;
+
+    return {
+      sessionId,
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
   }
 
   *iterateExportRecords(

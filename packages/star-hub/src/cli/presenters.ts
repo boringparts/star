@@ -19,6 +19,7 @@ import {
   type TranscriptRecord,
   type TranscriptToolCall,
   type Turn,
+  type TurnsPageResponse,
   type UsageLedgerEntry,
   type Workspace,
 } from "@star/protocol";
@@ -423,6 +424,49 @@ export function presentSessionsText(payload: HubSessionsResponse) {
     lines.push(
       `  ${s.sessionId} node=${s.nodeId} summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart} lifecycle=${s.lifecycle} target=${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} effort=${s.executionTarget.effort ?? s.effortSelection} observedProvider=${obs?.provider ?? "-"} observedModel=${toSingleSafeLine(obs?.model, "-")} observedEffort=${obs?.effort ?? "-"} turns=${String(s.turnCount)} gaps=${String(s.transcriptGapsCount)} updatedAt=${s.updatedAt}`,
     );
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
+/** Formats a paginated archived turn summary list without prompt/result bodies. */
+export function presentTurnsText(payload: TurnsPageResponse) {
+  const lines: [string, ...string[]] = [
+    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No archived turns found for this session.");
+    return text.lines(lines);
+  }
+  for (const t of payload.items) {
+    const parts: string[] = [
+      `#${String(t.turnSeq)} ${t.turnId}`,
+      `status=${t.status}`,
+      `startedAt=${t.startedAt}`,
+      `endedAt=${t.endedAt ?? "-"}`,
+      `gap=${String(t.hasTranscriptGap)}`,
+      `prompt=${t.hasPromptText ? "yes" : "no"}`,
+      `result=${t.hasResultText ? "yes" : "no"}`,
+    ];
+    if (t.targetDivergence !== undefined) {
+      const obs = t.targetDivergence.observed;
+      const obsParts = [
+        ...(obs.model !== undefined ? [`model=${obs.model}`] : []),
+        ...(obs.effort !== undefined ? [`effort=${obs.effort}`] : []),
+      ];
+      const divDetail = `${t.targetDivergence.reason ?? "target_diverged"}:${obsParts.join(",") || "observed"}`;
+      parts.push(
+        `divergence=${toSingleSafeLine(divDetail, "target_diverged")}`,
+      );
+    }
+    if (t.error !== undefined) {
+      parts.push(
+        `error=${t.error.code}:${toSingleSafeLine(t.error.message, t.error.code)}`,
+      );
+    }
+    lines.push(parts.join("  "));
   }
   if (payload.nextCursor !== undefined) {
     lines.push(`NextCursor: ${payload.nextCursor}`);

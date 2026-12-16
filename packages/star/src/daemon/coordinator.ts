@@ -62,6 +62,7 @@ import {
   type TranscriptRecord,
   type Turn,
   type TurnDetailResponse,
+  type TurnsPageResponse,
   type TurnStatusResponse,
   type TurnUnknownReason,
   type WaitRequest,
@@ -5449,6 +5450,66 @@ export class DaemonCoordinator {
     return {
       ok: true,
       body: {
+        items: [...page.items],
+        ...(page.nextCursor !== undefined
+          ? { nextCursor: page.nextCursor }
+          : {}),
+      },
+    };
+  }
+
+  /**
+   * Lists paginated turn summaries for `sessionId`, re-verifying any live `unknown`
+   * turn ownership in that session before reading the SQLite page.
+   */
+  async listTurns(
+    sessionId: string,
+    query: PaginationQuery,
+  ): Promise<
+    | { readonly ok: true; readonly body: TurnsPageResponse }
+    | {
+        readonly ok: false;
+        readonly error: {
+          readonly status: 400 | 404;
+          readonly body: DaemonErrorBody;
+        };
+      }
+  > {
+    if (this.#storage.getSessionHeader(sessionId) === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 404,
+          body: {
+            code: "SESSION_NOT_FOUND",
+            message: `Session '${sessionId}' not found.`,
+          },
+        },
+      };
+    }
+    const unknownTurn =
+      this.#storage.getUnknownTurnOwnershipForSession(sessionId);
+    if (unknownTurn !== undefined) {
+      await this.reverifyUnknownTurns([unknownTurn.turnId]);
+    }
+    const page = this.#storage.listTurnsPage({
+      sessionId,
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+    });
+    if (!page.ok) {
+      return {
+        ok: false,
+        error: {
+          status: page.status,
+          body: { code: page.code, message: page.message },
+        },
+      };
+    }
+    return {
+      ok: true,
+      body: {
+        sessionId: page.sessionId,
         items: [...page.items],
         ...(page.nextCursor !== undefined
           ? { nextCursor: page.nextCursor }

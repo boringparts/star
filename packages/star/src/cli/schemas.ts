@@ -42,6 +42,7 @@ import {
   turnErrorSchema,
   turnIdSchema,
   turnSchema,
+  turnsPageResponseSchema,
   turnStatusResponseSchema,
   turnStatusSchema,
   urlSafeIdSchema,
@@ -202,6 +203,14 @@ export const listInputSchema = z.object({
 });
 
 export const listOutputSchema = sessionListResponseSchema;
+
+export const turnsInputSchema = z.object({
+  sessionId: sessionIdSchema,
+  limit: positiveIntStringSchema.optional(),
+  cursor: z.string().min(1).optional(),
+});
+
+export const turnsOutputSchema = turnsPageResponseSchema;
 
 export const logsInputSchema = z.object({
   id: urlSafeIdSchema,

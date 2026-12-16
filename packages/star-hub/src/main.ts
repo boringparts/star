@@ -30,6 +30,7 @@ import {
   executeToolCommand,
   executeToolsCommand,
   executeTurnCommand,
+  executeTurnsCommand,
   type HubQueryResult,
 } from "./cli/handlers.ts";
 import {
@@ -46,6 +47,7 @@ import {
   presentToolDetailText,
   presentToolsText,
   presentTurnDetailText,
+  presentTurnsText,
 } from "./cli/presenters.ts";
 import {
   attachmentDownloadInputSchema,
@@ -76,6 +78,8 @@ import {
   toolsOutputSchema,
   turnDetailInputSchema,
   turnDetailOutputSchema,
+  turnsInputSchema,
+  turnsOutputSchema,
 } from "./cli/schemas.ts";
 import { toSingleSafeLine } from "./cli/text-helpers.ts";
 import type { HubCliDependencies } from "./rpc/hub-client.ts";
@@ -546,6 +550,95 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: { sessions: presentSessionsText },
                 failures: { requestFailed: formatFailureLine },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("turns")({
+        kind: "command",
+        parent: "starHub",
+        name: "turns",
+        description:
+          "List compact paginated archived turn summaries for a session in ascending turn order.",
+        helpSupplement: text.lines([
+          "Pagination uses opaque nextCursor strings ordered ascending by turnSeq (server default limit=50, max 1000). Pass nextCursor via --cursor verbatim to continue.",
+          "Summaries omit prompt/result bodies, transcripts, tool calls, milestones, and usage ledgers; inspect a single turn with star-hub turn <turnId>. Exits 1 (notFound / NOT_FOUND) if the session is absent on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              sessionId: "ses_1",
+              limit: "50",
+            },
+          },
+        ],
+        fields: {
+          sessionId: {
+            kind: "positional",
+            placeholder: "sessionId",
+            description: "Session identifier.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous turns call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of turn summaries per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: turnsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                turns: {
+                  description: "Paginated lightweight turn summaries",
+                  exitCode: 0,
+                  schema: turnsOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTurnsCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.turns({
+                    sessionId: res.data.sessionId,
+                    items: [...res.data.items],
+                    ...(res.data.nextCursor !== undefined
+                      ? { nextCursor: res.data.nextCursor }
+                      : {}),
+                  })
+                : mapHubFailure(res, outcome, input.sessionId);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { turns: presentTurnsText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
               }),
             },
           };

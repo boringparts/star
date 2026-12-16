@@ -387,6 +387,7 @@ void test(
   type ListLedgerInput,
   type ListModelsInput,
   type ListSessionsResponse,
+  type ListTurnsInput,
   type MilestoneControlEvent,
   type MilestoneStreamFrame,
   type ModelsResponse,
@@ -404,6 +405,8 @@ void test(
   type SubscribeMilestonesInput,
   type TranscriptEntryDetailResponse,
   type TurnStatusResponse,
+  type TurnSummary,
+  type TurnsPageResponse,
   type WaitForTurnsInput,
   type WaitResponse,
   type WorktreeRetentionReason,
@@ -539,6 +542,13 @@ async function exerciseTypes(): Promise<void> {
     const ss: SessionStatusResponse = await rootClient.getSessionStatus({
       sessionId: first.sessionId,
     });
+    const turnsInput: ListTurnsInput = { sessionId: first.sessionId, limit: 10 };
+    const turnsPage: TurnsPageResponse = await client.listTurns(turnsInput, {
+      signal: controller.signal,
+    });
+    const firstTurnSummary: TurnSummary | undefined = turnsPage.items[0];
+    void firstTurnSummary?.hasPromptText;
+    void firstTurnSummary?.hasResultText;
     if (ss.latestTurn !== undefined) {
       const ts: TurnStatusResponse = await client.getTurnStatus({
         turnId: ss.latestTurn.turnId,
@@ -641,6 +651,8 @@ void exerciseTypes;
 
 // @ts-expect-error limit must be a number, not a string
 void client.listSessions({ allRepos: true, limit: "10" });
+// @ts-expect-error listTurns limit must be a number, not a string
+void client.listTurns({ sessionId: "ses_1", limit: "10" });
 // @ts-expect-error idleMs must be a number, not a string
 void client.gc({ idleMs: "0" });
 // @ts-expect-error sendTurn forbids overriding target model or harness
@@ -1116,6 +1128,19 @@ assert.equal(closedTurn.kind, "turn");
 assert.equal(closedTurn.session.summaryStatus, "closed");
 assert.equal(closedTurn.turn.status, "completed");
 assert.equal(closedTurn.turn.resultText, "PACKED_SDK_RESULT");
+
+const closedTurnsCli = JSON.parse(
+  execFileSync(packedBin, ["turns", sessionId], {
+    cwd: repoDir,
+    encoding: "utf8",
+  }),
+);
+const closedTurnsSdk = await sdk.listTurns({ sessionId });
+assert.deepStrictEqual(closedTurnsCli.data, closedTurnsSdk);
+assert.equal(closedTurnsSdk.items.length, 1);
+assert.equal(closedTurnsSdk.items[0]?.turnId, turnId);
+assert.equal(closedTurnsSdk.items[0]?.hasPromptText, true);
+assert.equal(closedTurnsSdk.items[0]?.hasResultText, true);
 
 const closedTxCli = JSON.parse(
   execFileSync(packedBin, ["transcript", sessionId, "--turn", turnId], {

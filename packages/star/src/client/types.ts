@@ -80,6 +80,8 @@ import type {
   TurnErrorCode,
   TurnStatus,
   TurnStatusResponse,
+  TurnSummary,
+  TurnsPageResponse,
   UsageCost,
   UsageCostSource,
   UsageLedgerEntry,
@@ -172,6 +174,8 @@ export type {
   TurnErrorCode,
   TurnStatus,
   TurnStatusResponse,
+  TurnSummary,
+  TurnsPageResponse,
   UsageCost,
   UsageCostSource,
   UsageLedgerEntry,
@@ -248,6 +252,16 @@ export type ListSessionsInput = {
 
 /** Paginated list of local agent session summaries. */
 export type ListSessionsResponse = SessionListResponse;
+
+/** Filter and pagination inputs for listing turn summaries within a session. */
+export type ListTurnsInput = {
+  /** Target session identifier (`ses_*`). */
+  readonly sessionId: SessionId;
+  /** Maximum number of turn summaries per page (`1..1000`, defaults to `50`). */
+  readonly limit?: number;
+  /** Opaque `nextCursor` string returned by a previous `listTurns` call. */
+  readonly cursor?: string;
+};
 
 /** Input for querying a session's current summary and latest turn status. */
 export type GetSessionStatusInput = {
@@ -615,6 +629,12 @@ export interface StarClient {
     input?: ListSessionsInput,
     options?: RequestCallOptions,
   ): Promise<ListSessionsResponse>;
+
+  /** Lists paginated turn summaries for a session in ascending `turnSeq` order (default limit 50, max 1000). */
+  listTurns(
+    input: ListTurnsInput,
+    options?: RequestCallOptions,
+  ): Promise<TurnsPageResponse>;
 
   getSessionStatus(
     input: GetSessionStatusInput,

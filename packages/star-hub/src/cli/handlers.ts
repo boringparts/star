@@ -11,6 +11,7 @@ import {
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
   transcriptRecordSchema,
+  turnsPageResponseSchema,
   type AgentSessionSummaryStatus,
   type HubDiagnostics,
   type HubModelsResponse,
@@ -23,6 +24,7 @@ import {
   type ToolCallDetailResponse,
   type ToolsPageResponse,
   type TranscriptRecord,
+  type TurnsPageResponse,
 } from "@star/protocol";
 import {
   deliverExportBundleToDirectory,
@@ -472,6 +474,39 @@ export async function executeSessionsCommand(
         baseUrl,
         signal,
         schema: hubSessionsResponseSchema,
+      });
+    },
+  );
+}
+
+/** Queries `GET /api/v1/sessions/:sessionId/turns` via `hc<HubApi>`. */
+export async function executeTurnsCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly sessionId: string;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<TurnsPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v1.sessions[":sessionId"].turns.$get(
+        {
+          param: { sessionId: input.sessionId },
+          query: {
+            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          },
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: turnsPageResponseSchema,
       });
     },
   );

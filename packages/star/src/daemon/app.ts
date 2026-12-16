@@ -525,6 +525,22 @@ export function createDaemonApp(
       },
     )
     .get(
+      "/v1/sessions/:sessionId/turns",
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      async (c) => {
+        const { sessionId } = c.req.valid("param");
+        const query = c.req.valid("query");
+        const outcome = await coordinator.listTurns(sessionId, query);
+        if (!outcome.ok) {
+          return outcome.error.status === 404
+            ? c.json(outcome.error.body, 404)
+            : c.json(outcome.error.body, 400);
+        }
+        return c.json(outcome.body, 200);
+      },
+    )
+    .get(
       "/v1/sessions/:sessionId/status",
       zValidator("param", sessionIdParamSchema),
       async (c) => {
