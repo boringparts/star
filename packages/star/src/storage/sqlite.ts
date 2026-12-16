@@ -10,12 +10,14 @@ import {
   buildSafeAttachmentExportPath,
   canonicalSha256,
   canonicalizeValue,
+  DEFAULT_PAGE_LIMIT,
   deriveAgentSessionSummary,
   hubIngestAttachmentSchema,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
+  MAX_PAGE_LIMIT,
   milestoneEventSchema,
   milestoneKindSchema,
   observedTargetSchema,
@@ -5101,9 +5103,22 @@ export class StarStorage {
       }
     | {
         readonly ok: false;
-        readonly code: "INVALID_CURSOR";
+        readonly code: "INVALID_CURSOR" | "INVALID_ARGUMENT";
         readonly message: string;
       } {
+    if (
+      options.limit !== undefined &&
+      (!Number.isSafeInteger(options.limit) ||
+        options.limit < 1 ||
+        options.limit > MAX_PAGE_LIMIT)
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_ARGUMENT",
+        message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
+      };
+    }
+
     let cursorKey: { readonly c: string; readonly s: string } | undefined;
     if (options.cursor !== undefined) {
       try {
@@ -5123,6 +5138,8 @@ export class StarStorage {
         if (
           typeof parsed !== "object" ||
           parsed === null ||
+          Array.isArray(parsed) ||
+          Object.keys(parsed).length !== 2 ||
           !("c" in parsed) ||
           !("s" in parsed) ||
           typeof parsed.c !== "string" ||
@@ -5146,10 +5163,16 @@ export class StarStorage {
       }
     }
 
+    const effectiveIncludeClosed =
+      options.includeClosed ||
+      options.status === "closed" ||
+      options.status === "aborted";
+    const effectiveLimit = options.limit ?? DEFAULT_PAGE_LIMIT;
+
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
 
-    if (!options.includeClosed) {
+    if (!effectiveIncludeClosed) {
       clauses.push("lifecycle = 'open'");
     }
     if (!options.allRepos) {
@@ -5170,6 +5193,49 @@ export class StarStorage {
       params.push(cursorKey.c, cursorKey.c, cursorKey.s);
     }
 
+    // Normal path: push summaryStatus filtering and LIMIT (limit + 1) directly into SQL.
+    // Fallback path only runs while disk-full deferred settlements override persisted turn status in memory.
+    if (this.#pendingDeferredSettlements.size === 0) {
+      if (options.status !== undefined) {
+        if (options.status === "closed" || options.status === "aborted") {
+          clauses.push("lifecycle = ?");
+          params.push(options.status);
+        } else if (options.status === "created") {
+          clauses.push(
+            "lifecycle = 'open' AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = sessions.session_id)",
+          );
+        } else if (options.status === "idle") {
+          clauses.push(
+            "lifecycle = 'open' AND (SELECT t.status FROM turns t WHERE t.session_id = sessions.session_id ORDER BY t.turn_seq DESC LIMIT 1) = 'completed'",
+          );
+        } else {
+          clauses.push(
+            "lifecycle = 'open' AND (SELECT t.status FROM turns t WHERE t.session_id = sessions.session_id ORDER BY t.turn_seq DESC LIMIT 1) = ?",
+          );
+          params.push(options.status);
+        }
+      }
+
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const sql = `SELECT * FROM sessions ${where} ORDER BY created_at DESC, session_id DESC LIMIT ?`;
+      params.push(effectiveLimit + 1);
+      const rows = this.#db.prepare(sql).all(...params);
+      const hasMore = rows.length > effectiveLimit;
+      const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+      const pageItems = pageRows.map((row) =>
+        this.#projectSession(asPlainRow(row)),
+      );
+      if (hasMore && pageItems.length > 0) {
+        const last = pageItems.at(-1)!;
+        const nextCursor = Buffer.from(
+          JSON.stringify({ c: last.createdAt, s: last.sessionId }),
+          "utf8",
+        ).toString("base64url");
+        return { ok: true, items: pageItems, nextCursor };
+      }
+      return { ok: true, items: pageItems };
+    }
+
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const sql = `SELECT * FROM sessions ${where} ORDER BY created_at DESC, session_id DESC`;
     const matches: AgentSession[] = [];
@@ -5182,13 +5248,13 @@ export class StarStorage {
         continue;
       }
       matches.push(session);
-      if (options.limit !== undefined && matches.length > options.limit) {
+      if (matches.length > effectiveLimit) {
         break;
       }
     }
 
-    if (options.limit !== undefined && matches.length > options.limit) {
-      const pageItems = matches.slice(0, options.limit);
+    if (matches.length > effectiveLimit) {
+      const pageItems = matches.slice(0, effectiveLimit);
       const last = pageItems.at(-1)!;
       const nextCursor = Buffer.from(
         JSON.stringify({ c: last.createdAt, s: last.sessionId }),

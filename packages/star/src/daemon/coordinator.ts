@@ -5358,7 +5358,10 @@ export class DaemonCoordinator {
 
   async listSessions(query: SessionListQuery): Promise<ListSessionsOutcome> {
     const allRepos = query.allRepos === "true";
-    const includeClosed = query.includeClosed === "true";
+    const effectiveIncludeClosed =
+      query.includeClosed === "true" ||
+      query.status === "closed" ||
+      query.status === "aborted";
 
     if (allRepos && query.cwd !== undefined) {
       return {
@@ -5411,7 +5414,7 @@ export class DaemonCoordinator {
       ...(repoRoot !== undefined ? { repoRoot } : {}),
       ...(resolvedCwd !== undefined ? { requestedCwd: resolvedCwd } : {}),
       allRepos,
-      includeClosed,
+      includeClosed: effectiveIncludeClosed,
       ...(query.status !== undefined ? { status: query.status } : {}),
       ...(query.harness !== undefined ? { harness: query.harness } : {}),
       ...(query.limit !== undefined ? { limit: query.limit } : {}),

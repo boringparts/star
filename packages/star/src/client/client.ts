@@ -18,6 +18,7 @@ import {
   isTerminalTurnStatus,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
+  MAX_PAGE_LIMIT,
   milestoneControlEventSchema,
   milestoneEventSchema,
   milestonesListResponseSchema,
@@ -2375,18 +2376,22 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       }
       if (
         input?.limit !== undefined &&
-        (!Number.isInteger(input.limit) ||
+        (typeof input.limit !== "number" ||
+          !Number.isSafeInteger(input.limit) ||
           input.limit < 1 ||
-          input.limit > 1000)
+          input.limit > MAX_PAGE_LIMIT)
       ) {
         throw new StarClientError({
           category: "invalid_argument",
           code: "INVALID_ARGUMENT",
-          message: "Option 'limit' must be an integer between 1 and 1000.",
+          message: `Option 'limit' must be an integer between 1 and ${String(MAX_PAGE_LIMIT)}.`,
           retryable: false,
         });
       }
-      if (input?.cursor !== undefined && input.cursor.trim().length === 0) {
+      if (
+        input?.cursor !== undefined &&
+        (typeof input.cursor !== "string" || input.cursor.trim().length === 0)
+      ) {
         throw new StarClientError({
           category: "invalid_argument",
           code: "INVALID_ARGUMENT",
@@ -2396,16 +2401,24 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       }
       if (
         input?.status !== undefined &&
-        !agentSessionSummaryStatusSchema.safeParse(input.status).success
+        (typeof input.status !== "string" ||
+          !agentSessionSummaryStatusSchema.safeParse(input.status).success)
       ) {
+        const statusLabel =
+          typeof input.status === "string" ? input.status : typeof input.status;
         throw new StarClientError({
           category: "invalid_argument",
           code: "INVALID_ARGUMENT",
-          message: `Invalid session status filter '${String(input.status)}'.`,
+          message: `Invalid session status filter '${statusLabel}'.`,
           retryable: false,
         });
       }
-      if (input?.harness !== undefined && input.harness.trim().length === 0) {
+      if (
+        input?.harness !== undefined &&
+        (typeof input.harness !== "string" ||
+          !harnessSchema.safeParse(input.harness).success ||
+          input.harness.trim().length === 0)
+      ) {
         throw new StarClientError({
           category: "invalid_argument",
           code: "INVALID_ARGUMENT",

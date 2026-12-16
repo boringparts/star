@@ -337,7 +337,7 @@ export function presentModelsText(payload: HubModelsResponse) {
 
 export function presentSessionsText(payload: HubSessionsResponse) {
   const lines: [string, ...string[]] = [
-    `Sessions: count=${String(payload.items.length)} total=${String(payload.totalCount)}${payload.nextCursor !== undefined ? ` nextCursor=${payload.nextCursor}` : ""}`,
+    `Sessions: count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
   ];
   if (payload.items.length === 0) {
     lines.push("No matching sessions found.");
@@ -345,9 +345,14 @@ export function presentSessionsText(payload: HubSessionsResponse) {
   }
   for (const s of payload.items) {
     const obs = s.observedTarget;
+    const turnPart =
+      s.latestTurnId !== undefined ? ` turn=${s.latestTurnId}` : "";
     lines.push(
-      `  ${s.sessionId} node=${s.nodeId} status=${s.summaryStatus} (lifecycle=${s.lifecycle}) target=${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} effort=${s.executionTarget.effort ?? s.effortSelection} observedProvider=${obs?.provider ?? "-"} observedModel=${toSingleSafeLine(obs?.model, "-")} observedEffort=${obs?.effort ?? "-"} turns=${String(s.turnCount)} gaps=${String(s.transcriptGapsCount)} updatedAt=${s.updatedAt}`,
+      `  ${s.sessionId} node=${s.nodeId} summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart} lifecycle=${s.lifecycle} target=${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} effort=${s.executionTarget.effort ?? s.effortSelection} observedProvider=${obs?.provider ?? "-"} observedModel=${toSingleSafeLine(obs?.model, "-")} observedEffort=${obs?.effort ?? "-"} turns=${String(s.turnCount)} gaps=${String(s.transcriptGapsCount)} updatedAt=${s.updatedAt}`,
     );
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
 }

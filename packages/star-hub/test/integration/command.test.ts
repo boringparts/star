@@ -504,7 +504,113 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       });
       assert.equal(await runCli(lostSessionFilterRes.runtime), 0);
       assert.match(lostSessionFilterRes.stdout(), /ses_alpha_multi/u);
-      assert.match(lostSessionFilterRes.stdout(), /status=lost/u);
+      assert.match(
+        lostSessionFilterRes.stdout(),
+        /summary=lost latestTurn=lost turn=trn_alpha_2/u,
+      );
+
+      // Hub `sessions` text output distinguishes summaryStatus vs latestTurnStatus across created, idle, closed, and emits NextCursor.
+      const hubAPage1Text = testRuntime({
+        args: ["sessions", "--limit", "2", "--output", "text"],
+        env: envA,
+      });
+      assert.equal(await runCli(hubAPage1Text.runtime), 0);
+      const hubAP1Lines = hubAPage1Text.stdout().trim().split(/\r?\n/u);
+      const hubNextLine = hubAP1Lines.at(-1) ?? "";
+      assert.match(hubNextLine, /^NextCursor: \S+$/u);
+      const hubNextCursor = hubNextLine.slice("NextCursor: ".length);
+      assert.match(
+        hubAPage1Text.stdout(),
+        /ses_beta_1 .*summary=idle latestTurn=completed turn=trn_beta_1/u,
+      );
+      assert.match(
+        hubAPage1Text.stdout(),
+        /ses_cross_page .*summary=closed latestTurn=completed turn=trn_cp_1/u,
+      );
+
+      const hubAPage2Text = testRuntime({
+        args: [
+          "sessions",
+          "--limit",
+          "2",
+          "--cursor",
+          hubNextCursor,
+          "--output",
+          "text",
+        ],
+        env: envA,
+      });
+      assert.equal(await runCli(hubAPage2Text.runtime), 0);
+      assert.equal(hubAPage2Text.stdout().includes("NextCursor:"), false);
+      assert.match(hubAPage2Text.stdout(), /ses_alpha_unknown/u);
+      assert.match(hubAPage2Text.stdout(), /ses_alpha_multi/u);
+
+      // Hub sessions rejects repo-scoped flags and turn-only `--status completed` with usageFailure (exit code 2),
+      // while preserving `--node` + `--model` + `--harness` filtering without cross-node repo merging.
+      for (const badHubArgs of [
+        ["sessions", "--status", "completed"],
+        ["sessions", "--cwd", "/workspace/demo"],
+        ["sessions", "--all-repos"],
+        ["sessions", "--include-closed"],
+      ]) {
+        const invalidHubRun = testRuntime({
+          args: badHubArgs,
+          env: envA,
+        });
+        assert.equal(
+          await runCli(invalidHubRun.runtime),
+          2,
+          `Expected exit 2 for ${JSON.stringify(badHubArgs)}`,
+        );
+        assert.partialDeepStrictEqual(JSON.parse(invalidHubRun.stderr()), {
+          schemaVersion: "3",
+          kind: "usageFailure",
+        });
+      }
+
+      const nodeAndModelFilter = testRuntime({
+        args: [
+          "sessions",
+          "--node",
+          "node-alpha",
+          "--harness",
+          "codex",
+          "--model",
+          "gpt-5-codex",
+          "--status",
+          "closed",
+        ],
+        env: envA,
+      });
+      assert.equal(await runCli(nodeAndModelFilter.runtime), 0);
+      const filteredClosed = parseStructuredData<HubSessionsResponse>(
+        nodeAndModelFilter.stdout(),
+      );
+      assert.equal(filteredClosed.totalCount, 1);
+      assert.deepStrictEqual(
+        filteredClosed.items.map((s) => s.sessionId),
+        ["ses_cross_page"],
+      );
+
+      const hubBCreatedText = testRuntime({
+        args: [
+          "sessions",
+          "--hub-url",
+          hubB.baseUrl,
+          "--token",
+          hubB.readToken,
+          "--status",
+          "created",
+          "--output",
+          "text",
+        ],
+      });
+      assert.equal(await runCli(hubBCreatedText.runtime), 0);
+      assert.match(
+        hubBCreatedText.stdout(),
+        /ses_hub_b_1 .*summary=created latestTurn=none/u,
+      );
+      assert.equal(hubBCreatedText.stdout().includes("NextCursor:"), false);
 
       // 7. On-demand session, turn, entry, and attachment reads (unknown/lost/thought variants/native_other).
       const sessionDetailRes = testRuntime({

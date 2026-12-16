@@ -12,6 +12,7 @@ import {
   canonicalJsonEqual,
   canonicalSha256,
   daemonDiagnosticsSchema,
+  DEFAULT_PAGE_LIMIT,
   deriveAgentSessionSummary,
   effortSelectionSchema,
   executionTargetSchema,
@@ -102,7 +103,6 @@ const FORBIDDEN_EXTRA_KEYS = new Set<string>([
 const extraRecordSchema = z.record(z.string(), z.unknown());
 const stringArraySchema = z.array(z.string());
 const quotaWindowsArraySchema = z.array(quotaWindowSchema);
-const DEFAULT_PAGE_LIMIT = 50;
 const EXPORT_BATCH_SIZE = 100;
 
 const nodesCursorSchema = z.strictObject({
@@ -147,6 +147,9 @@ function decodeCursor<Schema extends z.ZodType>(
 ): z.output<Schema> {
   try {
     const json = Buffer.from(raw, "base64url").toString("utf8");
+    if (Buffer.from(json, "utf8").toString("base64url") !== raw) {
+      throw new InvalidCursorError();
+    }
     const parsed: unknown = JSON.parse(json);
     const checked = schema.safeParse(parsed);
     if (!checked.success) {
