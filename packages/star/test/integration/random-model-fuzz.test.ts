@@ -298,12 +298,13 @@ void describe("Seeded concurrent reference-model differential fuzzing", () => {
                 !session.workspace.worktreeRetained &&
                 ref.hasCommittedBeyondBase
               ) {
-                assert.ok(session.workspace.preservedGitRef !== undefined);
+                assert.ok(session.workspace.reclamation !== undefined);
                 const shown = git(
                   repoDir,
                   "rev-parse",
-                  session.workspace.preservedGitRef,
+                  session.workspace.reclamation.preservedGitRef,
                 );
+                assert.equal(shown, session.workspace.reclamation.commitHash);
                 assert.ok(shown.length >= 7);
               }
             }

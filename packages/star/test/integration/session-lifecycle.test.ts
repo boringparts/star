@@ -443,8 +443,20 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         const closed = parseJsonData<{
           readonly worktreeRetained: boolean;
           readonly preservedGitRef?: string;
+          readonly reclamation?: {
+            readonly reclaimedAt: string;
+            readonly commitHash: string;
+            readonly preservedGitRef: string;
+          };
           readonly session: {
-            readonly workspace: { readonly headCommit?: string };
+            readonly workspace: {
+              readonly worktreeRetained: boolean;
+              readonly reclamation?: {
+                readonly reclaimedAt: string;
+                readonly commitHash: string;
+                readonly preservedGitRef: string;
+              };
+            };
           };
         }>(closeRes.stdout).data;
         assert.equal(closed.worktreeRetained, false);
@@ -453,6 +465,16 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
           closed.preservedGitRef,
           `refs/star/sessions/${created.sessionId}`,
         );
+        assert.equal(
+          closed.reclamation?.preservedGitRef,
+          `refs/star/sessions/${created.sessionId}`,
+        );
+        assert.equal(
+          closed.session.workspace.reclamation?.preservedGitRef,
+          `refs/star/sessions/${created.sessionId}`,
+        );
+        assert.equal("headCommit" in closed.session.workspace, false);
+        assert.equal("dirty" in closed.session.workspace, false);
         const extracted = git(
           ctx.repoDir,
           "show",
@@ -1301,7 +1323,9 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
             });
             assert.equal(statusTxt.exitCode, 0);
             assert.ok(statusTxt.stdout.includes("WorktreePath:"));
-            assert.ok(statusTxt.stdout.includes("Commits: baseCommit="));
+            assert.ok(statusTxt.stdout.includes("BaseCommit:"));
+            assert.equal(statusTxt.stdout.includes("Dirty:"), false);
+            assert.equal(statusTxt.stdout.includes("headCommit="), false);
           }
         }
 
@@ -1773,7 +1797,7 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         assert.equal(existsSync(orphanDirtyPath), true);
         git(ctx.repoDir, "worktree", "remove", "--force", orphanDirtyPath);
 
-        // 2. Live `status` on open `inherit` session refreshes headCommit & dirty state.
+        // 2. Open `inherit` session keeps creation `baseCommit` without refreshing live `headCommit` or `dirty`; caller checks native Git directly.
         const cInherit = await runSourceCliCommand({
           args: [
             "create",
@@ -1793,12 +1817,14 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
           readonly archiveMode: string;
           readonly archiveHubUrl?: string;
           readonly workspace: {
+            readonly effectiveCwd: string;
             readonly baseCommit: string;
-            readonly headCommit: string;
           };
         }>(cInherit.stdout).data;
         assert.equal(inheritData.archiveMode, "local_only");
         assert.equal(inheritData.archiveHubUrl, undefined);
+        assert.equal("headCommit" in inheritData.workspace, false);
+        assert.equal("dirty" in inheritData.workspace, false);
 
         writeFileSync(
           path.join(ctx.repoDir, "inherit-live.txt"),
@@ -1824,13 +1850,29 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         const inheritLive = parseJsonData<{
           readonly session: {
             readonly workspace: {
-              readonly headCommit?: string;
-              readonly dirty?: { readonly untrackedProtected: boolean };
+              readonly effectiveCwd: string;
+              readonly baseCommit?: string;
             };
           };
         }>(inheritStatusRes.stdout).data.session;
-        assert.equal(inheritLive.workspace.headCommit, newMainHead);
-        assert.equal(inheritLive.workspace.dirty?.untrackedProtected, true);
+        assert.equal(
+          inheritLive.workspace.baseCommit,
+          inheritData.workspace.baseCommit,
+        );
+        assert.equal("headCommit" in inheritLive.workspace, false);
+        assert.equal("dirty" in inheritLive.workspace, false);
+        assert.equal(
+          git(inheritLive.workspace.effectiveCwd, "rev-parse", "HEAD"),
+          newMainHead,
+        );
+        assert.equal(
+          git(
+            inheritLive.workspace.effectiveCwd,
+            "status",
+            "--porcelain",
+          ).includes("inherit-dirty.txt"),
+          true,
+        );
 
         // 3. `STAR_HUB_URL` validation and creation-time archive destination fixation across daemon restarts.
         const invLocal = await runSourceCliCommand({

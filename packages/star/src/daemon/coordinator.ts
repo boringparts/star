@@ -44,6 +44,7 @@ import {
   type QuotaResponse,
   type QuotaSnapshot,
   type RawCatalog,
+  type ReclaimedWorktreeEntry,
   type RetainedWorktreeEntry,
   type SendTurnRequest,
   type SendTurnResponse,
@@ -64,6 +65,7 @@ import {
   type WaitResponse,
   type Workspace,
   type WorkspaceMode,
+  type WorktreeReclamationEvidence,
   type WorktreeRetentionReason,
 } from "@star/protocol";
 import type { CallerArchiveIntent } from "@star/protocol";
@@ -133,7 +135,6 @@ import {
 } from "../sync/outbox-syncer.ts";
 import {
   ensureWorktreesDirOwnership,
-  inspectWorkspaceLiveState,
   prepareWorkspace,
   reclaimOrphanWorktrees,
   reclaimWorktreeIfSafe,
@@ -2273,16 +2274,6 @@ export class DaemonCoordinator {
     }
   }
 
-  async #refreshTurnWorkspaceSafely(session: AgentSession): Promise<void> {
-    if (
-      session.workspace.mode === "worktree" ||
-      (session.workspace.mode === "inherit" &&
-        session.workspace.repoRoot !== undefined)
-    ) {
-      await this.#refreshWorkspaceLive(session);
-    }
-  }
-
   #readCachedDirectoryCatalog(resolvedCwd: string): RawCatalog | undefined {
     const dirCache = this.#cachedCatalogByCwd.get(resolvedCwd);
     if (dirCache === undefined) {
@@ -3007,7 +2998,6 @@ export class DaemonCoordinator {
           : {}),
       });
       if (inFlightRefs > 0 || activeUsers.length > 0) {
-        const live = await inspectWorkspaceLiveState(options.workspace);
         const keep =
           options.forceKeepWorktree || options.workspace.keepWorktree;
         const userSummary = activeUsers.map((u) => u.sessionId).join(", ");
@@ -3018,14 +3008,8 @@ export class DaemonCoordinator {
         return {
           worktreeRetained: true,
           removed: false,
-          ...(live.liveGitChecked && live.headCommit !== undefined
-            ? { headCommit: live.headCommit }
-            : {}),
-          ...(live.liveGitChecked && live.dirty !== undefined
-            ? { dirty: live.dirty }
-            : {}),
-          ...(options.workspace.preservedGitRef !== undefined
-            ? { preservedGitRef: options.workspace.preservedGitRef }
+          ...(options.workspace.reclamation !== undefined
+            ? { reclamation: options.workspace.reclamation }
             : {}),
           retentionReason: keep ? "explicit_keep" : "shared_in_use",
           retentionDetail: detail,
@@ -3052,6 +3036,7 @@ export class DaemonCoordinator {
         readonly worktreeRetainedReason?: WorktreeRetentionReason;
         readonly worktreeRetainedDetail?: string;
         readonly preservedGitRef?: string;
+        readonly reclamation?: WorktreeReclamationEvidence;
       }
     | undefined
   > {
@@ -3099,15 +3084,23 @@ export class DaemonCoordinator {
             worktreeRetainedDetail: keep
               ? `Retained worktree at '${wtPath}': keepWorktree is enabled while owner session '${currentOwner.sessionId}' is still active.`
               : `Retained worktree at '${wtPath}': owner session '${currentOwner.sessionId}' is still open or has an active/unconfirmed turn.`,
-            ...(currentOwner.workspace.preservedGitRef !== undefined
-              ? { preservedGitRef: currentOwner.workspace.preservedGitRef }
+            ...(currentOwner.workspace.reclamation !== undefined
+              ? {
+                  reclamation: currentOwner.workspace.reclamation,
+                  preservedGitRef:
+                    currentOwner.workspace.reclamation.preservedGitRef,
+                }
               : {}),
           };
         }
         return {
           worktreeRetained: false,
-          ...(currentOwner.workspace.preservedGitRef !== undefined
-            ? { preservedGitRef: currentOwner.workspace.preservedGitRef }
+          ...(currentOwner.workspace.reclamation !== undefined
+            ? {
+                reclamation: currentOwner.workspace.reclamation,
+                preservedGitRef:
+                  currentOwner.workspace.reclamation.preservedGitRef,
+              }
             : {}),
         };
       }
@@ -3115,8 +3108,12 @@ export class DaemonCoordinator {
       if (!currentOwner.workspace.worktreeRetained) {
         return {
           worktreeRetained: false,
-          ...(currentOwner.workspace.preservedGitRef !== undefined
-            ? { preservedGitRef: currentOwner.workspace.preservedGitRef }
+          ...(currentOwner.workspace.reclamation !== undefined
+            ? {
+                reclamation: currentOwner.workspace.reclamation,
+                preservedGitRef:
+                  currentOwner.workspace.reclamation.preservedGitRef,
+              }
             : {}),
         };
       }
@@ -3129,18 +3126,14 @@ export class DaemonCoordinator {
       const updatedOwner = this.#storage.updateSessionWorkspace(
         currentOwner.sessionId,
         {
-          ...(reclaim.headCommit !== undefined
-            ? { headCommit: reclaim.headCommit }
-            : {}),
-          ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
           worktreeRetained: reclaim.worktreeRetained,
-          ...(reclaim.preservedGitRef !== undefined
-            ? { preservedGitRef: reclaim.preservedGitRef }
+          ...(reclaim.reclamation !== undefined
+            ? { reclamation: reclaim.reclamation }
             : {}),
         },
       );
-      const effectivePreservedGitRef =
-        reclaim.preservedGitRef ?? updatedOwner?.workspace.preservedGitRef;
+      const effectiveReclamation =
+        reclaim.reclamation ?? updatedOwner?.workspace.reclamation;
       return {
         worktreeRetained: reclaim.worktreeRetained,
         ...(reclaim.worktreeRetained ? { worktreePath: wtPath } : {}),
@@ -3150,8 +3143,11 @@ export class DaemonCoordinator {
         ...(reclaim.worktreeRetained && reclaim.retentionDetail !== undefined
           ? { worktreeRetainedDetail: reclaim.retentionDetail }
           : {}),
-        ...(effectivePreservedGitRef !== undefined
-          ? { preservedGitRef: effectivePreservedGitRef }
+        ...(effectiveReclamation !== undefined
+          ? {
+              reclamation: effectiveReclamation,
+              preservedGitRef: effectiveReclamation.preservedGitRef,
+            }
           : {}),
       };
     });
@@ -4550,7 +4546,6 @@ export class DaemonCoordinator {
               }
             }
           }
-          await this.#refreshTurnWorkspaceSafely(session);
           this.#phaseTimingsMs.lastTurnExecutionMs = Number(
             (performance.now() - turnStart).toFixed(2),
           );
@@ -4593,7 +4588,6 @@ export class DaemonCoordinator {
                 unknownReason: "adapter_stream_disconnected",
                 unknownDetail: outcome.error?.message ?? assessment.detail,
               });
-              await this.#refreshTurnWorkspaceSafely(session);
               this.#phaseTimingsMs.lastTurnExecutionMs = Number(
                 (performance.now() - turnStart).toFixed(2),
               );
@@ -4627,12 +4621,9 @@ export class DaemonCoordinator {
         }
 
         const settled = this.#storage.settleTurn(settlementInput);
-        // Wake milestone followers as soon as the terminal milestone commits in SQLite,
-        // before potentially slow live Git workspace inspection runs.
         if (settled.milestone !== undefined) {
           this.#notifySessionMilestones(session.sessionId);
         }
-        await this.#refreshTurnWorkspaceSafely(session);
         this.#phaseTimingsMs.lastTurnExecutionMs = Number(
           (performance.now() - turnStart).toFixed(2),
         );
@@ -4687,7 +4678,6 @@ export class DaemonCoordinator {
               unknownDetail: message,
               notifyWaiters: true,
             });
-            await this.#refreshTurnWorkspaceSafely(session);
             return;
           }
         }
@@ -5381,9 +5371,6 @@ export class DaemonCoordinator {
         return undefined;
       }
     }
-    if (this.#shouldRefreshWorkspaceLive(existing)) {
-      await this.#refreshWorkspaceLive(existing);
-    }
     const status = this.#storage.getSessionStatus(sessionId);
     if (status === undefined) {
       return undefined;
@@ -5419,9 +5406,6 @@ export class DaemonCoordinator {
     const existingSession = this.#storage.getSession(existingTurn.sessionId);
     if (existingSession === undefined) {
       return undefined;
-    }
-    if (this.#shouldRefreshWorkspaceLive(existingSession)) {
-      await this.#refreshWorkspaceLive(existingSession);
     }
     const status = this.#storage.getTurnStatus(turnId);
     if (status === undefined) {
@@ -5772,37 +5756,6 @@ export class DaemonCoordinator {
     };
   }
 
-  #shouldRefreshWorkspaceLive(session: AgentSession): boolean {
-    if (session.workspace.mode === "worktree") {
-      return session.workspace.worktreeRetained;
-    }
-    return (
-      session.lifecycle === "open" && session.workspace.repoRoot !== undefined
-    );
-  }
-
-  async #refreshWorkspaceLive(session: AgentSession): Promise<void> {
-    await this.#trackStorageOp(async () => {
-      const live = await inspectWorkspaceLiveState(session.workspace);
-      if (this.#shuttingDown) {
-        return;
-      }
-      try {
-        this.#storage.updateSessionWorkspace(session.sessionId, {
-          ...(live.liveGitChecked && live.headCommit !== undefined
-            ? { headCommit: live.headCommit }
-            : {}),
-          ...(live.liveGitChecked ? { dirty: live.dirty ?? null } : {}),
-          worktreeRetained: live.worktreeRetained,
-        });
-      } catch (error) {
-        if (!isDiskFullError(error)) {
-          throw error;
-        }
-      }
-    });
-  }
-
   async getSessionDetailLive(sessionId: string): Promise<
     | (SessionDetailResponse & {
         readonly archiveSync: ReturnType<
@@ -5823,9 +5776,6 @@ export class DaemonCoordinator {
       if (existing === undefined) {
         return undefined;
       }
-    }
-    if (this.#shouldRefreshWorkspaceLive(existing.session)) {
-      await this.#refreshWorkspaceLive(existing.session);
     }
     return this.getSessionDetail(sessionId);
   }
@@ -5848,9 +5798,6 @@ export class DaemonCoordinator {
       if (existing === undefined) {
         return undefined;
       }
-    }
-    if (this.#shouldRefreshWorkspaceLive(existing.session)) {
-      await this.#refreshWorkspaceLive(existing.session);
     }
     return this.getTurnDetail(turnId);
   }
@@ -6581,10 +6528,11 @@ export class DaemonCoordinator {
                 body: {
                   session: existingSession,
                   worktreeRetained: false,
-                  ...(existingSession.workspace.preservedGitRef !== undefined
+                  ...(existingSession.workspace.reclamation !== undefined
                     ? {
                         preservedGitRef:
-                          existingSession.workspace.preservedGitRef,
+                          existingSession.workspace.reclamation.preservedGitRef,
+                        reclamation: existingSession.workspace.reclamation,
                       }
                     : {}),
                 },
@@ -6900,14 +6848,10 @@ export class DaemonCoordinator {
             const finalized = this.#storage.finalizeCloseSession({
               sessionId,
               lifecycle: targetLifecycle,
-              ...(reclaim.headCommit !== undefined
-                ? { headCommit: reclaim.headCommit }
-                : {}),
-              ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
               keepWorktree,
               worktreeRetained: reclaim.worktreeRetained,
-              ...(reclaim.preservedGitRef !== undefined
-                ? { preservedGitRef: reclaim.preservedGitRef }
+              ...(reclaim.reclamation !== undefined
+                ? { reclamation: reclaim.reclamation }
                 : {}),
               settleUnknownTurn,
             });
@@ -6941,6 +6885,8 @@ export class DaemonCoordinator {
             for (const tid of finalized.settledUnknownTurnIds ?? []) {
               this.#notifyTurnWaiters(tid);
             }
+            const effectiveReclamation =
+              finalized.session.workspace.reclamation ?? reclaim.reclamation;
             return {
               ok: true,
               body: {
@@ -6958,10 +6904,10 @@ export class DaemonCoordinator {
                 reclaim.retentionDetail !== undefined
                   ? { worktreeRetainedDetail: reclaim.retentionDetail }
                   : {}),
-                ...(finalized.session.workspace.preservedGitRef !== undefined
+                ...(effectiveReclamation !== undefined
                   ? {
-                      preservedGitRef:
-                        finalized.session.workspace.preservedGitRef,
+                      preservedGitRef: effectiveReclamation.preservedGitRef,
+                      reclamation: effectiveReclamation,
                     }
                   : {}),
               },
@@ -6997,9 +6943,14 @@ export class DaemonCoordinator {
               reconciled.worktreeRetainedDetail !== undefined
                 ? { worktreeRetainedDetail: reconciled.worktreeRetainedDetail }
                 : {}),
-              ...(reconciled.preservedGitRef !== undefined
-                ? { preservedGitRef: reconciled.preservedGitRef }
-                : {}),
+              ...(reconciled.reclamation !== undefined
+                ? {
+                    preservedGitRef: reconciled.reclamation.preservedGitRef,
+                    reclamation: reconciled.reclamation,
+                  }
+                : reconciled.preservedGitRef !== undefined
+                  ? { preservedGitRef: reconciled.preservedGitRef }
+                  : {}),
             },
           };
         }
@@ -7077,6 +7028,7 @@ export class DaemonCoordinator {
           }
         };
         const preservedGitRefs: string[] = [];
+        const reclaimedWorktrees: ReclaimedWorktreeEntry[] = [];
 
         const retainedSessions =
           this.#storage.listSessionsWithRetainedWorktrees();
@@ -7146,17 +7098,21 @@ export class DaemonCoordinator {
               forceKeepWorktree: false,
             });
             this.#storage.updateSessionWorkspace(session.sessionId, {
-              ...(reclaim.headCommit !== undefined
-                ? { headCommit: reclaim.headCommit }
-                : {}),
-              ...(reclaim.dirty !== undefined ? { dirty: reclaim.dirty } : {}),
               worktreeRetained: reclaim.worktreeRetained,
-              ...(reclaim.preservedGitRef !== undefined
-                ? { preservedGitRef: reclaim.preservedGitRef }
+              ...(reclaim.reclamation !== undefined
+                ? { reclamation: reclaim.reclamation }
                 : {}),
             });
             if (reclaim.removed) {
               removedWorktreePaths.push(wtPath);
+              if (reclaim.reclamation !== undefined) {
+                preservedGitRefs.push(reclaim.reclamation.preservedGitRef);
+                reclaimedWorktrees.push({
+                  sessionId: session.sessionId,
+                  worktreePath: wtPath,
+                  ...reclaim.reclamation,
+                });
+              }
             } else if (reclaim.worktreeRetained) {
               recordRetained({
                 path: wtPath,
@@ -7166,9 +7122,6 @@ export class DaemonCoordinator {
                   `Retained worktree at '${wtPath}'.`,
                 sessionId: session.sessionId,
               });
-            }
-            if (reclaim.preservedGitRef !== undefined) {
-              preservedGitRefs.push(reclaim.preservedGitRef);
             }
           });
         }
@@ -7192,6 +7145,7 @@ export class DaemonCoordinator {
               retainedWorktreePaths: [...new Set(retainedWorktreePaths)],
               retainedWorktrees: [...retainedByPath.values()],
               preservedGitRefs: [...new Set(preservedGitRefs)],
+              reclaimedWorktrees,
             },
           };
         }
@@ -7225,6 +7179,7 @@ export class DaemonCoordinator {
           }
         }
         preservedGitRefs.push(...orphanSweep.preservedGitRefs);
+        reclaimedWorktrees.push(...orphanSweep.reclaimedWorktrees);
 
         return {
           ok: true,
@@ -7237,6 +7192,7 @@ export class DaemonCoordinator {
             retainedWorktreePaths: [...new Set(retainedWorktreePaths)],
             retainedWorktrees: [...retainedByPath.values()],
             preservedGitRefs: [...new Set(preservedGitRefs)],
+            reclaimedWorktrees,
           },
         };
       });

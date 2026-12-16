@@ -305,15 +305,13 @@ exec ${JSON.stringify(realGit)} "$@"
           readonly sessionId: string;
           readonly workspace: {
             readonly worktreePath: string;
-            readonly dirty?: {
-              readonly staged: boolean;
-              readonly unstaged: boolean;
-              readonly untrackedProtected: boolean;
-            };
+            readonly baseCommit?: string;
           };
         }>(c1.stdout).data;
         const wt1 = s1.workspace.worktreePath;
-        assert.equal(s1.workspace.dirty?.untrackedProtected, false);
+        assert.ok(s1.workspace.baseCommit !== undefined);
+        assert.equal("dirty" in s1.workspace, false);
+        assert.equal("headCommit" in s1.workspace, false);
 
         const precious1 = path.join(wt1, "precious-unignored.txt");
         writeFileSync(precious1, "must-survive-status-failure\n", "utf8");
@@ -763,7 +761,8 @@ exec ${JSON.stringify(realGit)} "$@"
             }),
             "utf8",
           );
-          // Let the initial post-checkout `git status` inside prepareWorkspace succeed, then fail the rollback `git status`!
+          // `prepareWorkspace` no longer inspects `git status`; the very first `git status`
+          // happens during rollback cleanup (`reclaimWorktreeIfSafe`) and should fail immediately.
           writeFileSync(
             path.join(failBinDir, "git"),
             `#!/usr/bin/env bash
@@ -773,7 +772,7 @@ for arg in "$@"; do
     count="$(cat ${JSON.stringify(statusCountFile)})"
     next=$((count + 1))
     printf '%s' "$next" > ${JSON.stringify(statusCountFile)}
-    if [[ "$next" -ge 2 ]]; then
+    if [[ "$next" -ge 1 ]]; then
       touch ${JSON.stringify(failStatusMarker)}
       echo "simulated status error during create rollback" >&2
       exit 128
@@ -1164,20 +1163,24 @@ exec ${JSON.stringify(realGit)} "$@"
           readonly session: {
             readonly workspace: {
               readonly worktreeRetained: boolean;
-              readonly preservedGitRef?: string;
+              readonly reclamation?: {
+                readonly reclaimedAt: string;
+                readonly commitHash: string;
+                readonly preservedGitRef: string;
+              };
             };
           };
         }>(statusA.stdout).data;
         assert.equal(statusAData.session.workspace.worktreeRetained, false);
         assert.equal(
-          statusAData.session.workspace.preservedGitRef,
+          statusAData.session.workspace.reclamation?.preservedGitRef,
           `refs/star/sessions/${sesA.sessionId}`,
         );
         assert.equal(
           git(
             ctx.repoDir,
             "show",
-            `${statusAData.session.workspace.preservedGitRef}:b3-collab.txt`,
+            `${statusAData.session.workspace.reclamation!.preservedGitRef}:b3-collab.txt`,
           ),
           "collab-commit",
         );
@@ -1995,30 +1998,40 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
               readonly mode: string;
               readonly worktreeRetained: boolean;
               readonly worktreePath?: string;
-              readonly preservedGitRef?: string;
+              readonly reclamation?: {
+                readonly reclaimedAt: string;
+                readonly commitHash: string;
+                readonly preservedGitRef: string;
+              };
             };
           };
           readonly worktreeRetained: boolean;
           readonly worktreePath?: string;
           readonly worktreeRetainedReason?: string;
           readonly preservedGitRef?: string;
+          readonly reclamation?: {
+            readonly reclaimedAt: string;
+            readonly commitHash: string;
+            readonly preservedGitRef: string;
+          };
         }>(closeB2Json.stdout).data;
         const expectedRefA = `refs/star/sessions/${sesA.sessionId}`;
         assert.equal(closeB2Data.session.workspace.mode, "inherit");
         assert.equal(closeB2Data.session.workspace.worktreeRetained, false);
         assert.equal(closeB2Data.session.workspace.worktreePath, undefined);
-        assert.equal(closeB2Data.session.workspace.preservedGitRef, undefined);
+        assert.equal(closeB2Data.session.workspace.reclamation, undefined);
         assert.equal(closeB2Data.worktreeRetained, false);
         assert.equal(closeB2Data.worktreePath, undefined);
         assert.equal(closeB2Data.worktreeRetainedReason, undefined);
         assert.equal(closeB2Data.preservedGitRef, expectedRefA);
+        assert.equal(closeB2Data.reclamation?.preservedGitRef, expectedRefA);
         assert.equal(existsSync(wtA), false);
         assert.equal(
           git(ctx.repoDir, "show", `${expectedRefA}:commit-c1.txt`),
           "c1-payload",
         );
 
-        // Idempotent repeat close in text mode also surfaces preservedGitRef.
+        // Idempotent repeat close in text mode also surfaces historical reclamation evidence.
         const closeB2Text = await runSourceCliCommand({
           args: ["close", sesB2.sessionId, "--output", "text"],
           cwd: ctx.repoDir,
@@ -2026,7 +2039,11 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         });
         assert.equal(closeB2Text.exitCode, 0, closeB2Text.stderr);
         assert.equal(
-          closeB2Text.stdout.includes(`PreservedGitRef: ${expectedRefA}`),
+          closeB2Text.stdout.includes("ReclamationHistory"),
+          true,
+        );
+        assert.equal(
+          closeB2Text.stdout.includes(`preservedGitRef=${expectedRefA}`),
           true,
         );
 

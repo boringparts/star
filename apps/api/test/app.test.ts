@@ -651,7 +651,6 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
           repoRoot: "/workspace/repo",
           worktreePath: "/data/worktrees/repo/ses_multi_1",
           baseCommit: "aaaa1111",
-          headCommit: "bbbb2222",
           keepWorktree: true,
           worktreeRetained: true,
         },
@@ -2725,7 +2724,12 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   },
                   workspace: {
                     ...workspace,
-                    headCommit: "gc-final-sha",
+                    worktreeRetained: false,
+                    reclamation: {
+                      reclaimedAt: t4,
+                      commitHash: "gc-final-sha",
+                      preservedGitRef: "refs/star/sessions/ses_reroute",
+                    },
                   },
                   archiveMode: "hub",
                   nativeContextRecoverable: true,
@@ -2757,7 +2761,14 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(afterGcSessionRes.status, 200);
       if (afterGcSessionRes.status === 200) {
         const detail = await afterGcSessionRes.json();
-        assert.equal(detail.session.workspace.headCommit, "gc-final-sha");
+        assert.equal(detail.session.workspace.worktreeRetained, false);
+        assert.deepStrictEqual(detail.session.workspace.reclamation, {
+          reclaimedAt: t4,
+          commitHash: "gc-final-sha",
+          preservedGitRef: "refs/star/sessions/ses_reroute",
+        });
+        assert.equal("headCommit" in detail.session.workspace, false);
+        assert.equal("dirty" in detail.session.workspace, false);
         assert.equal(detail.session.summaryStatus, "closed");
       }
 
@@ -2780,7 +2791,12 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   effortSelection: "explicit",
                   workspace: {
                     ...workspace,
-                    headCommit: "gc-final-sha",
+                    worktreeRetained: false,
+                    reclamation: {
+                      reclaimedAt: t4,
+                      commitHash: "gc-final-sha",
+                      preservedGitRef: "refs/star/sessions/ses_reroute",
+                    },
                   },
                   archiveMode: "hub",
                   nativeContextRecoverable: false,
@@ -2946,7 +2962,6 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 effectiveCwd: "/wt/ses_alpha_1",
                 worktreePath: "/wt/ses_alpha_1",
                 baseCommit: "1111111",
-                headCommit: "2222222",
                 keepWorktree: true,
                 worktreeRetained: true,
               },

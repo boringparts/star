@@ -64,8 +64,10 @@ import {
   usageLedgerEntrySchema,
 } from "./usage.ts";
 import {
+  reclaimedWorktreeEntrySchema,
   retainedWorktreeEntrySchema,
   workspaceModeSchema,
+  worktreeReclamationEvidenceSchema,
   worktreeRetentionReasonSchema,
 } from "./workspace.ts";
 
@@ -312,6 +314,7 @@ export const closeReceiptSchema = z.object({
   worktreeRetainedReason: worktreeRetentionReasonSchema.optional(),
   worktreeRetainedDetail: z.string().min(1).optional(),
   preservedGitRef: z.string().min(1).optional(),
+  reclamation: worktreeReclamationEvidenceSchema.optional(),
 });
 export type CloseReceipt = z.output<typeof closeReceiptSchema>;
 
@@ -329,6 +332,7 @@ export const gcResponseSchema = z.object({
   retainedWorktreePaths: z.array(z.string().min(1)),
   retainedWorktrees: z.array(retainedWorktreeEntrySchema).optional(),
   preservedGitRefs: z.array(z.string().min(1)),
+  reclaimedWorktrees: z.array(reclaimedWorktreeEntrySchema),
 });
 export type GcResponse = z.output<typeof gcResponseSchema>;
 

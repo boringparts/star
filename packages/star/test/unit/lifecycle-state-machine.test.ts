@@ -1023,12 +1023,21 @@ rl.on("line", (line) => {
           assert.equal(firstClose.body.session.lifecycle, "closed");
           assert.equal(firstClose.body.worktreeRetained, false);
           assert.equal(firstClose.body.session.workspace.keepWorktree, false);
-          assert.deepStrictEqual(firstClose.body.session.workspace.dirty, {
-            staged: false,
-            unstaged: false,
-            untrackedProtected: false,
-            ignoredOnly: true,
-          });
+          assert.equal("dirty" in firstClose.body.session.workspace, false);
+          assert.equal("headCommit" in firstClose.body.session.workspace, false);
+          assert.ok(firstClose.body.session.workspace.reclamation !== undefined);
+          assert.equal(
+            firstClose.body.session.workspace.reclamation.commitHash,
+            created.body.session.workspace.baseCommit,
+          );
+          assert.equal(
+            firstClose.body.reclamation?.commitHash,
+            firstClose.body.session.workspace.reclamation.commitHash,
+          );
+          assert.equal(
+            firstClose.body.preservedGitRef,
+            firstClose.body.session.workspace.reclamation.preservedGitRef,
+          );
           assert.equal(existsSync(wtPath), false);
           assert.equal(liveEvents.length, 1);
           assert.equal(liveEvents[0]?.kind, "session.closed");
@@ -1042,12 +1051,14 @@ rl.on("line", (line) => {
           assert.equal(repeatKeep.body.session.lifecycle, "closed");
           assert.equal(repeatKeep.body.worktreeRetained, false);
           assert.equal(repeatKeep.body.session.workspace.keepWorktree, false);
-          assert.deepStrictEqual(repeatKeep.body.session.workspace.dirty, {
-            staged: false,
-            unstaged: false,
-            untrackedProtected: false,
-            ignoredOnly: true,
-          });
+          assert.deepStrictEqual(
+            repeatKeep.body.session.workspace.reclamation,
+            firstClose.body.session.workspace.reclamation,
+          );
+          assert.deepStrictEqual(
+            repeatKeep.body.reclamation,
+            firstClose.body.reclamation,
+          );
 
           const repeatForceKeep = await coordinator.closeSession(sid, {
             force: true,
@@ -1062,8 +1073,8 @@ rl.on("line", (line) => {
             false,
           );
           assert.deepStrictEqual(
-            repeatForceKeep.body.session.workspace.dirty,
-            firstClose.body.session.workspace.dirty,
+            repeatForceKeep.body.session.workspace.reclamation,
+            firstClose.body.session.workspace.reclamation,
           );
           assert.equal(liveEvents.length, 1);
           unsubscribe();
@@ -1082,8 +1093,8 @@ rl.on("line", (line) => {
             assert.equal(directFinalize.session.lifecycle, "closed");
             assert.equal(directFinalize.session.workspace.keepWorktree, false);
             assert.deepStrictEqual(
-              directFinalize.session.workspace.dirty,
-              firstClose.body.session.workspace.dirty,
+              directFinalize.session.workspace.reclamation,
+              firstClose.body.session.workspace.reclamation,
             );
           }
         } finally {

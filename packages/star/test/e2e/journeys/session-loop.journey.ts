@@ -447,12 +447,21 @@ const journey: CliJourney = {
         readonly data: {
           readonly worktreeRetained: boolean;
           readonly preservedGitRef?: string;
+          readonly reclamation?: {
+            readonly reclaimedAt: string;
+            readonly commitHash: string;
+            readonly preservedGitRef: string;
+          };
         };
       }
     ).data;
     assert.equal(closedWtData.worktreeRetained, false);
     assert.equal(
       closedWtData.preservedGitRef,
+      `refs/star/sessions/${wtData.sessionId}`,
+    );
+    assert.equal(
+      closedWtData.reclamation?.preservedGitRef,
       `refs/star/sessions/${wtData.sessionId}`,
     );
     const extractedWt = execFileSync(

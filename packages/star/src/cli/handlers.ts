@@ -17,6 +17,7 @@ import {
   type Turn,
   type TurnStatusResponse,
   type WaitResponse,
+  type WorktreeReclamationEvidence,
   type WorktreeRetentionReason,
 } from "@star/protocol";
 
@@ -783,6 +784,7 @@ export type CloseCommandResult =
       readonly worktreeRetainedReason?: WorktreeRetentionReason;
       readonly worktreeRetainedDetail?: string;
       readonly preservedGitRef?: string;
+      readonly reclamation?: WorktreeReclamationEvidence;
     }
   | { readonly kind: "not_found"; readonly message: string }
   | {
@@ -833,6 +835,9 @@ export async function executeCloseCommand(
         : {}),
       ...(receipt.preservedGitRef !== undefined
         ? { preservedGitRef: receipt.preservedGitRef }
+        : {}),
+      ...(receipt.reclamation !== undefined
+        ? { reclamation: receipt.reclamation }
         : {}),
     };
   } catch (error) {

@@ -20,8 +20,8 @@ import {
 } from "../../src/shared/paths.ts";
 import {
   ensureWorktreesDirOwnership,
+  inspectWorktreeLiveGit,
   inspectWorktreesDirOwnership,
-  inspectWorkspaceLiveState,
   parsePorcelainStatusZ,
   prepareWorkspace,
   reclaimOrphanWorktrees,
@@ -137,7 +137,9 @@ void describe("External Git worktree manager", () => {
         path.join(ws.worktreePath, "packages", "sub"),
       );
       assert.ok(ws.baseCommit !== undefined && ws.baseCommit.length >= 7);
-      assert.equal(ws.headCommit, ws.baseCommit);
+      assert.equal("headCommit" in ws, false);
+      assert.equal("dirty" in ws, false);
+      assert.equal(ws.reclamation, undefined);
       assert.equal(ws.worktreeRetained, true);
       assert.equal(existsSync(path.join(ws.worktreePath, "secret.log")), false);
       assert.equal(
@@ -149,13 +151,33 @@ void describe("External Git worktree manager", () => {
         "export const x = 1;\n",
       );
 
-      // Cleanup worktree cleanly.
+      const defaultBranchRef = execFileSync(
+        "git",
+        ["symbolic-ref", "HEAD"],
+        { cwd: repoDir, encoding: "utf8" },
+      ).trim();
+
+      // Cleanup worktree cleanly: commit is already protected by the default local branch.
       const reclaimed = await reclaimWorktreeIfSafe({
         sessionId: "ses_mono_1",
         workspace: ws,
       });
       assert.equal(reclaimed.worktreeRetained, false);
+      assert.equal(reclaimed.removed, true);
+      assert.equal(reclaimed.reclamation?.commitHash, ws.baseCommit);
+      assert.equal(reclaimed.reclamation?.preservedGitRef, defaultBranchRef);
+      assert.ok(
+        reclaimed.reclamation !== undefined &&
+          Date.parse(reclaimed.reclamation.reclaimedAt) > 0,
+      );
       assert.equal(existsSync(ws.worktreePath), false);
+      assert.throws(() =>
+        execFileSync(
+          "git",
+          ["rev-parse", "--verify", "refs/star/sessions/ses_mono_1"],
+          { cwd: repoDir, stdio: "ignore" },
+        ),
+      );
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
     }
@@ -189,7 +211,11 @@ void describe("External Git worktree manager", () => {
         workspace: sStaged.workspace,
       });
       assert.equal(rStaged.worktreeRetained, true);
-      assert.equal(rStaged.dirty?.staged, true);
+      assert.equal(rStaged.retentionReason, "dirty_workspace");
+      assert.equal(
+        rStaged.retentionDetail?.includes("git -C"),
+        true,
+      );
       assert.equal(existsSync(sStaged.workspace.worktreePath!), true);
 
       // 2. Unstaged tracked modification protects worktree
@@ -211,7 +237,7 @@ void describe("External Git worktree manager", () => {
         workspace: sUnstaged.workspace,
       });
       assert.equal(rUnstaged.worktreeRetained, true);
-      assert.equal(rUnstaged.dirty?.unstaged, true);
+      assert.equal(rUnstaged.retentionReason, "dirty_workspace");
       assert.equal(existsSync(sUnstaged.workspace.worktreePath!), true);
 
       // 3. Untracked non-ignored file protects worktree
@@ -233,7 +259,7 @@ void describe("External Git worktree manager", () => {
         workspace: sUntracked.workspace,
       });
       assert.equal(rUntracked.worktreeRetained, true);
-      assert.equal(rUntracked.dirty?.untrackedProtected, true);
+      assert.equal(rUntracked.retentionReason, "dirty_workspace");
       assert.equal(existsSync(sUntracked.workspace.worktreePath!), true);
 
       // 4. Ignored-only file is deleted unless keepWorktree=true
@@ -250,8 +276,14 @@ void describe("External Git worktree manager", () => {
         "temp\n",
         "utf8",
       );
-      const liveIgnored = await inspectWorkspaceLiveState(sIgnored.workspace);
-      assert.equal(liveIgnored.dirty?.ignoredOnly, true);
+      const liveIgnored = await inspectWorktreeLiveGit(
+        sIgnored.workspace.worktreePath!,
+        sIgnored.workspace.repoRoot,
+      );
+      assert.equal(liveIgnored.ok, true);
+      if (liveIgnored.ok) {
+        assert.equal(liveIgnored.dirty.ignoredOnly, true);
+      }
 
       const rIgnoredKept = await reclaimWorktreeIfSafe({
         sessionId: "ses_ignored",
@@ -266,6 +298,8 @@ void describe("External Git worktree manager", () => {
         workspace: sIgnored.workspace,
       });
       assert.equal(rIgnoredRemoved.worktreeRetained, false);
+      assert.equal(rIgnoredRemoved.removed, true);
+      assert.ok(rIgnoredRemoved.reclamation !== undefined);
       assert.equal(existsSync(sIgnored.workspace.worktreePath!), false);
 
       // 5. Commit on detached HEAD: update-ref failure retains worktree; success preserves ref and allows extract after removal.
@@ -288,6 +322,10 @@ void describe("External Git worktree manager", () => {
       execFileSync("git", ["commit", "-q", "-m", "agent commit"], {
         cwd: sCommit.workspace.worktreePath!,
       });
+      const detachedCommitSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: sCommit.workspace.worktreePath!,
+        encoding: "utf8",
+      }).trim();
 
       // Block `refs/star/sessions` by creating a file at `.git/refs/star/sessions` so update-ref fails!
       const refBlockDir = path.join(repoDir, ".git", "refs", "star");
@@ -301,7 +339,8 @@ void describe("External Git worktree manager", () => {
         workspace: sCommit.workspace,
       });
       assert.equal(rBlocked.worktreeRetained, true);
-      assert.equal(rBlocked.preservedGitRef, undefined);
+      assert.equal(rBlocked.removed, false);
+      assert.equal(rBlocked.reclamation, undefined);
       assert.equal(rBlocked.retentionReason, "ref_preservation_failed");
       assert.ok(
         rBlocked.retentionDetail?.includes(sCommit.workspace.worktreePath!),
@@ -328,10 +367,11 @@ void describe("External Git worktree manager", () => {
         "gitdir: /nonexistent/invalid/gitdir\n",
         "utf8",
       );
-      const liveCorrupt = await inspectWorkspaceLiveState(
-        sCorruptGit.workspace,
+      const liveCorrupt = await inspectWorktreeLiveGit(
+        corruptWtPath,
+        sCorruptGit.workspace.repoRoot,
       );
-      assert.equal(liveCorrupt.liveGitChecked, false);
+      assert.equal(liveCorrupt.ok, false);
       const rCorrupt = await reclaimWorktreeIfSafe({
         sessionId: "ses_corrupt_git",
         workspace: sCorruptGit.workspace,
@@ -339,6 +379,7 @@ void describe("External Git worktree manager", () => {
       assert.equal(rCorrupt.worktreeRetained, true);
       assert.equal(rCorrupt.retentionReason, "git_inspection_failed");
       assert.ok(rCorrupt.retentionDetail?.includes(corruptWtPath));
+      assert.ok(rCorrupt.retentionDetail?.includes("git -C"));
       assert.equal(
         readFileSync(path.join(corruptWtPath, "saved.txt"), "utf8"),
         "keep-on-corrupt-git\n",
@@ -353,15 +394,132 @@ void describe("External Git worktree manager", () => {
         workspace: sCommit.workspace,
       });
       assert.equal(rPreserved.worktreeRetained, false);
-      assert.equal(rPreserved.preservedGitRef, "refs/star/sessions/ses_commit");
+      assert.equal(rPreserved.removed, true);
+      assert.equal(
+        rPreserved.reclamation?.preservedGitRef,
+        "refs/star/sessions/ses_commit",
+      );
+      assert.equal(rPreserved.reclamation?.commitHash, detachedCommitSha);
       assert.equal(existsSync(sCommit.workspace.worktreePath!), false);
 
       const extracted = execFileSync(
         "git",
-        ["show", `${rPreserved.preservedGitRef}:result.txt`],
+        ["show", `${rPreserved.reclamation!.preservedGitRef}:result.txt`],
         { cwd: repoDir, encoding: "utf8" },
       );
       assert.equal(extracted, "committed-payload\n");
+
+      // 6. Branch-protected new commit records the protecting branch without creating refs/star/sessions/<id>.
+      const sBranched = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_branched",
+        worktreesDir,
+      });
+      assert.equal(sBranched.ok, true);
+      if (!sBranched.ok) return;
+      writeFileSync(
+        path.join(sBranched.workspace.worktreePath!, "branch-work.txt"),
+        "on-feature-branch\n",
+        "utf8",
+      );
+      execFileSync("git", ["add", "branch-work.txt"], {
+        cwd: sBranched.workspace.worktreePath!,
+      });
+      execFileSync("git", ["commit", "-q", "-m", "branch work"], {
+        cwd: sBranched.workspace.worktreePath!,
+      });
+      const branchedSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: sBranched.workspace.worktreePath!,
+        encoding: "utf8",
+      }).trim();
+      execFileSync("git", ["branch", "feature/protected", branchedSha], {
+        cwd: repoDir,
+      });
+      const rBranched = await reclaimWorktreeIfSafe({
+        sessionId: "ses_branched",
+        workspace: sBranched.workspace,
+      });
+      assert.equal(rBranched.worktreeRetained, false);
+      assert.equal(rBranched.removed, true);
+      assert.equal(rBranched.reclamation?.commitHash, branchedSha);
+      assert.equal(
+        rBranched.reclamation?.preservedGitRef,
+        "refs/heads/feature/protected",
+      );
+      assert.throws(() =>
+        execFileSync(
+          "git",
+          ["rev-parse", "--verify", "refs/star/sessions/ses_branched"],
+          { cwd: repoDir, stdio: "ignore" },
+        ),
+      );
+
+      // 7. Unchanged baseCommit whose original branch later moved away still gets protected via refs/star/sessions/<id>.
+      const sMovedAway = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_moved_branch",
+        worktreesDir,
+      });
+      assert.equal(sMovedAway.ok, true);
+      if (!sMovedAway.ok) return;
+      const orphanBaseSha = sMovedAway.workspace.baseCommit!;
+      const movedBranch = "moved-away";
+      execFileSync("git", ["checkout", "-q", "-b", movedBranch], {
+        cwd: repoDir,
+      });
+      writeFileSync(
+        path.join(repoDir, "orphan-anchor.txt"),
+        "anchor\n",
+        "utf8",
+      );
+      execFileSync("git", ["add", "orphan-anchor.txt"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "anchor commit"], {
+        cwd: repoDir,
+      });
+      const movedHead = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      }).trim();
+      const sDetachedBase = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_detached_moved",
+        worktreesDir,
+      });
+      assert.equal(sDetachedBase.ok, true);
+      if (!sDetachedBase.ok) return;
+      assert.equal(sDetachedBase.workspace.baseCommit, movedHead);
+      // Move movedBranch back to orphanBaseSha so movedHead is no longer reachable from any refs/heads/*.
+      execFileSync("git", ["reset", "--hard", "-q", orphanBaseSha], {
+        cwd: repoDir,
+      });
+      const rMovedAway = await reclaimWorktreeIfSafe({
+        sessionId: "ses_detached_moved",
+        workspace: sDetachedBase.workspace,
+      });
+      assert.equal(rMovedAway.worktreeRetained, false);
+      assert.equal(rMovedAway.removed, true);
+      assert.equal(rMovedAway.reclamation?.commitHash, movedHead);
+      assert.equal(
+        rMovedAway.reclamation?.preservedGitRef,
+        "refs/star/sessions/ses_detached_moved",
+      );
+      assert.equal(
+        execFileSync(
+          "git",
+          ["show", "refs/star/sessions/ses_detached_moved:orphan-anchor.txt"],
+          { cwd: repoDir, encoding: "utf8" },
+        ),
+        "anchor\n",
+      );
+      // Cleanup sMovedAway as well.
+      const rMovedOrig = await reclaimWorktreeIfSafe({
+        sessionId: "ses_moved_branch",
+        workspace: sMovedAway.workspace,
+      });
+      assert.equal(rMovedOrig.removed, true);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
     }
@@ -429,6 +587,19 @@ void describe("External Git worktree manager", () => {
       assert.equal(
         sweep.preservedGitRefs.includes("refs/star/sessions/ses_orphan_clean"),
         true,
+      );
+      const orphanReclaimed = sweep.reclaimedWorktrees.find(
+        (entry) => entry.sessionId === "ses_orphan_clean",
+      );
+      assert.equal(orphanReclaimed?.worktreePath, cleanPath);
+      assert.equal(
+        orphanReclaimed?.preservedGitRef,
+        "refs/star/sessions/ses_orphan_clean",
+      );
+      assert.ok(
+        orphanReclaimed !== undefined &&
+          orphanReclaimed.commitHash.length >= 7 &&
+          Date.parse(orphanReclaimed.reclaimedAt) > 0,
       );
       assert.equal(
         execFileSync(

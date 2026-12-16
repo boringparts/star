@@ -27,6 +27,7 @@ import {
   type TurnError,
   type TurnStatus,
   type Workspace,
+  type WorktreeReclamationEvidence,
 } from "@star/protocol";
 
 import type { CliCommandIdentity } from "./cli-command-identity.ts";
@@ -209,20 +210,13 @@ function buildWorkspaceStatusLines(
   if (ws.worktreePath !== undefined) {
     lines.push(`WorktreePath: ${ws.worktreePath}`);
   }
-  if (ws.baseCommit !== undefined || ws.headCommit !== undefined) {
-    lines.push(
-      `Commits: baseCommit=${ws.baseCommit ?? "-"} headCommit=${ws.headCommit ?? "-"}`,
-    );
+  if (ws.baseCommit !== undefined) {
+    lines.push(`BaseCommit: ${ws.baseCommit}`);
   }
-  if (ws.dirty !== undefined) {
-    const anyDirty =
-      ws.dirty.staged || ws.dirty.unstaged || ws.dirty.untrackedProtected;
+  if (ws.reclamation !== undefined) {
     lines.push(
-      `Dirty: any=${String(anyDirty)} staged=${String(ws.dirty.staged)} unstaged=${String(ws.dirty.unstaged)} untrackedProtected=${String(ws.dirty.untrackedProtected)} ignoredOnly=${String(ws.dirty.ignoredOnly)}`,
+      `ReclamationHistory (historical evidence, not live Git state): reclaimedAt=${ws.reclamation.reclaimedAt} commitHash=${ws.reclamation.commitHash} preservedGitRef=${ws.reclamation.preservedGitRef}`,
     );
-  }
-  if (ws.preservedGitRef !== undefined) {
-    lines.push(`PreservedGitRef: ${ws.preservedGitRef}`);
   }
   return lines;
 }
@@ -806,8 +800,11 @@ function buildCloseSuccessText(payload: {
   readonly worktreeRetainedReason?: string | undefined;
   readonly worktreeRetainedDetail?: string | undefined;
   readonly preservedGitRef?: string | undefined;
+  readonly reclamation?: WorktreeReclamationEvidence | undefined;
 }) {
   const wtPath = payload.worktreePath ?? payload.session.workspace.worktreePath;
+  const reclamation =
+    payload.reclamation ?? payload.session.workspace.reclamation;
   return text.lines([
     `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
     ...(payload.worktreeRetained && wtPath !== undefined
@@ -821,9 +818,15 @@ function buildCloseSuccessText(payload: {
           `WorktreeRetainedDetail: ${toSingleSafeLine(payload.worktreeRetainedDetail, payload.worktreeRetainedDetail)}`,
         ]
       : []),
-    ...(payload.preservedGitRef !== undefined
-      ? [`PreservedGitRef: ${payload.preservedGitRef}`]
-      : []),
+    ...(reclamation !== undefined
+      ? [
+          `ReclamationHistory (historical evidence, not live Git state): reclaimedAt=${reclamation.reclaimedAt} commitHash=${reclamation.commitHash} preservedGitRef=${reclamation.preservedGitRef}`,
+        ]
+      : payload.preservedGitRef !== undefined
+        ? [
+            `ReclamationRef (historical evidence, not live Git state): ${payload.preservedGitRef}`,
+          ]
+        : []),
   ]);
 }
 
@@ -833,6 +836,7 @@ function buildAcceptedTurnText(payload: {
   readonly status: string;
   readonly executionTarget: ExecutionTarget;
   readonly effortSelection: string;
+  readonly workspace: Workspace;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
   readonly archiveMode: string;
@@ -845,6 +849,7 @@ function buildAcceptedTurnText(payload: {
       observedTarget: payload.observedTarget,
       targetDivergence: payload.targetDivergence,
     }),
+    ...buildWorkspaceStatusLines(payload.workspace),
   ]);
 }
 
@@ -852,6 +857,7 @@ function buildCompletedTurnText(payload: {
   readonly sessionId: string;
   readonly turnId: string;
   readonly executionTarget: ExecutionTarget;
+  readonly workspace: Workspace;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
   readonly resultText?: string | undefined;
@@ -863,11 +869,17 @@ function buildCompletedTurnText(payload: {
     observedTarget: payload.observedTarget,
     targetDivergence: payload.targetDivergence,
   });
+  const workspaceLines = buildWorkspaceStatusLines(payload.workspace);
   const replyLines = toSafeTextLines(
     payload.resultText,
     "(No text result returned.)",
   );
-  return text.lines([header, ...observationLines, ...replyLines]);
+  return text.lines([
+    header,
+    ...observationLines,
+    ...workspaceLines,
+    ...replyLines,
+  ]);
 }
 
 function presentInvokeOrSendResult<
@@ -2490,10 +2502,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     if (payload.items.length === 0) {
                       return text.line("No matching agent sessions.");
                     }
-                    const lines = payload.items.map(
-                      (s) =>
-                        `${s.sessionId}  ${s.summaryStatus}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}`,
-                    );
+                    const lines = payload.items.map((s) => {
+                      const ws = s.workspace;
+                      const basePart =
+                        ws.baseCommit !== undefined
+                          ? `  baseCommit=${ws.baseCommit}`
+                          : "";
+                      const reclamationPart =
+                        ws.reclamation !== undefined
+                          ? `  reclamationHistory(commit=${ws.reclamation.commitHash},ref=${ws.reclamation.preservedGitRef})`
+                          : "";
+                      return `${s.sessionId}  ${s.summaryStatus}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}  workspace=${ws.mode}  cwd=${ws.effectiveCwd}${basePart}  worktreeRetained=${String(ws.worktreeRetained)}${reclamationPart}`;
+                    });
                     const first = lines[0]!;
                     return text.lines([first, ...lines.slice(1)]);
                   },
@@ -3359,7 +3379,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Workspace retention & safety:",
           "  Active turns block non-forced close; `--force` (equivalent to `star kill`) requests force-stop first and refuses cleanly if the worker is shared or stop cannot be confirmed.",
-          "  `inherit` workspaces are never modified or deleted. Dirty `worktree` directories (uncommitted or non-ignored untracked changes) are retained and reported automatically; clean/ignored-only worktrees are removed while preserving unbranched commits under `refs/star/sessions/<sessionId>`.",
+          "  `inherit` workspaces are never modified or deleted. Dirty `worktree` directories (uncommitted or non-ignored untracked changes) are retained and reported automatically; clean/ignored-only worktrees are removed after live Git verification while recording historical reclamation evidence (using an existing local branch ref containing HEAD, or creating `refs/star/sessions/<sessionId>`).",
           "  Local transcripts, sparse usage ledger entries, and `--request-id` receipts remain preserved on the node after closing. Rejected under `STAR_MANAGED`.",
         ]),
         input: closeInputSchema,
@@ -3443,6 +3463,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 ...(res.preservedGitRef !== undefined
                   ? { preservedGitRef: res.preservedGitRef }
                   : {}),
+                ...(res.reclamation !== undefined
+                  ? { reclamation: res.reclamation }
+                  : {}),
               });
             },
           });
@@ -3511,7 +3534,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Workspace retention & safety:",
           "  Equivalent to `star close --force`. Attempts to force-stop active execution first and refuses cleanly (retaining session and worktree) if the worker is shared or stop cannot be confirmed.",
-          "  `inherit` workspaces are never deleted. Dirty `worktree` directories are retained and reported; clean/ignored-only worktrees are removed while preserving unbranched commits under `refs/star/sessions/<sessionId>`. Local transcripts and `--request-id` receipts remain preserved. Rejected under `STAR_MANAGED`.",
+          "  `inherit` workspaces are never deleted. Dirty `worktree` directories are retained and reported; clean/ignored-only worktrees are removed after live Git verification while recording historical reclamation evidence (using an existing local branch ref containing HEAD, or creating `refs/star/sessions/<sessionId>`). Local transcripts and `--request-id` receipts remain preserved. Rejected under `STAR_MANAGED`.",
         ]),
         input: killInputSchema,
         outputs: (mode) => {
@@ -3598,6 +3621,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 ...(res.preservedGitRef !== undefined
                   ? { preservedGitRef: res.preservedGitRef }
                   : {}),
+                ...(res.reclamation !== undefined
+                  ? { reclamation: res.reclamation }
+                  : {}),
               });
             },
           });
@@ -3659,7 +3685,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Reclamation boundaries:",
           "  Only closed or orphaned worktrees that are safe to remove are reclaimed; active sessions, `inherit` workspaces, and dirty worktrees with uncommitted or non-ignored untracked changes are never deleted.",
-          "  Unbranched commits inside reclaimed worktrees are preserved under `refs/star/sessions/<sessionId>`, and node `--request-id` receipts and local session transcripts remain intact. Rejected under `STAR_MANAGED` or worktree ownership conflicts.",
+          "  Clean reclaimed worktrees record historical commit and ref evidence (using an existing local branch containing HEAD, or creating `refs/star/sessions/<sessionId>`), and node `--request-id` receipts and local session transcripts remain intact. Rejected under `STAR_MANAGED` or worktree ownership conflicts.",
         ]),
         input: gcInputSchema,
         outputs: (mode) => {
@@ -3725,6 +3751,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   ? { retainedWorktrees: result.retainedWorktrees }
                   : {}),
                 preservedGitRefs: result.preservedGitRefs,
+                reclaimedWorktrees: result.reclaimedWorktrees,
               });
             },
           });
@@ -3740,7 +3767,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 success: {
                   cleaned: (payload) => {
                     const lines: [string, ...string[]] = [
-                      `GC (${payload.nodeId}): evictedWorkers=${String(payload.evictedWorkerCount)} removedWorktrees=${String(payload.removedWorktreePaths.length)} retainedWorktrees=${String(payload.retainedWorktreePaths.length)} preservedGitRefs=${String(payload.preservedGitRefs.length)}`,
+                      `GC (${payload.nodeId}): evictedWorkers=${String(payload.evictedWorkerCount)} removedWorktrees=${String(payload.removedWorktreePaths.length)} retainedWorktrees=${String(payload.retainedWorktreePaths.length)} reclaimedWorktrees=${String(payload.reclaimedWorktrees.length)} preservedGitRefs=${String(payload.preservedGitRefs.length)}`,
                     ];
                     const retainedByPath = new Map(
                       (payload.retainedWorktrees ?? []).map((entry) => [
@@ -3759,8 +3786,10 @@ function createStarCliContract(identity: CliCommandIdentity) {
                           : `Retained: ${p}`,
                       );
                     }
-                    for (const r of payload.preservedGitRefs) {
-                      lines.push(`PreservedGitRef: ${r}`);
+                    for (const entry of payload.reclaimedWorktrees) {
+                      lines.push(
+                        `ReclaimedWorktree (historical evidence, not live Git state): session=${entry.sessionId} path=${entry.worktreePath} reclaimedAt=${entry.reclaimedAt} commitHash=${entry.commitHash} preservedGitRef=${entry.preservedGitRef}`,
+                      );
                     }
                     return text.lines(lines);
                   },

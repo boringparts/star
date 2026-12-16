@@ -94,12 +94,6 @@ function createWorkspace(repoRoot: string): {
   readonly requestedCwd: string;
   readonly effectiveCwd: string;
   readonly repoRoot: string;
-  readonly dirty: {
-    readonly staged: boolean;
-    readonly unstaged: boolean;
-    readonly untrackedProtected: boolean;
-    readonly ignoredOnly: boolean;
-  };
   readonly keepWorktree: false;
   readonly worktreeRetained: false;
 } {
@@ -108,12 +102,6 @@ function createWorkspace(repoRoot: string): {
     requestedCwd: repoRoot,
     effectiveCwd: repoRoot,
     repoRoot,
-    dirty: {
-      staged: false,
-      unstaged: false,
-      untrackedProtected: false,
-      ignoredOnly: false,
-    },
     keepWorktree: false,
     worktreeRetained: false,
   };
