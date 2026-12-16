@@ -24,6 +24,7 @@ import {
   hubSessionDetailResponseSchema,
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
+  transcriptPageResponseSchema,
   type HubIngestBatchRequest,
 } from "@star/protocol";
 import { hc } from "hono/client";
@@ -526,11 +527,13 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         const helpRun = testRuntime({ args: [cmd, "--help"] });
         assert.equal(await runCli(helpRun.runtime), 0);
         const help = helpRun.stdout();
-        assert.match(help, /--cursor <seq>/u);
-        assert.match(help, /sequence > cursor/iu);
-        assert.match(help, /transcriptEntries/u);
-        assert.match(help, /nextTranscriptCursor/u);
-        assert.match(help, /omitting --limit returns all/iu);
+        assert.equal(help.includes("--cursor"), false);
+        assert.equal(help.includes("--limit"), false);
+        assert.equal(help.includes("nextTranscriptCursor"), false);
+        assert.match(help, /star-hub logs/u);
+        assert.match(help, /star-hub ledger/u);
+        assert.match(help, /star-hub tools/u);
+        assert.match(help, /star-hub transcript/u);
 
         const summaryRun = testRuntime({ args: [cmd, "--schema"] });
         assert.equal(await runCli(summaryRun.runtime), 0);
@@ -538,6 +541,20 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
           parseJsonUnknown(summaryRun.stdout()),
         );
         assert.ok(summary.examples.length >= 1);
+        for (const example of summary.examples) {
+          assert.equal(example.argv.includes("--cursor"), false);
+          assert.equal(example.argv.includes("--limit"), false);
+        }
+
+        const inputRun = testRuntime({ args: [cmd, "--schema=input"] });
+        assert.equal(await runCli(inputRun.runtime), 0);
+        const inputDoc = schemaInputDocSchema.parse(
+          parseJsonUnknown(inputRun.stdout()),
+        );
+        assert.equal(
+          inputDoc.fields.some((f) => f.key === "cursor" || f.key === "limit"),
+          false,
+        );
       }
 
       const hub = await startBuiltHubServer();
@@ -840,86 +857,118 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         "BAD_REQUEST",
       );
 
-      // session without --limit returns ALL 55 transcript entries (no 50 cap).
+      // session returns slim overview + counts without embedded arrays or slice flags.
       const sessionAll = testRuntime({
         args: ["session", "ses_rich_slice"],
         env,
       });
       assert.equal(await runCli(sessionAll.runtime), 0);
-      const sessionAllData = parseStructuredData(
+      const sessionAllRaw = parseStructuredData(
         sessionAll.stdout(),
-        hubSessionDetailResponseSchema,
+        z.record(z.string(), z.unknown()),
       );
-      assert.equal(sessionAllData.transcriptEntries.length, 55);
-      assert.equal(sessionAllData.transcriptEntriesTotalCount, 55);
-      assert.equal(sessionAllData.nextTranscriptCursor, undefined);
+      const sessionAllData =
+        hubSessionDetailResponseSchema.parse(sessionAllRaw);
+      assert.equal(sessionAllData.turnsCount, 2);
+      assert.equal(sessionAllData.latestTurn?.turnId, "trn_rich_2");
+      assert.equal(sessionAllData.toolCallsCount, 1);
+      assert.equal(sessionAllData.transcriptEntriesCount, 55);
+      assert.equal(sessionAllData.transcriptGapsCount, 0);
+      assert.equal(sessionAllData.milestonesCount, 1);
+      assert.equal(sessionAllData.usageLedgerCount, 1);
+      for (const forbiddenKey of [
+        "turns",
+        "toolCalls",
+        "transcriptEntries",
+        "transcriptEntriesTotalCount",
+        "nextTranscriptCursor",
+        "milestones",
+        "usageLedger",
+      ]) {
+        assert.equal(forbiddenKey in sessionAllRaw, false);
+      }
 
-      // session --cursor/--limit slices transcriptEntries only while returning full turns/toolCalls/milestones/usageLedger.
-      const sessionSlice1 = testRuntime({
-        args: ["session", "ses_rich_slice", "--limit", "30"],
+      // turn returns single turn detail + static sessionContext + counts without embedded arrays.
+      const turnAll = testRuntime({ args: ["turn", "trn_rich_1"], env });
+      assert.equal(await runCli(turnAll.runtime), 0);
+      const turnAllRaw = parseStructuredData(
+        turnAll.stdout(),
+        z.record(z.string(), z.unknown()),
+      );
+      const turnAllData = hubTurnDetailResponseSchema.parse(turnAllRaw);
+      assert.equal(turnAllData.turn.turnId, "trn_rich_1");
+      assert.equal(turnAllData.sessionContext.sessionId, "ses_rich_slice");
+      assert.equal(turnAllData.toolCallsCount, 1);
+      assert.equal(turnAllData.transcriptEntriesCount, 35);
+      assert.equal(turnAllData.transcriptGapsCount, 0);
+      assert.equal(turnAllData.milestonesCount, 1);
+      assert.equal(turnAllData.usageLedgerCount, 1);
+      assert.equal("session" in turnAllRaw, false);
+      assert.equal(
+        "summaryStatus" in
+          (turnAllRaw.sessionContext as Record<string, unknown>),
+        false,
+      );
+
+      // Legacy --cursor/--limit on session and turn are rejected as usageFailure (exit 2).
+      for (const rejectedArgs of [
+        ["session", "ses_rich_slice", "--limit", "30"],
+        ["session", "ses_rich_slice", "--cursor", "0"],
+        ["turn", "trn_rich_1", "--limit", "3"],
+        ["turn", "trn_rich_1", "--cursor", "30"],
+      ]) {
+        const rejected = testRuntime({ args: rejectedArgs, env });
+        assert.equal(await runCli(rejected.runtime), 2);
+        assert.equal(rejected.stdout(), "");
+      }
+
+      // Paginated transcript drill-down replaces removed detail slicing.
+      const txPage1 = testRuntime({
+        args: ["transcript", "ses_rich_slice", "--limit", "30"],
         env,
       });
-      assert.equal(await runCli(sessionSlice1.runtime), 0);
-      const sessionSlice1Data = parseStructuredData(
-        sessionSlice1.stdout(),
-        hubSessionDetailResponseSchema,
+      assert.equal(await runCli(txPage1.runtime), 0);
+      const txPage1Data = parseStructuredData(
+        txPage1.stdout(),
+        transcriptPageResponseSchema,
       );
-      assert.equal(sessionSlice1Data.transcriptEntries.length, 30);
-      assert.equal(sessionSlice1Data.nextTranscriptCursor, "30");
-      assert.equal(sessionSlice1Data.turns.length, 2);
-      assert.equal(sessionSlice1Data.toolCalls.length, 1);
-      assert.equal(sessionSlice1Data.milestones.length, 1);
-      assert.equal(sessionSlice1Data.usageLedger.length, 1);
+      assert.equal(txPage1Data.items.length, 30);
+      assert.ok(txPage1Data.nextCursor !== undefined);
 
-      const sessionSlice2 = testRuntime({
+      const txPage2 = testRuntime({
         args: [
-          "session",
+          "transcript",
           "ses_rich_slice",
           "--cursor",
-          sessionSlice1Data.nextTranscriptCursor,
+          txPage1Data.nextCursor,
           "--limit",
           "30",
         ],
         env,
       });
-      assert.equal(await runCli(sessionSlice2.runtime), 0);
-      const sessionSlice2Data = parseStructuredData(
-        sessionSlice2.stdout(),
-        hubSessionDetailResponseSchema,
+      assert.equal(await runCli(txPage2.runtime), 0);
+      const txPage2Data = parseStructuredData(
+        txPage2.stdout(),
+        transcriptPageResponseSchema,
       );
-      assert.equal(sessionSlice2Data.transcriptEntries[0]?.sequence, 31);
-      assert.equal(sessionSlice2Data.transcriptEntries.length, 25);
-      assert.equal(sessionSlice2Data.nextTranscriptCursor, undefined);
-      assert.equal(sessionSlice2Data.turns.length, 2);
-      assert.equal(sessionSlice2Data.toolCalls.length, 1);
+      assert.equal(txPage2Data.items[0]?.sequence, 31);
+      assert.equal(txPage2Data.items.length, 25);
+      assert.equal(txPage2Data.nextCursor, undefined);
 
-      // turn without --limit returns all 35 entries of trn_rich_1; --cursor/--limit slices sequence > cursor.
-      const turnAll = testRuntime({ args: ["turn", "trn_rich_1"], env });
-      assert.equal(await runCli(turnAll.runtime), 0);
-      const turnAllData = parseStructuredData(
-        turnAll.stdout(),
-        hubTurnDetailResponseSchema,
-      );
-      assert.equal(turnAllData.transcriptEntries.length, 35);
-      assert.equal(turnAllData.nextTranscriptCursor, undefined);
-
-      const turnSlice = testRuntime({
-        args: ["turn", "trn_rich_1", "--cursor", "30", "--limit", "3"],
+      const turnTxPage = testRuntime({
+        args: ["transcript", "trn_rich_1", "--limit", "3"],
         env,
       });
-      assert.equal(await runCli(turnSlice.runtime), 0);
-      const turnSliceData = parseStructuredData(
-        turnSlice.stdout(),
-        hubTurnDetailResponseSchema,
+      assert.equal(await runCli(turnTxPage.runtime), 0);
+      const turnTxPageData = parseStructuredData(
+        turnTxPage.stdout(),
+        transcriptPageResponseSchema,
       );
       assert.deepStrictEqual(
-        turnSliceData.transcriptEntries.map((e) => e.sequence),
-        [31, 32, 33],
+        turnTxPageData.items.map((e) => e.sequence),
+        [1, 2, 3],
       );
-      assert.equal(turnSliceData.nextTranscriptCursor, "33");
-      assert.equal(turnSliceData.toolCalls.length, 1);
-      assert.equal(turnSliceData.milestones.length, 1);
-      assert.equal(turnSliceData.usageLedger.length, 1);
+      assert.ok(turnTxPageData.nextCursor !== undefined);
     },
   );
 

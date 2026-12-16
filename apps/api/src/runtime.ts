@@ -7,7 +7,6 @@ import {
   hubModelsQuerySchema,
   hubNodesQuerySchema,
   hubSessionsQuerySchema,
-  hubTranscriptSliceQuerySchema,
   nodeIdParamSchema,
   paginationQuerySchema,
   sessionIdParamSchema,
@@ -236,14 +235,9 @@ export function createHubApp(options: HubAppOptions) {
       "/api/v1/sessions/:sessionId",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),
-      zValidator("query", hubTranscriptSliceQuerySchema),
       (context) => {
         const { sessionId } = context.req.valid("param");
-        const query = context.req.valid("query");
-        const detail = storage.getSessionDetail(sessionId, {
-          ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
-          ...(query.limit !== undefined ? { limit: query.limit } : {}),
-        });
+        const detail = storage.getSessionDetail(sessionId);
         if (detail === undefined) {
           return context.json(
             {
@@ -260,14 +254,9 @@ export function createHubApp(options: HubAppOptions) {
       "/api/v1/turns/:turnId",
       requireReadAuth,
       zValidator("param", turnIdParamSchema),
-      zValidator("query", hubTranscriptSliceQuerySchema),
       (context) => {
         const { turnId } = context.req.valid("param");
-        const query = context.req.valid("query");
-        const detail = storage.getTurnDetail(turnId, {
-          ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
-          ...(query.limit !== undefined ? { limit: query.limit } : {}),
-        });
+        const detail = storage.getTurnDetail(turnId);
         if (detail === undefined) {
           return context.json(
             {

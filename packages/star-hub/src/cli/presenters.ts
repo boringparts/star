@@ -12,7 +12,6 @@ import {
   type LedgerPageResponse,
   type MilestoneEvent,
   type QuotaSnapshot,
-  type ToolCall,
   type ToolCallDetailResponse,
   type ToolCallSection,
   type ToolsPageResponse,
@@ -21,6 +20,7 @@ import {
   type TranscriptRecord,
   type TranscriptToolCall,
   type Turn,
+  type TurnSummary,
   type TurnsPageResponse,
   type UsageLedgerEntry,
   type Workspace,
@@ -100,7 +100,10 @@ function formatWorkspaceLines(ws: Workspace): string[] {
   return lines;
 }
 
-function formatTurnLines(turn: Turn): string[] {
+function formatTurnTargetAndErrorLines(
+  turn: Turn | TurnSummary,
+  indent: string,
+): string[] {
   const obs = turn.observedTarget;
   const reqTarget = `${turn.requestedTarget.harness}/${turn.requestedTarget.model}${turn.requestedTarget.effort !== undefined ? ` effort=${turn.requestedTarget.effort}` : ""}`;
   const obsTarget =
@@ -108,43 +111,53 @@ function formatTurnLines(turn: Turn): string[] {
       ? `provider=${obs.provider ?? "-"} model=${obs.model ?? "-"} effort=${obs.effort ?? "-"} version=${obs.harnessVersion ?? "-"} nativeSession=${obs.nativeSessionId ?? "-"}`
       : "(none reported)";
   const lines: string[] = [
-    `Turn #${String(turn.turnSeq)} (${turn.turnId}): status=${turn.status} gap=${String(turn.hasTranscriptGap)} startedAt=${turn.startedAt} endedAt=${turn.endedAt ?? "-"}`,
-    `  RequestedTarget: ${toSingleSafeLine(reqTarget, "-")} (${turn.effortSelection})`,
-    `  ObservedTarget: ${toSingleSafeLine(obsTarget, "-")}`,
+    `${indent}RequestedTarget: ${toSingleSafeLine(reqTarget, "-")} (${turn.effortSelection})`,
+    `${indent}ObservedTarget: ${toSingleSafeLine(obsTarget, "-")}`,
   ];
+  if (turn.targetDivergence !== undefined) {
+    const divObs = turn.targetDivergence.observed;
+    const divDetail = `${turn.targetDivergence.reason ?? "target_diverged"}:model=${divObs.model ?? "-"},effort=${divObs.effort ?? "-"}`;
+    lines.push(
+      `${indent}TargetDivergence: ${toSingleSafeLine(divDetail, "target_diverged")}`,
+    );
+  }
   if (turn.status === "unknown") {
-    lines.push("  StatusNote: turn stop state is unconfirmed (unknown).");
+    lines.push(
+      `${indent}StatusNote: turn stop state is unconfirmed (unknown).`,
+    );
   } else if (turn.status === "lost") {
     lines.push(
-      "  StatusNote: turn execution stopped but output was lost (lost).",
+      `${indent}StatusNote: turn execution stopped but output was lost (lost).`,
     );
   }
   if (turn.error !== undefined) {
     lines.push(
-      `  Error: code=${turn.error.code} message=${toSingleSafeLine(turn.error.message, "error")}`,
+      `${indent}Error: code=${turn.error.code} message=${toSingleSafeLine(turn.error.message, "error")}`,
     );
   }
+  return lines;
+}
+
+function formatTurnDetailLines(turn: Turn): string[] {
+  const lines = formatTurnTargetAndErrorLines(turn, "");
   if (turn.promptText !== undefined) {
     for (const line of toSafeTextLines(turn.promptText, "(empty prompt)")) {
-      lines.push(`  Prompt: ${line}`);
+      lines.push(`Prompt: ${line}`);
     }
   }
   if (turn.resultText !== undefined) {
     for (const line of toSafeTextLines(turn.resultText, "(empty result)")) {
-      lines.push(`  Result: ${line}`);
+      lines.push(`Result: ${line}`);
     }
   }
   return lines;
 }
 
-function formatToolCallLines(toolCalls: readonly ToolCall[]): string[] {
-  if (toolCalls.length === 0) {
-    return [];
-  }
-  return toolCalls.map(
-    (tc) =>
-      `  ToolCall ${toSingleSafeLine(tc.toolCallId, "tool")} (turn=${tc.turnId} parent=${tc.parentToolCallId !== undefined ? toSingleSafeLine(tc.parentToolCallId, "root") : "root"}): name=${toSingleSafeLine(tc.toolName, "tool")} status=${tc.status} completeness=${tc.completeness} durationMs=${tc.durationMs !== undefined ? String(tc.durationMs) : "-"} inputEntry=${tc.inputEntryId ?? "-"} outputEntry=${tc.outputEntryId ?? "-"}`,
-  );
+function formatLatestTurnSummaryLines(turn: TurnSummary): string[] {
+  return [
+    `LatestTurn: #${String(turn.turnSeq)} ${turn.turnId} status=${turn.status} gap=${String(turn.hasTranscriptGap)} prompt=${turn.hasPromptText ? "yes" : "no"} result=${turn.hasResultText ? "yes" : "no"} startedAt=${turn.startedAt} endedAt=${turn.endedAt ?? "-"}`,
+    ...formatTurnTargetAndErrorLines(turn, "  "),
+  ];
 }
 
 function formatPagedToolCallLine(tc: TranscriptToolCall): string {
@@ -213,26 +226,6 @@ function formatToolCallSectionLines(
     }
   }
   return lines;
-}
-
-function formatUsageLedgerLines(
-  entries: readonly UsageLedgerEntry[],
-): string[] {
-  if (entries.length === 0) {
-    return [];
-  }
-  return entries.map((u) => {
-    const t = u.tokens;
-    const tokenSummary =
-      t !== undefined
-        ? `in=${t.inputTokens !== undefined ? String(t.inputTokens) : "-"} cached=${t.cachedInputTokens !== undefined ? String(t.cachedInputTokens) : "-"} cacheWrite=${t.cacheWriteInputTokens !== undefined ? String(t.cacheWriteInputTokens) : "-"} out=${t.outputTokens !== undefined ? String(t.outputTokens) : "-"} reasoning=${t.reasoningOutputTokens !== undefined ? String(t.reasoningOutputTokens) : "-"} total=${t.totalTokens !== undefined ? String(t.totalTokens) : "-"}`
-        : "none";
-    const costSummary =
-      u.cost !== undefined
-        ? `${String(u.cost.rawAmount)} ${u.cost.currency} (${u.cost.source})`
-        : "-";
-    return `  Usage ${u.ledgerId} (turn=${u.turnId}): harness=${u.harness} provider=${u.provider ?? "-"} model=${u.model ?? "-"} tokens=[${tokenSummary}] incomplete=${u.usageIncomplete !== undefined ? String(u.usageIncomplete) : "-"} cost=${costSummary} quotaSnapshot=${u.quotaSnapshotId ?? "-"}`;
-  });
 }
 
 function classifyThoughtPresentation(
@@ -327,19 +320,6 @@ function formatTranscriptEntryLine(entry: TranscriptEntryIndex): string {
       ? ` replaces=${entry.replacesEquivalentEntryIds.join(",")}`
       : "";
   return `  [#${String(entry.sequence)}] ${entry.entryId} turn=${entry.turnId ?? "-"} source=${entry.source} harness=${entry.harness ?? "-"}(${entry.harnessVersion ?? "-"}) kind=${kindLabel} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${nativeInfo}${tool}${attInfo}${replacesInfo}${summaryInfo}`;
-}
-
-function formatTranscriptIndexLines(
-  entries: readonly TranscriptEntryIndex[],
-  totalCount: number,
-  nextCursor: string | undefined,
-): string[] {
-  const header = `TranscriptEntries: showing=${String(entries.length)} total=${String(totalCount)}${nextCursor !== undefined ? ` nextCursor=${nextCursor}` : ""}`;
-  const lines: string[] = [header];
-  for (const entry of entries) {
-    lines.push(formatTranscriptEntryLine(entry));
-  }
-  return lines;
 }
 
 export function formatFailureLine(payload: {
@@ -487,41 +467,53 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
   const s = payload.session;
   const obs = s.observedTarget;
   const lines: [string, ...string[]] = [
-    `Session ${s.sessionId}: node=${s.nodeId} status=${s.summaryStatus} (lifecycle=${s.lifecycle}) turns=${String(s.turnCount)} gaps=${String(payload.transcriptGapsCount)}`,
+    `Session ${s.sessionId}: node=${s.nodeId} summary=${s.summaryStatus} (lifecycle=${s.lifecycle}) recoverable=${String(s.nativeContextRecoverable)} turns=${String(payload.turnsCount)} reportedTurns=${String(s.turnCount)} latestTurn=${s.latestTurnId ?? "none"}(${s.latestTurnStatus ?? "none"})`,
+    `Archive: mode=${s.archiveMode}${s.archiveHubUrl !== undefined ? ` hub=${toSingleSafeLine(s.archiveHubUrl, "-")}` : ""} nodeLastHeartbeatAt=${payload.nodeLastHeartbeatAt ?? "-"} createdAt=${s.createdAt} updatedAt=${s.updatedAt}${s.closedAt !== undefined ? ` closedAt=${s.closedAt}` : ""}`,
     `RequestedTarget: ${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} effort=${s.executionTarget.effort ?? "-"} (${s.effortSelection})`,
     `ObservedTarget: provider=${obs?.provider ?? "-"} model=${toSingleSafeLine(obs?.model, "-")} effort=${obs?.effort ?? "-"} version=${obs?.harnessVersion ?? "-"} nativeSession=${obs?.nativeSessionId ?? "-"}`,
   ];
   lines.push(...formatWorkspaceLines(s.workspace));
-  for (const turn of payload.turns) {
-    lines.push(...formatTurnLines(turn));
-  }
-  lines.push(...formatToolCallLines(payload.toolCalls));
-  lines.push(...formatUsageLedgerLines(payload.usageLedger));
   lines.push(
-    ...formatTranscriptIndexLines(
-      payload.transcriptEntries,
-      payload.transcriptEntriesTotalCount,
-      payload.nextTranscriptCursor,
-    ),
+    `Counts: turns=${String(payload.turnsCount)} toolCalls=${String(payload.toolCallsCount)} transcriptEntries=${String(payload.transcriptEntriesCount)} transcriptGaps=${String(payload.transcriptGapsCount)} milestones=${String(payload.milestonesCount)} usageLedger=${String(payload.usageLedgerCount)}`,
   );
+  if (payload.latestTurn !== undefined) {
+    lines.push(...formatLatestTurnSummaryLines(payload.latestTurn));
+  } else {
+    lines.push(
+      "LatestTurn: none (no archived turns recorded for this session)",
+    );
+  }
+  const inspectTargets = [
+    `star-hub turns ${s.sessionId}`,
+    ...(payload.latestTurn !== undefined
+      ? [`star-hub turn ${payload.latestTurn.turnId}`]
+      : s.latestTurnId !== undefined
+        ? [`star-hub turn ${s.latestTurnId}`]
+        : []),
+    `star-hub logs ${s.sessionId}`,
+    `star-hub ledger ${s.sessionId}`,
+    `star-hub tools ${s.sessionId}`,
+    `star-hub transcript ${s.sessionId}`,
+  ];
+  lines.push(`InspectMore: ${inspectTargets.join(" | ")}`);
   return text.lines(lines);
 }
 
 export function presentTurnDetailText(payload: HubTurnDetailResponse) {
-  const s = payload.session;
+  const ctx = payload.sessionContext;
+  const t = payload.turn;
   const lines: [string, ...string[]] = [
-    `Session ${s.sessionId}: node=${s.nodeId} status=${s.summaryStatus} (lifecycle=${s.lifecycle})`,
+    `Turn #${String(t.turnSeq)} (${t.turnId}): session=${ctx.sessionId} node=${ctx.nodeId} lifecycle=${ctx.lifecycle} status=${t.status} gap=${String(t.hasTranscriptGap)}`,
+    `Archive: mode=${ctx.archiveMode}${ctx.archiveHubUrl !== undefined ? ` hub=${toSingleSafeLine(ctx.archiveHubUrl, "-")}` : ""} nodeLastHeartbeatAt=${payload.nodeLastHeartbeatAt ?? "-"} startedAt=${t.startedAt} endedAt=${t.endedAt ?? "-"}`,
+    `SessionTarget: ${toSingleSafeLine(`${ctx.executionTarget.harness}/${ctx.executionTarget.model}`, "-")} effort=${ctx.executionTarget.effort ?? "-"} (${ctx.effortSelection})`,
   ];
-  lines.push(...formatWorkspaceLines(s.workspace));
-  lines.push(...formatTurnLines(payload.turn));
-  lines.push(...formatToolCallLines(payload.toolCalls));
-  lines.push(...formatUsageLedgerLines(payload.usageLedger));
+  lines.push(...formatWorkspaceLines(ctx.workspace));
+  lines.push(...formatTurnDetailLines(t));
   lines.push(
-    ...formatTranscriptIndexLines(
-      payload.transcriptEntries,
-      payload.transcriptEntriesTotalCount,
-      payload.nextTranscriptCursor,
-    ),
+    `Counts: toolCalls=${String(payload.toolCallsCount)} transcriptEntries=${String(payload.transcriptEntriesCount)} transcriptGaps=${String(payload.transcriptGapsCount)} milestones=${String(payload.milestonesCount)} usageLedger=${String(payload.usageLedgerCount)}`,
+  );
+  lines.push(
+    `InspectMore: star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub session ${ctx.sessionId}`,
   );
   return text.lines(lines);
 }

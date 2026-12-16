@@ -40,6 +40,7 @@ import {
   milestoneEventSchema,
 } from "./milestone.ts";
 import {
+  agentSessionLifecycleSchema,
   agentSessionSchema,
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
@@ -48,6 +49,8 @@ import {
 } from "./session.ts";
 import {
   effortSchema,
+  effortSelectionSchema,
+  executionTargetSchema,
   harnessSchema,
   modelSchema,
   observedTargetSchema,
@@ -69,6 +72,7 @@ import {
   reclaimedWorktreeEntrySchema,
   retainedWorktreeEntrySchema,
   workspaceModeSchema,
+  workspaceSchema,
   worktreeReclamationEvidenceSchema,
   worktreeRetentionReasonSchema,
 } from "./workspace.ts";
@@ -651,22 +655,6 @@ export const hubErrorBodySchema = z.object({
 });
 export type HubErrorBody = z.output<typeof hubErrorBodySchema>;
 
-export const hubTranscriptSliceQuerySchema = z.object({
-  cursor: z
-    .string()
-    .regex(/^\d+$/u, "cursor must be a non-negative integer.")
-    .transform(Number)
-    .optional(),
-  limit: z
-    .string()
-    .regex(/^[1-9]\d*$/u, "limit must be a positive integer.")
-    .transform(Number)
-    .optional(),
-});
-export type HubTranscriptSliceQuery = z.output<
-  typeof hubTranscriptSliceQuerySchema
->;
-
 export const hubNodeDetailResponseSchema = z.object({
   nodeId: nodeIdSchema,
   lastHeartbeatAt: isoTimestampSchema,
@@ -683,32 +671,60 @@ export type HubNodeDetailResponse = z.output<
   typeof hubNodeDetailResponseSchema
 >;
 
-export const hubSessionDetailResponseSchema = z.object({
-  session: agentSessionSchema,
-  turns: z.array(turnSchema),
-  latestTurn: turnSchema.optional(),
-  toolCalls: z.array(toolCallSchema),
-  transcriptEntries: z.array(transcriptEntryIndexSchema),
-  transcriptEntriesTotalCount: z.number().int().nonnegative(),
-  nextTranscriptCursor: z.string().min(1).optional(),
+/**
+ * Archived record and gap counts returned on Hub session and turn overviews so
+ * callers can drill down via `turns`, `logs`, `ledger`, `tools`, and `transcript`.
+ */
+export const hubRecordCountsSchema = z.object({
+  toolCallsCount: z.number().int().nonnegative(),
+  transcriptEntriesCount: z.number().int().nonnegative(),
   transcriptGapsCount: z.number().int().nonnegative(),
-  milestones: z.array(milestoneEventSchema),
-  usageLedger: z.array(usageLedgerEntrySchema),
+  milestonesCount: z.number().int().nonnegative(),
+  usageLedgerCount: z.number().int().nonnegative(),
+});
+export type HubRecordCounts = z.output<typeof hubRecordCountsSchema>;
+
+/**
+ * Compact Hub session overview without embedded turns, tool calls, milestones,
+ * usage ledger, or transcript index arrays.
+ */
+export const hubSessionDetailResponseSchema = hubRecordCountsSchema.extend({
+  session: agentSessionSchema,
+  nodeLastHeartbeatAt: isoTimestampSchema.optional(),
+  latestTurn: turnSummarySchema.optional(),
+  turnsCount: z.number().int().nonnegative(),
 });
 export type HubSessionDetailResponse = z.output<
   typeof hubSessionDetailResponseSchema
 >;
 
-export const hubTurnDetailResponseSchema = z.object({
-  session: agentSessionSchema,
+/**
+ * Static/lifecycle session context for `hubTurnDetailResponseSchema`.
+ * Intentionally omits `summaryStatus`, `latestTurnId`, and `latestTurnStatus`
+ * so inspecting an earlier turn never leaks later-turn state.
+ */
+export const hubTurnSessionContextSchema = z.object({
+  sessionId: sessionIdSchema,
+  nodeId: nodeIdSchema,
+  lifecycle: agentSessionLifecycleSchema,
+  executionTarget: executionTargetSchema,
+  effortSelection: effortSelectionSchema,
+  workspace: workspaceSchema,
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+});
+export type HubTurnSessionContext = z.output<
+  typeof hubTurnSessionContextSchema
+>;
+
+/**
+ * Single archived turn detail with static session context and per-turn counts,
+ * omitting embedded tool calls, milestones, usage ledger, and transcript arrays.
+ */
+export const hubTurnDetailResponseSchema = hubRecordCountsSchema.extend({
+  sessionContext: hubTurnSessionContextSchema,
+  nodeLastHeartbeatAt: isoTimestampSchema.optional(),
   turn: turnSchema,
-  toolCalls: z.array(toolCallSchema),
-  transcriptEntries: z.array(transcriptEntryIndexSchema),
-  transcriptEntriesTotalCount: z.number().int().nonnegative(),
-  nextTranscriptCursor: z.string().min(1).optional(),
-  transcriptGapsCount: z.number().int().nonnegative(),
-  milestones: z.array(milestoneEventSchema),
-  usageLedger: z.array(usageLedgerEntrySchema),
 });
 export type HubTurnDetailResponse = z.output<
   typeof hubTurnDetailResponseSchema

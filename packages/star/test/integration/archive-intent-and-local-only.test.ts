@@ -2326,9 +2326,33 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               const detailText = await detailRes.text();
               apiTexts.push(detailText);
               const detailJson = JSON.parse(detailText) as {
-                readonly turns: readonly { readonly turnId: string }[];
+                readonly turnsCount: number;
               };
-              for (const trn of detailJson.turns) {
+              const turnsRes = await fetch(
+                `${hub.realHubUrl}/api/v1/sessions/${encodeURIComponent(s.sessionId)}/turns?limit=1000`,
+                { headers: authHeaders },
+              );
+              assert.equal(turnsRes.status, 200);
+              const turnsText = await turnsRes.text();
+              apiTexts.push(turnsText);
+              const turnsJson = JSON.parse(turnsText) as {
+                readonly items: readonly { readonly turnId: string }[];
+              };
+              assert.equal(turnsJson.items.length, detailJson.turnsCount);
+              for (const subRoute of [
+                "tools?limit=1000",
+                "ledger?limit=1000",
+                "milestones?afterSeq=0",
+                "transcript?limit=1000",
+              ]) {
+                const subRes = await fetch(
+                  `${hub.realHubUrl}/api/v1/sessions/${encodeURIComponent(s.sessionId)}/${subRoute}`,
+                  { headers: authHeaders },
+                );
+                assert.equal(subRes.status, 200);
+                apiTexts.push(await subRes.text());
+              }
+              for (const trn of turnsJson.items) {
                 const trnRes = await fetch(
                   `${hub.realHubUrl}/api/v1/turns/${encodeURIComponent(trn.turnId)}`,
                   { headers: authHeaders },

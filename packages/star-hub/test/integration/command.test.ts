@@ -21,8 +21,15 @@ import { fileURLToPath } from "node:url";
 import type { HubApi } from "@star/api/rpc";
 import {
   buildSafeAttachmentExportPath,
+  canonicalSha256,
   hubExportRecordSchema,
+  hubSessionDetailResponseSchema,
+  hubTurnDetailResponseSchema,
+  ledgerPageResponseSchema,
   milestoneEventSchema,
+  toolCallDetailResponseSchema,
+  toolsPageResponseSchema,
+  transcriptPageResponseSchema,
   type HubDiagnostics,
   type HubExportRecord,
   type HubIngestBatchRequest,
@@ -244,7 +251,10 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       for (const badArgs of [
         ["unknown-cmd"],
         ["models", "--limit", "0"],
-        ["session", "ses_1", "--cursor", "abc"],
+        ["session", "ses_1", "--cursor", "0"],
+        ["session", "ses_1", "--limit", "10"],
+        ["turn", "trn_1", "--cursor", "0"],
+        ["turn", "trn_1", "--limit", "10"],
         ["nodes", "--output", "structured", "--output", "text"],
         ["nodes", "--output", "text", "--unknown-flag"],
         ["nodes", "--json"],
@@ -668,33 +678,66 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       );
       assert.equal(hubBCreatedText.stdout().includes("NextCursor:"), false);
 
-      // 7. On-demand session, turn, entry, and attachment reads (unknown/lost/thought variants/native_other).
+      // 7. On-demand slim session, turn, transcript/tools/ledger drill-downs, entry, and attachment reads.
       const sessionDetailRes = testRuntime({
         args: ["session", "ses_alpha_multi", "--output", "text"],
         env: envA,
       });
       assert.equal(await runCli(sessionDetailRes.runtime), 0);
-      assert.match(sessionDetailRes.stdout(), /thought \(full-text\)/u);
+      assert.match(sessionDetailRes.stdout(), /summary=lost/u);
+      assert.match(sessionDetailRes.stdout(), /turns=2/u);
+      assert.match(sessionDetailRes.stdout(), /transcriptGaps=1/u);
+      assert.match(sessionDetailRes.stdout(), /milestones=4/u);
       assert.match(
         sessionDetailRes.stdout(),
+        /star-hub transcript ses_alpha_multi/u,
+      );
+      assert.equal(
+        sessionDetailRes.stdout().includes("thought (full-text)"),
+        false,
+      );
+
+      const alphaTranscriptTextRes = testRuntime({
+        args: ["transcript", "ses_alpha_multi", "--output", "text"],
+        env: envA,
+      });
+      assert.equal(await runCli(alphaTranscriptTextRes.runtime), 0);
+      assert.match(alphaTranscriptTextRes.stdout(), /thought \(full-text\)/u);
+      assert.match(
+        alphaTranscriptTextRes.stdout(),
         /thought_summary \(summary-only\)/u,
       );
-      assert.match(sessionDetailRes.stdout(), /omittedBytes=4096/u);
-      assert.match(sessionDetailRes.stdout(), /parent=tc_alpha_parent/u);
-      assert.match(sessionDetailRes.stdout(), /status=lost/u);
+      assert.match(alphaTranscriptTextRes.stdout(), /omittedBytes=4096/u);
+
+      const alphaToolsTextRes = testRuntime({
+        args: ["tools", "ses_alpha_multi", "--output", "text"],
+        env: envA,
+      });
+      assert.equal(await runCli(alphaToolsTextRes.runtime), 0);
+      assert.match(alphaToolsTextRes.stdout(), /parent=tc_alpha_parent/u);
 
       const unknownSessionRes = testRuntime({
         args: ["session", "ses_alpha_unknown", "--output", "text"],
         env: envA,
       });
       assert.equal(await runCli(unknownSessionRes.runtime), 0);
-      assert.match(unknownSessionRes.stdout(), /status=unknown/u);
+      assert.match(unknownSessionRes.stdout(), /summary=unknown/u);
+      assert.equal(
+        unknownSessionRes.stdout().includes("thought (counts-only/no-text)"),
+        false,
+      );
+
+      const unknownTranscriptTextRes = testRuntime({
+        args: ["transcript", "ses_alpha_unknown", "--output", "text"],
+        env: envA,
+      });
+      assert.equal(await runCli(unknownTranscriptTextRes.runtime), 0);
       assert.match(
-        unknownSessionRes.stdout(),
+        unknownTranscriptTextRes.stdout(),
         /thought \(counts-only\/no-text\)/u,
       );
       assert.match(
-        unknownSessionRes.stdout(),
+        unknownTranscriptTextRes.stdout(),
         /nativeType=codex\.vendor_telemetry/u,
       );
 
@@ -725,29 +768,57 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(nodeDetail.sessionsCount, 3);
 
       const sessionJsonRes = testRuntime({
-        args: ["session", "ses_alpha_multi", "--cursor", "1", "--limit", "2"],
+        args: ["session", "ses_alpha_multi"],
         env: envA,
       });
       assert.equal(await runCli(sessionJsonRes.runtime), 0);
-      const sessionJson = parseStructuredData<HubSessionDetailResponse>(
-        sessionJsonRes.stdout(),
+      assert.equal(sessionJsonRes.stdout().includes(LARGE_SECRET_BODY), false);
+      const sessionJson = hubSessionDetailResponseSchema.parse(
+        parseStructuredData<HubSessionDetailResponse>(sessionJsonRes.stdout()),
       );
       assert.equal(sessionJson.session.summaryStatus, "lost");
-      assert.equal(sessionJson.transcriptEntries.length, 2);
-      assert.equal(sessionJson.transcriptEntries[0]?.sequence, 2);
+      assert.equal(sessionJson.turnsCount, 2);
+      assert.equal(sessionJson.latestTurn?.turnId, "trn_alpha_2");
+      assert.equal(sessionJson.toolCallsCount, 2);
+      assert.equal(sessionJson.transcriptEntriesCount, 6);
+      assert.equal(sessionJson.transcriptGapsCount, 1);
+      assert.equal(sessionJson.milestonesCount, 4);
+      assert.equal(sessionJson.usageLedgerCount, 1);
+      assert.equal(Object.hasOwn(sessionJson, "turns"), false);
+      assert.equal(Object.hasOwn(sessionJson, "toolCalls"), false);
+      assert.equal(Object.hasOwn(sessionJson, "transcriptEntries"), false);
+      assert.equal(Object.hasOwn(sessionJson, "nextTranscriptCursor"), false);
+      assert.equal(Object.hasOwn(sessionJson, "milestones"), false);
+      assert.equal(Object.hasOwn(sessionJson, "usageLedger"), false);
 
       const turnJsonRes = testRuntime({
         args: ["turn", "trn_alpha_1"],
         env: envA,
       });
       assert.equal(await runCli(turnJsonRes.runtime), 0);
-      const turnJson = parseStructuredData<HubTurnDetailResponse>(
-        turnJsonRes.stdout(),
+      const turnJson = hubTurnDetailResponseSchema.parse(
+        parseStructuredData<HubTurnDetailResponse>(turnJsonRes.stdout()),
       );
       assert.equal(turnJson.turn.turnId, "trn_alpha_1");
-      assert.equal(turnJson.toolCalls.length, 2);
+      assert.equal(turnJson.sessionContext.sessionId, "ses_alpha_multi");
+      assert.equal(turnJson.toolCallsCount, 2);
+      assert.equal(turnJson.usageLedgerCount, 1);
+      assert.equal(Object.hasOwn(turnJson, "session"), false);
+      assert.equal(Object.hasOwn(turnJson, "toolCalls"), false);
+      assert.equal(Object.hasOwn(turnJson, "transcriptEntries"), false);
+      assert.equal(Object.hasOwn(turnJson, "milestones"), false);
+      assert.equal(Object.hasOwn(turnJson, "usageLedger"), false);
+
+      const turn1LedgerJsonRes = testRuntime({
+        args: ["ledger", "trn_alpha_1"],
+        env: envA,
+      });
+      assert.equal(await runCli(turn1LedgerJsonRes.runtime), 0);
+      const turn1Ledger = ledgerPageResponseSchema.parse(
+        parseStructuredData(turn1LedgerJsonRes.stdout()),
+      );
       assert.equal(
-        turnJson.usageLedger[0]?.cost?.source,
+        turn1Ledger.items[0]?.cost?.source,
         "harness_reported_actual",
       );
 
@@ -2730,7 +2801,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
   );
 
   void it(
-    "renders interrupted thought fragments, summaries, counts-only, and gap entries truthfully via session, turn, and entry CLI commands",
+    "renders interrupted thought fragments, summaries, counts-only, and gap entries truthfully via transcript and entry while keeping session and turn overviews slim",
     { timeout: 30_000 },
     async (t) => {
       const hub = await startBuiltHubServer();
@@ -2921,14 +2992,38 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         env,
       });
       assert.equal(await runCli(sessionText.runtime), 0);
+      assert.match(sessionText.stdout(), /transcriptEntries=5/u);
+      assert.match(sessionText.stdout(), /transcriptGaps=1/u);
+      assert.equal(
+        sessionText.stdout().includes("ent_th_partial_delta"),
+        false,
+      );
 
       const turnText = testRuntime({
         args: ["turn", "trn_thought_cli", "--output", "text"],
         env,
       });
       assert.equal(await runCli(turnText.runtime), 0);
+      assert.match(turnText.stdout(), /transcriptEntries=5/u);
+      assert.match(turnText.stdout(), /transcriptGaps=1/u);
+      assert.equal(turnText.stdout().includes("ent_th_partial_delta"), false);
 
-      for (const output of [sessionText.stdout(), turnText.stdout()]) {
+      const sessionTranscriptText = testRuntime({
+        args: ["transcript", "ses_thought_cli", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(sessionTranscriptText.runtime), 0);
+
+      const turnTranscriptText = testRuntime({
+        args: ["transcript", "trn_thought_cli", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(turnTranscriptText.runtime), 0);
+
+      for (const output of [
+        sessionTranscriptText.stdout(),
+        turnTranscriptText.stdout(),
+      ]) {
         const lines = output.split("\n");
         const partialLine = lines.find((l) =>
           l.includes("ent_th_partial_delta"),
@@ -4713,6 +4808,606 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(
         parseStructuredFailure(managedRun.stderr()).data.code,
         "MANAGED_RECURSION_FORBIDDEN",
+      );
+    },
+  );
+
+  void it(
+    "keeps star-hub session/turn details bounded across long growing sessions, isolates historical turns from latest-turn state, handles empty sessions, and supports full offline-node drill-down",
+    { timeout: 30_000 },
+    async (t) => {
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        await hub.stop();
+      });
+
+      const api = hc<HubApi>(hub.baseUrl);
+      const env = {
+        STAR_HUB_READ_URL: hub.baseUrl,
+        STAR_HUB_READ_TOKEN: hub.readToken,
+      };
+      const t0 = "2026-12-16T03:00:00.000Z";
+      const t1 = "2026-12-16T03:10:00.000Z";
+      const target = { harness: "codex", model: "gpt-5.4" };
+      const ws = {
+        mode: "inherit" as const,
+        requestedCwd: "/repo",
+        effectiveCwd: "/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      };
+
+      // 1. Known empty session.
+      const emptySes = {
+        sessionId: "ses_cli_empty",
+        nodeId: "node-offline-1",
+        lifecycle: "open" as const,
+        summaryStatus: "created" as const,
+        executionTarget: target,
+        effortSelection: "harness_default" as const,
+        workspace: ws,
+        archiveMode: "hub" as const,
+        nativeContextRecoverable: true,
+        turnCount: 0,
+        createdAt: t0,
+        updatedAt: t0,
+      };
+      const emptyMil = {
+        milestoneId: "mil_cli_empty_created",
+        sessionId: "ses_cli_empty",
+        sequence: 1,
+        kind: "session.created" as const,
+        observedAt: t0,
+        summary: "Session created",
+      };
+      const emptyIngest = await api.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-offline-1",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              { factHash: canonicalSha256(emptySes), session: emptySes },
+            ],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [
+              { factHash: canonicalSha256(emptyMil), milestone: emptyMil },
+            ],
+            usageLedger: [],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(emptyIngest.status, 200);
+
+      const emptySesCli = testRuntime({
+        args: ["session", "ses_cli_empty"],
+        env,
+      });
+      assert.equal(await runCli(emptySesCli.runtime), 0);
+      const emptySesData = hubSessionDetailResponseSchema.parse(
+        parseStructuredData(emptySesCli.stdout()),
+      );
+      assert.equal(emptySesData.turnsCount, 0);
+      assert.equal(emptySesData.latestTurn, undefined);
+      assert.equal(emptySesData.milestonesCount, 1);
+
+      const emptySesText = testRuntime({
+        args: ["session", "ses_cli_empty", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(emptySesText.runtime), 0);
+      assert.match(emptySesText.stdout(), /turns=0/u);
+      assert.match(emptySesText.stdout(), /LatestTurn: none/u);
+      assert.match(emptySesText.stdout(), /milestones=1/u);
+
+      // 2. Long session starting with Turn 1, then growing by 55 turns + tool calls + large transcript entries.
+      const turn1Prompt = "HISTORICAL_TURN_1_PROMPT";
+      const turn1Reply = "HISTORICAL_TURN_1_REPLY";
+      const turn1PromptBuf = Buffer.from(turn1Prompt, "utf8");
+      const turn1ReplyBuf = Buffer.from(turn1Reply, "utf8");
+      const tc1InBuf = Buffer.from('{"path":"src/index.ts"}', "utf8");
+      const tc1OutBuf = Buffer.from("export const ok = true;", "utf8");
+      const sesV1 = {
+        sessionId: "ses_cli_long",
+        nodeId: "node-offline-1",
+        lifecycle: "open" as const,
+        summaryStatus: "idle" as const,
+        executionTarget: target,
+        effortSelection: "harness_default" as const,
+        workspace: ws,
+        archiveMode: "hub" as const,
+        nativeContextRecoverable: true,
+        turnCount: 1,
+        latestTurnId: "trn_cli_001",
+        latestTurnStatus: "completed" as const,
+        createdAt: t0,
+        updatedAt: t0,
+      };
+      const turn1 = {
+        turnId: "trn_cli_001",
+        sessionId: "ses_cli_long",
+        turnSeq: 1,
+        status: "completed" as const,
+        requestedTarget: target,
+        effortSelection: "harness_default" as const,
+        promptText: turn1Prompt,
+        resultText: turn1Reply,
+        hasTranscriptGap: false,
+        startedAt: t0,
+        endedAt: t0,
+      };
+      const ent1In = {
+        entryId: "ent_cli_tc1_in",
+        sessionId: "ses_cli_long",
+        sequence: 1,
+        turnId: "trn_cli_001",
+        observedAt: t0,
+        source: "harness" as const,
+        harness: "codex",
+        kind: "tool_call" as const,
+        toolCallId: "tc_cli_1",
+        role: "standalone" as const,
+        contentBlobHash: sha256Hex(tc1InBuf),
+        byteLength: tc1InBuf.byteLength,
+        completeness: "complete" as const,
+      };
+      const ent1Out = {
+        entryId: "ent_cli_tc1_out",
+        sessionId: "ses_cli_long",
+        sequence: 2,
+        turnId: "trn_cli_001",
+        observedAt: t0,
+        source: "harness" as const,
+        harness: "codex",
+        kind: "native_other" as const,
+        toolCallId: "tc_cli_1",
+        role: "standalone" as const,
+        contentBlobHash: sha256Hex(tc1OutBuf),
+        byteLength: tc1OutBuf.byteLength,
+        completeness: "complete" as const,
+      };
+      const tc1 = {
+        toolCallId: "tc_cli_1",
+        sessionId: "ses_cli_long",
+        turnId: "trn_cli_001",
+        toolName: "read_file",
+        status: "completed" as const,
+        startedAt: t0,
+        endedAt: t0,
+        durationMs: 3,
+        inputEntryId: "ent_cli_tc1_in",
+        outputEntryId: "ent_cli_tc1_out",
+        completeness: "complete" as const,
+      };
+      const milSesStart = {
+        milestoneId: "mil_cli_ses_created",
+        sessionId: "ses_cli_long",
+        sequence: 1,
+        kind: "session.created" as const,
+        observedAt: t0,
+        summary: "Long CLI session created",
+      };
+      const milT1 = {
+        milestoneId: "mil_cli_t1",
+        sessionId: "ses_cli_long",
+        sequence: 2,
+        turnId: "trn_cli_001",
+        kind: "turn.status_changed" as const,
+        turnStatus: "completed" as const,
+        observedAt: t0,
+        summary: "Turn 1 done",
+      };
+      const ldg1 = {
+        ledgerId: "ldg_cli_1",
+        nodeId: "node-offline-1",
+        sessionId: "ses_cli_long",
+        turnId: "trn_cli_001",
+        harness: "codex",
+        observedAt: t0,
+        tokens: { totalTokens: 88 },
+      };
+
+      const seedT1 = await api.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-offline-1",
+            sentAt: t0,
+            blobs: [
+              {
+                blobHash: sha256Hex(turn1PromptBuf),
+                byteLength: turn1PromptBuf.byteLength,
+                encoding: "base64",
+                contentBase64: turn1PromptBuf.toString("base64"),
+              },
+              {
+                blobHash: sha256Hex(turn1ReplyBuf),
+                byteLength: turn1ReplyBuf.byteLength,
+                encoding: "base64",
+                contentBase64: turn1ReplyBuf.toString("base64"),
+              },
+              {
+                blobHash: sha256Hex(tc1InBuf),
+                byteLength: tc1InBuf.byteLength,
+                encoding: "base64",
+                contentBase64: tc1InBuf.toString("base64"),
+              },
+              {
+                blobHash: sha256Hex(tc1OutBuf),
+                byteLength: tc1OutBuf.byteLength,
+                encoding: "base64",
+                contentBase64: tc1OutBuf.toString("base64"),
+              },
+            ],
+            attachments: [],
+            sessions: [{ factHash: canonicalSha256(sesV1), session: sesV1 }],
+            turns: [{ factHash: canonicalSha256(turn1), turn: turn1 }],
+            transcriptEntries: [
+              { factHash: canonicalSha256(ent1In), entry: ent1In },
+              { factHash: canonicalSha256(ent1Out), entry: ent1Out },
+            ],
+            toolCalls: [{ factHash: canonicalSha256(tc1), toolCall: tc1 }],
+            milestones: [
+              {
+                factHash: canonicalSha256(milSesStart),
+                milestone: milSesStart,
+              },
+              { factHash: canonicalSha256(milT1), milestone: milT1 },
+            ],
+            usageLedger: [{ factHash: canonicalSha256(ldg1), entry: ldg1 }],
+            quotaSnapshots: [],
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(seedT1.status, 200);
+
+      const initialSesCli = testRuntime({
+        args: ["session", "ses_cli_long"],
+        env,
+      });
+      assert.equal(await runCli(initialSesCli.runtime), 0);
+      const initialTurn1Cli = testRuntime({
+        args: ["turn", "trn_cli_001"],
+        env,
+      });
+      assert.equal(await runCli(initialTurn1Cli.runtime), 0);
+
+      // Append 55 turns + large transcript bodies + tool calls + ledger + session-level closing milestone.
+      const largeFiller = "HUGE_UNRELATED_TRANSCRIPT_TEXT_".repeat(120);
+      const largeFillerBuf = Buffer.from(largeFiller, "utf8");
+      const largeFillerHash = sha256Hex(largeFillerBuf);
+      const blobs = new Map<string, Buffer>([
+        [largeFillerHash, largeFillerBuf],
+      ]);
+      const extraTurns: HubIngestBatchRequest["turns"][number][] = [];
+      const extraEntries: HubIngestBatchRequest["transcriptEntries"][number][] =
+        [];
+      const extraTools: HubIngestBatchRequest["toolCalls"][number][] = [];
+      const extraMilestones: HubIngestBatchRequest["milestones"][number][] = [];
+      const extraLedger: HubIngestBatchRequest["usageLedger"][number][] = [];
+      let txSeq = 3;
+      let milSeq = 3;
+
+      for (let i = 2; i <= 56; i += 1) {
+        const turnId = `trn_cli_${String(i).padStart(3, "0")}`;
+        const isFinal = i === 56;
+        const promptText = isFinal
+          ? `FINAL_TURN_PROMPT_LEAK_GUARD_${largeFiller}`
+          : `TURN_${String(i)}_PROMPT_${largeFiller}`;
+        const resultText = `TURN_${String(i)}_REPLY_${largeFiller}`;
+        const pBuf = Buffer.from(promptText, "utf8");
+        blobs.set(sha256Hex(pBuf), pBuf);
+        if (!isFinal) {
+          const rBuf = Buffer.from(resultText, "utf8");
+          blobs.set(sha256Hex(rBuf), rBuf);
+        }
+        const turnObj = {
+          turnId,
+          sessionId: "ses_cli_long",
+          turnSeq: i,
+          status: isFinal ? ("failed" as const) : ("completed" as const),
+          requestedTarget: target,
+          effortSelection: "harness_default" as const,
+          promptText,
+          ...(isFinal ? {} : { resultText }),
+          ...(isFinal
+            ? {
+                error: {
+                  code: "harness_error" as const,
+                  message: "FINAL_TURN_ERROR_LEAK_GUARD",
+                },
+              }
+            : {}),
+          hasTranscriptGap: isFinal,
+          startedAt: t1,
+          endedAt: t1,
+        };
+        extraTurns.push({ factHash: canonicalSha256(turnObj), turn: turnObj });
+
+        const entObj = {
+          entryId: `ent_cli_${String(txSeq)}`,
+          sessionId: "ses_cli_long",
+          sequence: txSeq++,
+          turnId,
+          observedAt: t1,
+          source: "harness" as const,
+          harness: "codex",
+          kind: "assistant_message" as const,
+          role: "final" as const,
+          contentBlobHash: largeFillerHash,
+          byteLength: largeFillerBuf.byteLength,
+          completeness: "complete" as const,
+        };
+        extraEntries.push({
+          factHash: canonicalSha256(entObj),
+          entry: entObj,
+        });
+
+        const tcObj = {
+          toolCallId: `tc_cli_${String(i)}`,
+          sessionId: "ses_cli_long",
+          turnId,
+          toolName: "shell",
+          status: "completed" as const,
+          startedAt: t1,
+          endedAt: t1,
+          durationMs: 2,
+          completeness: "complete" as const,
+        };
+        extraTools.push({ factHash: canonicalSha256(tcObj), toolCall: tcObj });
+
+        const milObj = {
+          milestoneId: `mil_cli_${String(i)}`,
+          sessionId: "ses_cli_long",
+          sequence: milSeq++,
+          turnId,
+          kind: "turn.status_changed" as const,
+          turnStatus: isFinal ? ("failed" as const) : ("completed" as const),
+          observedAt: t1,
+          summary: `Turn ${String(i)} settled`,
+        };
+        extraMilestones.push({
+          factHash: canonicalSha256(milObj),
+          milestone: milObj,
+        });
+
+        const ldgObj = {
+          ledgerId: `ldg_cli_${String(i)}`,
+          nodeId: "node-offline-1",
+          sessionId: "ses_cli_long",
+          turnId,
+          harness: "codex",
+          observedAt: t1,
+          tokens: { totalTokens: 100 + i },
+        };
+        extraLedger.push({
+          factHash: canonicalSha256(ldgObj),
+          entry: ldgObj,
+        });
+      }
+
+      const milSesEnd = {
+        milestoneId: "mil_cli_ses_closed",
+        sessionId: "ses_cli_long",
+        sequence: milSeq++,
+        kind: "session.closed" as const,
+        observedAt: t1,
+        summary: "Long CLI session closed",
+      };
+      extraMilestones.push({
+        factHash: canonicalSha256(milSesEnd),
+        milestone: milSesEnd,
+      });
+      const sesClosed = {
+        ...sesV1,
+        lifecycle: "closed" as const,
+        summaryStatus: "closed" as const,
+        nativeContextRecoverable: false,
+        turnCount: 56,
+        latestTurnId: "trn_cli_056",
+        latestTurnStatus: "failed" as const,
+        updatedAt: t1,
+        closedAt: t1,
+      };
+      const appendRes = await api.api.v1.ingest.batch.$post(
+        {
+          json: {
+            nodeId: "node-offline-1",
+            sentAt: t1,
+            blobs: [...blobs.entries()].map(([blobHash, buf]) => ({
+              blobHash,
+              byteLength: buf.byteLength,
+              encoding: "base64" as const,
+              contentBase64: buf.toString("base64"),
+            })),
+            attachments: [],
+            sessions: [
+              { factHash: canonicalSha256(sesClosed), session: sesClosed },
+            ],
+            turns: extraTurns,
+            transcriptEntries: extraEntries,
+            toolCalls: extraTools,
+            milestones: extraMilestones,
+            usageLedger: extraLedger,
+            quotaSnapshots: [],
+          },
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(appendRes.status, 200);
+
+      // 3. Check star-hub session & turn 1 sizes remain bounded and free of unrelated history / final-turn bleed.
+      const finalSesCli = testRuntime({
+        args: ["session", "ses_cli_long"],
+        env,
+      });
+      assert.equal(await runCli(finalSesCli.runtime), 0);
+      assert.equal(
+        finalSesCli.stdout().includes("HUGE_UNRELATED_TRANSCRIPT_TEXT_"),
+        false,
+      );
+      assert.equal(
+        finalSesCli.stdout().includes("FINAL_TURN_PROMPT_LEAK_GUARD"),
+        false,
+      );
+      assert.equal(finalSesCli.stdout().includes(turn1Prompt), false);
+      assert.equal(finalSesCli.stdout().includes(turn1Reply), false);
+      assert.ok(
+        Math.abs(
+          Buffer.byteLength(finalSesCli.stdout(), "utf8") -
+            Buffer.byteLength(initialSesCli.stdout(), "utf8"),
+        ) < 512,
+      );
+      const finalSesData = hubSessionDetailResponseSchema.parse(
+        parseStructuredData(finalSesCli.stdout()),
+      );
+      assert.equal(finalSesData.turnsCount, 56);
+      assert.equal(finalSesData.latestTurn?.turnId, "trn_cli_056");
+      assert.equal(finalSesData.latestTurn?.status, "failed");
+      assert.equal(finalSesData.toolCallsCount, 56);
+      assert.equal(finalSesData.transcriptEntriesCount, 57);
+      assert.equal(finalSesData.milestonesCount, 58);
+      assert.equal(finalSesData.usageLedgerCount, 56);
+
+      const finalTurn1Cli = testRuntime({
+        args: ["turn", "trn_cli_001"],
+        env,
+      });
+      assert.equal(await runCli(finalTurn1Cli.runtime), 0);
+      assert.equal(
+        finalTurn1Cli.stdout().includes("HUGE_UNRELATED_TRANSCRIPT_TEXT_"),
+        false,
+      );
+      assert.equal(
+        finalTurn1Cli.stdout().includes("FINAL_TURN_PROMPT_LEAK_GUARD"),
+        false,
+      );
+      assert.equal(
+        finalTurn1Cli.stdout().includes("FINAL_TURN_ERROR_LEAK_GUARD"),
+        false,
+      );
+      assert.equal(finalTurn1Cli.stdout().includes("trn_cli_056"), false);
+      assert.equal(finalTurn1Cli.stdout().includes("summaryStatus"), false);
+      assert.equal(finalTurn1Cli.stdout().includes("latestTurn"), false);
+      assert.ok(
+        Math.abs(
+          Buffer.byteLength(finalTurn1Cli.stdout(), "utf8") -
+            Buffer.byteLength(initialTurn1Cli.stdout(), "utf8"),
+        ) < 64,
+      );
+      const finalTurn1Data = hubTurnDetailResponseSchema.parse(
+        parseStructuredData(finalTurn1Cli.stdout()),
+      );
+      assert.equal(finalTurn1Data.turn.promptText, turn1Prompt);
+      assert.equal(finalTurn1Data.turn.resultText, turn1Reply);
+      assert.equal(finalTurn1Data.turn.status, "completed");
+
+      const finalTurn1Text = testRuntime({
+        args: ["turn", "trn_cli_001", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(finalTurn1Text.runtime), 0);
+      assert.equal(finalTurn1Text.stdout().includes("trn_cli_056"), false);
+      assert.equal(
+        finalTurn1Text.stdout().includes("FINAL_TURN_ERROR_LEAK_GUARD"),
+        false,
+      );
+      assert.match(
+        finalTurn1Text.stdout(),
+        /Prompt: HISTORICAL_TURN_1_PROMPT/u,
+      );
+      assert.match(finalTurn1Text.stdout(), /Result: HISTORICAL_TURN_1_REPLY/u);
+
+      // 4. Drill down from returned IDs without any local node/daemon:
+      // turns, logs (including session-level null-turnId milestones), ledger, tools, tool, transcript.
+      const sesIdFromDetail = finalSesData.session.sessionId;
+      const turn1IdFromDetail = finalTurn1Data.turn.turnId;
+
+      const turnsDrill = testRuntime({
+        args: ["turns", sesIdFromDetail, "--limit", "100"],
+        env,
+      });
+      assert.equal(await runCli(turnsDrill.runtime), 0);
+      const turnsPage = turnsPageResponseSchema.parse(
+        parseStructuredData(turnsDrill.stdout()),
+      );
+      assert.equal(turnsPage.items.length, 56);
+
+      const logsDrill = testRuntime({
+        args: ["logs", sesIdFromDetail, "--after-seq", "0"],
+        env,
+      });
+      assert.equal(await runCli(logsDrill.runtime), 0);
+      const logEvents = logsDrill
+        .stdout()
+        .trim()
+        .split(/\r?\n/u)
+        .filter(Boolean)
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              readonly kind: string;
+              readonly data?: MilestoneEvent;
+            },
+        )
+        .filter((item) => item.kind === "record")
+        .map((item) => milestoneEventSchema.parse(item.data));
+      assert.equal(logEvents.length, 58);
+      const sessionOnlyMilestones = logEvents.filter(
+        (m) => m.turnId === undefined,
+      );
+      assert.deepStrictEqual(
+        sessionOnlyMilestones.map((m) => m.kind),
+        ["session.created", "session.closed"],
+      );
+
+      const ledgerDrill = testRuntime({
+        args: ["ledger", turn1IdFromDetail],
+        env,
+      });
+      assert.equal(await runCli(ledgerDrill.runtime), 0);
+      const ledgerPage = ledgerPageResponseSchema.parse(
+        parseStructuredData(ledgerDrill.stdout()),
+      );
+      assert.equal(ledgerPage.items[0]?.ledgerId, "ldg_cli_1");
+
+      const toolsDrill = testRuntime({
+        args: ["tools", turn1IdFromDetail],
+        env,
+      });
+      assert.equal(await runCli(toolsDrill.runtime), 0);
+      const toolsPage = toolsPageResponseSchema.parse(
+        parseStructuredData(toolsDrill.stdout()),
+      );
+      assert.equal(toolsPage.items[0]?.toolCallId, "tc_cli_1");
+
+      const toolDrill = testRuntime({
+        args: ["tool", turn1IdFromDetail, toolsPage.items[0].toolCallId],
+        env,
+      });
+      assert.equal(await runCli(toolDrill.runtime), 0);
+      const toolDetail = toolCallDetailResponseSchema.parse(
+        parseStructuredData(toolDrill.stdout()),
+      );
+      assert.equal(toolDetail.input.contentText, '{"path":"src/index.ts"}');
+      assert.equal(toolDetail.output.contentText, "export const ok = true;");
+
+      const transcriptDrill = testRuntime({
+        args: ["transcript", turn1IdFromDetail],
+        env,
+      });
+      assert.equal(await runCli(transcriptDrill.runtime), 0);
+      const txPage = transcriptPageResponseSchema.parse(
+        parseStructuredData(transcriptDrill.stdout()),
+      );
+      assert.deepStrictEqual(
+        txPage.items.map((e) => e.entryId),
+        ["ent_cli_tc1_in", "ent_cli_tc1_out"],
       );
     },
   );

@@ -35,10 +35,6 @@ const positiveIntStringSchema = z
   .string()
   .regex(/^[1-9]\d*$/u, "Must be a positive integer.");
 
-const nonNegIntStringSchema = z
-  .string()
-  .regex(/^\d+$/u, "Must be a non-negative integer.");
-
 const connectionInputShape = {
   hubUrl: z.string().trim().min(1).optional(),
   token: z.string().trim().min(1).optional(),
@@ -86,15 +82,11 @@ export const turnsInputSchema = z.object({
 
 export const sessionDetailInputSchema = z.object({
   sessionId: sessionIdSchema,
-  cursor: nonNegIntStringSchema.optional(),
-  limit: positiveIntStringSchema.optional(),
   ...connectionInputShape,
 });
 
 export const turnDetailInputSchema = z.object({
   turnId: turnIdSchema,
-  cursor: nonNegIntStringSchema.optional(),
-  limit: positiveIntStringSchema.optional(),
   ...connectionInputShape,
 });
 

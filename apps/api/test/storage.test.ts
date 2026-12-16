@@ -572,9 +572,13 @@ void describe("HubStorage SQLite archive engine", () => {
         }
 
         const projectedTurn = storage.getTurnDetail("trn_imm")!.turn;
-        const projectedToolCall = storage
-          .getTurnDetail("trn_imm")!
-          .toolCalls.find((tc) => tc.toolCallId === "tc_imm")!;
+        const toolDetailImm = storage.getTurnToolCallDetail(
+          "trn_imm",
+          "tc_imm",
+        );
+        assert.equal(toolDetailImm.kind, "ok");
+        const { childToolCallIds: _ignoredImm, ...projectedToolCall } =
+          toolDetailImm.detail.toolCall;
         assert.equal(projectedTurn.promptText, "Hello");
         assert.equal(projectedTurn.resultText, "World");
         assert.equal(projectedTurn.observedTarget?.nativeSessionId, "thr_1");
@@ -1018,13 +1022,16 @@ void describe("HubStorage SQLite archive engine", () => {
           assert.equal(parentBackfill.ack.conflicts.length, 0);
         }
 
-        const refined = storage
-          .getTurnDetail("trn_tc")!
-          .toolCalls.find((tc) => tc.toolCallId === "tc_refine");
-        assert.equal(refined?.toolName, "read");
-        assert.equal(refined?.inputEntryId, "ent_in_real");
-        assert.equal(refined?.outputEntryId, "ent_out_final");
-        assert.equal(refined?.parentToolCallId, "tc_parent");
+        const refinedDetail = storage.getTurnToolCallDetail(
+          "trn_tc",
+          "tc_refine",
+        );
+        assert.equal(refinedDetail.kind, "ok");
+        const refined = refinedDetail.detail.toolCall;
+        assert.equal(refined.toolName, "read");
+        assert.equal(refined.inputEntryId, "ent_in_real");
+        assert.equal(refined.outputEntryId, "ent_out_final");
+        assert.equal(refined.parentToolCallId, "tc_parent");
 
         // Post-terminal mutation of toolName/outputEntryId must conflict cleanly.
         const postTerminalTamper = storage.ingestBatch({

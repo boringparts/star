@@ -9,6 +9,7 @@ import { after, before, describe, it } from "node:test";
 import {
   hubIngestBatchAckSchema,
   hubSessionDetailResponseSchema,
+  transcriptPageResponseSchema,
   transcriptRecordSchema,
   type HubIngestBatchRequest,
 } from "@star/protocol";
@@ -344,10 +345,22 @@ void describe("Standalone Hub Compose deployment", () => {
         await sessionAfterRestartRes.json(),
       );
       assert.equal(sessionAfterRestart.session.sessionId, sessionId);
-      assert.equal(sessionAfterRestart.turns.length, 1);
-      assert.equal(sessionAfterRestart.turns[0]?.turnId, turnId);
-      assert.equal(sessionAfterRestart.transcriptEntries.length, 1);
-      assert.equal(sessionAfterRestart.transcriptEntries[0]?.entryId, entryId);
+      assert.equal(sessionAfterRestart.turnsCount, 1);
+      assert.equal(sessionAfterRestart.latestTurn?.turnId, turnId);
+      assert.equal(sessionAfterRestart.transcriptEntriesCount, 1);
+
+      const transcriptAfterRestartRes = await fetch(
+        `${primaryHub.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript`,
+        {
+          headers: { authorization: `Bearer ${customReadToken}` },
+        },
+      );
+      assert.equal(transcriptAfterRestartRes.status, 200);
+      const transcriptAfterRestart = transcriptPageResponseSchema.parse(
+        await transcriptAfterRestartRes.json(),
+      );
+      assert.equal(transcriptAfterRestart.items.length, 1);
+      assert.equal(transcriptAfterRestart.items[0]?.entryId, entryId);
 
       const entryAfterRestartRes = await fetch(
         `${primaryHub.baseUrl}/api/v1/transcript-entries/${encodeURIComponent(entryId)}`,

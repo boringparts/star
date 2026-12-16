@@ -27,7 +27,10 @@ import {
   type HubIngestBatchRequest,
   type HubNodeDetailResponse,
   type HubSessionDetailResponse,
+  type TranscriptEntryIndex,
   type TranscriptRecord,
+  type TranscriptToolCall,
+  type UsageLedgerEntry,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
@@ -50,6 +53,69 @@ const INGEST_TOKEN_A = "sync-ingest-token-a";
 const INGEST_TOKEN_B = "sync-ingest-token-b";
 const READ_TOKEN_A = "sync-read-token-a";
 const READ_TOKEN_B = "sync-read-token-b";
+
+async function fetchAllHubTranscriptEntries(
+  client: ReturnType<typeof hc<HubApi>>,
+  sessionId: string,
+): Promise<TranscriptEntryIndex[]> {
+  const items: TranscriptEntryIndex[] = [];
+  let cursor: string | undefined;
+  while (true) {
+    const res = await client.api.v1.sessions[":sessionId"].transcript.$get({
+      param: { sessionId },
+      query: { limit: "1000", ...(cursor !== undefined ? { cursor } : {}) },
+    });
+    assert.equal(res.status, 200);
+    const page = await res.json();
+    items.push(...page.items);
+    if (page.nextCursor === undefined) {
+      return items;
+    }
+    cursor = page.nextCursor;
+  }
+}
+
+async function fetchAllHubUsageLedger(
+  client: ReturnType<typeof hc<HubApi>>,
+  sessionId: string,
+): Promise<UsageLedgerEntry[]> {
+  const items: UsageLedgerEntry[] = [];
+  let cursor: string | undefined;
+  while (true) {
+    const res = await client.api.v1.sessions[":sessionId"].ledger.$get({
+      param: { sessionId },
+      query: { limit: "1000", ...(cursor !== undefined ? { cursor } : {}) },
+    });
+    assert.equal(res.status, 200);
+    const page = await res.json();
+    items.push(...page.items);
+    if (page.nextCursor === undefined) {
+      return items;
+    }
+    cursor = page.nextCursor;
+  }
+}
+
+async function fetchAllHubToolCalls(
+  client: ReturnType<typeof hc<HubApi>>,
+  sessionId: string,
+): Promise<TranscriptToolCall[]> {
+  const items: TranscriptToolCall[] = [];
+  let cursor: string | undefined;
+  while (true) {
+    const res = await client.api.v1.sessions[":sessionId"].tools.$get({
+      param: { sessionId },
+      query: { limit: "1000", ...(cursor !== undefined ? { cursor } : {}) },
+    });
+    assert.equal(res.status, 200);
+    const page = await res.json();
+    items.push(...page.items);
+    if (page.nextCursor === undefined) {
+      return items;
+    }
+    cursor = page.nextCursor;
+  }
+}
 
 function sha256Bytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -1380,7 +1446,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             };
 
             const assertStrictlyIncreasingSequence = (
-              entries: HubSessionDetailResponse["transcriptEntries"],
+              entries: readonly TranscriptEntryIndex[],
               label: string,
             ) => {
               assert.ok(
@@ -1398,24 +1464,28 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             };
 
             const hubCodex = await getHubSession(sidCodex);
-            assertStrictlyIncreasingSequence(
-              hubCodex.transcriptEntries,
-              "codex",
+            const codexEntries = await fetchAllHubTranscriptEntries(
+              hubARead,
+              sidCodex,
             );
+            const codexLedger = await fetchAllHubUsageLedger(
+              hubARead,
+              sidCodex,
+            );
+            assert.equal(hubCodex.transcriptEntriesCount, codexEntries.length);
+            assert.equal(hubCodex.usageLedgerCount, 1);
+            assertStrictlyIncreasingSequence(codexEntries, "codex");
             assert.equal(
-              hubCodex.usageLedger.length,
+              codexLedger.length,
               1,
               "Idempotent replay must create zero duplicate usage ledger rows",
             );
+            assert.equal(codexLedger[0]?.tokens?.reasoningOutputTokens, 4);
             assert.equal(
-              hubCodex.usageLedger[0]?.tokens?.reasoningOutputTokens,
-              4,
-            );
-            assert.equal(
-              hubCodex.usageLedger[0]?.quotaSnapshotId,
+              codexLedger[0]?.quotaSnapshotId,
               warmedQuotaByHarness.get("codex")?.snapshotId,
             );
-            const codexMsgIdx = hubCodex.transcriptEntries.find(
+            const codexMsgIdx = codexEntries.find(
               (e) => e.kind === "assistant_message",
             );
             assert.ok(codexMsgIdx !== undefined);
@@ -1431,20 +1501,26 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             assert.equal(codexEntry.unknownVendorTag, "cdx-extra");
 
             const hubOpenCode = await getHubSession(sidOpenCode);
-            assertStrictlyIncreasingSequence(
-              hubOpenCode.transcriptEntries,
-              "opencode-go",
+            const ocEntries = await fetchAllHubTranscriptEntries(
+              hubARead,
+              sidOpenCode,
             );
-            assert.equal(hubOpenCode.usageLedger.length, 1);
+            const ocLedger = await fetchAllHubUsageLedger(
+              hubARead,
+              sidOpenCode,
+            );
+            assert.equal(hubOpenCode.usageLedgerCount, 1);
+            assertStrictlyIncreasingSequence(ocEntries, "opencode-go");
+            assert.equal(ocLedger.length, 1);
             assert.equal(
-              hubOpenCode.usageLedger[0]?.cost?.source,
+              ocLedger[0]?.cost?.source,
               "harness_reported_estimate",
             );
             assert.equal(
-              hubOpenCode.usageLedger[0]?.quotaSnapshotId,
+              ocLedger[0]?.quotaSnapshotId,
               warmedQuotaByHarness.get("opencode")?.snapshotId,
             );
-            const ocExtAtt = hubOpenCode.transcriptEntries.find(
+            const ocExtAtt = ocEntries.find(
               (e) => e.attachment?.delivery === "external_reference",
             );
             assert.equal(
@@ -1453,41 +1529,64 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             );
 
             const hubOpenCodeMiniMax = await getHubSession(sidOpenCodeMiniMax);
+            const ocMiniMaxEntries = await fetchAllHubTranscriptEntries(
+              hubARead,
+              sidOpenCodeMiniMax,
+            );
+            const ocMiniMaxLedger = await fetchAllHubUsageLedger(
+              hubARead,
+              sidOpenCodeMiniMax,
+            );
+            assert.equal(
+              hubOpenCodeMiniMax.transcriptEntriesCount,
+              ocMiniMaxEntries.length,
+            );
             assertStrictlyIncreasingSequence(
-              hubOpenCodeMiniMax.transcriptEntries,
+              ocMiniMaxEntries,
               "opencode-minimax",
             );
             assert.equal(
-              hubOpenCodeMiniMax.usageLedger[0]?.provider,
+              ocMiniMaxLedger[0]?.provider,
               "minimax-cn-coding-plan",
             );
             assert.equal(
-              hubOpenCodeMiniMax.usageLedger[0]?.quotaSnapshotId,
+              ocMiniMaxLedger[0]?.quotaSnapshotId,
               warmedQuotaByHarness.get("opencode")?.snapshotId,
             );
 
             const hubAgy = await getHubSession(sidAgy);
-            assertStrictlyIncreasingSequence(hubAgy.transcriptEntries, "agy");
-            assert.equal(hubAgy.toolCalls.length, 1);
-            assert.equal(hubAgy.usageLedger[0]?.tokens?.cachedInputTokens, 6);
+            const agyEntries = await fetchAllHubTranscriptEntries(
+              hubARead,
+              sidAgy,
+            );
+            const agyTools = await fetchAllHubToolCalls(hubARead, sidAgy);
+            const agyLedger = await fetchAllHubUsageLedger(hubARead, sidAgy);
+            assertStrictlyIncreasingSequence(agyEntries, "agy");
+            assert.equal(hubAgy.toolCallsCount, 1);
+            assert.equal(agyTools.length, 1);
+            assert.equal(agyLedger[0]?.tokens?.cachedInputTokens, 6);
             assert.equal(
-              hubAgy.usageLedger[0]?.quotaSnapshotId,
+              agyLedger[0]?.quotaSnapshotId,
               warmedQuotaByHarness.get("agy")?.snapshotId,
             );
 
             const hubMcode = await getHubSession(sidMcode);
-            assertStrictlyIncreasingSequence(
-              hubMcode.transcriptEntries,
-              "mcode",
+            const mcodeEntries = await fetchAllHubTranscriptEntries(
+              hubARead,
+              sidMcode,
             );
-            assert.ok(
-              hubMcode.transcriptEntries.some((e) => e.kind === "native_other"),
+            const mcodeLedger = await fetchAllHubUsageLedger(
+              hubARead,
+              sidMcode,
             );
+            assert.equal(hubMcode.transcriptEntriesCount, mcodeEntries.length);
+            assertStrictlyIncreasingSequence(mcodeEntries, "mcode");
+            assert.ok(mcodeEntries.some((e) => e.kind === "native_other"));
             assert.equal(
-              hubMcode.usageLedger[0]?.quotaSnapshotId,
+              mcodeLedger[0]?.quotaSnapshotId,
               warmedQuotaByHarness.get("mcode")?.snapshotId,
             );
-            const inlineAttEntry = hubMcode.transcriptEntries.find(
+            const inlineAttEntry = mcodeEntries.find(
               (e) => e.attachment?.delivery === "inline_bytes",
             );
             assert.ok(inlineAttEntry?.attachment !== undefined);
@@ -1508,7 +1607,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               await attDownload.arrayBuffer(),
             );
             assert.equal(sha256Bytes(downloadedBytes), sha256Bytes(pngBytes));
-            const largeMcodeEntryIdx = hubMcode.transcriptEntries.find(
+            const largeMcodeEntryIdx = mcodeEntries.find(
               (e) => e.kind === "assistant_message",
             );
             assert.ok(largeMcodeEntryIdx !== undefined);
@@ -1783,9 +1882,9 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 if (rUnstarted.status !== 200) return undefined;
                 const sUnstarted =
                   (await rUnstarted.json()) as HubSessionDetailResponse;
-                return sA.turns.length === 2 &&
+                return sA.turnsCount === 2 &&
                   sA.session.lifecycle === "closed" &&
-                  sUnstarted.turns.length === 1 &&
+                  sUnstarted.turnsCount === 1 &&
                   sUnstarted.session.lifecycle === "closed" &&
                   proxyA.getOutOfOrderAppliedCount() >= 1
                   ? sA
@@ -1795,13 +1894,22 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               "old sessions synced to original Hub A after token restore and out-of-order batch",
             );
             const hubCodexFinal = await getHubSession(sidCodex);
+            const codexFinalEntries = await fetchAllHubTranscriptEntries(
+              hubARead,
+              sidCodex,
+            );
+            const codexFinalLedger = await fetchAllHubUsageLedger(
+              hubARead,
+              sidCodex,
+            );
             assertStrictlyIncreasingSequence(
-              hubCodexFinal.transcriptEntries,
+              codexFinalEntries,
               "codex-two-turns",
             );
-            assert.equal(hubCodexFinal.usageLedger.length, 2);
+            assert.equal(hubCodexFinal.usageLedgerCount, 2);
+            assert.equal(codexFinalLedger.length, 2);
             assert.equal(
-              hubCodexFinal.usageLedger[1]?.quotaSnapshotId,
+              codexFinalLedger[1]?.quotaSnapshotId,
               codexSnap.snapshotId,
             );
             assert.equal(
@@ -1989,9 +2097,13 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             );
 
             const hubAAfterWipe = await getHubSession(sidMcode);
-            assert.equal(hubAAfterWipe.turns.length, 1);
+            assert.equal(hubAAfterWipe.turnsCount, 1);
+            const mcodeAfterWipeEntries = await fetchAllHubTranscriptEntries(
+              hubARead,
+              sidMcode,
+            );
             assert.ok(
-              hubAAfterWipe.transcriptEntries.some(
+              mcodeAfterWipeEntries.some(
                 (e) => e.attachment?.attachmentId !== undefined,
               ),
             );
@@ -2304,7 +2416,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                   });
                   if (r.status !== 200) return undefined;
                   const s = (await r.json()) as HubSessionDetailResponse;
-                  return s.turns.length === 2 ? s : undefined;
+                  return s.turnsCount === 2 ? s : undefined;
                 },
                 8000,
                 "Hub A Turn 2 synced after 403 recovery",
@@ -2541,9 +2653,12 @@ rl.on("line", (line) => {
                 });
                 if (r.status !== 200) return undefined;
                 const s = (await r.json()) as HubSessionDetailResponse;
-                const deltas = s.transcriptEntries.filter(
-                  (e) => e.role === "delta",
+                if (s.transcriptEntriesCount < 2) return undefined;
+                const entries = await fetchAllHubTranscriptEntries(
+                  hubRead,
+                  sid,
                 );
+                const deltas = entries.filter((e) => e.role === "delta");
                 if (deltas.length < 2) return undefined;
                 const statusRes = await runSourceCliCommand({
                   args: ["status", sid],
@@ -2573,18 +2688,21 @@ rl.on("line", (line) => {
             });
             assert.equal(waited.exitCode, 0, waited.stderr);
 
-            const hubFinal = await waitFor(
+            const hubFinalEntries = await waitFor(
               async () => {
                 const r = await hubRead.api.v1.sessions[":sessionId"].$get({
                   param: { sessionId: sid },
                 });
                 const s = (await r.json()) as HubSessionDetailResponse;
                 const settled = s.latestTurn?.status === "completed";
-                if (
-                  !settled ||
-                  s.transcriptEntries.filter((e) => e.role === "final").length <
-                    2
-                ) {
+                if (!settled || s.transcriptEntriesCount < 4) {
+                  return undefined;
+                }
+                const entries = await fetchAllHubTranscriptEntries(
+                  hubRead,
+                  sid,
+                );
+                if (entries.filter((e) => e.role === "final").length < 2) {
                   return undefined;
                 }
                 const statusRes = await runSourceCliCommand({
@@ -2595,22 +2713,24 @@ rl.on("line", (line) => {
                 const st = parseStructuredData<{
                   readonly archiveSync?: { readonly state: string };
                 }>(statusRes.stdout).data;
-                return st.archiveSync?.state === "confirmed" ? s : undefined;
+                return st.archiveSync?.state === "confirmed"
+                  ? entries
+                  : undefined;
               },
               10_000,
               "finals and turn completion confirmed on Hub",
             );
 
-            const eqDelta = hubFinal.transcriptEntries.find(
+            const eqDelta = hubFinalEntries.find(
               (e) => e.nativeItemId === "item_eq" && e.role === "delta",
             );
-            const eqFinal = hubFinal.transcriptEntries.find(
+            const eqFinal = hubFinalEntries.find(
               (e) => e.nativeItemId === "item_eq" && e.role === "final",
             );
-            const diffDelta = hubFinal.transcriptEntries.find(
+            const diffDelta = hubFinalEntries.find(
               (e) => e.nativeItemId === "item_diff" && e.role === "delta",
             );
-            const diffFinal = hubFinal.transcriptEntries.find(
+            const diffFinal = hubFinalEntries.find(
               (e) => e.nativeItemId === "item_diff" && e.role === "final",
             );
 
@@ -3409,15 +3529,15 @@ rl.on("line", (line) => {
               });
               if (r.status !== 200) return undefined;
               const s = (await r.json()) as HubSessionDetailResponse;
-              return s.turns[0]?.status === "completed" &&
-                s.turns[0]?.hasTranscriptGap
+              return s.latestTurn?.status === "completed" &&
+                s.latestTurn?.hasTranscriptGap
                 ? s
                 : undefined;
             },
             10_000,
             "terminal gap-marked turn synced to Hub before recovery",
           );
-          assert.equal(hubBeforeFlush.turns[0]?.hasTranscriptGap, true);
+          assert.equal(hubBeforeFlush.latestTurn?.hasTranscriptGap, true);
 
           // Recover space -> drop triggers -> flush deferred gaps -> verify Hub receives gaps with ZERO 409 conflict!
           const dropDb = new DatabaseSync(sqlFullDbPath);
@@ -3445,7 +3565,14 @@ rl.on("line", (line) => {
               });
               if (r.status !== 200) return undefined;
               const s = (await r.json()) as HubSessionDetailResponse;
-              return s.transcriptEntries.some(
+              if (s.transcriptGapsCount < 1) {
+                return undefined;
+              }
+              const entries = await fetchAllHubTranscriptEntries(
+                hubReadFull,
+                invFull.body.session.sessionId,
+              );
+              return entries.some(
                 (e) => e.kind === "gap" && e.completeness === "missing_gap",
               )
                 ? s

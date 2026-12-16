@@ -203,8 +203,8 @@ const journey: CliJourney = {
         env: envHubA,
       },
       {
-        name: "7: session detail page 1",
-        args: ["session", "ses_alpha_multi", "--limit", "3"],
+        name: "7: session detail slim overview",
+        args: ["session", "ses_alpha_multi"],
         env: envHubA,
       },
       {
@@ -372,14 +372,26 @@ const journey: CliJourney = {
     assert.equal(sessionsPage.totalCount, 4);
     assert.equal(sessionsPage.items.length, 2);
 
-    // 7: session detail on demand.
+    // 7: session detail on demand (slim overview without embedded arrays or large bodies).
     assert.equal(results[7]?.exitCode, 0);
+    assert.equal((results[7]?.stdout ?? "").includes(LARGE_SECRET_BODY), false);
     const sessionDetail = parseEnvelopeData<HubSessionDetailResponse>(
       results[7]?.stdout ?? "",
     );
     assert.equal(sessionDetail.session.summaryStatus, "lost");
-    assert.equal(sessionDetail.transcriptEntries.length, 3);
-    assert.equal(sessionDetail.nextTranscriptCursor, "3");
+    assert.equal(sessionDetail.turnsCount, 2);
+    assert.equal(sessionDetail.latestTurn?.turnId, "trn_alpha_2");
+    assert.equal(sessionDetail.toolCallsCount, 2);
+    assert.equal(sessionDetail.transcriptEntriesCount, 6);
+    assert.equal(sessionDetail.transcriptGapsCount, 1);
+    assert.equal(sessionDetail.milestonesCount, 4);
+    assert.equal(sessionDetail.usageLedgerCount, 1);
+    assert.equal(Object.hasOwn(sessionDetail, "turns"), false);
+    assert.equal(Object.hasOwn(sessionDetail, "toolCalls"), false);
+    assert.equal(Object.hasOwn(sessionDetail, "transcriptEntries"), false);
+    assert.equal(Object.hasOwn(sessionDetail, "nextTranscriptCursor"), false);
+    assert.equal(Object.hasOwn(sessionDetail, "milestones"), false);
+    assert.equal(Object.hasOwn(sessionDetail, "usageLedger"), false);
 
     // 8: entry detail on demand.
     assert.equal(results[8]?.exitCode, 0);

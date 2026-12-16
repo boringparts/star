@@ -64,11 +64,13 @@ import {
   type HubNodeSummary,
   type HubNodesQuery,
   type HubNodesResponse,
+  type HubRecordCounts,
   type HubSessionDetailResponse,
   type HubSessionListItem,
   type HubSessionsQuery,
   type HubSessionsResponse,
   type HubTurnDetailResponse,
+  type HubTurnSessionContext,
   type LedgerPageResponse,
   type MilestoneEvent,
   type ObservedTarget,
@@ -300,13 +302,6 @@ function compareSessionsDesc(left: AgentSession, right: AgentSession): number {
     return timeCmp;
   }
   return compareStrings(left.sessionId, right.sessionId);
-}
-
-function compareToolCallsAsc(left: ToolCall, right: ToolCall): number {
-  return (
-    compareIsoTimestamps(left.startedAt, right.startedAt) ||
-    compareStrings(left.toolCallId, right.toolCallId)
-  );
 }
 
 function decodeBase64Strict(
@@ -3162,80 +3157,82 @@ export class HubStorage {
     };
   }
 
-  getSessionDetail(
-    sessionId: string,
-    slice?: { readonly cursor?: number; readonly limit?: number },
-  ): HubSessionDetailResponse | undefined {
+  /**
+   * Returns a compact Hub session overview with `latestTurn` summary,
+   * `turnsCount`, `nodeLastHeartbeatAt`, and aggregate record/gap counts without
+   * materializing historical turn, tool, milestone, ledger, or transcript arrays.
+   */
+  getSessionDetail(sessionId: string): HubSessionDetailResponse | undefined {
     const rawSession = this.#db
       .prepare("SELECT * FROM hub_sessions WHERE session_id = ?")
       .get(sessionId);
     if (rawSession === undefined) {
       return undefined;
     }
-    const session = this.#projectSession(asPlainRow(rawSession));
-    const turns = this.#db
-      .prepare(
-        "SELECT * FROM hub_turns WHERE session_id = ? ORDER BY turn_seq ASC",
-      )
-      .all(sessionId)
-      .map((row) => this.#projectTurn(asPlainRow(row)));
-    const latestTurn = turns.at(-1);
-    const toolCalls = this.#db
-      .prepare("SELECT * FROM hub_tool_calls WHERE session_id = ?")
-      .all(sessionId)
-      .map((row) => this.#projectToolCall(asPlainRow(row)))
-      .toSorted(compareToolCallsAsc);
-
-    const entrySlice = this.#readTranscriptIndexSlice({
-      whereSql: "session_id = ?",
-      params: [sessionId],
-      cursor: slice?.cursor,
-      limit: slice?.limit,
-    });
-    const transcriptGapsCount = reqNum(
+    const sessionRow = asPlainRow(rawSession);
+    const turnsCount = reqNum(
       asPlainRow(
         this.#db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM hub_transcript_entries
-             WHERE session_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')`,
-          )
+          .prepare("SELECT COUNT(*) AS cnt FROM hub_turns WHERE session_id = ?")
           .get(sessionId),
       ),
       "cnt",
     );
-    const milestones = this.#db
+    const rawLatestTurn = this.#db
       .prepare(
-        "SELECT * FROM hub_milestones WHERE session_id = ? ORDER BY sequence ASC",
+        `SELECT
+          t.turn_id,
+          t.session_id,
+          t.turn_seq,
+          t.status,
+          t.requested_target_json,
+          t.effort_selection,
+          t.observed_harness_version,
+          t.observed_provider,
+          t.observed_model,
+          t.observed_effort,
+          t.observed_native_session_id,
+          t.target_divergence_json,
+          t.error_json,
+          t.has_transcript_gap,
+          t.started_at,
+          t.ended_at,
+          COALESCE(pb.raw_byte_length, 0) AS prompt_byte_length,
+          COALESCE(rb.raw_byte_length, 0) AS result_byte_length
+         FROM hub_turns t
+         LEFT JOIN hub_blobs pb ON pb.blob_hash = t.prompt_blob_hash
+         LEFT JOIN hub_blobs rb ON rb.blob_hash = t.result_blob_hash
+         WHERE t.session_id = ?
+         ORDER BY t.turn_seq DESC
+         LIMIT 1`,
       )
-      .all(sessionId)
-      .map((row) => this.#projectMilestone(asPlainRow(row)));
-    const usageLedger = this.#db
-      .prepare(
-        "SELECT * FROM hub_usage_ledger WHERE session_id = ? ORDER BY observed_at_ms ASC, ledger_id ASC",
-      )
-      .all(sessionId)
-      .map((row) => this.#projectUsageLedger(asPlainRow(row)));
+      .get(sessionId);
+    const latestTurn =
+      rawLatestTurn !== undefined
+        ? this.#projectTurnSummaryRow(asPlainRow(rawLatestTurn))
+        : undefined;
+    const session = this.#projectSession(sessionRow, {
+      turnsCount,
+      latestTurn,
+    });
+    const nodeLastHeartbeatAt = this.#readNodeLastHeartbeatAt(session.nodeId);
+    const counts = this.#readRecordCounts({ sessionId });
 
     return {
       session,
-      turns,
+      ...(nodeLastHeartbeatAt !== undefined ? { nodeLastHeartbeatAt } : {}),
       ...(latestTurn !== undefined ? { latestTurn } : {}),
-      toolCalls,
-      transcriptEntries: entrySlice.items,
-      transcriptEntriesTotalCount: entrySlice.totalCount,
-      ...(entrySlice.nextCursor !== undefined
-        ? { nextTranscriptCursor: entrySlice.nextCursor }
-        : {}),
-      transcriptGapsCount,
-      milestones,
-      usageLedger,
+      turnsCount,
+      ...counts,
     };
   }
 
-  getTurnDetail(
-    turnId: string,
-    slice?: { readonly cursor?: number; readonly limit?: number },
-  ): HubTurnDetailResponse | undefined {
+  /**
+   * Returns a single archived turn with static `sessionContext` (excluding
+   * `summaryStatus`/`latestTurnId`/`latestTurnStatus`), `nodeLastHeartbeatAt`,
+   * and per-turn aggregate counts.
+   */
+  getTurnDetail(turnId: string): HubTurnDetailResponse | undefined {
     const rawTurn = this.#db
       .prepare("SELECT * FROM hub_turns WHERE turn_id = ?")
       .get(turnId);
@@ -3249,62 +3246,22 @@ export class HubStorage {
     if (rawSession === undefined) {
       return undefined;
     }
-    const session = this.#projectSession(asPlainRow(rawSession));
-    const toolCalls = this.#db
-      .prepare(
-        `SELECT * FROM hub_tool_calls
-         WHERE session_id = ? AND turn_id = ?`,
-      )
-      .all(session.sessionId, turnId)
-      .map((row) => this.#projectToolCall(asPlainRow(row)))
-      .toSorted(compareToolCallsAsc);
-
-    const entrySlice = this.#readTranscriptIndexSlice({
-      whereSql: "session_id = ? AND turn_id = ?",
-      params: [session.sessionId, turnId],
-      cursor: slice?.cursor,
-      limit: slice?.limit,
-    });
-    const transcriptGapsCount = reqNum(
-      asPlainRow(
-        this.#db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM hub_transcript_entries
-             WHERE session_id = ? AND turn_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')`,
-          )
-          .get(session.sessionId, turnId),
-      ),
-      "cnt",
+    const sessionContext = this.#projectTurnSessionContext(
+      asPlainRow(rawSession),
     );
-    const milestones = this.#db
-      .prepare(
-        `SELECT * FROM hub_milestones
-         WHERE session_id = ? AND turn_id = ?
-         ORDER BY sequence ASC`,
-      )
-      .all(session.sessionId, turnId)
-      .map((row) => this.#projectMilestone(asPlainRow(row)));
-    const usageLedger = this.#db
-      .prepare(
-        `SELECT * FROM hub_usage_ledger
-         WHERE session_id = ? AND turn_id = ?
-         ORDER BY observed_at_ms ASC, ledger_id ASC`,
-      )
-      .all(session.sessionId, turnId)
-      .map((row) => this.#projectUsageLedger(asPlainRow(row)));
+    const nodeLastHeartbeatAt = this.#readNodeLastHeartbeatAt(
+      sessionContext.nodeId,
+    );
+    const counts = this.#readRecordCounts({
+      sessionId: sessionContext.sessionId,
+      turnId,
+    });
 
     return {
-      session,
+      sessionContext,
+      ...(nodeLastHeartbeatAt !== undefined ? { nodeLastHeartbeatAt } : {}),
       turn,
-      toolCalls,
-      transcriptEntries: entrySlice.items,
-      transcriptEntriesTotalCount: entrySlice.totalCount,
-      ...(entrySlice.nextCursor !== undefined
-        ? { nextTranscriptCursor: entrySlice.nextCursor }
-        : {}),
-      transcriptGapsCount,
-      milestones,
-      usageLedger,
+      ...counts,
     };
   }
 
@@ -4317,11 +4274,9 @@ export class HubStorage {
 
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const items: TurnSummary[] = pageRows.map((row) => ({
-      ...this.#projectTurnMetadata(row),
-      hasPromptText: reqNum(row, "prompt_byte_length") > 0,
-      hasResultText: reqNum(row, "result_byte_length") > 0,
-    }));
+    const items: TurnSummary[] = pageRows.map((row) =>
+      this.#projectTurnSummaryRow(row),
+    );
 
     const last = items.at(-1);
     const nextCursor =
@@ -4538,64 +4493,105 @@ export class HubStorage {
     };
   }
 
-  #readTranscriptIndexSlice(options: {
-    readonly whereSql: string;
-    readonly params: readonly SQLInputValue[];
-    readonly cursor: number | undefined;
-    readonly limit: number | undefined;
-  }): {
-    readonly items: TranscriptEntryIndex[];
-    readonly totalCount: number;
-    readonly nextCursor?: string;
-  } {
-    const totalCount = reqNum(
-      asPlainRow(
+  #projectTurnSummaryRow(row: SqlRow): TurnSummary {
+    return {
+      ...this.#projectTurnMetadata(row),
+      hasPromptText: reqNum(row, "prompt_byte_length") > 0,
+      hasResultText: reqNum(row, "result_byte_length") > 0,
+    };
+  }
+
+  #readNodeLastHeartbeatAt(nodeId: string): string | undefined {
+    const raw = this.#db
+      .prepare("SELECT last_heartbeat_at FROM hub_nodes WHERE node_id = ?")
+      .get(nodeId);
+    return raw !== undefined
+      ? optStr(asPlainRow(raw), "last_heartbeat_at")
+      : undefined;
+  }
+
+  #readRecordCounts(options: {
+    readonly sessionId: string;
+    readonly turnId?: string;
+  }): HubRecordCounts {
+    if (options.turnId === undefined) {
+      const row = asPlainRow(
         this.#db
           .prepare(
-            `SELECT COUNT(*) AS cnt FROM hub_transcript_entries WHERE ${options.whereSql}`,
+            `SELECT
+              (SELECT COUNT(*) FROM hub_tool_calls WHERE session_id = ?) AS tool_calls_cnt,
+              (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ?) AS tx_cnt,
+              (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')) AS gaps_cnt,
+              (SELECT COUNT(*) FROM hub_milestones WHERE session_id = ?) AS mil_cnt,
+              (SELECT COUNT(*) FROM hub_usage_ledger WHERE session_id = ?) AS ledger_cnt`,
           )
-          .get(...options.params),
-      ),
-      "cnt",
+          .get(
+            options.sessionId,
+            options.sessionId,
+            options.sessionId,
+            options.sessionId,
+            options.sessionId,
+          ),
+      );
+      return {
+        toolCallsCount: reqNum(row, "tool_calls_cnt"),
+        transcriptEntriesCount: reqNum(row, "tx_cnt"),
+        transcriptGapsCount: reqNum(row, "gaps_cnt"),
+        milestonesCount: reqNum(row, "mil_cnt"),
+        usageLedgerCount: reqNum(row, "ledger_cnt"),
+      };
+    }
+
+    const row = asPlainRow(
+      this.#db
+        .prepare(
+          `SELECT
+            (SELECT COUNT(*) FROM hub_tool_calls WHERE session_id = ? AND turn_id = ?) AS tool_calls_cnt,
+            (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ? AND turn_id = ?) AS tx_cnt,
+            (SELECT COUNT(*) FROM hub_transcript_entries WHERE session_id = ? AND turn_id = ? AND (kind = 'gap' OR completeness = 'missing_gap')) AS gaps_cnt,
+            (SELECT COUNT(*) FROM hub_milestones WHERE session_id = ? AND turn_id = ?) AS mil_cnt,
+            (SELECT COUNT(*) FROM hub_usage_ledger WHERE session_id = ? AND turn_id = ?) AS ledger_cnt`,
+        )
+        .get(
+          options.sessionId,
+          options.turnId,
+          options.sessionId,
+          options.turnId,
+          options.sessionId,
+          options.turnId,
+          options.sessionId,
+          options.turnId,
+          options.sessionId,
+          options.turnId,
+        ),
     );
-
-    const cursorClause =
-      options.cursor !== undefined ? " AND sequence > ?" : "";
-    const limitClause = options.limit !== undefined ? " LIMIT ?" : "";
-    const queryParams: SQLInputValue[] = [...options.params];
-    if (options.cursor !== undefined) {
-      queryParams.push(options.cursor);
-    }
-    if (options.limit !== undefined) {
-      queryParams.push(options.limit + 1);
-    }
-
-    const rows = this.#db
-      .prepare(
-        `SELECT * FROM hub_transcript_entries
-         WHERE ${options.whereSql}${cursorClause}
-         ORDER BY sequence ASC${limitClause}`,
-      )
-      .all(...queryParams)
-      .map(asPlainRow);
-
-    let hasMore = false;
-    let sliceRows = rows;
-    if (options.limit !== undefined && rows.length > options.limit) {
-      hasMore = true;
-      sliceRows = rows.slice(0, options.limit);
-    }
-
-    const items = sliceRows.map((row) =>
-      this.#projectTranscriptEntryIndex(row),
-    );
-    const nextCursor =
-      hasMore && items.length > 0 ? String(items.at(-1)!.sequence) : undefined;
-
     return {
-      items,
-      totalCount,
-      ...(nextCursor !== undefined ? { nextCursor } : {}),
+      toolCallsCount: reqNum(row, "tool_calls_cnt"),
+      transcriptEntriesCount: reqNum(row, "tx_cnt"),
+      transcriptGapsCount: reqNum(row, "gaps_cnt"),
+      milestonesCount: reqNum(row, "mil_cnt"),
+      usageLedgerCount: reqNum(row, "ledger_cnt"),
+    };
+  }
+
+  #projectTurnSessionContext(row: SqlRow): HubTurnSessionContext {
+    const effort = optStr(row, "effort");
+    const archiveHubUrl = optStr(row, "archive_hub_url");
+    return {
+      sessionId: reqStr(row, "session_id"),
+      nodeId: reqStr(row, "node_id"),
+      lifecycle: agentSessionLifecycleSchema.parse(reqStr(row, "lifecycle")),
+      executionTarget: {
+        harness: reqStr(row, "harness"),
+        model: reqStr(row, "model"),
+        ...(effort !== undefined ? { effort } : {}),
+      },
+      effortSelection: effortSelectionSchema.parse(
+        reqStr(row, "effort_selection"),
+      ),
+      workspace: this.#projectSessionWorkspace(row),
+      archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
+      ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
     };
   }
 
@@ -4775,26 +4771,62 @@ export class HubStorage {
     };
   }
 
-  #projectSession(row: SqlRow): AgentSession {
+  #projectSession(
+    row: SqlRow,
+    precomputed?: {
+      readonly turnsCount: number;
+      readonly latestTurn: TurnSummary | undefined;
+    },
+  ): AgentSession {
     const sessionId = reqStr(row, "session_id");
     const lifecycle: AgentSessionLifecycle = agentSessionLifecycleSchema.parse(
       reqStr(row, "lifecycle"),
     );
 
-    const turnRows = this.#db
-      .prepare(
-        "SELECT turn_id, turn_seq, status FROM hub_turns WHERE session_id = ? ORDER BY turn_seq DESC",
-      )
-      .all(sessionId)
-      .map(asPlainRow);
+    let turnsRowCount: number;
+    let rowTurnId: string | undefined;
+    let highestTurnSeq: number;
+    let rowTurnStatus: TurnStatus | undefined;
 
-    const latestTurnRow = turnRows[0];
-    const highestTurnSeq =
-      latestTurnRow !== undefined ? reqNum(latestTurnRow, "turn_seq") : 0;
+    if (precomputed !== undefined) {
+      turnsRowCount = precomputed.turnsCount;
+      rowTurnId = precomputed.latestTurn?.turnId;
+      highestTurnSeq = precomputed.latestTurn?.turnSeq ?? 0;
+      rowTurnStatus = precomputed.latestTurn?.status;
+    } else {
+      turnsRowCount = reqNum(
+        asPlainRow(
+          this.#db
+            .prepare(
+              "SELECT COUNT(*) AS cnt FROM hub_turns WHERE session_id = ?",
+            )
+            .get(sessionId),
+        ),
+        "cnt",
+      );
+      const latestTurnRaw = this.#db
+        .prepare(
+          "SELECT turn_id, turn_seq, status FROM hub_turns WHERE session_id = ? ORDER BY turn_seq DESC LIMIT 1",
+        )
+        .get(sessionId);
+      const latestTurnRow =
+        latestTurnRaw !== undefined ? asPlainRow(latestTurnRaw) : undefined;
+      highestTurnSeq =
+        latestTurnRow !== undefined ? reqNum(latestTurnRow, "turn_seq") : 0;
+      rowTurnId =
+        latestTurnRow !== undefined
+          ? reqStr(latestTurnRow, "turn_id")
+          : undefined;
+      rowTurnStatus =
+        latestTurnRow !== undefined
+          ? turnStatusSchema.parse(reqStr(latestTurnRow, "status"))
+          : undefined;
+    }
+
     const reportedTurnCount = reqNum(row, "reported_turn_count");
     const turnCount = Math.max(
       highestTurnSeq,
-      turnRows.length,
+      turnsRowCount,
       reportedTurnCount,
     );
 
@@ -4808,19 +4840,10 @@ export class HubStorage {
         ? turnStatusSchema.parse(reportedLatestTurnStatusRaw)
         : undefined;
 
-    const rowTurnId =
-      latestTurnRow !== undefined
-        ? reqStr(latestTurnRow, "turn_id")
-        : undefined;
-    const rowTurnStatus =
-      latestTurnRow !== undefined
-        ? turnStatusSchema.parse(reqStr(latestTurnRow, "status"))
-        : undefined;
-
     let latestTurnId = rowTurnId ?? reportedLatestTurnId;
     let latestTurnStatus = rowTurnStatus ?? reportedLatestTurnStatus;
 
-    if (latestTurnRow !== undefined && rowTurnStatus !== undefined) {
+    if (rowTurnId !== undefined && rowTurnStatus !== undefined) {
       if (reportedTurnCount > highestTurnSeq) {
         if (reportedLatestTurnId !== undefined) {
           latestTurnId = reportedLatestTurnId;

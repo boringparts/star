@@ -672,15 +672,56 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
       if (sessionRes.status === 200) {
         const sessionDetail = await sessionRes.json();
         assert.equal(sessionDetail.session.summaryStatus, "closed");
-        assert.equal(sessionDetail.turns[0]?.status, "completed");
-        assert.equal(sessionDetail.turns[1]?.status, "interrupted");
+        assert.equal(sessionDetail.turnsCount, 2);
+        assert.equal(sessionDetail.latestTurn?.turnId, "trn_e2e_2");
+        assert.equal(sessionDetail.latestTurn?.status, "interrupted");
+        assert.equal(sessionDetail.toolCallsCount, 2);
+        assert.equal(sessionDetail.transcriptEntriesCount, 3);
+        assert.equal(sessionDetail.transcriptGapsCount, 0);
+        assert.equal(sessionDetail.milestonesCount, 1);
+        assert.equal(sessionDetail.usageLedgerCount, 1);
+      }
+
+      const sesTurnsRes = await client2.api.v1.sessions[
+        ":sessionId"
+      ].turns.$get(
+        { param: { sessionId: "ses_e2e_1" } },
+        { headers: bearer(READ_TOKEN) },
+      );
+      assert.equal(sesTurnsRes.status, 200);
+      if (sesTurnsRes.status === 200) {
+        const sesTurns = await sesTurnsRes.json();
+        assert.equal(sesTurns.items[0]?.status, "completed");
+        assert.equal(sesTurns.items[1]?.status, "interrupted");
+      }
+
+      const sesToolsRes = await client2.api.v1.sessions[
+        ":sessionId"
+      ].tools.$get(
+        { param: { sessionId: "ses_e2e_1" } },
+        { headers: bearer(READ_TOKEN) },
+      );
+      assert.equal(sesToolsRes.status, 200);
+      if (sesToolsRes.status === 200) {
+        const sesTools = await sesToolsRes.json();
         assert.equal(
-          sessionDetail.toolCalls.find((tc) => tc.toolCallId === "tc_e2e_c")
+          sesTools.items.find((tc) => tc.toolCallId === "tc_e2e_c")
             ?.parentToolCallId,
           "tc_e2e_p",
         );
+      }
+
+      const sesLedgerRes = await client2.api.v1.sessions[
+        ":sessionId"
+      ].ledger.$get(
+        { param: { sessionId: "ses_e2e_1" } },
+        { headers: bearer(READ_TOKEN) },
+      );
+      assert.equal(sesLedgerRes.status, 200);
+      if (sesLedgerRes.status === 200) {
+        const sesLedger = await sesLedgerRes.json();
         assert.equal(
-          sessionDetail.usageLedger[0]?.cost?.source,
+          sesLedger.items[0]?.cost?.source,
           "harness_reported_estimate",
         );
       }
@@ -692,6 +733,8 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
       assert.equal(turnRes.status, 200);
       if (turnRes.status === 200) {
         const turnDetail = await turnRes.json();
+        assert.equal(turnDetail.sessionContext.sessionId, "ses_e2e_1");
+        assert.equal(turnDetail.sessionContext.lifecycle, "closed");
         assert.equal(turnDetail.turn.status, "interrupted");
         assert.equal(turnDetail.turn.hasTranscriptGap, true);
       }

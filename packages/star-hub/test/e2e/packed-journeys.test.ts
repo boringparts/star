@@ -482,9 +482,44 @@ void test(
         ["session", "--help"],
         consumerDir,
       );
-      assert.match(packedSessionHelp, /--cursor <seq>/u);
-      assert.match(packedSessionHelp, /nextTranscriptCursor/u);
-      assert.match(packedSessionHelp, /omitting --limit returns all/iu);
+      assert.equal(packedSessionHelp.includes("--cursor"), false);
+      assert.equal(packedSessionHelp.includes("--limit"), false);
+      assert.equal(packedSessionHelp.includes("nextTranscriptCursor"), false);
+      assert.match(packedSessionHelp, /star-hub transcript/u);
+
+      const packedTurnHelp = runExec(
+        packedBin,
+        ["turn", "--help"],
+        consumerDir,
+      );
+      assert.equal(packedTurnHelp.includes("--cursor"), false);
+      assert.equal(packedTurnHelp.includes("--limit"), false);
+      assert.equal(packedTurnHelp.includes("nextTranscriptCursor"), false);
+      assert.match(packedTurnHelp, /star-hub transcript/u);
+
+      const rejectedSessionLimit = spawnSync(
+        packedBin,
+        ["session", "ses_1", "--limit", "10"],
+        {
+          cwd: consumerDir,
+          encoding: "utf8",
+          env: isolatedEnv,
+        },
+      );
+      assert.equal(rejectedSessionLimit.status, 2);
+      assert.equal(rejectedSessionLimit.stdout, "");
+
+      const rejectedTurnCursor = spawnSync(
+        packedBin,
+        ["turn", "trn_1", "--cursor", "0"],
+        {
+          cwd: consumerDir,
+          encoding: "utf8",
+          env: isolatedEnv,
+        },
+      );
+      assert.equal(rejectedTurnCursor.status, 2);
+      assert.equal(rejectedTurnCursor.stdout, "");
 
       const packedExportHelp = runExec(
         packedBin,
