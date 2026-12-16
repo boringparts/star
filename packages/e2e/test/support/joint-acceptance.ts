@@ -175,11 +175,21 @@ type InstalledStarClient = {
     readonly bytes: Uint8Array;
     readonly sha256: string;
   }>;
-  getSessionLedger(input: { readonly sessionId: string }): Promise<{
+  listLedger(input: {
+    readonly id?: string;
+    readonly sessionId?: string;
+    readonly turnId?: string;
+    readonly limit?: number;
+    readonly cursor?: string;
+  }): Promise<{
+    readonly sessionId: string;
+    readonly turnId?: string;
     readonly items: readonly {
+      readonly ledgerId: string;
       readonly turnId: string;
       readonly totalTokens?: number;
     }[];
+    readonly nextCursor?: string;
   }>;
   listSessions(input?: {
     readonly allRepos?: boolean;
@@ -896,7 +906,7 @@ export async function runJointArtifactAcceptance(
       Buffer.compare(Buffer.from(sdkAtt.bytes), FAKE_ACP_ATTACHMENT_BYTES),
       0,
     );
-    const sdkLedger1 = await sdk.getSessionLedger({ sessionId });
+    const sdkLedger1 = await sdk.listLedger({ sessionId });
     assert.ok(sdkLedger1.items.some((item) => item.turnId === turn1Id));
 
     const dualHubSdk = sdkModule.createStarClient({

@@ -14,6 +14,7 @@ import {
   executionTargetSchema,
   harnessSchema,
   isoTimestampSchema,
+  ledgerPageResponseSchema,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
   milestoneControlEventSchema,
@@ -29,7 +30,6 @@ import {
   retainedWorktreeEntrySchema,
   sessionArchiveSyncStatusSchema,
   sessionIdSchema,
-  sessionLedgerResponseSchema,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
   targetDivergenceSchema,
@@ -418,10 +418,12 @@ export const attachmentFailurePayloadSchema = cliFailurePayloadSchema.extend({
 });
 
 export const ledgerInputSchema = z.object({
-  sessionId: sessionIdSchema,
+  id: urlSafeIdSchema,
+  limit: positiveIntStringSchema.optional(),
+  cursor: z.string().min(1).optional(),
 });
 
-export const ledgerOutputSchema = sessionLedgerResponseSchema;
+export const ledgerOutputSchema = ledgerPageResponseSchema;
 
 export const exportInputSchema = z.object({
   session: sessionIdSchema,

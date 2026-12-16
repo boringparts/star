@@ -7,10 +7,10 @@ import {
   type DoctorResponse,
   type GcResponse,
   type InterruptResponse,
+  type LedgerPageResponse,
   type ModelsResponse,
   type QuotaResponse,
   type SessionArchiveSyncStatus,
-  type SessionLedgerResponse,
   type SessionStatusResponse,
   type ToolCallDetailResponse,
   type ToolsPageResponse,
@@ -1432,23 +1432,30 @@ export type ToolsCommandResult =
       readonly message: string;
     };
 
-export async function executeToolsCommand(
+async function executePagedClientQuery<T>(
   deps: StarCliDependencies,
-  input: {
-    readonly id: string;
-    readonly limit?: string | undefined;
-    readonly cursor?: string | undefined;
-  },
-): Promise<ToolsCommandResult> {
+  run: (
+    client: ReturnType<typeof createStarClient>,
+    options: { readonly signal: AbortSignal } | undefined,
+  ) => Promise<T>,
+): Promise<
+  | { readonly kind: "ok"; readonly data: T }
+  | {
+      readonly kind: "not_found";
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "failure";
+      readonly category: StarClientErrorCategory;
+      readonly code: string;
+      readonly message: string;
+    }
+> {
   try {
     const client = createStarClient({ cwd: deps.cwd, env: deps.env });
-    const limit = input.limit !== undefined ? Number(input.limit) : undefined;
-    const data = await client.listToolCalls(
-      {
-        id: input.id,
-        ...(limit !== undefined ? { limit } : {}),
-        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-      },
+    const data = await run(
+      client,
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     );
     return { kind: "ok", data };
@@ -1466,6 +1473,27 @@ export async function executeToolsCommand(
     }
     throw error;
   }
+}
+
+export async function executeToolsCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly id: string;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
+  },
+): Promise<ToolsCommandResult> {
+  const limit = input.limit !== undefined ? Number(input.limit) : undefined;
+  return await executePagedClientQuery(deps, (client, reqOptions) =>
+    client.listToolCalls(
+      {
+        id: input.id,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+      },
+      reqOptions,
+    ),
+  );
 }
 
 export type ToolCommandResult =
@@ -1820,7 +1848,7 @@ export async function executeAttachmentCommand(
 }
 
 export type LedgerCommandResult =
-  | { readonly kind: "ok"; readonly data: SessionLedgerResponse }
+  | { readonly kind: "ok"; readonly data: LedgerPageResponse }
   | {
       readonly kind: "not_found";
       readonly code: string;
@@ -1835,29 +1863,23 @@ export type LedgerCommandResult =
 
 export async function executeLedgerCommand(
   deps: StarCliDependencies,
-  input: { readonly sessionId: string },
+  input: {
+    readonly id: string;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
+  },
 ): Promise<LedgerCommandResult> {
-  try {
-    const client = createStarClient({ cwd: deps.cwd, env: deps.env });
-    const data = await client.getSessionLedger(
-      { sessionId: input.sessionId },
-      deps.signal !== undefined ? { signal: deps.signal } : undefined,
-    );
-    return { kind: "ok", data };
-  } catch (error) {
-    if (isStarClientError(error)) {
-      if (error.category === "not_found") {
-        return { kind: "not_found", code: error.code, message: error.message };
-      }
-      return {
-        kind: "failure",
-        category: error.category,
-        code: error.code,
-        message: error.message,
-      };
-    }
-    throw error;
-  }
+  const limit = input.limit !== undefined ? Number(input.limit) : undefined;
+  return await executePagedClientQuery(deps, (client, reqOptions) =>
+    client.listLedger(
+      {
+        id: input.id,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+      },
+      reqOptions,
+    ),
+  );
 }
 
 export type ExportCommandResult =

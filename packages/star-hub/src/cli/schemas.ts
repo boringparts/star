@@ -11,6 +11,7 @@ import {
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
   isoTimestampSchema,
+  ledgerPageResponseSchema,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
   milestoneEventSchema,
@@ -97,6 +98,13 @@ export const turnDetailInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const ledgerInputSchema = z.object({
+  id: urlSafeIdSchema,
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
 export const logsInputSchema = z.object({
   id: urlSafeIdSchema,
   tail: z
@@ -130,7 +138,6 @@ export const logsInputSchema = z.object({
 });
 
 export const milestoneRecordSchema = milestoneEventSchema;
-
 export const toolsInputSchema = z.object({
   id: urlSafeIdSchema,
   cursor: z.string().min(1).optional(),
@@ -183,6 +190,7 @@ export const sessionsOutputSchema = hubSessionsResponseSchema;
 export const turnsOutputSchema = turnsPageResponseSchema;
 export const sessionDetailOutputSchema = hubSessionDetailResponseSchema;
 export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
+export const ledgerOutputSchema = ledgerPageResponseSchema;
 export const toolsOutputSchema = toolsPageResponseSchema;
 export const toolOutputSchema = toolCallDetailResponseSchema;
 export const transcriptOutputSchema = transcriptPageResponseSchema;

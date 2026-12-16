@@ -432,8 +432,13 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
         assert.equal(rerouteRecord.targetDivergence, true);
         assert.equal(rerouteRecord.toModel, "mock-model-v2");
 
-        const ledger = coordinator.getSessionLedger(inv.body.session.sessionId);
-        assert.equal(ledger?.items[0]?.model, "mock-model-v2");
+        const ledger = coordinator.listSessionLedgerChecked(
+          inv.body.session.sessionId,
+          {},
+        );
+        assert.equal(ledger.ok, true);
+        if (!ledger.ok) return;
+        assert.equal(ledger.body.items[0]?.model, "mock-model-v2");
 
         const diag = await coordinator.getDiagnostics({ cwd: dir });
         assert.ok(

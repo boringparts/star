@@ -658,6 +658,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
           ":sessionId"
         ].ledger.$get({
           param: { sessionId: inv1Data.data.sessionId },
+          query: {},
         });
         assert.equal(ledgerRes.status, 200);
         const ledger = await ledgerRes.json();

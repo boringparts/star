@@ -550,6 +550,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
               ":sessionId"
             ].ledger.$get({
               param: { sessionId: inv1Data.sessionId },
+              query: {},
             });
             assert.equal(ledgerRes.status, 200);
             const ledger = await ledgerRes.json();

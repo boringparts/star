@@ -201,6 +201,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
           ":sessionId"
         ].ledger.$get({
           param: { sessionId: sEmptyId },
+          query: {},
         });
         assert.equal(emptyLedgerRes.status, 200);
         const emptyLedger = await emptyLedgerRes.json();
@@ -393,6 +394,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
         // Ledger preserves turnId, omits unreported cost/totalTokens, and includes linked quotaSnapshots.
         const ledgerRes = await client.v1.sessions[":sessionId"].ledger.$get({
           param: { sessionId: s1Id },
+          query: {},
         });
         assert.equal(ledgerRes.status, 200);
         const ledger = (await ledgerRes.json()) as {
@@ -448,6 +450,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
           ":sessionId"
         ].ledger.$get({
           param: { sessionId: s1Id },
+          query: {},
         });
         assert.equal(closedLedgerRes.status, 200);
         assert.equal((await closedLedgerRes.json()).items.length, 1);
@@ -492,7 +495,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
               attachmentId: "att_1",
               outputPath: untouchedOutFile,
             }),
-          () => sdkManagedLater.getSessionLedger({ sessionId: "ses_1" }),
+          () => sdkManagedLater.listLedger({ sessionId: "ses_1" }),
         ]) {
           await assert.rejects(
             call,
@@ -530,7 +533,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
           () => sdkNoDaemon.listTranscript({ id: badId }),
           () => sdkNoDaemon.getTranscriptEntry({ entryId: badId }),
           () => sdkNoDaemon.getAttachment({ attachmentId: badId }),
-          () => sdkNoDaemon.getSessionLedger({ sessionId: badId }),
+          () => sdkNoDaemon.listLedger({ sessionId: badId }),
         ]) {
           await assert.rejects(
             call,
@@ -967,7 +970,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
         STAR_STATE_DIR: mockStateDir,
         STAR_SOCKET_PATH: mockSocket,
       };
-      const costLedgerSdk = await mockSdk.getSessionLedger({
+      const costLedgerSdk = await mockSdk.listLedger({
         sessionId: "ses_cost",
       });
       assert.equal(costLedgerSdk.items[0]?.cost?.rawAmount, 0.0125);
@@ -982,7 +985,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
       });
       assert.equal(costLedgerText.exitCode, 0, costLedgerText.stderr);
       assert.ok(costLedgerText.stdout.includes("0.0125 USD"));
-      assert.ok(costLedgerText.stdout.includes("out=-"));
+      assert.ok(costLedgerText.stdout.includes("out=unknown"));
       assert.ok(costLedgerText.stdout.includes("QuotaSnapshot qta_cost_1"));
     },
   );
@@ -1570,7 +1573,7 @@ process.stdin.resume();
         assert.equal(emptyLedgerCli.exitCode, 0);
         assert.deepStrictEqual(
           JSON.parse(emptyLedgerCli.stdout).data,
-          await sdk.getSessionLedger({ sessionId: emptySid }),
+          await sdk.listLedger({ sessionId: emptySid }),
         );
 
         // B. Two-turn ACP session (`local_only`, no Hub configured).
@@ -1989,7 +1992,7 @@ process.stdin.resume();
           const ledgerData = JSON.parse(ledgerCli.stdout).data;
           assert.deepStrictEqual(
             ledgerData,
-            await sdk.getSessionLedger({ sessionId: acpSid }),
+            await sdk.listLedger({ sessionId: acpSid }),
           );
           assert.equal(ledgerData.items.length, 2);
           const ledger0 = ledgerData.items[0];
@@ -2028,7 +2031,7 @@ process.stdin.resume();
           assert.equal(ledgerText.exitCode, 0);
           assert.ok(ledgerText.stdout.includes(`turn=${acpT1}`));
           assert.ok(ledgerText.stdout.includes(`turn=${acpT2}`));
-          assert.ok(ledgerText.stdout.includes("cost=-"));
+          assert.ok(ledgerText.stdout.includes("cost=unknown"));
           assert.ok(ledgerText.stdout.includes("NativeUsage:"));
           assert.ok(ledgerText.stdout.includes("QuotaSnapshot "));
         };
@@ -2193,7 +2196,7 @@ process.stdin.resume();
         assert.ok(abortedTx.items.length >= 4);
 
         // D. OpenCode session producing structured UsageCost persisted in SQLite usage_ledger
-        // and read back verbatim by both `star ledger` and `sdk.getSessionLedger`.
+        // and read back verbatim by both `star ledger` and `sdk.listLedger`.
         const ocInvoke = await runSourceCliCommand({
           args: [
             "invoke",
@@ -2227,7 +2230,7 @@ process.stdin.resume();
         });
         assert.equal(ocLedgerCli.exitCode, 0, ocLedgerCli.stderr);
         const ocLedgerCliData = JSON.parse(ocLedgerCli.stdout).data;
-        const ocLedgerSdk = await sdk.getSessionLedger({ sessionId: ocSid });
+        const ocLedgerSdk = await sdk.listLedger({ sessionId: ocSid });
         assert.deepStrictEqual(ocLedgerCliData, ocLedgerSdk);
         assert.equal(ocLedgerSdk.items.length, 1);
         assert.equal(ocLedgerSdk.items[0]?.turnId, ocTurnId);

@@ -9,6 +9,7 @@ import {
   type HubSessionDetailResponse,
   type HubSessionsResponse,
   type HubTurnDetailResponse,
+  type LedgerPageResponse,
   type MilestoneEvent,
   type QuotaSnapshot,
   type ToolCall,
@@ -522,6 +523,103 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
       payload.nextTranscriptCursor,
     ),
   );
+  return text.lines(lines);
+}
+
+function formatOptionalTokenCount(value: number | undefined): string {
+  return value !== undefined ? String(value) : "unknown";
+}
+
+function formatPagedUsageEntryLine(u: UsageLedgerEntry): string {
+  const t = u.tokens;
+  const tokenPart =
+    t !== undefined
+      ? `tokens=[in=${formatOptionalTokenCount(t.inputTokens)} cached=${formatOptionalTokenCount(t.cachedInputTokens)} cacheWrite=${formatOptionalTokenCount(t.cacheWriteInputTokens)} out=${formatOptionalTokenCount(t.outputTokens)} reasoning=${formatOptionalTokenCount(t.reasoningOutputTokens)} total=${formatOptionalTokenCount(t.totalTokens)}]`
+      : "tokens=unknown";
+  const costSummary =
+    u.cost !== undefined
+      ? `${String(u.cost.rawAmount)} ${toSingleSafeLine(u.cost.currency, "unknown")} (${u.cost.source})`
+      : "unknown";
+  const stepPart =
+    u.nativeStepId !== undefined
+      ? ` nativeStep=${toSingleSafeLine(u.nativeStepId, "unknown")}`
+      : "";
+  const version =
+    u.harnessVersion !== undefined
+      ? toSingleSafeLine(u.harnessVersion, "unknown")
+      : "unknown";
+  const provider =
+    u.provider !== undefined
+      ? toSingleSafeLine(u.provider, "unknown")
+      : "unknown";
+  const model =
+    u.model !== undefined ? toSingleSafeLine(u.model, "unknown") : "unknown";
+  return `  Usage ${u.ledgerId} (turn=${u.turnId}): observedAt=${u.observedAt} harness=${u.harness} version=${version} provider=${provider} model=${model}${stepPart} ${tokenPart} incomplete=${u.usageIncomplete !== undefined ? String(u.usageIncomplete) : "unknown"} cost=${costSummary} quotaSnapshot=${u.quotaSnapshotId ?? "none"}`;
+}
+
+function formatLinkedQuotaSnapshotLines(snapshot: QuotaSnapshot): string[] {
+  const auth =
+    snapshot.authError !== undefined
+      ? ` authError=${toSingleSafeLine(snapshot.authError, "")}`
+      : "";
+  const rate =
+    snapshot.rateLimitError !== undefined
+      ? ` rateLimitError=${toSingleSafeLine(snapshot.rateLimitError, "")}`
+      : "";
+  const lines: string[] = [
+    `  QuotaSnapshot ${snapshot.snapshotId}: harness=${snapshot.harness} observedAt=${snapshot.observedAt}${auth}${rate}`,
+  ];
+  if (snapshot.windows.length === 0) {
+    lines.push("    (no quota windows reported)");
+    return lines;
+  }
+  for (const w of snapshot.windows) {
+    const parts: string[] = [
+      `scope=${w.scope}`,
+      `window=${w.windowKey}`,
+      ...(w.provider !== undefined ? [`provider=${w.provider}`] : []),
+      ...(w.pool !== undefined ? [`pool=${w.pool}`] : []),
+      ...(w.windowDurationMins !== undefined
+        ? [`durationMins=${String(w.windowDurationMins)}`]
+        : []),
+      ...(w.usedPercent !== undefined
+        ? [`used=${String(w.usedPercent)}%`]
+        : []),
+      ...(w.remainingPercent !== undefined
+        ? [`remaining=${String(w.remainingPercent)}%`]
+        : []),
+      ...(w.limited !== undefined ? [`limited=${String(w.limited)}`] : []),
+      ...(w.resetsAt !== undefined ? [`resetsAt=${w.resetsAt}`] : []),
+    ];
+    lines.push(`    Window: ${parts.join(" ")}`);
+  }
+  return lines;
+}
+
+export function presentLedgerText(payload: LedgerPageResponse) {
+  const turnLabel =
+    payload.turnId !== undefined ? ` turn=${payload.turnId}` : "";
+  const lines: [string, ...string[]] = [
+    `UsageLedger: session=${payload.sessionId}${turnLabel} entries=${String(payload.items.length)} linkedQuotaSnapshots=${String(payload.quotaSnapshots.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  (no usage ledger entries recorded)");
+    return text.lines(lines);
+  }
+  for (const entry of payload.items) {
+    lines.push(formatPagedUsageEntryLine(entry));
+    if (entry.nativeUsage !== undefined) {
+      lines.push(
+        `    NativeUsage: ${toSingleSafeLine(JSON.stringify(entry.nativeUsage), "{}")}`,
+      );
+    }
+  }
+  for (const snapshot of payload.quotaSnapshots) {
+    lines.push(...formatLinkedQuotaSnapshotLines(snapshot));
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
   return text.lines(lines);
 }
 

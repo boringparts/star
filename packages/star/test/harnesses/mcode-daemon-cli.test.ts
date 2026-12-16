@@ -181,6 +181,7 @@ void describe("Real star CLI + daemon driving real mcode 0.8.8", () => {
 
         const ledgerRes = await client.v1.sessions[":sessionId"].ledger.$get({
           param: { sessionId: invoked.sessionId },
+          query: {},
         });
         assert.equal(ledgerRes.status, 200);
         const ledger = await ledgerRes.json();
