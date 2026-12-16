@@ -146,6 +146,41 @@ import {
   type StarClientError,
 } from "./client/index.ts";
 
+function formatRequestedTargetSummary(
+  target: ExecutionTarget,
+  effortSelection: string,
+): string {
+  const effortLabel =
+    target.effort !== undefined ? `effort=${target.effort}` : "effort=default";
+  return `${target.harness}/${target.model} ${effortLabel} (effortSelection=${effortSelection})`;
+}
+
+function formatSessionFollowUpLine(session: AgentSession): string {
+  const isOpen = session.lifecycle === "open";
+  const hasActiveTurn =
+    session.latestTurnStatus !== undefined &&
+    !isTerminalTurnStatus(session.latestTurnStatus);
+  const activeTurnLabel = hasActiveTurn
+    ? `${session.latestTurnStatus!}(${session.latestTurnId ?? "-"})`
+    : "none";
+
+  if (!isOpen) {
+    const recLabel =
+      session.turnCount > 0 ? String(session.nativeContextRecoverable) : "n/a";
+    return `FollowUp: unavailable (open=false, lifecycle=${session.lifecycle}, activeTurn=${activeTurnLabel}, latestTurnStatus=${session.latestTurnStatus ?? "none"}, nativeContextRecoverable=${recLabel}, turnCount=${String(session.turnCount)}; start a new session with 'star invoke' or 'star create')`;
+  }
+  if (session.turnCount === 0) {
+    return `FollowUp: ready_for_first_turn (open=true, activeTurn=none, turnCount=0, nativeContextRecoverable=n/a; session has not started yet — send the first turn with 'star send ${session.sessionId}')`;
+  }
+  if (hasActiveTurn) {
+    return `FollowUp: blocked_active_turn (open=true, activeTurn=${activeTurnLabel}, nativeContextRecoverable=${String(session.nativeContextRecoverable)}; wait with 'star wait ${session.latestTurnId ?? session.sessionId}' before sending another turn)`;
+  }
+  if (session.nativeContextRecoverable) {
+    return `FollowUp: recoverable (open=true, activeTurn=none, latestTurnStatus=${session.latestTurnStatus ?? "none"}, nativeContextRecoverable=true; ready for follow-up with 'star send ${session.sessionId}')`;
+  }
+  return `FollowUp: unrecoverable (open=true, activeTurn=none, latestTurnStatus=${session.latestTurnStatus ?? "none"}, nativeContextRecoverable=false; native context cannot be recovered for 'star send', start a new session with 'star invoke' or 'star create')`;
+}
+
 function formatObservedTargetLabel(observed: ObservedTarget): string {
   const parts: string[] = [];
   if (observed.provider !== undefined) {
@@ -154,13 +189,11 @@ function formatObservedTargetLabel(observed: ObservedTarget): string {
   if (observed.model !== undefined) {
     parts.push(`model=${observed.model}`);
   }
-  if (observed.effort !== undefined) {
-    parts.push(`effort=${observed.effort}`);
-  }
+  parts.push(`effort=${observed.effort ?? "unobserved"}`);
   if (observed.harnessVersion !== undefined) {
     parts.push(`version=${observed.harnessVersion}`);
   }
-  if (parts.length === 0 && observed.nativeSessionId !== undefined) {
+  if (observed.nativeSessionId !== undefined && parts.length === 1) {
     parts.push(`nativeSessionId=${observed.nativeSessionId}`);
   }
   return parts.join(" ");
@@ -169,6 +202,7 @@ function formatObservedTargetLabel(observed: ObservedTarget): string {
 function formatTargetObservationLines(options: {
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
+  readonly showUnobservedWhenMissing?: boolean | undefined;
 }): string[] {
   const lines: string[] = [];
   const effectiveObserved =
@@ -178,6 +212,8 @@ function formatTargetObservationLines(options: {
     if (label.length > 0) {
       lines.push(`ObservedTarget: ${toSingleSafeLine(label, label)}`);
     }
+  } else if (options.showUnobservedWhenMissing) {
+    lines.push("ObservedTarget: unobserved");
   }
   if (options.targetDivergence !== undefined) {
     const { requested, observed, reason } = options.targetDivergence;
@@ -195,13 +231,183 @@ function formatTargetObservationLines(options: {
   return lines;
 }
 
+const STAR_NOT_FOUND_HINTS = {
+  sessionOrTurn:
+    "Run 'star list' (for sessions) or 'star turns <sessionId>' (for turns) to inspect valid IDs.",
+  session: "Run 'star list' to inspect valid session IDs on this node.",
+  toolCall:
+    "Run 'star tools <id>' to inspect valid tool call IDs for the session or turn.",
+  transcriptEntry:
+    "Run 'star transcript <id>' to inspect valid transcript entry IDs.",
+  attachment:
+    "Run 'star transcript <id>' or 'star entry <entryId>' to inspect attachment IDs.",
+} as const;
+
+const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
+  NODE_CONFIG_MISSING:
+    "Run 'star setup --hub-url <url> --token-stdin' (or 'star setup --node-name <name>' / 'star setup --no-hub') to initialize config.json.",
+  NODE_CONFIG_CORRUPT:
+    "Fix or re-write config.json via 'star setup --hub-url <url> --token-stdin' (or '--no-hub'), then run 'star setup --apply'.",
+  UNAPPLIED_NODE_CONFIG:
+    "Run 'star setup --apply' or 'star daemon restart' to activate the updated config.json.",
+  NODE_ALREADY_INITIALIZED:
+    "Omit '--node-name' or match the existing initialized node ID shown by 'star daemon status'.",
+  EMPTY_SETUP_OPTIONS:
+    "Pass '--hub-url <url> --token-stdin', '--no-hub', '--node-name <name>', or '--apply' (run 'star setup --help' for examples).",
+  CONFLICTING_SETUP_OPTIONS:
+    "Run 'star setup --help' and separate mutually exclusive flags (`--apply`, `--no-hub`, `--hub-url`).",
+  INVALID_AUTH_ONLY_USAGE:
+    "Pass '--auth-only' together with '--hub-url <url> --token-stdin'.",
+  MISSING_HUB_AUTH_PAIR: "Pass '--hub-url <url>' and '--token-stdin' together.",
+  INCOMPLETE_HUB_ENV_PAIR:
+    "Export both STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN together (or unset both to use persisted config / local_only).",
+  INVALID_HUB_URL:
+    "Provide a valid http(s) Hub URL in '--hub-url' or STAR_HUB_INGEST_URL.",
+  INVALID_INGEST_TOKEN:
+    "Provide a valid non-empty ingest token via '--token-stdin' or STAR_HUB_INGEST_TOKEN.",
+  INVALID_HUB_INGEST_TOKEN:
+    "Provide a valid non-empty ingest token in STAR_HUB_INGEST_TOKEN.",
+  ARCHIVE_DESTINATION_CONFLICT:
+    "Align or unset conflicting STAR_HUB_INGEST_URL / STAR_HUB_INGEST_TOKEN, pass '--local-only' for an isolated session, or run 'star setup' and 'star setup --apply'.",
+  HARNESS_NOT_FOUND:
+    "Run 'star doctor' and 'star models' to inspect installed harnesses on this node.",
+  MODEL_NOT_FOUND:
+    "Run 'star models' (or 'star models --harness <harness>') to list enabled models.",
+  EFFORT_UNSUPPORTED:
+    "Run 'star models --harness <harness>' to check supported efforts, then retry with a valid '--effort' or omit it.",
+  CAPACITY_EXCEEDED:
+    "Wait for active turns with 'star wait' or run 'star gc' after turns settle before dispatching more.",
+  CONTEXT_UNRECOVERABLE:
+    "Run 'star status <sessionId>' to inspect the failure, or start a new session with 'star invoke' / 'star create'.",
+  SESSION_CLOSED:
+    "Inspect history with 'star status <sessionId>' / 'star logs <sessionId>', or start a new session with 'star invoke' / 'star create'.",
+  ACTIVE_TURN_RUNNING:
+    "Wait for the active turn with 'star wait <sessionId>' or stop it with 'star interrupt <sessionId>' / 'star close <sessionId> --force'.",
+  SHARED_WORKER_FORCE_CLOSE_REFUSED:
+    "Wait for concurrent turns on the shared worker to settle or finish before retrying 'star close --force' / 'star kill'.",
+  WORKSPACE_UNAVAILABLE:
+    "Verify the workspace path still exists or check 'star status <sessionId>'; start a new session if the directory was removed.",
+  WORKTREES_DIR_OWNED_BY_OTHER_NODE:
+    "Check 'STAR_WORKTREES_DIR' / 'STAR_STATE_DIR' so each node directory uses its own worktrees directory.",
+  NOT_A_GIT_REPOSITORY:
+    "Run inside a Git repository with at least one commit or pass '--workspace inherit'.",
+  NO_BASE_COMMIT:
+    "Create an initial Git commit before using '--workspace worktree', or pass '--workspace inherit'.",
+  INVALID_CWD:
+    "Pass a valid existing directory for '--cwd' (committed in HEAD when using '--workspace worktree').",
+  IDEMPOTENCY_CONFLICT:
+    "Pass a new '--request-id' for changed parameters, or repeat the identical parameters to reuse the original receipt.",
+  NO_TURNS_IN_SESSION:
+    "Dispatch a turn with 'star send <sessionId>' or check session turns via 'star turns <sessionId>'.",
+  TURN_SESSION_MISMATCH:
+    "Verify the owning session via 'star status <turnId>' and pass the matching ID.",
+  TOOL_CALL_TURN_MISMATCH:
+    "Run 'star tools <sessionId>' to locate the call's turn, or inspect with 'star tool <sessionId> <toolCallId>'.",
+  ENTRY_SESSION_MISMATCH:
+    "Retry 'star entry <entryId>' without '--session' or inspect 'star transcript <sessionId>'.",
+  ATTACHMENT_SESSION_MISMATCH:
+    "Retry 'star attachment <attachmentId>' without '--session' or inspect 'star transcript <sessionId>'.",
+  EXTERNAL_REFERENCE_ONLY:
+    "Inspect reference metadata with '--output structured' or retrieve the file directly on the source node.",
+  ATTACHMENT_BYTES_MISSING:
+    "Inspect 'star entry' / 'star transcript' for reference metadata; this local copy has no stored bytes.",
+  INVALID_CURSOR:
+    "Omit '--cursor' to start from the first page, or pass a 'nextCursor' token returned by the previous page verbatim.",
+  CONFLICTING_OPTIONS:
+    "Check command usage with '--help' and remove mutually exclusive options.",
+  INVALID_ARGUMENT:
+    "Check field constraints with '<command> --schema=input' or '--help'.",
+  EXPORT_DESTINATION_EXISTS:
+    "Pass a fresh '--out' directory (or clear existing 'transcript.jsonl' and 'attachments/' there) and retry.",
+  EXPORT_INCOMPLETE:
+    "Inspect incomplete turns or gaps with 'star status <sessionId>' / 'star turns <sessionId>', or re-run without '--strict'.",
+  OPERATION_ABORTED:
+    "Re-run 'star status <id>' to check current state and resume waiting if needed.",
+  MANAGED_RECURSION_FORBIDDEN:
+    "Do not invoke 'star' inside a managed sub-agent session; report results back to the outer caller.",
+  DAEMON_STOP_BLOCKED_ACTIVE_TURNS:
+    "Settle running turns with 'star wait' or stop them with 'star interrupt' / 'star kill <sessionId>' before stopping the daemon.",
+  DAEMON_STOP_BLOCKED_UNKNOWN_TURNS:
+    "Run 'star wait' or 'star doctor' to reconcile unverified turns before stopping the daemon.",
+  DAEMON_SHUTTING_DOWN:
+    "Wait briefly for the daemon shutdown to finish, then retry.",
+  DAEMON_UNRESPONSIVE:
+    "Inspect 'star daemon status' and restart cleanly via 'star daemon restart' once turns settle.",
+  DAEMON_TRANSPORT_FAILED:
+    "Check 'star daemon status' and socket permissions, or restart cleanly via 'star daemon restart'.",
+  DAEMON_NOT_RUNNING:
+    "Run 'star daemon start' (or run an active command such as 'star doctor') if you need a live daemon.",
+  PROTOCOL_INCOMPATIBLE:
+    "Restart the daemon with 'star daemon restart' (after active turns settle) so CLI and daemon versions match.",
+  SOCKET_OWNED_BY_OTHER_NODE:
+    "Use a distinct 'STAR_STATE_DIR' / 'STAR_SOCKET_PATH' for each node identity.",
+  SOCKET_OCCUPIED_NON_STAR:
+    "Stop the unrelated process holding 'STAR_SOCKET_PATH' or choose another socket path.",
+  NODE_IDENTITY_CONFLICT:
+    "Ensure 'STAR_STATE_DIR' and 'STAR_NODE_NAME' match the node initialized in that directory.",
+  STATE_DIR_ALREADY_MANAGED:
+    "Wait for the existing daemon startup or target its active state directory.",
+  INVALID_STATE_DIR:
+    "Set 'STAR_STATE_DIR' to a writable, non-symlink directory owned by your user.",
+};
+
+function resolveStarFailureNextStep(payload: {
+  readonly code: string;
+  readonly message: string;
+  readonly recommendedAction?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly turnId?: string | undefined;
+}): string | undefined {
+  if (payload.recommendedAction !== undefined) {
+    return payload.recommendedAction;
+  }
+  if (payload.code === "CONTEXT_UNRECOVERABLE" && payload.sessionId) {
+    return `Run 'star status ${payload.sessionId}' to inspect the failure, or start a new session with 'star invoke' / 'star create'.`;
+  }
+  if (payload.code === "SESSION_CLOSED" && payload.sessionId) {
+    return `Inspect history with 'star status ${payload.sessionId}' / 'star logs ${payload.sessionId}', or start a new session with 'star invoke' / 'star create'.`;
+  }
+  if (payload.code === "ACTIVE_TURN_RUNNING" && payload.sessionId) {
+    return payload.turnId !== undefined
+      ? `Wait for turn ${payload.turnId} with 'star wait ${payload.turnId}' or stop it with 'star interrupt ${payload.turnId}' / 'star close ${payload.sessionId} --force'.`
+      : `Wait with 'star wait ${payload.sessionId}' or stop it with 'star close ${payload.sessionId} --force'.`;
+  }
+  if (payload.code in STAR_FAILURE_NEXT_STEPS) {
+    return STAR_FAILURE_NEXT_STEPS[payload.code];
+  }
+  if (payload.code.endsWith("_NOT_FOUND")) {
+    return STAR_NOT_FOUND_HINTS.sessionOrTurn;
+  }
+  if (payload.code.includes("CURSOR")) {
+    return STAR_FAILURE_NEXT_STEPS.INVALID_CURSOR;
+  }
+  if (payload.code.includes("SYMLINK")) {
+    return "Choose a real, non-symlink destination path without symlink parent directories.";
+  }
+  return undefined;
+}
+
+function createStarNotFoundTextFormatter(hint: string) {
+  return (payload: { readonly id: string; readonly message: string }) => {
+    const base = toSingleSafeLine(payload.message, "Not found.");
+    const withId = base.includes(payload.id) ? base : `${base} (${payload.id})`;
+    return text.line(
+      toSingleSafeLine(`${withId} Next: ${hint}`, `${base} Next: ${hint}`),
+    );
+  };
+}
+
 function formatTurnOutcomeFailureText(payload: {
+  readonly sessionId?: string | undefined;
   readonly turnId?: string | undefined;
   readonly status?: string | undefined;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
   readonly message: string;
 }) {
+  const turnTarget = payload.turnId ?? "<turnId>";
+  const sessionSuffix =
+    payload.sessionId !== undefined ? ` (session ${payload.sessionId})` : "";
   return text.lines([
     toSingleSafeLine(
       `Turn ${payload.turnId ?? ""} (${payload.status ?? "failed"}): ${payload.message}`,
@@ -211,6 +417,7 @@ function formatTurnOutcomeFailureText(payload: {
       observedTarget: payload.observedTarget,
       targetDivergence: payload.targetDivergence,
     }),
+    `Next: Inspect diagnostics with 'star status ${turnTarget}' or 'star logs ${turnTarget}'${sessionSuffix}.`,
   ]);
 }
 
@@ -270,11 +477,11 @@ function formatFailureTextString(payload: {
   readonly code: string;
   readonly message: string;
   readonly recommendedAction?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly turnId?: string | undefined;
 }): string {
-  const actionSuffix =
-    payload.recommendedAction !== undefined
-      ? ` Next: ${payload.recommendedAction}`
-      : "";
+  const nextStep = resolveStarFailureNextStep(payload);
+  const actionSuffix = nextStep !== undefined ? ` Next: ${nextStep}` : "";
   return toSingleSafeLine(
     `[${payload.code}] ${payload.message}${actionSuffix}`,
     "Request failed.",
@@ -285,6 +492,8 @@ function formatFailureTextLine(payload: {
   readonly code: string;
   readonly message: string;
   readonly recommendedAction?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly turnId?: string | undefined;
 }) {
   return text.line(formatFailureTextString(payload));
 }
@@ -858,7 +1067,7 @@ function buildAcceptedTurnText(payload: {
 }) {
   return text.lines([
     `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: ${payload.status}`,
-    `Target: ${payload.executionTarget.harness}/${payload.executionTarget.model} (${payload.effortSelection}) | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
+    `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
     ...formatTargetObservationLines({
       observedTarget: payload.observedTarget,
       targetDivergence: payload.targetDivergence,
@@ -871,6 +1080,7 @@ function buildCompletedTurnText(payload: {
   readonly sessionId: string;
   readonly turnId: string;
   readonly executionTarget: ExecutionTarget;
+  readonly effortSelection?: string | undefined;
   readonly workspace: Workspace;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
@@ -879,6 +1089,12 @@ function buildCompletedTurnText(payload: {
   readonly archiveHubUrl?: string | undefined;
 }) {
   const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`;
+  const requestedLine =
+    payload.effortSelection !== undefined
+      ? [
+          `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)}`,
+        ]
+      : [];
   const observationLines = formatTargetObservationLines({
     observedTarget: payload.observedTarget,
     targetDivergence: payload.targetDivergence,
@@ -890,6 +1106,7 @@ function buildCompletedTurnText(payload: {
   );
   return text.lines([
     header,
+    ...requestedLine,
     ...observationLines,
     ...workspaceLines,
     ...replyLines,
@@ -1158,7 +1375,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
       shortAlias: "-V",
     }),
     schema: schemaCapability({
-      description: text.line("Inspect command contracts and wire schemas."),
+      description: text.line(
+        "Inspect command directories (--schema), command summaries (<cmd> --schema), or JSON schemas (--schema=input|success:structured|failures:structured|records:structured|wire:structured).",
+      ),
     }),
     usageFailureExitCode: 2,
     commands: {
@@ -1169,15 +1388,16 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Dispatch and manage local agent sessions across coding harnesses.",
         helpSupplement: text.lines([
           "Managed caller boundary:",
-          "  STAR_MANAGED=1 (or active managed session identity) rejects all `star` CLI commands, queries, and discovery flags before touching state (`MANAGED_RECURSION_FORBIDDEN`, exit 1). Managed sub-agents cannot call `star` recursively and must report back to the outer caller.",
+          "  STAR_MANAGED=1 (or active managed session identity) rejects all `star` commands, queries, and discovery flags before option parsing (`MANAGED_RECURSION_FORBIDDEN`, exit 1, structured JSON on stderr). Managed sub-agents cannot call `star` recursively and must report back to the outer caller.",
           "",
           "Daemon activation:",
           "  Strictly passive commands (`doctor --no-refresh`, `daemon status`, `daemon stop`, and `setup`) never start a stopped daemon (`setup` hot-applies only when a daemon is already running). All other subcommands connect to or auto-start the local node daemon.",
           "",
-          "Environment & output:",
+          "Environment, output & error layering:",
           "  Node path/identity overrides: `STAR_STATE_DIR`, `STAR_WORKTREES_DIR`, `STAR_SOCKET_PATH`, `STAR_NODE_NAME`.",
           "  Archive precedence & env: persisted Hub URL configured via `star setup` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
-          "  Output defaults to structured JSON (`--output structured`); pass `--output text` for human-readable output, or `--schema` to inspect full structured contracts.",
+          '  Output & errors: defaults to structured JSON (`--output structured`); pass `--output text` for human-readable output (business errors follow the active `--output` mode on stderr and exit 1, with actionable `Next:` steps in text mode). Invalid flags/arguments emit structured `usageFailure` JSON (`schemaVersion: "3"`) on stderr and exit 2 even when `--output text` is passed.',
+          "  Schema discovery: root `star --schema` (or group `star daemon --schema`) returns a command directory; `star <cmd> --schema` returns a command summary; pass `--schema=input`, `--schema=success:structured`, `--schema=failures:structured`, or `--schema=wire:structured` to inspect exact JSON schemas. For streaming `logs`, `--schema=success:structured` describes stream delivery only—use `--schema=records:structured` for record items and `--schema=wire:structured` for full line-delimited JSON stream frames.",
         ]),
       },
 
@@ -1430,29 +1650,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   created: (payload) =>
                     text.lines([
                       `Session: ${payload.sessionId} | Status: ${payload.summaryStatus} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
-                      `Target: ${payload.executionTarget.harness}/${payload.executionTarget.model} (${payload.effortSelection})`,
+                      `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)}`,
                       ...buildWorkspaceStatusLines(payload.workspace),
                     ]),
                 },
                 failures: {
-                  managedForbidden: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Managed recursion forbidden.",
-                      ),
-                    ),
-                  conflict: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Configuration or idempotency conflict.",
-                      ),
-                    ),
-                  rejected: (payload) =>
-                    text.line(
-                      toSingleSafeLine(payload.message, "Create rejected."),
-                    ),
+                  managedForbidden: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
                 },
               }),
             },
@@ -1602,21 +1807,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   completed: (payload) => buildCompletedTurnText(payload),
                 },
                 failures: {
-                  managedForbidden: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Managed recursion forbidden.",
-                      ),
-                    ),
-                  conflict: (payload) =>
-                    text.line(
-                      toSingleSafeLine(payload.message, "Turn conflict."),
-                    ),
-                  rejected: (payload) =>
-                    text.line(
-                      toSingleSafeLine(payload.message, "Send rejected."),
-                    ),
+                  managedForbidden: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
                   turnFailed: (payload) =>
                     formatTurnOutcomeFailureText(payload),
                   aborted: formatFailureTextLine,
@@ -1819,24 +2012,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   completed: (payload) => buildCompletedTurnText(payload),
                 },
                 failures: {
-                  managedForbidden: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Managed recursion forbidden.",
-                      ),
-                    ),
-                  conflict: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Configuration or idempotency conflict.",
-                      ),
-                    ),
-                  rejected: (payload) =>
-                    text.line(
-                      toSingleSafeLine(payload.message, "Invoke rejected."),
-                    ),
+                  managedForbidden: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
                   turnFailed: (payload) =>
                     formatTurnOutcomeFailureText(payload),
                   aborted: formatFailureTextLine,
@@ -1973,26 +2151,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   },
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
-                  conflict: (payload) =>
-                    text.line(
-                      toSingleSafeLine(payload.message, "Interrupt conflict."),
-                    ),
-                  managedForbidden: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Managed recursion forbidden.",
-                      ),
-                    ),
-                  requestFailed: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Interrupt request failed.",
-                      ),
-                    ),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
+                  conflict: formatFailureTextLine,
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
                 },
               }),
             },
@@ -2148,15 +2312,29 @@ function createStarCliContract(identity: CliCommandIdentity) {
             readonly timedOut?: boolean | undefined;
             readonly turns: readonly Turn[];
           }) => {
+            const counts: Record<string, number> = {
+              completed: 0,
+              failed: 0,
+              interrupted: 0,
+              lost: 0,
+            };
+            for (const turn of payload.turns) {
+              counts[turn.status] = (counts[turn.status] ?? 0) + 1;
+            }
             const lines: [string, ...string[]] = [
-              `Wait (${payload.mode ?? "all"}): satisfied=${String(payload.satisfied)} turns=${String(payload.turns.length)} pending=${String(payload.pendingTurnIds.length)} unknown=${String(payload.unknownTurnIds.length)} blockedByUnknown=${String(payload.blockedByUnknown ?? false)} timedOut=${String(payload.timedOut ?? false)}`,
+              `Wait (${payload.mode ?? "all"}): satisfied=${String(payload.satisfied)} timedOut=${String(payload.timedOut ?? false)} blockedByUnknown=${String(payload.blockedByUnknown ?? false)} turns=${String(payload.turns.length)} pending=${String(payload.pendingTurnIds.length)} unknown=${String(payload.unknownTurnIds.length)}`,
             ];
+            if (payload.turns.length > 0) {
+              lines.push(
+                `Outcomes: completed=${String(counts.completed ?? 0)} failed=${String(counts.failed ?? 0)} interrupted=${String(counts.interrupted ?? 0)} lost=${String(counts.lost ?? 0)}`,
+              );
+            }
             if (payload.pendingTurnIds.length > 0) {
               lines.push(`PendingTurns: ${payload.pendingTurnIds.join(", ")}`);
             }
             if (payload.unknownTurnIds.length > 0) {
               lines.push(
-                `UnverifiedTargets: ${payload.unknownTurnIds.join(", ")}`,
+                `UnknownTurns: ${payload.unknownTurnIds.join(", ")} (UnverifiedTargets: ${String(payload.unknownTurnIds.length)})`,
               );
               for (const turnId of payload.unknownTurnIds) {
                 const detail = payload.unknownReasons?.[turnId];
@@ -2168,18 +2346,39 @@ function createStarCliContract(identity: CliCommandIdentity) {
               }
             }
             for (const turn of payload.turns) {
-              const errorSummary =
+              const errorParts =
                 turn.error !== undefined
-                  ? ` error=${turn.error.code}: ${toSingleSafeLine(turn.error.message, turn.error.code)}`
-                  : "";
+                  ? [
+                      `error=${turn.error.code}: ${toSingleSafeLine(turn.error.message, turn.error.code)}`,
+                      ...(turn.error.detail !== undefined
+                        ? [
+                            `detail=${toSingleSafeLine(turn.error.detail, turn.error.detail)}`,
+                          ]
+                        : []),
+                      ...(turn.error.retryableByCaller !== undefined
+                        ? [`retryable=${String(turn.error.retryableByCaller)}`]
+                        : []),
+                    ]
+                  : [];
+              const suffix =
+                errorParts.length > 0 ? ` ${errorParts.join(" ")}` : "";
               lines.push(
-                `${turn.turnId} (${turn.sessionId}): ${turn.status}${errorSummary}`,
+                `${turn.turnId} (${turn.sessionId}): ${turn.status}${suffix}`,
               );
               lines.push(
                 ...formatTargetObservationLines({
                   observedTarget: turn.observedTarget,
                   targetDivergence: turn.targetDivergence,
                 }),
+              );
+            }
+            if (payload.blockedByUnknown) {
+              lines.push(
+                "Next: Inspect UnknownTurns with 'star status <turnId>' (or force-stop a single-session worker with 'star kill <sessionId>').",
+              );
+            } else if (payload.timedOut) {
+              lines.push(
+                "Next: Re-run 'star wait' to keep waiting or inspect PendingTurns with 'star status <turnId>'.",
               );
             }
             return text.lines(lines);
@@ -2197,8 +2396,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   waited: formatWaitLines,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
                   conflict: formatFailureTextLine,
                   unsettled: formatWaitLines,
                   aborted: formatFailureTextLine,
@@ -2309,20 +2509,36 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       payload.session.archiveMode,
                       payload.archiveSync,
                     );
+                    const isOpen = payload.session.lifecycle === "open";
+                    const activeTurnLabel =
+                      payload.session.latestTurnStatus !== undefined &&
+                      !isTerminalTurnStatus(payload.session.latestTurnStatus)
+                        ? `${payload.session.latestTurnStatus}(${payload.session.latestTurnId ?? "-"})`
+                        : "none";
                     const lines: [string, ...string[]] = [
-                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} lifecycle=${payload.session.lifecycle} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
-                      `Target: ${payload.session.executionTarget.harness}/${payload.session.executionTarget.model} (${payload.session.effortSelection})`,
+                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} latestTurnStatus=${payload.session.latestTurnStatus ?? "none"} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
+                      formatSessionFollowUpLine(payload.session),
+                      `RequestedTarget: ${formatRequestedTargetSummary(payload.session.executionTarget, payload.session.effortSelection)}`,
                       ...formatTargetObservationLines({
                         observedTarget:
                           payload.latestTurn?.observedTarget ??
                           payload.session.observedTarget,
                         targetDivergence: payload.latestTurn?.targetDivergence,
+                        showUnobservedWhenMissing: true,
                       }),
                       ...buildWorkspaceStatusLines(
                         payload.session.workspace,
                         "SessionWorkspace (session)",
                       ),
                     ];
+                    if (
+                      payload.archiveSync?.lastNodeContactAt !== undefined ||
+                      payload.archiveSync?.lastSyncAt !== undefined
+                    ) {
+                      lines.push(
+                        "ArchiveScopeNote: sessionSync reflects session-wide outbox state; nodeLastContactAt is node-level Hub contact, not per-turn archive proof.",
+                      );
+                    }
                     if (payload.latestTurn !== undefined) {
                       lines.push(
                         `Latest Turn ${payload.latestTurn.turnId}: ${payload.latestTurn.status}`,
@@ -2361,12 +2577,20 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       payload.session.archiveMode,
                       payload.archiveSync,
                     );
+                    const isOpen = payload.session.lifecycle === "open";
+                    const activeTurnLabel =
+                      payload.session.latestTurnStatus !== undefined &&
+                      !isTerminalTurnStatus(payload.session.latestTurnStatus)
+                        ? `${payload.session.latestTurnStatus}(${payload.session.latestTurnId ?? "-"})`
+                        : "none";
                     const lines: [string, ...string[]] = [
-                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
-                      `Target: ${payload.turn.requestedTarget.harness}/${payload.turn.requestedTarget.model} (${payload.turn.effortSelection})`,
+                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
+                      formatSessionFollowUpLine(payload.session),
+                      `RequestedTarget: ${formatRequestedTargetSummary(payload.turn.requestedTarget, payload.turn.effortSelection)}`,
                       ...formatTargetObservationLines({
                         observedTarget: payload.turn.observedTarget,
                         targetDivergence: payload.turn.targetDivergence,
+                        showUnobservedWhenMissing: true,
                       }),
                       ...buildWorkspaceStatusLines(
                         payload.session.workspace,
@@ -2417,8 +2641,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   },
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
                 },
@@ -2593,30 +2818,30 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   sessions: (payload) => {
-                    if (payload.items.length === 0) {
-                      return text.line("No matching agent sessions.");
-                    }
-                    const lines = payload.items.map((s) => {
-                      const turnPart =
-                        s.latestTurnId !== undefined
-                          ? ` turn=${s.latestTurnId}`
-                          : "";
-                      const ws = s.workspace;
-                      const worktreePart =
-                        ws.worktreePath !== undefined &&
-                        ws.worktreePath !== ws.effectiveCwd
-                          ? `  worktreePath=${ws.worktreePath}`
-                          : "";
-                      const basePart =
-                        ws.baseCommit !== undefined
-                          ? `  baseCommit=${ws.baseCommit}`
-                          : "";
-                      const reclamationPart =
-                        ws.reclamation !== undefined
-                          ? `  reclamationHistory(reclaimedAt=${ws.reclamation.reclaimedAt},commit=${ws.reclamation.commitHash},ref=${ws.reclamation.preservedGitRef})`
-                          : "";
-                      return `${s.sessionId}  summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}  workspace=${ws.mode}  cwd=${ws.effectiveCwd}${worktreePart}${basePart}  worktreeRetained=${String(ws.worktreeRetained)}${reclamationPart}`;
-                    });
+                    const lines: string[] =
+                      payload.items.length === 0
+                        ? ["No matching agent sessions."]
+                        : payload.items.map((s) => {
+                            const turnPart =
+                              s.latestTurnId !== undefined
+                                ? ` turn=${s.latestTurnId}`
+                                : "";
+                            const ws = s.workspace;
+                            const worktreePart =
+                              ws.worktreePath !== undefined &&
+                              ws.worktreePath !== ws.effectiveCwd
+                                ? `  worktreePath=${ws.worktreePath}`
+                                : "";
+                            const basePart =
+                              ws.baseCommit !== undefined
+                                ? `  baseCommit=${ws.baseCommit}`
+                                : "";
+                            const reclamationPart =
+                              ws.reclamation !== undefined
+                                ? `  reclamationHistory(reclaimedAt=${ws.reclamation.reclaimedAt},commit=${ws.reclamation.commitHash},ref=${ws.reclamation.preservedGitRef})`
+                                : "";
+                            return `${s.sessionId}  summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}  workspace=${ws.mode}  cwd=${ws.effectiveCwd}${worktreePart}${basePart}  worktreeRetained=${String(ws.worktreeRetained)}${reclamationPart}`;
+                          });
                     if (payload.nextCursor !== undefined) {
                       lines.push(`NextCursor: ${payload.nextCursor}`);
                     }
@@ -2758,8 +2983,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   turns: presentLocalTurnsText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.session,
+                  ),
                   managedForbidden: formatFailureTextLine,
                   rejected: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -2780,6 +3006,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Replay & streaming:",
           `  Replays up to \`--tail\` recent milestones (default 50, max ${MAX_MILESTONES_TAIL.toLocaleString("en-US")}) unless \`--after-seq\` is given. Passing a turn ID scopes milestones to that turn.`,
           "  With `--follow`, streams live milestone records as line-delimited JSON (or formatted text with `--output text`) until the target ends, the daemon emits `daemon_stopping`, or (when following a turn ID) the turn becomes `unknown` and emits `turn_unknown`—both control frames carry a resume `lastSeq` (pass via `--after-seq`). Auto-starts the local node daemon if stopped.",
+          "  Schema discovery: `--schema=success:structured` describes stream delivery only; inspect milestone/control item schemas via `--schema=records:structured` and full line-delimited JSON stream schemas via `--schema=wire:structured`.",
         ]),
         fields: {
           id: {
@@ -2929,8 +3156,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     ),
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
                   managedForbidden: formatFailureTextLine,
                   rejected: formatFailureTextLine,
                   aborted: formatFailureTextLine,
@@ -3059,8 +3287,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   tools: presentLocalToolsText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
                 },
@@ -3199,8 +3428,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   tool: presentLocalToolDetailText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.toolCall,
+                  ),
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -3354,8 +3584,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   transcript: presentLocalTranscriptText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -3476,8 +3707,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   entry: presentLocalEntryText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.transcriptEntry,
+                  ),
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -3625,8 +3857,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   downloaded: presentLocalAttachmentText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.attachment,
+                  ),
                   externalReference: presentLocalAttachmentFailureText,
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
@@ -3754,8 +3987,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   ledger: presentLocalLedgerText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
                 },
@@ -3899,8 +4133,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   exported: presentLocalExportText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.session,
+                  ),
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -4042,29 +4277,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   closed: buildCloseSuccessText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
-                  conflict: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Active turn conflict.",
-                      ),
-                    ),
-                  managedForbidden: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Managed recursion forbidden.",
-                      ),
-                    ),
-                  requestFailed: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Close request failed.",
-                      ),
-                    ),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.session,
+                  ),
+                  conflict: formatFailureTextLine,
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
                 },
               }),
             },
@@ -4200,26 +4418,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   closed: buildCloseSuccessText,
                 },
                 failures: {
-                  notFound: (payload) =>
-                    text.line(toSingleSafeLine(payload.message, "Not found.")),
-                  conflict: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Active turn conflict.",
-                      ),
-                    ),
-                  managedForbidden: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Managed recursion forbidden.",
-                      ),
-                    ),
-                  requestFailed: (payload) =>
-                    text.line(
-                      toSingleSafeLine(payload.message, "Kill request failed."),
-                    ),
+                  notFound: createStarNotFoundTextFormatter(
+                    STAR_NOT_FOUND_HINTS.session,
+                  ),
+                  conflict: formatFailureTextLine,
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
                 },
               }),
             },
@@ -4355,21 +4559,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   },
                 },
                 failures: {
-                  conflict: (payload) =>
-                    text.line(
-                      toSingleSafeLine(payload.message, "GC rejected."),
-                    ),
-                  managedForbidden: (payload) =>
-                    text.line(
-                      toSingleSafeLine(
-                        payload.message,
-                        "Managed recursion forbidden.",
-                      ),
-                    ),
-                  requestFailed: (payload) =>
-                    text.line(
-                      toSingleSafeLine(payload.message, "GC request failed."),
-                    ),
+                  conflict: formatFailureTextLine,
+                  managedForbidden: formatFailureTextLine,
+                  requestFailed: formatFailureTextLine,
                 },
               }),
             },
@@ -4523,7 +4715,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Lifecycle rules:",
           "  `daemon status` and `daemon stop` are strictly passive and never start a stopped daemon. `daemon stop` refuses when active or unclear turns remain.",
-          "  `daemon restart` pre-validates on-disk `config.json` and active/unclear blockers before stopping a running daemon. All `daemon` subcommands are blocked under `STAR_MANAGED`.",
+          "  `daemon restart` pre-validates on-disk `config.json` and active/unclear blockers before stopping a running daemon. All `daemon` subcommands are blocked under `STAR_MANAGED`. Run `star daemon --schema` for this group directory or `star daemon <subcommand> --schema` for a command summary.",
         ]),
       },
 

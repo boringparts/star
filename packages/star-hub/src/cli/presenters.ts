@@ -43,7 +43,12 @@ function formatHarnessLine(harness: HarnessHealth): string {
   return `  Harness ${harness.harness}: status=${harness.status}${version} observedAt=${harness.observedAt}${msg}`;
 }
 
-function formatQuotaSnapshotLines(snapshot: QuotaSnapshot): string[] {
+const MAX_NODE_DETAIL_SESSIONS = 10;
+
+function formatQuotaSnapshotLines(
+  snapshot: QuotaSnapshot,
+  options?: { readonly compact?: boolean | undefined },
+): string[] {
   const auth =
     snapshot.authError !== undefined
       ? ` authError=${toSingleSafeLine(snapshot.authError, "")}`
@@ -52,11 +57,17 @@ function formatQuotaSnapshotLines(snapshot: QuotaSnapshot): string[] {
     snapshot.rateLimitError !== undefined
       ? ` rateLimitError=${toSingleSafeLine(snapshot.rateLimitError, "")}`
       : "";
+  const advisory =
+    options?.compact === true
+      ? ""
+      : " [advisory only; does not imply dispatch permission]";
   const lines: string[] = [
-    `  Quota ${snapshot.harness} (${snapshot.snapshotId}): observedAt=${snapshot.observedAt}${auth}${rate} [advisory only; does not imply dispatch permission]`,
+    `  Quota ${snapshot.harness} (${snapshot.snapshotId}): observedAt=${snapshot.observedAt}${auth}${rate}${advisory}`,
   ];
   if (snapshot.windows.length === 0) {
-    lines.push("    (no quota windows reported)");
+    if (options?.compact !== true || auth.length > 0 || rate.length > 0) {
+      lines.push("    (no quota windows reported)");
+    }
     return lines;
   }
   for (const w of snapshot.windows) {
@@ -322,78 +333,181 @@ function formatTranscriptEntryLine(entry: TranscriptEntryIndex): string {
   return `  [#${String(entry.sequence)}] ${entry.entryId} turn=${entry.turnId ?? "-"} source=${entry.source} harness=${entry.harness ?? "-"}(${entry.harnessVersion ?? "-"}) kind=${kindLabel} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${nativeInfo}${tool}${attInfo}${replacesInfo}${summaryInfo}`;
 }
 
+const HUB_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
+  MISSING_HUB_URL:
+    "Pass '--hub-url <url>' or set 'STAR_HUB_READ_URL' (and '--token' or 'STAR_HUB_READ_TOKEN').",
+  INVALID_HUB_URL:
+    "Provide a valid http:// or https:// base URL without credentials, query, or fragment via '--hub-url' or 'STAR_HUB_READ_URL'.",
+  HUB_UNREACHABLE:
+    "Verify the Hub server is running and reachable at '--hub-url' or 'STAR_HUB_READ_URL'.",
+  UNAUTHORIZED:
+    "Provide a valid read-only bearer token via '--token' or 'STAR_HUB_READ_TOKEN'.",
+  FORBIDDEN:
+    "Use a read-only token via '--token' or 'STAR_HUB_READ_TOKEN' (node ingest tokens are rejected).",
+  TOOL_CALL_TURN_MISMATCH:
+    "Query with the matching turn ID from 'star-hub tools <sessionId>' or inspect the session via 'star-hub tool <sessionId> <toolCallId>'.",
+  CONFLICT:
+    "Verify target IDs and scope with 'star-hub sessions', 'star-hub turns <sessionId>', or 'star-hub tools <id>'.",
+  EXPORT_DESTINATION_EXISTS:
+    "Choose a new '--out' directory or remove existing 'transcript.jsonl' and 'attachments' first.",
+  EXPORT_INCOMPLETE:
+    "Inspect gaps via 'star-hub session <sessionId>' and 'star-hub transcript <sessionId>', or re-run without '--strict'.",
+  UNPROCESSABLE_ENTITY:
+    "Fetch the external resource from 'attachment.externalUri' via 'star-hub entry <entryId>' or inspect on the originating node.",
+  WRITE_FAILED:
+    "Ensure '--out' points to a writable non-symlink path and retry.",
+  EXPORT_FAILED:
+    "Check Hub connectivity and ensure '--out' is a writable non-symlink path, then retry.",
+  ABORTED: "Re-run the command to retry the Hub query.",
+};
+
+function resolveHubFailureNextStep(payload: {
+  readonly code: string;
+  readonly message: string;
+}): string {
+  const mapped = HUB_FAILURE_NEXT_STEPS[payload.code];
+  if (mapped !== undefined) {
+    return mapped;
+  }
+  if (payload.code === "NOT_FOUND") {
+    if (/^Node\b/iu.test(payload.message)) {
+      return "Run 'star-hub nodes' to list archived nodes.";
+    }
+    if (/^Tool call\b/iu.test(payload.message)) {
+      return "Run 'star-hub tools <id>' to list archived tool calls in that session or turn.";
+    }
+    if (/^Transcript entry\b/iu.test(payload.message)) {
+      return "Run 'star-hub transcript <id>' to list archived transcript entry IDs.";
+    }
+    if (/^Attachment\b/iu.test(payload.message)) {
+      return "Run 'star-hub transcript <id>' or 'star-hub entry <entryId>' to locate archived attachment IDs.";
+    }
+    if (/^Turn\b/iu.test(payload.message)) {
+      return "Run 'star-hub turns <sessionId>' or 'star-hub sessions' to locate archived turns.";
+    }
+    return "Run 'star-hub sessions' or 'star-hub nodes' to list archived records (local_only or unuploaded sessions do not appear on the Hub).";
+  }
+  if (payload.code === "BAD_REQUEST") {
+    if (/cursor/iu.test(payload.message)) {
+      return "Re-run without '--cursor' to start from page 1, or pass an exact 'nextCursor' returned for this command and target.";
+    }
+    return "Check option constraints via '--help' or '--schema=input' (such as '--limit 1..1000' or timezone offsets on '--from'/'--to').";
+  }
+  return "Verify Hub connection and options via '--help' or 'star-hub diagnostics'.";
+}
 export function formatFailureLine(payload: {
   readonly code: string;
   readonly message: string;
 }): ReturnType<typeof text.line> {
+  const nextStep = /\bNext:/u.test(payload.message)
+    ? ""
+    : ` Next: ${resolveHubFailureNextStep(payload)}`;
   return text.line(
-    toSingleSafeLine(`[${payload.code}] ${payload.message}`, "Command failed."),
+    toSingleSafeLine(
+      `[${payload.code}] ${payload.message}${nextStep}`,
+      "Command failed.",
+    ),
   );
 }
 
 export function presentNodesText(payload: HubNodesResponse) {
+  const queriedAt = new Date().toISOString();
   const lines: [string, ...string[]] = [
-    `Nodes: count=${String(payload.items.length)} total=${String(payload.totalCount)}${payload.nextCursor !== undefined ? ` nextCursor=${payload.nextCursor}` : ""}`,
+    `Nodes (query observedAt=${queriedAt}): count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
   ];
+  let hasQuota = false;
   if (payload.items.length === 0) {
     lines.push("No matching nodes found.");
-    return text.lines(lines);
+  } else {
+    for (const node of payload.items) {
+      const cap =
+        node.capacityBlocked !== undefined
+          ? ` capacityBlocked=${String(node.capacityBlocked)}`
+          : "";
+      lines.push(
+        `Node ${node.nodeId}: lastHeartbeatAt=${node.lastHeartbeatAt} catalogObservedAt=${node.catalogObservedAt ?? "-"} diagnosticsObservedAt=${node.diagnosticsObservedAt ?? "-"} sessions=${String(node.sessionsCount)} models=${String(node.modelsCount)} gaps=${String(node.transcriptGapsCount)}${cap}`,
+      );
+      for (const h of node.harnesses) {
+        lines.push(formatHarnessLine(h));
+      }
+      if (node.quotaSnapshots.length > 0) {
+        hasQuota = true;
+      }
+      for (const q of node.quotaSnapshots) {
+        lines.push(...formatQuotaSnapshotLines(q, { compact: true }));
+      }
+    }
   }
-  for (const node of payload.items) {
-    const cap =
-      node.capacityBlocked !== undefined
-        ? ` capacityBlocked=${String(node.capacityBlocked)}`
-        : "";
+  if (hasQuota) {
     lines.push(
-      `Node ${node.nodeId}: lastHeartbeatAt=${node.lastHeartbeatAt} catalogObservedAt=${node.catalogObservedAt ?? "-"} diagnosticsObservedAt=${node.diagnosticsObservedAt ?? "-"} sessions=${String(node.sessionsCount)} models=${String(node.modelsCount)} gaps=${String(node.transcriptGapsCount)}${cap}`,
+      "QuotaNote: Quota snapshots are advisory only; does not imply dispatch permission.",
     );
-    for (const h of node.harnesses) {
-      lines.push(formatHarnessLine(h));
-    }
-    for (const q of node.quotaSnapshots) {
-      lines.push(...formatQuotaSnapshotLines(q));
-    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
 }
 
 export function presentNodeDetailText(payload: HubNodeDetailResponse) {
+  const queriedAt = new Date().toISOString();
+  const modelsSuffix =
+    payload.catalog !== undefined
+      ? ` models=${String(payload.catalog.models.length)}`
+      : "";
   const lines: [string, ...string[]] = [
-    `Node ${payload.nodeId}: lastHeartbeatAt=${payload.lastHeartbeatAt} catalogObservedAt=${payload.catalogObservedAt ?? "-"} diagnosticsObservedAt=${payload.diagnosticsObservedAt ?? "-"} sessions=${String(payload.sessionsCount)}`,
+    `Node ${payload.nodeId} (query observedAt=${queriedAt}): sessions=${String(payload.sessionsCount)}${modelsSuffix}`,
+    `  Timestamps: lastHeartbeatAt=${payload.lastHeartbeatAt} catalogObservedAt=${payload.catalogObservedAt ?? "-"} diagnosticsObservedAt=${payload.diagnosticsObservedAt ?? "-"}`,
   ];
-  if (payload.catalog !== undefined) {
-    lines.push(`Catalog models=${String(payload.catalog.models.length)}:`);
-  }
   for (const h of payload.harnesses) {
     lines.push(formatHarnessLine(h));
   }
   for (const q of payload.quotaSnapshots) {
-    lines.push(...formatQuotaSnapshotLines(q));
+    lines.push(...formatQuotaSnapshotLines(q, { compact: true }));
   }
-  for (const s of payload.sessions) {
+  if (payload.quotaSnapshots.length > 0) {
     lines.push(
-      `  Session ${s.sessionId}: status=${s.summaryStatus} target=${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} turns=${String(s.turnCount)}`,
+      "QuotaNote: Quota snapshots are advisory only; does not imply dispatch permission.",
     );
+  }
+  if (payload.sessions.length > 0) {
+    const preview = payload.sessions.slice(0, MAX_NODE_DETAIL_SESSIONS);
+    lines.push(
+      `SessionsPreview (${String(preview.length)}/${String(payload.sessions.length)}):`,
+    );
+    for (const s of preview) {
+      lines.push(
+        `  Session ${s.sessionId}: status=${s.summaryStatus} target=${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} turns=${String(s.turnCount)}`,
+      );
+    }
+    if (payload.sessions.length > preview.length) {
+      lines.push(
+        `  ... (${String(payload.sessions.length - preview.length)} more sessions; run 'star-hub sessions --node ${payload.nodeId}')`,
+      );
+    }
   }
   return text.lines(lines);
 }
 
 export function presentModelsText(payload: HubModelsResponse) {
   const lines: [string, ...string[]] = [
-    `Models: count=${String(payload.items.length)} total=${String(payload.totalCount)}${payload.nextCursor !== undefined ? ` nextCursor=${payload.nextCursor}` : ""}`,
+    `Models: count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
   ];
   if (payload.items.length === 0) {
     lines.push("No matching models found.");
-    return text.lines(lines);
+  } else {
+    for (const item of payload.items) {
+      const efforts =
+        item.supportedEfforts.length > 0
+          ? item.supportedEfforts.join(",")
+          : "harness-default";
+      lines.push(
+        `  node=${item.nodeId} harness=${item.harness} model=${toSingleSafeLine(item.model, "-")} provider=${item.provider ?? "-"} efforts=[${efforts}] defaultEffort=${item.defaultEffort ?? "-"} enabled=${String(item.enabled)} observedAt=${item.observedAt}`,
+      );
+    }
   }
-  for (const item of payload.items) {
-    const efforts =
-      item.supportedEfforts.length > 0
-        ? item.supportedEfforts.join(",")
-        : "harness-default";
-    lines.push(
-      `  node=${item.nodeId} harness=${item.harness} model=${toSingleSafeLine(item.model, "-")} provider=${item.provider ?? "-"} efforts=[${efforts}] defaultEffort=${item.defaultEffort ?? "-"} enabled=${String(item.enabled)} observedAt=${item.observedAt}`,
-    );
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
 }
@@ -404,15 +518,15 @@ export function presentSessionsText(payload: HubSessionsResponse) {
   ];
   if (payload.items.length === 0) {
     lines.push("No matching sessions found.");
-    return text.lines(lines);
-  }
-  for (const s of payload.items) {
-    const obs = s.observedTarget;
-    const turnPart =
-      s.latestTurnId !== undefined ? ` turn=${s.latestTurnId}` : "";
-    lines.push(
-      `  ${s.sessionId} node=${s.nodeId} summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart} lifecycle=${s.lifecycle} target=${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} effort=${s.executionTarget.effort ?? s.effortSelection} observedProvider=${obs?.provider ?? "-"} observedModel=${toSingleSafeLine(obs?.model, "-")} observedEffort=${obs?.effort ?? "-"} turns=${String(s.turnCount)} gaps=${String(s.transcriptGapsCount)} updatedAt=${s.updatedAt}`,
-    );
+  } else {
+    for (const s of payload.items) {
+      const obs = s.observedTarget;
+      const turnPart =
+        s.latestTurnId !== undefined ? ` turn=${s.latestTurnId}` : "";
+      lines.push(
+        `  ${s.sessionId} node=${s.nodeId} summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart} lifecycle=${s.lifecycle} target=${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} effort=${s.executionTarget.effort ?? s.effortSelection} observedProvider=${obs?.provider ?? "-"} observedModel=${toSingleSafeLine(obs?.model, "-")} observedEffort=${obs?.effort ?? "-"} turns=${String(s.turnCount)} gaps=${String(s.transcriptGapsCount)} updatedAt=${s.updatedAt}`,
+      );
+    }
   }
   if (payload.nextCursor !== undefined) {
     lines.push(`NextCursor: ${payload.nextCursor}`);
@@ -427,35 +541,35 @@ export function presentTurnsText(payload: TurnsPageResponse) {
   ];
   if (payload.items.length === 0) {
     lines.push("  No archived turns found for this session.");
-    return text.lines(lines);
-  }
-  for (const t of payload.items) {
-    const parts: string[] = [
-      `#${String(t.turnSeq)} ${t.turnId}`,
-      `status=${t.status}`,
-      `startedAt=${t.startedAt}`,
-      `endedAt=${t.endedAt ?? "-"}`,
-      `gap=${String(t.hasTranscriptGap)}`,
-      `prompt=${t.hasPromptText ? "yes" : "no"}`,
-      `result=${t.hasResultText ? "yes" : "no"}`,
-    ];
-    if (t.targetDivergence !== undefined) {
-      const obs = t.targetDivergence.observed;
-      const obsParts = [
-        ...(obs.model !== undefined ? [`model=${obs.model}`] : []),
-        ...(obs.effort !== undefined ? [`effort=${obs.effort}`] : []),
+  } else {
+    for (const t of payload.items) {
+      const parts: string[] = [
+        `#${String(t.turnSeq)} ${t.turnId}`,
+        `status=${t.status}`,
+        `startedAt=${t.startedAt}`,
+        `endedAt=${t.endedAt ?? "-"}`,
+        `gap=${String(t.hasTranscriptGap)}`,
+        `prompt=${t.hasPromptText ? "yes" : "no"}`,
+        `result=${t.hasResultText ? "yes" : "no"}`,
       ];
-      const divDetail = `${t.targetDivergence.reason ?? "target_diverged"}:${obsParts.join(",") || "observed"}`;
-      parts.push(
-        `divergence=${toSingleSafeLine(divDetail, "target_diverged")}`,
-      );
+      if (t.targetDivergence !== undefined) {
+        const obs = t.targetDivergence.observed;
+        const obsParts = [
+          ...(obs.model !== undefined ? [`model=${obs.model}`] : []),
+          ...(obs.effort !== undefined ? [`effort=${obs.effort}`] : []),
+        ];
+        const divDetail = `${t.targetDivergence.reason ?? "target_diverged"}:${obsParts.join(",") || "observed"}`;
+        parts.push(
+          `divergence=${toSingleSafeLine(divDetail, "target_diverged")}`,
+        );
+      }
+      if (t.error !== undefined) {
+        parts.push(
+          `error=${t.error.code}:${toSingleSafeLine(t.error.message, t.error.code)}`,
+        );
+      }
+      lines.push(parts.join("  "));
     }
-    if (t.error !== undefined) {
-      parts.push(
-        `error=${t.error.code}:${toSingleSafeLine(t.error.message, t.error.code)}`,
-      );
-    }
-    lines.push(parts.join("  "));
   }
   if (payload.nextCursor !== undefined) {
     lines.push(`NextCursor: ${payload.nextCursor}`);
@@ -596,18 +710,18 @@ export function presentLedgerText(payload: LedgerPageResponse) {
   ];
   if (payload.items.length === 0) {
     lines.push("  (no usage ledger entries recorded)");
-    return text.lines(lines);
-  }
-  for (const entry of payload.items) {
-    lines.push(formatPagedUsageEntryLine(entry));
-    if (entry.nativeUsage !== undefined) {
-      lines.push(
-        `    NativeUsage: ${toSingleSafeLine(JSON.stringify(entry.nativeUsage), "{}")}`,
-      );
+  } else {
+    for (const entry of payload.items) {
+      lines.push(formatPagedUsageEntryLine(entry));
+      if (entry.nativeUsage !== undefined) {
+        lines.push(
+          `    NativeUsage: ${toSingleSafeLine(JSON.stringify(entry.nativeUsage), "{}")}`,
+        );
+      }
     }
-  }
-  for (const snapshot of payload.quotaSnapshots) {
-    lines.push(...formatLinkedQuotaSnapshotLines(snapshot));
+    for (const snapshot of payload.quotaSnapshots) {
+      lines.push(...formatLinkedQuotaSnapshotLines(snapshot));
+    }
   }
   if (payload.nextCursor !== undefined) {
     lines.push(`NextCursor: ${payload.nextCursor}`);
