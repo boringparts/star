@@ -1,9 +1,6 @@
 import type { ArchiveMode, CallerArchiveIntent } from "@star/protocol";
 
-import {
-  formatReadTokenCannotArchiveMessage,
-  normalizeHubUrl,
-} from "../shared/env.ts";
+import { normalizeHubUrl } from "../shared/env.ts";
 
 export interface ArchiveIntentDaemonState {
   readonly configState: "ok" | "missing" | "corrupt";
@@ -17,7 +14,6 @@ export interface ArchiveIntentDaemonState {
     | "INVALID_HUB_URL"
     | "INVALID_HUB_INGEST_TOKEN"
     | "INCOMPLETE_HUB_ENV_PAIR"
-    | "HUB_READ_TOKEN_CANNOT_ARCHIVE"
     | "NODE_CONFIG_CORRUPT";
 }
 
@@ -27,7 +23,6 @@ export type ArchiveIntentConflictCode =
   | "NODE_CONFIG_CORRUPT"
   | "UNAPPLIED_NODE_CONFIG"
   | "INCOMPLETE_HUB_ENV_PAIR"
-  | "HUB_READ_TOKEN_CANNOT_ARCHIVE"
   | "ARCHIVE_DESTINATION_CONFLICT";
 
 export type SessionArchiveIntentResolution =
@@ -87,7 +82,7 @@ export function resolveSessionArchiveIntent(options: {
           ok: false,
           code: "INVALID_HUB_URL",
           message:
-            "Invalid STAR_HUB_URL in caller environment. Provide a valid http:// or https:// URL without credentials, queries, or fragments, or pass `--local-only`.",
+            "Invalid STAR_HUB_INGEST_URL in caller environment. Provide a valid http:// or https:// URL without credentials, queries, or fragments, or pass `--local-only`.",
         };
       }
       const normalized = normalizeHubUrl(caller.hubUrl);
@@ -97,7 +92,7 @@ export function resolveSessionArchiveIntent(options: {
           code: "INVALID_HUB_URL",
           message: normalized.message.replace(
             /^Invalid Hub URL/u,
-            "Invalid STAR_HUB_URL",
+            "Invalid STAR_HUB_INGEST_URL",
           ),
         };
       }
@@ -117,26 +112,17 @@ export function resolveSessionArchiveIntent(options: {
           ok: false,
           code: "INVALID_HUB_INGEST_TOKEN",
           message:
-            "Invalid STAR_HUB_INGEST_TOKEN in caller environment: missing token fingerprint. Provide a single-line printable ASCII token, unset STAR_HUB_INGEST_TOKEN, or pass `--local-only`.",
+            "Invalid STAR_HUB_INGEST_TOKEN in caller environment: missing token fingerprint. Provide a single-line printable ASCII token, unset STAR_HUB_INGEST_TOKEN, run `star setup --hub-url <url> --token-stdin`, or pass `--local-only`.",
         };
       }
     }
 
     if (normalizedCallerHubUrl !== undefined) {
       if (!caller.ingestTokenPresent) {
-        if (caller.readTokenPresent) {
-          return {
-            ok: false,
-            code: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
-            message: formatReadTokenCannotArchiveMessage(
-              normalizedCallerHubUrl,
-            ),
-          };
-        }
         return {
           ok: false,
           code: "INCOMPLETE_HUB_ENV_PAIR",
-          message: `Incomplete Hub environment configuration in caller environment: STAR_HUB_URL (${normalizedCallerHubUrl}) requires STAR_HUB_INGEST_TOKEN in the same environment (never combine env STAR_HUB_URL with saved config.json tokens). Set STAR_HUB_INGEST_TOKEN, unset STAR_HUB_URL, run \`star setup\`, or pass \`--local-only\`.`,
+          message: `Incomplete Hub environment configuration in caller environment: STAR_HUB_INGEST_URL (${normalizedCallerHubUrl}) requires STAR_HUB_INGEST_TOKEN in the same environment (never combine env STAR_HUB_INGEST_URL with saved config.json tokens). Set STAR_HUB_INGEST_TOKEN, unset STAR_HUB_INGEST_URL, run \`star setup --hub-url ${normalizedCallerHubUrl} --token-stdin\`, or pass \`--local-only\`.`,
         };
       }
     } else {
@@ -145,14 +131,7 @@ export function resolveSessionArchiveIntent(options: {
           ok: false,
           code: "INCOMPLETE_HUB_ENV_PAIR",
           message:
-            "Incomplete Hub environment configuration in caller environment: STAR_HUB_INGEST_TOKEN is set without STAR_HUB_URL. Set STAR_HUB_URL in the same environment, unset STAR_HUB_INGEST_TOKEN (or run `star setup`), or pass `--local-only`.",
-        };
-      }
-      if (caller.readTokenPresent && daemon.effectiveSource !== "persisted") {
-        return {
-          ok: false,
-          code: "HUB_READ_TOKEN_CANNOT_ARCHIVE",
-          message: formatReadTokenCannotArchiveMessage(),
+            "Incomplete Hub environment configuration in caller environment: STAR_HUB_INGEST_TOKEN is set without STAR_HUB_INGEST_URL. Set STAR_HUB_INGEST_URL in the same environment, unset STAR_HUB_INGEST_TOKEN, run `star setup --hub-url <url> --token-stdin`, or pass `--local-only`.",
         };
       }
     }
@@ -190,14 +169,14 @@ export function resolveSessionArchiveIntent(options: {
       return {
         ok: false,
         code: "ARCHIVE_DESTINATION_CONFLICT",
-        message: `Archive destination conflict: caller environment targets Hub ${normalizedCallerHubUrl}, whereas the running daemon is configured for local-only retention (effectiveSource=none). Run \`star setup --hub-url ${normalizedCallerHubUrl} --token-stdin\`, restart the daemon with matching STAR_HUB_URL and STAR_HUB_INGEST_TOKEN, unset those variables to stay local-only, or pass \`--local-only\`.`,
+        message: `Archive destination conflict: caller environment targets Hub ${normalizedCallerHubUrl}, whereas the running daemon is configured for local-only retention (effectiveSource=none). Run \`star setup --hub-url ${normalizedCallerHubUrl} --token-stdin\`, restart the daemon with matching STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN, unset those variables to stay local-only, or pass \`--local-only\`.`,
       };
     }
     if (normalizedCallerHubUrl !== daemon.effectiveHubUrl) {
       return {
         ok: false,
         code: "ARCHIVE_DESTINATION_CONFLICT",
-        message: `Archive destination conflict: caller environment targets Hub ${normalizedCallerHubUrl}, whereas the running daemon (${daemon.effectiveSource}) targets ${daemon.effectiveHubUrl}. Align STAR_HUB_URL and STAR_HUB_INGEST_TOKEN with ${daemon.effectiveHubUrl}, run \`star setup --hub-url ${normalizedCallerHubUrl} --token-stdin\`, unset caller Hub env vars, or pass \`--local-only\`.`,
+        message: `Archive destination conflict: caller environment targets Hub ${normalizedCallerHubUrl}, whereas the running daemon (${daemon.effectiveSource}) targets ${daemon.effectiveHubUrl}. Align STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN with ${daemon.effectiveHubUrl}, run \`star setup --hub-url ${normalizedCallerHubUrl} --token-stdin\`, unset caller Hub env vars, or pass \`--local-only\`.`,
       };
     }
     if (daemon.effectiveTokenFingerprint === undefined) {
@@ -226,7 +205,7 @@ export function resolveSessionArchiveIntent(options: {
     return {
       ok: false,
       code: "ARCHIVE_DESTINATION_CONFLICT",
-      message: `Archive destination conflict: caller environment has no Hub archival variables set, while the running daemon was started with ephemeral environment archival targeting ${daemon.effectiveHubUrl ?? "an active Hub"} without a persisted node default. Export matching STAR_HUB_URL and STAR_HUB_INGEST_TOKEN, run \`star setup --hub-url ${daemon.effectiveHubUrl ?? "<hub-url>"} --token-stdin\` to persist the node default, restart the daemon cleanly for local-only mode, or pass \`--local-only\`.`,
+      message: `Archive destination conflict: caller environment has no Hub archival variables set, while the running daemon was started with ephemeral environment archival targeting ${daemon.effectiveHubUrl ?? "an active Hub"} without a persisted node default. Export matching STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN, run \`star setup --hub-url ${daemon.effectiveHubUrl ?? "<hub-url>"} --token-stdin\` to persist the node default, restart the daemon cleanly for local-only mode, or pass \`--local-only\`.`,
     };
   }
   if (

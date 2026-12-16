@@ -258,20 +258,35 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         ingestToken: hubB.ingestToken,
       });
 
-      // 1. Missing both --hub-url and STAR_HUB_URL -> clear error mentioning both.
+      // 1. Missing both --hub-url and STAR_HUB_READ_URL (even with legacy STAR_HUB_URL or ingest vars) -> clear error mentioning --hub-url and STAR_HUB_READ_URL.
       const missingUrl = testRuntime({ args: ["nodes"], env: {} });
       assert.equal(await runCli(missingUrl.runtime), 1);
       assert.equal(missingUrl.stdout(), "");
       const missingFail = parseStructuredFailure(missingUrl.stderr());
       assert.equal(missingFail.data.code, "MISSING_HUB_URL");
       assert.match(missingFail.data.message, /--hub-url/u);
-      assert.match(missingFail.data.message, /STAR_HUB_URL/u);
+      assert.match(missingFail.data.message, /STAR_HUB_READ_URL/u);
+      assert.equal(missingFail.data.message.includes("STAR_HUB_URL"), false);
 
-      // 2. --hub-url overrides STAR_HUB_URL (Hub B vs Hub A), invalid --hub-url never falls back.
+      const legacyAndIngestEnvIgnored = testRuntime({
+        args: ["nodes"],
+        env: {
+          STAR_HUB_URL: hubA.baseUrl,
+          STAR_HUB_INGEST_URL: hubA.baseUrl,
+          STAR_HUB_INGEST_TOKEN: hubA.ingestToken,
+        },
+      });
+      assert.equal(await runCli(legacyAndIngestEnvIgnored.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(legacyAndIngestEnvIgnored.stderr()).data.code,
+        "MISSING_HUB_URL",
+      );
+
+      // 2. --hub-url overrides STAR_HUB_READ_URL (Hub B vs Hub A), invalid --hub-url never falls back.
       const hubBViaOverride = testRuntime({
         args: ["nodes", "--hub-url", hubB.baseUrl, "--token", hubB.readToken],
         env: {
-          STAR_HUB_URL: hubA.baseUrl,
+          STAR_HUB_READ_URL: hubA.baseUrl,
           STAR_HUB_READ_TOKEN: hubA.readToken,
         },
       });
@@ -287,7 +302,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const badOverride = testRuntime({
         args: ["nodes", "--hub-url", "not-a-valid-url"],
         env: {
-          STAR_HUB_URL: hubA.baseUrl,
+          STAR_HUB_READ_URL: hubA.baseUrl,
           STAR_HUB_READ_TOKEN: hubA.readToken,
         },
       });
@@ -314,7 +329,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const unreachableRes = testRuntime({
         args: ["nodes", "--hub-url", unreachableUrl],
         env: {
-          STAR_HUB_URL: hubA.baseUrl,
+          STAR_HUB_READ_URL: hubA.baseUrl,
           STAR_HUB_READ_TOKEN: hubA.readToken,
         },
       });
@@ -324,7 +339,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         "HUB_UNREACHABLE",
       );
 
-      // 3. Auth: missing/wrong token -> 401; ingest token -> 403; read token cannot ingest (403).
+      // 3. Auth: missing/wrong token -> 401; STAR_HUB_INGEST_TOKEN ignored -> 401; explicit/env ingest token -> 403; read token cannot ingest (403).
       const noTokenRes = testRuntime({
         args: ["nodes", "--hub-url", hubA.baseUrl],
         env: {},
@@ -332,6 +347,20 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(await runCli(noTokenRes.runtime), 1);
       assert.equal(
         parseStructuredFailure(noTokenRes.stderr()).data.statusCode,
+        401,
+      );
+
+      const ingestEnvNotUsedAsReadRes = testRuntime({
+        args: ["nodes", "--hub-url", hubA.baseUrl],
+        env: {
+          STAR_HUB_INGEST_URL: hubA.baseUrl,
+          STAR_HUB_INGEST_TOKEN: hubA.ingestToken,
+        },
+      });
+      assert.equal(await runCli(ingestEnvNotUsedAsReadRes.runtime), 1);
+      assert.equal(
+        parseStructuredFailure(ingestEnvNotUsedAsReadRes.stderr()).data
+          .statusCode,
         401,
       );
 
@@ -376,7 +405,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(readOnIngestRes.status, 403);
 
       const envA = {
-        STAR_HUB_URL: hubA.baseUrl,
+        STAR_HUB_READ_URL: hubA.baseUrl,
         STAR_HUB_READ_TOKEN: hubA.readToken,
       };
 
@@ -2049,7 +2078,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(b2.status, 200);
 
       const env = {
-        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_URL: hub.baseUrl,
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
       const nodeText = testRuntime({
@@ -2252,7 +2281,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(ingestCatalogOnlyRes.status, 200);
 
       const env = {
-        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_URL: hub.baseUrl,
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
       const apiNodesRes = await client.api.v1.nodes.$get(undefined, {
@@ -2536,7 +2565,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(ingestRes.status, 200);
 
       const env = {
-        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_URL: hub.baseUrl,
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
 
@@ -2674,7 +2703,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       });
 
       const backupEnv = {
-        STAR_HUB_URL: backupHub.baseUrl,
+        STAR_HUB_READ_URL: backupHub.baseUrl,
         STAR_HUB_READ_TOKEN: backupHub.readToken,
       };
 
@@ -3120,7 +3149,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const exportTargetDir = path.join(workDir, "must-not-be-created");
       const managedEnv = {
         STAR_MANAGED: "1",
-        STAR_HUB_URL: trap.url,
+        STAR_HUB_READ_URL: trap.url,
         STAR_HUB_READ_TOKEN: TEST_READ_TOKEN,
       };
 

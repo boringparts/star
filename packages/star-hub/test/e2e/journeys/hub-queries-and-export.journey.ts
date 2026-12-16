@@ -155,17 +155,17 @@ const journey: CliJourney = {
       throw new Error("Missing Hub journey setup state.");
     }
     const envHubA = {
-      STAR_HUB_URL: state.hubA.baseUrl,
+      STAR_HUB_READ_URL: state.hubA.baseUrl,
       STAR_HUB_READ_TOKEN: state.hubA.readToken,
     };
     return [
       {
         name: "0: missing hub url",
         args: ["nodes"],
-        env: { STAR_HUB_URL: "", STAR_HUB_READ_TOKEN: "" },
+        env: { STAR_HUB_READ_URL: "", STAR_HUB_READ_TOKEN: "" },
       },
       {
-        name: "1: --hub-url overrides STAR_HUB_URL to Hub B",
+        name: "1: --hub-url overrides STAR_HUB_READ_URL to Hub B",
         args: [
           "nodes",
           "--hub-url",
@@ -257,7 +257,7 @@ const journey: CliJourney = {
         name: "13: ingest token via STAR_HUB_READ_TOKEN rejected with 403",
         args: ["sessions", "--hub-url", state.hubA.baseUrl],
         env: {
-          STAR_HUB_URL: "",
+          STAR_HUB_READ_URL: "",
           STAR_HUB_READ_TOKEN: state.hubA.ingestToken,
         },
       },
@@ -272,9 +272,9 @@ const journey: CliJourney = {
 
     // 0: missing URL fails cleanly.
     assert.equal(results[0]?.exitCode, 1);
-    assert.match(results[0]?.stderr ?? "", /STAR_HUB_URL/u);
+    assert.match(results[0]?.stderr ?? "", /STAR_HUB_READ_URL/u);
 
-    // 1: --hub-url overrides STAR_HUB_URL to Hub B.
+    // 1: --hub-url overrides STAR_HUB_READ_URL to Hub B.
     assert.equal(results[1]?.exitCode, 0);
     assert.equal(results[1]?.stderr, "");
     const hubBNodes = parseEnvelopeData<HubNodesResponse>(

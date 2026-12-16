@@ -159,7 +159,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.match(helpText, /\nNotes\n/u);
       assert.match(helpText, /standalone read-only/iu);
       assert.match(helpText, /no local star daemon/iu);
-      assert.match(helpText, /STAR_HUB_URL/u);
+      assert.match(helpText, /STAR_HUB_READ_URL/u);
       assert.match(helpText, /STAR_HUB_READ_TOKEN/u);
       assert.match(helpText, /never fall back/iu);
       assert.match(helpText, /STAR_HUB_INGEST_TOKEN/u);
@@ -287,11 +287,11 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       });
 
       const validEnv = {
-        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_URL: hub.baseUrl,
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
 
-      // Invalid explicit --hub-url never falls back to STAR_HUB_URL.
+      // Invalid explicit --hub-url never falls back to STAR_HUB_READ_URL.
       const invalidUrlRun = testRuntime({
         args: ["nodes", "--hub-url", "ftp://invalid-hub.example"],
         env: validEnv,
@@ -357,7 +357,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
           args: managedArgs,
           env: {
             STAR_MANAGED: "1",
-            STAR_HUB_URL: echoUrl,
+            STAR_HUB_READ_URL: echoUrl,
             STAR_HUB_READ_TOKEN: hub.readToken,
           },
         });
@@ -681,7 +681,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(richAck.status, 200);
 
       const env = {
-        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_URL: hub.baseUrl,
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
 
@@ -1047,7 +1047,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(ack.status, 200);
 
       const env = {
-        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_URL: hub.baseUrl,
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
 
@@ -1288,7 +1288,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(ack.status, 200);
 
       const env = {
-        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_URL: hub.baseUrl,
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
 
@@ -1614,7 +1614,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(ack.status, 200);
 
       const env = {
-        STAR_HUB_URL: hub.baseUrl,
+        STAR_HUB_READ_URL: hub.baseUrl,
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
 

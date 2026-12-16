@@ -686,8 +686,9 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
         t,
         {
           extraEnv: {
-            STAR_HUB_URL: dummyHubUrl,
+            STAR_HUB_INGEST_URL: dummyHubUrl,
             STAR_HUB_INGEST_TOKEN: "secret-ingest-token",
+            STAR_HUB_READ_URL: dummyHubUrl,
             STAR_HUB_READ_TOKEN: "secret-read-token",
           },
         },
@@ -739,9 +740,10 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
             readFileSync(envDumpPath, "utf8"),
           ) as Record<string, string | undefined>;
           assert.equal(childEnv.STAR_MANAGED, "1");
+          assert.equal(childEnv.STAR_HUB_INGEST_URL, undefined);
           assert.equal(childEnv.STAR_HUB_INGEST_TOKEN, undefined);
+          assert.equal(childEnv.STAR_HUB_READ_URL, undefined);
           assert.equal(childEnv.STAR_HUB_READ_TOKEN, undefined);
-          assert.equal(childEnv.STAR_HUB_URL, undefined);
 
           // 2. Managed caller using a completely untouched stateDir/socketPath must fail with zero filesystem or process side effects.
           const freshRoot = mkdtempSync(
@@ -1687,13 +1689,13 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
         assert.ok(quotaTextRes.stdout.includes("429 acme rate limit"));
         assert.ok(quotaTextRes.stdout.includes("gemini"));
 
-        // 3. Shut down daemon and restart with an invalid STAR_HUB_URL.
+        // 3. Shut down daemon and restart with an invalid STAR_HUB_INGEST_URL.
         // Pre-existing local_only session first `send` must STILL succeed (archive freeze fix)
         // AND never block due to exhausted/429 quota snapshots.
         await envCtx.stopDaemonGracefully();
         const badHubEnv = {
           ...envCtx.env,
-          STAR_HUB_URL: "not-a-valid-hub-url",
+          STAR_HUB_INGEST_URL: "not-a-valid-hub-url",
         };
         const sendRes = await runSourceCliCommand({
           args: ["send", createdSid, "-p", "ok"],
@@ -2602,7 +2604,7 @@ process.stdin.on("end", () => {
 
           const heldHubEnv: Record<string, string> = {
             ...envCtx.env,
-            STAR_HUB_URL: holdHubUrl,
+            STAR_HUB_INGEST_URL: holdHubUrl,
             STAR_HUB_INGEST_TOKEN: "mono-ingest-token",
           };
 

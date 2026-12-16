@@ -857,7 +857,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           "local_only",
         );
 
-        // STAR_HUB_READ_TOKEN conflict rejected unless --local-only is passed.
+        // Query-only / legacy Hub env vars do not interfere with unconfigured create;
+        // incomplete STAR_HUB_INGEST_URL without STAR_HUB_INGEST_TOKEN is rejected unless --local-only is passed.
         const conflictCreate = await runSourceCliCommand({
           args: [
             "create",
@@ -871,16 +872,17 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4399",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4399",
             STAR_HUB_READ_TOKEN: "tok_read_wrong",
           },
         });
         assert.equal(conflictCreate.exitCode, 1);
-        assert.equal(
-          parseJsonStderr<{ readonly code: string }>(conflictCreate.stderr).data
-            .code,
-          "HUB_READ_TOKEN_CANNOT_ARCHIVE",
-        );
+        const conflictErr = parseJsonStderr<{
+          readonly code: string;
+          readonly message: string;
+        }>(conflictCreate.stderr);
+        assert.equal(conflictErr.data.code, "INCOMPLETE_HUB_ENV_PAIR");
+        assert.match(conflictErr.data.message, /--token-stdin/u);
 
         const localOverrideCreate = await runSourceCliCommand({
           args: [
@@ -896,7 +898,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4399",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4399",
             STAR_HUB_READ_TOKEN: "tok_read_wrong",
           },
         });
@@ -2040,7 +2042,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4410",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4410",
           },
         });
         assert.equal(unpairedUrl.exitCode, 1);
@@ -2086,7 +2088,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           cwd: envCtx.repoDir,
           env: {
             ...envCtx.env,
-            STAR_HUB_URL: "http://127.0.0.1:4410",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4410",
             STAR_HUB_INGEST_TOKEN: "tok_pair_123",
           },
         });
@@ -2111,7 +2113,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         };
         const ephHubEnv = {
           ...ephBaseEnv,
-          STAR_HUB_URL: "http://127.0.0.1:4420",
+          STAR_HUB_INGEST_URL: "http://127.0.0.1:4420",
           STAR_HUB_INGEST_TOKEN: "tok_eph_4420",
         };
         try {
@@ -2167,7 +2169,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             cwd: envCtx.repoDir,
             env: {
               ...ephBaseEnv,
-              STAR_HUB_URL: "http://127.0.0.1:4499",
+              STAR_HUB_INGEST_URL: "http://127.0.0.1:4499",
               STAR_HUB_INGEST_TOKEN: "tok_eph_4420",
             },
           });

@@ -83,7 +83,7 @@ const connectionFields = {
     longOption: "--hub-url",
     placeholder: "url",
     description:
-      "Hub http(s) base URL (overrides STAR_HUB_URL; invalid values fail without fallback).",
+      "Hub http(s) base URL (overrides STAR_HUB_READ_URL; invalid values fail without fallback).",
   },
   token: {
     kind: "valueOption",
@@ -189,7 +189,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           "Standalone read-only CLI to query archived node catalogs, quotas, sessions, transcripts, diagnostics, and export offline bundles from a star Hub.",
         helpSupplement: text.lines([
           "Standalone read-only query client: requires no local star daemon, local node configuration, or coding harnesses.",
-          "Connection and token scope: --hub-url <url> overrides STAR_HUB_URL (http:// or https:// base URL without credentials, query string, or fragment) and --token <token> overrides STAR_HUB_READ_TOKEN; explicit overrides never fall back to environment variables on invalid or unreachable values. Use a read-only token, not a node ingest token (STAR_HUB_INGEST_TOKEN returns HTTP 403 FORBIDDEN); active bearer tokens are redacted ([REDACTED]) in failure diagnostics.",
+          "Connection and token scope: --hub-url <url> overrides STAR_HUB_READ_URL (http:// or https:// base URL without credentials, query string, or fragment) and --token <token> overrides STAR_HUB_READ_TOKEN; explicit overrides never fall back to environment variables on invalid or unreachable values. Use a read-only token, not a node ingest token (STAR_HUB_INGEST_TOKEN returns HTTP 403 FORBIDDEN); active bearer tokens are redacted ([REDACTED]) in failure diagnostics.",
           "Managed sub-agent guard: when STAR_MANAGED=1 or true, every invocation (including --help, --version, and --schema) fails immediately with exit code 1 (MANAGED_RECURSION_FORBIDDEN) before any network or disk operation.",
           "Snapshot freshness & output: queries return each node's last acknowledged archive/heartbeat snapshot rather than live daemon state (local_only sessions and pending archive uploads not yet acknowledged by this Hub are absent). Output defaults to structured JSON (--output structured); pass --output text for human-readable output, or --schema to inspect full contracts.",
         ]),

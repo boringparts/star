@@ -1537,7 +1537,6 @@ export class DaemonCoordinator {
       | "INVALID_HUB_URL"
       | "INVALID_HUB_INGEST_TOKEN"
       | "INCOMPLETE_HUB_ENV_PAIR"
-      | "HUB_READ_TOKEN_CANNOT_ARCHIVE"
       | "NODE_CONFIG_CORRUPT"
       | undefined;
 
@@ -3878,7 +3877,7 @@ export class DaemonCoordinator {
         if (existing.turnCount === 0) {
           // First turn validates strictly against the target fixed at `create`,
           // preserving the session's frozen archiveMode / archiveHubUrl even if
-          // node STAR_HUB_URL later changes or becomes invalid.
+          // node STAR_HUB_INGEST_URL later changes or becomes invalid.
           const validTarget = await this.#validateTargetForDirectory({
             harness: existing.executionTarget.harness,
             model: existing.executionTarget.model,

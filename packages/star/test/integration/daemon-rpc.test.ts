@@ -691,8 +691,9 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
             CLAUDECODE: "1",
             OPENCODE: "1",
             STAR_MANAGED: "1",
-            STAR_HUB_URL: "http://127.0.0.1:49999",
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:49999",
             STAR_HUB_INGEST_TOKEN: "daemon-only-ingest-token",
+            STAR_HUB_READ_URL: "http://127.0.0.1:49998",
             STAR_HUB_READ_TOKEN: "daemon-only-read-token",
           },
         },
@@ -722,9 +723,10 @@ void describe("Daemon IPC, Hono RPC, concurrency, and adapter suite", () => {
             readFileSync(envDumpPath, "utf8"),
           ) as Record<string, string | undefined>;
           assert.equal(childEnv.STAR_MANAGED, "1");
+          assert.equal(childEnv.STAR_HUB_INGEST_URL, undefined);
           assert.equal(childEnv.STAR_HUB_INGEST_TOKEN, undefined);
+          assert.equal(childEnv.STAR_HUB_READ_URL, undefined);
           assert.equal(childEnv.STAR_HUB_READ_TOKEN, undefined);
-          assert.equal(childEnv.STAR_HUB_URL, undefined);
           assert.equal(childEnv.AGY_SUBAGENT_DEPTH, undefined);
           assert.equal(childEnv.ANTIGRAVITY_CONVERSATION_ID, undefined);
           assert.equal(childEnv.CODEX_THREAD_ID, undefined);
