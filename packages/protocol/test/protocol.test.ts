@@ -1864,8 +1864,8 @@ void describe("@star/protocol domain contracts", () => {
     );
   });
 
-  void it("enforces nodeId format constraints and v3 local IPC /healthz, owner, and status schemas", () => {
-    assert.equal(LOCAL_IPC_PROTOCOL_VERSION, 3);
+  void it("enforces nodeId format constraints and v4 local IPC /healthz, owner, and status schemas", () => {
+    assert.equal(LOCAL_IPC_PROTOCOL_VERSION, 4);
 
     assert.equal(nodeIdSchema.safeParse("devbox-9f3a1c").success, true);
     assert.equal(nodeIdSchema.safeParse("node_1.prod").success, true);

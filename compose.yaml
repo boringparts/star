@@ -7,7 +7,7 @@ services:
     environment:
       PORT: "4310"
       HOST: "0.0.0.0"
-      STAR_HUB_DB_PATH: ${STAR_HUB_DB_PATH:-/data/hub.sqlite}
+      STAR_HUB_DB_PATH: ${STAR_HUB_DB_PATH:-/data/hub-v2.sqlite}
       STAR_HUB_INGEST_TOKEN: ${STAR_HUB_INGEST_TOKEN:-}
       STAR_HUB_READ_TOKEN: ${STAR_HUB_READ_TOKEN:-}
     volumes:

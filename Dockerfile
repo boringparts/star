@@ -45,7 +45,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=4310
 ENV HOST=0.0.0.0
-ENV STAR_HUB_DB_PATH=/data/hub.sqlite
+ENV STAR_HUB_DB_PATH=/data/hub-v2.sqlite
 
 RUN groupadd --gid 1001 nodejs \
   && useradd --uid 1001 --gid 1001 --create-home --home-dir /home/app --shell /usr/sbin/nologin app \

@@ -796,7 +796,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     // Manual edit on disk must not take effect until applyOnly is called.
     const hubC = "http://127.0.0.1:4323";
     writeNodeConfigAtomic(realpathSync(sb.stateDir), {
-      schemaVersion: 1,
+      schemaVersion: 2,
       nodeId: started.nodeId,
       defaultHubUrl: hubC,
       hubs: {
@@ -839,7 +839,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
     // Repair config on disk, stop daemon, then validate stopped applyOnly without starting daemon.
     writeNodeConfigAtomic(realpathSync(sb.stateDir), {
-      schemaVersion: 1,
+      schemaVersion: 2,
       nodeId: started.nodeId,
       defaultHubUrl: null,
       hubs: {},
@@ -1446,7 +1446,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     // 1. config.json as symlink pointing to external file -> read and write refused, target untouched.
     const externalTarget = path.join(sb.rootDir, "external-target.json");
     const externalBody = JSON.stringify({
-      schemaVersion: 1,
+      schemaVersion: 2,
       defaultHubUrl: "http://127.0.0.1:4399",
       hubs: {
         "http://127.0.0.1:4399": {
@@ -1529,7 +1529,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     writeFileSync(
       externalAnchor,
       JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
         nodeId: "spoofed-node",
         initializedAt: "2026-01-01T00:00:00.000Z",
       }),
@@ -1993,7 +1993,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       // Manually edit config.json with defaultHubUrl: null and run star setup --apply -> must clear ephemeral default.
       const stateReal = realpathSync(sb.stateDir);
       writeNodeConfigAtomic(stateReal, {
-        schemaVersion: 1,
+        schemaVersion: 2,
         nodeId: started.nodeId,
         defaultHubUrl: null,
         hubs: {},
@@ -2079,7 +2079,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     );
     ensureNodeIdentityAnchor(stateAnchor, "anchored-cold-node");
     const savedAnchorCfg = writeNodeConfigAtomic(stateAnchor, {
-      schemaVersion: 1,
+      schemaVersion: 2,
       nodeId: "anchored-cold-node",
       defaultHubUrl: "http://127.0.0.1:4351",
       hubs: {
@@ -2119,7 +2119,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     });
     storage.close();
     const savedSqliteCfg = writeNodeConfigAtomic(stateSqlite, {
-      schemaVersion: 1,
+      schemaVersion: 2,
       defaultHubUrl: "http://127.0.0.1:4352",
       hubs: {
         "http://127.0.0.1:4352": {

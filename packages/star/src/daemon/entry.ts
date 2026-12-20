@@ -35,6 +35,10 @@ import {
 } from "../shared/node-config.ts";
 import { probeOwnerSocket } from "../shared/owner-probe.ts";
 import { ensureCanonicalDirectory, resolveStarPaths } from "../shared/paths.ts";
+import {
+  assertSupportedStateDirGeneration,
+  StateGenerationError,
+} from "../shared/state-generation.ts";
 import { StarStorage } from "../storage/sqlite.ts";
 import { createDaemonApp } from "./app.ts";
 import { DaemonCoordinator } from "./coordinator.ts";
@@ -331,8 +335,20 @@ async function runDaemon(): Promise<void> {
   let realStateDir: string;
   try {
     paths = resolveStarPaths(daemonEnv, homedir());
+    assertSupportedStateDirGeneration(paths.stateDirRealpath, {
+      worktreesDir: paths.worktreesDir,
+    });
     realStateDir = ensureCanonicalDirectory(paths.stateDirRealpath, 0o700);
   } catch (error) {
+    if (error instanceof StateGenerationError) {
+      reportFatalStartupError(daemonEnv, {
+        code: error.code,
+        category: error.category,
+        message: error.message,
+        details: error.details,
+      });
+      return;
+    }
     reportFatalStartupError(daemonEnv, {
       code: "INVALID_STATE_DIR",
       category: "invalid_argument",

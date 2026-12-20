@@ -1,0 +1,1120 @@
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+
+import {
+  normalizeTicketRelativeFilePath,
+  ticketBlockedBySchema,
+  ticketIdSchema,
+  ticketListFilterSchema,
+  ticketStatusSchema,
+  type CheckTicketGraphResult,
+  type CreateTicketResult,
+  type InitTicketGraphResult,
+  type ListTicketsResult,
+  type ShowTicketResult,
+  type TicketGraphIssue,
+  type TicketGraphIssueCode,
+  type TicketRecord,
+  type TicketSummary,
+  type UpdateTicketDepsResult,
+  type UpdateTicketStatusItemResult,
+  type UpdateTicketStatusResult,
+} from "@star/protocol";
+
+import {
+  initTicketGraph as initTicketGraphConfig,
+  loadTicketGraphConfig,
+  resolveTicketGraphConfigPath,
+} from "./config.ts";
+import { StarTicketsError } from "./errors.ts";
+import {
+  parseTicketMarkdown,
+  replaceTicketBlockedByInMarkdown,
+  replaceTicketStatusInMarkdown,
+  serializeTicketMarkdown,
+} from "./markdown.ts";
+import type {
+  CheckTicketGraphInput,
+  CreateTicketInput,
+  InitTicketGraphInput,
+  ListTicketsInput,
+  ShowTicketInput,
+  UpdateTicketDepsInput,
+  UpdateTicketStatusInput,
+} from "./types.ts";
+
+function isNodeErrorWithCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { readonly code?: unknown }).code === code
+  );
+}
+
+function compareAscii(left: string, right: string): number {
+  if (left < right) {
+    return -1;
+  }
+  if (left > right) {
+    return 1;
+  }
+  return 0;
+}
+
+function collectMarkdownFiles(ticketsDirPath: string): string[] {
+  if (!existsSync(ticketsDirPath)) {
+    return [];
+  }
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    const entries = readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
+      compareAscii(a.name, b.name),
+    );
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith(".md")) {
+        files.push(fullPath);
+      }
+    }
+  };
+  try {
+    walk(ticketsDirPath);
+  } catch (error) {
+    throw new StarTicketsError({
+      category: "storage_error",
+      code: "TICKET_STORAGE_ERROR",
+      message: `Failed to scan tickets directory '${ticketsDirPath}'.`,
+      details: { ticketsDirPath },
+      cause: error,
+    });
+  }
+  return files;
+}
+
+/**
+ * Scans `ticketsDirPath` for legacy Tickets 2.0 Markdown files before initializing
+ * a new graph so existing legacy tickets are rejected without modification.
+ */
+export function assertNoLegacyTicketFiles(ticketsDirPath: string): void {
+  for (const filePath of collectMarkdownFiles(ticketsDirPath)) {
+    let content: string;
+    try {
+      content = readFileSync(filePath, "utf8");
+    } catch {
+      continue;
+    }
+    try {
+      parseTicketMarkdown(content, filePath);
+    } catch (error) {
+      if (
+        error instanceof StarTicketsError &&
+        error.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT"
+      ) {
+        throw error;
+      }
+    }
+  }
+}
+
+function loadAllTickets(
+  ticketsDirPath: string,
+  completedStatuses: readonly string[],
+): TicketRecord[] {
+  const completedSet = new Set(completedStatuses);
+  const byId = new Map<string, TicketRecord>();
+
+  for (const filePath of collectMarkdownFiles(ticketsDirPath)) {
+    let content: string;
+    try {
+      content = readFileSync(filePath, "utf8");
+    } catch (error) {
+      throw new StarTicketsError({
+        category: "storage_error",
+        code: "TICKET_STORAGE_ERROR",
+        message: `Failed to read ticket file '${filePath}'.`,
+        details: { filePath },
+        cause: error,
+      });
+    }
+
+    const parsed = parseTicketMarkdown(content, filePath);
+    if (parsed === undefined) {
+      continue;
+    }
+
+    const existing = byId.get(parsed.id);
+    if (existing !== undefined) {
+      throw new StarTicketsError({
+        category: "state_conflict",
+        code: "DUPLICATE_TICKET_ID",
+        message: `Duplicate ticket ID '${parsed.id}' found in '${existing.filePath}' and '${filePath}'.`,
+        details: {
+          ticketId: parsed.id,
+          filePaths: [existing.filePath, filePath],
+        },
+      });
+    }
+
+    byId.set(parsed.id, {
+      id: parsed.id,
+      status: parsed.status,
+      completed: completedSet.has(parsed.status),
+      blockedBy: [...parsed.blockedBy],
+      unfinishedDirectPrerequisites: [],
+      filePath,
+      ...(parsed.title !== undefined ? { title: parsed.title } : {}),
+      body: parsed.body,
+    });
+  }
+
+  const completedById = new Map<string, boolean>();
+  for (const ticket of byId.values()) {
+    completedById.set(ticket.id, ticket.completed);
+  }
+
+  return [...byId.values()]
+    .map((ticket) => ({
+      ...ticket,
+      unfinishedDirectPrerequisites: ticket.blockedBy.filter(
+        (depId) => completedById.get(depId) !== true,
+      ),
+    }))
+    .toSorted((a, b) => compareAscii(a.id, b.id));
+}
+
+function toTicketSummary(ticket: TicketRecord): TicketSummary {
+  return {
+    id: ticket.id,
+    status: ticket.status,
+    completed: ticket.completed,
+    blockedBy: ticket.blockedBy,
+    unfinishedDirectPrerequisites: ticket.unfinishedDirectPrerequisites,
+    filePath: ticket.filePath,
+    ...(ticket.title !== undefined ? { title: ticket.title } : {}),
+  };
+}
+
+function allocateNextTicketId(existingIds: ReadonlySet<string>): string {
+  let maxNumber = 0n;
+  let width = 2;
+  for (const id of existingIds) {
+    if (!/^\d+$/u.test(id)) {
+      continue;
+    }
+    const parsed = BigInt(id);
+    if (parsed > maxNumber) {
+      maxNumber = parsed;
+    }
+    if (id.length > width && id.startsWith("0")) {
+      width = id.length;
+    }
+  }
+  let candidateNumber = maxNumber + 1n;
+  for (;;) {
+    const candidate = candidateNumber.toString(10).padStart(width, "0");
+    if (!existingIds.has(candidate)) {
+      return candidate;
+    }
+    candidateNumber += 1n;
+  }
+}
+
+function resolveTargetTicketFilePath(
+  ticketsDirPath: string,
+  ticketId: string,
+  filename?: string,
+): string {
+  const rawRel = filename ?? `${ticketId}.md`;
+  const normalizedRel = normalizeTicketRelativeFilePath(rawRel);
+  if (normalizedRel === undefined) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Invalid ticket filename '${rawRel}': expected a relative POSIX '.md' path inside ticketsDir.`,
+      details: { field: "filename", filename: rawRel },
+    });
+  }
+  const targetPath = path.resolve(ticketsDirPath, normalizedRel);
+  const rel = path.relative(ticketsDirPath, targetPath);
+  if (
+    rel.length === 0 ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Ticket filename '${rawRel}' escapes ticketsDir '${ticketsDirPath}'.`,
+      details: { field: "filename", filename: rawRel },
+    });
+  }
+  return targetPath;
+}
+
+type ScannedGraph = {
+  readonly validTickets: TicketRecord[];
+  readonly filesById: Map<string, string[]>;
+  readonly validById: Map<string, TicketRecord[]>;
+  readonly errorByFile: Map<string, StarTicketsError>;
+  readonly issues: TicketGraphIssue[];
+};
+
+function scanTicketsLenient(
+  ticketsDirPath: string,
+  completedStatuses: readonly string[],
+): ScannedGraph {
+  const completedSet = new Set(completedStatuses);
+  const validTickets: TicketRecord[] = [];
+  const filesById = new Map<string, string[]>();
+  const validById = new Map<string, TicketRecord[]>();
+  const errorByFile = new Map<string, StarTicketsError>();
+  const issues: TicketGraphIssue[] = [];
+
+  for (const filePath of collectMarkdownFiles(ticketsDirPath)) {
+    let content: string;
+    try {
+      content = readFileSync(filePath, "utf8");
+    } catch (error) {
+      const storageErr = new StarTicketsError({
+        category: "storage_error",
+        code: "TICKET_STORAGE_ERROR",
+        message: `Failed to read ticket file '${filePath}'.`,
+        details: { filePath },
+        cause: error,
+      });
+      errorByFile.set(filePath, storageErr);
+      issues.push({
+        code: "TICKET_STORAGE_ERROR",
+        filePath,
+        message: storageErr.message,
+      });
+      continue;
+    }
+
+    let parsed;
+    try {
+      parsed = parseTicketMarkdown(content, filePath);
+    } catch (error) {
+      if (error instanceof StarTicketsError) {
+        errorByFile.set(filePath, error);
+        const ticketId =
+          typeof error.details?.ticketId === "string"
+            ? error.details.ticketId
+            : undefined;
+        const field =
+          typeof error.details?.field === "string"
+            ? error.details.field
+            : undefined;
+        if (ticketId !== undefined) {
+          const list = filesById.get(ticketId) ?? [];
+          list.push(filePath);
+          filesById.set(ticketId, list);
+        }
+        const issueCode: TicketGraphIssueCode =
+          error.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT"
+            ? "UNSUPPORTED_LEGACY_TICKET_FORMAT"
+            : error.code === "TICKET_STORAGE_ERROR"
+              ? "TICKET_STORAGE_ERROR"
+              : "TICKET_FILE_INVALID";
+        issues.push({
+          code: issueCode,
+          filePath,
+          ...(ticketId !== undefined ? { ticketId } : {}),
+          ...(field !== undefined ? { field } : {}),
+          message: error.message,
+        });
+        continue;
+      }
+      throw error;
+    }
+
+    if (parsed === undefined) {
+      continue;
+    }
+
+    const record: TicketRecord = {
+      id: parsed.id,
+      status: parsed.status,
+      completed: completedSet.has(parsed.status),
+      blockedBy: [...parsed.blockedBy],
+      unfinishedDirectPrerequisites: [],
+      filePath,
+      ...(parsed.title !== undefined ? { title: parsed.title } : {}),
+      body: parsed.body,
+    };
+    validTickets.push(record);
+    const idFiles = filesById.get(parsed.id) ?? [];
+    idFiles.push(filePath);
+    filesById.set(parsed.id, idFiles);
+    const idRecords = validById.get(parsed.id) ?? [];
+    idRecords.push(record);
+    validById.set(parsed.id, idRecords);
+  }
+
+  return { validTickets, filesById, validById, errorByFile, issues };
+}
+
+function canonicalizeCyclePath(rawCycle: readonly string[]): string[] {
+  let minIndex = 0;
+  for (let i = 1; i < rawCycle.length; i += 1) {
+    if (compareAscii(rawCycle[i]!, rawCycle[minIndex]!) < 0) {
+      minIndex = i;
+    }
+  }
+  const rotated = [...rawCycle.slice(minIndex), ...rawCycle.slice(0, minIndex)];
+  return [...rotated, rotated[0]!];
+}
+
+function findAllDependencyCycles(
+  uniqueValidById: ReadonlyMap<string, TicketRecord>,
+): TicketGraphIssue[] {
+  const sortedIds = [...uniqueValidById.keys()].toSorted(compareAscii);
+  const state = new Map<string, 0 | 1 | 2>();
+  const stack: string[] = [];
+  const stackIndex = new Map<string, number>();
+  const seenKeys = new Set<string>();
+  const cycleIssues: TicketGraphIssue[] = [];
+
+  const dfs = (nodeId: string): void => {
+    state.set(nodeId, 1);
+    stackIndex.set(nodeId, stack.length);
+    stack.push(nodeId);
+
+    const record = uniqueValidById.get(nodeId)!;
+    const deps = [...record.blockedBy].toSorted(compareAscii);
+    for (const depId of deps) {
+      if (depId === nodeId || !uniqueValidById.has(depId)) {
+        continue;
+      }
+      const depState = state.get(depId) ?? 0;
+      if (depState === 0) {
+        dfs(depId);
+      } else if (depState === 1) {
+        const start = stackIndex.get(depId)!;
+        const cyclePath = canonicalizeCyclePath(stack.slice(start));
+        const key = cyclePath.join("\0");
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          const anchorId = cyclePath[0]!;
+          const anchorFile = uniqueValidById.get(anchorId)?.filePath;
+          cycleIssues.push({
+            code: "DEPENDENCY_CYCLE",
+            ticketId: anchorId,
+            ...(anchorFile !== undefined ? { filePath: anchorFile } : {}),
+            field: "blocked_by",
+            cyclePath,
+            message: `Dependency cycle detected: ${cyclePath.join(" -> ")}.`,
+          });
+        }
+      }
+    }
+
+    stack.pop();
+    stackIndex.delete(nodeId);
+    state.set(nodeId, 2);
+  };
+
+  for (const id of sortedIds) {
+    if ((state.get(id) ?? 0) === 0) {
+      dfs(id);
+    }
+  }
+
+  return cycleIssues;
+}
+
+export function checkGraph(
+  cwd: string,
+  input?: CheckTicketGraphInput,
+): CheckTicketGraphResult {
+  const configPath = resolveTicketGraphConfigPath(cwd, input?.configPath);
+  const loaded = loadTicketGraphConfig(configPath);
+  const scanned = scanTicketsLenient(
+    loaded.ticketsDirPath,
+    loaded.config.completedStatuses,
+  );
+  const issues: TicketGraphIssue[] = [...scanned.issues];
+
+  const sortedIds = [...scanned.filesById.keys()].toSorted(compareAscii);
+  const duplicateIds = new Set<string>();
+  for (const id of sortedIds) {
+    const filePaths = scanned.filesById.get(id)!;
+    if (filePaths.length > 1) {
+      duplicateIds.add(id);
+      issues.push({
+        code: "DUPLICATE_TICKET_ID",
+        ticketId: id,
+        filePath: filePaths[0]!,
+        field: "id",
+        message: `Duplicate ticket ID '${id}' found in ${filePaths.map((p) => `'${p}'`).join(", ")}.`,
+      });
+    }
+  }
+
+  const uniqueValidById = new Map<string, TicketRecord>();
+  for (const [id, records] of scanned.validById.entries()) {
+    if (!duplicateIds.has(id) && records.length === 1) {
+      uniqueValidById.set(id, records[0]!);
+    }
+  }
+
+  for (const id of [...uniqueValidById.keys()].toSorted(compareAscii)) {
+    const record = uniqueValidById.get(id)!;
+    for (const depId of record.blockedBy) {
+      if (depId === record.id) {
+        issues.push({
+          code: "SELF_DEPENDENCY",
+          ticketId: record.id,
+          filePath: record.filePath,
+          field: "blocked_by",
+          cyclePath: [record.id, record.id],
+          message: `Ticket '${record.id}' cannot depend on itself.`,
+        });
+      } else if (!scanned.filesById.has(depId)) {
+        issues.push({
+          code: "MISSING_PREREQUISITE",
+          ticketId: record.id,
+          filePath: record.filePath,
+          field: "blocked_by",
+          message: `Ticket '${record.id}' references missing prerequisite '${depId}'.`,
+        });
+      }
+    }
+  }
+
+  issues.push(...findAllDependencyCycles(uniqueValidById));
+
+  return {
+    ok: issues.length === 0,
+    ticketGraphId: loaded.config.ticketGraphId,
+    configPath: loaded.configPath,
+    ticketCount: scanned.validTickets.length,
+    issues,
+  };
+}
+
+export function initGraph(
+  cwd: string,
+  input: InitTicketGraphInput,
+): InitTicketGraphResult {
+  return initTicketGraphConfig(cwd, input, assertNoLegacyTicketFiles);
+}
+
+export function createTicket(
+  cwd: string,
+  input: CreateTicketInput,
+): CreateTicketResult {
+  const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
+  const loaded = loadTicketGraphConfig(configPath);
+
+  const statusParsed = ticketStatusSchema.safeParse(input.status);
+  if (!statusParsed.success) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: statusParsed.error.issues[0]?.message ?? "Invalid status.",
+      details: { field: "status" },
+    });
+  }
+
+  const blockedByParsed = ticketBlockedBySchema.safeParse(
+    input.blockedBy ?? [],
+  );
+  if (!blockedByParsed.success) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message:
+        blockedByParsed.error.issues[0]?.message ?? "Invalid blockedBy list.",
+      details: { field: "blockedBy" },
+    });
+  }
+
+  const existingTickets = loadAllTickets(
+    loaded.ticketsDirPath,
+    loaded.config.completedStatuses,
+  );
+  const existingIds = new Set(existingTickets.map((ticket) => ticket.id));
+
+  let ticketId: string;
+  if (input.id !== undefined) {
+    const idParsed = ticketIdSchema.safeParse(input.id);
+    if (!idParsed.success) {
+      throw new StarTicketsError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: idParsed.error.issues[0]?.message ?? "Invalid ticket ID.",
+        details: { field: "id", ticketId: input.id },
+      });
+    }
+    ticketId = idParsed.data;
+    if (existingIds.has(ticketId)) {
+      throw new StarTicketsError({
+        category: "state_conflict",
+        code: "TICKET_ID_ALREADY_EXISTS",
+        message: `Ticket ID '${ticketId}' already exists in graph '${loaded.config.ticketGraphId}'.`,
+        details: {
+          ticketGraphId: loaded.config.ticketGraphId,
+          ticketId,
+        },
+      });
+    }
+  } else {
+    ticketId = allocateNextTicketId(existingIds);
+  }
+
+  const filePath = resolveTargetTicketFilePath(
+    loaded.ticketsDirPath,
+    ticketId,
+    input.filename,
+  );
+  if (existsSync(filePath)) {
+    throw new StarTicketsError({
+      category: "state_conflict",
+      code: "TICKET_FILE_EXISTS",
+      message: `Ticket file already exists at '${filePath}'.`,
+      details: { filePath, ticketId },
+    });
+  }
+
+  const body = input.body ?? "";
+  const content = serializeTicketMarkdown({
+    id: ticketId,
+    status: statusParsed.data,
+    blockedBy: blockedByParsed.data,
+    body,
+  });
+
+  try {
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    writeFileSync(filePath, content, { encoding: "utf8", flag: "wx" });
+  } catch (error) {
+    if (isNodeErrorWithCode(error, "EEXIST")) {
+      throw new StarTicketsError({
+        category: "state_conflict",
+        code: "TICKET_FILE_EXISTS",
+        message: `Ticket file already exists at '${filePath}'.`,
+        details: { filePath, ticketId },
+        cause: error,
+      });
+    }
+    throw new StarTicketsError({
+      category: "storage_error",
+      code: "TICKET_STORAGE_ERROR",
+      message: `Failed to write ticket file at '${filePath}'.`,
+      details: { filePath, ticketId },
+      cause: error,
+    });
+  }
+
+  const parsedWritten = parseTicketMarkdown(content, filePath);
+  const completedById = new Map(
+    existingTickets.map((existing) => [existing.id, existing.completed]),
+  );
+  const completed = loaded.config.completedStatuses.includes(statusParsed.data);
+  completedById.set(ticketId, completed);
+  const ticket: TicketRecord = {
+    id: ticketId,
+    status: statusParsed.data,
+    completed,
+    blockedBy: [...blockedByParsed.data],
+    unfinishedDirectPrerequisites: blockedByParsed.data.filter(
+      (depId) => completedById.get(depId) !== true,
+    ),
+    filePath,
+    ...(parsedWritten?.title !== undefined
+      ? { title: parsedWritten.title }
+      : {}),
+    body,
+  };
+
+  return {
+    ticketGraphId: loaded.config.ticketGraphId,
+    configPath: loaded.configPath,
+    ticket,
+    fileWritten: true,
+  };
+}
+
+export function showTicket(
+  cwd: string,
+  input: ShowTicketInput,
+): ShowTicketResult {
+  const idParsed = ticketIdSchema.safeParse(input.ticketId);
+  if (!idParsed.success) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: idParsed.error.issues[0]?.message ?? "Invalid ticket ID.",
+      details: { field: "ticketId", ticketId: input.ticketId },
+    });
+  }
+  const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
+  const loaded = loadTicketGraphConfig(configPath);
+  const tickets = loadAllTickets(
+    loaded.ticketsDirPath,
+    loaded.config.completedStatuses,
+  );
+  const match = tickets.find((ticket) => ticket.id === idParsed.data);
+  if (match === undefined) {
+    throw new StarTicketsError({
+      category: "not_found",
+      code: "TICKET_NOT_FOUND",
+      message: `Ticket '${idParsed.data}' not found in graph '${loaded.config.ticketGraphId}'.`,
+      details: {
+        ticketGraphId: loaded.config.ticketGraphId,
+        ticketId: idParsed.data,
+      },
+    });
+  }
+  return {
+    ticketGraphId: loaded.config.ticketGraphId,
+    configPath: loaded.configPath,
+    ticket: match,
+  };
+}
+
+export function listTickets(
+  cwd: string,
+  input?: ListTicketsInput,
+): ListTicketsResult {
+  const filterParsed = ticketListFilterSchema.safeParse(input?.filter ?? "all");
+  if (!filterParsed.success) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message:
+        filterParsed.error.issues[0]?.message ??
+        "Invalid filter: expected 'all', 'unblocked', or 'blocked'.",
+      details: { field: "filter" },
+    });
+  }
+  let statusFilter: string | undefined;
+  if (input?.status !== undefined) {
+    const statusParsed = ticketStatusSchema.safeParse(input.status);
+    if (!statusParsed.success) {
+      throw new StarTicketsError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: statusParsed.error.issues[0]?.message ?? "Invalid status.",
+        details: { field: "status" },
+      });
+    }
+    statusFilter = statusParsed.data;
+  }
+
+  const configPath = resolveTicketGraphConfigPath(cwd, input?.configPath);
+  const loaded = loadTicketGraphConfig(configPath);
+  const tickets = loadAllTickets(
+    loaded.ticketsDirPath,
+    loaded.config.completedStatuses,
+  );
+  const filter = filterParsed.data;
+  const filtered = tickets.filter((ticket) => {
+    if (statusFilter !== undefined && ticket.status !== statusFilter) {
+      return false;
+    }
+    if (filter === "unblocked") {
+      return (
+        !ticket.completed && ticket.unfinishedDirectPrerequisites.length === 0
+      );
+    }
+    if (filter === "blocked") {
+      return (
+        !ticket.completed && ticket.unfinishedDirectPrerequisites.length > 0
+      );
+    }
+    return true;
+  });
+  return {
+    ticketGraphId: loaded.config.ticketGraphId,
+    configPath: loaded.configPath,
+    completedStatuses: loaded.config.completedStatuses,
+    items: filtered.map(toTicketSummary),
+  };
+}
+
+function resolveUniqueValidTicket(
+  scanned: ScannedGraph,
+  ticketGraphId: string,
+  ticketId: string,
+): TicketRecord {
+  const matchingFiles = scanned.filesById.get(ticketId);
+  if (matchingFiles === undefined || matchingFiles.length === 0) {
+    throw new StarTicketsError({
+      category: "not_found",
+      code: "TICKET_NOT_FOUND",
+      message: `Ticket '${ticketId}' not found in graph '${ticketGraphId}'.`,
+      details: { ticketGraphId, ticketId },
+    });
+  }
+  if (matchingFiles.length > 1) {
+    throw new StarTicketsError({
+      category: "state_conflict",
+      code: "DUPLICATE_TICKET_ID",
+      message: `Duplicate ticket ID '${ticketId}' found in ${matchingFiles.map((p) => `'${p}'`).join(", ")}.`,
+      details: {
+        ticketGraphId,
+        ticketId,
+        filePath: matchingFiles[0],
+        filePaths: matchingFiles,
+        field: "id",
+      },
+    });
+  }
+  const validRecords = scanned.validById.get(ticketId);
+  if (validRecords === undefined || validRecords.length !== 1) {
+    const fileError = scanned.errorByFile.get(matchingFiles[0]!);
+    if (fileError !== undefined) {
+      throw fileError;
+    }
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "TICKET_FILE_INVALID",
+      message: `Ticket '${ticketId}' at '${matchingFiles[0]}' cannot be modified because it is invalid.`,
+      details: { ticketGraphId, ticketId, filePath: matchingFiles[0] },
+    });
+  }
+  return validRecords[0]!;
+}
+
+function findCycleThroughTarget(
+  targetId: string,
+  edgesById: ReadonlyMap<string, readonly string[]>,
+): string[] | undefined {
+  const visited = new Set<string>();
+  const pathStack: string[] = [targetId];
+
+  const dfs = (currentId: string): string[] | undefined => {
+    if (currentId === targetId) {
+      return [...pathStack];
+    }
+    if (visited.has(currentId)) {
+      return undefined;
+    }
+    visited.add(currentId);
+    const deps = edgesById.get(currentId);
+    if (deps !== undefined) {
+      for (const nextId of deps) {
+        if (!edgesById.has(nextId)) {
+          continue;
+        }
+        pathStack.push(nextId);
+        const found = dfs(nextId);
+        if (found !== undefined) {
+          return found;
+        }
+        pathStack.pop();
+      }
+    }
+    return undefined;
+  };
+
+  const starts = edgesById.get(targetId) ?? [];
+  for (const startDep of starts) {
+    if (!edgesById.has(startDep)) {
+      continue;
+    }
+    pathStack.push(startDep);
+    const found = dfs(startDep);
+    if (found !== undefined) {
+      return found;
+    }
+    pathStack.pop();
+  }
+  return undefined;
+}
+
+function arraysEqual(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function writeTicketFile(
+  filePath: string,
+  content: string,
+  ticketId: string,
+): void {
+  try {
+    writeFileSync(filePath, content, "utf8");
+  } catch (error) {
+    throw new StarTicketsError({
+      category: "storage_error",
+      code: "TICKET_STORAGE_ERROR",
+      message: `Failed to write ticket file '${filePath}'.`,
+      details: { filePath, ticketId },
+      cause: error,
+    });
+  }
+}
+
+function readTicketFileRaw(filePath: string, ticketId: string): string {
+  try {
+    return readFileSync(filePath, "utf8");
+  } catch (error) {
+    throw new StarTicketsError({
+      category: "storage_error",
+      code: "TICKET_STORAGE_ERROR",
+      message: `Failed to read ticket file '${filePath}'.`,
+      details: { filePath, ticketId },
+      cause: error,
+    });
+  }
+}
+
+export function updateTicketStatus(
+  cwd: string,
+  input: UpdateTicketStatusInput,
+): UpdateTicketStatusResult {
+  const statusParsed = ticketStatusSchema.safeParse(input.status);
+  if (!statusParsed.success) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: statusParsed.error.issues[0]?.message ?? "Invalid status.",
+      details: { field: "status" },
+    });
+  }
+  if (input.ticketIds.length === 0) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "At least one ticket ID is required.",
+      details: { field: "ticketIds" },
+    });
+  }
+
+  const seenIds = new Set<string>();
+  const targetIds: string[] = [];
+  for (const rawId of input.ticketIds) {
+    const idParsed = ticketIdSchema.safeParse(rawId);
+    if (!idParsed.success) {
+      throw new StarTicketsError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: idParsed.error.issues[0]?.message ?? "Invalid ticket ID.",
+        details: { field: "ticketIds", ticketId: rawId },
+      });
+    }
+    if (seenIds.has(idParsed.data)) {
+      throw new StarTicketsError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: `Duplicate target ticket ID '${idParsed.data}' in status update request.`,
+        details: { field: "ticketIds", ticketId: idParsed.data },
+      });
+    }
+    seenIds.add(idParsed.data);
+    targetIds.push(idParsed.data);
+  }
+
+  const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
+  const loaded = loadTicketGraphConfig(configPath);
+  const scanned = scanTicketsLenient(
+    loaded.ticketsDirPath,
+    loaded.config.completedStatuses,
+  );
+  const completedSet = new Set(loaded.config.completedStatuses);
+  const nextStatus = statusParsed.data;
+
+  // Validate and prepare every target before writing any file on disk.
+  const prepared: Array<{
+    readonly record: TicketRecord;
+    readonly updatedContent?: string;
+  }> = [];
+  for (const ticketId of targetIds) {
+    const record = resolveUniqueValidTicket(
+      scanned,
+      loaded.config.ticketGraphId,
+      ticketId,
+    );
+    if (record.status === nextStatus) {
+      prepared.push({ record });
+      continue;
+    }
+    const raw = readTicketFileRaw(record.filePath, record.id);
+    const updatedContent = replaceTicketStatusInMarkdown(
+      raw,
+      record.filePath,
+      nextStatus,
+    );
+    prepared.push({ record, updatedContent });
+  }
+
+  const items: UpdateTicketStatusItemResult[] = [];
+  for (const entry of prepared) {
+    const { record, updatedContent } = entry;
+    const fileWritten = updatedContent !== undefined;
+    if (fileWritten) {
+      writeTicketFile(record.filePath, updatedContent, record.id);
+    }
+    items.push({
+      ticketId: record.id,
+      filePath: record.filePath,
+      beforeStatus: record.status,
+      afterStatus: nextStatus,
+      completed: completedSet.has(nextStatus),
+      fileWritten,
+    });
+  }
+
+  return {
+    ticketGraphId: loaded.config.ticketGraphId,
+    configPath: loaded.configPath,
+    status: nextStatus,
+    items,
+  };
+}
+
+export function updateTicketDeps(
+  cwd: string,
+  input: UpdateTicketDepsInput,
+): UpdateTicketDepsResult {
+  const idParsed = ticketIdSchema.safeParse(input.ticketId);
+  if (!idParsed.success) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: idParsed.error.issues[0]?.message ?? "Invalid ticket ID.",
+      details: { field: "ticketId", ticketId: input.ticketId },
+    });
+  }
+  const blockedByParsed = ticketBlockedBySchema.safeParse(input.blockedBy);
+  if (!blockedByParsed.success) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message:
+        blockedByParsed.error.issues[0]?.message ?? "Invalid blockedBy list.",
+      details: { field: "blocked_by", ticketId: idParsed.data },
+    });
+  }
+
+  const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
+  const loaded = loadTicketGraphConfig(configPath);
+  const scanned = scanTicketsLenient(
+    loaded.ticketsDirPath,
+    loaded.config.completedStatuses,
+  );
+  const targetId = idParsed.data;
+  const target = resolveUniqueValidTicket(
+    scanned,
+    loaded.config.ticketGraphId,
+    targetId,
+  );
+  const nextBlockedBy = blockedByParsed.data;
+
+  for (const depId of nextBlockedBy) {
+    if (depId === targetId) {
+      throw new StarTicketsError({
+        category: "state_conflict",
+        code: "SELF_DEPENDENCY",
+        message: `Ticket '${targetId}' cannot depend on itself.`,
+        details: {
+          ticketGraphId: loaded.config.ticketGraphId,
+          ticketId: targetId,
+          filePath: target.filePath,
+          field: "blocked_by",
+          cyclePath: [targetId, targetId],
+        },
+      });
+    }
+    const depFiles = scanned.filesById.get(depId);
+    if (depFiles === undefined || depFiles.length === 0) {
+      throw new StarTicketsError({
+        category: "not_found",
+        code: "MISSING_PREREQUISITE",
+        message: `Prerequisite ticket '${depId}' does not exist in graph '${loaded.config.ticketGraphId}'.`,
+        details: {
+          ticketGraphId: loaded.config.ticketGraphId,
+          ticketId: targetId,
+          filePath: target.filePath,
+          field: "blocked_by",
+        },
+      });
+    }
+    if (depFiles.length > 1) {
+      throw new StarTicketsError({
+        category: "state_conflict",
+        code: "DUPLICATE_TICKET_ID",
+        message: `Prerequisite ticket ID '${depId}' is ambiguous (found in ${depFiles.map((p) => `'${p}'`).join(", ")}).`,
+        details: {
+          ticketGraphId: loaded.config.ticketGraphId,
+          ticketId: depId,
+          filePath: depFiles[0],
+          filePaths: depFiles,
+          field: "blocked_by",
+        },
+      });
+    }
+  }
+
+  // Only unique valid tickets participate in cycle checking so unrelated duplicate/broken files do not block repairs.
+  const edgesById = new Map<string, readonly string[]>();
+  for (const [id, records] of scanned.validById.entries()) {
+    const fileCount = scanned.filesById.get(id)?.length ?? 0;
+    if (fileCount === 1 && records.length === 1) {
+      edgesById.set(id, records[0]!.blockedBy);
+    }
+  }
+  edgesById.set(targetId, nextBlockedBy);
+
+  const cyclePath = findCycleThroughTarget(targetId, edgesById);
+  if (cyclePath !== undefined) {
+    throw new StarTicketsError({
+      category: "state_conflict",
+      code: "DEPENDENCY_CYCLE",
+      message: `Updating dependencies for ticket '${targetId}' would introduce a dependency cycle: ${cyclePath.join(" -> ")}.`,
+      details: {
+        ticketGraphId: loaded.config.ticketGraphId,
+        ticketId: targetId,
+        filePath: target.filePath,
+        field: "blocked_by",
+        cyclePath,
+      },
+    });
+  }
+
+  const unchanged = arraysEqual(target.blockedBy, nextBlockedBy);
+  if (!unchanged) {
+    const raw = readTicketFileRaw(target.filePath, targetId);
+    const updated = replaceTicketBlockedByInMarkdown(
+      raw,
+      target.filePath,
+      nextBlockedBy,
+    );
+    writeTicketFile(target.filePath, updated, targetId);
+  }
+
+  return {
+    ticketGraphId: loaded.config.ticketGraphId,
+    configPath: loaded.configPath,
+    ticketId: targetId,
+    filePath: target.filePath,
+    beforeBlockedBy: [...target.blockedBy],
+    afterBlockedBy: [...nextBlockedBy],
+    fileWritten: !unchanged,
+  };
+}

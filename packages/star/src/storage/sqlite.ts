@@ -93,6 +93,7 @@ import {
   resolveEffectiveHubAuthStatus,
 } from "../shared/env.ts";
 import { canonicalizePath, findManagedWorktreeRoot } from "../shared/paths.ts";
+import { assertSupportedStateDirGeneration } from "../shared/state-generation.ts";
 import {
   inspectWorkerProcessExecution,
   isLiveManagedWorkerAssessment,
@@ -728,6 +729,10 @@ export class StarStorage {
     this.#getAvailableDiskBytes = options.getAvailableDiskBytes;
     this.#onOutboxEnqueued = options.onOutboxEnqueued;
 
+    assertSupportedStateDirGeneration(this.#stateDir, {
+      dbPath: this.#dbPath,
+    });
+
     const isNewDb = !existsSync(this.#dbPath);
     mkdirSync(path.dirname(this.#dbPath), { recursive: true });
     this.#db = new DatabaseSync(this.#dbPath, {
@@ -1111,7 +1116,12 @@ export class StarStorage {
     return this.#inImmediateTransaction(() => {
       this.#db
         .prepare(
-          "INSERT OR IGNORE INTO node_meta (key, value) VALUES ('schema_version', '1')",
+          "INSERT OR IGNORE INTO node_meta (key, value) VALUES ('storage_generation', '2')",
+        )
+        .run();
+      this.#db
+        .prepare(
+          "INSERT OR IGNORE INTO node_meta (key, value) VALUES ('schema_version', '2')",
         )
         .run();
       const row = this.#db

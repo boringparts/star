@@ -26,6 +26,7 @@ import {
   findManagedWorktreeRoot,
   resolveExistingDirectory,
 } from "../shared/paths.ts";
+import { type LEGACY_STATE_DIR_UNSUPPORTED } from "../shared/state-generation.ts";
 import {
   inspectWorktreesDirOwnership,
   worktreeOwnerMarkerFileName,
@@ -51,7 +52,9 @@ export type EnsureWorktreesDirOwnershipOutcome =
     }
   | {
       readonly ok: false;
-      readonly code: "WORKTREES_DIR_OWNED_BY_OTHER_NODE";
+      readonly code:
+        | "WORKTREES_DIR_OWNED_BY_OTHER_NODE"
+        | typeof LEGACY_STATE_DIR_UNSUPPORTED;
       readonly message: string;
     };
 
@@ -98,7 +101,7 @@ export function ensureWorktreesDirOwnership(options: {
       worktreeOwnerMarkerFileName,
     );
     const marker: WorktreeOwnerMarker = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       stateDirRealpathHash: inspected.expectedHash,
       stateDirRealpath: inspected.realStateDir,
       nodeId: options.ownership.nodeId,
@@ -522,7 +525,8 @@ export type PrepareWorkspaceOutcome =
         | "INVALID_CWD"
         | "NOT_A_GIT_REPOSITORY"
         | "NO_BASE_COMMIT"
-        | "WORKTREES_DIR_OWNED_BY_OTHER_NODE";
+        | "WORKTREES_DIR_OWNED_BY_OTHER_NODE"
+        | typeof LEGACY_STATE_DIR_UNSUPPORTED;
       readonly message: string;
     };
 

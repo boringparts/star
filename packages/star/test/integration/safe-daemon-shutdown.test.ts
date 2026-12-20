@@ -406,7 +406,7 @@ void describe("Safe daemon shutdown and restart integration", () => {
           configPath,
           JSON.stringify(
             {
-              schemaVersion: 1,
+              schemaVersion: 2,
               nodeId,
               defaultHubUrl: "http://127.0.0.1:4411",
               hubs: {
@@ -506,7 +506,7 @@ void describe("Safe daemon shutdown and restart integration", () => {
           // Invalid schema
           writeFileSync(
             identityAnchorPath,
-            JSON.stringify({ schemaVersion: 1 }),
+            JSON.stringify({ schemaVersion: 2 }),
             "utf8",
           );
           await assert.rejects(
@@ -538,7 +538,7 @@ void describe("Safe daemon shutdown and restart integration", () => {
             identityAnchorPath,
             JSON.stringify(
               {
-                schemaVersion: 1,
+                schemaVersion: 2,
                 nodeId: "conflicting-anchor-node",
                 initializedAt: "2026-12-14T00:00:00Z",
               },

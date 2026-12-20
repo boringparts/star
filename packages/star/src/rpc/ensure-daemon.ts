@@ -47,6 +47,10 @@ import {
   resolveStarPaths,
   type StarPaths,
 } from "../shared/paths.ts";
+import {
+  assertSupportedStateDirGeneration,
+  StateGenerationError,
+} from "../shared/state-generation.ts";
 import { createIpcFetch } from "./ipc-fetch.ts";
 
 export type DaemonClient = ReturnType<typeof hc<DaemonApi>>;
@@ -866,6 +870,26 @@ function createConflictingNodeNameError(options: {
   });
 }
 
+function assertStateDirSupportedOrThrow(paths: StarPaths): void {
+  try {
+    assertSupportedStateDirGeneration(paths.stateDirRealpath, {
+      worktreesDir: paths.worktreesDir,
+    });
+  } catch (error) {
+    if (error instanceof StateGenerationError) {
+      throw new DaemonRpcError({
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        details: error.details,
+        retryable: false,
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
 function resolveStoppedNodeIdentityOrThrow(options: {
   readonly paths: StarPaths;
   readonly requestedNodeName: string | undefined;
@@ -873,6 +897,7 @@ function resolveStoppedNodeIdentityOrThrow(options: {
   readonly anchoredNodeId: string | undefined;
   readonly persistedNodeId: string | undefined;
 } {
+  assertStateDirSupportedOrThrow(options.paths);
   const anchor = readNodeIdentityAnchor(options.paths.stateDirRealpath);
   if (anchor.kind === "corrupt") {
     const recommendedAction = `Inspect or repair '${anchor.anchorPath}' before continuing.`;
@@ -928,6 +953,7 @@ export function inspectNodeInitialization(options: {
   readonly initializedNodeId: string | undefined;
 } {
   const { paths } = validateAndResolvePaths(options);
+  assertStateDirSupportedOrThrow(paths);
   const anchor = readNodeIdentityAnchor(paths.stateDirRealpath);
   if (anchor.kind === "corrupt") {
     const recommendedAction = `Inspect or repair '${anchor.anchorPath}' before continuing.`;

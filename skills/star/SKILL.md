@@ -41,3 +41,12 @@ In a managed session (`STAR_MANAGED=1`), report results to the outer caller. All
 - Inspect live workspace edits, status, and commits directly with native `git` inside `workspace.effectiveCwd` / `worktreePath` on this node; `baseCommit` and closed-worktree `reclamation` fields (`commitHash`, `preservedGitRef`) are historical boundary markers, not live Git state.
 - Export offline transcripts with `star export --session <id> --out <dir> [--strict]`. Existing `transcript.jsonl` or `attachments` entries refuse without overwriting (`EXPORT_DESTINATION_EXISTS`); unrelated files remain intact. **`--strict` verifies local records only** and does **NOT** prove Hub archive sync—check `archiveSync` (`state: "confirmed"`, `pendingCount: 0`; note `lastNodeContactAt` is node-level contact, not per-turn proof).
 - Use `--keep-worktree` with `close`/`kill` to keep clean worktrees; `gc` reclaims only idle workers and verified clean closed/orphan worktrees.
+
+## Upgrading from Star 0.2.0
+
+This release isolates node state (default `<xdgData>/star-v2`) and local IPC (`protocolVersion: 4`) from Star 0.2.0; pointing at a 0.2.0 state directory or worktrees marker fails without modifying, reclaiming, or sending legacy data (`LEGACY_STATE_DIR_UNSUPPORTED`, or `PROTOCOL_INCOMPATIBLE` if a 0.2.0 daemon is still running). Follow this order:
+
+1. Finish active turns, handle worktrees, and flush pending outbox entries with Star 0.2.0, then stop the old daemon and Hub.
+2. Deploy the new Hub with a fresh `STAR_HUB_DB_PATH` (default `/data/hub-v2.sqlite`).
+3. Start the new node with a fresh `STAR_STATE_DIR` (default `<xdgData>/star-v2`) and configure Hub reporting.
+4. Switch archive readers to the new `star-hub` client.

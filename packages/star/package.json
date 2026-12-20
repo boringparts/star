@@ -25,6 +25,11 @@
       "source": "./src/client/index.ts",
       "types": "./dist/client/index.d.ts",
       "default": "./dist/client/index.js"
+    },
+    "./tickets": {
+      "source": "./src/tickets/index.ts",
+      "types": "./dist/tickets/index.d.ts",
+      "default": "./dist/tickets/index.js"
     }
   },
   "publishConfig": {
@@ -36,6 +41,10 @@
       "./client": {
         "types": "./dist/client/index.d.ts",
         "default": "./dist/client/index.js"
+      },
+      "./tickets": {
+        "types": "./dist/tickets/index.d.ts",
+        "default": "./dist/tickets/index.js"
       }
     },
     "access": "public"

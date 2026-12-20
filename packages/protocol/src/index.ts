@@ -10,4 +10,5 @@ export * from "./usage.ts";
 export * from "./archive-fact.ts";
 export * from "./diagnostics.ts";
 export * from "./export.ts";
+export * from "./tickets.ts";
 export * from "./rpc-payloads.ts";
