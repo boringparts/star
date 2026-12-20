@@ -4353,11 +4353,27 @@ void describe("@star/protocol domain contracts", () => {
       true,
     );
 
-    // Query range validation rejects from > to.
+    // Unified ticket-history query validates strict fields and rejects from > to.
     assert.equal(
-      protocolExports.hubTicketObservationsQuerySchema.safeParse({
+      protocolExports.hubTicketHistoryQuerySchema.safeParse({
         from: "2026-12-20T02:00:00.000Z",
         to: "2026-12-20T01:00:00.000Z",
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.hubTicketHistoryQuerySchema.safeParse({
+        originSessionId: "ses_origin_1",
+        originTurnId: "trn_origin_1",
+        operation: "status",
+        ticketId: "01",
+        includeContent: "true",
+      }).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.hubTicketHistoryQuerySchema.safeParse({
+        unknownFlag: "bad",
       }).success,
       false,
     );
@@ -4378,20 +4394,83 @@ void describe("@star/protocol domain contracts", () => {
     );
     assert.equal(
       protocolExports.hubTicketHistoryPageResponseSchema.safeParse({
-        ticketGraphId: "tg_0123456789abcdef01234567",
-        ticketId: "01",
-        items: [],
-        totalCount: 0,
+        items: [
+          {
+            factId: initFact.factId,
+            observationId: basePayload.observationId,
+            nodeId: "node_alpha",
+            ticketGraphId: "tg_0123456789abcdef01234567",
+            operation: "init",
+            replica: basePayload.replica,
+            graphConfig: basePayload.graphConfig,
+            observedAt: initFactInput.observedAt,
+            receivedAt: "2026-12-20T00:00:01.000Z",
+            contentSha256: initFact.contentSha256,
+            completeness: "partial_write",
+            totalItemsCount: 0,
+            items: [],
+          },
+        ],
+        totalCount: 1,
       }).success,
       true,
     );
     assert.equal(
-      protocolExports.hubTicketObservationsPageResponseSchema.safeParse({
+      protocolExports.hubTicketHistoryObservationSchema.safeParse({
+        factId: initFact.factId,
+        observationId: basePayload.observationId,
+        nodeId: "node_alpha",
+        ticketGraphId: "tg_0123456789abcdef01234567",
+        operation: "init",
+        replica: basePayload.replica,
+        observedAt: initFactInput.observedAt,
+        receivedAt: "2026-12-20T00:00:01.000Z",
+        contentSha256: initFact.contentSha256,
+        completeness: "partial_write",
+        previousTicketGraphId: "tg_999999999999999999999999",
+        totalItemsCount: 0,
         items: [],
-        totalCount: 0,
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.hubTicketHistoryItemSchema.safeParse({
+        changeId: "tch_0123456789abcdef01234567",
+        seq: 1,
+        ref: "deprecated_ref",
+        ticketId: "01",
+        fileState: "written",
+        historyState: "recorded",
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.hubTicketHistoryItemSchema.safeParse({
+        changeId: "tch_0123456789abcdef01234567",
+        seq: 1,
+        ticketId: "01",
+        fileState: "written",
+        historyState: "recorded",
+        ticketChangeOrigin: {
+          sessionId: "ses_origin_1",
+          turnId: "trn_origin_1",
+        },
       }).success,
       true,
     );
+    assert.equal("hubTicketObservationsQuerySchema" in protocolExports, false);
+    assert.equal(
+      "hubTicketObservationsPageResponseSchema" in protocolExports,
+      false,
+    );
+    assert.equal("hubTicketObservationSummarySchema" in protocolExports, false);
+    assert.equal("hubOriginTicketChangesQuerySchema" in protocolExports, false);
+    assert.equal(
+      "hubOriginTicketChangesPageResponseSchema" in protocolExports,
+      false,
+    );
+    assert.equal("hubOriginTicketChangeItemSchema" in protocolExports, false);
+    assert.equal("ticketGraphTicketParamSchema" in protocolExports, false);
     assert.equal(
       protocolExports.hubTicketObservationDetailResponseSchema.safeParse({
         factId: initFact.factId,
@@ -4404,8 +4483,7 @@ void describe("@star/protocol domain contracts", () => {
         observedAt: initFactInput.observedAt,
         receivedAt: "2026-12-20T00:00:01.000Z",
         contentSha256: initFact.contentSha256,
-        completeness: "complete_manifest",
-        manifestTicketIds: [],
+        completeness: "partial_write",
         items: [],
       }).success,
       true,

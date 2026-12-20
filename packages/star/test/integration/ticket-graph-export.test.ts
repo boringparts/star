@@ -10,8 +10,7 @@ import {
   archiveExportOutputSchema,
   archiveExportRecordSchema,
   hubExecutionEventsPageResponseSchema,
-  hubOriginTicketChangesPageResponseSchema,
-  hubTicketObservationsPageResponseSchema,
+  hubTicketHistoryPageResponseSchema,
   ledgerPageResponseSchema,
   turnsPageResponseSchema,
 } from "@star/protocol";
@@ -303,20 +302,21 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
 
           await waitFor(
             async () => {
-              const res = await hubRead.api.v2.turns[":turnId"][
-                "ticket-changes"
-              ].$get({
-                param: { turnId: writeRun.turn.turnId },
-                query: {},
+              const res = await hubRead.api.v2["ticket-history"].$get({
+                query: { originTurnId: writeRun.turn.turnId },
               });
               if (res.status !== 200) {
                 return undefined;
               }
               assertHubProtocolV2(res);
-              const page = hubOriginTicketChangesPageResponseSchema.parse(
+              const page = hubTicketHistoryPageResponseSchema.parse(
                 await res.json(),
               );
-              return page.totalCount === 4 ? page : undefined;
+              const writtenCount = page.items.reduce(
+                (acc, obs) => acc + obs.items.length,
+                0,
+              );
+              return writtenCount === 4 ? page : undefined;
             },
             15_000,
             "four written ticket changes synced",
@@ -324,14 +324,14 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
 
           await waitFor(
             async () => {
-              const res = await hubRead.api.v2["ticket-observations"].$get({
+              const res = await hubRead.api.v2["ticket-history"].$get({
                 query: { ticketGraphId: graph.ticketGraphId },
               });
               if (res.status !== 200) {
                 return undefined;
               }
               assertHubProtocolV2(res);
-              const obs = hubTicketObservationsPageResponseSchema.parse(
+              const obs = hubTicketHistoryPageResponseSchema.parse(
                 await res.json(),
               );
               return obs.items.length >= 3 ? obs : undefined;

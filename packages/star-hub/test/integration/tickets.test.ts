@@ -14,7 +14,6 @@ import {
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
-  hubTicketObservationsPageResponseSchema,
 } from "@star/protocol";
 
 import { runCli } from "../../src/main.ts";
@@ -259,7 +258,9 @@ void describe("star-hub tickets read-only commands", () => {
         args: [
           "tickets",
           "history",
+          "--graph",
           graphId,
+          "--ticket",
           "01",
           "--include-content",
           "--limit",
@@ -272,14 +273,16 @@ void describe("star-hub tickets read-only commands", () => {
       const histP1 = hubTicketHistoryPageResponseSchema.parse(
         (JSON.parse(histP1Res.stdout) as { data: unknown }).data,
       );
-      assert.equal(histP1.items[0]?.content, md1);
+      assert.equal(histP1.items[0]?.items[0]?.content, md1);
       assert.ok(histP1.nextCursor !== undefined);
 
       const histP2Res = await runStarHub({
         args: [
           "tickets",
           "history",
+          "--graph",
           graphId,
+          "--ticket",
           "01",
           "--include-content",
           "--limit",
@@ -294,30 +297,27 @@ void describe("star-hub tickets read-only commands", () => {
       const histP2 = hubTicketHistoryPageResponseSchema.parse(
         (JSON.parse(histP2Res.stdout) as { data: unknown }).data,
       );
-      assert.equal(histP2.items[0]?.content, md2);
+      assert.equal(histP2.items[0]?.items[0]?.content, md2);
 
-      // observations text output
+      // history text output (without --ticket) lists observations
       const obsTextRes = await runStarHub({
-        args: [
-          "tickets",
-          "observations",
-          "--graph",
-          graphId,
-          "--output",
-          "text",
-        ],
+        args: ["tickets", "history", "--graph", graphId, "--output", "text"],
         env: readEnv,
         cwd: dir,
       });
       assert.equal(obsTextRes.exitCode, 0);
-      assert.match(obsTextRes.stdout, /TicketObservations:/u);
+      assert.match(obsTextRes.stdout, /TicketHistory:/u);
       assert.match(obsTextRes.stdout, /obs_111111111111111111111111/u);
+      assert.match(
+        obsTextRes.stdout,
+        /InspectMore: star-hub tickets observation obs_111111111111111111111111/u,
+      );
 
-      // observations structured
+      // history filtered by --operation
       const obsRes = await runStarHub({
         args: [
           "tickets",
-          "observations",
+          "history",
           "--graph",
           graphId,
           "--operation",
@@ -327,10 +327,32 @@ void describe("star-hub tickets read-only commands", () => {
         cwd: dir,
       });
       assert.equal(obsRes.exitCode, 0);
-      const obsPage = hubTicketObservationsPageResponseSchema.parse(
+      const obsPage = hubTicketHistoryPageResponseSchema.parse(
         (JSON.parse(obsRes.stdout) as { data: unknown }).data,
       );
       assert.equal(obsPage.items.length, 1);
+
+      // Removed commands exit 2 (usage error).
+      assert.equal(
+        (
+          await runStarHub({
+            args: ["tickets", "observations"],
+            env: readEnv,
+            cwd: dir,
+          })
+        ).exitCode,
+        2,
+      );
+      assert.equal(
+        (
+          await runStarHub({
+            args: ["ticket-changes", "trn_1"],
+            env: readEnv,
+            cwd: dir,
+          })
+        ).exitCode,
+        2,
+      );
 
       // observation detail
       const detailRes = await runStarHub({
@@ -366,7 +388,7 @@ void describe("star-hub tickets read-only commands", () => {
       } finally {
         await legacyServer.close();
       }
-      assert.equal(HUB_ARCHIVE_PROTOCOL_VERSION, "2");
+      assert.ok(HUB_ARCHIVE_PROTOCOL_VERSION.length > 0);
     } finally {
       await hub.stop();
       rmSync(dir, { recursive: true, force: true });

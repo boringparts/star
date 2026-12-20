@@ -33,14 +33,12 @@ import {
   executeSessionCommand,
   executeSessionHistoryCommand,
   executeSessionsCommand,
-  executeTicketChangesCommand,
   executeTicketsExportCommand,
   executeTicketsExportGraphCommand,
   executeTicketsGraphsCommand,
   executeTicketsHistoryCommand,
   executeTicketsListCommand,
   executeTicketsObservationDetailCommand,
-  executeTicketsObservationsCommand,
   executeToolCommand,
   executeToolHistoryCommand,
   executeToolsCommand,
@@ -67,13 +65,11 @@ import {
   presentSessionDetailText,
   presentSessionHistoryText,
   presentSessionsText,
-  presentTicketChangesText,
   presentTicketsExportText,
   presentTicketsGraphsText,
   presentTicketsHistoryText,
   presentTicketsListText,
   presentTicketsObservationDetailText,
-  presentTicketsObservationsText,
   presentToolDetailText,
   presentToolHistoryText,
   presentToolsText,
@@ -115,8 +111,6 @@ import {
   sessionHistoryOutputSchema,
   sessionsInputSchema,
   sessionsOutputSchema,
-  ticketChangesInputSchema,
-  ticketChangesOutputSchema,
   ticketsExportGraphInputSchema,
   ticketsExportGraphOutputSchema,
   ticketsExportInputSchema,
@@ -129,8 +123,6 @@ import {
   ticketsListOutputSchema,
   ticketsObservationDetailInputSchema,
   ticketsObservationDetailOutputSchema,
-  ticketsObservationsInputSchema,
-  ticketsObservationsOutputSchema,
   toolHistoryInputSchema,
   toolHistoryOutputSchema,
   toolInputSchema,
@@ -830,7 +822,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns only the archived session object, nodeLastHeartbeatAt, a compact latestTurn summary (omitted for empty sessions), turnsCount, and aggregate counts (toolCallsCount, transcriptEntriesCount, transcriptGapsCount, milestonesCount including session-level null-turnId milestones, usageLedgerCount).",
           "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds turns, toolCalls, milestones, usageLedger, or transcriptEntries arrays. Workspace `baseCommit` and `reclamation` fields are historical boundary markers—inspect live working-tree edits or commits on the originating node with `git`.",
-          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub dispatched <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, `star-hub transcript <sessionId>`, and `star-hub ticket-changes <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub dispatched <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, `star-hub transcript <sessionId>`, and `star-hub tickets history --session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -999,7 +991,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns static sessionContext (omitting summaryStatus, latestTurnId, and latestTurnStatus so inspecting an earlier turn never mixes in latest-turn state), nodeLastHeartbeatAt, the single archived turn (including daemonVersion, replyDeliveryStatus, observationGaps, promptText, resultText, error, and hasTranscriptGap), and per-turn counts.",
           "Reflects acknowledged Hub archive snapshots only (excludes unconfirmed node-local state) and never infers live node execution state; never embeds toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub dispatched <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, `star-hub ticket-changes <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub dispatched <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, `star-hub tickets history --turn <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -2249,113 +2241,12 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         },
       }),
 
-      ...define.command("ticketChanges")({
-        kind: "command",
-        parent: "starHub",
-        name: "ticket-changes",
-        description:
-          "List confirmed written ticket changes linked to a turn or session via ticketChangeOrigin.",
-        helpSupplement: text.lines([
-          'Reverse lookup from a turn ID (`trn_*`) or session ID (`ses_*`) to confirmed written ticket changes (`fileState: "written"`) archived on this Hub, ordered ascending by observedAt then changeId (server default limit=50, max 1000).',
-          "Reflects only structured `ticketChangeOrigin` links established when both the originating turn/session and the ticket write reported to this Hub at write time (distinct from `dispatchOrigin`, which records nested dispatch). Text pasted into prompts or tool outputs inside transcripts never creates `ticketChangeOrigin` links.",
-          "Supports out-of-order archive delivery: returns matching changes even if the originating turn or session has not arrived yet. Exits 1 (notFound / NOT_FOUND) only when neither execution records nor write-origin index entries exist for <id>. Pass nextCursor via --cursor verbatim to continue.",
-        ]),
-        examples: [
-          {
-            input: {
-              id: "trn_1",
-              limit: "50",
-            },
-          },
-          {
-            input: {
-              id: "ses_1",
-              includeContent: true,
-            },
-            outputMode: "text",
-          },
-        ],
-        fields: {
-          id: {
-            kind: "positional",
-            placeholder: "id",
-            description: "Turn ID (`trn_*`) or session ID (`ses_*`).",
-          },
-          includeContent: {
-            kind: "flag",
-            longOption: "--include-content",
-            description:
-              "Include archived Markdown body text for each returned ticket change.",
-          },
-          cursor: {
-            kind: "valueOption",
-            longOption: "--cursor",
-            placeholder: "nextCursor",
-            description:
-              "Opaque nextCursor string returned by a previous ticket-changes call.",
-          },
-          limit: {
-            kind: "valueOption",
-            longOption: "--limit",
-            placeholder: "n",
-            description:
-              "Maximum number of ticket changes per page (1-1000; server default: 50).",
-          },
-          ...connectionFields,
-        },
-        input: ticketChangesInputSchema,
-        outputs: (mode) => {
-          const execution = mode.atomic({
-            success: {
-              kind: "data",
-              variants: {
-                ticketChanges: {
-                  description:
-                    "Paginated confirmed written ticket changes linked via ticketChangeOrigin",
-                  exitCode: 0,
-                  schema: ticketChangesOutputSchema,
-                },
-              },
-            },
-            failures: {
-              notFound: notFoundDef,
-              requestFailed: requestFailedDef,
-            },
-            handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeTicketChangesCommand(
-                dependencies,
-                input,
-              );
-              return res.kind === "ok"
-                ? outcome.data.ticketChanges(res.data)
-                : mapHubFailure(res, outcome, input.id);
-            },
-          });
-          return {
-            default: "structured",
-            modes: {
-              structured: execution.structured({
-                description: "Machine-readable structured result",
-              }),
-              text: execution.text({
-                description: "Human-readable English text",
-                success: { ticketChanges: presentTicketChangesText },
-                failures: {
-                  notFound: formatFailureLine,
-                  requestFailed: formatFailureLine,
-                },
-              }),
-            },
-          };
-        },
-      }),
-
       tickets: {
         kind: "commandGroup",
         parent: "starHub",
         name: "tickets",
         description:
-          "Read-only queries over archived ticket graphs, replica ticket heads, per-ticket history, and raw ticket graph observations.",
+          "Read-only queries over archived ticket graphs, replica ticket heads, unified ticket history, and observation details.",
         helpSupplement: text.lines([
           "Queries are strictly read-only and never alter local ticket graphs, node reporting settings, or Hub storage.",
           "Ticket IDs retain leading zeros verbatim (`01` and `1` are distinct). Time filters --from and --to require explicit timezone offsets and match each observation's original observedAt.",
@@ -2521,107 +2412,27 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "tickets",
         name: "history",
         description:
-          "List archived versions and state/dependency transitions for a single ticket.",
-        fields: {
-          ticketGraphId: {
-            kind: "positional",
-            placeholder: "ticketGraphId",
-            description: "Exact ticket graph identifier (e.g. tg_...).",
-          },
-          ticketId: {
-            kind: "positional",
-            placeholder: "ticketId",
-            description:
-              "Exact ticket ID preserving leading zeros (e.g. 01 vs 1).",
-          },
-          node: {
-            kind: "valueOption",
-            longOption: "--node",
-            placeholder: "id",
-            description: "Filter history items by exact node identifier.",
-          },
-          replica: {
-            kind: "valueOption",
-            longOption: "--replica",
-            placeholder: "copyRoot",
-            description: "Filter history items by exact replica copyRoot.",
-          },
-          includeContent: {
-            kind: "flag",
-            longOption: "--include-content",
-            description:
-              "Include archived Markdown ticket bodies verbatim from Hub blobs.",
-          },
-          cursor: {
-            kind: "valueOption",
-            longOption: "--cursor",
-            placeholder: "nextCursor",
-            description: "Pagination cursor from a previous history response.",
-          },
-          limit: {
-            kind: "valueOption",
-            longOption: "--limit",
-            placeholder: "n",
-            description: "Maximum history items per page (1..1000).",
-          },
-          ...connectionFields,
-        },
-        input: ticketsHistoryInputSchema,
-        outputs: (mode) => {
-          const execution = mode.atomic({
-            success: {
-              kind: "data",
-              variants: {
-                history: {
-                  description: "Paginated archived ticket history",
-                  exitCode: 0,
-                  schema: ticketsHistoryOutputSchema,
-                },
-              },
+          "Query archived ticket graph observations, per-ticket versions, and confirmed written changes by origin session or turn.",
+        helpSupplement: text.lines([
+          "Unified read-only ticket history query ordered ascending by original observedAt then factId (server default limit=50, max 1000). No graph ID is required when searching by --session, --turn, --node, or time window.",
+          'Item-level filters (--ticket, --session, --turn) intersect on the same archived item row. Origin filters (--session, --turn) match only confirmed written items (`fileState: "written"`) where both the turn/session and ticket write reported to this Hub at write time. Unmatched filters return an empty list (exit 0).',
+          "Each returned observation includes factId and totalItemsCount; run `star-hub tickets observation <factId> [--include-content]` to recover all sibling items, manifestTicketIds, and gaps.",
+        ]),
+        examples: [
+          {
+            input: {
+              graph: "tg_0123456789abcdef01234567",
+              ticket: "01",
+              includeContent: true,
             },
-            failures: {
-              notFound: notFoundDef,
-              requestFailed: requestFailedDef,
+          },
+          {
+            input: {
+              turn: "trn_1",
             },
-            handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeTicketsHistoryCommand(
-                dependencies,
-                input,
-              );
-              return res.kind === "ok"
-                ? outcome.data.history(res.data)
-                : mapHubFailure(
-                    res,
-                    outcome,
-                    `${input.ticketGraphId}/${input.ticketId}`,
-                  );
-            },
-          });
-          return {
-            default: "structured",
-            modes: {
-              structured: execution.structured({
-                description: "Machine-readable structured result",
-              }),
-              text: execution.text({
-                description: "Human-readable English text",
-                success: { history: presentTicketsHistoryText },
-                failures: {
-                  notFound: formatFailureLine,
-                  requestFailed: formatFailureLine,
-                },
-              }),
-            },
-          };
-        },
-      }),
-
-      ...define.command("ticketsObservations")({
-        kind: "command",
-        parent: "tickets",
-        name: "observations",
-        description:
-          "List archived ticket_graph_observation facts filtered by graph, ticket, node, replica, operation, or original observedAt window.",
+            outputMode: "text",
+          },
+        ],
         fields: {
           graph: {
             kind: "valueOption",
@@ -2633,7 +2444,8 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             kind: "valueOption",
             longOption: "--ticket",
             placeholder: "ticketId",
-            description: "Filter observations touching this exact ticket ID.",
+            description:
+              "Filter to matching items with this exact ticket ID (preserving leading zeros, e.g. 01 vs 1).",
           },
           node: {
             kind: "valueOption",
@@ -2652,7 +2464,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             longOption: "--operation",
             placeholder: "op",
             description:
-              "Filter by observation operation (init, create, batch, status, deps, fork_id, sync).",
+              "Filter by observation operation (init, status, deps, sync).",
           },
           from: {
             kind: "valueOption",
@@ -2668,12 +2480,32 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             description:
               "Inclusive end ISO-8601 timestamp with explicit offset (matched on original observedAt).",
           },
+          session: {
+            kind: "valueOption",
+            longOption: "--session",
+            placeholder: "sessionId",
+            description:
+              'Filter to confirmed written items (`fileState: "written"`) attributed to this originating session.',
+          },
+          turn: {
+            kind: "valueOption",
+            longOption: "--turn",
+            placeholder: "turnId",
+            description:
+              'Filter to confirmed written items (`fileState: "written"`) attributed to this originating turn.',
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include archived Markdown ticket bodies verbatim from Hub blobs.",
+          },
           cursor: {
             kind: "valueOption",
             longOption: "--cursor",
             placeholder: "nextCursor",
             description:
-              "Pagination cursor from a previous observations response.",
+              "Pagination cursor bound to the same filter set from a previous history response.",
           },
           limit: {
             kind: "valueOption",
@@ -2683,27 +2515,30 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           },
           ...connectionFields,
         },
-        input: ticketsObservationsInputSchema,
+        input: ticketsHistoryInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({
             success: {
               kind: "data",
               variants: {
-                observations: {
-                  description: "Paginated ticket graph observations",
+                history: {
+                  description:
+                    "Paginated archived ticket graph observations and matching items",
                   exitCode: 0,
-                  schema: ticketsObservationsOutputSchema,
+                  schema: ticketsHistoryOutputSchema,
                 },
               },
             },
-            failures: { requestFailed: requestFailedDef },
+            failures: {
+              requestFailed: requestFailedDef,
+            },
             handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeTicketsObservationsCommand(
+              const res = await executeTicketsHistoryCommand(
                 dependencies,
                 input,
               );
               return res.kind === "ok"
-                ? outcome.data.observations(res.data)
+                ? outcome.data.history(res.data)
                 : mapHubFailure(res, outcome);
             },
           });
@@ -2715,8 +2550,10 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               }),
               text: execution.text({
                 description: "Human-readable English text",
-                success: { observations: presentTicketsObservationsText },
-                failures: { requestFailed: formatFailureLine },
+                success: { history: presentTicketsHistoryText },
+                failures: {
+                  requestFailed: formatFailureLine,
+                },
               }),
             },
           };
