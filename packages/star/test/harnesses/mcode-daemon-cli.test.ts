@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
 import { z } from "zod";
 
 import { withIsolatedMcodeTestEnv } from "../support/acp-test-env.ts";
@@ -17,7 +18,7 @@ function parseStructuredData<S extends z.ZodType>(
   return schema.parse(envelope.data);
 }
 
-void describe("Real star CLI + daemon driving real mcode 0.8.8", () => {
+void describe(`Real star CLI + daemon driving real mcode ${pinnedHarnessVersions.mcode.version}`, () => {
   void it(
     "passes reusable minimal adapter behavior suite through real daemon RPC on mcode",
     { timeout: 120_000 },

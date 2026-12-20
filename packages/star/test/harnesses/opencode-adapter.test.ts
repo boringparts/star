@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+
 import { OpenCodeAdapter } from "../../src/adapters/opencode-adapter.ts";
 import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
 import { runSharedAdapterContractSuite } from "../support/adapter-behavior-suite.ts";
@@ -19,7 +21,7 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-void describe("OpenCodeAdapter driving real opencode v2.4.5", () => {
+void describe(`OpenCodeAdapter driving real opencode v${pinnedHarnessVersions.opencode.version}`, () => {
   void it(
     "passes shared adapter contract suite and exits cleanly on stdin close",
     { timeout: 60_000 },

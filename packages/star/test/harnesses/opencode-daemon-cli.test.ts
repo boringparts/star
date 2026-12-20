@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
 import { z } from "zod";
 
 import { runMinimalAdapterBehaviorSuite } from "../support/adapter-behavior-suite.ts";
@@ -23,7 +24,7 @@ function parseStructuredData<S extends z.ZodType>(
   return dataSchema.parse(envelope.data);
 }
 
-void describe("Real star CLI + daemon driving real opencode v2.4.5", () => {
+void describe(`Real star CLI + daemon driving real opencode v${pinnedHarnessVersions.opencode.version}`, () => {
   void it(
     "passes the reusable minimal adapter behavior suite against real opencode serve",
     { timeout: 60_000 },

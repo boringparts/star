@@ -56,6 +56,7 @@
       "inputs": [],
       "outputs": [],
       "cache": false,
+      "passThroughEnv": ["STAR_VERIFICATION_HARNESS_DIR"],
       "tags": ["quality:heavy"]
     },
     "test:agy-auth": {
@@ -63,6 +64,11 @@
       "inputs": [],
       "outputs": [],
       "cache": false,
+      "passThroughEnv": [
+        "STAR_VERIFICATION_HARNESS_DIR",
+        "STAR_AGY_APP_DATA_DIR",
+        "STAR_AGY_GEMINI_DIR"
+      ],
       "tags": ["quality:conditional"]
     },
     "typecheck": {

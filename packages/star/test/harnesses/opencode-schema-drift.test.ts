@@ -133,7 +133,7 @@ void describe("OpenCode OpenAPI schema compatibility", () => {
     async () => {
       assert.throws(
         () => assertPinnedOpenCodeBinary("/tmp/star-nonexistent-opencode-bin"),
-        /not found on PATH/u,
+        /Isolated verification harness 'opencode'.*missing.*setup:verification-env/u,
       );
 
       await withPackageTempDir("opencode-mismatch-", (binDir) => {
@@ -146,7 +146,7 @@ void describe("OpenCode OpenAPI schema compatibility", () => {
         chmodSync(fakeOpenCode, 0o755);
         assert.throws(
           () => assertPinnedOpenCodeBinary(binDir),
-          /OpenCode binary version mismatch/u,
+          /Isolated verification harness 'opencode' version mismatch.*setup:verification-env/u,
         );
       });
     },
