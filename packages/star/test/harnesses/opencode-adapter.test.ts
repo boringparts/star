@@ -685,4 +685,63 @@ void describe(`OpenCodeAdapter driving real opencode v${pinnedHarnessVersions.op
       }
     },
   );
+
+  void it(
+    "fails cold resume for a nonexistent nativeSessionId without contacting the Fake LLM",
+    { timeout: 60_000 },
+    async (t) => {
+      const fakeServer = await startFakeChatCompletionsServer();
+      try {
+        const configContent = buildOpenCodeConfigContent({
+          providers: [
+            {
+              id: "star-one",
+              name: "Star One",
+              baseUrl: `${fakeServer.urlForPrefix("/one")}/v1`,
+              models: [
+                {
+                  id: "same/id",
+                  name: "Star One Model",
+                  reasoning: false,
+                  toolCall: true,
+                  variants: [],
+                },
+              ],
+            },
+          ],
+        });
+
+        await withIsolatedOpenCodeTestEnv(
+          t,
+          { configContent, dbMode: "file" },
+          async (envCtx) => {
+            fakeServer.clearRequests();
+            const adapter = new OpenCodeAdapter({ daemonEnv: envCtx.env });
+            try {
+              const missingResume = await adapter.runTurn(
+                {
+                  sessionId: "ses_oc_missing_resume",
+                  turnId: "trn_oc_missing_resume",
+                  nativeSessionId: "ses_does_not_exist_999",
+                  target: { harness: "opencode", model: "star-one/same/id" },
+                  prompt: "must-not-reach-llm",
+                  cwd: envCtx.repoDir,
+                  tracingEnabled: false,
+                },
+                () => {},
+              );
+              assert.equal(missingResume.status, "failed");
+              assert.equal(missingResume.error?.code, "not_found");
+              assert.equal(missingResume.nativeContextRecoverable, false);
+              assert.equal(fakeServer.recordedRequests.length, 0);
+            } finally {
+              await adapter.shutdown();
+            }
+          },
+        );
+      } finally {
+        await fakeServer.close();
+      }
+    },
+  );
 });

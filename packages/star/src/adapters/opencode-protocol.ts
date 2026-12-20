@@ -99,7 +99,9 @@ export const openCodeSessionInfoSchema = z.looseObject({
   id: z.string().min(1),
   parentID: z.string().optional(),
   model: openCodeModelRefSchema.optional(),
-  outcome: z.enum(["succeeded", "failed", "interrupted"]).optional(),
+  // Accept null and unrecognized strings so reconnect reconciliation fails
+  // closed instead of crashing on upstream schema additions.
+  outcome: z.string().nullable().optional(),
   location: z
     .looseObject({
       directory: z.string().optional(),
