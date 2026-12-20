@@ -50,7 +50,11 @@ import {
   agentSessionSchema,
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
+  observationGapSchema,
+  replyDeliveryStatusSchema,
+  turnErrorSchema,
   turnSchema,
+  turnStatusSchema,
   turnSummarySchema,
 } from "./session.ts";
 import {
@@ -59,6 +63,7 @@ import {
   executionTargetSchema,
   harnessSchema,
   modelSchema,
+  observedTargetSchema,
   providerSchema,
 } from "./target.ts";
 import {
@@ -697,6 +702,37 @@ export const hubTurnDetailResponseSchema = hubRecordCountsSchema.extend({
 });
 export type HubTurnDetailResponse = z.output<
   typeof hubTurnDetailResponseSchema
+>;
+
+/** Single archived `turn_observation` entry returned by `GET /api/v2/turns/:turnId/history`. */
+export const hubTurnHistoryItemSchema = z.strictObject({
+  factId: factIdSchema,
+  nodeId: nodeIdSchema,
+  observedAt: isoTimestampSchema,
+  contentSha256: sha256HexSchema,
+  turnSeq: z.number().int().positive(),
+  status: turnStatusSchema,
+  daemonVersion: z.string().min(1).optional(),
+  replyDeliveryStatus: replyDeliveryStatusSchema,
+  replyDeliveryDetail: z.string().min(1).optional(),
+  observedTarget: observedTargetSchema.optional(),
+  error: turnErrorSchema.optional(),
+  hasTranscriptGap: z.boolean(),
+  observationGaps: z.array(observationGapSchema).optional(),
+  startedAt: isoTimestampSchema,
+  endedAt: isoTimestampSchema.optional(),
+});
+export type HubTurnHistoryItem = z.output<typeof hubTurnHistoryItemSchema>;
+
+/** Paginated list of archived `turn_observation` entries for one turn. */
+export const hubTurnHistoryPageResponseSchema = z.strictObject({
+  turnId: turnIdSchema,
+  sessionId: sessionIdSchema,
+  items: z.array(hubTurnHistoryItemSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubTurnHistoryPageResponse = z.output<
+  typeof hubTurnHistoryPageResponseSchema
 >;
 
 export const attachmentIdParamSchema = z.object({

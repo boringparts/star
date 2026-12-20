@@ -272,6 +272,31 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
+      "/api/v2/turns/:turnId/history",
+      requireReadAuth,
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (context) => {
+        const { turnId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listTurnHistory(turnId, query);
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "TURN_NOT_FOUND",
+                message: `Turn '${turnId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          return mapCursorErrorResponse(context, error);
+        }
+      },
+    )
+    .get(
       "/api/v2/turns/:turnId",
       requireReadAuth,
       zValidator("param", turnIdParamSchema),

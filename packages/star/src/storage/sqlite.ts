@@ -83,6 +83,7 @@ import {
   type TranscriptToolCall,
   type Turn,
   type TurnError,
+  type TurnObservationPayload,
   type TurnStatus,
   type TurnSummary,
   type UsageLedgerEntry,
@@ -126,6 +127,7 @@ export type StarStorageOptions = {
   readonly stateDir: string;
   readonly nodeId: string;
   readonly daemonInstanceId?: string;
+  readonly daemonVersion?: string;
   readonly minFreeDiskBytes?: number;
   readonly getAvailableDiskBytes?: () => number;
   readonly onOutboxEnqueued?: () => void;
@@ -928,6 +930,7 @@ export class StarStorage {
   readonly #nodeId: string;
   readonly #wasNodeInitializedBeforeOpen: boolean;
   readonly #daemonInstanceId: string;
+  readonly #daemonVersion: string | undefined;
   readonly #minFreeDiskBytes: number;
   readonly #getAvailableDiskBytes: (() => number) | undefined;
   readonly #pendingDeferredGaps: {
@@ -957,6 +960,11 @@ export class StarStorage {
     this.#dbPath = options.dbPath;
     this.#stateDir = options.stateDir;
     this.#daemonInstanceId = options.daemonInstanceId ?? makeId("dmn");
+    const trimmedDaemonVersion = options.daemonVersion?.trim();
+    this.#daemonVersion =
+      trimmedDaemonVersion !== undefined && trimmedDaemonVersion.length > 0
+        ? trimmedDaemonVersion
+        : undefined;
     this.#minFreeDiskBytes = options.minFreeDiskBytes ?? 1_048_576;
     this.#getAvailableDiskBytes = options.getAvailableDiskBytes;
     this.#onOutboxEnqueued = options.onOutboxEnqueued;
@@ -1099,6 +1107,7 @@ export class StarStorage {
         session_id TEXT NOT NULL REFERENCES sessions(session_id),
         turn_seq INTEGER NOT NULL,
         status TEXT NOT NULL,
+        daemon_version TEXT,
         reply_delivery_status TEXT NOT NULL DEFAULT 'pending',
         reply_delivery_detail TEXT,
         requested_harness TEXT NOT NULL,
@@ -1327,6 +1336,7 @@ export class StarStorage {
       "CREATE INDEX IF NOT EXISTS idx_outbox_hub_kind_object ON outbox (target_hub_url, fact_kind, object_id)",
     );
     this.#ensureColumn("turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn("turns", "daemon_version", "TEXT");
     this.#ensureColumn(
       "turns",
       "reply_delivery_status",
@@ -1726,11 +1736,33 @@ export class StarStorage {
     if (rowRaw === undefined) {
       return;
     }
-    const turn = this.#projectTurn(asPlainRow(rowRaw));
+    const row = asPlainRow(rowRaw);
+    const turn = this.#projectTurn(row);
     const targetHubUrl = this.#getSessionHubUrlInTx(turn.sessionId);
     if (targetHubUrl === undefined) {
       return;
     }
+    const promptBlobHash = optStr(row, "prompt_blob_hash");
+    const resultBlobHash = optStr(row, "result_blob_hash");
+    const originArchiveMode = optStr(row, "dispatch_origin_archive_mode");
+    const originArchiveHubUrl = canonicalizeOptionalHubUrl(
+      optStr(row, "dispatch_origin_archive_hub_url"),
+    );
+    const allowOriginForHub =
+      turn.dispatchOrigin !== undefined &&
+      originArchiveMode === "hub" &&
+      originArchiveHubUrl === targetHubUrl;
+    const { dispatchOrigin: _omittedOrigin, ...turnWithoutOrigin } = turn;
+    const payload: TurnObservationPayload = {
+      ...turnWithoutOrigin,
+      ...(allowOriginForHub ? { dispatchOrigin: turn.dispatchOrigin } : {}),
+      ...(turn.promptText !== undefined && promptBlobHash !== undefined
+        ? { promptBlobHash }
+        : {}),
+      ...(turn.resultText !== undefined && resultBlobHash !== undefined
+        ? { resultBlobHash }
+        : {}),
+    };
     this.#enqueueArchiveFactInTx({
       targetHubUrl,
       sessionId: turn.sessionId,
@@ -1738,7 +1770,7 @@ export class StarStorage {
       objectId: turn.turnId,
       observedAt: createdAt,
       subject: { sessionId: turn.sessionId, turnId: turn.turnId },
-      payload: turn,
+      payload,
     });
   }
 
@@ -2200,6 +2232,7 @@ export class StarStorage {
         : undefined;
     const effectiveStatus =
       deferred?.input.status ?? parseTurnStatus(reqStr(row, "status"));
+    const daemonVersion = optStr(row, "daemon_version");
     const effectiveHasTranscriptGap =
       reqBool(row, "has_transcript_gap") ||
       this.#deferredGapTurnIds.has(turnId);
@@ -2243,6 +2276,7 @@ export class StarStorage {
       sessionId: reqStr(row, "session_id"),
       turnSeq: reqNum(row, "turn_seq"),
       status: effectiveStatus,
+      ...(daemonVersion !== undefined ? { daemonVersion } : {}),
       replyDeliveryStatus: effectiveReplyDeliveryStatus,
       ...(effectiveReplyDeliveryDetail !== undefined
         ? { replyDeliveryDetail: effectiveReplyDeliveryDetail }
@@ -3338,19 +3372,20 @@ export class StarStorage {
     this.#db
       .prepare(
         `INSERT INTO turns (
-          turn_id, session_id, turn_seq, status, reply_delivery_status,
+          turn_id, session_id, turn_seq, status, daemon_version, reply_delivery_status,
           requested_harness, requested_model,
           requested_effort, effort_selection, prompt_blob_hash, has_transcript_gap,
           owner_daemon_instance_id, dispatch_state,
           dispatch_origin_session_id, dispatch_origin_turn_id,
           dispatch_origin_archive_mode, dispatch_origin_archive_hub_url,
           started_at
-        ) VALUES (?, ?, ?, 'running', 'pending', ?, ?, ?, ?, ?, 0, ?, 'dispatching', ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, 'running', ?, 'pending', ?, ?, ?, ?, ?, 0, ?, 'dispatching', ?, ?, ?, ?, ?)`,
       )
       .run(
         options.turnId,
         options.sessionId,
         options.turnSeq,
+        this.#daemonVersion ?? null,
         options.requestedTarget.harness,
         options.requestedTarget.model,
         options.requestedTarget.effort ?? null,
@@ -6899,6 +6934,7 @@ export class StarStorage {
           t.session_id,
           t.turn_seq,
           t.status,
+          t.daemon_version,
           t.reply_delivery_status,
           t.reply_delivery_detail,
           t.requested_harness,

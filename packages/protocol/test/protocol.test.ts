@@ -69,6 +69,8 @@ import {
   hubSessionsQuerySchema,
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
+  hubTurnHistoryItemSchema,
+  hubTurnHistoryPageResponseSchema,
   hubTurnSessionContextSchema,
   isExportRecordGap,
   isExportRecordIncomplete,
@@ -113,6 +115,7 @@ import {
   transcriptPageResponseSchema,
   transcriptRecordSchema,
   turnIdSchema,
+  turnObservationPayloadSchema,
   turnSchema,
   turnsPageResponseSchema,
   verifyHubArchiveProtocolHeader,
@@ -3816,6 +3819,101 @@ void describe("@star/protocol domain contracts", () => {
           archiveHubUrl: "https://hub.example.com",
         },
       },
+    );
+  });
+
+  void it("supports daemonVersion, turnObservationPayloadSchema blob hashes, and hubTurnHistory schemas", () => {
+    const promptHash = createHash("sha256")
+      .update("hello prompt", "utf8")
+      .digest("hex");
+    const resultHash = createHash("sha256")
+      .update("hello result", "utf8")
+      .digest("hex");
+    const startedAt = "2026-12-20T01:00:00.000Z";
+    const endedAt = "2026-12-20T01:00:05.000Z";
+
+    const turn = turnSchema.parse({
+      turnId: "trn_hist_1",
+      sessionId: "ses_hist_1",
+      turnSeq: 1,
+      status: "completed",
+      daemonVersion: "0.2.0",
+      replyDeliveryStatus: "delivered",
+      requestedTarget: { harness: "mcode", model: "acme/model-a" },
+      effortSelection: "harness_default",
+      promptText: "hello prompt",
+      resultText: "hello result",
+      hasTranscriptGap: false,
+      startedAt,
+      endedAt,
+    });
+    assert.equal(turn.daemonVersion, "0.2.0");
+    assert.equal(
+      turnSummarySchema.parse(toTurnSummary(turn)).daemonVersion,
+      "0.2.0",
+    );
+
+    const obsPayload = turnObservationPayloadSchema.parse({
+      ...turn,
+      promptBlobHash: promptHash,
+      resultBlobHash: resultHash,
+    });
+    assert.equal(obsPayload.daemonVersion, "0.2.0");
+    assert.equal(obsPayload.promptBlobHash, promptHash);
+    assert.equal(obsPayload.resultBlobHash, resultHash);
+    assert.equal(
+      turnObservationPayloadSchema.safeParse({
+        ...turn,
+        promptBlobHash: "not-a-sha256",
+      }).success,
+      false,
+    );
+
+    const item = hubTurnHistoryItemSchema.parse({
+      factId: "fct_000000000000000000000001",
+      nodeId: "node-a",
+      observedAt: endedAt,
+      contentSha256: promptHash,
+      turnSeq: 1,
+      status: "completed",
+      daemonVersion: "0.2.0",
+      replyDeliveryStatus: "delivered",
+      observedTarget: { model: "acme/model-a", harnessVersion: "1.2.3" },
+      hasTranscriptGap: true,
+      observationGaps: [
+        {
+          scope: "transcript",
+          code: "gap_1",
+          message: "partial transcript",
+        },
+      ],
+      startedAt,
+      endedAt,
+    });
+    const page = hubTurnHistoryPageResponseSchema.parse({
+      turnId: "trn_hist_1",
+      sessionId: "ses_hist_1",
+      items: [item],
+      nextCursor: "opaque_cursor_1",
+    });
+    assert.equal(page.items.length, 1);
+    assert.equal(page.items[0]?.daemonVersion, "0.2.0");
+    assert.equal(page.nextCursor, "opaque_cursor_1");
+
+    // Strict schemas must reject unexpected extra keys.
+    assert.equal(
+      hubTurnHistoryItemSchema.safeParse({
+        ...item,
+        extraField: "disallowed",
+      }).success,
+      false,
+    );
+    assert.equal(
+      hubTurnHistoryPageResponseSchema.safeParse({
+        ...page,
+        extraField: "disallowed",
+      }).success,
+      false,
     );
   });
 });

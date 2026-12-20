@@ -9,6 +9,7 @@ import {
   type HubSessionDetailResponse,
   type HubSessionsResponse,
   type HubTurnDetailResponse,
+  type HubTurnHistoryPageResponse,
   type LedgerPageResponse,
   type MilestoneEvent,
   type QuotaSnapshot,
@@ -151,6 +152,7 @@ function formatTurnTargetAndErrorLines(
 
 function formatTurnDetailLines(turn: Turn): string[] {
   const lines = [
+    `DaemonVersion: ${turn.daemonVersion !== undefined ? toSingleSafeLine(turn.daemonVersion, "-") : "unknown"}`,
     `ReplyDelivery: ${turn.replyDeliveryStatus}${turn.replyDeliveryDetail !== undefined ? ` - ${toSingleSafeLine(turn.replyDeliveryDetail, turn.replyDeliveryDetail)}` : ""}`,
     ...formatTurnTargetAndErrorLines(turn, ""),
   ];
@@ -548,7 +550,7 @@ export function presentSessionsText(payload: HubSessionsResponse) {
 /** Formats a paginated archived turn summary list without prompt/result bodies. */
 export function presentTurnsText(payload: TurnsPageResponse) {
   const lines: [string, ...string[]] = [
-    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}`,
+    `Turns (archived on Hub; excludes unconfirmed node-local state): session=${payload.sessionId} count=${String(payload.items.length)}`,
   ];
   if (payload.items.length === 0) {
     lines.push("  No archived turns found for this session.");
@@ -557,6 +559,7 @@ export function presentTurnsText(payload: TurnsPageResponse) {
       const parts: string[] = [
         `#${String(t.turnSeq)} ${t.turnId}`,
         `status=${t.status}`,
+        `daemonVersion=${t.daemonVersion !== undefined ? toSingleSafeLine(t.daemonVersion, "-") : "-"}`,
         `ReplyDelivery: ${t.replyDeliveryStatus}`,
         `startedAt=${t.startedAt}`,
         `endedAt=${t.endedAt ?? "-"}`,
@@ -564,6 +567,11 @@ export function presentTurnsText(payload: TurnsPageResponse) {
         `prompt=${t.hasPromptText ? "yes" : "no"}`,
         `result=${t.hasResultText ? "yes" : "no"}`,
       ];
+      if (t.observationGaps !== undefined && t.observationGaps.length > 0) {
+        parts.push(
+          `observationGaps=[${t.observationGaps.map((g) => `${g.scope}:${g.code}`).join(",")}]`,
+        );
+      }
       if (t.targetDivergence !== undefined) {
         const obs = t.targetDivergence.observed;
         const obsParts = [
@@ -630,7 +638,7 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
   const t = payload.turn;
   const lines: [string, ...string[]] = [
     `Turn #${String(t.turnSeq)} (${t.turnId}): session=${ctx.sessionId} node=${ctx.nodeId} lifecycle=${ctx.lifecycle} status=${t.status} gap=${String(t.hasTranscriptGap)}`,
-    `Archive: mode=${ctx.archiveMode}${ctx.archiveHubUrl !== undefined ? ` hub=${toSingleSafeLine(ctx.archiveHubUrl, "-")}` : ""} nodeLastHeartbeatAt=${payload.nodeLastHeartbeatAt ?? "-"} startedAt=${t.startedAt} endedAt=${t.endedAt ?? "-"}`,
+    `Archive (acknowledged on Hub; excludes unconfirmed node-local state): mode=${ctx.archiveMode}${ctx.archiveHubUrl !== undefined ? ` hub=${toSingleSafeLine(ctx.archiveHubUrl, "-")}` : ""} nodeLastHeartbeatAt=${payload.nodeLastHeartbeatAt ?? "-"} startedAt=${t.startedAt} endedAt=${t.endedAt ?? "-"}`,
     `SessionTarget: ${toSingleSafeLine(`${ctx.executionTarget.harness}/${ctx.executionTarget.model}`, "-")} effort=${ctx.executionTarget.effort ?? "-"} (${ctx.effortSelection})`,
   ];
   lines.push(...formatWorkspaceLines(ctx.workspace));
@@ -639,8 +647,45 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
     `Counts: toolCalls=${String(payload.toolCallsCount)} transcriptEntries=${String(payload.transcriptEntriesCount)} transcriptGaps=${String(payload.transcriptGapsCount)} milestones=${String(payload.milestonesCount)} usageLedger=${String(payload.usageLedgerCount)}`,
   );
   lines.push(
-    `InspectMore: star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub session ${ctx.sessionId}`,
+    `InspectMore: star-hub turn-history ${t.turnId} | star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub session ${ctx.sessionId}`,
   );
+  return text.lines(lines);
+}
+
+/** Formats paginated append-only archived observations for a single turn. */
+export function presentTurnHistoryText(payload: HubTurnHistoryPageResponse) {
+  const lines: [string, ...string[]] = [
+    `TurnHistory (archived observations on Hub; excludes unconfirmed node-local state): turn=${payload.turnId} session=${payload.sessionId} count=${String(payload.items.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No archived turn observations found for this turn.");
+  } else {
+    for (const item of payload.items) {
+      const obs = item.observedTarget;
+      const obsPart =
+        obs !== undefined
+          ? ` observedTarget=[provider=${obs.provider ?? "-"} model=${toSingleSafeLine(obs.model, "-")} effort=${obs.effort ?? "-"} version=${obs.harnessVersion ?? "-"} nativeSession=${obs.nativeSessionId ?? "-"}]`
+          : "";
+      const detailPart =
+        item.replyDeliveryDetail !== undefined
+          ? ` (${toSingleSafeLine(item.replyDeliveryDetail, item.replyDeliveryDetail)})`
+          : "";
+      const errPart =
+        item.error !== undefined
+          ? ` error=${item.error.code}:${toSingleSafeLine(item.error.message, item.error.code)}`
+          : "";
+      const gapsPart =
+        item.observationGaps !== undefined && item.observationGaps.length > 0
+          ? ` observationGaps=[${item.observationGaps.map((g) => `${g.scope}:${g.code}(${toSingleSafeLine(g.message, g.code)})`).join("; ")}]`
+          : "";
+      lines.push(
+        `  ${item.factId} node=${item.nodeId} observedAt=${item.observedAt} #${String(item.turnSeq)} status=${item.status} daemonVersion=${item.daemonVersion !== undefined ? toSingleSafeLine(item.daemonVersion, "-") : "-"} ReplyDelivery: ${item.replyDeliveryStatus}${detailPart} gap=${String(item.hasTranscriptGap)} startedAt=${item.startedAt} endedAt=${item.endedAt ?? "-"} sha256=${item.contentSha256}${obsPart}${errPart}${gapsPart}`,
+      );
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
   return text.lines(lines);
 }
 
