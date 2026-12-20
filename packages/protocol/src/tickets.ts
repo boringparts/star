@@ -6,7 +6,7 @@ import {
   turnIdSchema,
   urlSafeIdSchema,
 } from "./identifiers.ts";
-import { archiveModeSchema } from "./session.ts";
+import { archiveModeSchema, archiveNoticeSchema } from "./session.ts";
 
 export const DEFAULT_TICKET_GRAPH_CONFIG_FILENAME = "star-tickets.json";
 export const TICKET_GRAPH_FORMAT = "star-ticket-graph";
@@ -350,6 +350,22 @@ export type ListTicketHistoryResult = z.output<
   typeof listTicketHistoryResultSchema
 >;
 
+/**
+ * Outcome of deciding and enqueueing outbound Hub archiving for a local ticket
+ * graph write or sync, kept separate from file writes and local `tickets.sqlite`
+ * history gaps.
+ */
+export const ticketArchiveStatusSchema = z.strictObject({
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  state: z.enum(["local_only", "queued", "failed", "not_attempted"]),
+  queued: z.boolean(),
+  factId: ticketObservationIdSchema.optional(),
+  observedAt: isoTimestampSchema.optional(),
+  error: z.string().min(1).optional(),
+});
+export type TicketArchiveStatus = z.output<typeof ticketArchiveStatusSchema>;
+
 export const initTicketGraphResultSchema = z.object({
   configPath: z.string().min(1),
   ticketGraphId: ticketGraphIdSchema,
@@ -357,6 +373,8 @@ export const initTicketGraphResultSchema = z.object({
   completedStatuses: ticketCompletedStatusesSchema,
   historyRecorded: z.boolean(),
   historyGap: ticketHistoryGapSchema.optional(),
+  archiveStatus: ticketArchiveStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
 });
 export type InitTicketGraphResult = z.output<
   typeof initTicketGraphResultSchema
@@ -380,6 +398,8 @@ export const createTicketResultSchema = z.object({
   fileWritten: z.literal(true),
   historyRecorded: z.boolean(),
   historyGap: ticketHistoryGapSchema.optional(),
+  archiveStatus: ticketArchiveStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
 });
 export type CreateTicketResult = z.output<typeof createTicketResultSchema>;
 
@@ -426,6 +446,8 @@ export const batchCreateTicketsResultSchema = z.object({
   refToTicketId: z.record(z.string(), ticketIdSchema),
   historyRecorded: z.boolean(),
   historyGap: ticketHistoryGapSchema.optional(),
+  archiveStatus: ticketArchiveStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
   items: z.array(batchCreateTicketItemResultSchema).min(1),
 });
 export type BatchCreateTicketsResult = z.output<
@@ -464,6 +486,8 @@ export const updateTicketStatusResultSchema = z.object({
   status: ticketStatusSchema,
   historyRecorded: z.boolean(),
   historyGap: ticketHistoryGapSchema.optional(),
+  archiveStatus: ticketArchiveStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
   items: z.array(updateTicketStatusItemResultSchema).min(1),
 });
 export type UpdateTicketStatusResult = z.output<
@@ -480,6 +504,8 @@ export const updateTicketDepsResultSchema = z.object({
   fileWritten: z.boolean(),
   historyRecorded: z.boolean(),
   historyGap: ticketHistoryGapSchema.optional(),
+  archiveStatus: ticketArchiveStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
 });
 export type UpdateTicketDepsResult = z.output<
   typeof updateTicketDepsResultSchema
@@ -497,6 +523,8 @@ export const forkTicketGraphIdResultSchema = z.object({
   observedAt: isoTimestampSchema,
   historyRecorded: z.boolean(),
   historyGap: ticketHistoryGapSchema.optional(),
+  archiveStatus: ticketArchiveStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
 });
 export type ForkTicketGraphIdResult = z.output<
   typeof forkTicketGraphIdResultSchema
@@ -518,7 +546,175 @@ export const syncTicketGraphResultSchema = z.object({
   gaps: z.array(ticketHistoryGapSchema),
   historyRecorded: z.boolean(),
   historyGap: ticketHistoryGapSchema.optional(),
+  archiveStatus: ticketArchiveStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
 });
 export type SyncTicketGraphResult = z.output<
   typeof syncTicketGraphResultSchema
+>;
+
+const archivedContentSha256Schema = z
+  .string()
+  .regex(
+    /^[0-9a-f]{64}$/u,
+    "Expected lowercase 64-character hex SHA-256 digest.",
+  );
+
+/**
+ * Completeness marker carried inside Hub archive `ticket_graph_observation`
+ * facts. Distinct from the local `tickets.sqlite` summary enum.
+ */
+export const archivedTicketObservationCompletenessSchema = z.enum([
+  "complete_manifest",
+  "partial_write",
+  "incomplete_gap",
+]);
+export type ArchivedTicketObservationCompleteness = z.output<
+  typeof archivedTicketObservationCompletenessSchema
+>;
+
+export const archivedTicketFileStateSchema = z.enum([
+  "written",
+  "observed",
+  "failed",
+  "not_attempted",
+]);
+export type ArchivedTicketFileState = z.output<
+  typeof archivedTicketFileStateSchema
+>;
+
+export const archivedTicketChangeOriginSchema = z.strictObject({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema,
+});
+export type ArchivedTicketChangeOrigin = z.output<
+  typeof archivedTicketChangeOriginSchema
+>;
+
+export const archivedTicketErrorSchema = z.strictObject({
+  code: z.string().min(1),
+  message: z.string().min(1),
+});
+export type ArchivedTicketError = z.output<typeof archivedTicketErrorSchema>;
+
+export const archivedTicketGapSchema = z.strictObject({
+  code: z.string().min(1),
+  filePath: z.string().min(1).optional(),
+  ticketId: ticketIdSchema.optional(),
+  message: z.string().min(1),
+});
+export type ArchivedTicketGap = z.output<typeof archivedTicketGapSchema>;
+
+export const ticketObservationReplicaSchema = z.strictObject({
+  copyRoot: z.string().min(1),
+  configPath: z.string().min(1),
+});
+export type TicketObservationReplica = z.output<
+  typeof ticketObservationReplicaSchema
+>;
+
+export const ticketObservationGraphConfigSchema = z.strictObject({
+  ticketGraphId: ticketGraphIdSchema,
+  ticketsDir: ticketRelativeDirSchema,
+  completedStatuses: ticketCompletedStatusesSchema,
+});
+export type TicketObservationGraphConfig = z.output<
+  typeof ticketObservationGraphConfigSchema
+>;
+
+export const archivedTicketRelativeFilePathSchema = z
+  .string()
+  .min(1)
+  .refine((value) => {
+    const normalized = normalizeTicketRelativeFilePath(value);
+    return normalized !== undefined && normalized === value;
+  }, "filePath must be a normalized POSIX relative '.md' path inside the replica root.");
+
+export const archivedTicketItemSchema = z.strictObject({
+  changeId: urlSafeIdSchema,
+  seq: z.number().int().positive(),
+  ref: ticketBatchRefSchema.optional(),
+  ticketId: ticketIdSchema,
+  filePath: archivedTicketRelativeFilePathSchema.optional(),
+  fileState: archivedTicketFileStateSchema,
+  historyState: ticketHistoryStateSchema,
+  statusBefore: z.string().min(1).optional(),
+  statusAfter: z.string().min(1).optional(),
+  blockedByBefore: z.array(ticketIdSchema).optional(),
+  blockedByAfter: z.array(ticketIdSchema).optional(),
+  contentBlobHash: archivedContentSha256Schema.optional(),
+  error: archivedTicketErrorSchema.optional(),
+});
+export type ArchivedTicketItem = z.output<typeof archivedTicketItemSchema>;
+
+export const ticketGraphObservationFactPayloadSchema = z
+  .strictObject({
+    observationId: ticketObservationIdSchema,
+    operation: ticketObservationOperationSchema,
+    replica: ticketObservationReplicaSchema,
+    graphConfig: ticketObservationGraphConfigSchema.optional(),
+    previousTicketGraphId: ticketGraphIdSchema.optional(),
+    completeness: archivedTicketObservationCompletenessSchema,
+    manifestTicketIds: z.array(ticketIdSchema).optional(),
+    items: z.array(archivedTicketItemSchema),
+    gaps: z.array(archivedTicketGapSchema).optional(),
+    ticketChangeOrigin: archivedTicketChangeOriginSchema.optional(),
+  })
+  .superRefine((payload, ctx) => {
+    if (
+      (payload.operation === "init" || payload.operation === "sync") &&
+      payload.graphConfig === undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["graphConfig"],
+        message: `graphConfig is required for '${payload.operation}' ticket graph observations.`,
+      });
+    }
+    if (
+      payload.completeness === "complete_manifest" &&
+      payload.manifestTicketIds === undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["manifestTicketIds"],
+        message:
+          "manifestTicketIds is required when completeness is 'complete_manifest'.",
+      });
+    }
+    if (
+      payload.completeness !== "complete_manifest" &&
+      payload.manifestTicketIds !== undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["manifestTicketIds"],
+        message:
+          "manifestTicketIds must only be present when completeness is 'complete_manifest'.",
+      });
+    }
+    const seenSeq = new Set<number>();
+    const seenChangeIds = new Set<string>();
+    for (let i = 0; i < payload.items.length; i += 1) {
+      const item = payload.items[i]!;
+      if (seenSeq.has(item.seq)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["items", i, "seq"],
+          message: `Duplicate item seq ${String(item.seq)} in ticket graph observation.`,
+        });
+      }
+      seenSeq.add(item.seq);
+      if (seenChangeIds.has(item.changeId)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["items", i, "changeId"],
+          message: `Duplicate item changeId '${item.changeId}' in ticket graph observation.`,
+        });
+      }
+      seenChangeIds.add(item.changeId);
+    }
+  });
+export type TicketGraphObservationFactPayload = z.output<
+  typeof ticketGraphObservationFactPayloadSchema
 >;

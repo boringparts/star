@@ -203,10 +203,49 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         .parse(parseJsonUnknown(rootSchemaRun.stdout()));
       assert.ok(rootSchema.children.length >= 1);
 
-      for (const child of rootSchema.children) {
+      const queue: Array<{
+        readonly command: string;
+        readonly name: string;
+        readonly kind: "group" | "command";
+        readonly path: string[];
+        readonly nextArgv: string[];
+        readonly prefix: string[];
+      }> = rootSchema.children.map((child) => ({ ...child, prefix: [] }));
+      for (const child of queue) {
+        const expectedPath = [...child.prefix, child.name];
+        assert.deepStrictEqual(child.path, expectedPath);
+        assert.deepStrictEqual(
+          child.nextArgv.slice(0, expectedPath.length),
+          expectedPath,
+        );
+        if (child.kind === "group") {
+          const groupRun = testRuntime({ args: child.nextArgv });
+          assert.equal(await runCli(groupRun.runtime), 0);
+          const groupDir = z
+            .object({
+              kind: z.literal("directory"),
+              schemaVersion: z.literal("7"),
+              children: z.array(
+                z.object({
+                  command: z.string(),
+                  name: z.string(),
+                  kind: z.enum(["group", "command"]),
+                  path: z.array(z.string()),
+                  nextArgv: z.array(z.string()),
+                }),
+              ),
+            })
+            .parse(parseJsonUnknown(groupRun.stdout()));
+          assert.ok(groupDir.children.length >= 1);
+          queue.push(
+            ...groupDir.children.map((nested) => ({
+              ...nested,
+              prefix: expectedPath,
+            })),
+          );
+          continue;
+        }
         assert.equal(child.kind, "command");
-        assert.equal(child.nextArgv[0], child.name);
-        assert.deepStrictEqual(child.path, [child.name]);
         const summaryRun = testRuntime({ args: child.nextArgv });
         assert.equal(await runCli(summaryRun.runtime), 0);
         const summaryDoc = schemaSummaryDocSchema.parse(

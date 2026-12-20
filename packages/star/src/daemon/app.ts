@@ -322,7 +322,8 @@ export function createDaemonApp(
       const reqPath = c.req.path;
       if (
         reqPath === "/healthz" ||
-        reqPath === "/v1/managed/resolve-write-origin"
+        reqPath === "/v1/managed/resolve-write-origin" ||
+        reqPath === "/v1/outbox/wake"
       ) {
         await next();
         return undefined;
@@ -426,6 +427,10 @@ export function createDaemonApp(
         coordinator.resolveManagedWriteOrigin(c.req.raw.headers),
         200,
       );
+    })
+    .post("/v1/outbox/wake", (c) => {
+      coordinator.wakeOutboxSyncer();
+      return c.json({ ok: true as const }, 200);
     })
     .get("/v1/daemon/status", (c) => c.json(coordinator.getDaemonStatus(), 200))
     .post("/v1/daemon/stop", async (c) => {

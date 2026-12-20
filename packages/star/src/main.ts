@@ -11,10 +11,12 @@ import {
 } from "@boringparts/cli-contract";
 import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
 import {
+  archiveNoticeSchema,
   DEFAULT_MILESTONES_TAIL,
   formatManagedSubagentCliFailure,
   isTerminalTurnStatus,
   MAX_MILESTONES_TAIL,
+  ticketArchiveStatusSchema,
   type AgentSession,
   type ArchiveNotice,
   type DaemonStatusResult,
@@ -684,6 +686,12 @@ function buildTicketFailurePayload(failure: {
 }) {
   const details = failure.details ?? {};
   const refToTicketId = toStringRecord(details.refToTicketId);
+  const archiveStatusParsed = ticketArchiveStatusSchema.safeParse(
+    details.archiveStatus,
+  );
+  const archiveNoticeParsed = archiveNoticeSchema.safeParse(
+    details.archiveNotice,
+  );
   return {
     code: failure.code,
     message: failure.message,
@@ -710,6 +718,12 @@ function buildTicketFailurePayload(failure: {
       : {}),
     ...(typeof details.historyRecorded === "boolean"
       ? { historyRecorded: details.historyRecorded }
+      : {}),
+    ...(archiveStatusParsed.success
+      ? { archiveStatus: archiveStatusParsed.data }
+      : {}),
+    ...(archiveNoticeParsed.success
+      ? { archiveNotice: archiveNoticeParsed.data }
       : {}),
     ...(typeof details.historyGap === "object" &&
     details.historyGap !== null &&
@@ -6099,10 +6113,10 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
                 failures: {
                   managedForbidden: formatFailureTextLine,
-                  unsupportedFormat: formatFailureTextLine,
-                  conflict: formatFailureTextLine,
-                  storageError: formatFailureTextLine,
-                  rejected: formatFailureTextLine,
+                  unsupportedFormat: formatTicketFailurePayloadText,
+                  conflict: formatTicketFailurePayloadText,
+                  storageError: formatTicketFailurePayloadText,
+                  rejected: formatTicketFailurePayloadText,
                 },
               }),
             },
@@ -6282,12 +6296,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
                 failures: {
                   managedForbidden: formatFailureTextLine,
-                  notFound: formatFailureTextLine,
-                  unsupportedFormat: formatFailureTextLine,
-                  conflict: formatFailureTextLine,
-                  storageError: formatFailureTextLine,
+                  notFound: formatTicketFailurePayloadText,
+                  unsupportedFormat: formatTicketFailurePayloadText,
+                  conflict: formatTicketFailurePayloadText,
+                  storageError: formatTicketFailurePayloadText,
                   aborted: formatFailureTextLine,
-                  rejected: formatFailureTextLine,
+                  rejected: formatTicketFailurePayloadText,
                 },
               }),
             },
@@ -6958,11 +6972,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
                 failures: {
                   managedForbidden: formatFailureTextLine,
-                  notFound: formatFailureTextLine,
-                  unsupportedFormat: formatFailureTextLine,
-                  conflict: formatFailureTextLine,
-                  storageError: formatFailureTextLine,
-                  rejected: formatFailureTextLine,
+                  notFound: formatTicketFailurePayloadText,
+                  unsupportedFormat: formatTicketFailurePayloadText,
+                  conflict: formatTicketFailurePayloadText,
+                  storageError: formatTicketFailurePayloadText,
+                  rejected: formatTicketFailurePayloadText,
                 },
               }),
             },

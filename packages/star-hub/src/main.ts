@@ -32,6 +32,11 @@ import {
   executeSessionCommand,
   executeSessionHistoryCommand,
   executeSessionsCommand,
+  executeTicketsGraphsCommand,
+  executeTicketsHistoryCommand,
+  executeTicketsListCommand,
+  executeTicketsObservationDetailCommand,
+  executeTicketsObservationsCommand,
   executeToolCommand,
   executeToolHistoryCommand,
   executeToolsCommand,
@@ -57,6 +62,11 @@ import {
   presentSessionDetailText,
   presentSessionHistoryText,
   presentSessionsText,
+  presentTicketsGraphsText,
+  presentTicketsHistoryText,
+  presentTicketsListText,
+  presentTicketsObservationDetailText,
+  presentTicketsObservationsText,
   presentToolDetailText,
   presentToolHistoryText,
   presentToolsText,
@@ -96,6 +106,16 @@ import {
   sessionHistoryOutputSchema,
   sessionsInputSchema,
   sessionsOutputSchema,
+  ticketsGraphsInputSchema,
+  ticketsGraphsOutputSchema,
+  ticketsHistoryInputSchema,
+  ticketsHistoryOutputSchema,
+  ticketsListInputSchema,
+  ticketsListOutputSchema,
+  ticketsObservationDetailInputSchema,
+  ticketsObservationDetailOutputSchema,
+  ticketsObservationsInputSchema,
+  ticketsObservationsOutputSchema,
   toolHistoryInputSchema,
   toolHistoryOutputSchema,
   toolInputSchema,
@@ -2082,6 +2102,445 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: { exported: presentExportText },
                 failures: { requestFailed: formatFailureLine },
+              }),
+            },
+          };
+        },
+      }),
+
+      tickets: {
+        kind: "commandGroup",
+        parent: "starHub",
+        name: "tickets",
+        description:
+          "Read-only queries over archived ticket graphs, replica ticket heads, per-ticket history, and raw ticket graph observations.",
+        helpSupplement: text.lines([
+          "Queries are strictly read-only and never alter local ticket graphs, node reporting settings, or Hub storage.",
+          "Ticket IDs retain leading zeros verbatim (`01` and `1` are distinct). Time filters --from and --to require explicit timezone offsets and match each observation's original observedAt.",
+        ]),
+      },
+
+      ...define.command("ticketsGraphs")({
+        kind: "command",
+        parent: "tickets",
+        name: "graphs",
+        description:
+          "List archived ticket graphs and replica summaries from the Hub.",
+        fields: {
+          node: {
+            kind: "valueOption",
+            longOption: "--node",
+            placeholder: "id",
+            description: "Filter graphs by exact node identifier.",
+          },
+          graph: {
+            kind: "valueOption",
+            longOption: "--graph",
+            placeholder: "ticketGraphId",
+            description: "Filter by exact ticket graph identifier.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description: "Pagination cursor from a previous graphs response.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description: "Maximum graphs per page (1..1000).",
+          },
+          ...connectionFields,
+        },
+        input: ticketsGraphsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                graphs: {
+                  description: "Paginated archived ticket graphs",
+                  exitCode: 0,
+                  schema: ticketsGraphsOutputSchema,
+                },
+              },
+            },
+            failures: { requestFailed: requestFailedDef },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsGraphsCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.graphs(res.data)
+                : mapHubFailure(res, outcome);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { graphs: presentTicketsGraphsText },
+                failures: { requestFailed: formatFailureLine },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsList")({
+        kind: "command",
+        parent: "tickets",
+        name: "list",
+        description:
+          "List latest per-replica ticket states archived under a ticket graph.",
+        fields: {
+          ticketGraphId: {
+            kind: "positional",
+            placeholder: "ticketGraphId",
+            description: "Exact ticket graph identifier (e.g. tg_...).",
+          },
+          node: {
+            kind: "valueOption",
+            longOption: "--node",
+            placeholder: "id",
+            description: "Filter replica heads by exact node identifier.",
+          },
+          replica: {
+            kind: "valueOption",
+            longOption: "--replica",
+            placeholder: "copyRoot",
+            description: "Filter replica heads by exact replica copyRoot.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description: "Pagination cursor from a previous list response.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description: "Maximum ticket heads per page (1..1000).",
+          },
+          ...connectionFields,
+        },
+        input: ticketsListInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                tickets: {
+                  description: "Paginated archived replica ticket heads",
+                  exitCode: 0,
+                  schema: ticketsListOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsListCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.tickets(res.data)
+                : mapHubFailure(res, outcome, input.ticketGraphId);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { tickets: presentTicketsListText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsHistory")({
+        kind: "command",
+        parent: "tickets",
+        name: "history",
+        description:
+          "List archived versions and state/dependency transitions for a single ticket.",
+        fields: {
+          ticketGraphId: {
+            kind: "positional",
+            placeholder: "ticketGraphId",
+            description: "Exact ticket graph identifier (e.g. tg_...).",
+          },
+          ticketId: {
+            kind: "positional",
+            placeholder: "ticketId",
+            description:
+              "Exact ticket ID preserving leading zeros (e.g. 01 vs 1).",
+          },
+          node: {
+            kind: "valueOption",
+            longOption: "--node",
+            placeholder: "id",
+            description: "Filter history items by exact node identifier.",
+          },
+          replica: {
+            kind: "valueOption",
+            longOption: "--replica",
+            placeholder: "copyRoot",
+            description: "Filter history items by exact replica copyRoot.",
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include archived Markdown ticket bodies verbatim from Hub blobs.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description: "Pagination cursor from a previous history response.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description: "Maximum history items per page (1..1000).",
+          },
+          ...connectionFields,
+        },
+        input: ticketsHistoryInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                history: {
+                  description: "Paginated archived ticket history",
+                  exitCode: 0,
+                  schema: ticketsHistoryOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsHistoryCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.history(res.data)
+                : mapHubFailure(
+                    res,
+                    outcome,
+                    `${input.ticketGraphId}/${input.ticketId}`,
+                  );
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { history: presentTicketsHistoryText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsObservations")({
+        kind: "command",
+        parent: "tickets",
+        name: "observations",
+        description:
+          "List archived ticket_graph_observation facts filtered by graph, ticket, node, replica, operation, or original observedAt window.",
+        fields: {
+          graph: {
+            kind: "valueOption",
+            longOption: "--graph",
+            placeholder: "ticketGraphId",
+            description: "Filter by exact ticket graph identifier.",
+          },
+          ticket: {
+            kind: "valueOption",
+            longOption: "--ticket",
+            placeholder: "ticketId",
+            description: "Filter observations touching this exact ticket ID.",
+          },
+          node: {
+            kind: "valueOption",
+            longOption: "--node",
+            placeholder: "id",
+            description: "Filter by exact node identifier.",
+          },
+          replica: {
+            kind: "valueOption",
+            longOption: "--replica",
+            placeholder: "copyRoot",
+            description: "Filter by exact replica copyRoot.",
+          },
+          operation: {
+            kind: "valueOption",
+            longOption: "--operation",
+            placeholder: "op",
+            description:
+              "Filter by observation operation (init, create, batch, status, deps, fork_id, sync).",
+          },
+          from: {
+            kind: "valueOption",
+            longOption: "--from",
+            placeholder: "iso",
+            description:
+              "Inclusive start ISO-8601 timestamp with explicit offset (matched on original observedAt).",
+          },
+          to: {
+            kind: "valueOption",
+            longOption: "--to",
+            placeholder: "iso",
+            description:
+              "Inclusive end ISO-8601 timestamp with explicit offset (matched on original observedAt).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Pagination cursor from a previous observations response.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description: "Maximum observations per page (1..1000).",
+          },
+          ...connectionFields,
+        },
+        input: ticketsObservationsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                observations: {
+                  description: "Paginated ticket graph observations",
+                  exitCode: 0,
+                  schema: ticketsObservationsOutputSchema,
+                },
+              },
+            },
+            failures: { requestFailed: requestFailedDef },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsObservationsCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.observations(res.data)
+                : mapHubFailure(res, outcome);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { observations: presentTicketsObservationsText },
+                failures: { requestFailed: formatFailureLine },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsObservation")({
+        kind: "command",
+        parent: "tickets",
+        name: "observation",
+        description:
+          "Inspect full details of a single archived ticket_graph_observation fact.",
+        fields: {
+          factId: {
+            kind: "positional",
+            placeholder: "factId",
+            description: "Exact observation fact identifier (obs_...).",
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include archived Markdown ticket bodies verbatim from Hub blobs.",
+          },
+          ...connectionFields,
+        },
+        input: ticketsObservationDetailInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                observation: {
+                  description: "Detailed archived ticket graph observation",
+                  exitCode: 0,
+                  schema: ticketsObservationDetailOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsObservationDetailCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.observation(res.data)
+                : mapHubFailure(res, outcome, input.factId);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { observation: presentTicketsObservationDetailText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
               }),
             },
           };
