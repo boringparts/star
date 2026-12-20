@@ -289,7 +289,17 @@ export type AcceptSendResult =
       readonly requiredDiskBytes: number;
     };
 
-export type ManagedWorktreeState = "active" | "retained" | "reclaimed";
+export type ManagedWorktreeState =
+  | "active"
+  | "retained"
+  | "retained_final"
+  | "reclaimed";
+
+export function isTerminalManagedWorktreeState(
+  state: ManagedWorktreeState,
+): boolean {
+  return state === "reclaimed" || state === "retained_final";
+}
 
 export type WorktreeUserRole = "creator" | "shared_user";
 
@@ -328,6 +338,7 @@ export type FinalizeCloseSessionInput = {
   readonly reclamation?: WorktreeReclamationEvidence;
   readonly settleUnknownTurn?: boolean;
   readonly emitWorktreeReclamation?: boolean;
+  readonly allowRetainedFinal?: boolean;
 };
 
 export type FinalizeCloseSessionResult =
@@ -787,7 +798,7 @@ function parseWorkspaceMode(raw: string): WorkspaceMode {
 }
 
 function parseManagedWorktreeState(raw: string): ManagedWorktreeState {
-  if (raw === "retained" || raw === "reclaimed") {
+  if (raw === "retained" || raw === "retained_final" || raw === "reclaimed") {
     return raw;
   }
   return "active";
@@ -1850,6 +1861,30 @@ export class StarStorage {
         ...(mw.baseCommit.length > 0 ? { baseCommit: mw.baseCommit } : {}),
         outcome: "reclaimed",
         reclamation: mw.reclamation,
+      };
+    } else if (
+      mw.state === "retained_final" &&
+      mw.retentionReason === "explicit_keep"
+    ) {
+      const rawDetail =
+        mw.retentionDetail !== undefined && mw.retentionDetail.length > 0
+          ? mw.retentionDetail
+          : `Retained worktree at '${mw.worktreePath}' (${mw.retentionReason}).`;
+      const retentionDetail =
+        this.#scrubWorktreeRetentionDetailForHubInTx({
+          worktreePath: mw.worktreePath,
+          retentionReason: mw.retentionReason,
+          detail: rawDetail,
+          canonicalTargetHubUrl,
+        }) ?? rawDetail;
+      payload = {
+        worktreePath: mw.worktreePath,
+        ...(mw.repoRoot.length > 0 ? { repoRoot: mw.repoRoot } : {}),
+        ...(mw.baseCommit.length > 0 ? { baseCommit: mw.baseCommit } : {}),
+        outcome: "retained",
+        retentionReason: "explicit_keep",
+        retentionDetail,
+        final: true,
       };
     } else if (
       mw.state === "retained" &&
@@ -3389,6 +3424,9 @@ export class StarStorage {
           `Managed worktree '${targetCanonical}' for session '${existing.creatorSessionId}' has already been reclaimed.`,
         );
       }
+      if (existing.state === "retained_final") {
+        return;
+      }
       this.#db
         .prepare(
           `INSERT INTO worktree_users (
@@ -3412,6 +3450,32 @@ export class StarStorage {
       : this.#projectManagedWorktree(asPlainRow(raw));
   }
 
+  #canFinalizeRetainedWorktreeInTx(
+    worktreeId: string,
+    creatorSessionId: string,
+    creatorWillBeClosed: boolean,
+  ): boolean {
+    if (!creatorWillBeClosed) {
+      const creatorRow = this.#db
+        .prepare("SELECT lifecycle FROM sessions WHERE session_id = ?")
+        .get(creatorSessionId);
+      if (
+        creatorRow === undefined ||
+        reqStr(asPlainRow(creatorRow), "lifecycle") === "open"
+      ) {
+        return false;
+      }
+      if (this.getActiveTurnForSession(creatorSessionId) !== undefined) {
+        return false;
+      }
+    }
+    return (
+      this.listActiveWorktreeUserSessionIds(worktreeId, {
+        excludeSessionId: creatorSessionId,
+      }).length === 0
+    );
+  }
+
   #syncCreatorManagedWorktreeInTx(options: {
     readonly creatorSessionId: string;
     readonly keepWorktree?: boolean;
@@ -3419,6 +3483,8 @@ export class StarStorage {
     readonly retentionReason?: WorktreeRetentionReason | null;
     readonly retentionDetail?: string | null;
     readonly reclamation?: WorktreeReclamationEvidence;
+    readonly allowRetainedFinal?: boolean;
+    readonly creatorClosed?: boolean;
     readonly observedAt: string;
   }):
     | {
@@ -3437,11 +3503,11 @@ export class StarStorage {
     if (mw === undefined) {
       return undefined;
     }
-    if (mw.state === "reclaimed") {
+    if (isTerminalManagedWorktreeState(mw.state)) {
       return {
         managedWorktree: mw,
         keepWorktree: mw.keepWorktree,
-        worktreeRetained: false,
+        worktreeRetained: mw.state === "retained_final",
         reclaimedAt: mw.reclamation?.reclaimedAt ?? null,
         reclaimedCommitHash: mw.reclamation?.commitHash ?? null,
         preservedGitRef: mw.reclamation?.preservedGitRef ?? null,
@@ -3452,12 +3518,6 @@ export class StarStorage {
     const nextKeepWorktree = mw.keepWorktree || options.keepWorktree === true;
     const nextWorktreeRetained =
       options.worktreeRetained !== undefined ? options.worktreeRetained : true;
-    const nextState: ManagedWorktreeState = nextWorktreeRetained
-      ? options.retentionReason !== undefined ||
-        (nextKeepWorktree && !mw.keepWorktree)
-        ? "retained"
-        : mw.state
-      : "reclaimed";
     const nextRetentionReason: string | null = nextWorktreeRetained
       ? options.retentionReason === null
         ? null
@@ -3469,6 +3529,21 @@ export class StarStorage {
               ? "explicit_keep"
               : null
       : null;
+    const nextState: ManagedWorktreeState = !nextWorktreeRetained
+      ? "reclaimed"
+      : options.allowRetainedFinal === true &&
+          nextKeepWorktree &&
+          nextRetentionReason === "explicit_keep" &&
+          this.#canFinalizeRetainedWorktreeInTx(
+            mw.worktreeId,
+            options.creatorSessionId,
+            options.creatorClosed === true,
+          )
+        ? "retained_final"
+        : options.retentionReason !== undefined ||
+            (nextKeepWorktree && !mw.keepWorktree)
+          ? "retained"
+          : mw.state;
     const nextRetentionDetail: string | null = nextWorktreeRetained
       ? options.retentionDetail === null
         ? null
@@ -3560,7 +3635,7 @@ export class StarStorage {
       return;
     }
     const mw = this.#projectManagedWorktree(asPlainRow(rowRaw));
-    if (mw.state === "reclaimed") {
+    if (isTerminalManagedWorktreeState(mw.state)) {
       return;
     }
     const nextReason: WorktreeRetentionReason | undefined =
@@ -6219,8 +6294,29 @@ export class StarStorage {
           ...(input.reclamation !== undefined
             ? { reclamation: input.reclamation }
             : {}),
+          allowRetainedFinal: input.allowRetainedFinal === true,
+          creatorClosed: true,
           observedAt,
         });
+        const shouldUpdateSession =
+          syncedCreator !== undefined
+            ? syncedCreator.changed
+            : nextKeepWorktree !== existing.workspace.keepWorktree ||
+              input.worktreeRetained !== existing.workspace.worktreeRetained ||
+              input.reclamation !== undefined;
+        if (!shouldUpdateSession) {
+          return {
+            kind: "closed",
+            session: this.#projectSession(
+              asPlainRow(
+                this.#db
+                  .prepare("SELECT * FROM sessions WHERE session_id = ?")
+                  .get(input.sessionId),
+              ),
+            ),
+            changed: false,
+          };
+        }
         const closedUpdatedAt = this.#nextSessionUpdatedAtInTx(
           input.sessionId,
           observedAt,
@@ -6367,6 +6463,8 @@ export class StarStorage {
         ...(input.reclamation !== undefined
           ? { reclamation: input.reclamation }
           : {}),
+        allowRetainedFinal: input.allowRetainedFinal === true,
+        creatorClosed: true,
         observedAt,
       });
       this.#db
@@ -6568,6 +6666,7 @@ export class StarStorage {
       readonly retentionDetail?: string | null;
       readonly reclamation?: WorktreeReclamationEvidence;
       readonly emitWorktreeReclamation?: boolean;
+      readonly allowRetainedFinal?: boolean;
     },
   ): AgentSession | undefined {
     return this.#inImmediateTransaction(() => {
@@ -6603,6 +6702,7 @@ export class StarStorage {
         ...(patch.reclamation !== undefined
           ? { reclamation: patch.reclamation }
           : {}),
+        allowRetainedFinal: patch.allowRetainedFinal === true,
         observedAt,
       });
 
@@ -6716,7 +6816,7 @@ export class StarStorage {
   }): void {
     this.#inImmediateTransaction(() => {
       const mw = this.#getManagedWorktreeRowByCreatorInTx(options.sessionId);
-      if (mw === undefined || mw.state === "reclaimed") {
+      if (mw === undefined || isTerminalManagedWorktreeState(mw.state)) {
         return;
       }
       const observedAt = nowIso();
@@ -6820,14 +6920,14 @@ export class StarStorage {
   }
 
   /**
-   * Lists managed worktrees whose state is not yet `reclaimed`, optionally filtered
-   * by archive destination for Hub-switch blocking checks.
+   * Lists managed worktrees whose state is neither `reclaimed` nor `retained_final`,
+   * optionally filtered by archive destination for Hub-switch blocking checks.
    */
   listUnreclaimedManagedWorktrees(options?: {
     readonly archiveMode?: ArchiveMode;
     readonly archiveHubUrl?: string;
   }): readonly ManagedWorktreeRecord[] {
-    const clauses: string[] = ["state != 'reclaimed'"];
+    const clauses: string[] = ["state NOT IN ('reclaimed', 'retained_final')"];
     const params: SQLInputValue[] = [];
     if (options?.archiveMode !== undefined) {
       clauses.push("archive_mode = ?");
@@ -6918,15 +7018,23 @@ export class StarStorage {
       return canonicalizePath(stored);
     }
     const effectiveCwd = optStr(plain, "effective_cwd");
-    return effectiveCwd !== undefined
-      ? findManagedWorktreeRoot(effectiveCwd, worktreesDir)
-      : undefined;
+    if (effectiveCwd === undefined) {
+      return undefined;
+    }
+    const candidate = findManagedWorktreeRoot(effectiveCwd, worktreesDir);
+    if (candidate === undefined) {
+      return undefined;
+    }
+    const managed = this.getManagedWorktreeByPath(candidate);
+    return managed?.state === "retained_final" ? undefined : candidate;
   }
 
   findWorktreeOwnerSession(worktreePath: string): AgentSession | undefined {
     const managed = this.getManagedWorktreeByPath(worktreePath);
     if (managed !== undefined) {
-      return this.getSession(managed.creatorSessionId);
+      return managed.state === "retained_final"
+        ? undefined
+        : this.getSession(managed.creatorSessionId);
     }
     const targetCanonical = canonicalizePath(worktreePath);
     const fastRow = this.#db
@@ -6963,6 +7071,9 @@ export class StarStorage {
 
     const managed = this.getManagedWorktreeByPath(targetCanonical);
     if (managed !== undefined) {
+      if (managed.state === "retained_final") {
+        return [];
+      }
       const userIds = this.listActiveWorktreeUserSessionIds(
         managed.worktreeId,
         options.excludeSessionId !== undefined

@@ -1313,6 +1313,7 @@ export class HubStorage {
         latest_fact_id TEXT NOT NULL REFERENCES hub_facts(fact_id),
         latest_fact_hash TEXT NOT NULL,
         outcome TEXT NOT NULL,
+        is_final INTEGER NOT NULL DEFAULT 0,
         observed_at TEXT NOT NULL,
         observed_at_ms INTEGER NOT NULL,
         worktree_path TEXT NOT NULL,
@@ -2812,6 +2813,7 @@ export class HubStorage {
         };
         delete next.worktreeRetainedReason;
         delete next.worktreeRetainedDetail;
+        delete next.worktreeRetainedFinal;
         return workspaceSchema.parse(next);
       }
       return workspace;
@@ -2822,9 +2824,11 @@ export class HubStorage {
     ) {
       const reasonRaw = optStr(recRow, "retention_reason");
       const detail = optStr(recRow, "retention_detail");
+      const isFinal = optBool(recRow, "is_final") === true;
       const next: Record<string, unknown> = {
         ...workspace,
         worktreeRetained: true,
+        ...(isFinal ? { worktreeRetainedFinal: true } : {}),
         ...(reasonRaw !== undefined
           ? {
               worktreeRetainedReason:
@@ -2833,6 +2837,9 @@ export class HubStorage {
           : {}),
         ...(detail !== undefined ? { worktreeRetainedDetail: detail } : {}),
       };
+      if (!isFinal) {
+        delete next.worktreeRetainedFinal;
+      }
       delete next.reclamation;
       return workspaceSchema.parse(next);
     }
@@ -2851,6 +2858,8 @@ export class HubStorage {
     const { factId, nodeId, observedAt, contentSha256, subject, payload } =
       options;
     const sessionId = subject.sessionId;
+    const incomingIsFinal =
+      payload.outcome === "retained" && payload.final === true;
     const existingSessionRaw = this.#db
       .prepare("SELECT * FROM hub_sessions WHERE session_id = ?")
       .get(sessionId);
@@ -2876,11 +2885,12 @@ export class HubStorage {
           payload.baseCommit !== undefined &&
           existingSession.workspace.baseCommit !== payload.baseCommit) ||
         (existingSession.workspace.reclamation !== undefined &&
-          payload.outcome === "reclaimed" &&
-          (existingSession.workspace.reclamation.commitHash !==
-            payload.reclamation.commitHash ||
-            existingSession.workspace.reclamation.preservedGitRef !==
-              payload.reclamation.preservedGitRef));
+          ((payload.outcome === "reclaimed" &&
+            (existingSession.workspace.reclamation.commitHash !==
+              payload.reclamation.commitHash ||
+              existingSession.workspace.reclamation.preservedGitRef !==
+                payload.reclamation.preservedGitRef)) ||
+            incomingIsFinal));
       if (sessionConflict) {
         return this.#makeConflict({
           factId,
@@ -2908,11 +2918,11 @@ export class HubStorage {
         .prepare(
           `INSERT INTO hub_session_reclamations (
             session_id, node_id, latest_fact_id, latest_fact_hash,
-            outcome, observed_at, observed_at_ms,
+            outcome, is_final, observed_at, observed_at_ms,
             worktree_path, repo_root, base_commit,
             retention_reason, retention_detail,
             reclaimed_at, commit_hash, preserved_git_ref
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           sessionId,
@@ -2920,6 +2930,7 @@ export class HubStorage {
           factId,
           contentSha256,
           payload.outcome,
+          incomingIsFinal ? 1 : 0,
           observedAt,
           toEpochMs(observedAt),
           payload.worktreePath,
@@ -2942,12 +2953,18 @@ export class HubStorage {
       const existingRecFactId = reqStr(existingRec, "latest_fact_id");
       const existingRecFactHash = reqStr(existingRec, "latest_fact_hash");
       const existingOutcome = reqStr(existingRec, "outcome");
+      const existingIsFinal = reqBool(existingRec, "is_final");
       const existingWorktreePath = reqStr(existingRec, "worktree_path");
       const existingRepoRoot = optStr(existingRec, "repo_root");
       const existingBaseCommit = optStr(existingRec, "base_commit");
       const existingCommitHash = optStr(existingRec, "commit_hash");
       const existingPreservedRef = optStr(existingRec, "preserved_git_ref");
 
+      const mutuallyExclusiveTerminal =
+        (existingOutcome === "reclaimed" && incomingIsFinal) ||
+        (existingOutcome === "retained" &&
+          existingIsFinal &&
+          payload.outcome === "reclaimed");
       const recMismatch =
         existingWorktreePath !== payload.worktreePath ||
         (existingRepoRoot !== undefined &&
@@ -2956,6 +2973,7 @@ export class HubStorage {
         (existingBaseCommit !== undefined &&
           payload.baseCommit !== undefined &&
           existingBaseCommit !== payload.baseCommit) ||
+        mutuallyExclusiveTerminal ||
         (existingOutcome === "reclaimed" &&
           payload.outcome === "reclaimed" &&
           (existingCommitHash !== payload.reclamation.commitHash ||
@@ -2972,8 +2990,15 @@ export class HubStorage {
         });
       }
 
-      const existingRank = existingOutcome === "reclaimed" ? 2 : 1;
-      const incomingRank = payload.outcome === "reclaimed" ? 2 : 1;
+      // Both reclaimed and final explicit_keep are terminal (rank 2); late non-final
+      // retained observations (rank 1) stay in event history without regressing projection.
+      const existingRank =
+        existingOutcome === "reclaimed" ||
+        (existingOutcome === "retained" && existingIsFinal)
+          ? 2
+          : 1;
+      const incomingRank =
+        payload.outcome === "reclaimed" || incomingIsFinal ? 2 : 1;
       const observedCmp = compareIsoTimestamps(
         observedAt,
         reqStr(existingRec, "observed_at"),
@@ -2990,6 +3015,7 @@ export class HubStorage {
               latest_fact_id = ?,
               latest_fact_hash = ?,
               outcome = ?,
+              is_final = ?,
               observed_at = ?,
               observed_at_ms = ?,
               repo_root = COALESCE(repo_root, ?),
@@ -3005,6 +3031,7 @@ export class HubStorage {
             factId,
             contentSha256,
             payload.outcome,
+            incomingIsFinal ? 1 : 0,
             observedAt,
             toEpochMs(observedAt),
             payload.repoRoot ?? null,
@@ -3161,12 +3188,14 @@ export class HubStorage {
     const recRow = this.#getSessionReclamationRow(session.sessionId);
     if (
       recRow !== undefined &&
-      reqStr(recRow, "outcome") === "reclaimed" &&
       session.workspace.reclamation !== undefined &&
-      (session.workspace.reclamation.commitHash !==
-        optStr(recRow, "commit_hash") ||
-        session.workspace.reclamation.preservedGitRef !==
-          optStr(recRow, "preserved_git_ref"))
+      ((reqStr(recRow, "outcome") === "reclaimed" &&
+        (session.workspace.reclamation.commitHash !==
+          optStr(recRow, "commit_hash") ||
+          session.workspace.reclamation.preservedGitRef !==
+            optStr(recRow, "preserved_git_ref"))) ||
+        (reqStr(recRow, "outcome") === "retained" &&
+          reqBool(recRow, "is_final")))
     ) {
       return this.#makeConflict({
         factId,

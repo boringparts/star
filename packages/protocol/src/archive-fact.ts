@@ -204,9 +204,8 @@ const worktreeReclamationFactBasePayloadShape = {
   baseCommit: z.string().min(1).optional(),
 };
 
-export const worktreeReclamationFactPayloadSchema = z.discriminatedUnion(
-  "outcome",
-  [
+export const worktreeReclamationFactPayloadSchema = z
+  .discriminatedUnion("outcome", [
     z.strictObject({
       ...worktreeReclamationFactBasePayloadShape,
       outcome: z.literal("reclaimed"),
@@ -217,9 +216,23 @@ export const worktreeReclamationFactPayloadSchema = z.discriminatedUnion(
       outcome: z.literal("retained"),
       retentionReason: worktreeRetentionReasonSchema,
       retentionDetail: z.string().min(1),
+      final: z.boolean().optional(),
     }),
-  ],
-);
+  ])
+  .superRefine((payload, ctx) => {
+    if (
+      payload.outcome === "retained" &&
+      payload.final === true &&
+      payload.retentionReason !== "explicit_keep"
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["retentionReason"],
+        message:
+          "Final retained worktree reclamation facts require retentionReason to be 'explicit_keep'.",
+      });
+    }
+  });
 export type WorktreeReclamationFactPayload = z.output<
   typeof worktreeReclamationFactPayloadSchema
 >;
