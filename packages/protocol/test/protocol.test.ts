@@ -58,7 +58,7 @@ import {
   hubErrorBodySchema,
   hubExecutionEventItemSchema,
   hubExecutionEventsPageResponseSchema,
-  hubExecutionWindowQuerySchema,
+  hubExecutionEventsQuerySchema,
   hubExportExecutionQuerySchema,
   hubHealthzResponseSchema,
   isArchiveExportRecordGap,
@@ -74,12 +74,9 @@ import {
   hubNodesResponseSchema,
   hubRecordCountsSchema,
   hubSessionDetailResponseSchema,
-  hubSessionHistoryPageResponseSchema,
   hubSessionsQuerySchema,
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
-  hubTurnHistoryItemSchema,
-  hubTurnHistoryPageResponseSchema,
   hubTurnSessionContextSchema,
   isExportRecordGap,
   isExportRecordIncomplete,
@@ -1351,11 +1348,13 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(retainedWs.worktreeRetainedReason, "shared_in_use");
     assert.equal(retainedWs.worktreeRetainedDetail, "Still used by ses_peer.");
 
-    const historyPage = hubSessionHistoryPageResponseSchema.parse({
-      sessionId: "ses_hub_1",
-      items: [sesFact, wtFact],
+    const eventsPage = hubExecutionEventsPageResponseSchema.parse({
+      items: [
+        { ...sesFact, sessionId: "ses_hub_1", receivedAt: now },
+        { ...wtFact, sessionId: "ses_hub_1", receivedAt: now },
+      ],
     });
-    assert.equal(historyPage.items.length, 2);
+    assert.equal(eventsPage.items.length, 2);
     assert.equal(
       hubIngestBatchAckSchema.safeParse({
         acked: [
@@ -1653,7 +1652,27 @@ void describe("@star/protocol domain contracts", () => {
       },
     );
     assert.equal(
-      hubExecutionWindowQuerySchema.safeParse({
+      hubExecutionEventsQuerySchema.safeParse({
+        recordKind: "tool_call_observation",
+        sessionId: "ses_1",
+        toolCallId: "call_1",
+      }).success,
+      true,
+    );
+    assert.equal(
+      hubExecutionEventsQuerySchema.safeParse({
+        toolCallId: "call_1",
+      }).success,
+      false,
+    );
+    assert.equal(
+      hubExecutionEventsQuerySchema.safeParse({
+        unknownFilter: "x",
+      }).success,
+      false,
+    );
+    assert.equal(
+      hubExecutionEventsQuerySchema.safeParse({
         from: "2026-12-13T10:00:00Z",
         to: "2026-12-13T09:00:00Z",
       }).success,
@@ -1661,16 +1680,18 @@ void describe("@star/protocol domain contracts", () => {
     );
     const execEvent = hubExecutionEventItemSchema.parse({
       factId: "fct_1",
-      factType: "turn_observation",
+      factType: "tool_call_observation",
       nodeId: "node-a",
       sessionId: "ses_1",
       turnId: "trn_1",
+      toolCallId: "call_1",
       observedAt: "2026-12-13T09:30:00Z",
       receivedAt: "2026-12-13T09:40:00Z",
       contentSha256: "a".repeat(64),
-      subject: { sessionId: "ses_1", turnId: "trn_1" },
-      payload: { status: "running" },
+      subject: { sessionId: "ses_1", turnId: "trn_1", toolCallId: "call_1" },
+      payload: { status: "running", toolCallId: "call_1" },
     });
+    assert.equal(execEvent.toolCallId, "call_1");
     assert.equal(
       hubExecutionEventsPageResponseSchema.parse({ items: [execEvent] }).items
         .length,
@@ -4090,7 +4111,7 @@ void describe("@star/protocol domain contracts", () => {
     );
   });
 
-  void it("supports daemonVersion, turnObservationPayloadSchema blob hashes, and hubTurnHistory schemas", () => {
+  void it("supports daemonVersion and turnObservationPayloadSchema blob hashes", () => {
     const promptHash = createHash("sha256")
       .update("hello prompt", "utf8")
       .digest("hex");
@@ -4137,48 +4158,26 @@ void describe("@star/protocol domain contracts", () => {
       false,
     );
 
-    const item = hubTurnHistoryItemSchema.parse({
-      factId: "fct_000000000000000000000001",
-      nodeId: "node-a",
-      observedAt: endedAt,
-      contentSha256: promptHash,
-      turnSeq: 1,
-      status: "completed",
-      daemonVersion: "0.2.0",
-      replyDeliveryStatus: "delivered",
-      observedTarget: { model: "acme/model-a", harnessVersion: "1.2.3" },
-      hasTranscriptGap: true,
-      observationGaps: [
-        {
-          scope: "transcript",
-          code: "gap_1",
-          message: "partial transcript",
-        },
-      ],
-      startedAt,
-      endedAt,
-    });
-    const page = hubTurnHistoryPageResponseSchema.parse({
-      turnId: "trn_hist_1",
-      sessionId: "ses_hist_1",
-      items: [item],
-      nextCursor: "opaque_cursor_1",
-    });
-    assert.equal(page.items.length, 1);
-    assert.equal(page.items[0]?.daemonVersion, "0.2.0");
-    assert.equal(page.nextCursor, "opaque_cursor_1");
-
-    // Strict schemas must reject unexpected extra keys.
+    // Strict execution-event schemas must reject unexpected extra keys.
     assert.equal(
-      hubTurnHistoryItemSchema.safeParse({
-        ...item,
+      hubExecutionEventItemSchema.safeParse({
+        factId: "fct_000000000000000000000001",
+        factType: "turn_observation",
+        nodeId: "node-a",
+        sessionId: "ses_hist_1",
+        turnId: "trn_hist_1",
+        observedAt: endedAt,
+        receivedAt: endedAt,
+        contentSha256: promptHash,
+        subject: { sessionId: "ses_hist_1", turnId: "trn_hist_1" },
+        payload: { status: "completed" },
         extraField: "disallowed",
       }).success,
       false,
     );
     assert.equal(
-      hubTurnHistoryPageResponseSchema.safeParse({
-        ...page,
+      hubExecutionEventsPageResponseSchema.safeParse({
+        items: [],
         extraField: "disallowed",
       }).success,
       false,

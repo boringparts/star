@@ -2,7 +2,7 @@ import {
   hubDiagnosticsSchema,
   hubDispatchedPageResponseSchema,
   hubExecutionEventsPageResponseSchema,
-  hubExecutionWindowQuerySchema,
+  hubExecutionEventsQuerySchema,
   hubExportExecutionQuerySchema,
   hubExportTicketsQuerySchema,
   hubGraphTicketsPageResponseSchema,
@@ -14,16 +14,13 @@ import {
   hubQuotasQuerySchema,
   hubQuotasResponseSchema,
   hubSessionDetailResponseSchema,
-  hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
   hubTicketObservationsPageResponseSchema,
   hubTicketObservationsQuerySchema,
-  hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
-  hubTurnHistoryPageResponseSchema,
   ledgerPageResponseSchema,
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
@@ -43,15 +40,12 @@ import {
   type HubOriginTicketChangesPageResponse,
   type HubQuotasResponse,
   type HubSessionDetailResponse,
-  type HubSessionHistoryPageResponse,
   type HubSessionsResponse,
   type HubTicketGraphsPageResponse,
   type HubTicketHistoryPageResponse,
   type HubTicketObservationDetailResponse,
   type HubTicketObservationsPageResponse,
-  type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
-  type HubTurnHistoryPageResponse,
   type LedgerPageResponse,
   type MilestoneEvent,
   type TicketObservationOperation,
@@ -654,39 +648,6 @@ export async function executeSessionCommand(
   );
 }
 
-/** Queries `GET /api/v2/sessions/:sessionId/history` via `hc<HubApi>`. */
-export async function executeSessionHistoryCommand(
-  deps: HubCliDependencies,
-  input: ConnectionInput & {
-    readonly sessionId: string;
-    readonly cursor?: string | undefined;
-    readonly limit?: string | undefined;
-  },
-): Promise<HubQueryResult<HubSessionHistoryPageResponse>> {
-  return withHubRequest(
-    deps,
-    input,
-    async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v2.sessions[":sessionId"].history.$get(
-        {
-          param: { sessionId: input.sessionId },
-          query: {
-            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-            ...(input.limit !== undefined ? { limit: input.limit } : {}),
-          },
-        },
-        requestInit(headers, signal),
-      );
-      return parseHubJsonResponse({
-        response: res,
-        baseUrl,
-        signal,
-        schema: hubSessionHistoryPageResponseSchema,
-      });
-    },
-  );
-}
-
 /** Queries `GET /api/v2/turns/:turnId` via `hc<HubApi>`. */
 export async function executeTurnCommand(
   deps: HubCliDependencies,
@@ -709,39 +670,6 @@ export async function executeTurnCommand(
         baseUrl,
         signal,
         schema: hubTurnDetailResponseSchema,
-      });
-    },
-  );
-}
-
-/** Queries `GET /api/v2/turns/:turnId/history` via `hc<HubApi>`. */
-export async function executeTurnHistoryCommand(
-  deps: HubCliDependencies,
-  input: ConnectionInput & {
-    readonly turnId: string;
-    readonly cursor?: string | undefined;
-    readonly limit?: string | undefined;
-  },
-): Promise<HubQueryResult<HubTurnHistoryPageResponse>> {
-  return withHubRequest(
-    deps,
-    input,
-    async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v2.turns[":turnId"].history.$get(
-        {
-          param: { turnId: input.turnId },
-          query: {
-            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-            ...(input.limit !== undefined ? { limit: input.limit } : {}),
-          },
-        },
-        requestInit(headers, signal),
-      );
-      return parseHubJsonResponse({
-        response: res,
-        baseUrl,
-        signal,
-        schema: hubTurnHistoryPageResponseSchema,
       });
     },
   );
@@ -1141,61 +1069,6 @@ export async function executeToolCommand(
   );
 }
 
-/**
- * Queries `GET /api/v2/{sessions/:id|turns/:id}/tool/history?toolCallId=...`
- * via `hc<HubApi>`.
- *
- * Strictly never falls back across scope on `TOOL_CALL_NOT_FOUND` (404) or
- * `TOOL_CALL_TURN_MISMATCH` (409).
- */
-export async function executeToolHistoryCommand(
-  deps: HubCliDependencies,
-  input: ConnectionInput & {
-    readonly id: string;
-    readonly toolCallId: string;
-    readonly cursor?: string | undefined;
-    readonly limit?: string | undefined;
-  },
-): Promise<HubQueryResult<HubToolCallHistoryPageResponse>> {
-  return withHubRequest(
-    deps,
-    input,
-    async ({ client, baseUrl, headers, signal }) => {
-      const query = {
-        toolCallId: input.toolCallId,
-        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-        ...(input.limit !== undefined ? { limit: input.limit } : {}),
-      };
-      const init = requestInit(headers, signal);
-      return executeScopedHubQuery({
-        id: input.id,
-        fetchBySession: async () =>
-          parseHubJsonResponse({
-            response: await client.api.v2.sessions[
-              ":sessionId"
-            ].tool.history.$get(
-              { param: { sessionId: input.id }, query },
-              init,
-            ),
-            baseUrl,
-            signal,
-            schema: hubToolCallHistoryPageResponseSchema,
-          }),
-        fetchByTurn: async () =>
-          parseHubJsonResponse({
-            response: await client.api.v2.turns[":turnId"].tool.history.$get(
-              { param: { turnId: input.id }, query },
-              init,
-            ),
-            baseUrl,
-            signal,
-            schema: hubToolCallHistoryPageResponseSchema,
-          }),
-      });
-    },
-  );
-}
-
 /** Queries `GET /api/v2/{sessions/:id|turns/:id}/transcript` via `hc<HubApi>` with prefix-hint fallback. */
 export async function executeTranscriptCommand(
   deps: HubCliDependencies,
@@ -1352,19 +1225,23 @@ export async function executeDiagnosticsCommand(
 export async function executeExecutionEventsCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
+    readonly kind?: string | undefined;
     readonly node?: string | undefined;
     readonly session?: string | undefined;
     readonly turn?: string | undefined;
+    readonly toolCall?: string | undefined;
     readonly from?: string | undefined;
     readonly to?: string | undefined;
     readonly cursor?: string | undefined;
     readonly limit?: string | undefined;
   },
 ): Promise<HubQueryResult<HubExecutionEventsPageResponse>> {
-  const parsedQuery = hubExecutionWindowQuerySchema.safeParse({
+  const parsedQuery = hubExecutionEventsQuerySchema.safeParse({
+    ...(input.kind !== undefined ? { recordKind: input.kind } : {}),
     ...(input.node !== undefined ? { nodeId: input.node } : {}),
     ...(input.session !== undefined ? { sessionId: input.session } : {}),
     ...(input.turn !== undefined ? { turnId: input.turn } : {}),
+    ...(input.toolCall !== undefined ? { toolCallId: input.toolCall } : {}),
     ...(input.from !== undefined ? { from: input.from } : {}),
     ...(input.to !== undefined ? { to: input.to } : {}),
     ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
@@ -1386,6 +1263,9 @@ export async function executeExecutionEventsCommand(
       const res = await client.api.v2["execution-events"].$get(
         {
           query: {
+            ...(parsedQuery.data.recordKind !== undefined
+              ? { recordKind: parsedQuery.data.recordKind }
+              : {}),
             ...(parsedQuery.data.nodeId !== undefined
               ? { nodeId: parsedQuery.data.nodeId }
               : {}),
@@ -1394,6 +1274,9 @@ export async function executeExecutionEventsCommand(
               : {}),
             ...(parsedQuery.data.turnId !== undefined
               ? { turnId: parsedQuery.data.turnId }
+              : {}),
+            ...(parsedQuery.data.toolCallId !== undefined
+              ? { toolCallId: parsedQuery.data.toolCallId }
               : {}),
             ...(parsedQuery.data.from !== undefined
               ? { from: parsedQuery.data.from }

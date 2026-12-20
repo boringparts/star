@@ -6,6 +6,7 @@ import {
   harnessSchema,
   hubDiagnosticsSchema,
   hubDispatchedPageResponseSchema,
+  hubExecutionEventFactTypeSchema,
   hubExecutionEventsPageResponseSchema,
   hubGraphTicketsPageResponseSchema,
   hubModelsResponseSchema,
@@ -14,15 +15,12 @@ import {
   hubOriginTicketChangesPageResponseSchema,
   hubQuotasResponseSchema,
   hubSessionDetailResponseSchema,
-  hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
   hubTicketObservationsPageResponseSchema,
-  hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
-  hubTurnHistoryPageResponseSchema,
   isoTimestampSchema,
   ledgerPageResponseSchema,
   MAX_MILESTONE_AFTER_SEQ,
@@ -111,22 +109,8 @@ export const sessionDetailInputSchema = z.object({
   ...connectionInputShape,
 });
 
-export const sessionHistoryInputSchema = z.object({
-  sessionId: sessionIdSchema,
-  cursor: z.string().min(1).optional(),
-  limit: positiveIntStringSchema.optional(),
-  ...connectionInputShape,
-});
-
 export const turnDetailInputSchema = z.object({
   turnId: turnIdSchema,
-  ...connectionInputShape,
-});
-
-export const turnHistoryInputSchema = z.object({
-  turnId: turnIdSchema,
-  cursor: z.string().min(1).optional(),
-  limit: positiveIntStringSchema.optional(),
   ...connectionInputShape,
 });
 
@@ -190,14 +174,6 @@ export const toolInputSchema = z.object({
   ...connectionInputShape,
 });
 
-export const toolHistoryInputSchema = z.object({
-  id: urlSafeIdSchema,
-  toolCallId: toolCallIdSchema,
-  cursor: z.string().min(1).optional(),
-  limit: positiveIntStringSchema.optional(),
-  ...connectionInputShape,
-});
-
 export const transcriptInputSchema = z.object({
   id: urlSafeIdSchema,
   cursor: z.string().min(1).optional(),
@@ -221,9 +197,11 @@ export const diagnosticsInputSchema = z.object({
 });
 
 export const executionEventsInputSchema = z.object({
+  kind: hubExecutionEventFactTypeSchema.optional(),
   node: nodeIdSchema.optional(),
   session: sessionIdSchema.optional(),
   turn: turnIdSchema.optional(),
+  toolCall: toolCallIdSchema.optional(),
   from: isoTimestampSchema.optional(),
   to: isoTimestampSchema.optional(),
   cursor: z.string().min(1).optional(),
@@ -249,14 +227,11 @@ export const quotasOutputSchema = hubQuotasResponseSchema;
 export const sessionsOutputSchema = hubSessionsResponseSchema;
 export const turnsOutputSchema = turnsPageResponseSchema;
 export const sessionDetailOutputSchema = hubSessionDetailResponseSchema;
-export const sessionHistoryOutputSchema = hubSessionHistoryPageResponseSchema;
 export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
-export const turnHistoryOutputSchema = hubTurnHistoryPageResponseSchema;
 export const dispatchedOutputSchema = hubDispatchedPageResponseSchema;
 export const ledgerOutputSchema = ledgerPageResponseSchema;
 export const toolsOutputSchema = toolsPageResponseSchema;
 export const toolOutputSchema = toolCallDetailResponseSchema;
-export const toolHistoryOutputSchema = hubToolCallHistoryPageResponseSchema;
 export const transcriptOutputSchema = transcriptPageResponseSchema;
 export const entryDetailOutputSchema = transcriptRecordSchema;
 export const diagnosticsOutputSchema = hubDiagnosticsSchema;

@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import type { HubApi } from "@star/api/rpc";
 import {
   canonicalSha256,
-  hubToolCallHistoryPageResponseSchema,
+  hubExecutionEventsPageResponseSchema,
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
   type AgentSession,
@@ -494,7 +494,7 @@ void describe("star-hub tools and tool commands", () => {
   );
 
   void it(
-    "queries paginated tool-history across session and turn scopes, displays observationsCount on tool detail, handles 409/404, and supports text NextCursor and schema",
+    "queries paginated tool call observations via execution-events across session and turn scopes, displays observationsCount on tool detail, handles 409/404 on tool detail, and supports text NextCursor and schema",
     { timeout: 30_000 },
     async () => {
       const hub = await startBuiltHubServer();
@@ -586,9 +586,9 @@ void describe("star-hub tools and tool commands", () => {
           STAR_HUB_READ_TOKEN: TEST_READ_TOKEN,
         };
 
-        // 1. tool-history --schema and --help.
+        // 1. execution-events --schema and --help.
         const schemaCap = createCaptureRuntime({
-          args: ["tool-history", "--schema"],
+          args: ["execution-events", "--schema"],
           cwd,
           env,
         });
@@ -628,18 +628,28 @@ void describe("star-hub tools and tool commands", () => {
         assert.equal(await runCli(toolTextCap.runtime), 0);
         assert.match(toolTextCap.stdout(), /observationsCount=3/u);
 
-        // 3. tool-history pagination in structured and text mode.
+        // 3. execution-events pagination in structured and text mode.
         const p1Cap = createCaptureRuntime({
-          args: ["tool-history", "ses_th_a", "call_1", "--limit", "2"],
+          args: [
+            "execution-events",
+            "--kind",
+            "tool_call_observation",
+            "--session",
+            "ses_th_a",
+            "--tool-call",
+            "call_1",
+            "--limit",
+            "2",
+          ],
           cwd,
           env,
         });
         assert.equal(await runCli(p1Cap.runtime), 0);
-        const p1 = hubToolCallHistoryPageResponseSchema.parse(
+        const p1 = hubExecutionEventsPageResponseSchema.parse(
           (JSON.parse(p1Cap.stdout()) as { data: unknown }).data,
         );
         assert.deepStrictEqual(
-          p1.items.map((item) => [item.factId, item.status]),
+          p1.items.map((item) => [item.factId, item.payload.status]),
           [
             ["fct_th_a_start_000000001", "started"],
             ["fct_th_a_mid_00000000001", "in_progress"],
@@ -649,8 +659,12 @@ void describe("star-hub tools and tool commands", () => {
 
         const p1TextCap = createCaptureRuntime({
           args: [
-            "tool-history",
+            "execution-events",
+            "--kind",
+            "tool_call_observation",
+            "--session",
             "ses_th_a",
+            "--tool-call",
             "call_1",
             "--limit",
             "2",
@@ -671,8 +685,12 @@ void describe("star-hub tools and tool commands", () => {
 
         const p2Cap = createCaptureRuntime({
           args: [
-            "tool-history",
+            "execution-events",
+            "--kind",
+            "tool_call_observation",
+            "--session",
             "ses_th_a",
+            "--tool-call",
             "call_1",
             "--limit",
             "2",
@@ -683,45 +701,63 @@ void describe("star-hub tools and tool commands", () => {
           env,
         });
         assert.equal(await runCli(p2Cap.runtime), 0);
-        const p2 = hubToolCallHistoryPageResponseSchema.parse(
+        const p2 = hubExecutionEventsPageResponseSchema.parse(
           (JSON.parse(p2Cap.stdout()) as { data: unknown }).data,
         );
         assert.deepStrictEqual(
-          p2.items.map((item) => [item.factId, item.status]),
+          p2.items.map((item) => [item.factId, item.payload.status]),
           [["fct_th_a_done_0000000001", "completed"]],
         );
         assert.equal(p2.nextCursor, undefined);
 
         // 4. Same toolCallId in session B stays isolated.
         const sesBCap = createCaptureRuntime({
-          args: ["tool-history", "ses_th_b", "call_1"],
+          args: [
+            "execution-events",
+            "--kind",
+            "tool_call_observation",
+            "--session",
+            "ses_th_b",
+            "--tool-call",
+            "call_1",
+          ],
           cwd,
           env,
         });
         assert.equal(await runCli(sesBCap.runtime), 0);
-        const sesBHist = hubToolCallHistoryPageResponseSchema.parse(
+        const sesBHist = hubExecutionEventsPageResponseSchema.parse(
           (JSON.parse(sesBCap.stdout()) as { data: unknown }).data,
         );
         assert.deepStrictEqual(
-          sesBHist.items.map((item) => [item.factId, item.status]),
+          sesBHist.items.map((item) => [item.factId, item.payload.status]),
           [["fct_th_b_start_000000001", "failed"]],
         );
 
-        // 5. Turn scope works, mismatch returns 409 conflict without session fallback, missing returns notFound.
+        // 5. Turn filter works; mismatch on tool detail returns 409 conflict without session fallback; missing detail returns notFound.
         const turnOkCap = createCaptureRuntime({
-          args: ["tool-history", "trn_th_a1", "call_1"],
+          args: [
+            "execution-events",
+            "--kind",
+            "tool_call_observation",
+            "--session",
+            "ses_th_a",
+            "--turn",
+            "trn_th_a1",
+            "--tool-call",
+            "call_1",
+          ],
           cwd,
           env,
         });
         assert.equal(await runCli(turnOkCap.runtime), 0);
-        const turnHist = hubToolCallHistoryPageResponseSchema.parse(
+        const turnHist = hubExecutionEventsPageResponseSchema.parse(
           (JSON.parse(turnOkCap.stdout()) as { data: unknown }).data,
         );
-        assert.equal(turnHist.turnId, "trn_th_a1");
+        assert.equal(turnHist.items[0]?.turnId, "trn_th_a1");
         assert.equal(turnHist.items.length, 3);
 
         const mismatchCap = createCaptureRuntime({
-          args: ["tool-history", "trn_th_a2", "call_1"],
+          args: ["tool", "trn_th_a2", "call_1"],
           cwd,
           env,
         });
@@ -738,7 +774,7 @@ void describe("star-hub tools and tool commands", () => {
         assert.equal(mismatchEnv.data.statusCode, 409);
 
         const missingToolCap = createCaptureRuntime({
-          args: ["tool-history", "trn_th_b1", "call_missing"],
+          args: ["tool", "trn_th_b1", "call_missing"],
           cwd,
           env,
         });
@@ -751,7 +787,7 @@ void describe("star-hub tools and tool commands", () => {
         assert.equal(missingToolEnv.data.id, "call_missing");
 
         const missingSesCap = createCaptureRuntime({
-          args: ["tool-history", "ses_missing", "call_1"],
+          args: ["tool", "ses_missing", "call_1"],
           cwd,
           env,
         });
@@ -770,7 +806,7 @@ void describe("star-hub tools and tool commands", () => {
   );
 
   void it(
-    "walks full offline review flow (logs -> transcript -> entry -> tools -> tool -> tool-history -> attachment) after source stops, verifies isolation/duplicates/references, and confirms repeated reads add no history",
+    "walks full offline review flow (logs -> transcript -> entry -> tools -> tool -> execution-events -> attachment) after source stops, verifies isolation/duplicates/references, and confirms repeated reads add no history",
     { timeout: 30_000 },
     async () => {
       const hub = await startBuiltHubServer();
@@ -1085,7 +1121,7 @@ void describe("star-hub tools and tool commands", () => {
           };
         };
 
-        // 2. logs -> transcript -> entry -> tools -> tool -> tool-history -> attachment.
+        // 2. logs -> transcript -> entry -> tools -> tool -> execution-events -> attachment.
         const logsSes = await runHub(["logs", "ses_off_a"]);
         assert.equal(logsSes.exitCode, 0, logsSes.stderr);
         const logFrames = logsSes.stdout
@@ -1210,13 +1246,23 @@ void describe("star-hub tools and tool commands", () => {
         assert.equal(toolBRes.observationsCount, 1);
         assert.equal(toolBRes.output.contentText, "only-b");
 
-        const histA = hubToolCallHistoryPageResponseSchema.parse(
+        const histA = hubExecutionEventsPageResponseSchema.parse(
           JSON.parse(
-            (await runHub(["tool-history", "ses_off_a", "call_1"])).stdout,
+            (
+              await runHub([
+                "execution-events",
+                "--kind",
+                "tool_call_observation",
+                "--session",
+                "ses_off_a",
+                "--tool-call",
+                "call_1",
+              ])
+            ).stdout,
           ).data,
         );
         assert.deepStrictEqual(
-          histA.items.map((item) => item.status),
+          histA.items.map((item) => item.payload.status),
           ["started", "completed"],
         );
 
@@ -1242,7 +1288,15 @@ void describe("star-hub tools and tool commands", () => {
         // Repeat reads and verify counts are unchanged (zero history growth).
         await runHub(["logs", "ses_off_a"]);
         await runHub(["transcript", "trn_off_a"]);
-        await runHub(["tool-history", "ses_off_a", "call_1"]);
+        await runHub([
+          "execution-events",
+          "--kind",
+          "tool_call_observation",
+          "--session",
+          "ses_off_a",
+          "--tool-call",
+          "call_1",
+        ]);
         const diagAfter = JSON.parse(
           (await runHub(["diagnostics"])).stdout,
         ) as {

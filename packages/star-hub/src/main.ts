@@ -31,7 +31,6 @@ import {
   executeNodesCommand,
   executeQuotasCommand,
   executeSessionCommand,
-  executeSessionHistoryCommand,
   executeSessionsCommand,
   executeTicketChangesCommand,
   executeTicketsExportCommand,
@@ -42,11 +41,9 @@ import {
   executeTicketsObservationDetailCommand,
   executeTicketsObservationsCommand,
   executeToolCommand,
-  executeToolHistoryCommand,
   executeToolsCommand,
   executeTranscriptCommand,
   executeTurnCommand,
-  executeTurnHistoryCommand,
   executeTurnsCommand,
   streamHubMilestones,
   type HubQueryResult,
@@ -65,7 +62,6 @@ import {
   presentNodesText,
   presentQuotasText,
   presentSessionDetailText,
-  presentSessionHistoryText,
   presentSessionsText,
   presentTicketChangesText,
   presentTicketsExportText,
@@ -75,11 +71,9 @@ import {
   presentTicketsObservationDetailText,
   presentTicketsObservationsText,
   presentToolDetailText,
-  presentToolHistoryText,
   presentToolsText,
   presentTranscriptText,
   presentTurnDetailText,
-  presentTurnHistoryText,
   presentTurnsText,
 } from "./cli/presenters.ts";
 import {
@@ -111,8 +105,6 @@ import {
   quotasOutputSchema,
   sessionDetailInputSchema,
   sessionDetailOutputSchema,
-  sessionHistoryInputSchema,
-  sessionHistoryOutputSchema,
   sessionsInputSchema,
   sessionsOutputSchema,
   ticketChangesInputSchema,
@@ -131,8 +123,6 @@ import {
   ticketsObservationDetailOutputSchema,
   ticketsObservationsInputSchema,
   ticketsObservationsOutputSchema,
-  toolHistoryInputSchema,
-  toolHistoryOutputSchema,
   toolInputSchema,
   toolOutputSchema,
   toolsInputSchema,
@@ -141,8 +131,6 @@ import {
   transcriptOutputSchema,
   turnDetailInputSchema,
   turnDetailOutputSchema,
-  turnHistoryInputSchema,
-  turnHistoryOutputSchema,
   turnsInputSchema,
   turnsOutputSchema,
 } from "./cli/schemas.ts";
@@ -830,7 +818,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns only the archived session object, nodeLastHeartbeatAt, a compact latestTurn summary (omitted for empty sessions), turnsCount, and aggregate counts (toolCallsCount, transcriptEntriesCount, transcriptGapsCount, milestonesCount including session-level null-turnId milestones, usageLedgerCount).",
           "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds turns, toolCalls, milestones, usageLedger, or transcriptEntries arrays. Workspace `baseCommit` and `reclamation` fields are historical boundary markers—inspect live working-tree edits or commits on the originating node with `git`.",
-          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub dispatched <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, `star-hub transcript <sessionId>`, and `star-hub ticket-changes <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub execution-events --session <sessionId>`, `star-hub dispatched <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, `star-hub transcript <sessionId>`, and `star-hub ticket-changes <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -896,100 +884,6 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         },
       }),
 
-      ...define.command("sessionHistory")({
-        kind: "command",
-        parent: "starHub",
-        name: "session-history",
-        description:
-          "List archived session_state and independent worktree_reclamation facts for a session in ascending observation order.",
-        helpSupplement: text.lines([
-          "Returns each acknowledged session_state observation and independent worktree_reclamation fact with its own factId, nodeId, observedAt, contentSha256, subject, and payload.",
-          "Pagination uses opaque nextCursor strings ordered ascending by observedAt then factId (server default limit=50, max 1000). Pass nextCursor via --cursor verbatim to continue.",
-          "Reflects acknowledged archive facts only, preserves close snapshots separately from later worktree reclamation, and exits 1 (notFound / NOT_FOUND) if neither session state nor session events exist on this Hub.",
-        ]),
-        examples: [
-          {
-            input: {
-              sessionId: "ses_1",
-              limit: "50",
-            },
-          },
-          {
-            input: {
-              sessionId: "ses_1",
-            },
-            outputMode: "text",
-          },
-        ],
-        fields: {
-          sessionId: {
-            kind: "positional",
-            placeholder: "sessionId",
-            description: "Session identifier.",
-          },
-          cursor: {
-            kind: "valueOption",
-            longOption: "--cursor",
-            placeholder: "nextCursor",
-            description:
-              "Opaque nextCursor string returned by a previous session-history call.",
-          },
-          limit: {
-            kind: "valueOption",
-            longOption: "--limit",
-            placeholder: "n",
-            description:
-              "Maximum number of session history facts per page (1-1000; server default: 50).",
-          },
-          ...connectionFields,
-        },
-        input: sessionHistoryInputSchema,
-        outputs: (mode) => {
-          const execution = mode.atomic({
-            success: {
-              kind: "data",
-              variants: {
-                sessionHistory: {
-                  description:
-                    "Paginated archived session_state and worktree_reclamation facts",
-                  exitCode: 0,
-                  schema: sessionHistoryOutputSchema,
-                },
-              },
-            },
-            failures: {
-              notFound: notFoundDef,
-              requestFailed: requestFailedDef,
-            },
-            handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeSessionHistoryCommand(
-                dependencies,
-                input,
-              );
-              return res.kind === "ok"
-                ? outcome.data.sessionHistory(res.data)
-                : mapHubFailure(res, outcome, input.sessionId);
-            },
-          });
-          return {
-            default: "structured",
-            modes: {
-              structured: execution.structured({
-                description: "Machine-readable structured result",
-              }),
-              text: execution.text({
-                description: "Human-readable English text",
-                success: { sessionHistory: presentSessionHistoryText },
-                failures: {
-                  notFound: formatFailureLine,
-                  requestFailed: formatFailureLine,
-                },
-              }),
-            },
-          };
-        },
-      }),
-
       ...define.command("turn")({
         kind: "command",
         parent: "starHub",
@@ -999,7 +893,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns static sessionContext (omitting summaryStatus, latestTurnId, and latestTurnStatus so inspecting an earlier turn never mixes in latest-turn state), nodeLastHeartbeatAt, the single archived turn (including daemonVersion, replyDeliveryStatus, observationGaps, promptText, resultText, error, and hasTranscriptGap), and per-turn counts.",
           "Reflects acknowledged Hub archive snapshots only (excludes unconfirmed node-local state) and never infers live node execution state; never embeds toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub dispatched <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, `star-hub ticket-changes <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub execution-events --turn <turnId>`, `star-hub dispatched <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, `star-hub ticket-changes <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -1055,97 +949,6 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: { turn: presentTurnDetailText },
-                failures: {
-                  notFound: formatFailureLine,
-                  requestFailed: formatFailureLine,
-                },
-              }),
-            },
-          };
-        },
-      }),
-
-      ...define.command("turnHistory")({
-        kind: "command",
-        parent: "starHub",
-        name: "turn-history",
-        description:
-          "List paginated append-only archived turn observations for a turn in ascending observedAt order.",
-        helpSupplement: text.lines([
-          "Lists every acknowledged turn_observation fact archived on this Hub for <turnId>, ordered ascending by observedAt then factId (server default limit=50, max 1000). Pass nextCursor via --cursor verbatim to continue.",
-          "Shows only observations acknowledged by this Hub (unconfirmed node-local records or pending uploads are absent). Late observations remain visible here without regressing current turn status returned by `star-hub turn <turnId>`.",
-          "Exits 1 (notFound / NOT_FOUND) if the turn is absent on this Hub.",
-        ]),
-        examples: [
-          {
-            input: {
-              turnId: "trn_1",
-              limit: "50",
-            },
-          },
-          {
-            input: {
-              turnId: "trn_1",
-            },
-            outputMode: "text",
-          },
-        ],
-        fields: {
-          turnId: {
-            kind: "positional",
-            placeholder: "turnId",
-            description: "Turn identifier.",
-          },
-          cursor: {
-            kind: "valueOption",
-            longOption: "--cursor",
-            placeholder: "nextCursor",
-            description:
-              "Opaque nextCursor string returned by a previous turn-history call.",
-          },
-          limit: {
-            kind: "valueOption",
-            longOption: "--limit",
-            placeholder: "n",
-            description:
-              "Maximum number of turn observations per page (1-1000; server default: 50).",
-          },
-          ...connectionFields,
-        },
-        input: turnHistoryInputSchema,
-        outputs: (mode) => {
-          const execution = mode.atomic({
-            success: {
-              kind: "data",
-              variants: {
-                turnHistory: {
-                  description:
-                    "Paginated append-only archived turn observations",
-                  exitCode: 0,
-                  schema: turnHistoryOutputSchema,
-                },
-              },
-            },
-            failures: {
-              notFound: notFoundDef,
-              requestFailed: requestFailedDef,
-            },
-            handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeTurnHistoryCommand(dependencies, input);
-              return res.kind === "ok"
-                ? outcome.data.turnHistory(res.data)
-                : mapHubFailure(res, outcome, input.turnId);
-            },
-          });
-          return {
-            default: "structured",
-            modes: {
-              structured: execution.structured({
-                description: "Machine-readable structured result",
-              }),
-              text: execution.text({
-                description: "Human-readable English text",
-                success: { turnHistory: presentTurnHistoryText },
                 failures: {
                   notFound: formatFailureLine,
                   requestFailed: formatFailureLine,
@@ -1620,111 +1423,6 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         },
       }),
 
-      ...define.command("toolHistory")({
-        kind: "command",
-        parent: "starHub",
-        name: "tool-history",
-        description:
-          "List every archived status observation for a tool call in chronological observation order.",
-        helpSupplement: text.lines([
-          "Returns every archived tool_call_observation fact scoped strictly to (sessionId, toolCallId) in ascending (observedAt, factId) order (server default limit=50, max 1000).",
-          "Passing a turn ID verifies exact turn ownership and exits 1 (conflict / TOOL_CALL_TURN_MISMATCH) when the tool call belongs to another turn in the same session.",
-          "Late observations (such as a delayed started frame arriving after completed) remain visible here without regressing the current state returned by `star-hub tool`. Pass nextCursor via --cursor verbatim to continue.",
-        ]),
-        examples: [
-          {
-            input: {
-              id: "ses_1",
-              toolCallId: "call_1",
-              limit: "50",
-            },
-          },
-          {
-            input: {
-              id: "trn_1",
-              toolCallId: "call_1",
-            },
-            outputMode: "text",
-          },
-        ],
-        fields: {
-          id: {
-            kind: "positional",
-            placeholder: "id",
-            description: "Session ID or turn ID.",
-          },
-          toolCallId: {
-            kind: "positional",
-            placeholder: "toolCallId",
-            description: "Session-scoped tool call identifier.",
-          },
-          cursor: {
-            kind: "valueOption",
-            longOption: "--cursor",
-            placeholder: "nextCursor",
-            description:
-              "Opaque nextCursor string returned by a previous tool-history call.",
-          },
-          limit: {
-            kind: "valueOption",
-            longOption: "--limit",
-            placeholder: "n",
-            description:
-              "Maximum number of observations per page (1-1000; server default: 50).",
-          },
-          ...connectionFields,
-        },
-        input: toolHistoryInputSchema,
-        outputs: (mode) => {
-          const execution = mode.atomic({
-            success: {
-              kind: "data",
-              variants: {
-                toolHistory: {
-                  description:
-                    "Paginated archived tool call state observations in ascending observation order",
-                  exitCode: 0,
-                  schema: toolHistoryOutputSchema,
-                },
-              },
-            },
-            failures: {
-              notFound: notFoundDef,
-              conflict: conflictDef,
-              requestFailed: requestFailedDef,
-            },
-            handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeToolHistoryCommand(dependencies, input);
-              if (res.kind === "ok") {
-                return outcome.data.toolHistory(res.data);
-              }
-              const notFoundId =
-                res.serverCode === "TOOL_CALL_NOT_FOUND"
-                  ? input.toolCallId
-                  : input.id;
-              return mapHubFailure(res, outcome, notFoundId);
-            },
-          });
-          return {
-            default: "structured",
-            modes: {
-              structured: execution.structured({
-                description: "Machine-readable structured result",
-              }),
-              text: execution.text({
-                description: "Human-readable English text",
-                success: { toolHistory: presentToolHistoryText },
-                failures: {
-                  notFound: formatFailureLine,
-                  conflict: formatFailureLine,
-                  requestFailed: formatFailureLine,
-                },
-              }),
-            },
-          };
-        },
-      }),
-
       ...define.command("transcript")({
         kind: "command",
         parent: "starHub",
@@ -2019,8 +1717,8 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           "List archived execution-side facts ordered by original observation time without ticket-graph records.",
         helpSupplement: text.lines([
           "Returns execution archive facts (session_state, worktree_reclamation, turn_observation, milestone, tool_call_observation, transcript_entry, usage_ledger, quota_snapshot) ordered ascending by original observedAt then factId (server default limit=50, max 1000). Never includes ticket_graph_observation or attachment records.",
-          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match original observedAt rather than Hub receivedAt so delayed offline uploads remain in their original window.",
-          "When a window covers only part of a turn, inspect the full turn with 'star-hub turn <turnId>' or 'star-hub turn-history <turnId>'. Pass nextCursor via --cursor verbatim to continue.",
+          "Filter by --kind, --node, --session, --turn, --tool-call (requires --session because tool call IDs are only unique within a session), and inclusive --from/--to timestamps with explicit offset (Z or +-HH:MM, matched on original observedAt rather than Hub receivedAt).",
+          "Valid filters with no matches return an empty items array (exit 0); single-object detail lookups (session, turn, tool, entry, node) still fail with NOT_FOUND (exit 1). Cursors are bound to the exact filter set—pass nextCursor via --cursor verbatim to continue. Inspect a full turn with 'star-hub execution-events --turn <turnId>' or 'star-hub turn <turnId>'.",
         ]),
         examples: [
           {
@@ -2033,13 +1731,21 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           },
           {
             input: {
+              kind: "tool_call_observation",
               session: "ses_1",
-              turn: "trn_1",
+              toolCall: "call_1",
             },
             outputMode: "text",
           },
         ],
         fields: {
+          kind: {
+            kind: "valueOption",
+            longOption: "--kind",
+            placeholder: "recordKind",
+            description:
+              "Filter by exact execution fact kind (session_state, worktree_reclamation, turn_observation, milestone, tool_call_observation, transcript_entry, usage_ledger, quota_snapshot).",
+          },
           node: {
             kind: "valueOption",
             longOption: "--node",
@@ -2050,13 +1756,21 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             kind: "valueOption",
             longOption: "--session",
             placeholder: "sessionId",
-            description: "Filter by exact session identifier.",
+            description:
+              "Filter by exact session identifier (required when using --tool-call).",
           },
           turn: {
             kind: "valueOption",
             longOption: "--turn",
             placeholder: "turnId",
             description: "Filter by exact turn identifier.",
+          },
+          toolCall: {
+            kind: "valueOption",
+            longOption: "--tool-call",
+            placeholder: "toolCallId",
+            description:
+              "Filter by session-scoped tool call identifier (requires --session).",
           },
           from: {
             kind: "valueOption",

@@ -381,16 +381,13 @@ void test(
         "sessions",
         "turns",
         "session",
-        "session-history",
         "turn",
-        "turn-history",
         "execution-events",
         "dispatched",
         "ledger",
         "logs",
         "tools",
         "tool",
-        "tool-history",
         "ticket-changes",
         "entry",
         "attachment",
@@ -457,26 +454,8 @@ void test(
           (c) =>
             typeof c === "object" &&
             c !== null &&
-            "name" in c &&
-            c.name === "session-history",
-        ),
-      );
-      assert.ok(
-        schemaDoc.children.some(
-          (c) =>
-            typeof c === "object" &&
-            c !== null &&
             "command" in c &&
             c.command === "turns",
-        ),
-      );
-      assert.ok(
-        schemaDoc.children.some(
-          (c) =>
-            typeof c === "object" &&
-            c !== null &&
-            "name" in c &&
-            c.name === "turn-history",
         ),
       );
       assert.ok(
@@ -488,16 +467,17 @@ void test(
             c.command === "logs",
         ),
       );
-      assert.ok(
+      assert.equal(
         schemaDoc.children.some(
           (c) =>
             typeof c === "object" &&
             c !== null &&
-            "command" in c &&
-            c.command === "toolHistory" &&
             "name" in c &&
-            c.name === "tool-history",
+            (c.name === "session-history" ||
+              c.name === "turn-history" ||
+              c.name === "tool-history"),
         ),
+        false,
       );
       assert.ok(
         schemaDoc.children.some(
@@ -583,23 +563,8 @@ void test(
       assert.equal(packedSessionHelp.includes("--cursor"), false);
       assert.equal(packedSessionHelp.includes("--limit"), false);
       assert.equal(packedSessionHelp.includes("nextTranscriptCursor"), false);
-      assert.match(packedSessionHelp, /star-hub session-history/u);
+      assert.match(packedSessionHelp, /star-hub execution-events --session/u);
       assert.match(packedSessionHelp, /star-hub transcript/u);
-
-      const packedSessionHistoryHelp = runExec(
-        packedBin,
-        ["session-history", "--help"],
-        consumerDir,
-      );
-      assert.match(packedSessionHistoryHelp, /--cursor <nextCursor>/u);
-      assert.match(packedSessionHistoryHelp, /worktree_reclamation/u);
-
-      const packedSessionHistorySchema = runExec(
-        packedBin,
-        ["session-history", "--schema=input"],
-        consumerDir,
-      );
-      assert.match(packedSessionHistorySchema, /sessionId/u);
 
       const packedTurnHelp = runExec(
         packedBin,
@@ -609,32 +574,41 @@ void test(
       assert.equal(packedTurnHelp.includes("--cursor"), false);
       assert.equal(packedTurnHelp.includes("--limit"), false);
       assert.equal(packedTurnHelp.includes("nextTranscriptCursor"), false);
-      assert.match(packedTurnHelp, /star-hub turn-history/u);
+      assert.match(packedTurnHelp, /star-hub execution-events --turn/u);
       assert.match(packedTurnHelp, /star-hub transcript/u);
 
-      const packedTurnHistoryHelp = runExec(
+      const packedExecutionEventsHelp = runExec(
         packedBin,
-        ["turn-history", "--help"],
+        ["execution-events", "--help"],
         consumerDir,
       );
-      assert.match(packedTurnHistoryHelp, /--cursor <nextCursor>/u);
-      assert.match(packedTurnHistoryHelp, /--limit <n>/u);
-      assert.match(packedTurnHistoryHelp, /1000/u);
-      assert.match(packedTurnHistoryHelp, /unconfirmed node-local/u);
+      assert.match(packedExecutionEventsHelp, /--kind <recordKind>/u);
+      assert.match(packedExecutionEventsHelp, /--tool-call <toolCallId>/u);
+      assert.match(packedExecutionEventsHelp, /--cursor <nextCursor>/u);
+      assert.match(packedExecutionEventsHelp, /--limit <n>/u);
+      assert.match(packedExecutionEventsHelp, /1000/u);
 
-      const packedTurnHistorySchemaRaw: unknown = JSON.parse(
-        runExec(packedBin, ["turn-history", "--schema"], consumerDir),
+      const packedExecutionEventsSchemaRaw: unknown = JSON.parse(
+        runExec(packedBin, ["execution-events", "--schema"], consumerDir),
       );
-      const packedTurnHistorySchema = z
+      const packedExecutionEventsSchema = z
         .object({
+          schemaVersion: z.literal("7"),
           examples: z.array(z.unknown()),
           command: z.string(),
           name: z.string(),
+          outputs: z.object({
+            default: z.literal("structured"),
+            modes: z.object({
+              structured: z.unknown(),
+              text: z.unknown(),
+            }),
+          }),
         })
-        .parse(packedTurnHistorySchemaRaw);
-      assert.equal(packedTurnHistorySchema.command, "turnHistory");
-      assert.equal(packedTurnHistorySchema.name, "turn-history");
-      assert.ok(packedTurnHistorySchema.examples.length >= 1);
+        .parse(packedExecutionEventsSchemaRaw);
+      assert.equal(packedExecutionEventsSchema.command, "executionEvents");
+      assert.equal(packedExecutionEventsSchema.name, "execution-events");
+      assert.ok(packedExecutionEventsSchema.examples.length >= 1);
 
       const rejectedSessionLimit = spawnSync(
         packedBin,
@@ -669,33 +643,6 @@ void test(
       assert.match(packedExportHelp, /observedAt/u);
       assert.match(packedExportHelp, /recordsCount: 0/u);
       assert.match(packedExportHelp, /\nExamples\n/u);
-
-      const packedToolHistoryHelp = runExec(
-        packedBin,
-        ["tool-history", "--help"],
-        consumerDir,
-      );
-      assert.match(packedToolHistoryHelp, /--cursor <nextCursor>/u);
-      assert.match(packedToolHistoryHelp, /--limit <n>/u);
-      assert.match(packedToolHistoryHelp, /TOOL_CALL_TURN_MISMATCH/u);
-      assert.match(packedToolHistoryHelp, /\nExamples\n/u);
-
-      const packedToolHistorySchemaRaw: unknown = JSON.parse(
-        runExec(packedBin, ["tool-history", "--schema"], consumerDir),
-      );
-      const packedToolHistorySchema = z
-        .object({
-          schemaVersion: z.literal("7"),
-          outputs: z.object({
-            default: z.literal("structured"),
-            modes: z.object({
-              structured: z.unknown(),
-              text: z.unknown(),
-            }),
-          }),
-        })
-        .parse(packedToolHistorySchemaRaw);
-      assert.equal(packedToolHistorySchema.schemaVersion, "7");
 
       const packedTicketChangesHelp = runExec(
         packedBin,
@@ -1427,9 +1374,17 @@ void test(
           ["--schema"],
           ["nodes"],
           ["nodes", "--output", "text"],
-          ["turn-history", "trn_1"],
+          ["execution-events", "--turn", "trn_1"],
           ["dispatched", "ses_1"],
-          ["tool-history", "ses_1", "call_1"],
+          [
+            "execution-events",
+            "--kind",
+            "tool_call_observation",
+            "--session",
+            "ses_1",
+            "--tool-call",
+            "call_1",
+          ],
           ["export", "--out", untouchedExportDir],
           ["tickets", "export", "--out", untouchedExportDir],
           [
