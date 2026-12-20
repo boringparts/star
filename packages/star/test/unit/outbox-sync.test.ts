@@ -31,6 +31,7 @@ import {
   summarizeDaemonConfig,
   writeNodeConfigAtomic,
 } from "../../src/shared/node-config.ts";
+import { inspectHubWorkReadOnly } from "../../src/shared/state-generation.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import { OutboxSyncer } from "../../src/sync/outbox-syncer.ts";
 
@@ -3129,7 +3130,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
       assert.equal(createdA.kind, "accepted");
 
-      // Switch single Hub A -> B on disk and hot-apply via HTTP IPC route.
+      // Switch single Hub A -> B on disk while ses_open_a is still open -> 409 HUB_SWITCH_BLOCKED.
       const savedSwitch = writeNodeConfigAtomic(dir, {
         schemaVersion: 2,
         nodeId: "node-apply-unit",
@@ -3142,33 +3143,29 @@ void describe("Outbox storage and OutboxSyncer", () => {
         updatedAt: new Date().toISOString(),
       });
 
-      const resSwitch = await app.request("/v1/config/apply", {
+      const resBlocked = await app.request("/v1/config/apply", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({}),
       });
-      assert.equal(resSwitch.status, 200);
-      const applyBody = configApplyResponseSchema.parse(await resSwitch.json());
-      assert.equal(applyBody.archiveMode, "hub");
-      assert.equal(applyBody.archiveHubUrl, hubB);
-      assert.equal(applyBody.configDigest, savedSwitch.digest);
-      assert.equal(applyBody.paused, false);
+      assert.equal(resBlocked.status, 409);
+      const blockedRaw = (await resBlocked.json()) as {
+        readonly code: string;
+        readonly lockedHubUrl: string;
+        readonly requestedHubUrl: string;
+        readonly pendingOutboxCount: number;
+        readonly openSessionIds: readonly string[];
+        readonly pendingWorktreeSessionIds: readonly string[];
+      };
+      assert.equal(blockedRaw.code, "HUB_SWITCH_BLOCKED");
+      assert.equal(blockedRaw.lockedHubUrl, hubA);
+      assert.equal(blockedRaw.requestedHubUrl, hubB);
+      assert.ok(blockedRaw.pendingOutboxCount > 0);
+      assert.deepStrictEqual(blockedRaw.openSessionIds, ["ses_open_a"]);
+      assert.deepStrictEqual(blockedRaw.pendingWorktreeSessionIds, []);
+      assert.equal(coord.getEffectiveArchiveSnapshot().archiveHubUrl, hubA);
 
-      const snapshot = coord.getEffectiveArchiveSnapshot();
-      assert.equal(snapshot.archiveMode, "hub");
-      assert.equal(snapshot.archiveHubUrl, hubB);
-      assert.equal(snapshot.effectiveSource, "persisted");
-      assert.equal(snapshot.paused, false);
-      assert.deepStrictEqual(coord.resolveHubAuth(hubB), {
-        token: "tok_b_new",
-        source: "persisted",
-      });
-      assert.deepStrictEqual(coord.resolveHubAuth(hubA), {
-        token: null,
-        source: "none",
-      });
-
-      // Corrupt config.json on disk -> 409 NODE_CONFIG_CORRUPT, preserving healthy Hub B in memory & corrupt file on disk.
+      // Corrupt config.json on disk -> 409 NODE_CONFIG_CORRUPT, preserving healthy Hub A in memory & corrupt file on disk.
       writeFileSync(savedSwitch.configPath, "{ broken json", "utf8");
       const resCorrupt = await app.request("/v1/config/apply", {
         method: "POST",
@@ -3187,7 +3184,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.deepStrictEqual(coord.getArchiveConfig(), {
         ok: true,
         archiveMode: "hub",
-        archiveHubUrl: hubB,
+        archiveHubUrl: hubA,
       });
 
       // Restore valid disk config pointing to Hub A -> closing ses_open_a drains cleanly to Hub A.
@@ -3226,6 +3223,44 @@ void describe("Outbox storage and OutboxSyncer", () => {
         true,
         "Expected Hub A outbox to drain after restore",
       );
+
+      // Once ses_open_a is closed and Hub A outbox is drained, switching Hub A -> B succeeds.
+      const savedAfterDrain = writeNodeConfigAtomic(dir, {
+        schemaVersion: 2,
+        nodeId: "node-apply-unit",
+        hub: {
+          url: hubB,
+          ingestToken: "tok_b_new",
+          updatedAt: new Date().toISOString(),
+        },
+        paused: false,
+        updatedAt: new Date().toISOString(),
+      });
+      const resSwitch = await app.request("/v1/config/apply", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(resSwitch.status, 200);
+      const applyBody = configApplyResponseSchema.parse(await resSwitch.json());
+      assert.equal(applyBody.archiveMode, "hub");
+      assert.equal(applyBody.archiveHubUrl, hubB);
+      assert.equal(applyBody.configDigest, savedAfterDrain.digest);
+      assert.equal(applyBody.paused, false);
+
+      const snapshot = coord.getEffectiveArchiveSnapshot();
+      assert.equal(snapshot.archiveMode, "hub");
+      assert.equal(snapshot.archiveHubUrl, hubB);
+      assert.equal(snapshot.effectiveSource, "persisted");
+      assert.equal(snapshot.paused, false);
+      assert.deepStrictEqual(coord.resolveHubAuth(hubB), {
+        token: "tok_b_new",
+        source: "persisted",
+      });
+      assert.deepStrictEqual(coord.resolveHubAuth(hubA), {
+        token: null,
+        source: "none",
+      });
     } finally {
       if (coord !== undefined) {
         await coord.shutdown();
@@ -3379,7 +3414,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
     }
   });
 
-  void it("clears exponential backoff immediately on --auth-only apply even when the persisted token is unchanged", async () => {
+  void it("clears exponential backoff immediately on same-hub config apply even when the persisted token is unchanged", async () => {
     const dir = realpathSync(
       mkdtempSync(path.join(tmpdir(), "star-coord-backoff-")),
     );
@@ -3516,7 +3551,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.equal(
         serverState.ackedSession,
         true,
-        "Expected same-token --auth-only apply to clear backoff and deliver immediately",
+        "Expected same-token config apply to clear backoff and deliver immediately",
       );
     } finally {
       if (coord !== undefined) {
@@ -3529,6 +3564,130 @@ void describe("Outbox storage and OutboxSyncer", () => {
           resolve();
         }
       });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("blocks Hub switching when in-memory deferred writes remain on an empty outbox and reads uncheckpointed WAL rows cold", async () => {
+    const dir = realpathSync(
+      mkdtempSync(path.join(tmpdir(), "star-t13-deferred-wal-")),
+    );
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubA = "http://127.0.0.1:21101";
+    const hubB = "http://127.0.0.1:21102";
+    let coord: DaemonCoordinator | undefined;
+    try {
+      writeNodeConfigAtomic(dir, {
+        schemaVersion: 2,
+        nodeId: "node-deferred-switch",
+        hub: {
+          url: hubA,
+          ingestToken: "tok_a",
+          updatedAt: new Date().toISOString(),
+        },
+        paused: false,
+        updatedAt: new Date().toISOString(),
+      });
+      const storage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "node-deferred-switch",
+      });
+      coord = new DaemonCoordinator({
+        storage,
+        daemonEnv: {
+          PATH: "",
+          HOME: dir,
+          STAR_STATE_DIR: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+          STAR_HUB_SYNC_INTERVAL_MS: "60000",
+        },
+        dbInitMs: 1,
+      });
+
+      const created = storage.acceptCreate({
+        sessionId: "ses_def_switch",
+        requestHash: "req_def_switch",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        archiveMode: "hub",
+        archiveHubUrl: hubA,
+      });
+      assert.equal(created.kind, "accepted");
+      const closed = storage.finalizeCloseSession({
+        sessionId: "ses_def_switch",
+        lifecycle: "closed",
+        keepWorktree: false,
+        worktreeRetained: false,
+      });
+      assert.equal(closed.kind, "closed");
+
+      // While WAL is still live/uncheckpointed, read-only cold probe must still see outbox rows for Hub A.
+      const coldSummaries = inspectHubWorkReadOnly(dir);
+      assert.ok(
+        coldSummaries.some(
+          (s) => s.hubUrl === hubA && s.pendingOutboxCount > 0,
+        ),
+        "Expected cold WAL-aware probe to observe pending outbox rows",
+      );
+
+      // Simulate drained SQLite outbox with an in-memory deferred gap on Hub A.
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec("DELETE FROM outbox");
+      rawDb.close();
+
+      // Force SQLITE_FULL on transcript_entries insert so #pendingDeferredGaps holds a deferred item for Hub A.
+      const triggerDb = new DatabaseSync(dbPath);
+      triggerDb.exec(`
+        CREATE TRIGGER fail_tx_insert_t13
+        BEFORE INSERT ON transcript_entries
+        BEGIN
+          SELECT RAISE(ABORT, 'database or disk is full');
+        END;
+      `);
+      triggerDb.close();
+
+      storage.appendTranscriptEntry({
+        sessionId: "ses_def_switch",
+        source: "star",
+        kind: "gap",
+        role: "gap",
+        contentText: "deferred while disk full",
+        completeness: "missing_gap",
+      });
+      assert.equal(storage.hasPendingOutboxForHub(hubA), false);
+
+      writeNodeConfigAtomic(dir, {
+        schemaVersion: 2,
+        nodeId: "node-deferred-switch",
+        hub: {
+          url: hubB,
+          ingestToken: "tok_b",
+          updatedAt: new Date().toISOString(),
+        },
+        paused: false,
+        updatedAt: new Date().toISOString(),
+      });
+      const app = createDaemonApp(coord);
+      const res = await app.request("/v1/config/apply", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 409);
+      const body = (await res.json()) as {
+        readonly code: string;
+        readonly lockedHubUrl: string;
+        readonly pendingOutboxCount: number;
+      };
+      assert.equal(body.code, "HUB_SWITCH_BLOCKED");
+      assert.equal(body.lockedHubUrl, hubA);
+      assert.ok(body.pendingOutboxCount >= 1);
+    } finally {
+      if (coord !== undefined) {
+        await coord.shutdown();
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });

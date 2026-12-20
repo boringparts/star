@@ -61,6 +61,7 @@ import {
   type HubIngestFactKind,
   type HubOutboxAuthState,
   type HubOutboxSyncStatus,
+  type HubWorkSummary,
   type LedgerPageResponse,
   type MilestoneEvent,
   type MilestoneKind,
@@ -8313,6 +8314,169 @@ export class StarStorage {
         )
         .get(canonical) !== undefined
     );
+  }
+
+  #countDeferredItemsByHub(): Map<string, number> {
+    const counts = new Map<string, number>();
+    const add = (hubUrl: string, delta: number): void => {
+      if (delta > 0) {
+        const key = canonicalizeRequiredHubUrl(hubUrl);
+        counts.set(key, (counts.get(key) ?? 0) + delta);
+      }
+    };
+    if (this.#pendingDeferredGaps.length > 0) {
+      const sessionIds = [
+        ...new Set(this.#pendingDeferredGaps.map((g) => g.sessionId)),
+      ];
+      const placeholders = sessionIds.map(() => "?").join(", ");
+      const rows = this.#db
+        .prepare(
+          `SELECT session_id, archive_hub_url
+           FROM sessions
+           WHERE archive_mode = 'hub'
+             AND archive_hub_url IS NOT NULL
+             AND session_id IN (${placeholders})`,
+        )
+        .all(...sessionIds)
+        .map(asPlainRow);
+      const hubBySession = new Map<string, string>();
+      for (const row of rows) {
+        hubBySession.set(
+          reqStr(row, "session_id"),
+          reqStr(row, "archive_hub_url"),
+        );
+      }
+      for (const gap of this.#pendingDeferredGaps) {
+        const hubUrl = hubBySession.get(gap.sessionId);
+        if (hubUrl !== undefined) {
+          add(hubUrl, 1);
+        }
+      }
+    }
+    const deferredTurnIds = new Set<string>([
+      ...this.#pendingDeferredSettlements.keys(),
+      ...this.#deferredOutboxTurnIds,
+    ]);
+    if (deferredTurnIds.size > 0) {
+      const turnIds = [...deferredTurnIds];
+      const placeholders = turnIds.map(() => "?").join(", ");
+      const rows = this.#db
+        .prepare(
+          `SELECT s.archive_hub_url, t.turn_id
+           FROM turns t
+           INNER JOIN sessions s ON s.session_id = t.session_id
+           WHERE s.archive_mode = 'hub'
+             AND s.archive_hub_url IS NOT NULL
+             AND t.turn_id IN (${placeholders})`,
+        )
+        .all(...turnIds)
+        .map(asPlainRow);
+      for (const row of rows) {
+        add(reqStr(row, "archive_hub_url"), 1);
+      }
+    }
+    return counts;
+  }
+
+  /**
+   * Lists unfinished archival work grouped by original Hub URL:
+   * (1) all unacknowledged outbox rows (including conflict rows) plus in-memory deferred writes;
+   * (2) open `archive_mode='hub'` sessions; and
+   * (3) unreclaimed `archive_mode='hub'` managed worktrees via `listUnreclaimedManagedWorktrees`.
+   */
+  getHubWorkSummaries(): readonly HubWorkSummary[] {
+    const hubUrls = new Set<string>();
+    const outboxCountByHub = new Map<string, number>();
+
+    const outboxRows = this.#db
+      .prepare(
+        "SELECT target_hub_url, COUNT(*) AS cnt FROM outbox GROUP BY target_hub_url",
+      )
+      .all()
+      .map(asPlainRow);
+    for (const row of outboxRows) {
+      const hubUrl = canonicalizeRequiredHubUrl(reqStr(row, "target_hub_url"));
+      const count = reqNum(row, "cnt");
+      if (count > 0) {
+        hubUrls.add(hubUrl);
+        outboxCountByHub.set(
+          hubUrl,
+          (outboxCountByHub.get(hubUrl) ?? 0) + count,
+        );
+      }
+    }
+
+    const deferredByHub = this.#countDeferredItemsByHub();
+    for (const [hubUrl, count] of deferredByHub) {
+      if (count > 0) {
+        hubUrls.add(hubUrl);
+        outboxCountByHub.set(
+          hubUrl,
+          (outboxCountByHub.get(hubUrl) ?? 0) + count,
+        );
+      }
+    }
+
+    const openSessionsByHub = new Map<string, Set<string>>();
+    const openRows = this.#db
+      .prepare(
+        `SELECT archive_hub_url, session_id
+         FROM sessions
+         WHERE archive_mode = 'hub'
+           AND archive_hub_url IS NOT NULL
+           AND lifecycle = 'open'
+         ORDER BY session_id ASC`,
+      )
+      .all()
+      .map(asPlainRow);
+    for (const row of openRows) {
+      const hubUrl = canonicalizeRequiredHubUrl(reqStr(row, "archive_hub_url"));
+      const sessionId = reqStr(row, "session_id");
+      hubUrls.add(hubUrl);
+      let set = openSessionsByHub.get(hubUrl);
+      if (set === undefined) {
+        set = new Set();
+        openSessionsByHub.set(hubUrl, set);
+      }
+      set.add(sessionId);
+    }
+
+    for (const mw of this.listUnreclaimedManagedWorktrees({
+      archiveMode: "hub",
+    })) {
+      if (mw.archiveHubUrl !== undefined) {
+        hubUrls.add(canonicalizeRequiredHubUrl(mw.archiveHubUrl));
+      }
+    }
+
+    const summaries: HubWorkSummary[] = [];
+    for (const hubUrl of [...hubUrls].toSorted()) {
+      const pendingOutboxCount = outboxCountByHub.get(hubUrl) ?? 0;
+      const openSessionIds = [
+        ...(openSessionsByHub.get(hubUrl) ?? []),
+      ].toSorted();
+      const pendingWorktreeSessionIds = [
+        ...new Set(
+          this.listUnreclaimedManagedWorktrees({
+            archiveMode: "hub",
+            archiveHubUrl: hubUrl,
+          }).map((mw) => mw.creatorSessionId),
+        ),
+      ].toSorted();
+      if (
+        pendingOutboxCount > 0 ||
+        openSessionIds.length > 0 ||
+        pendingWorktreeSessionIds.length > 0
+      ) {
+        summaries.push({
+          hubUrl,
+          pendingOutboxCount,
+          openSessionIds,
+          pendingWorktreeSessionIds,
+        });
+      }
+    }
+    return summaries;
   }
 
   readPendingOutboxBatch(options: {

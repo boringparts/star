@@ -1724,46 +1724,123 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           );
 
           // Repair / configure `star setup --hub-url <offline>`:
-          // Effective Hub offline & 401 MUST still accept local execution and enqueue outbox!
-          for (const unreachableUrl of [offlineHubUrl, rejecting401Url]) {
-            const setupRes = await runSourceCliCommand({
-              cwd: ctx.repoDir,
-              env: ctx.env,
-              stdin: `${tokenA}\n`,
-              args: ["setup", "--hub-url", unreachableUrl, "--token-stdin"],
-            });
-            assert.equal(setupRes.exitCode, 0, setupRes.stderr);
+          // Effective Hub offline MUST still accept local execution and enqueue outbox!
+          const setupOfflineRes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            stdin: `${tokenA}\n`,
+            args: ["setup", "--hub-url", offlineHubUrl, "--token-stdin"],
+          });
+          assert.equal(setupOfflineRes.exitCode, 0, setupOfflineRes.stderr);
 
-            const hubInvoke = await sdkClean.invokeAndWait({
+          const hubInvokeOffline = await sdkClean.invokeAndWait({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            prompt: "resilient-under-unreachable-hub",
+          });
+          assert.equal(hubInvokeOffline.session.archiveMode, "hub");
+          assert.equal(hubInvokeOffline.session.archiveHubUrl, offlineHubUrl);
+          assert.equal(hubInvokeOffline.turn.status, "completed");
+
+          // Mismatched token fingerprint for the SAME URL degrades to local_only with archiveNotice!
+          const mismatchOfflineSdk = createStarClient({
+            cwd: ctx.repoDir,
+            env: {
+              ...ctx.env,
+              STAR_HUB_INGEST_URL: offlineHubUrl,
+              STAR_HUB_INGEST_TOKEN: tokenB,
+            },
+          });
+          const mismatchOfflineCreated = await mismatchOfflineSdk.createSession(
+            {
               harness: "mcode",
               model: "acme/shared-model",
               workspace: "inherit",
-              prompt: "resilient-under-unreachable-hub",
-            });
-            assert.equal(hubInvoke.session.archiveMode, "hub");
-            assert.equal(hubInvoke.session.archiveHubUrl, unreachableUrl);
-            assert.equal(hubInvoke.turn.status, "completed");
+            },
+          );
+          assert.equal(
+            mismatchOfflineCreated.session.archiveMode,
+            "local_only",
+          );
+          assert.equal(
+            mismatchOfflineCreated.archiveNotice?.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          assert.equal(mismatchOfflineCreated.archiveNotice?.queued, false);
 
-            // Mismatched token fingerprint for the SAME URL degrades to local_only with archiveNotice!
-            const mismatchSdk = createStarClient({
+          // Switching straight to rejecting401Url while offlineHubUrl has unfinished work must be blocked.
+          const blockedSwitch401 = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            stdin: `${tokenA}\n`,
+            args: ["setup", "--hub-url", rejecting401Url, "--token-stdin"],
+          });
+          assert.equal(blockedSwitch401.exitCode, 1);
+          assert.equal(
+            (
+              JSON.parse(blockedSwitch401.stderr) as {
+                readonly data: { readonly code: string };
+              }
+            ).data.code,
+            "HUB_SWITCH_BLOCKED",
+          );
+
+          // Also verify a rejecting 401 Hub accepts local execution and degrades mismatched token fingerprints.
+          const state401Dir = path.join(ctx.rootDir, "state-401");
+          const sock401Path = path.join(
+            path.dirname(ctx.env.STAR_SOCKET_PATH ?? ""),
+            "s401.sock",
+          );
+          const env401 = {
+            ...ctx.env,
+            STAR_STATE_DIR: state401Dir,
+            STAR_WORKTREES_DIR: path.join(ctx.rootDir, "worktrees-401"),
+            STAR_SOCKET_PATH: sock401Path,
+          };
+          const setup401Res = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: env401,
+            stdin: `${tokenA}\n`,
+            args: ["setup", "--hub-url", rejecting401Url, "--token-stdin"],
+          });
+          assert.equal(setup401Res.exitCode, 0, setup401Res.stderr);
+          const sdk401 = createStarClient({ cwd: ctx.repoDir, env: env401 });
+          try {
+            const hubInvoke401 = await sdk401.invokeAndWait({
+              harness: "mcode",
+              model: "acme/shared-model",
+              workspace: "inherit",
+              prompt: "resilient-under-401-hub",
+            });
+            assert.equal(hubInvoke401.session.archiveMode, "hub");
+            assert.equal(hubInvoke401.session.archiveHubUrl, rejecting401Url);
+            assert.equal(hubInvoke401.turn.status, "completed");
+
+            const mismatch401Sdk = createStarClient({
               cwd: ctx.repoDir,
               env: {
-                ...ctx.env,
-                STAR_HUB_INGEST_URL: unreachableUrl,
+                ...env401,
+                STAR_HUB_INGEST_URL: rejecting401Url,
                 STAR_HUB_INGEST_TOKEN: tokenB,
               },
             });
-            const mismatchCreated = await mismatchSdk.createSession({
+            const mismatch401Created = await mismatch401Sdk.createSession({
               harness: "mcode",
               model: "acme/shared-model",
               workspace: "inherit",
             });
-            assert.equal(mismatchCreated.session.archiveMode, "local_only");
+            assert.equal(mismatch401Created.session.archiveMode, "local_only");
             assert.equal(
-              mismatchCreated.archiveNotice?.code,
+              mismatch401Created.archiveNotice?.code,
               "ARCHIVE_DESTINATION_CONFLICT",
             );
-            assert.equal(mismatchCreated.archiveNotice?.queued, false);
+            assert.equal(mismatch401Created.archiveNotice?.queued, false);
+            await sdk401.closeSession({
+              sessionId: hubInvoke401.session.sessionId,
+            });
+          } finally {
+            await sdk401.stopDaemon().catch(() => {});
           }
 
           // Close existing session cleanly, then test Direction A (`ephemeral_env` daemon + clean caller).
@@ -2313,7 +2390,41 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           assert.equal(localStatusCli.exitCode, 0);
           assert.ok(localStatusCli.stdout.includes(canaries.harnessErr));
 
-          // 5. Switch node setup to Hub B & run archiveable session B, then restart daemon!
+          // 5. Close Hub A session and wait for Hub A drain before switching to Hub B.
+          const closeARes = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["close", archiveAData.sessionId],
+          });
+          assert.equal(closeARes.exitCode, 0, closeARes.stderr);
+          const hubADrainDeadline = Date.now() + 12_000;
+          let hubADrained = false;
+          while (Date.now() < hubADrainDeadline) {
+            const diagA = await ctx.readDiagnostics();
+            const resA = await fetch(
+              `${hubA.realHubUrl}/api/v2/sessions/${archiveAData.sessionId}`,
+              { headers: { authorization: `Bearer ${hubA.readToken}` } },
+            );
+            if (resA.status === 200) {
+              const detailA = (await resA.json()) as {
+                readonly session: { readonly lifecycle: string };
+              };
+              if (
+                diagA?.outbox.pendingCount === 0 &&
+                detailA.session.lifecycle === "closed"
+              ) {
+                hubADrained = true;
+                break;
+              }
+            }
+            await new Promise((r) => setTimeout(r, 60));
+          }
+          assert.equal(
+            hubADrained,
+            true,
+            "Expected Hub A session to close and drain before switching to Hub B",
+          );
+
           const setupB = await runSourceCliCommand({
             cwd: ctx.repoDir,
             env: ctx.env,
