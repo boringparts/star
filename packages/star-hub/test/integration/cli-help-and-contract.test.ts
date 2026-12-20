@@ -2035,4 +2035,32 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(trap.requestCount(), 0);
     },
   );
+
+  void it("exposes dispatched help, schema, and input validation contracts", async () => {
+    const helpRes = testRuntime({ args: ["dispatched", "--help"] });
+    assert.equal(await runCli(helpRes.runtime), 0);
+    assert.match(helpRes.stdout(), /--cursor <nextCursor>/u);
+    assert.match(helpRes.stdout(), /--limit <n>/u);
+    assert.match(helpRes.stdout(), /childArchived/u);
+
+    const schemaRes = testRuntime({ args: ["dispatched", "--schema"] });
+    assert.equal(await runCli(schemaRes.runtime), 0);
+    const summary = schemaSummaryDocSchema.parse(
+      JSON.parse(schemaRes.stdout()),
+    );
+    assert.ok(summary.examples.length >= 1);
+
+    const inputRes = testRuntime({ args: ["dispatched", "--schema=input"] });
+    assert.equal(await runCli(inputRes.runtime), 0);
+    const inputDoc = schemaInputDocSchema.parse(JSON.parse(inputRes.stdout()));
+    assert.ok(inputDoc.fields.some((f) => f.key === "id"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "cursor"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "limit"));
+
+    const badLimitRes = testRuntime({
+      args: ["dispatched", "ses_1", "--limit", "0"],
+    });
+    assert.equal(await runCli(badLimitRes.runtime), 2);
+    assert.equal(badLimitRes.stdout(), "");
+  });
 });

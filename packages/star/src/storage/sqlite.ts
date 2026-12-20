@@ -1684,15 +1684,156 @@ export class StarStorage {
     }
   }
 
+  #canEmitOriginToHubInTx(
+    originArchiveMode: string | undefined,
+    originArchiveHubUrl: string | undefined,
+    targetHubUrl: string,
+  ): boolean {
+    const canonicalTarget = canonicalizeOptionalHubUrl(targetHubUrl);
+    if (canonicalTarget === undefined || originArchiveMode !== "hub") {
+      return false;
+    }
+    const canonicalOrigin = canonicalizeOptionalHubUrl(originArchiveHubUrl);
+    return canonicalOrigin !== undefined && canonicalOrigin === canonicalTarget;
+  }
+
+  #isSessionArchivedToTargetHubInTx(
+    sessionId: string,
+    canonicalTargetHubUrl: string,
+  ): boolean {
+    const raw = this.#db
+      .prepare(
+        "SELECT archive_mode, archive_hub_url FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (raw === undefined) {
+      return false;
+    }
+    const row = asPlainRow(raw);
+    const mode = optStr(row, "archive_mode");
+    const url = canonicalizeOptionalHubUrl(optStr(row, "archive_hub_url"));
+    return mode === "hub" && url === canonicalTargetHubUrl;
+  }
+
+  #listNonTargetWorktreeUserIdsInTx(
+    worktreePath: string,
+    canonicalTargetHubUrl: string,
+  ): string[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT s.session_id, s.archive_mode, s.archive_hub_url
+         FROM managed_worktrees mw
+         JOIN worktree_users wu ON wu.worktree_id = mw.worktree_id
+         JOIN sessions s ON s.session_id = wu.session_id
+         WHERE mw.worktree_path = ?`,
+      )
+      .all(worktreePath)
+      .map(asPlainRow);
+    const hidden: string[] = [];
+    for (const row of rows) {
+      const sid = reqStr(row, "session_id");
+      const mode = optStr(row, "archive_mode");
+      const url = canonicalizeOptionalHubUrl(optStr(row, "archive_hub_url"));
+      if (mode !== "hub" || url !== canonicalTargetHubUrl) {
+        hidden.push(sid);
+      }
+    }
+    return hidden;
+  }
+
+  #scrubWorktreeRetentionDetailForHubInTx(options: {
+    readonly worktreePath: string | undefined;
+    readonly retentionReason: WorktreeRetentionReason | undefined;
+    readonly detail: string | undefined;
+    readonly canonicalTargetHubUrl: string;
+  }): string | undefined {
+    const { worktreePath, retentionReason, detail, canonicalTargetHubUrl } =
+      options;
+    if (detail === undefined || worktreePath === undefined) {
+      return detail;
+    }
+    const hiddenIds = this.#listNonTargetWorktreeUserIdsInTx(
+      worktreePath,
+      canonicalTargetHubUrl,
+    );
+    if (!hiddenIds.some((sid) => detail.includes(sid))) {
+      return detail;
+    }
+    if (retentionReason === "explicit_keep") {
+      return `Retained worktree at '${worktreePath}': keepWorktree is enabled.`;
+    }
+    if (retentionReason === "shared_in_use") {
+      return `Retained worktree at '${worktreePath}': still in use by active session(s).`;
+    }
+    return `Retained worktree at '${worktreePath}': ${retentionReason ?? "retained"}.`;
+  }
+
+  #scrubWorkspaceForHubInTx(options: {
+    readonly workspace: Workspace;
+    readonly worktreePathHint: string | undefined;
+    readonly canonicalTargetHubUrl: string;
+  }): Workspace {
+    const { workspace, worktreePathHint, canonicalTargetHubUrl } = options;
+    let changed = false;
+    let creatorSessionId = workspace.creatorSessionId;
+    if (
+      creatorSessionId !== undefined &&
+      !this.#isSessionArchivedToTargetHubInTx(
+        creatorSessionId,
+        canonicalTargetHubUrl,
+      )
+    ) {
+      creatorSessionId = undefined;
+      changed = true;
+    }
+    let activeUserSessionIds = workspace.activeUserSessionIds;
+    if (activeUserSessionIds !== undefined) {
+      const filtered = activeUserSessionIds.filter((sid) =>
+        this.#isSessionArchivedToTargetHubInTx(sid, canonicalTargetHubUrl),
+      );
+      if (filtered.length !== activeUserSessionIds.length) {
+        activeUserSessionIds = filtered.length > 0 ? filtered : undefined;
+        changed = true;
+      }
+    }
+    const scrubbedDetail = this.#scrubWorktreeRetentionDetailForHubInTx({
+      worktreePath: worktreePathHint ?? workspace.worktreePath,
+      retentionReason: workspace.worktreeRetainedReason,
+      detail: workspace.worktreeRetainedDetail,
+      canonicalTargetHubUrl,
+    });
+    if (scrubbedDetail !== workspace.worktreeRetainedDetail) {
+      changed = true;
+    }
+    if (!changed) {
+      return workspace;
+    }
+    const {
+      creatorSessionId: _omittedCreator,
+      activeUserSessionIds: _omittedActiveUsers,
+      worktreeRetainedDetail: _omittedDetail,
+      ...rest
+    } = workspace;
+    return {
+      ...rest,
+      ...(creatorSessionId !== undefined ? { creatorSessionId } : {}),
+      ...(activeUserSessionIds !== undefined ? { activeUserSessionIds } : {}),
+      ...(scrubbedDetail !== undefined
+        ? { worktreeRetainedDetail: scrubbedDetail }
+        : {}),
+    };
+  }
+
   #enqueueWorktreeReclamationFactInTx(
     mw: ManagedWorktreeRecord,
     observedAt: string,
   ): boolean {
     const targetHubUrl = this.#getSessionHubUrlInTx(mw.creatorSessionId);
+    const canonicalTargetHubUrl = canonicalizeOptionalHubUrl(targetHubUrl);
     if (
-      targetHubUrl === undefined ||
+      canonicalTargetHubUrl === undefined ||
       mw.archiveMode !== "hub" ||
-      mw.archiveHubUrl !== targetHubUrl
+      canonicalizeOptionalHubUrl(mw.archiveHubUrl) !== canonicalTargetHubUrl
     ) {
       return false;
     }
@@ -1713,23 +1854,31 @@ export class StarStorage {
       mw.retentionReason !== undefined &&
       mw.retentionReason !== "shared_in_use"
     ) {
+      const rawDetail =
+        mw.retentionDetail !== undefined && mw.retentionDetail.length > 0
+          ? mw.retentionDetail
+          : `Retained worktree at '${mw.worktreePath}' (${mw.retentionReason}).`;
+      const retentionDetail =
+        this.#scrubWorktreeRetentionDetailForHubInTx({
+          worktreePath: mw.worktreePath,
+          retentionReason: mw.retentionReason,
+          detail: rawDetail,
+          canonicalTargetHubUrl,
+        }) ?? rawDetail;
       payload = {
         worktreePath: mw.worktreePath,
         ...(mw.repoRoot.length > 0 ? { repoRoot: mw.repoRoot } : {}),
         ...(mw.baseCommit.length > 0 ? { baseCommit: mw.baseCommit } : {}),
         outcome: "retained",
         retentionReason: mw.retentionReason,
-        retentionDetail:
-          mw.retentionDetail !== undefined && mw.retentionDetail.length > 0
-            ? mw.retentionDetail
-            : `Retained worktree at '${mw.worktreePath}' (${mw.retentionReason}).`,
+        retentionDetail,
       };
     } else {
       return false;
     }
 
     this.#enqueueArchiveFactInTx({
-      targetHubUrl,
+      targetHubUrl: canonicalTargetHubUrl,
       sessionId: mw.creatorSessionId,
       factType: "worktree_reclamation",
       objectId: mw.creatorSessionId,
@@ -1766,7 +1915,8 @@ export class StarStorage {
 
   #enqueueSessionByIdInTx(sessionId: string, createdAt: string): void {
     const targetHubUrl = this.#getSessionHubUrlInTx(sessionId);
-    if (targetHubUrl === undefined) {
+    const canonicalTargetHubUrl = canonicalizeOptionalHubUrl(targetHubUrl);
+    if (canonicalTargetHubUrl === undefined) {
       return;
     }
     const rowRaw = this.#db
@@ -1775,15 +1925,38 @@ export class StarStorage {
     if (rowRaw === undefined) {
       return;
     }
-    const session = this.#projectSession(asPlainRow(rowRaw));
+    const row = asPlainRow(rowRaw);
+    const session = this.#projectSession(row);
+    // Freeze dual-end same-Hub visibility at outbox enqueue time so local-only
+    // parents, turns, or shared-worktree sibling session IDs never leak to Hub.
+    const allowOriginForHub =
+      session.dispatchOrigin !== undefined &&
+      this.#canEmitOriginToHubInTx(
+        optStr(row, "dispatch_origin_archive_mode"),
+        optStr(row, "dispatch_origin_archive_hub_url"),
+        canonicalTargetHubUrl,
+      );
+    const { dispatchOrigin: _omittedOrigin, ...sessionWithoutOrigin } = session;
+    const scrubbedWorkspace = this.#scrubWorkspaceForHubInTx({
+      workspace: session.workspace,
+      worktreePathHint:
+        optStr(row, "inherited_worktree_path") ??
+        session.workspace.worktreePath,
+      canonicalTargetHubUrl,
+    });
+    const payload: AgentSession = {
+      ...sessionWithoutOrigin,
+      workspace: scrubbedWorkspace,
+      ...(allowOriginForHub ? { dispatchOrigin: session.dispatchOrigin } : {}),
+    };
     this.#enqueueArchiveFactInTx({
-      targetHubUrl,
+      targetHubUrl: canonicalTargetHubUrl,
       sessionId,
       factType: "session_state",
       objectId: session.sessionId,
       observedAt: createdAt,
       subject: { sessionId: session.sessionId },
-      payload: session,
+      payload,
     });
   }
 
@@ -1797,19 +1970,19 @@ export class StarStorage {
     const row = asPlainRow(rowRaw);
     const turn = this.#projectTurn(row);
     const targetHubUrl = this.#getSessionHubUrlInTx(turn.sessionId);
-    if (targetHubUrl === undefined) {
+    const canonicalTargetHubUrl = canonicalizeOptionalHubUrl(targetHubUrl);
+    if (canonicalTargetHubUrl === undefined) {
       return;
     }
     const promptBlobHash = optStr(row, "prompt_blob_hash");
     const resultBlobHash = optStr(row, "result_blob_hash");
-    const originArchiveMode = optStr(row, "dispatch_origin_archive_mode");
-    const originArchiveHubUrl = canonicalizeOptionalHubUrl(
-      optStr(row, "dispatch_origin_archive_hub_url"),
-    );
     const allowOriginForHub =
       turn.dispatchOrigin !== undefined &&
-      originArchiveMode === "hub" &&
-      originArchiveHubUrl === targetHubUrl;
+      this.#canEmitOriginToHubInTx(
+        optStr(row, "dispatch_origin_archive_mode"),
+        optStr(row, "dispatch_origin_archive_hub_url"),
+        canonicalTargetHubUrl,
+      );
     const { dispatchOrigin: _omittedOrigin, ...turnWithoutOrigin } = turn;
     const payload: TurnObservationPayload = {
       ...turnWithoutOrigin,
@@ -1822,7 +1995,7 @@ export class StarStorage {
         : {}),
     };
     this.#enqueueArchiveFactInTx({
-      targetHubUrl,
+      targetHubUrl: canonicalTargetHubUrl,
       sessionId: turn.sessionId,
       factType: "turn_observation",
       objectId: turn.turnId,

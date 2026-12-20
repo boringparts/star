@@ -1,5 +1,6 @@
 import {
   hubDiagnosticsSchema,
+  hubDispatchedPageResponseSchema,
   hubExportJsonlQuerySchema,
   hubMilestonesListResponseSchema,
   hubModelsResponseSchema,
@@ -21,6 +22,7 @@ import {
   turnsPageResponseSchema,
   type AgentSessionSummaryStatus,
   type HubDiagnostics,
+  type HubDispatchedPageResponse,
   type HubMilestonesListResponse,
   type HubModelsResponse,
   type HubNodeDetailResponse,
@@ -769,6 +771,50 @@ async function executeScopedHubQuery<T>(options: {
     return second;
   }
   return first;
+}
+
+/** Queries `GET /api/v2/{sessions/:id|turns/:id}/dispatched` via `hc<HubApi>` with prefix-hint fallback. */
+export async function executeDispatchedCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly id: string;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubDispatchedPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const query = {
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      };
+      const init = requestInit(headers, signal);
+      return executeScopedHubQuery({
+        id: input.id,
+        fetchBySession: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v2.sessions[
+              ":sessionId"
+            ].dispatched.$get({ param: { sessionId: input.id }, query }, init),
+            baseUrl,
+            signal,
+            schema: hubDispatchedPageResponseSchema,
+          }),
+        fetchByTurn: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v2.turns[":turnId"].dispatched.$get(
+              { param: { turnId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: hubDispatchedPageResponseSchema,
+          }),
+      });
+    },
+  );
 }
 
 /** Queries `GET /api/v2/{sessions/:id|turns/:id}/ledger` via `hc<HubApi>` with prefix-hint fallback. */

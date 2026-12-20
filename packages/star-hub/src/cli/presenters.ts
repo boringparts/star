@@ -1,8 +1,10 @@
 import { text } from "@boringparts/cli-contract";
 import {
   transcriptRecordSchema,
+  type DispatchOrigin,
   type HarnessHealth,
   type HubDiagnostics,
+  type HubDispatchedPageResponse,
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
@@ -167,10 +169,26 @@ function formatTurnTargetAndErrorLines(
   return lines;
 }
 
+function formatDispatchOriginLine(
+  origin: DispatchOrigin | undefined,
+): string[] {
+  if (origin === undefined) {
+    return [];
+  }
+  const turnLabel =
+    origin.turnId !== undefined
+      ? `turn=${toSingleSafeLine(origin.turnId, origin.turnId)}`
+      : "(turn unknown)";
+  return [
+    `DispatchOrigin: session=${toSingleSafeLine(origin.sessionId, origin.sessionId)} ${turnLabel}`,
+  ];
+}
+
 function formatTurnDetailLines(turn: Turn): string[] {
   const lines = [
     `DaemonVersion: ${turn.daemonVersion !== undefined ? toSingleSafeLine(turn.daemonVersion, "-") : "unknown"}`,
     `ReplyDelivery: ${turn.replyDeliveryStatus}${turn.replyDeliveryDetail !== undefined ? ` - ${toSingleSafeLine(turn.replyDeliveryDetail, turn.replyDeliveryDetail)}` : ""}`,
+    ...formatDispatchOriginLine(turn.dispatchOrigin),
     ...formatTurnTargetAndErrorLines(turn, ""),
   ];
   if (turn.observationGaps !== undefined && turn.observationGaps.length > 0) {
@@ -654,6 +672,7 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
     `RequestedTarget: ${toSingleSafeLine(`${s.executionTarget.harness}/${s.executionTarget.model}`, "-")} effort=${s.executionTarget.effort ?? "-"} (${s.effortSelection})`,
     `ObservedTarget: provider=${obs?.provider ?? "-"} model=${toSingleSafeLine(obs?.model, "-")} effort=${obs?.effort ?? "-"} version=${obs?.harnessVersion ?? "-"} nativeSession=${obs?.nativeSessionId ?? "-"}`,
   ];
+  lines.push(...formatDispatchOriginLine(s.dispatchOrigin));
   lines.push(...formatWorkspaceLines(s.workspace));
   lines.push(
     `Counts: turns=${String(payload.turnsCount)} toolCalls=${String(payload.toolCallsCount)} transcriptEntries=${String(payload.transcriptEntriesCount)} transcriptGaps=${String(payload.transcriptGapsCount)} milestones=${String(payload.milestonesCount)} usageLedger=${String(payload.usageLedgerCount)}`,
@@ -667,6 +686,7 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
   }
   const inspectTargets = [
     `star-hub session-history ${s.sessionId}`,
+    `star-hub dispatched ${s.sessionId}`,
     `star-hub turns ${s.sessionId}`,
     ...(payload.latestTurn !== undefined
       ? [`star-hub turn ${payload.latestTurn.turnId}`]
@@ -747,8 +767,34 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
     `Counts: toolCalls=${String(payload.toolCallsCount)} transcriptEntries=${String(payload.transcriptEntriesCount)} transcriptGaps=${String(payload.transcriptGapsCount)} milestones=${String(payload.milestonesCount)} usageLedger=${String(payload.usageLedgerCount)}`,
   );
   lines.push(
-    `InspectMore: star-hub turn-history ${t.turnId} | star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub session ${ctx.sessionId}`,
+    `InspectMore: star-hub turn-history ${t.turnId} | star-hub dispatched ${t.turnId} | star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub session ${ctx.sessionId}`,
   );
+  return text.lines(lines);
+}
+
+/** Formats paginated reverse nested-dispatch entries for a parent session or turn. */
+export function presentDispatchedText(payload: HubDispatchedPageResponse) {
+  const lines: [string, ...string[]] = [
+    `Dispatched (scope=${payload.scope} id=${payload.scopeId} count=${String(payload.items.length)}):`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No nested dispatches recorded for this parent.");
+  } else {
+    for (const item of payload.items) {
+      const childTurnPart =
+        item.childTurnId !== undefined ? ` childTurn=${item.childTurnId}` : "";
+      const parentTurnPart =
+        item.parentTurnId !== undefined
+          ? ` parentTurn=${item.parentTurnId}`
+          : " parentTurn=unknown";
+      lines.push(
+        `  child=${item.childSessionId}${childTurnPart} parent=${item.parentSessionId}${parentTurnPart} node=${item.nodeId} observedAt=${item.observedAt} fact=${item.sourceFactId} childArchived=${String(item.childArchived)}`,
+      );
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
   return text.lines(lines);
 }
 
