@@ -898,7 +898,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         subject: { ticketGraphId: graphA },
         payload: {
           observationId: "obs_tg_a_manual",
-          operation: "create",
+          operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
             ticketGraphId: graphA,
@@ -997,7 +997,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         subject: { ticketGraphId: graphA },
         payload: {
           observationId: "obs_tg_a_late_turn",
-          operation: "create",
+          operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           completeness: "partial_write",
           ticketChangeOrigin: {
@@ -1028,7 +1028,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         subject: { ticketGraphId: graphB },
         payload: {
           observationId: "obs_tg_b_other",
-          operation: "create",
+          operation: "status",
           replica: { copyRoot: "/wt-other", configPath: "star-tickets.json" },
           completeness: "partial_write",
           ticketChangeOrigin: {
@@ -1398,7 +1398,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             subject: { ticketGraphId: graphMulti },
             payload: {
               observationId: "obs_mw_1",
-              operation: "create",
+              operation: "status",
               replica: { copyRoot: "/wt", configPath: "star-tickets.json" },
               completeness: "partial_write",
               ticketChangeOrigin: {
@@ -1428,7 +1428,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             subject: { ticketGraphId: graphMulti },
             payload: {
               observationId: "obs_mw_2",
-              operation: "create",
+              operation: "status",
               replica: { copyRoot: "/wt", configPath: "star-tickets.json" },
               completeness: "partial_write",
               ticketChangeOrigin: {
@@ -1458,7 +1458,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             subject: { ticketGraphId: graphMulti },
             payload: {
               observationId: "obs_mw_3",
-              operation: "create",
+              operation: "status",
               replica: { copyRoot: "/wt", configPath: "star-tickets.json" },
               completeness: "partial_write",
               ticketChangeOrigin: {

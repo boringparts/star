@@ -4387,7 +4387,7 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(
       protocolExports.ticketGraphObservationFactPayloadSchema.safeParse({
         ...basePayload,
-        operation: "create",
+        operation: "status",
         completeness: "partial_write",
         manifestTicketIds: ["01"],
       }).success,
@@ -4404,6 +4404,11 @@ void describe("@star/protocol domain contracts", () => {
     );
     assert.equal(
       protocolExports.ticketObservationOperationSchema.safeParse("fork_id")
+        .success,
+      false,
+    );
+    assert.equal(
+      protocolExports.ticketObservationOperationSchema.safeParse("create")
         .success,
       false,
     );

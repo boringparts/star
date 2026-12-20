@@ -124,7 +124,7 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         ticketGraphId: graphId,
         payload: {
           observationId: "obs_000000000000000000000002",
-          operation: "create",
+          operation: "status",
           replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
           graphConfig: {
             ticketGraphId: graphId,

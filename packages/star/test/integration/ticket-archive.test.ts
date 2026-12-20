@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   chownSync,
@@ -697,31 +697,57 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         }
       }
       assert.ok(partialBatchFactId !== undefined);
-      writeFileSync(path.join(repoBIssues, "batch-blocker"), "blocker", "utf8");
-
-      // File write failure via CLI text output is clearly distinct from history gaps and queued archive.
-      const fileFailRes = await runNodeCli({
-        entry: STAR_CLI_ENTRY,
-        args: [
-          "tickets",
-          "create",
-          "--id",
-          "06",
-          "--status",
-          "open",
-          "--filename",
-          "batch-blocker/06.md",
-          "--body",
-          "# Write fail 06",
-          "--output",
-          "text",
-        ],
-        cwd: repoB,
-        env: baseEnv,
-      });
-      assert.equal(fileFailRes.code, 1);
-      assert.match(fileFailRes.stderr, /TICKET_STORAGE_ERROR/u);
-      assert.match(fileFailRes.stderr, /Archive: queued/u);
+      const p06 = path.join(repoBIssues, "06.md");
+      writeFileSync(
+        p06,
+        '---\nid: "06"\nstatus: "open"\nblocked_by: []\n---\n\n# Write fail 06\n',
+        "utf8",
+      );
+      const original06Mode = statSync(p06).mode & 0o777;
+      try {
+        chmodSync(p06, 0o444);
+        if (isRoot) {
+          for (const target of ownedForCaller) {
+            if (existsSync(target)) {
+              chownSync(target, 65534, 65534);
+            }
+          }
+        }
+        // File write failure via CLI text output is clearly distinct from history gaps and queued archive.
+        const fileFailRes = spawnSync(
+          process.execPath,
+          [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            STAR_CLI_ENTRY,
+            "tickets",
+            "status",
+            "06",
+            "--status",
+            "in_progress",
+            "--output",
+            "text",
+          ],
+          {
+            cwd: repoB,
+            env: baseEnv,
+            encoding: "utf8",
+            ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
+          },
+        );
+        assert.equal(fileFailRes.status, 1);
+        assert.match(fileFailRes.stderr, /TICKET_STORAGE_ERROR/u);
+        assert.match(fileFailRes.stderr, /Archive: queued/u);
+      } finally {
+        chmodSync(p06, original06Mode || 0o644);
+        if (isRoot) {
+          for (const target of ownedForCaller) {
+            if (existsSync(target)) {
+              chownSync(target, 0, 0);
+            }
+          }
+        }
+      }
 
       // Distinguish local history gap from queued archive when tickets.sqlite is replaced by a directory?
       // (Avoid chmod issues when running as root; a regular directory at tickets.sqlite triggers TICKET_HISTORY_UNAVAILABLE deterministically!)

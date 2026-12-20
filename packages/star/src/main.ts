@@ -58,12 +58,10 @@ import {
   executeSetupCommand,
   executeStatusCommand,
   executeTicketsCheckCommand,
-  executeTicketsCreateCommand,
   executeTicketsDepsCommand,
   executeTicketsHistoryCommand,
   executeTicketsInitCommand,
   executeTicketsListCommand,
-  executeTicketsShowCommand,
   executeTicketsStatusCommand,
   executeTicketsSyncCommand,
   executeToolCommand,
@@ -95,12 +93,10 @@ import {
   presentModelsText,
   presentQuotaText,
   presentTicketsCheckText,
-  presentTicketsCreateText,
   presentTicketsDepsText,
   presentTicketsHistoryText,
   presentTicketsInitText,
   presentTicketsListText,
-  presentTicketsShowText,
   presentTicketsStatusText,
   presentTicketsSyncText,
 } from "./cli/presenters.ts";
@@ -155,8 +151,6 @@ import {
   ticketFailurePayloadSchema,
   ticketsCheckInputSchema,
   ticketsCheckOutputSchema,
-  ticketsCreateInputSchema,
-  ticketsCreateOutputSchema,
   ticketsDepsInputSchema,
   ticketsDepsOutputSchema,
   ticketsHistoryInputSchema,
@@ -165,8 +159,6 @@ import {
   ticketsInitOutputSchema,
   ticketsListInputSchema,
   ticketsListOutputSchema,
-  ticketsShowInputSchema,
-  ticketsShowOutputSchema,
   ticketsStatusInputSchema,
   ticketsStatusOutputSchema,
   ticketsSyncInputSchema,
@@ -5824,13 +5816,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "tickets",
         description:
-          "Initialize, check, create, inspect, list, update, and query local history for Markdown ticket graphs.",
+          "Initialize, check, list, update, sync, and query local history for hand-authored Markdown ticket graphs.",
         helpSupplement: text.lines([
           "Local-only operation:",
           "  All `star tickets` subcommands read and write the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`, storing local operation history outside the project in this node's local ticket history storage. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  Author ticket Markdown files directly inside `ticketsDir` with YAML frontmatter containing string `id` (leading zeros preserved: `01` and `1` are distinct tickets), `status`, and optional `blocked_by`. Run `star tickets check` to validate IDs, references, and cycles; run `star tickets list` (with optional `--filter unblocked|blocked`) to locate each ticket's `filePath` and read the file directly; run `star tickets sync` on demand after manual edits to record the current copy (sync records when a version was observed and does not prove initial authorship).",
           "  Hub reporting & transcript boundary: ticket changes upload according to the node reporting setting active when each write runs; a write-origin link (`ticketChangeOrigin`) uploads only when both the originating turn/session and the ticket write report to the same Hub (never backfilled after later setting changes). Ticket text pasted into prompts or emitted by harness tool output is archived verbatim inside that session's transcript; Star never rewrites transcript text or infers `ticketChangeOrigin` from it.",
           "  Managed sub-agents (`STAR_MANAGED=1`) may run `star tickets` directly without `--allow-nested-dispatch` (except `history --turn`, which requires nested dispatch authorization); doing so never grants session control, `setup`/`daemon` access, or `star-hub` access.",
-          "  Queries (`check`, `list`, `show`, `history`) are strictly read-only and never add history observations.",
+          "  Queries (`check`, `list`, `history`) are strictly read-only and never add history observations.",
           "  Ticket IDs are preserved verbatim as strings (leading zeros matter: `01` and `1` are distinct tickets). References inside ticket bodies (paths, URLs, commit hashes) are preserved unchanged and never accessed.",
           "  Legacy Tickets 2.0 configurations and ticket files lacking `id` are rejected with `UNSUPPORTED_LEGACY_TICKET_FORMAT` without modifying original files.",
           "  Run `star tickets --schema` for this group directory or `star tickets <subcommand> --schema` for a command summary.",
@@ -6078,303 +6071,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   conflict: formatTicketFailurePayloadText,
                   storageError: formatTicketFailurePayloadText,
                   rejected: formatTicketFailurePayloadText,
-                },
-              }),
-            },
-          };
-        },
-      }),
-
-      ...define.command("ticketsCreate")({
-        kind: "command",
-        parent: "tickets",
-        name: "create",
-        description:
-          "Create a single Markdown ticket with an explicit or auto-assigned ticket ID.",
-        helpSupplement: text.lines([
-          "Writes a single Markdown file with explicit string `id` (preserving leading zeros), `status`, and `blocked_by` frontmatter.",
-          "Fails without modifying existing files if the requested ticket ID or target filename already exists. Body references (paths, URLs, commit hashes) are preserved verbatim and never accessed.",
-        ]),
-        fields: {
-          config: {
-            kind: "valueOption",
-            longOption: "--config",
-            placeholder: "path",
-            description:
-              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
-          },
-          id: {
-            kind: "valueOption",
-            longOption: "--id",
-            placeholder: "ticketId",
-            description:
-              "Explicit ticket ID (leading zeros preserved; auto-assigned when omitted).",
-          },
-          status: {
-            kind: "valueOption",
-            longOption: "--status",
-            placeholder: "status",
-            description: "Initial status string for the ticket.",
-          },
-          blockedBy: {
-            kind: "repeatableOption",
-            longOption: "--blocked-by",
-            placeholder: "ticketId",
-            description:
-              "Direct prerequisite ticket ID (repeat for multiple prerequisites).",
-          },
-          body: {
-            kind: "valueOption",
-            longOption: "--body",
-            placeholder: "markdown",
-            description:
-              "Markdown body text for the ticket (mutually exclusive with --body-stdin).",
-          },
-          bodyStdin: {
-            kind: "flag",
-            longOption: "--body-stdin",
-            description:
-              "Read raw Markdown ticket body verbatim from piped or redirected stdin (mutually exclusive with --body).",
-          },
-          filename: {
-            kind: "valueOption",
-            longOption: "--filename",
-            placeholder: "relPath",
-            description:
-              "Optional relative POSIX '.md' path inside ticketsDir (default: <id>.md).",
-          },
-        },
-        usageConstraints: [
-          {
-            kind: "count",
-            fields: ["status"],
-            min: 1,
-            max: 1,
-          },
-          {
-            kind: "count",
-            fields: ["body", "bodyStdin"],
-            max: 1,
-          },
-        ],
-        examples: [
-          {
-            input: {
-              id: "01",
-              status: "open",
-              body: "# First ticket\n",
-            },
-          },
-          {
-            input: {
-              status: "open",
-              blockedBy: ["01"],
-              bodyStdin: true,
-            },
-          },
-        ],
-        input: ticketsCreateInputSchema,
-        outputs: (mode) => {
-          const execution = mode.atomic({
-            success: {
-              kind: "data",
-              variants: {
-                created: {
-                  description: "Ticket Markdown file created",
-                  exitCode: 0,
-                  schema: ticketsCreateOutputSchema,
-                },
-              },
-            },
-            failures: {
-              managedForbidden: {
-                description: "Caller is forbidden from running this command",
-                exitCode: 1,
-                schema: cliFailurePayloadSchema,
-              },
-              notFound: {
-                description: "Ticket graph configuration was not found",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              unsupportedFormat: {
-                description:
-                  "Legacy Tickets 2.0 configuration or ticket file is unsupported",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              conflict: {
-                description:
-                  "Ticket ID or target file already exists, or graph has duplicate IDs",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              storageError: {
-                description: "Filesystem read or write failed",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              aborted: {
-                description: "Reading ticket body from stdin was aborted",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              rejected: {
-                description:
-                  "Invalid ticket input, config, or existing ticket Markdown",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-            },
-            handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeTicketsCreateCommand(
-                dependencies,
-                input,
-              );
-              if (res.kind === "aborted") {
-                return outcome.failure.aborted({
-                  code: res.code,
-                  message: res.message,
-                });
-              }
-              if (res.kind === "failure") {
-                return mapTicketCommandFailure(res, outcome);
-              }
-              return outcome.data.created(res.data);
-            },
-          });
-
-          return {
-            default: "structured",
-            modes: {
-              structured: execution.structured({
-                description: "Machine-readable structured result",
-              }),
-              text: execution.text({
-                description: "Human-readable English text",
-                success: {
-                  created: presentTicketsCreateText,
-                },
-                failures: {
-                  managedForbidden: formatFailureTextLine,
-                  notFound: formatTicketFailurePayloadText,
-                  unsupportedFormat: formatTicketFailurePayloadText,
-                  conflict: formatTicketFailurePayloadText,
-                  storageError: formatTicketFailurePayloadText,
-                  aborted: formatFailureTextLine,
-                  rejected: formatTicketFailurePayloadText,
-                },
-              }),
-            },
-          };
-        },
-      }),
-
-      ...define.command("ticketsShow")({
-        kind: "command",
-        parent: "tickets",
-        name: "show",
-        description:
-          "Read a single ticket by exact ticket ID without rewriting any file.",
-        helpSupplement: text.lines([
-          "Strictly read-only: scans `ticketsDir` recursively by frontmatter `id` (leading zeros preserved: `01` and `1` are distinct) so tickets remain addressable after edits, title changes, or moves inside `ticketsDir`.",
-          "Reports `blockedBy`, `unfinishedDirectPrerequisites`, `completed`, and raw `body`.",
-        ]),
-        fields: {
-          ticketId: {
-            kind: "positional",
-            placeholder: "ticketId",
-            description: "Exact ticket ID (leading zeros preserved).",
-          },
-          config: {
-            kind: "valueOption",
-            longOption: "--config",
-            placeholder: "path",
-            description:
-              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
-          },
-        },
-        examples: [
-          {
-            input: {
-              ticketId: "01",
-            },
-          },
-        ],
-        input: ticketsShowInputSchema,
-        outputs: (mode) => {
-          const execution = mode.atomic({
-            success: {
-              kind: "data",
-              variants: {
-                found: {
-                  description: "Ticket record read from disk",
-                  exitCode: 0,
-                  schema: ticketsShowOutputSchema,
-                },
-              },
-            },
-            failures: {
-              managedForbidden: {
-                description: "Caller is forbidden from running this command",
-                exitCode: 1,
-                schema: cliFailurePayloadSchema,
-              },
-              notFound: {
-                description: "Ticket graph config or ticket ID was not found",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              unsupportedFormat: {
-                description:
-                  "Legacy Tickets 2.0 configuration or ticket file is unsupported",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              conflict: {
-                description: "Duplicate ticket ID detected in graph",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              storageError: {
-                description: "Filesystem read failed",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              rejected: {
-                description:
-                  "Invalid ticket ID, config, or ticket Markdown file",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-            },
-            handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeTicketsShowCommand(dependencies, input);
-              if (res.kind === "failure") {
-                return mapTicketCommandFailure(res, outcome);
-              }
-              return outcome.data.found(res.data);
-            },
-          });
-
-          return {
-            default: "structured",
-            modes: {
-              structured: execution.structured({
-                description: "Machine-readable structured result",
-              }),
-              text: execution.text({
-                description: "Human-readable English text",
-                success: {
-                  found: presentTicketsShowText,
-                },
-                failures: {
-                  managedForbidden: formatFailureTextLine,
-                  notFound: formatFailureTextLine,
-                  unsupportedFormat: formatFailureTextLine,
-                  conflict: formatFailureTextLine,
-                  storageError: formatFailureTextLine,
-                  rejected: formatFailureTextLine,
                 },
               }),
             },

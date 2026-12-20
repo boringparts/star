@@ -67,7 +67,6 @@ export const MAX_TICKET_HISTORY_LIMIT = 200;
  * establish ticket authorship.
  */
 export const TICKET_WRITE_OPERATIONS = new Set<TicketObservationOperation>([
-  "create",
   "status",
   "deps",
 ]);
@@ -277,13 +276,6 @@ function initializeTicketsSchema(db: DatabaseSync): void {
       latest_completed_statuses_json TEXT NOT NULL,
       first_seen_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    ) STRICT;
-
-    CREATE TABLE IF NOT EXISTS ticket_id_registry (
-      ticket_graph_id TEXT NOT NULL,
-      ticket_id TEXT NOT NULL,
-      first_seen_at TEXT NOT NULL,
-      PRIMARY KEY (ticket_graph_id, ticket_id)
     ) STRICT;
 
     CREATE TABLE IF NOT EXISTS ticket_content_blobs (
@@ -701,28 +693,6 @@ function sanitizeObservationDetails(
   return Object.keys(clean).length > 0 ? clean : undefined;
 }
 
-export function loadKnownTicketIds(
-  stateDirRealpath: string,
-  ticketGraphId: string,
-): Set<string> {
-  return (
-    withReadOnlyTicketsDb(stateDirRealpath, (db) => {
-      const rows = db
-        .prepare(
-          "SELECT ticket_id FROM ticket_id_registry WHERE ticket_graph_id = ?",
-        )
-        .all(ticketGraphId) as readonly { readonly ticket_id?: unknown }[];
-      const ids = new Set<string>();
-      for (const row of rows) {
-        if (typeof row.ticket_id === "string") {
-          ids.add(row.ticket_id);
-        }
-      }
-      return ids;
-    }) ?? new Set<string>()
-  );
-}
-
 export function recordTicketObservation(
   context: TicketHistoryContext,
   input: RecordTicketObservationInput,
@@ -866,13 +836,6 @@ export function recordTicketObservation(
       cleanDetails !== undefined ? JSON.stringify(cleanDetails) : null,
     );
 
-    const insertRegistry = db.prepare(
-      `INSERT OR IGNORE INTO ticket_id_registry (
-        ticket_graph_id,
-        ticket_id,
-        first_seen_at
-      ) VALUES (?, ?, ?)`,
-    );
     const insertBlob = db.prepare(
       `INSERT OR IGNORE INTO ticket_content_blobs (
         content_hash,
@@ -904,13 +867,6 @@ export function recordTicketObservation(
         const bytes = Buffer.from(item.content, "utf8");
         contentHash = sha256BufferHex(bytes);
         insertBlob.run(contentHash, bytes.byteLength, bytes);
-      }
-      if (
-        item.fileState === "written" ||
-        item.fileState === "unchanged" ||
-        item.fileState === "observed"
-      ) {
-        insertRegistry.run(input.ticketGraphId, item.ticketId, observedAt);
       }
       const cleanMeta = sanitizeItemMetadata(item.metadata);
       const cleanErr = sanitizeHistoryError(item.error);
