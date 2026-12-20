@@ -472,27 +472,5 @@ void describe("CLI ticket write result presenters", () => {
         "  04  open (not_attempted)  fileState=not_attempted  historyState=not_attempted  file=/repo/issues/04.md",
       ]),
     );
-
-    const legacyBatchDoc = formatTicketFailureText(
-      "[TICKET_STORAGE_ERROR] Batch write failed.",
-      {
-        items: [
-          {
-            ref: "first",
-            ticketId: "01",
-            filePath: "/repo/issues/01.md",
-            fileState: "written",
-            historyState: "recorded",
-          },
-        ],
-      },
-    );
-    assert.deepStrictEqual(
-      legacyBatchDoc,
-      text.lines([
-        "[TICKET_STORAGE_ERROR] Batch write failed.",
-        "  01  ref=first  fileState=written  historyState=recorded  file=/repo/issues/01.md",
-      ]),
-    );
   });
 });

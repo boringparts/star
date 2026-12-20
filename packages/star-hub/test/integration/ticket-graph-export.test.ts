@@ -460,7 +460,7 @@ void describe("star-hub tickets export --include-write-turns command", () => {
         subject: { ticketGraphId: graphMain },
         payload: {
           observationId: "obs_tg_cli_main",
-          operation: "batch",
+          operation: "status",
           replica: { copyRoot: "/wt-g", configPath: "star-tickets.json" },
           completeness: "partial_write",
           ticketChangeOrigin: {

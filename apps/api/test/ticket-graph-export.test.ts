@@ -829,7 +829,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         subject: { ticketGraphId: graphA },
         payload: {
           observationId: "obs_tg_a_batch",
-          operation: "batch",
+          operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
             ticketGraphId: graphA,

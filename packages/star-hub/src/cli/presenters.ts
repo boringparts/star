@@ -1258,14 +1258,12 @@ export function presentTicketsObservationDetailText(
     }
   }
   for (const item of payload.items) {
-    const refPart =
-      item.ref !== undefined ? `  ref=${toSingleSafeLine(item.ref, "-")}` : "";
     const statusPart =
       item.statusBefore !== undefined || item.statusAfter !== undefined
         ? `  status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`
         : "";
     lines.push(
-      `  ${item.seq}. ${item.ticketId}${refPart}  fileState=${item.fileState}  historyState=${item.historyState}${statusPart}`,
+      `  ${item.seq}. ${item.ticketId}  fileState=${item.fileState}  historyState=${item.historyState}${statusPart}`,
     );
     if (item.error !== undefined) {
       lines.push(

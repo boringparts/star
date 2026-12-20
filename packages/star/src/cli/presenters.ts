@@ -2,7 +2,6 @@ import { text } from "@boringparts/cli-contract";
 import {
   transcriptRecordSchema,
   type ArchiveNotice,
-  type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type DoctorResponse,
@@ -18,7 +17,6 @@ import {
   type ShowTicketResult,
   type SyncTicketGraphResult,
   type TicketArchiveStatus,
-  type TicketBatchIssue,
   type TicketHistoryError,
   type TicketHistoryGap,
   type ToolCallDetailResponse,
@@ -1085,42 +1083,6 @@ export function presentTicketsCreateText(payload: CreateTicketResult) {
   return text.lines(lines);
 }
 
-export function presentTicketsBatchText(payload: BatchCreateTicketsResult) {
-  const lines: [string, ...string[]] = [
-    `TicketGraph: ${payload.ticketGraphId} count=${String(payload.items.length)}`,
-    `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
-  ];
-  const refEntries = Object.entries(payload.refToTicketId);
-  if (refEntries.length > 0) {
-    lines.push(
-      `RefToTicketId: ${refEntries.map(([ref, id]) => `${toSingleSafeLine(ref, "-")}=${id}`).join(", ")}`,
-    );
-  }
-  for (const item of payload.items) {
-    const refPart =
-      item.ref !== undefined ? `  ref=${toSingleSafeLine(item.ref, "-")}` : "";
-    const filePart =
-      item.filePath !== undefined
-        ? `  file=${toSingleSafeLine(item.filePath, "-")}`
-        : "";
-    const gapPart =
-      item.historyGap !== undefined
-        ? `  historyGap=[${toSingleSafeLine(item.historyGap.code, "HISTORY_GAP")}]`
-        : "";
-    lines.push(
-      `  ${item.ticketId}${refPart}  fileState=${item.fileState}  historyState=${item.historyState}${gapPart}${filePart}`,
-    );
-  }
-  appendTicketHistoryStatusLines(
-    lines,
-    payload.historyRecorded,
-    payload.historyGap,
-    payload.archiveStatus,
-    payload.archiveNotice,
-  );
-  return text.lines(lines);
-}
-
 export function formatTicketFailureText(
   headline: string,
   payload: {
@@ -1128,11 +1090,8 @@ export function formatTicketFailureText(
     readonly historyGap?: TicketHistoryGap | undefined;
     readonly archiveStatus?: TicketArchiveStatus | undefined;
     readonly archiveNotice?: ArchiveNotice | undefined;
-    readonly refToTicketId?: Readonly<Record<string, string>> | undefined;
-    readonly issues?: readonly TicketBatchIssue[] | undefined;
     readonly items?:
       | ReadonlyArray<{
-          readonly ref?: string | undefined;
           readonly ticketId: string;
           readonly filePath?: string | undefined;
           readonly beforeStatus?: string | undefined;
@@ -1146,14 +1105,6 @@ export function formatTicketFailureText(
   },
 ) {
   const lines: [string, ...string[]] = [headline];
-  if (payload.refToTicketId !== undefined) {
-    const refEntries = Object.entries(payload.refToTicketId);
-    if (refEntries.length > 0) {
-      lines.push(
-        `RefToTicketId: ${refEntries.map(([ref, id]) => `${toSingleSafeLine(ref, "-")}=${id}`).join(", ")}`,
-      );
-    }
-  }
   if (payload.historyRecorded === false || payload.historyGap !== undefined) {
     lines.push(`HistoryRecorded: ${String(payload.historyRecorded ?? false)}`);
   }
@@ -1168,41 +1119,8 @@ export function formatTicketFailureText(
     );
   }
   appendTicketArchiveStatusLine(lines, payload.archiveStatus, true);
-  if (payload.issues !== undefined) {
-    for (const issue of payload.issues) {
-      const locParts: string[] = [];
-      if (issue.index !== undefined) {
-        locParts.push(`index=${String(issue.index)}`);
-      }
-      if (issue.ref !== undefined) {
-        locParts.push(`ref=${toSingleSafeLine(issue.ref, "-")}`);
-      }
-      if (issue.ticketId !== undefined) {
-        locParts.push(`ticket=${toSingleSafeLine(issue.ticketId, "-")}`);
-      }
-      if (issue.field !== undefined) {
-        locParts.push(`field=${toSingleSafeLine(issue.field, "-")}`);
-      }
-      if (issue.cyclePath !== undefined && issue.cyclePath.length > 0) {
-        locParts.push(
-          `cycle=${toSingleSafeLine(issue.cyclePath.join(" -> "), "-")}`,
-        );
-      }
-      if (issue.filePath !== undefined) {
-        locParts.push(`file=${toSingleSafeLine(issue.filePath, "-")}`);
-      }
-      const loc = locParts.length > 0 ? ` (${locParts.join(" ")})` : "";
-      lines.push(
-        `  [${issue.code}]${loc} ${toSingleSafeLine(issue.message, "-")}`,
-      );
-    }
-  }
   if (payload.items !== undefined) {
     for (const item of payload.items) {
-      const refPart =
-        item.ref !== undefined
-          ? `  ref=${toSingleSafeLine(item.ref, "-")}`
-          : "";
       const statusSummary = formatTicketStatusItemSummary(item);
       const statusPart =
         statusSummary !== undefined ? `  ${statusSummary}` : "";
@@ -1219,7 +1137,7 @@ export function formatTicketFailureText(
           ? `  file=${toSingleSafeLine(item.filePath, "-")}`
           : "";
       lines.push(
-        `  ${item.ticketId}${refPart}${statusPart}  fileState=${item.fileState}  historyState=${item.historyState}${errPart}${gapPart}${filePart}`,
+        `  ${item.ticketId}${statusPart}  fileState=${item.fileState}  historyState=${item.historyState}${errPart}${gapPart}${filePart}`,
       );
     }
   }

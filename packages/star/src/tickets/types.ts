@@ -1,8 +1,5 @@
 import type {
   ArchiveNotice,
-  BatchCreateTicketFileState,
-  BatchCreateTicketItemResult,
-  BatchCreateTicketsResult,
   CheckTicketGraphResult,
   CreateTicketResult,
   InitTicketGraphResult,
@@ -11,9 +8,6 @@ import type {
   ShowTicketResult,
   SyncTicketGraphResult,
   TicketArchiveStatus,
-  TicketBatchIssue,
-  TicketBatchIssueCode,
-  TicketBatchRef,
   TicketGraphConfig,
   TicketGraphId,
   TicketGraphIssue,
@@ -43,9 +37,6 @@ import type {
 
 export type {
   ArchiveNotice,
-  BatchCreateTicketFileState,
-  BatchCreateTicketItemResult,
-  BatchCreateTicketsResult,
   CheckTicketGraphResult,
   CreateTicketResult,
   InitTicketGraphResult,
@@ -54,9 +45,6 @@ export type {
   ShowTicketResult,
   SyncTicketGraphResult,
   TicketArchiveStatus,
-  TicketBatchIssue,
-  TicketBatchIssueCode,
-  TicketBatchRef,
   TicketGraphConfig,
   TicketGraphId,
   TicketGraphIssue,
@@ -109,20 +97,6 @@ export type CreateTicketInput = {
   readonly filename?: string | undefined;
 };
 
-export type BatchCreateTicketEntryInput = {
-  readonly ref?: string | undefined;
-  readonly id?: string | undefined;
-  readonly status: string;
-  readonly blockedBy?: readonly string[] | undefined;
-  readonly body: string;
-  readonly filename?: string | undefined;
-};
-
-export type BatchCreateTicketsInput = {
-  readonly configPath?: string | undefined;
-  readonly tickets: readonly BatchCreateTicketEntryInput[];
-};
-
 export type ShowTicketInput = {
   readonly configPath?: string | undefined;
   readonly ticketId: string;
@@ -165,9 +139,6 @@ export interface StarTicketsClient {
   initGraph(input: InitTicketGraphInput): Promise<InitTicketGraphResult>;
   checkGraph(input?: CheckTicketGraphInput): Promise<CheckTicketGraphResult>;
   createTicket(input: CreateTicketInput): Promise<CreateTicketResult>;
-  batchCreateTickets(
-    input: BatchCreateTicketsInput,
-  ): Promise<BatchCreateTicketsResult>;
   showTicket(input: ShowTicketInput): Promise<ShowTicketResult>;
   listTickets(input?: ListTicketsInput): Promise<ListTicketsResult>;
   updateTicketStatus(

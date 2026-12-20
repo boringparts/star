@@ -77,15 +77,6 @@ export type TicketGraphId = z.output<typeof ticketGraphIdSchema>;
 export const ticketIdSchema = urlSafeIdSchema;
 export type TicketId = z.output<typeof ticketIdSchema>;
 
-export const ticketBatchRefSchema = z
-  .string()
-  .min(1, "Ticket ref must not be empty.")
-  .refine(
-    (value) => value.trim() === value && !/[\0\r\n]/u.test(value),
-    "Ticket ref must be a single-line string without leading or trailing whitespace.",
-  );
-export type TicketBatchRef = z.output<typeof ticketBatchRefSchema>;
-
 export const ticketStatusSchema = z
   .string()
   .min(1, "Ticket status must not be empty.")
@@ -155,33 +146,6 @@ export const ticketGraphIssueSchema = z.object({
 });
 export type TicketGraphIssue = z.output<typeof ticketGraphIssueSchema>;
 
-export const ticketBatchIssueCodeSchema = z.enum([
-  "INVALID_ARGUMENT",
-  "DUPLICATE_TICKET_REF",
-  "DUPLICATE_TICKET_ID",
-  "TICKET_ID_ALREADY_EXISTS",
-  "TICKET_FILE_EXISTS",
-  "MISSING_PREREQUISITE",
-  "SELF_DEPENDENCY",
-  "DEPENDENCY_CYCLE",
-  "TICKET_FILE_INVALID",
-  "UNSUPPORTED_LEGACY_TICKET_FORMAT",
-  "TICKET_STORAGE_ERROR",
-]);
-export type TicketBatchIssueCode = z.output<typeof ticketBatchIssueCodeSchema>;
-
-export const ticketBatchIssueSchema = z.object({
-  code: ticketBatchIssueCodeSchema,
-  message: z.string().min(1),
-  index: z.number().int().nonnegative().optional(),
-  ref: ticketBatchRefSchema.optional(),
-  ticketId: ticketIdSchema.optional(),
-  filePath: z.string().min(1).optional(),
-  field: z.string().min(1).optional(),
-  cyclePath: z.array(ticketIdSchema).min(2).optional(),
-});
-export type TicketBatchIssue = z.output<typeof ticketBatchIssueSchema>;
-
 export const ticketSummarySchema = z.object({
   id: ticketIdSchema,
   status: ticketStatusSchema,
@@ -209,7 +173,6 @@ export type TicketObservationId = z.output<typeof ticketObservationIdSchema>;
 export const ticketObservationOperationSchema = z.enum([
   "init",
   "create",
-  "batch",
   "status",
   "deps",
   "sync",
@@ -286,7 +249,6 @@ export const ticketObservationDetailsSchema = z.object({
   targetStatus: ticketStatusSchema.optional(),
   ticketIds: z.array(ticketIdSchema).optional(),
   manifestTicketIds: z.array(ticketIdSchema).optional(),
-  refToTicketId: z.record(z.string(), ticketIdSchema).optional(),
   error: ticketHistoryErrorSchema.optional(),
 });
 export type TicketObservationDetails = z.output<
@@ -415,42 +377,6 @@ export const listTicketsResultSchema = z.object({
   items: z.array(ticketSummarySchema),
 });
 export type ListTicketsResult = z.output<typeof listTicketsResultSchema>;
-
-export const batchCreateTicketFileStateSchema = z.enum([
-  "written",
-  "failed",
-  "not_attempted",
-]);
-export type BatchCreateTicketFileState = z.output<
-  typeof batchCreateTicketFileStateSchema
->;
-
-export const batchCreateTicketItemResultSchema = z.object({
-  ref: ticketBatchRefSchema.optional(),
-  ticketId: ticketIdSchema,
-  filePath: z.string().min(1).optional(),
-  fileState: batchCreateTicketFileStateSchema,
-  historyState: ticketHistoryStateSchema,
-  error: ticketHistoryErrorSchema.optional(),
-  historyGap: ticketHistoryGapSchema.optional(),
-});
-export type BatchCreateTicketItemResult = z.output<
-  typeof batchCreateTicketItemResultSchema
->;
-
-export const batchCreateTicketsResultSchema = z.object({
-  ticketGraphId: ticketGraphIdSchema,
-  configPath: z.string().min(1),
-  refToTicketId: z.record(z.string(), ticketIdSchema),
-  historyRecorded: z.boolean(),
-  historyGap: ticketHistoryGapSchema.optional(),
-  archiveStatus: ticketArchiveStatusSchema.optional(),
-  archiveNotice: archiveNoticeSchema.optional(),
-  items: z.array(batchCreateTicketItemResultSchema).min(1),
-});
-export type BatchCreateTicketsResult = z.output<
-  typeof batchCreateTicketsResultSchema
->;
 
 export const updateTicketStatusFileStateSchema = z.enum([
   "written",
@@ -613,7 +539,6 @@ export const archivedTicketRelativeFilePathSchema = z
 export const archivedTicketItemSchema = z.strictObject({
   changeId: urlSafeIdSchema,
   seq: z.number().int().positive(),
-  ref: ticketBatchRefSchema.optional(),
   ticketId: ticketIdSchema,
   filePath: archivedTicketRelativeFilePathSchema.optional(),
   fileState: archivedTicketFileStateSchema,

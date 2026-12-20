@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
+  chownSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
@@ -40,6 +42,8 @@ const execFileAsync = promisify(execFile);
 const STAR_CLI_ENTRY = fileURLToPath(
   new URL("../../src/cli.ts", import.meta.url),
 );
+const TICKETS_SDK_ENTRY = new URL("../../src/tickets/index.ts", import.meta.url)
+  .href;
 
 const INGEST_TOKEN = "tok_ingest_ticket20_secret";
 const READ_TOKEN = "tok_read_ticket20_secret";
@@ -516,11 +520,9 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       await sdkA.listTickets();
       await sdkA.listHistory({ graphId: graphA });
       await assert.rejects(() =>
-        sdkA.batchCreateTickets({
-          tickets: [
-            { ref: "a", status: "open", blockedBy: ["b"], body: "# A" },
-            { ref: "b", status: "open", blockedBy: ["a"], body: "# B" },
-          ],
+        sdkA.updateTicketStatus({
+          ticketIds: ["07", "999"],
+          status: "resolved",
         }),
       );
       await assert.rejects(() =>
@@ -579,57 +581,123 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         faultFactIds.push(res.archiveStatus.factId);
       }
 
-      // Exercise batch with mid-execution write failure (written / failed / not_attempted)
-      // using a regular file blocker at issues/batch-blocker/03.md (ENOTDIR, works even as root).
+      // Exercise multi-ticket status with mid-execution write failure (written / failed / not_attempted).
+      const p02 = path.join(repoBIssues, "02.md");
+      const p03 = path.join(repoBIssues, "03.md");
+      const p04 = path.join(repoBIssues, "04.md");
       writeFileSync(
-        path.join(repoB, "issues", "batch-blocker"),
-        "blocker",
+        p02,
+        '---\nid: "02"\nstatus: "open"\nblocked_by: []\n---\n\n# Status OK 02\n',
         "utf8",
       );
+      writeFileSync(
+        p03,
+        '---\nid: "03"\nstatus: "open"\nblocked_by: []\n---\n\n# Status Fail 03\n',
+        "utf8",
+      );
+      writeFileSync(
+        p04,
+        '---\nid: "04"\nstatus: "open"\nblocked_by: []\n---\n\n# Status Skipped 04\n',
+        "utf8",
+      );
+      const isRoot = process.getuid?.() === 0;
+      const ticketsDbPath = path.join(stateDir, "tickets.sqlite");
+      const starDbPath = path.join(stateDir, "star.sqlite");
+      const original03Mode = statSync(p03).mode & 0o777;
       let partialBatchFactId: string | undefined;
+      const ownedForCaller = [
+        p02,
+        p04,
+        stateDir,
+        socketPath,
+        path.join(stateDir, "config.json"),
+        path.join(stateDir, "node-identity.json"),
+        path.join(stateDir, "daemon.endpoint"),
+        ticketsDbPath,
+        `${ticketsDbPath}-wal`,
+        `${ticketsDbPath}-shm`,
+        starDbPath,
+        `${starDbPath}-wal`,
+        `${starDbPath}-shm`,
+      ];
       try {
-        await sdkB.batchCreateTickets({
-          tickets: [
-            {
-              ref: "ok_first",
-              id: "02",
-              status: "open",
-              body: "# Batch OK 02\n",
-            },
-            {
-              ref: "fail_second",
-              id: "03",
-              status: "open",
-              filename: "batch-blocker/03.md",
-              body: "# Batch Fail 03\n",
-            },
-            {
-              ref: "skip_third",
-              id: "04",
-              status: "open",
-              body: "# Batch Skipped 04\n",
-            },
+        chmodSync(root, 0o755);
+        chmodSync(repoB, 0o755);
+        chmodSync(repoBIssues, 0o755);
+        chmodSync(stateDir, 0o755);
+        chmodSync(p03, 0o444);
+        if (isRoot) {
+          for (const target of ownedForCaller) {
+            if (existsSync(target)) {
+              chownSync(target, 65534, 65534);
+            }
+          }
+        }
+        const script = [
+          `import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
+          `const client = createTicketsClient({ cwd: ${JSON.stringify(repoB)}, env: ${JSON.stringify(baseEnv)} });`,
+          "try {",
+          '  await client.updateTicketStatus({ ticketIds: ["02", "03", "04"], status: "in_progress" });',
+          "  process.stdout.write(JSON.stringify({ ok: true }));",
+          "} catch (error) {",
+          "  if (isStarTicketsError(error)) {",
+          "    process.stdout.write(JSON.stringify({ ok: false, code: error.code, details: error.details }));",
+          "  } else { throw error; }",
+          "}",
+        ].join("\n");
+        const raw = execFileSync(
+          process.execPath,
+          [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            "--input-type=module",
+            "-e",
+            script,
           ],
-        });
-        assert.fail("Expected batchCreateTickets to fail mid-execution");
-      } catch (error) {
-        const err = error as {
-          code?: string;
-          details?: {
-            archiveStatus?: { state: string; queued: boolean; factId?: string };
+          {
+            cwd: process.cwd(),
+            encoding: "utf8",
+            ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
+          },
+        );
+        const outcome = JSON.parse(raw) as {
+          readonly ok: boolean;
+          readonly code?: string;
+          readonly details?: {
+            archiveStatus?: {
+              state: string;
+              queued: boolean;
+              factId?: string;
+              error?: string;
+            };
             items?: { fileState: string }[];
           };
         };
-        assert.equal(err.code, "TICKET_STORAGE_ERROR");
-        assert.equal(err.details?.archiveStatus?.state, "queued");
-        assert.equal(err.details?.archiveStatus?.queued, true);
-        partialBatchFactId = err.details?.archiveStatus?.factId;
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.code, "TICKET_STORAGE_ERROR");
+        assert.equal(
+          outcome.details?.archiveStatus?.state,
+          "queued",
+          JSON.stringify(outcome.details?.archiveStatus),
+        );
+        assert.equal(outcome.details?.archiveStatus?.queued, true);
+        partialBatchFactId = outcome.details?.archiveStatus?.factId;
         assert.deepStrictEqual(
-          err.details?.items?.map((i) => i.fileState),
+          outcome.details?.items?.map((i) => i.fileState),
           ["written", "failed", "not_attempted"],
         );
+      } finally {
+        chmodSync(p03, original03Mode || 0o644);
+        if (isRoot) {
+          for (const target of ownedForCaller) {
+            if (existsSync(target)) {
+              chownSync(target, 0, 0);
+            }
+          }
+        }
       }
       assert.ok(partialBatchFactId !== undefined);
+      writeFileSync(path.join(repoBIssues, "batch-blocker"), "blocker", "utf8");
 
       // File write failure via CLI text output is clearly distinct from history gaps and queued archive.
       const fileFailRes = await runNodeCli({
@@ -845,7 +913,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         collected07[0]?.content?.includes(`Ref: ${decoyRefUrl}`) === true,
       );
 
-      // Graph B partial batch observation preserves written / failed / not_attempted
+      // Graph B partial multi-ticket status observation preserves written / failed / not_attempted
       const batchDetailRes = await hubRead.api.v2["ticket-observations"][
         ":factId"
       ].$get({
@@ -860,33 +928,29 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       assert.deepStrictEqual(
         batchDetail.items.map((item) => ({
           ticketId: item.ticketId,
-          ref: item.ref,
           fileState: item.fileState,
           historyState: item.historyState,
         })),
         [
           {
             ticketId: "02",
-            ref: "ok_first",
             fileState: "written",
             historyState: "recorded",
           },
           {
             ticketId: "03",
-            ref: "fail_second",
             fileState: "failed",
             historyState: "recorded",
           },
           {
             ticketId: "04",
-            ref: "skip_third",
             fileState: "not_attempted",
             historyState: "not_attempted",
           },
         ],
       );
       assert.equal(
-        batchDetail.items[0]?.content?.includes("# Batch OK 02"),
+        batchDetail.items[0]?.content?.includes("# Status OK 02"),
         true,
       );
       assert.equal(batchDetail.items[1]?.error?.code, "TICKET_STORAGE_ERROR");
