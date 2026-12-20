@@ -753,8 +753,6 @@ void client.listTurns({ sessionId: "ses_1", limit: "10" });
 void client.gc({ idleMs: "0" });
 // @ts-expect-error sendTurn forbids overriding target model or harness
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
-// @ts-expect-error sendTurn forbids overriding localOnly on an existing session
-void client.sendTurn({ sessionId: "ses_1", prompt: "hi", localOnly: true });
 // @ts-expect-error sendTurn forbids overriding archiveMode on an existing session
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", archiveMode: "local_only" });
 // @ts-expect-error createSession requires valid workspace mode
@@ -769,10 +767,15 @@ void client.subscribeMilestones({});
 void client.waitForTurns({ ids: ["ses_1"], mode: "some" });
 // @ts-expect-error sendTurnAndWait forbids overriding target model or harness
 void client.sendTurnAndWait({ sessionId: "ses_1", prompt: "hi", model: "other" });
-// Positive compile-time checks for localOnly option without leaking internal types:
+// Removed per-session localOnly and authOnly options must fail typechecking:
+// @ts-expect-error localOnly was removed from CreateSessionInput
 void client.createSession({ harness: "mcode", model: "m", workspace: "inherit", localOnly: true });
+// @ts-expect-error localOnly was removed from InvokeInput
 void client.invoke({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", localOnly: true });
+// @ts-expect-error localOnly was removed from InvokeAndWaitInput
 void client.invokeAndWait({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", localOnly: true });
+// @ts-expect-error authOnly was removed from NodeSetupInput
+void client.configureNode({ hubUrl: "http://127.0.0.1:4310", ingestToken: "tok", authOnly: true });
 `,
         "utf8",
       );
@@ -1125,8 +1128,9 @@ for (const cmd of ["create", "invoke"] ) {
   const h = execFileSync(packedBin, [cmd, "--help"], { cwd: repoDir, encoding: "utf8" });
   assert.equal(h.includes("Examples"), true);
   assert.equal(h.includes("HEAD"), true);
+  assert.equal(h.includes("--local-only"), false);
   const s = JSON.parse(execFileSync(packedBin, [cmd, "--schema=input"], { cwd: repoDir, encoding: "utf8" }));
-  assert.equal(s.input.inputSchema.properties.localOnly.default, false);
+  assert.equal("localOnly" in s.input.inputSchema.properties, false);
 }
 
 const sendFailures = JSON.parse(execFileSync(packedBin, ["send", "--schema=failures:structured"], { cwd: repoDir, encoding: "utf8" }));
@@ -1139,6 +1143,9 @@ assert.equal(exportSchema.input.inputSchema.properties.strict.default, false);
 
 const setupHelpOut = execFileSync(packedBin, ["setup", "--help"], { cwd: repoDir, encoding: "utf8" });
 assert.equal(setupHelpOut.includes("Examples"), true);
+assert.equal(setupHelpOut.includes("--auth-only"), false);
+const setupSchema = JSON.parse(execFileSync(packedBin, ["setup", "--schema=input"], { cwd: repoDir, encoding: "utf8" }));
+assert.equal("authOnly" in setupSchema.input.inputSchema.properties, false);
 
 // A3. Pure local ticket graph alternating CLI and @boringparts/star/tickets SDK without node config, daemon, harnesses, or Hub.
 const ticketStateDir = path.join(path.dirname(repoDir), "packed-tickets-state");
@@ -1329,7 +1336,7 @@ assert.equal(localSetupRes.data.saved, true);
 assert.equal(localSetupRes.data.daemonRunning, false);
 assert.equal(localSetupRes.data.archiveMode, "local_only");
 assert.equal(localSetupRes.data.archiveHubUrl, undefined);
-assert.deepStrictEqual(localSetupRes.data.configuredHubUrls, []);
+assert.equal(localSetupRes.data.paused, false);
 assert.equal(existsSync(path.join(process.env.STAR_STATE_DIR, "star.sqlite")), false);
 
 const sdk = createRootClient({ cwd: repoDir });

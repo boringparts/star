@@ -408,13 +408,12 @@ void describe("Safe daemon shutdown and restart integration", () => {
             {
               schemaVersion: 2,
               nodeId,
-              defaultHubUrl: "http://127.0.0.1:4411",
-              hubs: {
-                "http://127.0.0.1:4411": {
-                  ingestToken: "tok_edited_valid",
-                  updatedAt: "2026-12-14T00:00:00Z",
-                },
+              hub: {
+                url: "http://127.0.0.1:4411",
+                ingestToken: "tok_edited_valid",
+                updatedAt: "2026-12-14T00:00:00Z",
               },
+              paused: false,
               updatedAt: "2026-12-14T00:00:00Z",
             },
             null,

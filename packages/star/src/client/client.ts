@@ -447,32 +447,18 @@ function validateNonEmptyPrompt(prompt: string): string {
 
 function validateArchiveDispatchOptions(
   input: Readonly<Record<string, unknown>>,
-  allowLocalOnly: boolean,
 ): void {
   if (
     input.archiveMode !== undefined ||
     input.archiveHubUrl !== undefined ||
     input.hubUrl !== undefined ||
-    (!allowLocalOnly && input.localOnly !== undefined)
+    input.localOnly !== undefined
   ) {
     throw new StarClientError({
       category: "invalid_argument",
       code: "ARCHIVE_OVERRIDE_FORBIDDEN",
-      message: allowLocalOnly
-        ? "Per-session Hub URL overrides (archiveMode, archiveHubUrl, hubUrl) are not supported. Use node setup, matching STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN, or `localOnly: true`."
-        : "Cannot change archiveMode, archiveHubUrl, or localOnly on an existing session.",
-      retryable: false,
-    });
-  }
-  if (
-    allowLocalOnly &&
-    input.localOnly !== undefined &&
-    typeof input.localOnly !== "boolean"
-  ) {
-    throw new StarClientError({
-      category: "invalid_argument",
-      code: "INVALID_ARGUMENT",
-      message: "'localOnly' must be a boolean when provided.",
+      message:
+        "Per-session archive overrides (archiveMode, archiveHubUrl, hubUrl, localOnly) are not supported. Configure node reporting with `star setup`.",
       retryable: false,
     });
   }
@@ -1440,7 +1426,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         retryable: false,
       });
     }
-    validateArchiveDispatchOptions(rawExtra, false);
+    validateArchiveDispatchOptions(rawExtra);
     validateUrlSafeIdentifier(input.sessionId, "Session ID");
     const prompt = validateNonEmptyPrompt(input.prompt);
     const requestId = validateOptionalRequestId(input.requestId);
@@ -1483,7 +1469,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     assertNotAborted(signals.connectSignal);
     assertNotAborted(signals.requestSignal);
     validateDispatchTargetInput(input);
-    validateArchiveDispatchOptions(input, true);
+    validateArchiveDispatchOptions(input);
     const prompt = validateNonEmptyPrompt(input.prompt);
     const requestId = validateOptionalRequestId(input.requestId);
     const resolvedCwd = resolveCallerCwd(
@@ -1506,9 +1492,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               cwd: resolvedCwd,
               prompt,
               ...(requestId !== undefined ? { requestId } : {}),
-              ...(input.localOnly !== undefined
-                ? { localOnly: input.localOnly }
-                : {}),
               callerArchiveIntent,
             },
           },
@@ -1523,6 +1506,9 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       session: data.session,
       turn: data.turn,
       reused: data.reused ?? data.idempotentReplay,
+      ...(data.archiveNotice !== undefined
+        ? { archiveNotice: data.archiveNotice }
+        : {}),
     };
   };
 
@@ -1635,6 +1621,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly reused: boolean;
+      readonly archiveNotice?: import("@star/protocol").ArchiveNotice;
     }>,
     callOptions?: DispatchAndWaitCallOptions,
   ): Promise<{
@@ -1642,6 +1629,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     readonly turn: Turn;
     readonly reused: boolean;
     readonly wait: WaitResponse;
+    readonly archiveNotice?: import("@star/protocol").ArchiveNotice;
   }> => {
     assertNotManagedCaller(resolveEffectiveEnv());
     assertNotAborted(callOptions?.signal);
@@ -1784,6 +1772,9 @@ export function createStarClient(options?: StarClientOptions): StarClient {
                 session: latestSession,
                 turn: latestTurn,
                 reused: accepted.reused,
+                ...(accepted.archiveNotice !== undefined
+                  ? { archiveNotice: accepted.archiveNotice }
+                  : {}),
                 wait: {
                   satisfied: isTerminalTurnStatus(latestTurn.status),
                   mode: "all",
@@ -1810,6 +1801,9 @@ export function createStarClient(options?: StarClientOptions): StarClient {
             session: latestSession,
             turn: settledTurn,
             reused: accepted.reused,
+            ...(accepted.archiveNotice !== undefined
+              ? { archiveNotice: accepted.archiveNotice }
+              : {}),
             wait: settleWait,
           };
         }
@@ -1848,6 +1842,9 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       session: latestSession,
       turn: finalTurn,
       reused: accepted.reused,
+      ...(accepted.archiveNotice !== undefined
+        ? { archiveNotice: accepted.archiveNotice }
+        : {}),
       wait: waitResult,
     };
   };
@@ -2168,9 +2165,13 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     const callerEnv = inspectCallerArchiveEnv(effectiveEnv);
     const effectiveDefaultHubUrl = status.config.archiveHubUrl;
     const rawEnvIngest = effectiveEnv.STAR_HUB_INGEST_TOKEN?.trim();
+    const persistedPaused =
+      diskConfig.kind === "ok" ? diskConfig.config.paused : false;
     const persistedTokenForEffective =
-      diskConfig.kind === "ok" && effectiveDefaultHubUrl !== undefined
-        ? diskConfig.config.hubs[effectiveDefaultHubUrl]?.ingestToken
+      diskConfig.kind === "ok" &&
+      diskConfig.config.hub !== null &&
+      diskConfig.config.hub.url === effectiveDefaultHubUrl
+        ? diskConfig.config.hub.ingestToken
         : undefined;
     const effectiveToken =
       status.config.effectiveSource === "persisted"
@@ -2180,10 +2181,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       effectiveToken !== undefined && effectiveToken.length > 0
         ? fingerprintToken(effectiveToken)
         : undefined;
-    const configuredHubUrls =
-      diskConfig.kind === "ok"
-        ? Object.keys(diskConfig.config.hubs).toSorted()
-        : [];
     const configResult = buildDoctorConfigReport({
       diskConfig,
       identityAnchor,
@@ -2194,7 +2191,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         ...(effectiveDefaultHubUrl !== undefined
           ? { archiveHubUrl: effectiveDefaultHubUrl }
           : {}),
-        configuredHubUrls,
+        paused: persistedPaused,
         digest: null,
       },
       ...(expectedNodeId !== undefined
@@ -2258,27 +2255,20 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       warnings: configResult.warnings,
     };
 
-    let hubs: HubOutboxSyncStatus[];
-    if (persistedDiag?.outbox.hubs !== undefined) {
-      hubs = [...persistedDiag.outbox.hubs];
-    } else if (diskConfig.kind === "ok") {
-      hubs = configuredHubUrls.map((hubUrl) => {
-        const entry = diskConfig.config.hubs[hubUrl];
-        const hasToken =
-          entry !== undefined && entry.ingestToken.trim().length > 0;
-        return {
-          hubUrl,
-          isDefault: diskConfig.config.defaultHubUrl === hubUrl,
-          authState: hasToken ? "ok" : "missing_token",
-          authAvailable: hasToken,
-          authSource: hasToken ? "persisted" : "none",
-          pendingCount: 0,
-          pendingBytes: 0,
-          ackedCount: 0,
-        };
-      });
-    } else {
-      hubs = [];
+    let sync: HubOutboxSyncStatus | undefined;
+    if (persistedDiag?.outbox.sync !== undefined) {
+      sync = persistedDiag.outbox.sync;
+    } else if (diskConfig.kind === "ok" && diskConfig.config.hub !== null) {
+      const hasToken = diskConfig.config.hub.ingestToken.trim().length > 0;
+      sync = {
+        hubUrl: diskConfig.config.hub.url,
+        authState: hasToken ? "ok" : "missing_token",
+        authAvailable: hasToken,
+        authSource: hasToken ? "persisted" : "none",
+        pendingCount: 0,
+        pendingBytes: 0,
+        ackedCount: 0,
+      };
     }
 
     return {
@@ -2307,9 +2297,12 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       configReport: configResult.configReport,
       archiveSummary: {
         ...(effectiveDefaultHubUrl !== undefined
-          ? { defaultHubUrl: effectiveDefaultHubUrl }
-          : {}),
-        hubs,
+          ? { hubUrl: effectiveDefaultHubUrl }
+          : sync !== undefined
+            ? { hubUrl: sync.hubUrl }
+            : {}),
+        paused: persistedPaused,
+        ...(sync !== undefined ? { sync } : {}),
         scopeNote:
           "daemon is stopped; no live hub contact performed in passive mode.",
       },
@@ -3249,7 +3242,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       assertNotManagedCaller(effectiveEnv);
       assertNotAborted(callOptions?.signal);
       validateDispatchTargetInput(input);
-      validateArchiveDispatchOptions(input, true);
+      validateArchiveDispatchOptions(input);
       const requestId = validateOptionalRequestId(input.requestId);
       const resolvedCwd = resolveCallerCwd(
         options?.cwd,
@@ -3270,9 +3263,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
                 workspace: input.workspace,
                 cwd: resolvedCwd,
                 ...(requestId !== undefined ? { requestId } : {}),
-                ...(input.localOnly !== undefined
-                  ? { localOnly: input.localOnly }
-                  : {}),
                 callerArchiveIntent,
               },
             },
@@ -3286,6 +3276,9 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       return {
         session: data.session,
         reused: data.reused ?? data.idempotentReplay,
+        ...(data.archiveNotice !== undefined
+          ? { archiveNotice: data.archiveNotice }
+          : {}),
       };
     },
 

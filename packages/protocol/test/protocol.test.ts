@@ -530,14 +530,22 @@ void describe("@star/protocol domain contracts", () => {
       workspace: "worktree",
       cwd: "/tmp/repo",
       requestId: "req-create-1",
-      localOnly: true,
       callerArchiveIntent: {
         hubUrlPresent: false,
         ingestTokenPresent: false,
       },
     });
     assert.equal(createReq.workspace, "worktree");
-    assert.equal(createReq.localOnly, true);
+    assert.equal(
+      createSessionRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "worktree",
+        cwd: "/tmp/repo",
+        localOnly: true,
+      }).success,
+      false,
+    );
 
     assert.equal(
       createSessionRequestSchema.safeParse({
@@ -556,7 +564,6 @@ void describe("@star/protocol domain contracts", () => {
       workspace: "inherit",
       cwd: "/tmp/repo",
       prompt: "run once",
-      localOnly: false,
       callerArchiveIntent: {
         hubUrlPresent: true,
         hubUrl: "http://127.0.0.1:4310",
@@ -564,7 +571,18 @@ void describe("@star/protocol domain contracts", () => {
         ingestTokenFingerprint: "0123456789abcdef",
       },
     });
-    assert.equal(invokeReq.localOnly, false);
+    assert.equal(invokeReq.prompt, "run once");
+    assert.equal(
+      invokeRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "inherit",
+        cwd: "/tmp/repo",
+        prompt: "run once",
+        localOnly: true,
+      }).success,
+      false,
+    );
     assert.equal(
       callerArchiveIntentSchema.safeParse({
         hubUrlPresent: true,
@@ -1969,11 +1987,21 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(stoppedStatus.running, false);
 
     const applyReq = configApplyRequestSchema.parse({
-      preserveHubUrls: ["http://127.0.0.1:4310"],
-      pruneUnreferencedHubs: true,
       clearEphemeralDefault: false,
     });
-    assert.equal(applyReq.pruneUnreferencedHubs, true);
+    assert.equal(applyReq.clearEphemeralDefault, false);
+    assert.equal(
+      configApplyRequestSchema.safeParse({
+        preserveHubUrls: ["http://127.0.0.1:4310"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      configApplyRequestSchema.safeParse({
+        pruneUnreferencedHubs: true,
+      }).success,
+      false,
+    );
     assert.equal(
       configApplyRequestSchema.safeParse({ extraField: 1 }).success,
       false,
@@ -1989,10 +2017,10 @@ void describe("@star/protocol domain contracts", () => {
       archiveMode: "hub",
       archiveHubUrl: "http://127.0.0.1:4310",
       effectiveSource: "persisted",
-      configuredHubUrls: ["http://127.0.0.1:4310"],
-      prunedHubUrls: [],
+      paused: false,
     });
     assert.equal(applyRes.applied, true);
+    assert.equal(applyRes.paused, false);
 
     const setupRes = nodeSetupResultSchema.parse({
       action: "configured",
@@ -2003,9 +2031,10 @@ void describe("@star/protocol domain contracts", () => {
       configDigest: "0123456789abcdef",
       archiveMode: "local_only",
       effectiveSource: "none",
-      configuredHubUrls: [],
+      paused: true,
     });
     assert.equal(setupRes.saved, true);
+    assert.equal(setupRes.paused, true);
 
     const stopBlocker = daemonStopBlockerSchema.parse({
       sessionId: "sess_abc123",

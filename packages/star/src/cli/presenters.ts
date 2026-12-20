@@ -779,20 +779,22 @@ export function presentDoctorText(payload: DoctorResponse) {
   if (payload.configReport !== undefined) {
     const cr = payload.configReport;
     lines.push(
-      `ConfigPersisted: state=${cr.persisted.state} mode=${cr.persisted.archiveMode}${cr.persisted.defaultHubUrl !== undefined ? ` defaultHub=${cr.persisted.defaultHubUrl}` : ""} hubs=[${cr.persisted.configuredHubUrls.join(",")}]${cr.persisted.error !== undefined ? ` error=${toSingleSafeLine(cr.persisted.error, cr.persisted.error)}` : ""}`,
+      `ConfigPersisted: state=${cr.persisted.state} mode=${cr.persisted.archiveMode}${cr.persisted.hubUrl !== undefined ? ` hub=${cr.persisted.hubUrl}` : ""} paused=${String(cr.persisted.paused ?? false)}${cr.persisted.error !== undefined ? ` error=${toSingleSafeLine(cr.persisted.error, cr.persisted.error)}` : ""}`,
     );
     lines.push(
       `ConfigCallerEnv: mode=${cr.callerEnv.archiveMode}${cr.callerEnv.hubUrl !== undefined ? ` hub=${cr.callerEnv.hubUrl}` : ""} hasIngestToken=${String(cr.callerEnv.hasIngestToken)} differsFromEffective=${String(cr.callerEnv.differsFromEffective)}${cr.callerEnv.diffReasons.length > 0 ? ` reasons=${toSingleSafeLine(cr.callerEnv.diffReasons.join("; "), "")}` : ""}`,
     );
     lines.push(
-      `ConfigEffective: source=${cr.effective.source} mode=${cr.effective.archiveMode}${cr.effective.archiveHubUrl !== undefined ? ` hub=${cr.effective.archiveHubUrl}` : ""} pendingChanges=${String(cr.hasPendingConfigChanges)}`,
+      `ConfigEffective: source=${cr.effective.source} mode=${cr.effective.archiveMode}${cr.effective.archiveHubUrl !== undefined ? ` hub=${cr.effective.archiveHubUrl}` : ""} paused=${String(cr.effective.paused ?? false)} pendingChanges=${String(cr.hasPendingConfigChanges)}`,
     );
   }
+  const outboxPaused =
+    diagnostics?.outbox.paused ?? payload.archiveSummary?.paused ?? false;
   if (diagnostics !== undefined) {
     const outboxHub =
       diagnostics.outbox.configuredHubUrl !== undefined
-        ? ` defaultHub=${diagnostics.outbox.configuredHubUrl}`
-        : " defaultHub=local_only";
+        ? ` hub=${diagnostics.outbox.configuredHubUrl}`
+        : " hub=local_only";
     const outboxSynced =
       diagnostics.outbox.lastSyncAt !== undefined
         ? ` lastSyncAt=${diagnostics.outbox.lastSyncAt}`
@@ -805,33 +807,33 @@ export function presentDoctorText(payload: DoctorResponse) {
       ? "Outbox:"
       : "Outbox (persisted snapshot):";
     lines.push(
-      `${outboxPrefix}${outboxHub} totalPendingCount=${String(diagnostics.outbox.pendingCount)} totalPendingBytes=${String(diagnostics.outbox.pendingBytes)} totalAckedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
+      `${outboxPrefix}${outboxHub} paused=${String(outboxPaused)} pendingCount=${String(diagnostics.outbox.pendingCount)} pendingBytes=${String(diagnostics.outbox.pendingBytes)} ackedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
     );
   } else {
-    const defHub = payload.archiveSummary?.defaultHubUrl ?? "local_only";
-    lines.push(`Outbox: defaultHub=${defHub} totalPendingCount=0`);
-  }
-  const hubs = payload.archiveSummary?.hubs ?? diagnostics?.outbox.hubs ?? [];
-  for (const hub of hubs) {
-    const rolePart =
-      hub.isDefault === true ? " default=true" : " default=false";
-    const factAckPart =
-      hub.lastFactAckAt !== undefined
-        ? ` lastFactAckAt=${hub.lastFactAckAt}`
-        : "";
-    const heartbeatPart =
-      hub.lastHeartbeatAt !== undefined
-        ? ` lastHeartbeatAt=${hub.lastHeartbeatAt}`
-        : "";
-    const hubErrPart =
-      hub.lastSyncError !== undefined
-        ? ` lastSyncError=${toSingleSafeLine(hub.lastSyncError, hub.lastSyncError)}`
-        : "";
+    const hubLabel = payload.archiveSummary?.hubUrl ?? "local_only";
     lines.push(
-      `OutboxHub: url=${hub.hubUrl}${rolePart} auth=${hub.authState} pendingCount=${String(hub.pendingCount)} pendingBytes=${String(hub.pendingBytes)} ackedCount=${String(hub.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
+      `Outbox: hub=${hubLabel} paused=${String(outboxPaused)} pendingCount=0`,
     );
   }
-  if (hubs.length > 0 && payload.archiveSummary?.scopeNote !== undefined) {
+  const sync = payload.archiveSummary?.sync ?? diagnostics?.outbox.sync;
+  if (sync !== undefined) {
+    const factAckPart =
+      sync.lastFactAckAt !== undefined
+        ? ` lastFactAckAt=${sync.lastFactAckAt}`
+        : "";
+    const heartbeatPart =
+      sync.lastHeartbeatAt !== undefined
+        ? ` lastHeartbeatAt=${sync.lastHeartbeatAt}`
+        : "";
+    const hubErrPart =
+      sync.lastSyncError !== undefined
+        ? ` lastSyncError=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}`
+        : "";
+    lines.push(
+      `OutboxSync: url=${sync.hubUrl} auth=${sync.authState} pendingCount=${String(sync.pendingCount)} pendingBytes=${String(sync.pendingBytes)} ackedCount=${String(sync.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
+    );
+  }
+  if (sync !== undefined && payload.archiveSummary?.scopeNote !== undefined) {
     lines.push(
       `ArchiveScope: ${toSingleSafeLine(payload.archiveSummary.scopeNote, payload.archiveSummary.scopeNote)}`,
     );

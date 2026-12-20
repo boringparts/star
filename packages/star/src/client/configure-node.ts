@@ -29,7 +29,6 @@ interface ValidatedSetupOperation {
   readonly hubUrl: string | undefined;
   readonly ingestToken: string | undefined;
   readonly noHub: boolean;
-  readonly authOnly: boolean;
 }
 
 function validateNodeSetupInput(
@@ -39,17 +38,9 @@ function validateNodeSetupInput(
   const hasHubUrl = input.hubUrl !== undefined;
   const hasToken = input.ingestToken !== undefined;
   const noHub = input.noHub === true;
-  const authOnly = input.authOnly === true;
   const applyOnly = input.applyOnly === true;
 
-  if (
-    !applyOnly &&
-    !hasNodeName &&
-    !hasHubUrl &&
-    !hasToken &&
-    !noHub &&
-    !authOnly
-  ) {
+  if (!applyOnly && !hasNodeName && !hasHubUrl && !hasToken && !noHub) {
     throw new StarClientError({
       category: "invalid_argument",
       code: "EMPTY_SETUP_OPTIONS",
@@ -59,10 +50,7 @@ function validateNodeSetupInput(
     });
   }
 
-  if (
-    applyOnly &&
-    (hasNodeName || hasHubUrl || hasToken || noHub || authOnly)
-  ) {
+  if (applyOnly && (hasNodeName || hasHubUrl || hasToken || noHub)) {
     throw new StarClientError({
       category: "invalid_argument",
       code: "CONFLICTING_SETUP_OPTIONS",
@@ -72,21 +60,11 @@ function validateNodeSetupInput(
     });
   }
 
-  if (noHub && (hasHubUrl || hasToken || authOnly)) {
+  if (noHub && (hasHubUrl || hasToken)) {
     throw new StarClientError({
       category: "invalid_argument",
       code: "CONFLICTING_SETUP_OPTIONS",
-      message:
-        "noHub cannot be combined with hubUrl, ingestToken, or authOnly.",
-      retryable: false,
-    });
-  }
-
-  if (authOnly && (!hasHubUrl || !hasToken)) {
-    throw new StarClientError({
-      category: "invalid_argument",
-      code: "INVALID_AUTH_ONLY_USAGE",
-      message: "authOnly requires both hubUrl and ingestToken.",
+      message: "noHub cannot be combined with hubUrl or ingestToken.",
       retryable: false,
     });
   }
@@ -148,7 +126,6 @@ function validateNodeSetupInput(
     hubUrl: canonicalHubUrl,
     ingestToken: validatedToken,
     noHub,
-    authOnly,
   };
 }
 
@@ -250,7 +227,7 @@ export async function executeConfigureNode(options: {
           ? { archiveHubUrl: summary.archiveHubUrl }
           : {}),
         effectiveSource: summary.effectiveSource,
-        configuredHubUrls: Object.keys(disk.config.hubs).toSorted(),
+        paused: disk.config.paused,
       };
     }
 
@@ -289,8 +266,7 @@ export async function executeConfigureNode(options: {
         ? { archiveHubUrl: applied.response.archiveHubUrl }
         : {}),
       effectiveSource: applied.response.effectiveSource,
-      configuredHubUrls: applied.response.configuredHubUrls,
-      prunedHubUrls: applied.response.prunedHubUrls,
+      paused: applied.response.paused,
     };
   }
 
@@ -358,34 +334,32 @@ export async function executeConfigureNode(options: {
       ? existingDisk.config
       : {
           schemaVersion: 2,
-          defaultHubUrl: null,
-          hubs: {},
+          hub: null,
+          paused: false,
           updatedAt: nowIso,
         };
 
   const nextNodeId = initializedNodeId ?? op.nodeName ?? baseConfig.nodeId;
-  const nextHubs: Record<string, PersistedNodeConfig["hubs"][string]> = {
-    ...baseConfig.hubs,
-  };
-  let nextDefaultHubUrl = baseConfig.defaultHubUrl;
+  let nextHub = baseConfig.hub;
+  let nextPaused = baseConfig.paused;
 
   if (op.noHub) {
-    nextDefaultHubUrl = null;
+    nextHub = null;
+    nextPaused = true;
   } else if (op.hubUrl !== undefined && op.ingestToken !== undefined) {
-    nextHubs[op.hubUrl] = {
+    nextHub = {
+      url: op.hubUrl,
       ingestToken: op.ingestToken,
       updatedAt: nowIso,
     };
-    if (!op.authOnly) {
-      nextDefaultHubUrl = op.hubUrl;
-    }
+    nextPaused = false;
   }
 
   const nextConfig: PersistedNodeConfig = {
     schemaVersion: 2,
     ...(nextNodeId !== undefined ? { nodeId: nextNodeId } : {}),
-    defaultHubUrl: nextDefaultHubUrl,
-    hubs: nextHubs,
+    hub: nextHub,
+    paused: nextPaused,
     updatedAt: nowIso,
   };
 
@@ -436,29 +410,16 @@ export async function executeConfigureNode(options: {
         ? { archiveHubUrl: summary.archiveHubUrl }
         : {}),
       effectiveSource: summary.effectiveSource,
-      configuredHubUrls: Object.keys(nextConfig.hubs).toSorted(),
+      paused: nextConfig.paused,
     };
   }
 
   try {
-    const shouldPrune = !op.authOnly && (op.noHub || op.hubUrl !== undefined);
-    const diskLostPriorState = existingDisk.kind !== "ok";
-    const preserveInMemoryDefaultHub =
-      diskLostPriorState &&
-      (op.authOnly || (!op.noHub && op.hubUrl === undefined));
     const applied = await applyRunningDaemonConfig({
       env: options.env,
       status,
       request: {
-        pruneUnreferencedHubs: shouldPrune,
-        ...(op.authOnly && op.hubUrl !== undefined
-          ? { preserveHubUrls: [op.hubUrl] }
-          : {}),
         clearEphemeralDefault: op.noHub,
-        ...(diskLostPriorState ? { mergeReferencedInMemoryHubs: true } : {}),
-        ...(preserveInMemoryDefaultHub
-          ? { preserveInMemoryDefaultHub: true }
-          : {}),
       },
       ...(signal !== undefined ? { signal } : {}),
     });
@@ -493,8 +454,7 @@ export async function executeConfigureNode(options: {
         ? { archiveHubUrl: applied.response.archiveHubUrl }
         : {}),
       effectiveSource: applied.response.effectiveSource,
-      configuredHubUrls: applied.response.configuredHubUrls,
-      prunedHubUrls: applied.response.prunedHubUrls,
+      paused: applied.response.paused,
     };
   } catch (error) {
     const mapped = isStarClientError(error)

@@ -28,7 +28,6 @@ import {
 } from "../../src/shared/env.ts";
 import {
   fingerprintToken,
-  readNodeConfig,
   summarizeDaemonConfig,
   writeNodeConfigAtomic,
 } from "../../src/shared/node-config.ts";
@@ -582,6 +581,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         | "network_error"
         | "unconfirmed_then_ack"
         | "conflict_entry" = "401";
+      let activeHubUrl = hubOld;
       let hubOldRequests = 0;
       let hubNewRequests = 0;
 
@@ -590,7 +590,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         getArchiveConfig: () => ({
           ok: true,
           archiveMode: "hub",
-          archiveHubUrl: hubNew,
+          archiveHubUrl: activeHubUrl,
         }),
         resolveHubAuth: (url) =>
           url === hubOld
@@ -811,10 +811,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
       ] as const) {
         mode = errMode;
         await syncer.flushOnce();
-        // Old hub pending rows MUST remain un-deleted, while new hub synced cleanly!
+        // Single-hub syncer keeps both Hub Old and inactive Hub New pending with zero traffic to Hub New.
         assert.equal(
           storage.getSessionArchiveSyncStatus("ses_new").state,
-          "confirmed",
+          "pending",
         );
         assert.equal(
           storage.getSessionArchiveSyncStatus("ses_old").state,
@@ -824,10 +824,25 @@ void describe("Outbox storage and OutboxSyncer", () => {
           storage.getStorageAndOutboxStats().outbox.lastSyncError !== undefined,
         );
       }
-      assert.ok(hubNewRequests >= 1);
+      assert.equal(hubNewRequests, 0);
       assert.equal(hubOldRequests, 4);
       assert.ok(initialPending >= 4);
 
+      // Switching the sole active Hub to hubNew syncs ses_new cleanly without touching hubOld.
+      activeHubUrl = hubNew;
+      await syncer.flushOnce();
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_new").state,
+        "confirmed",
+      );
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_old").state,
+        "pending",
+      );
+      assert.equal(hubNewRequests, 1);
+      assert.equal(hubOldRequests, 4);
+
+      activeHubUrl = hubOld;
       mode = "unconfirmed_then_ack";
       await syncer.flushOnce();
       assert.equal(
@@ -1201,7 +1216,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage.getSessionArchiveSyncStatus("ses_healthy_after_corrupt").state,
         "confirmed",
       );
-      assert.equal(storage.listPendingHubUrls().length, 0);
+      assert.equal(storage.hasPendingOutboxForHub(hubUrl), false);
       await syncer.stop();
     } finally {
       storage.close();
@@ -1337,7 +1352,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage.getStorageAndOutboxStats().outbox.pendingCount,
         initialPendingCount,
       );
-      assert.equal(storage.listPendingHubUrls().length, 1);
+      assert.equal(storage.hasPendingOutboxForHub(hubUrl), true);
 
       mode = "empty_conflicts_409";
       await syncer.flushOnce({ respectBackoff: false });
@@ -1345,7 +1360,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage.getStorageAndOutboxStats().outbox.pendingCount,
         initialPendingCount,
       );
-      assert.equal(storage.listPendingHubUrls().length, 1);
+      assert.equal(storage.hasPendingOutboxForHub(hubUrl), true);
 
       mode = "ok";
       await syncer.flushOnce({ respectBackoff: false });
@@ -1609,13 +1624,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
         nodeId: "node-migrate",
       });
       try {
-        const migratedStates = storage.listHubSyncStates();
-        assert.equal(migratedStates.length, 1);
-        assert.equal(migratedStates[0]?.hubUrl, hubA);
-        assert.equal(migratedStates[0]?.ackedCount, 5);
-        assert.equal(migratedStates[0]?.authState, "ok");
-        assert.equal(migratedStates[0]?.lastFactAckAt, undefined);
-        assert.equal(migratedStates[0]?.lastHeartbeatAt, undefined);
+        const migratedState = storage.getHubSyncContext()?.status;
+        assert.ok(migratedState !== undefined);
+        assert.equal(migratedState.hubUrl, hubA);
+        assert.equal(migratedState.ackedCount, 5);
+        assert.equal(migratedState.authState, "ok");
+        assert.equal(migratedState.lastFactAckAt, undefined);
+        assert.equal(migratedState.lastHeartbeatAt, undefined);
 
         // Create session on Hub B: heartbeat on Hub B must NOT mark session confirmed or populate lastFactAckAt!
         const invokedB = storage.acceptInvoke({
@@ -1781,15 +1796,14 @@ void describe("Outbox storage and OutboxSyncer", () => {
           "pending",
         );
 
-        // Record missing_token error on Hub A and check per-hub isolation in listHubSyncStates().
+        // Record missing_token error on Hub A and check per-hub isolation in getHubSyncContext().
         storage.recordHubSyncError(
           hubA,
           "Missing ingest token for http://hub-a.test",
           { authState: "missing_token" },
         );
-        const perHub = storage.listHubSyncStates();
-        const stateA = perHub.find((h) => h.hubUrl === hubA);
-        const stateB = perHub.find((h) => h.hubUrl === hubB);
+        const stateA = storage.getHubSyncContext(hubA)?.status;
+        const stateB = storage.getHubSyncContext(hubB)?.status;
         assert.equal(stateA?.authState, "missing_token");
         assert.equal(
           stateA?.lastSyncError,
@@ -1807,8 +1821,8 @@ void describe("Outbox storage and OutboxSyncer", () => {
     }
   });
 
-  void it("resolves per-hub tokens dynamically, pauses missing_token hubs without leaking B token to A, isolates 401/403 rejections, and resumes on token restore", async () => {
-    const { dir, storage } = createTempStorage("node-per-hub-auth");
+  void it("syncs strictly to the single active Hub without concurrent multi-hub retry, pauses on missing_token/401/paused, and resumes cleanly", async () => {
+    const { dir, storage } = createTempStorage("node-single-hub-auth");
     try {
       const hubA = "http://hub-a.test";
       const hubB = "http://hub-b.test";
@@ -1839,6 +1853,8 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
       assert.equal(sesB.kind, "accepted");
 
+      let activeHubUrl = hubB;
+      let paused = false;
       const tokensByHub = new Map<string, string>([[hubB, tokenB]]);
       let rejectHubA = false;
       const seenAuthByHub = new Map<string, (string | null)[]>();
@@ -1849,9 +1865,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
         getArchiveConfig: () => ({
           ok: true,
           archiveMode: "hub",
-          archiveHubUrl: hubB,
+          archiveHubUrl: activeHubUrl,
         }),
-        getDefaultHubUrl: () => hubB,
+        getTargetHubUrl: () => activeHubUrl,
+        isPaused: () => paused,
         resolveHubAuth: (url) => {
           const token = tokensByHub.get(url) ?? null;
           return token !== null
@@ -1860,7 +1877,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         },
         getTelemetrySnapshot: () => ({
           catalog: {
-            nodeId: "node-per-hub-auth",
+            nodeId: "node-single-hub-auth",
             observedAt: new Date().toISOString(),
             harnesses: [],
             models: [],
@@ -1960,7 +1977,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         },
       });
 
-      // Phase 1: Only Hub B has a token; Hub A has missing_token -> zero HTTP requests to Hub A!
+      // Phase 1: Active Hub is B -> only Hub B is synced; Hub A receives zero requests.
       await syncer.flushOnce({ includeTelemetry: true });
       assert.equal(seenAuthByHub.get(hubA), undefined);
       assert.deepStrictEqual(seenAuthByHub.get(hubB), [`Bearer ${tokenB}`]);
@@ -1973,37 +1990,20 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage.getSessionArchiveSyncStatus("ses_hub_a").state,
         "pending",
       );
-      assert.equal(
-        storage.getSessionArchiveSyncStatus("ses_hub_a").authState,
-        "missing_token",
-      );
-      const states1 = storage.listHubSyncStates();
-      const stateA1 = states1.find((s) => s.hubUrl === hubA);
+
+      // Phase 2: Switch active Hub to A with missing token -> Hub A enters missing_token without leaking tokenB.
+      activeHubUrl = hubA;
+      await syncer.flushOnce({ includeTelemetry: true, respectBackoff: false });
+      assert.equal(seenAuthByHub.get(hubA), undefined);
+      const stateA1 = storage.getHubSyncContext(hubA)?.status;
       assert.equal(stateA1?.authState, "missing_token");
       assert.ok((stateA1?.pendingCount ?? 0) > 0);
       assert.equal(stateA1?.lastSyncError?.includes(tokenB), false);
 
-      // Phase 2: Provide wrong token for Hub A -> Hub A gets 401 -> authState = 'rejected',
-      // while Hub B continues receiving telemetry & new sessions unblocked!
+      // Phase 3: Provide wrong token for Hub A -> 401 -> authState = 'rejected'.
       tokensByHub.set(hubA, "wrong-token-for-a");
       rejectHubA = true;
-      const sesB2 = storage.acceptInvoke({
-        sessionId: "ses_hub_b_2",
-        requestHash: "req_hub_b_2",
-        requestedTarget: { harness: "codex", model: "gpt-5.4" },
-        effortSelection: "harness_default",
-        workspace: createWorkspace(dir),
-        prompt: "second for B",
-        archiveMode: "hub",
-        archiveHubUrl: hubB,
-      });
-      assert.equal(sesB2.kind, "accepted");
-
       await syncer.flushOnce({ includeTelemetry: true, respectBackoff: false });
-      assert.equal(
-        storage.getSessionArchiveSyncStatus("ses_hub_b_2").state,
-        "confirmed",
-      );
       assert.equal(
         storage.getSessionArchiveSyncStatus("ses_hub_a").state,
         "pending",
@@ -2013,9 +2013,20 @@ void describe("Outbox storage and OutboxSyncer", () => {
         "rejected",
       );
 
-      // Phase 3: Restore valid tokenA for Hub A -> backlog drains to Hub A with tokenA only!
+      // Phase 4: Pause -> flushOnce sends zero requests even with valid token.
       rejectHubA = false;
       tokensByHub.set(hubA, tokenA);
+      paused = true;
+      const hubAAttemptsWhileRejected = seenAuthByHub.get(hubA)?.length ?? 0;
+      await syncer.flushOnce({ includeTelemetry: true, respectBackoff: false });
+      assert.equal(
+        seenAuthByHub.get(hubA)?.length ?? 0,
+        hubAAttemptsWhileRejected,
+      );
+
+      // Phase 5: Unpause -> backlog drains to Hub A with tokenA only!
+      paused = false;
+      syncer.notifyAuthUpdated();
       await syncer.flushOnce({ respectBackoff: false });
       assert.equal(
         storage.getSessionArchiveSyncStatus("ses_hub_a").state,
@@ -2032,10 +2043,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.equal(
         seenAuthByHub.get(hubB)?.includes(`Bearer ${tokenA}`),
         false,
-      );
-      assert.equal(
-        telemetryUrls.every((u) => u === hubB),
-        true,
       );
 
       await syncer.stop();
@@ -2130,17 +2137,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
           refreshHarnesses: false,
         });
         assert.equal(diag.outbox.configuredHubUrl, hubB);
-        const hubADiag = diag.outbox.hubs?.find((h) => h.hubUrl === hubA);
-        const hubBDiag = diag.outbox.hubs?.find((h) => h.hubUrl === hubB);
-        assert.ok(hubADiag !== undefined);
-        assert.ok(hubBDiag !== undefined);
-        assert.equal(hubADiag.isDefault, false);
-        assert.equal(hubADiag.authState, "missing_token");
-        assert.equal(hubADiag.authAvailable, false);
-        assert.ok(hubADiag.pendingCount > 0);
-        assert.equal(hubBDiag.isDefault, true);
-        assert.equal(hubBDiag.authAvailable, true);
-        assert.equal(hubBDiag.authSource, "ephemeral");
+        assert.equal(diag.outbox.sync?.hubUrl, hubB);
+        assert.equal(diag.outbox.sync?.authAvailable, true);
+        assert.equal(diag.outbox.sync?.authSource, "ephemeral");
+        assert.ok(diag.outbox.pendingCount > 0);
 
         const sesAStatus = await coord2.getSessionStatusLive("ses_coord_a");
         assert.equal(sesAStatus?.archiveSync?.authState, "missing_token");
@@ -2225,10 +2225,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
       assert.equal(acked.deletedCount, remaining.length);
 
-      const states = storage.listHubSyncStates();
-      assert.equal(states.length, 1);
-      assert.equal(states[0]?.hubUrl, canonicalHub);
-      assert.equal(states[0]?.ackedCount, remaining.length);
+      const state = storage.getHubSyncContext()?.status;
+      assert.ok(state !== undefined);
+      assert.equal(state.hubUrl, canonicalHub);
+      assert.equal(state.ackedCount, remaining.length);
     } finally {
       storage.close();
       rmSync(dir, { recursive: true, force: true });
@@ -2290,7 +2290,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           },
           syncedAt: "2026-12-14T02:00:00.000Z",
         });
-        assert.equal(storage1.listPendingHubUrls().length, 0);
+        assert.equal(storage1.hasPendingOutboxForHub(hubA), false);
       } finally {
         storage1.close();
       }
@@ -2319,14 +2319,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
           cwd: dir,
           refreshHarnesses: false,
         });
-        const hubADiag = diagB.outbox.hubs?.find((h) => h.hubUrl === hubA);
-        assert.ok(hubADiag !== undefined);
-        assert.equal(hubADiag.isDefault, false);
-        assert.equal(hubADiag.authAvailable, false);
-        assert.equal(hubADiag.authSource, "none");
-        assert.equal(hubADiag.authState, "ok");
-        assert.equal(hubADiag.pendingCount, 0);
-        assert.equal(hubADiag.lastSyncError, undefined);
+        assert.equal(diagB.outbox.configuredHubUrl, hubB);
+        assert.equal(diagB.outbox.sync?.hubUrl, hubB);
+        assert.equal(diagB.outbox.sync?.authState, "ok");
 
         const sesStatusLive =
           await coordB.getSessionStatusLive("ses_retired_a");
@@ -2348,16 +2343,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
           `Missing ingest token for hub '${hubA}'; outbox sync is paused until credentials are provided.`,
           { authState: "missing_token" },
         );
-        const diagAfterStale = await coordB.getDiagnostics({
-          cwd: dir,
-          refreshHarnesses: false,
-        });
-        const hubAAfterStale = diagAfterStale.outbox.hubs?.find(
-          (h) => h.hubUrl === hubA,
-        );
-        assert.equal(hubAAfterStale?.authState, "ok");
-        assert.equal(hubAAfterStale?.authAvailable, false);
-        assert.equal(hubAAfterStale?.lastSyncError, undefined);
         const sesAfterStale =
           await coordB.getSessionStatusLive("ses_retired_a");
         assert.equal(sesAfterStale?.archiveSync?.state, "confirmed");
@@ -2368,7 +2353,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       }
 
       // 2c. Restart in local_only mode (no STAR_HUB_INGEST_URL) with stale missing_token row on retired Hub A:
-      //     top-level outbox.lastSyncError must also not leak the retired missing_token error.
+      //     single-hub diagnostics clear stale retired missing_token error.
       const storageLocal = new StarStorage({
         dbPath,
         stateDir: dir,
@@ -2391,9 +2376,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           refreshHarnesses: false,
         });
         assert.equal(diagLocal.outbox.lastSyncError, undefined);
-        const hubALocal = diagLocal.outbox.hubs?.find((h) => h.hubUrl === hubA);
-        assert.equal(hubALocal?.authState, "ok");
-        assert.equal(hubALocal?.lastSyncError, undefined);
+        assert.equal(diagLocal.outbox.sync?.authState, "ok");
       } finally {
         await coordLocal.shutdown();
       }
@@ -2441,7 +2424,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         },
         syncedAt: "2026-12-14T02:01:00.000Z",
       });
-      assert.equal(storageOpen.listPendingHubUrls().length, 0);
+      assert.equal(storageOpen.hasPendingOutboxForHub(hubA), false);
 
       const coordWithOpen = new DaemonCoordinator({
         storage: storageOpen,
@@ -2457,19 +2440,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
         dbInitMs: 1,
       });
       try {
-        const diagOpen = await coordWithOpen.getDiagnostics({
-          cwd: dir,
-          refreshHarnesses: false,
-        });
-        const hubADiagOpen = diagOpen.outbox.hubs?.find(
-          (h) => h.hubUrl === hubA,
-        );
-        assert.equal(hubADiagOpen?.authState, "missing_token");
-        assert.equal(hubADiagOpen?.authAvailable, false);
-        assert.ok(
-          hubADiagOpen?.lastSyncError?.includes("Missing ingest token"),
-        );
-
         const openStatus =
           await coordWithOpen.getSessionStatusLive("ses_open_a");
         assert.equal(openStatus?.archiveSync?.authState, "missing_token");
@@ -2573,27 +2543,15 @@ void describe("Outbox storage and OutboxSyncer", () => {
         dbInitMs: 1,
       });
       try {
-        const beforeDiag = await coord.getDiagnostics({
-          cwd: dir,
-          refreshHarnesses: false,
-        });
-        const hubABefore = beforeDiag.outbox.hubs?.find(
-          (h) => h.hubUrl === hubA,
+        const sesBefore = await coord.getSessionStatusLive("ses_clear_a");
+        assert.equal(sesBefore?.archiveSync?.authState, "missing_token");
+        assert.ok(
+          sesBefore?.archiveSync?.lastSyncError?.includes(
+            "Missing ingest token",
+          ),
         );
-        assert.equal(hubABefore?.authState, "missing_token");
-        assert.ok(hubABefore?.lastSyncError?.includes("Missing ingest token"));
 
         coord.setEphemeralHubToken(hubA, tokenA);
-
-        const afterDiag = await coord.getDiagnostics({
-          cwd: dir,
-          refreshHarnesses: false,
-        });
-        const hubAAfter = afterDiag.outbox.hubs?.find((h) => h.hubUrl === hubA);
-        assert.equal(hubAAfter?.authState, "ok");
-        assert.equal(hubAAfter?.authAvailable, true);
-        assert.equal(hubAAfter?.authSource, "ephemeral");
-        assert.equal(hubAAfter?.lastSyncError, undefined);
 
         const sesStatusAfter = await coord.getSessionStatusLive("ses_clear_a");
         assert.equal(sesStatusAfter?.archiveSync?.authState, "ok");
@@ -2603,31 +2561,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(turnStatusAfter?.archiveSync?.authState, "ok");
         assert.equal(turnStatusAfter?.archiveSync?.lastSyncError, undefined);
 
-        const rawStateAfter = storage2
-          .listHubSyncStates()
-          .find((h) => h.hubUrl === hubA);
-        assert.equal(rawStateAfter?.authState, "ok");
-        assert.equal(rawStateAfter?.lastSyncError, undefined);
-
         // 3. Contrast: Genuine 401/403 'rejected' and network errors must NOT be cleared by setEphemeralHubToken alone.
         storage2.recordHubSyncError(hubA, "Hub ingest HTTP 401: Unauthorized", {
           authState: "rejected",
         });
         coord.setEphemeralHubToken(hubA, "updated-token-not-yet-synced");
 
-        const diagRejected = await coord.getDiagnostics({
-          cwd: dir,
-          refreshHarnesses: false,
-        });
-        const hubARejected = diagRejected.outbox.hubs?.find(
-          (h) => h.hubUrl === hubA,
-        );
-        assert.equal(hubARejected?.authState, "rejected");
-        assert.equal(hubARejected?.authAvailable, true);
-        assert.equal(
-          hubARejected?.lastSyncError,
-          "Hub ingest HTTP 401: Unauthorized",
-        );
         const sesRejected = await coord.getSessionStatusLive("ses_clear_a");
         assert.equal(sesRejected?.archiveSync?.authState, "rejected");
         assert.equal(
@@ -2639,13 +2578,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
           authState: "ok",
         });
         coord.setEphemeralHubToken(hubA, tokenA);
-        const diagNet = await coord.getDiagnostics({
-          cwd: dir,
-          refreshHarnesses: false,
-        });
-        const hubANet = diagNet.outbox.hubs?.find((h) => h.hubUrl === hubA);
-        assert.equal(hubANet?.authState, "ok");
-        assert.equal(hubANet?.lastSyncError, "Hub sync failed: ECONNREFUSED");
         const sesNet = await coord.getSessionStatusLive("ses_clear_a");
         assert.equal(sesNet?.archiveSync?.authState, "ok");
         assert.equal(
@@ -2689,18 +2621,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
       try {
         dynamicPersistedToken = "persisted-token-a";
-        const diagPersisted = await coordPersisted.getDiagnostics({
-          cwd: dir,
-          refreshHarnesses: false,
-        });
-        const hubAPersisted = diagPersisted.outbox.hubs?.find(
-          (h) => h.hubUrl === hubA,
-        );
-        assert.equal(hubAPersisted?.authState, "ok");
-        assert.equal(hubAPersisted?.authAvailable, true);
-        assert.equal(hubAPersisted?.authSource, "persisted");
-        assert.equal(hubAPersisted?.lastSyncError, undefined);
-
         const sesPersisted =
           await coordPersisted.getSessionStatusLive("ses_clear_a");
         assert.equal(sesPersisted?.archiveSync?.authState, "ok");
@@ -2744,15 +2664,8 @@ void describe("Outbox storage and OutboxSyncer", () => {
           `Missing ingest token for hub '${hubA}'; outbox sync is paused until credentials are provided.`,
           { authState: "missing_token" },
         );
-        const diagConflict = await coordPersisted.getDiagnostics({
-          cwd: dir,
-          refreshHarnesses: false,
-        });
-        const hubAConflict = diagConflict.outbox.hubs?.find(
-          (h) => h.hubUrl === hubA,
-        );
-        assert.equal(hubAConflict?.authState, "ok");
-        assert.ok(hubAConflict?.lastSyncError?.includes("Hub 409 conflict"));
+        const ctxConflict = storage3.getHubSyncContext(hubA);
+        assert.ok(ctxConflict?.conflictError?.includes("Hub 409 conflict"));
       } finally {
         await coordPersisted.shutdown();
       }
@@ -2783,9 +2696,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         dbInitMs: 1,
       });
       try {
-        const rawStartup = storageStartup
-          .listHubSyncStates()
-          .find((h) => h.hubUrl === hubA);
+        const rawStartup = storageStartup.getHubSyncContext(hubA)?.status;
         assert.equal(rawStartup?.authState, "ok");
         assert.equal(rawStartup?.lastSyncError, undefined);
       } finally {
@@ -2809,7 +2720,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           getArchiveConfig: () => ({
             ok: true,
             archiveMode: "hub",
-            archiveHubUrl: hubB,
+            archiveHubUrl: hubA,
           }),
           resolveHubAuth: (url) =>
             url === hubA && syncerTokenA !== null
@@ -2818,10 +2729,8 @@ void describe("Outbox storage and OutboxSyncer", () => {
           heartbeatIntervalMs: 60_000,
         });
         syncerTokenA = tokenA;
-        syncer.notifyAuthUpdated(hubA);
-        const stateAfterNotify = storageSyncer
-          .listHubSyncStates()
-          .find((h) => h.hubUrl === hubA);
+        syncer.notifyAuthUpdated();
+        const stateAfterNotify = storageSyncer.getHubSyncContext(hubA)?.status;
         assert.equal(stateAfterNotify?.authState, "ok");
         assert.equal(stateAfterNotify?.lastSyncError, undefined);
         await syncer.stop();
@@ -2881,7 +2790,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         },
         syncedAt: "2026-12-14T02:20:00.000Z",
       });
-      assert.equal(storage.listPendingHubUrls().length, 0);
+      assert.equal(storage.hasPendingOutboxForHub(hubA), false);
 
       // Force a SQLITE_FULL error on transcript_entries insert so #pendingDeferredGaps holds a deferred write for Hub A.
       const trigDb = new DatabaseSync(dbPath);
@@ -2917,13 +2826,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
         dbInitMs: 1,
       });
       try {
-        const diag = await coord.getDiagnostics({
-          cwd: dir,
-          refreshHarnesses: false,
-        });
-        const hubADiag = diag.outbox.hubs?.find((h) => h.hubUrl === hubA);
-        assert.equal(hubADiag?.pendingCount, 0);
-        assert.equal(hubADiag?.authState, "missing_token");
         const sesDetail = await coord.getSessionStatusLive("ses_def_a");
         assert.equal(sesDetail?.archiveSync?.state, "pending");
         assert.equal(sesDetail?.archiveSync?.authState, "missing_token");
@@ -3089,8 +2991,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       await syncer.stop();
       await flushPromise;
 
-      const states = storage.listHubSyncStates();
-      const hubState = states.find((s) => s.hubUrl === hubUrl);
+      const hubState = storage.getHubSyncContext(hubUrl)?.status;
       assert.equal(hubState?.lastSyncError, undefined);
     } finally {
       storage.close();
@@ -3190,13 +3091,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
       writeNodeConfigAtomic(dir, {
         schemaVersion: 2,
         nodeId: "node-apply-unit",
-        defaultHubUrl: hubA,
-        hubs: {
-          [hubA]: {
-            ingestToken: "tok_a_initial",
-            updatedAt: new Date().toISOString(),
-          },
+        hub: {
+          url: hubA,
+          ingestToken: "tok_a_initial",
+          updatedAt: new Date().toISOString(),
         },
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
 
@@ -3218,7 +3118,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
       const app = createDaemonApp(coord);
 
-      // Pause/avoid immediate delivery before closing by stopping/waiting? Actually session sA is OPEN, so even if batch A is acked, sA remains open!
       const createdA = storage.acceptCreate({
         sessionId: "ses_open_a",
         requestHash: "req_open_a",
@@ -3230,45 +3129,43 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
       assert.equal(createdA.kind, "accepted");
 
-      // Switch default Hub A -> B on disk and hot-apply via HTTP IPC route.
+      // Switch single Hub A -> B on disk and hot-apply via HTTP IPC route.
       const savedSwitch = writeNodeConfigAtomic(dir, {
         schemaVersion: 2,
         nodeId: "node-apply-unit",
-        defaultHubUrl: hubB,
-        hubs: {
-          [hubA]: {
-            ingestToken: "tok_a_initial",
-            updatedAt: new Date().toISOString(),
-          },
-          [hubB]: {
-            ingestToken: "tok_b_new",
-            updatedAt: new Date().toISOString(),
-          },
+        hub: {
+          url: hubB,
+          ingestToken: "tok_b_new",
+          updatedAt: new Date().toISOString(),
         },
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
 
       const resSwitch = await app.request("/v1/config/apply", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ pruneUnreferencedHubs: true }),
+        body: JSON.stringify({}),
       });
       assert.equal(resSwitch.status, 200);
       const applyBody = configApplyResponseSchema.parse(await resSwitch.json());
       assert.equal(applyBody.archiveMode, "hub");
       assert.equal(applyBody.archiveHubUrl, hubB);
       assert.equal(applyBody.configDigest, savedSwitch.digest);
-      assert.deepStrictEqual(applyBody.prunedHubUrls, []);
-      assert.ok(applyBody.configuredHubUrls.includes(hubA));
-      assert.ok(applyBody.configuredHubUrls.includes(hubB));
+      assert.equal(applyBody.paused, false);
 
       const snapshot = coord.getEffectiveArchiveSnapshot();
       assert.equal(snapshot.archiveMode, "hub");
       assert.equal(snapshot.archiveHubUrl, hubB);
       assert.equal(snapshot.effectiveSource, "persisted");
-      assert.deepStrictEqual(coord.resolveHubAuth(hubA), {
-        token: "tok_a_initial",
+      assert.equal(snapshot.paused, false);
+      assert.deepStrictEqual(coord.resolveHubAuth(hubB), {
+        token: "tok_b_new",
         source: "persisted",
+      });
+      assert.deepStrictEqual(coord.resolveHubAuth(hubA), {
+        token: null,
+        source: "none",
       });
 
       // Corrupt config.json on disk -> 409 NODE_CONFIG_CORRUPT, preserving healthy Hub B in memory & corrupt file on disk.
@@ -3293,21 +3190,16 @@ void describe("Outbox storage and OutboxSyncer", () => {
         archiveHubUrl: hubB,
       });
 
-      // Restore valid disk config, close ses_open_a, wait for outbox drain to hubA -> hubA credential is pruned automatically.
+      // Restore valid disk config pointing to Hub A -> closing ses_open_a drains cleanly to Hub A.
       writeNodeConfigAtomic(dir, {
         schemaVersion: 2,
         nodeId: "node-apply-unit",
-        defaultHubUrl: hubB,
-        hubs: {
-          [hubA]: {
-            ingestToken: "tok_a_initial",
-            updatedAt: new Date().toISOString(),
-          },
-          [hubB]: {
-            ingestToken: "tok_b_new",
-            updatedAt: new Date().toISOString(),
-          },
+        hub: {
+          url: hubA,
+          ingestToken: "tok_a_initial",
+          updatedAt: new Date().toISOString(),
         },
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
       const resRestore = await app.request("/v1/config/apply", {
@@ -3321,19 +3213,18 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.equal(closeOut.ok, true);
 
       const deadline = Date.now() + 5000;
-      let pruned = false;
+      let drained = false;
       while (Date.now() < deadline) {
-        const disk = readNodeConfig(dir, { expectedNodeId: "node-apply-unit" });
-        if (disk.kind === "ok" && disk.config.hubs[hubA] === undefined) {
-          pruned = true;
+        if (!storage.hasPendingOutboxForHub(hubA)) {
+          drained = true;
           break;
         }
         await new Promise((r) => setTimeout(r, 30));
       }
       assert.equal(
-        pruned,
+        drained,
         true,
-        "Expected retired hub A to be pruned after session close + outbox drain",
+        "Expected Hub A outbox to drain after restore",
       );
     } finally {
       if (coord !== undefined) {
@@ -3361,8 +3252,8 @@ void describe("Outbox storage and OutboxSyncer", () => {
       writeNodeConfigAtomic(dir, {
         schemaVersion: 2,
         nodeId: "node-ephem-clear",
-        defaultHubUrl: null,
-        hubs: {},
+        hub: null,
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
       const storage = new StarStorage({
@@ -3395,7 +3286,6 @@ void describe("Outbox storage and OutboxSyncer", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           clearEphemeralDefault: true,
-          pruneUnreferencedHubs: true,
         }),
       });
       assert.equal(res.status, 200);
@@ -3479,9 +3369,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         await syncer.stop();
         await flushPromise;
 
-        const state = storage
-          .listHubSyncStates()
-          .find((h) => h.hubUrl === hubA);
+        const state = storage.getHubSyncContext(hubA)?.status;
         assert.equal(state?.lastSyncError, undefined);
       } finally {
         storage.close();
@@ -3563,13 +3451,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
       writeNodeConfigAtomic(dir, {
         schemaVersion: 2,
         nodeId: "node-backoff-unit",
-        defaultHubUrl: hubA,
-        hubs: {
-          [hubA]: {
-            ingestToken: "tok_same",
-            updatedAt: new Date().toISOString(),
-          },
+        hub: {
+          url: hubA,
+          ingestToken: "tok_same",
+          updatedAt: new Date().toISOString(),
         },
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
 
@@ -3615,12 +3502,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          pruneUnreferencedHubs: false,
-          preserveHubUrls: [hubA],
           clearEphemeralDefault: false,
         }),
       });
       assert.equal(applyRes.status, 200);
+      // Verify single-hub notifyAuthUpdated clears backoff immediately even on unchanged token.
+      coord.setEphemeralHubToken(hubA, "tok_same");
 
       const syncDeadline = Date.now() + 600;
       while (!serverState.ackedSession && Date.now() < syncDeadline) {
@@ -3987,11 +3874,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
           // Counterexample 3b: corrupt config + missing token -> hub_sync_state is NOT overwritten to missing_token.
           authToken = null;
           await syncer.flushOnce({ includeTelemetry: true });
-          syncer.notifyAuthUpdated(hubA);
+          syncer.notifyAuthUpdated();
           await new Promise((r) => setTimeout(r, 80));
-          const stateDuringCorrupt = unitStorage
-            .listHubSyncStates()
-            .find((s) => s.hubUrl === hubA);
+          const stateDuringCorrupt =
+            unitStorage.getHubSyncContext(hubA)?.status;
           assert.equal(stateDuringCorrupt?.authState, "ok");
           assert.equal(
             stateDuringCorrupt?.lastSyncAt,
@@ -4003,7 +3889,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           // Repair config & restore token -> notifyAuthUpdated wakes and drains outbox.
           configCorrupt = false;
           authToken = tokenA;
-          syncer.notifyAuthUpdated(hubA);
+          syncer.notifyAuthUpdated();
           const unitDeadline = Date.now() + 3000;
           while (
             unitStorage.getStorageAndOutboxStats().outbox.pendingCount > 0 &&
@@ -4170,9 +4056,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         await new Promise((r) => setTimeout(r, 220));
         assert.equal(ingestRequests, 0);
 
-        const rawSyncRow = storage3b
-          .listHubSyncStates()
-          .find((s) => s.hubUrl === liveHubUrl);
+        const rawSyncRow = storage3b.getHubSyncContext(liveHubUrl)?.status;
         assert.equal(rawSyncRow?.authState, "ok");
         assert.equal(rawSyncRow?.lastSyncAt, "2026-12-14T01:30:00.000Z");
         assert.equal(rawSyncRow?.lastSyncError, undefined);
@@ -4181,13 +4065,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
         writeNodeConfigAtomic(dir, {
           schemaVersion: 2,
           nodeId: "node-corrupt-coord",
-          defaultHubUrl: liveHubUrl,
-          hubs: {
-            [liveHubUrl]: {
-              ingestToken: tokenA,
-              updatedAt: new Date().toISOString(),
-            },
+          hub: {
+            url: liveHubUrl,
+            ingestToken: tokenA,
+            updatedAt: new Date().toISOString(),
           },
+          paused: false,
           updatedAt: new Date().toISOString(),
         });
         const app3b = createDaemonApp(coord3b);
@@ -4290,8 +4173,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
 
       const assertZeroTokenLeak = (label: string) => {
-        const states = storage.listHubSyncStates();
-        const hubState = states.find((s) => s.hubUrl === hubUrl);
+        const hubState = storage.getHubSyncContext(hubUrl)?.status;
         assert.ok(hubState?.lastSyncError !== undefined, label);
         assert.ok(
           hubState.lastSyncError.includes("[REDACTED]"),
@@ -4392,8 +4274,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       );
       assert.equal(initialPending.state, "pending");
       const initialPendingCount =
-        storage.listHubSyncStates().find((s) => s.hubUrl === hubUrl)
-          ?.pendingCount ?? 0;
+        storage.getHubSyncContext(hubUrl)?.status.pendingCount ?? 0;
       assert.ok(initialPendingCount > 0);
 
       let mode: "200_missing" | "200_v1" | "404_missing" | "200_v2" =
@@ -4539,9 +4420,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         // 1. Legacy Hub ignores fields and returns 200 ack without header.
         await syncer.flushOnce();
         assert.equal(cancelledBodies, 1);
-        let state = storage
-          .listHubSyncStates()
-          .find((s) => s.hubUrl === hubUrl);
+        let state = storage.getHubSyncContext(hubUrl)?.status;
         assert.equal(state?.pendingCount, initialPendingCount);
         assert.equal(state?.authState, "ok");
         assert.match(
@@ -4555,7 +4434,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         mode = "200_v1";
         await syncer.flushOnce();
         assert.equal(cancelledBodies, 2);
-        state = storage.listHubSyncStates().find((s) => s.hubUrl === hubUrl);
+        state = storage.getHubSyncContext(hubUrl)?.status;
         assert.equal(state?.pendingCount, initialPendingCount);
         assert.equal(state?.authState, "ok");
         assert.match(
@@ -4568,7 +4447,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         mode = "404_missing";
         await syncer.flushOnce();
         assert.equal(cancelledBodies, 3);
-        state = storage.listHubSyncStates().find((s) => s.hubUrl === hubUrl);
+        state = storage.getHubSyncContext(hubUrl)?.status;
         assert.equal(state?.pendingCount, initialPendingCount);
         assert.match(state?.lastSyncError ?? "", /X-Star-Archive-Protocol: 2/u);
         assert.match(state?.lastSyncError ?? "", /URL/iu);
@@ -4590,7 +4469,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         // 5. Hub upgrades to protocol v2 (different component version still interoperates).
         mode = "200_v2";
         await syncer.flushOnce();
-        state = storage.listHubSyncStates().find((s) => s.hubUrl === hubUrl);
+        state = storage.getHubSyncContext(hubUrl)?.status;
         assert.equal(state?.pendingCount, 0);
         assert.equal(state?.lastSyncError, undefined);
         assert.equal(
