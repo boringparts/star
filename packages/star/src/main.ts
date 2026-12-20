@@ -5665,7 +5665,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Passive node configuration:",
           "  Atomically updates single-hub node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
-          "  `--no-hub` immediately pauses reporting and heartbeats (new sessions stay `local_only`) while retaining queued outbox items, preserving existing sessions' immutable archive destinations, and reporting `retainedHubUrl`, `pendingOutboxCount`, `activeArchivedSessionIds`, and `retainedArchivedWorktreeSessionIds`. While unfinished work remains for the original Hub, switching to a different `--hub-url` fails with `HUB_SWITCH_BLOCKED` even when paused; updating the token for the same `--hub-url` succeeds immediately.",
+          "  `--no-hub` immediately pauses reporting and heartbeats (new sessions stay `local_only`) while retaining queued archive uploads, preserving existing sessions' immutable archive destinations, and reporting the retained Hub URL, pending upload count, open archived session IDs, and retained archived worktree session IDs. While unfinished work remains for the original Hub, switching to a different `--hub-url` fails with `HUB_SWITCH_BLOCKED` even when paused; updating the token for the same `--hub-url` succeeds immediately.",
           "  `--apply` validates on-disk config.json and applies it if a daemon is running (validating silently on disk when stopped). Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
