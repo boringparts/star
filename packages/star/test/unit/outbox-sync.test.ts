@@ -1503,45 +1503,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
     }
   });
 
-  void it("migrates legacy hub_sync_state, separates heartbeat from fact ack, isolates per-hub sync states, and scopes turn archive status", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "star-outbox-migrate-"));
-    const dbPath = path.join(dir, "legacy.sqlite");
+  void it("separates heartbeat from fact ack, isolates per-hub sync states, and scopes turn archive status", () => {
+    const { dir, storage } = createTempStorage("node-hb-fact-ack");
     const hubA = "http://hub-a.test";
     const hubB = "http://hub-b.test";
     try {
-      // Seed a generation-2 hub_sync_state table without last_fact_ack_at, last_heartbeat_at, or auth_state.
-      const legacyDb = new DatabaseSync(dbPath);
       try {
-        legacyDb.exec(`
-          CREATE TABLE node_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-          INSERT INTO node_meta (key, value) VALUES ('storage_generation', '3'), ('schema_version', '3');
-          CREATE TABLE hub_sync_state (
-            target_hub_url TEXT PRIMARY KEY,
-            acked_count INTEGER NOT NULL DEFAULT 0,
-            last_sync_at TEXT,
-            last_sync_error TEXT
-          ) STRICT;
-          INSERT INTO hub_sync_state (target_hub_url, acked_count, last_sync_at, last_sync_error)
-          VALUES ('${hubA}', 5, '2026-12-01T00:00:00.000Z', NULL);
-        `);
-      } finally {
-        legacyDb.close();
-      }
-
-      const storage = new StarStorage({
-        dbPath,
-        stateDir: dir,
-        nodeId: "node-migrate",
-      });
-      try {
-        const migratedState = storage.getHubSyncContext()?.status;
-        assert.ok(migratedState !== undefined);
-        assert.equal(migratedState.hubUrl, hubA);
-        assert.equal(migratedState.ackedCount, 5);
-        assert.equal(migratedState.authState, "ok");
-        assert.equal(migratedState.lastFactAckAt, undefined);
-        assert.equal(migratedState.lastHeartbeatAt, undefined);
-
         // Create session on Hub B: heartbeat on Hub B must NOT mark session confirmed or populate lastFactAckAt!
         const invokedB = storage.acceptInvoke({
           sessionId: "ses_hb_only",

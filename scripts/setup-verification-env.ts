@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -85,9 +87,17 @@ try {
     archive,
     agy.linuxAmd64ArchiveUrl,
   ]);
-  execFileSync("sha512sum", ["--check"], {
-    input: `${agy.linuxAmd64Sha512}  ${archive}\n`,
-  });
+  const hash = createHash("sha512");
+  for await (const chunk of createReadStream(archive)) {
+    hash.update(chunk);
+  }
+  const actualSha512 = hash.digest("hex");
+  const expectedSha512 = agy.linuxAmd64Sha512.toLowerCase();
+  if (actualSha512 !== expectedSha512) {
+    throw new Error(
+      `SHA-512 checksum mismatch for agy archive '${archive}' (expected ${expectedSha512}, got ${actualSha512}).`,
+    );
+  }
   execFileSync("tar", ["-xzf", archive, "-C", bin, agy.archiveBinaryName]);
   const agyBinary = path.join(bin, agy.archiveBinaryName);
   await chmod(agyBinary, 0o755);

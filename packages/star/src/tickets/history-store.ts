@@ -332,15 +332,6 @@ function initializeTicketsSchema(db: DatabaseSync): void {
       ON ticket_observation_items (ticket_id, observation_id);
   `);
 
-  const tableInfo = db
-    .prepare("PRAGMA table_info(ticket_observations)")
-    .all() as readonly { readonly name?: unknown }[];
-  if (!tableInfo.some((col) => col.name === "origin_archive_hub_url")) {
-    db.exec(
-      "ALTER TABLE ticket_observations ADD COLUMN origin_archive_hub_url TEXT",
-    );
-  }
-
   const insertMeta = db.prepare(
     "INSERT OR IGNORE INTO tickets_meta (key, value) VALUES (?, ?)",
   );
@@ -1010,16 +1001,6 @@ export function listTicketHistory(
 
   const includeContent = options.includeContent === true;
   const page = withReadOnlyTicketsDb(stateDirRealpath, (db) => {
-    const tableInfo = db
-      .prepare("PRAGMA table_info(ticket_observations)")
-      .all() as readonly { readonly name?: unknown }[];
-    const hasOriginArchiveHubUrl = tableInfo.some(
-      (col) => col.name === "origin_archive_hub_url",
-    );
-    const originArchiveHubUrlSelect = hasOriginArchiveHubUrl
-      ? "o.origin_archive_hub_url"
-      : "NULL AS origin_archive_hub_url";
-
     const conditions: string[] = [];
     const params: (string | number)[] = [];
     if (options.ticketGraphId !== undefined) {
@@ -1080,7 +1061,7 @@ export function listTicketHistory(
           o.origin_session_id,
           o.origin_turn_id,
           o.origin_archive_mode,
-          ${originArchiveHubUrlSelect},
+          o.origin_archive_hub_url,
           o.archive_mode,
           o.archive_hub_url,
           o.archive_conflict_reason,

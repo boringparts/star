@@ -1038,7 +1038,8 @@ export class HubStorage {
         relative_export_path TEXT,
         blob_hash TEXT REFERENCES hub_blobs(blob_hash),
         external_uri TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        source_fact_id TEXT
       ) STRICT;
 
       CREATE TABLE IF NOT EXISTS hub_nodes (
@@ -1059,7 +1060,8 @@ export class HubStorage {
         observed_at_ms INTEGER NOT NULL,
         auth_error TEXT,
         rate_limit_error TEXT,
-        windows_json TEXT NOT NULL
+        windows_json TEXT NOT NULL,
+        source_fact_id TEXT
       ) STRICT;
 
       CREATE INDEX IF NOT EXISTS idx_hub_quota_node_harness
@@ -1099,7 +1101,8 @@ export class HubStorage {
         reported_latest_turn_status TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        closed_at TEXT
+        closed_at TEXT,
+        source_fact_id TEXT
       ) STRICT;
 
       CREATE INDEX IF NOT EXISTS idx_hub_sessions_node
@@ -1130,6 +1133,7 @@ export class HubStorage {
         dispatch_origin_json TEXT,
         started_at TEXT NOT NULL,
         ended_at TEXT,
+        source_fact_id TEXT,
         UNIQUE (session_id, turn_seq)
       ) STRICT;
 
@@ -1148,6 +1152,7 @@ export class HubStorage {
         input_entry_id TEXT,
         output_entry_id TEXT,
         completeness TEXT NOT NULL,
+        source_fact_id TEXT,
         PRIMARY KEY (session_id, tool_call_id)
       ) STRICT;
 
@@ -1179,6 +1184,7 @@ export class HubStorage {
         native_payload_json TEXT,
         extra_json TEXT,
         has_content_text INTEGER NOT NULL DEFAULT 0,
+        source_fact_id TEXT,
         UNIQUE (session_id, sequence)
       ) STRICT;
 
@@ -1204,6 +1210,7 @@ export class HubStorage {
         tool_call_id TEXT,
         tool_name TEXT,
         error_code TEXT,
+        source_fact_id TEXT,
         UNIQUE (session_id, sequence)
       ) STRICT;
 
@@ -1230,7 +1237,8 @@ export class HubStorage {
         usage_incomplete INTEGER,
         cost_json TEXT,
         quota_snapshot_id TEXT,
-        native_usage_json TEXT
+        native_usage_json TEXT,
+        source_fact_id TEXT
       ) STRICT;
 
       CREATE INDEX IF NOT EXISTS idx_hub_usage_session
@@ -1435,42 +1443,7 @@ export class HubStorage {
         latest_manifest_observed_at_ms INTEGER,
         PRIMARY KEY (ticket_graph_id, node_id, copy_root, ticket_id)
       ) STRICT;
-    `);
 
-    this.#ensureColumn("hub_attachments", "source_fact_id", "TEXT");
-    this.#ensureColumn("hub_quota_snapshots", "source_fact_id", "TEXT");
-    this.#ensureColumn("hub_sessions", "source_fact_id", "TEXT");
-    this.#ensureColumn("hub_turns", "source_fact_id", "TEXT");
-    this.#ensureColumn("hub_tool_calls", "source_fact_id", "TEXT");
-    this.#ensureColumn("hub_transcript_entries", "source_fact_id", "TEXT");
-    this.#ensureColumn("hub_milestones", "source_fact_id", "TEXT");
-    this.#ensureColumn("hub_usage_ledger", "source_fact_id", "TEXT");
-    this.#ensureColumn("hub_sessions", "reclaimed_at", "TEXT");
-    this.#ensureColumn("hub_sessions", "reclaimed_commit_hash", "TEXT");
-    this.#ensureColumn("hub_sessions", "preserved_git_ref", "TEXT");
-    this.#ensureColumn(
-      "hub_sessions",
-      "allow_nested_dispatch",
-      "INTEGER NOT NULL DEFAULT 0",
-    );
-    this.#ensureColumn("hub_sessions", "dispatch_origin_json", "TEXT");
-    this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
-    this.#ensureColumn("hub_turns", "daemon_version", "TEXT");
-    this.#ensureColumn("hub_turns", "dispatch_origin_json", "TEXT");
-    this.#ensureColumn(
-      "hub_turns",
-      "reply_delivery_status",
-      "TEXT NOT NULL DEFAULT 'pending'",
-    );
-    this.#ensureColumn("hub_turns", "reply_delivery_detail", "TEXT");
-    this.#ensureColumn("hub_turns", "observation_gaps_json", "TEXT");
-    this.#ensureColumn(
-      "hub_transcript_entries",
-      "has_content_text",
-      "INTEGER NOT NULL DEFAULT 0",
-    );
-
-    this.#db.exec(`
       CREATE INDEX IF NOT EXISTS idx_hub_tool_calls_session_order
         ON hub_tool_calls (session_id, started_at_ms ASC, tool_call_id ASC);
 
@@ -1493,17 +1466,6 @@ export class HubStorage {
       insertMeta.run("initialized_at", new Date().toISOString());
       this.#db.exec("PRAGMA user_version = 3;");
     });
-  }
-
-  #ensureColumn(table: string, column: string, columnDef: string): void {
-    const columns = this.#db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all()
-      .map((row) => asPlainRow(row))
-      .map((row) => reqStr(row, "name"));
-    if (!columns.includes(column)) {
-      this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
-    }
   }
 
   #inImmediateTransaction<T>(fn: () => T): T {
