@@ -41,8 +41,8 @@ export type OfflineExportVerificationResult = {
 };
 
 /**
- * Moves a `star-hub export`, `star-hub tickets export`, or
- * `star-hub tickets export-graph` bundle directory to an isolated location
+ * Moves a `star-hub export` or `star-hub tickets export` (with or without
+ * `--include-write-turns`) bundle directory to an isolated location
  * detached from the source repository and node state dir, validates every line
  * of `archive.jsonl` against `archiveExportRecordSchema`, verifies unique
  * original identifiers (keying tool calls by `(sessionId, toolCallId)` so
