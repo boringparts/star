@@ -572,7 +572,7 @@ async function listHubSessionIds(
   baseUrl: string,
   readToken: string,
 ): Promise<readonly string[]> {
-  const res = await fetch(`${baseUrl}/api/v1/sessions?limit=100`, {
+  const res = await fetch(`${baseUrl}/api/v2/sessions?limit=100`, {
     headers: { authorization: `Bearer ${readToken}` },
   });
   assert.equal(res.status, 200);
@@ -1083,14 +1083,8 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       assert.equal(switchEnv.data.pid, originalPid);
       assert.equal(switchEnv.data.daemonInstanceId, originalInstanceId);
       assert.equal(switchEnv.data.archiveHubUrl, hubB.baseUrl);
-      assert.ok(
-        Array.isArray(switchEnv.data.configuredHubUrls) &&
-          switchEnv.data.configuredHubUrls.includes(hubA.baseUrl),
-      );
-      assert.ok(
-        Array.isArray(switchEnv.data.configuredHubUrls) &&
-          switchEnv.data.configuredHubUrls.includes(hubB.baseUrl),
-      );
+      assert.equal(switchEnv.data.paused, false);
+      assert.equal("configuredHubUrls" in switchEnv.data, false);
 
       // Create Session B on repo2 -> archives to Hub B immediately while Turn 1 on Session A still runs.
       const client2 = createStarClient({ cwd: repo2, env: sb.env });
@@ -1155,9 +1149,28 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         port: hubA.port,
       });
 
-      // Under single-hub reporting, Hub A backlog stays queued while Hub B is active.
+      // Under single-hub reporting, Hub A backlog (Turn 2 + close) stays queued while Hub B is active.
       // Switching back to Hub A drains Session A to Hub A with strict cross-Hub isolation.
-      assert.deepStrictEqual(await listHubSessionIds(hubA.baseUrl, readA), []);
+      const readHubASession = async (): Promise<
+        | {
+            readonly turnsCount: number;
+            readonly session: { readonly lifecycle: string };
+          }
+        | undefined
+      > => {
+        const res = await fetch(
+          `${hubA.baseUrl}/api/v2/sessions/${s1Created.session.sessionId}`,
+          { headers: { authorization: `Bearer ${readA}` } },
+        );
+        if (res.status !== 200) return undefined;
+        return (await res.json()) as {
+          readonly turnsCount: number;
+          readonly session: { readonly lifecycle: string };
+        };
+      };
+      const beforeRestore = await readHubASession();
+      assert.equal(beforeRestore?.turnsCount === 2, false);
+      assert.equal(beforeRestore?.session.lifecycle === "closed", false);
       assert.deepStrictEqual(await listHubSessionIds(hubB.baseUrl, readB), [
         s2Invoke.session.sessionId,
       ]);
@@ -1169,11 +1182,14 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
       await waitFor(
         async () => {
-          const idsA = await listHubSessionIds(hubA.baseUrl, readA);
-          return idsA.includes(s1Created.session.sessionId) ? idsA : undefined;
+          const detail = await readHubASession();
+          return detail?.turnsCount === 2 &&
+            detail.session.lifecycle === "closed"
+            ? detail
+            : undefined;
         },
         10_000,
-        "Session A backlog recovery after restoring Hub A",
+        "Session A backlog recovery (Turn 2 + close) after restoring Hub A",
       );
 
       // Verify strict cross-Hub isolation.
@@ -1650,7 +1666,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
       const fetchHubSession = async (baseUrl: string, readToken: string) => {
         const res = await fetch(
-          `${baseUrl}/api/v1/sessions/${inv.session.sessionId}`,
+          `${baseUrl}/api/v2/sessions/${inv.session.sessionId}`,
           { headers: { authorization: `Bearer ${readToken}` } },
         );
         if (res.status !== 200) {

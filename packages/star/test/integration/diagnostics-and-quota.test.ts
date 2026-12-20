@@ -1744,7 +1744,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           assert.equal(settledAfterArchive.diagnostics.outbox.pendingCount, 0);
 
           const hubSessionRes = await fetch(
-            `${hub.baseUrl}/api/v1/sessions/${encodeURIComponent(archivedTurn.session.sessionId)}`,
+            `${hub.baseUrl}/api/v2/sessions/${encodeURIComponent(archivedTurn.session.sessionId)}`,
             { headers: { authorization: `Bearer ${readToken}` } },
           );
           assert.equal(hubSessionRes.status, 200);
@@ -2350,7 +2350,7 @@ rl.on("line", (line) => {
             const deadline = Date.now() + 10_000;
             while (Date.now() < deadline) {
               const res = await fetch(
-                `${hub.baseUrl}/api/v1/nodes/${encodeURIComponent("test-node")}`,
+                `${hub.baseUrl}/api/v2/nodes/${encodeURIComponent("test-node")}`,
                 { headers: { authorization: `Bearer ${readToken}` } },
               );
               if (res.status === 200) {
@@ -2483,7 +2483,7 @@ rl.on("line", (line) => {
             const deadline = Date.now() + 10_000;
             while (Date.now() < deadline) {
               const res = await fetch(
-                `${hub.baseUrl}/api/v1/nodes/${encodeURIComponent("test-node")}`,
+                `${hub.baseUrl}/api/v2/nodes/${encodeURIComponent("test-node")}`,
                 { headers: { authorization: `Bearer ${readToken}` } },
               );
               if (res.status === 200) {

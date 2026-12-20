@@ -49,13 +49,22 @@ void describe("star tickets CLI", () => {
         assert.equal(rootHelp.exitCode, 0);
         assert.equal(rootHelp.stdout.includes("tickets"), true);
 
+        const subcommands = [
+          "init",
+          "check",
+          "create",
+          "show",
+          "list",
+          "status",
+          "deps",
+        ];
         const groupHelp = await runSourceCliCommand({
           args: ["tickets", "--help"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
         assert.equal(groupHelp.exitCode, 0);
-        for (const sub of ["init", "create", "show", "list"]) {
+        for (const sub of subcommands) {
           assert.equal(groupHelp.stdout.includes(sub), true);
         }
 
@@ -69,14 +78,14 @@ void describe("star tickets CLI", () => {
           readonly commands?: ReadonlyArray<{ readonly name?: string }>;
         };
         const names = (dir.commands ?? []).map((entry) => entry.name);
-        for (const sub of ["init", "create", "show", "list"]) {
+        for (const sub of subcommands) {
           assert.equal(
             groupSchema.stdout.includes(`"${sub}"`) || names.includes(sub),
             true,
           );
         }
 
-        for (const sub of ["init", "create", "show", "list"]) {
+        for (const sub of subcommands) {
           const inputSchema = await runSourceCliCommand({
             args: ["tickets", sub, "--schema=input"],
             cwd: envCtx.repoDir,
@@ -305,6 +314,321 @@ void describe("star tickets CLI", () => {
           textRes.stderr.includes("UNSUPPORTED_LEGACY_TICKET_FORMAT"),
           true,
         );
+      });
+    },
+  );
+
+  void it(
+    "supports direct prerequisite filtering, free status updates, deps edits, and read-only check diagnostics across CLI and SDK",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const sdk = createTicketsClient({ cwd: envCtx.repoDir });
+        await sdk.initGraph({
+          ticketsDir: "issues",
+          completedStatuses: ["resolved"],
+        });
+        await sdk.createTicket({ id: "A", status: "open", body: "# A\n" });
+        await sdk.createTicket({
+          id: "B",
+          status: "open",
+          blockedBy: ["A"],
+          body: "# B\n",
+        });
+        await sdk.createTicket({
+          id: "C",
+          status: "in-progress",
+          blockedBy: ["B"],
+          body: "# C\n",
+        });
+
+        const bPath = path.join(envCtx.repoDir, "issues", "B.md");
+        const bCrlf = [
+          "---",
+          'id: "B"',
+          "owner: cli-user",
+          'status: "open" # keep',
+          'blocked_by: ["A"]',
+          "---",
+          "",
+          "# B",
+          "",
+          "Body preserved.",
+        ].join("\r\n");
+        writeFileSync(bPath, bCrlf, "utf8");
+
+        // Complete B while A is open -> C has no unfinished direct prerequisites.
+        const completeB = await runSourceCliCommand({
+          args: ["tickets", "status", "B", "--status", "resolved"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(completeB.exitCode, 0, completeB.stderr);
+        assert.equal(
+          readFileSync(bPath, "utf8"),
+          bCrlf.replace('status: "open" # keep', 'status: "resolved" # keep'),
+        );
+
+        const showCUnblocked = await runSourceCliCommand({
+          args: ["tickets", "show", "C"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(showCUnblocked.exitCode, 0, showCUnblocked.stderr);
+        const showCJson = parseJson<{
+          readonly ticket: {
+            readonly completed: boolean;
+            readonly blockedBy: readonly string[];
+            readonly unfinishedDirectPrerequisites: readonly string[];
+          };
+        }>(showCUnblocked.stdout);
+        assert.equal(showCJson.data.ticket.completed, false);
+        assert.deepStrictEqual(showCJson.data.ticket.blockedBy, ["B"]);
+        assert.deepStrictEqual(
+          showCJson.data.ticket.unfinishedDirectPrerequisites,
+          [],
+        );
+
+        const listUnblocked = await runSourceCliCommand({
+          args: ["tickets", "list", "--filter", "unblocked"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(listUnblocked.exitCode, 0, listUnblocked.stderr);
+        assert.deepStrictEqual(
+          parseJson<{ readonly items: ReadonlyArray<{ readonly id: string }> }>(
+            listUnblocked.stdout,
+          ).data.items.map((item) => item.id),
+          ["A", "C"],
+        );
+
+        const listStatus = await runSourceCliCommand({
+          args: ["tickets", "list", "--status", "resolved"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(listStatus.exitCode, 0, listStatus.stderr);
+        assert.deepStrictEqual(
+          parseJson<{ readonly items: ReadonlyArray<{ readonly id: string }> }>(
+            listStatus.stdout,
+          ).data.items.map((item) => item.id),
+          ["B"],
+        );
+
+        // Reopen B via SDK; C is blocked again via CLI text & structured output.
+        await sdk.updateTicketStatus({ ticketIds: ["B"], status: "open" });
+        const listBlockedText = await runSourceCliCommand({
+          args: ["tickets", "list", "--filter", "blocked", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(listBlockedText.exitCode, 0, listBlockedText.stderr);
+        assert.equal(listBlockedText.stdout.includes("B"), true);
+        assert.equal(listBlockedText.stdout.includes("C"), true);
+        assert.equal(listBlockedText.stdout.includes("Unfinished:"), false);
+        const showCText = await runSourceCliCommand({
+          args: ["tickets", "show", "C", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(showCText.exitCode, 0, showCText.stderr);
+        assert.equal(
+          showCText.stdout.includes("UnfinishedDirectPrerequisites: B"),
+          true,
+        );
+
+        // Multi-ticket status update via CLI.
+        const multiStatus = await runSourceCliCommand({
+          args: ["tickets", "status", "A", "C", "--status", "reviewing"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(multiStatus.exitCode, 0, multiStatus.stderr);
+        assert.deepStrictEqual(
+          parseJson<{
+            readonly items: ReadonlyArray<{
+              readonly ticketId: string;
+              readonly afterStatus: string;
+            }>;
+          }>(multiStatus.stdout).data.items.map((item) => [
+            item.ticketId,
+            item.afterStatus,
+          ]),
+          [
+            ["A", "reviewing"],
+            ["C", "reviewing"],
+          ],
+        );
+
+        // Backfill 16 and make it a prerequisite of 15 via CLI, rejecting invalid usages & cycles.
+        await sdk.createTicket({ id: "15", status: "open", body: "# 15\n" });
+        await sdk.createTicket({ id: "16", status: "open", body: "# 16\n" });
+
+        const missingFlagRes = await runSourceCliCommand({
+          args: ["tickets", "deps", "15"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(missingFlagRes.exitCode, 2);
+
+        const conflictingFlagRes = await runSourceCliCommand({
+          args: ["tickets", "deps", "15", "--set", "16", "--clear"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(conflictingFlagRes.exitCode, 2);
+
+        const setDepsRes = await runSourceCliCommand({
+          args: ["tickets", "deps", "15", "--set", "16"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(setDepsRes.exitCode, 0, setDepsRes.stderr);
+        assert.deepStrictEqual(
+          parseJson<{
+            readonly beforeBlockedBy: readonly string[];
+            readonly afterBlockedBy: readonly string[];
+          }>(setDepsRes.stdout).data.afterBlockedBy,
+          ["16"],
+        );
+
+        const cycleRes = await runSourceCliCommand({
+          args: ["tickets", "deps", "16", "--set", "15"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(cycleRes.exitCode, 1);
+        const cycleErr = parseJson<{
+          readonly code: string;
+          readonly field?: string;
+          readonly cyclePath?: readonly string[];
+        }>(cycleRes.stderr);
+        assert.equal(cycleErr.variant, "conflict");
+        assert.equal(cycleErr.data.code, "DEPENDENCY_CYCLE");
+        assert.equal(cycleErr.data.field, "blocked_by");
+        assert.deepStrictEqual(cycleErr.data.cyclePath, ["16", "15", "16"]);
+
+        const clearDepsRes = await runSourceCliCommand({
+          args: ["tickets", "deps", "15", "--clear"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(clearDepsRes.exitCode, 0, clearDepsRes.stderr);
+        assert.deepStrictEqual(
+          (await sdk.showTicket({ ticketId: "15" })).ticket.blockedBy,
+          [],
+        );
+
+        // Clean check passes with exit 0.
+        const cleanCheck = await runSourceCliCommand({
+          args: ["tickets", "check"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(cleanCheck.exitCode, 0, cleanCheck.stderr);
+        assert.equal(
+          parseJson<{ readonly ok: boolean }>(cleanCheck.stdout).data.ok,
+          true,
+        );
+
+        // Inject multiple unrelated errors: check exits 1 with exact diagnostics, list fails loudly,
+        // and fixing the cycle via deps still works while unrelated issues remain.
+        const issuesDir = path.join(envCtx.repoDir, "issues");
+        writeFileSync(
+          path.join(issuesDir, "legacy.md"),
+          "---\nstatus: open\n---\n# Legacy\n",
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "70.md"),
+          '---\nid: "70"\nstatus: "open"\nblocked_by: ["71"]\n---\n# 70\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "71.md"),
+          '---\nid: "71"\nstatus: "open"\nblocked_by: ["70"]\n---\n# 71\n',
+          "utf8",
+        );
+
+        const dirtyCheck = await runSourceCliCommand({
+          args: ["tickets", "check"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(dirtyCheck.exitCode, 1);
+        const dirtyPayload = parseJson<{
+          readonly ok: boolean;
+          readonly issues: ReadonlyArray<{
+            readonly code: string;
+            readonly cyclePath?: readonly string[];
+          }>;
+        }>(dirtyCheck.stderr);
+        assert.equal(dirtyPayload.variant, "issuesFound");
+        assert.equal(dirtyPayload.data.ok, false);
+        assert.equal(
+          dirtyPayload.data.issues.some(
+            (issue) =>
+              issue.code === "DEPENDENCY_CYCLE" &&
+              JSON.stringify(issue.cyclePath) ===
+                JSON.stringify(["70", "71", "70"]),
+          ),
+          true,
+        );
+        assert.equal(
+          dirtyPayload.data.issues.some(
+            (issue) => issue.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT",
+          ),
+          true,
+        );
+
+        const dirtyCheckText = await runSourceCliCommand({
+          args: ["tickets", "check", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(dirtyCheckText.exitCode, 1);
+        assert.equal(dirtyCheckText.stderr.includes("70 -> 71 -> 70"), true);
+
+        const brokenList = await runSourceCliCommand({
+          args: ["tickets", "list"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(brokenList.exitCode, 1);
+        assert.equal(
+          parseJson<{ readonly code: string }>(brokenList.stderr).data.code,
+          "UNSUPPORTED_LEGACY_TICKET_FORMAT",
+        );
+
+        const breakCycle = await runSourceCliCommand({
+          args: ["tickets", "deps", "70", "--clear"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(breakCycle.exitCode, 0, breakCycle.stderr);
+
+        const recheck = await runSourceCliCommand({
+          args: ["tickets", "check"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(recheck.exitCode, 1);
+        const recheckIssues = parseJson<{
+          readonly issues: ReadonlyArray<{ readonly code: string }>;
+        }>(recheck.stderr).data.issues;
+        assert.equal(
+          recheckIssues.some((issue) => issue.code === "DEPENDENCY_CYCLE"),
+          false,
+        );
+        assert.equal(
+          recheckIssues.some(
+            (issue) => issue.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT",
+          ),
+          true,
+        );
+
+        assert.deepStrictEqual(readdirSync(envCtx.stateDir), []);
+        assert.equal(existsSync(envCtx.socketPath), false);
       });
     },
   );

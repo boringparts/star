@@ -159,7 +159,7 @@ async function waitForHubSessionSynced(options: {
   const deadline = Date.now() + 20_000;
   let lastDetail = "";
   while (Date.now() < deadline) {
-    const res = await client.api.v1.sessions[":sessionId"].$get(
+    const res = await client.api.v2.sessions[":sessionId"].$get(
       { param: { sessionId: options.sessionId } },
       { headers },
     );
@@ -216,7 +216,7 @@ async function exportFromHubViaSharedDelivery(options: {
 }) {
   const client = hc<HubApi>(options.hubUrl);
   const headers = { authorization: `Bearer ${TEST_HUB_READ_TOKEN}` };
-  const exportRes = await client.api.v1.export.jsonl.$get(
+  const exportRes = await client.api.v2.export.jsonl.$get(
     { query: { sessionId: options.sessionId } },
     { headers },
   );
@@ -229,7 +229,7 @@ async function exportFromHubViaSharedDelivery(options: {
     cwd: options.cwd,
     ...(options.strict !== undefined ? { strict: options.strict } : {}),
     fetchAttachment: async (att, signal) => {
-      const attRes = await client.api.v1.attachments[":attachmentId"].$get(
+      const attRes = await client.api.v2.attachments[":attachmentId"].$get(
         { param: { attachmentId: att.attachmentId } },
         {
           headers,

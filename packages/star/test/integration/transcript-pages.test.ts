@@ -791,7 +791,7 @@ void describe("Local paginated transcript index (SDK, CLI, Daemon, and Hub parit
             // Wait until the initial delta is confirmed on Hub so the arriving final references it via replacesEquivalentEntryIds.
             await waitForCondition(
               async () => {
-                const res = await hubRead.api.v1.sessions[
+                const res = await hubRead.api.v2.sessions[
                   ":sessionId"
                 ].transcript.$get({
                   param: { sessionId },
@@ -883,7 +883,7 @@ void describe("Local paginated transcript index (SDK, CLI, Daemon, and Hub parit
             const hubItems: TranscriptEntryIndex[] = [];
             let hubCursor: string | undefined;
             while (true) {
-              const res = await hubRead.api.v1.sessions[
+              const res = await hubRead.api.v2.sessions[
                 ":sessionId"
               ].transcript.$get({
                 param: { sessionId },
@@ -919,7 +919,7 @@ void describe("Local paginated transcript index (SDK, CLI, Daemon, and Hub parit
               })),
             );
 
-            const hubEntryRes = await hubRead.api.v1["transcript-entries"][
+            const hubEntryRes = await hubRead.api.v2["transcript-entries"][
               ":entryId"
             ].$get({
               param: { entryId: eqFinal.entryId },

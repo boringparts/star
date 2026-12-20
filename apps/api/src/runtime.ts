@@ -1,6 +1,8 @@
 import {
   attachmentIdParamSchema,
   entryIdParamSchema,
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubExportJsonlQuerySchema,
   hubIngestBatchRequestSchema,
   hubMilestonesQuerySchema,
@@ -98,6 +100,22 @@ export function createHubApp(options: HubAppOptions) {
   });
 
   return new Hono()
+    .use("*", async (context, next) => {
+      await next();
+      context.header(HUB_ARCHIVE_PROTOCOL_HEADER, HUB_ARCHIVE_PROTOCOL_VERSION);
+    })
+    .notFound((context) =>
+      context.json(
+        {
+          code: "NOT_FOUND" as const,
+          message: "Endpoint not found.",
+        },
+        404,
+        {
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+        },
+      ),
+    )
     .onError((error, context) => {
       if (error instanceof HTTPException && error.status === 400) {
         return context.json(
@@ -106,6 +124,9 @@ export function createHubApp(options: HubAppOptions) {
             message: error.message || "Malformed request.",
           },
           400,
+          {
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          },
         );
       }
       return context.json(
@@ -114,11 +135,14 @@ export function createHubApp(options: HubAppOptions) {
           message: "Internal server error.",
         },
         500,
+        {
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+        },
       );
     })
     .get("/healthz", (context) => context.json({ status: "ok" as const }, 200))
     .post(
-      "/api/v1/ingest/batch",
+      "/api/v2/ingest/batch",
       requireIngestAuth,
       zValidator("json", hubIngestBatchRequestSchema),
       (context) => {
@@ -139,14 +163,11 @@ export function createHubApp(options: HubAppOptions) {
         return context.json(outcome.ack, 200);
       },
     )
-    .get("/diagnostics", requireReadAuth, (context) =>
-      context.json(storage.getDiagnostics(), 200),
-    )
-    .get("/api/v1/diagnostics", requireReadAuth, (context) =>
+    .get("/api/v2/diagnostics", requireReadAuth, (context) =>
       context.json(storage.getDiagnostics(), 200),
     )
     .get(
-      "/api/v1/nodes",
+      "/api/v2/nodes",
       requireReadAuth,
       zValidator("query", hubNodesQuerySchema),
       (context) => {
@@ -155,7 +176,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/models",
+      "/api/v2/models",
       requireReadAuth,
       zValidator("query", hubModelsQuerySchema),
       (context) => {
@@ -164,7 +185,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/sessions",
+      "/api/v2/sessions",
       requireReadAuth,
       zValidator("query", hubSessionsQuerySchema),
       (context) => {
@@ -173,7 +194,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/export/jsonl",
+      "/api/v2/export/jsonl",
       requireReadAuth,
       zValidator("query", hubExportJsonlQuerySchema),
       (context) => {
@@ -188,7 +209,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/nodes/:nodeId",
+      "/api/v2/nodes/:nodeId",
       requireReadAuth,
       zValidator("param", nodeIdParamSchema),
       (context) => {
@@ -207,7 +228,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/sessions/:sessionId/turns",
+      "/api/v2/sessions/:sessionId/turns",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),
       zValidator("query", paginationQuerySchema),
@@ -232,7 +253,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/sessions/:sessionId",
+      "/api/v2/sessions/:sessionId",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),
       (context) => {
@@ -251,7 +272,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/turns/:turnId",
+      "/api/v2/turns/:turnId",
       requireReadAuth,
       zValidator("param", turnIdParamSchema),
       (context) => {
@@ -270,7 +291,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/sessions/:sessionId/ledger",
+      "/api/v2/sessions/:sessionId/ledger",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),
       zValidator("query", paginationQuerySchema),
@@ -304,7 +325,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/turns/:turnId/ledger",
+      "/api/v2/turns/:turnId/ledger",
       requireReadAuth,
       zValidator("param", turnIdParamSchema),
       zValidator("query", paginationQuerySchema),
@@ -338,7 +359,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/sessions/:sessionId/milestones",
+      "/api/v2/sessions/:sessionId/milestones",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),
       zValidator("query", hubMilestonesQuerySchema),
@@ -359,7 +380,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/turns/:turnId/milestones",
+      "/api/v2/turns/:turnId/milestones",
       requireReadAuth,
       zValidator("param", turnIdParamSchema),
       zValidator("query", hubMilestonesQuerySchema),
@@ -380,7 +401,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/sessions/:sessionId/tools",
+      "/api/v2/sessions/:sessionId/tools",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),
       zValidator("query", paginationQuerySchema),
@@ -414,7 +435,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/turns/:turnId/tools",
+      "/api/v2/turns/:turnId/tools",
       requireReadAuth,
       zValidator("param", turnIdParamSchema),
       zValidator("query", paginationQuerySchema),
@@ -448,7 +469,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/sessions/:sessionId/tool",
+      "/api/v2/sessions/:sessionId/tool",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),
       zValidator("query", toolDetailQuerySchema),
@@ -487,7 +508,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/turns/:turnId/tool",
+      "/api/v2/turns/:turnId/tool",
       requireReadAuth,
       zValidator("param", turnIdParamSchema),
       zValidator("query", toolDetailQuerySchema),
@@ -535,7 +556,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/sessions/:sessionId/transcript",
+      "/api/v2/sessions/:sessionId/transcript",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),
       zValidator("query", paginationQuerySchema),
@@ -569,7 +590,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/turns/:turnId/transcript",
+      "/api/v2/turns/:turnId/transcript",
       requireReadAuth,
       zValidator("param", turnIdParamSchema),
       zValidator("query", paginationQuerySchema),
@@ -603,7 +624,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/transcript-entries/:entryId",
+      "/api/v2/transcript-entries/:entryId",
       requireReadAuth,
       zValidator("param", entryIdParamSchema),
       (context) => {
@@ -622,7 +643,7 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v1/attachments/:attachmentId",
+      "/api/v2/attachments/:attachmentId",
       requireReadAuth,
       zValidator("param", attachmentIdParamSchema),
       (context) => {

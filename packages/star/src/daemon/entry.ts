@@ -808,8 +808,10 @@ async function runDaemon(): Promise<void> {
 
     const dbInitMs = Number((performance.now() - dbStart).toFixed(2));
 
-    let persistedHub: { readonly url: string; readonly ingestToken: string } | null =
-      null;
+    let persistedHub: {
+      readonly url: string;
+      readonly ingestToken: string;
+    } | null = null;
     let persistedPaused = false;
     let loadedConfigDigest: string | undefined;
     if (configAfterSync.kind === "ok") {

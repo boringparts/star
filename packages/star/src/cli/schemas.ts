@@ -5,6 +5,7 @@ import {
   archiveModeSchema,
   archiveNoticeSchema,
   attachmentIdSchema,
+  checkTicketGraphResultSchema,
   createTicketResultSchema,
   daemonStatusResultSchema,
   daemonStopBlockerSchema,
@@ -39,6 +40,7 @@ import {
   showTicketResultSchema,
   targetDivergenceSchema,
   ticketIdSchema,
+  ticketListFilterSchema,
   ticketStatusSchema,
   toolCallDetailResponseSchema,
   toolCallIdSchema,
@@ -52,6 +54,8 @@ import {
   turnsPageResponseSchema,
   turnStatusResponseSchema,
   turnStatusSchema,
+  updateTicketDepsResultSchema,
+  updateTicketStatusResultSchema,
   urlSafeIdSchema,
   workspaceModeSchema,
   workspaceSchema,
@@ -460,6 +464,12 @@ export const ticketsInitInputSchema = z.object({
 
 export const ticketsInitOutputSchema = initTicketGraphResultSchema;
 
+export const ticketsCheckInputSchema = z.object({
+  config: z.string().min(1).optional(),
+});
+
+export const ticketsCheckOutputSchema = checkTicketGraphResultSchema;
+
 export const ticketsCreateInputSchema = z.object({
   config: z.string().min(1).optional(),
   id: ticketIdSchema.optional(),
@@ -481,9 +491,28 @@ export const ticketsShowOutputSchema = showTicketResultSchema;
 
 export const ticketsListInputSchema = z.object({
   config: z.string().min(1).optional(),
+  filter: ticketListFilterSchema.default("all"),
+  status: ticketStatusSchema.optional(),
 });
 
 export const ticketsListOutputSchema = listTicketsResultSchema;
+
+export const ticketsStatusInputSchema = z.object({
+  ticketIds: z.array(ticketIdSchema).min(1),
+  config: z.string().min(1).optional(),
+  status: ticketStatusSchema,
+});
+
+export const ticketsStatusOutputSchema = updateTicketStatusResultSchema;
+
+export const ticketsDepsInputSchema = z.object({
+  ticketId: ticketIdSchema,
+  config: z.string().min(1).optional(),
+  set: z.array(ticketIdSchema).default([]),
+  clear: z.boolean().default(false),
+});
+
+export const ticketsDepsOutputSchema = updateTicketDepsResultSchema;
 
 export const ticketFailurePayloadSchema = z.object({
   code: z.string().min(1),
@@ -492,4 +521,6 @@ export const ticketFailurePayloadSchema = z.object({
   ticketGraphId: z.string().min(1).optional(),
   ticketId: z.string().min(1).optional(),
   filePath: z.string().min(1).optional(),
+  field: z.string().min(1).optional(),
+  cyclePath: z.array(ticketIdSchema).min(2).optional(),
 });

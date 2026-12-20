@@ -858,7 +858,10 @@ export class DaemonCoordinator {
         ctx.status.pendingCount > 0 ||
         ctx.hasDeferred ||
         ctx.hasOpenSession);
-    if (this.resolveHubAuth(ctx.status.hubUrl).token !== null || !requiresAuth) {
+    if (
+      this.resolveHubAuth(ctx.status.hubUrl).token !== null ||
+      !requiresAuth
+    ) {
       this.#storage.clearMissingTokenState(ctx.status.hubUrl);
     }
   }
@@ -1318,7 +1321,9 @@ export class DaemonCoordinator {
     }
 
     const scopedLastFactAckAt =
-      sync !== undefined ? sync.lastFactAckAt : storageStats.outbox.lastFactAckAt;
+      sync !== undefined
+        ? sync.lastFactAckAt
+        : storageStats.outbox.lastFactAckAt;
     const scopedLastHeartbeatAt =
       sync !== undefined
         ? sync.lastHeartbeatAt
@@ -1326,7 +1331,9 @@ export class DaemonCoordinator {
     const scopedLastSyncAt =
       sync !== undefined ? sync.lastSyncAt : storageStats.outbox.lastSyncAt;
     const scopedLastSyncError =
-      sync !== undefined ? sync.lastSyncError : storageStats.outbox.lastSyncError;
+      sync !== undefined
+        ? sync.lastSyncError
+        : storageStats.outbox.lastSyncError;
     const lastSyncError = !archive.ok
       ? scopedLastSyncError !== undefined
         ? `${archive.message}; ${scopedLastSyncError}`
@@ -2762,22 +2769,62 @@ export class DaemonCoordinator {
     if (inheritedRoot !== undefined) {
       const precheck = await this.#withWorktreePathLock(
         inheritedRoot,
-        async () => {
+        async (): Promise<
+          | { readonly ok: true }
+          | {
+              readonly ok: false;
+              readonly reason:
+                | "missing"
+                | "reclaimed_missing"
+                | "reclaimed_present";
+              readonly creatorSessionId?: string;
+            }
+        > => {
+          const existingManaged =
+            this.#storage.getManagedWorktreeByPath(inheritedRoot);
           if (resolveExistingDirectory(options.effectiveCwd) === undefined) {
-            return false;
+            return existingManaged?.state === "reclaimed"
+              ? {
+                  ok: false,
+                  reason: "reclaimed_missing",
+                  creatorSessionId: existingManaged.creatorSessionId,
+                }
+              : { ok: false, reason: "missing" };
+          }
+          if (existingManaged?.state === "reclaimed") {
+            return {
+              ok: false,
+              reason: "reclaimed_present",
+              creatorSessionId: existingManaged.creatorSessionId,
+            };
           }
           releaseRef = this.#acquireInFlightWorktreeRef(inheritedRoot);
-          return true;
+          return { ok: true };
         },
       );
-      if (!precheck) {
+      if (!precheck.ok) {
+        if (precheck.reason === "reclaimed_present") {
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              body: {
+                code: "WORKTREE_RECLAIMED",
+                message: `Managed worktree '${inheritedRoot}' for session '${precheck.creatorSessionId ?? "unknown"}' has already been reclaimed.`,
+              },
+            },
+          };
+        }
         return {
           ok: false,
           error: {
             status: 422,
             body: {
               code: "INVALID_CWD",
-              message: `Working directory does not exist or is not a directory: ${options.requestedCwd}`,
+              message:
+                precheck.reason === "reclaimed_missing"
+                  ? `Managed worktree '${inheritedRoot}' for session '${precheck.creatorSessionId ?? "unknown"}' has already been reclaimed; working directory does not exist: ${options.requestedCwd}`
+                  : `Working directory does not exist or is not a directory: ${options.requestedCwd}`,
             },
           },
         };
@@ -2981,6 +3028,12 @@ export class DaemonCoordinator {
         currentOwner.sessionId,
         {
           worktreeRetained: reclaim.worktreeRetained,
+          retentionReason: reclaim.worktreeRetained
+            ? (reclaim.retentionReason ?? null)
+            : null,
+          retentionDetail: reclaim.worktreeRetained
+            ? (reclaim.retentionDetail ?? null)
+            : null,
           ...(reclaim.reclamation !== undefined
             ? { reclamation: reclaim.reclamation }
             : {}),
@@ -3306,6 +3359,35 @@ export class DaemonCoordinator {
     return { ok: true };
   }
 
+  #missingCwdError(
+    workspace: WorkspaceMode,
+    cwd: string,
+  ): CoordinatorHttpError {
+    if (workspace === "inherit") {
+      const inheritedRoot = findManagedWorktreeRoot(cwd, this.#worktreesDir);
+      const existingManaged =
+        inheritedRoot !== undefined
+          ? this.#storage.getManagedWorktreeByPath(inheritedRoot)
+          : undefined;
+      if (existingManaged?.state === "reclaimed") {
+        return {
+          status: 422,
+          body: {
+            code: "INVALID_CWD",
+            message: `Managed worktree '${inheritedRoot}' for session '${existingManaged.creatorSessionId}' has already been reclaimed; working directory does not exist: ${cwd}`,
+          },
+        };
+      }
+    }
+    return {
+      status: 422,
+      body: {
+        code: "INVALID_CWD",
+        message: `Working directory does not exist or is not a directory: ${cwd}`,
+      },
+    };
+  }
+
   #shuttingDownError() {
     return {
       status: 503 as const,
@@ -3371,13 +3453,7 @@ export class DaemonCoordinator {
         if (effectiveCwd === undefined) {
           return {
             ok: false,
-            error: {
-              status: 422,
-              body: {
-                code: "INVALID_CWD",
-                message: `Working directory does not exist or is not a directory: ${input.cwd}`,
-              },
-            },
+            error: this.#missingCwdError(input.workspace, input.cwd),
           };
         }
 
@@ -3397,56 +3473,106 @@ export class DaemonCoordinator {
           };
         }
 
-          const preparedGuard =
-            await this.#acquireInheritedWorktreeAndCheckCapacity({
-              workspace: input.workspace,
-              requestedCwd: input.cwd,
-              effectiveCwd,
-              harness: input.harness,
-              model: input.model,
-              effort: input.effort,
-            });
-          if (!preparedGuard.ok) {
-            return preparedGuard;
-          }
-          if (this.#shuttingDown) {
-            preparedGuard.releaseRef?.();
-            return { ok: false, error: this.#shuttingDownError() };
-          }
-          const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
+        const preparedGuard =
+          await this.#acquireInheritedWorktreeAndCheckCapacity({
+            workspace: input.workspace,
+            requestedCwd: input.cwd,
+            effectiveCwd,
+            harness: input.harness,
+            model: input.model,
+            effort: input.effort,
+          });
+        if (!preparedGuard.ok) {
+          return preparedGuard;
+        }
+        if (this.#shuttingDown) {
+          preparedGuard.releaseRef?.();
+          return { ok: false, error: this.#shuttingDownError() };
+        }
+        const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
 
-          const sessionId = this.#storage.allocateSessionId();
-          this.#creatingSessionIds.add(sessionId);
-          let preparedWorkspace: Workspace | undefined;
-          let committedSession = false;
-          try {
-            const ownership = this.#worktreesOwnership();
-            const prepared = await prepareWorkspace({
-              mode: input.workspace,
-              requestedCwd: input.cwd,
-              sessionId,
-              worktreesDir: this.#worktreesDir,
-              ownership,
-            });
-            if (!prepared.ok) {
-              return {
-                ok: false,
-                error: {
-                  status:
-                    prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
-                    prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
-                      ? 409
-                      : 422,
-                  body: {
-                    code: prepared.code,
-                    message: prepared.message,
-                  },
+        const sessionId = this.#storage.allocateSessionId();
+        this.#creatingSessionIds.add(sessionId);
+        let preparedWorkspace: Workspace | undefined;
+        let committedSession = false;
+        try {
+          const ownership = this.#worktreesOwnership();
+          const prepared = await prepareWorkspace({
+            mode: input.workspace,
+            requestedCwd: input.cwd,
+            sessionId,
+            worktreesDir: this.#worktreesDir,
+            ownership,
+          });
+          if (!prepared.ok) {
+            return {
+              ok: false,
+              error: {
+                status:
+                  prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
+                  prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
+                    ? 409
+                    : 422,
+                body: {
+                  code: prepared.code,
+                  message: prepared.message,
                 },
-              };
-            }
-            preparedWorkspace = prepared.workspace;
+              },
+            };
+          }
+          preparedWorkspace = prepared.workspace;
 
+          if (this.#shuttingDown) {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                this.#shuttingDownError(),
+              ),
+            };
+          }
+
+          const effortSelection =
+            input.effort !== undefined
+              ? ("explicit" as const)
+              : ("harness_default" as const);
+          const acceptInDb = () => {
             if (this.#shuttingDown) {
+              return { kind: "shutting_down" as const };
+            }
+            return this.#storage.acceptCreate({
+              sessionId,
+              ...(requestId !== undefined ? { requestId } : {}),
+              requestHash,
+              requestedTarget: {
+                harness: input.harness,
+                model: input.model,
+                ...(input.effort !== undefined ? { effort: input.effort } : {}),
+              },
+              effortSelection,
+              workspace: prepared.workspace,
+              ...(inheritedWorktreePath !== undefined
+                ? { inheritedWorktreePath }
+                : {}),
+              archiveMode: archiveResolution.archiveMode,
+              ...(archiveResolution.archiveMode === "hub" &&
+              archiveResolution.archiveHubUrl !== undefined
+                ? { archiveHubUrl: archiveResolution.archiveHubUrl }
+                : {}),
+            });
+          };
+
+          const accepted =
+            inheritedWorktreePath !== undefined
+              ? await this.#withWorktreePathLock(
+                  inheritedWorktreePath,
+                  async () => acceptInDb(),
+                )
+              : acceptInDb();
+
+          if (accepted.kind !== "accepted") {
+            if (accepted.kind === "shutting_down") {
               return {
                 ok: false,
                 error: await this.#reclaimWorktreeWithErrorNote(
@@ -3456,131 +3582,78 @@ export class DaemonCoordinator {
                 ),
               };
             }
-
-            const effortSelection =
-              input.effort !== undefined
-                ? ("explicit" as const)
-                : ("harness_default" as const);
-            const acceptInDb = () => {
-              if (this.#shuttingDown) {
-                return { kind: "shutting_down" as const };
-              }
-              return this.#storage.acceptCreate({
-                sessionId,
-                ...(requestId !== undefined ? { requestId } : {}),
-                requestHash,
-                requestedTarget: {
-                  harness: input.harness,
-                  model: input.model,
-                  ...(input.effort !== undefined
-                    ? { effort: input.effort }
-                    : {}),
-                },
-                effortSelection,
-                workspace: prepared.workspace,
-                ...(inheritedWorktreePath !== undefined
-                  ? { inheritedWorktreePath }
-                  : {}),
-                archiveMode: archiveResolution.archiveMode,
-                ...(archiveResolution.archiveMode === "hub" &&
-                archiveResolution.archiveHubUrl !== undefined
-                  ? { archiveHubUrl: archiveResolution.archiveHubUrl }
-                  : {}),
-              });
-            };
-
-            const accepted =
-              inheritedWorktreePath !== undefined
-                ? await this.#withWorktreePathLock(
-                    inheritedWorktreePath,
-                    async () => acceptInDb(),
-                  )
-                : acceptInDb();
-
-            if (accepted.kind !== "accepted") {
-              if (accepted.kind === "shutting_down") {
-                return {
-                  ok: false,
-                  error: await this.#reclaimWorktreeWithErrorNote(
-                    sessionId,
-                    prepared.workspace,
-                    this.#shuttingDownError(),
-                  ),
-                };
-              }
-              const cleanup = await this.#reclaimWorktreeOnCreateFailure(
-                sessionId,
-                prepared.workspace,
-              );
-              const retentionNote =
-                cleanup?.worktreeRetained &&
-                cleanup.retentionDetail !== undefined
-                  ? ` ${cleanup.retentionDetail}`
-                  : "";
-              if (accepted.kind === "insufficient_disk") {
-                return {
-                  ok: false,
-                  error: {
-                    status: 507,
-                    body: {
-                      code: "CAPACITY_EXCEEDED",
-                      message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
-                    },
-                  },
-                };
-              }
-              if (accepted.kind === "conflict") {
-                return {
-                  ok: false,
-                  error: buildIdempotencyConflictError({
-                    existingSessionId: accepted.existingSessionId,
-                    existingTurnId: accepted.existingTurnId,
-                    retentionNote,
-                  }),
-                };
-              }
+            const cleanup = await this.#reclaimWorktreeOnCreateFailure(
+              sessionId,
+              prepared.workspace,
+            );
+            const retentionNote =
+              cleanup?.worktreeRetained && cleanup.retentionDetail !== undefined
+                ? ` ${cleanup.retentionDetail}`
+                : "";
+            if (accepted.kind === "insufficient_disk") {
               return {
-                ok: true,
-                status: 200,
-                body: {
-                  session: accepted.session,
-                  idempotentReplay: true,
-                  reused: true,
+                ok: false,
+                error: {
+                  status: 507,
+                  body: {
+                    code: "CAPACITY_EXCEEDED",
+                    message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
+                  },
                 },
               };
             }
-            committedSession = true;
-
-            this.#notifySessionMilestones(accepted.session.sessionId);
-
+            if (accepted.kind === "conflict") {
+              return {
+                ok: false,
+                error: buildIdempotencyConflictError({
+                  existingSessionId: accepted.existingSessionId,
+                  existingTurnId: accepted.existingTurnId,
+                  retentionNote,
+                }),
+              };
+            }
             return {
               ok: true,
-              status: 201,
+              status: 200,
               body: {
                 session: accepted.session,
-                idempotentReplay: false,
-                reused: false,
-                ...(archiveResolution.archiveNotice !== undefined
-                  ? { archiveNotice: archiveResolution.archiveNotice }
-                  : {}),
+                idempotentReplay: true,
+                reused: true,
               },
             };
-          } catch (error) {
-            if (!committedSession && preparedWorkspace !== undefined) {
-              try {
-                await this.#reclaimWorktreeOnCreateFailure(
-                  sessionId,
-                  preparedWorkspace,
-                );
-              } catch {
-                // Preserve the original failure while attempting best-effort safe cleanup.
-              }
-            }
-            throw error;
-          } finally {
-            this.#creatingSessionIds.delete(sessionId);
-            preparedGuard.releaseRef?.();
           }
+          committedSession = true;
+
+          this.#notifySessionMilestones(accepted.session.sessionId);
+
+          return {
+            ok: true,
+            status: 201,
+            body: {
+              session: accepted.session,
+              idempotentReplay: false,
+              reused: false,
+              ...(archiveResolution.archiveNotice !== undefined
+                ? { archiveNotice: archiveResolution.archiveNotice }
+                : {}),
+            },
+          };
+        } catch (error) {
+          if (!committedSession && preparedWorkspace !== undefined) {
+            try {
+              await this.#reclaimWorktreeOnCreateFailure(
+                sessionId,
+                preparedWorkspace,
+              );
+            } catch {
+              // Preserve the original failure while attempting best-effort safe cleanup.
+            }
+          }
+          throw error;
+        } finally {
+          this.#creatingSessionIds.delete(sessionId);
+          preparedGuard.releaseRef?.();
+        }
       });
     });
   }
@@ -3930,13 +4003,7 @@ export class DaemonCoordinator {
         if (effectiveCwd === undefined) {
           return {
             ok: false,
-            error: {
-              status: 422,
-              body: {
-                code: "INVALID_CWD",
-                message: `Working directory does not exist or is not a directory: ${input.cwd}`,
-              },
-            },
+            error: this.#missingCwdError(input.workspace, input.cwd),
           };
         }
 
@@ -3956,240 +4023,238 @@ export class DaemonCoordinator {
           };
         }
 
-          // Defer target validation until `prepareWorkspace` resolves the actual execution
-          // directory (`worktree` checkout or `inherit` cwd), while still acquiring any
-          // inherited-worktree reference and verifying disk capacity upfront.
-          const preparedGuard =
-            await this.#acquireInheritedWorktreeAndCheckCapacity({
-              workspace: input.workspace,
-              requestedCwd: input.cwd,
-              effectiveCwd,
-              harness: input.harness,
-              model: input.model,
-              effort: input.effort,
-              skipTargetValidation: true,
-            });
-          if (!preparedGuard.ok) {
-            return preparedGuard;
-          }
-          if (this.#shuttingDown) {
-            preparedGuard.releaseRef?.();
-            return { ok: false, error: this.#shuttingDownError() };
-          }
-          const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
+        // Defer target validation until `prepareWorkspace` resolves the actual execution
+        // directory (`worktree` checkout or `inherit` cwd), while still acquiring any
+        // inherited-worktree reference and verifying disk capacity upfront.
+        const preparedGuard =
+          await this.#acquireInheritedWorktreeAndCheckCapacity({
+            workspace: input.workspace,
+            requestedCwd: input.cwd,
+            effectiveCwd,
+            harness: input.harness,
+            model: input.model,
+            effort: input.effort,
+            skipTargetValidation: true,
+          });
+        if (!preparedGuard.ok) {
+          return preparedGuard;
+        }
+        if (this.#shuttingDown) {
+          preparedGuard.releaseRef?.();
+          return { ok: false, error: this.#shuttingDownError() };
+        }
+        const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
 
-          const sessionId = this.#storage.allocateSessionId();
-          this.#creatingSessionIds.add(sessionId);
-          let preparedWorkspace: Workspace | undefined;
-          let committedSession = false;
-          try {
-            const ownership = this.#worktreesOwnership();
-            const prepared = await prepareWorkspace({
-              mode: input.workspace,
-              requestedCwd: input.cwd,
-              sessionId,
-              worktreesDir: this.#worktreesDir,
-              ownership,
-            });
-            if (!prepared.ok) {
-              return {
-                ok: false,
-                error: {
-                  status:
-                    prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
-                    prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
-                      ? 409
-                      : 422,
-                  body: {
-                    code: prepared.code,
-                    message: prepared.message,
-                  },
-                },
-              };
-            }
-            preparedWorkspace = prepared.workspace;
-
-            if (this.#shuttingDown) {
-              return {
-                ok: false,
-                error: await this.#reclaimWorktreeWithErrorNote(
-                  sessionId,
-                  prepared.workspace,
-                  this.#shuttingDownError(),
-                ),
-              };
-            }
-
-            // Verify the execution target against the actual execution directory
-            // (checked-out worktree for `worktree` mode, caller cwd for `inherit`),
-            // rolling back the clean temporary worktree if validation fails.
-            const validTarget = await this.#validateTargetForDirectory({
-              harness: input.harness,
-              model: input.model,
-              effort: input.effort,
-              cwd: prepared.workspace.effectiveCwd,
-            });
-            if (!validTarget.ok) {
-              return {
-                ok: false,
-                error: await this.#reclaimWorktreeWithErrorNote(
-                  sessionId,
-                  prepared.workspace,
-                  validTarget.error,
-                ),
-              };
-            }
-
-            if (this.#shuttingDown) {
-              return {
-                ok: false,
-                error: await this.#reclaimWorktreeWithErrorNote(
-                  sessionId,
-                  prepared.workspace,
-                  this.#shuttingDownError(),
-                ),
-              };
-            }
-
-            const acceptInDb = () => {
-              if (this.#shuttingDown) {
-                return { kind: "shutting_down" as const };
-              }
-              return this.#storage.acceptInvoke({
-                sessionId,
-                ...(requestId !== undefined ? { requestId } : {}),
-                requestHash,
-                requestedTarget: {
-                  harness: input.harness,
-                  model: input.model,
-                  ...(input.effort !== undefined
-                    ? { effort: input.effort }
-                    : {}),
-                },
-                effortSelection,
-                workspace: prepared.workspace,
-                ...(inheritedWorktreePath !== undefined
-                  ? { inheritedWorktreePath }
-                  : {}),
-                prompt: input.prompt,
-                archiveMode: archiveResolution.archiveMode,
-                ...(archiveResolution.archiveMode === "hub" &&
-                archiveResolution.archiveHubUrl !== undefined
-                  ? { archiveHubUrl: archiveResolution.archiveHubUrl }
-                  : {}),
-              });
-            };
-
-            const accepted =
-              inheritedWorktreePath !== undefined
-                ? await this.#withWorktreePathLock(
-                    inheritedWorktreePath,
-                    async () => acceptInDb(),
-                  )
-                : acceptInDb();
-
-            this.#phaseTimingsMs.lastInvokeAcceptMs = Number(
-              (performance.now() - start).toFixed(2),
-            );
-            this.#recordTrace("invoke_accept", accepted.kind);
-
-            if (accepted.kind === "shutting_down") {
-              return {
-                ok: false,
-                error: await this.#reclaimWorktreeWithErrorNote(
-                  sessionId,
-                  prepared.workspace,
-                  this.#shuttingDownError(),
-                ),
-              };
-            }
-
-            const cleanup =
-              accepted.kind !== "accepted"
-                ? await this.#reclaimWorktreeOnCreateFailure(
-                    sessionId,
-                    prepared.workspace,
-                  )
-                : undefined;
-            const retentionNote =
-              cleanup?.worktreeRetained && cleanup.retentionDetail !== undefined
-                ? ` ${cleanup.retentionDetail}`
-                : "";
-
-            if (accepted.kind === "insufficient_disk") {
-              return {
-                ok: false,
-                error: {
-                  status: 507,
-                  body: {
-                    code: "CAPACITY_EXCEEDED",
-                    message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
-                  },
-                },
-              };
-            }
-            if (accepted.kind === "conflict") {
-              return {
-                ok: false,
-                error: buildIdempotencyConflictError({
-                  existingSessionId: accepted.existingSessionId,
-                  existingTurnId: accepted.existingTurnId,
-                  retentionNote,
-                }),
-              };
-            }
-            if (accepted.kind === "replay") {
-              return {
-                ok: true,
-                status: 200,
+        const sessionId = this.#storage.allocateSessionId();
+        this.#creatingSessionIds.add(sessionId);
+        let preparedWorkspace: Workspace | undefined;
+        let committedSession = false;
+        try {
+          const ownership = this.#worktreesOwnership();
+          const prepared = await prepareWorkspace({
+            mode: input.workspace,
+            requestedCwd: input.cwd,
+            sessionId,
+            worktreesDir: this.#worktreesDir,
+            ownership,
+          });
+          if (!prepared.ok) {
+            return {
+              ok: false,
+              error: {
+                status:
+                  prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
+                  prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
+                    ? 409
+                    : 422,
                 body: {
-                  session: accepted.session,
-                  turn: accepted.turn,
-                  idempotentReplay: true,
-                  reused: true,
+                  code: prepared.code,
+                  message: prepared.message,
                 },
-              };
+              },
+            };
+          }
+          preparedWorkspace = prepared.workspace;
+
+          if (this.#shuttingDown) {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                this.#shuttingDownError(),
+              ),
+            };
+          }
+
+          // Verify the execution target against the actual execution directory
+          // (checked-out worktree for `worktree` mode, caller cwd for `inherit`),
+          // rolling back the clean temporary worktree if validation fails.
+          const validTarget = await this.#validateTargetForDirectory({
+            harness: input.harness,
+            model: input.model,
+            effort: input.effort,
+            cwd: prepared.workspace.effectiveCwd,
+          });
+          if (!validTarget.ok) {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                validTarget.error,
+              ),
+            };
+          }
+
+          if (this.#shuttingDown) {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                this.#shuttingDownError(),
+              ),
+            };
+          }
+
+          const acceptInDb = () => {
+            if (this.#shuttingDown) {
+              return { kind: "shutting_down" as const };
             }
-            committedSession = true;
+            return this.#storage.acceptInvoke({
+              sessionId,
+              ...(requestId !== undefined ? { requestId } : {}),
+              requestHash,
+              requestedTarget: {
+                harness: input.harness,
+                model: input.model,
+                ...(input.effort !== undefined ? { effort: input.effort } : {}),
+              },
+              effortSelection,
+              workspace: prepared.workspace,
+              ...(inheritedWorktreePath !== undefined
+                ? { inheritedWorktreePath }
+                : {}),
+              prompt: input.prompt,
+              archiveMode: archiveResolution.archiveMode,
+              ...(archiveResolution.archiveMode === "hub" &&
+              archiveResolution.archiveHubUrl !== undefined
+                ? { archiveHubUrl: archiveResolution.archiveHubUrl }
+                : {}),
+            });
+          };
 
-            this.#notifySessionMilestones(accepted.session.sessionId);
+          const accepted =
+            inheritedWorktreePath !== undefined
+              ? await this.#withWorktreePathLock(
+                  inheritedWorktreePath,
+                  async () => acceptInDb(),
+                )
+              : acceptInDb();
 
-            // Dispatch asynchronously so HTTP 201 returns immediately with durable IDs.
-            this.#dispatchTurnAsync(
-              accepted.session,
-              accepted.turn,
-              input.prompt,
-            );
+          this.#phaseTimingsMs.lastInvokeAcceptMs = Number(
+            (performance.now() - start).toFixed(2),
+          );
+          this.#recordTrace("invoke_accept", accepted.kind);
 
+          if (accepted.kind === "shutting_down") {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                this.#shuttingDownError(),
+              ),
+            };
+          }
+
+          const cleanup =
+            accepted.kind !== "accepted"
+              ? await this.#reclaimWorktreeOnCreateFailure(
+                  sessionId,
+                  prepared.workspace,
+                )
+              : undefined;
+          const retentionNote =
+            cleanup?.worktreeRetained && cleanup.retentionDetail !== undefined
+              ? ` ${cleanup.retentionDetail}`
+              : "";
+
+          if (accepted.kind === "insufficient_disk") {
+            return {
+              ok: false,
+              error: {
+                status: 507,
+                body: {
+                  code: "CAPACITY_EXCEEDED",
+                  message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
+                },
+              },
+            };
+          }
+          if (accepted.kind === "conflict") {
+            return {
+              ok: false,
+              error: buildIdempotencyConflictError({
+                existingSessionId: accepted.existingSessionId,
+                existingTurnId: accepted.existingTurnId,
+                retentionNote,
+              }),
+            };
+          }
+          if (accepted.kind === "replay") {
             return {
               ok: true,
-              status: 201,
+              status: 200,
               body: {
                 session: accepted.session,
                 turn: accepted.turn,
-                idempotentReplay: false,
-                reused: false,
-                ...(archiveResolution.archiveNotice !== undefined
-                  ? { archiveNotice: archiveResolution.archiveNotice }
-                  : {}),
+                idempotentReplay: true,
+                reused: true,
               },
             };
-          } catch (error) {
-            if (!committedSession && preparedWorkspace !== undefined) {
-              try {
-                await this.#reclaimWorktreeOnCreateFailure(
-                  sessionId,
-                  preparedWorkspace,
-                );
-              } catch {
-                // Preserve the original failure while attempting best-effort safe cleanup.
-              }
-            }
-            throw error;
-          } finally {
-            this.#creatingSessionIds.delete(sessionId);
-            preparedGuard.releaseRef?.();
           }
+          committedSession = true;
+
+          this.#notifySessionMilestones(accepted.session.sessionId);
+
+          // Dispatch asynchronously so HTTP 201 returns immediately with durable IDs.
+          this.#dispatchTurnAsync(
+            accepted.session,
+            accepted.turn,
+            input.prompt,
+          );
+
+          return {
+            ok: true,
+            status: 201,
+            body: {
+              session: accepted.session,
+              turn: accepted.turn,
+              idempotentReplay: false,
+              reused: false,
+              ...(archiveResolution.archiveNotice !== undefined
+                ? { archiveNotice: archiveResolution.archiveNotice }
+                : {}),
+            },
+          };
+        } catch (error) {
+          if (!committedSession && preparedWorkspace !== undefined) {
+            try {
+              await this.#reclaimWorktreeOnCreateFailure(
+                sessionId,
+                preparedWorkspace,
+              );
+            } catch {
+              // Preserve the original failure while attempting best-effort safe cleanup.
+            }
+          }
+          throw error;
+        } finally {
+          this.#creatingSessionIds.delete(sessionId);
+          preparedGuard.releaseRef?.();
+        }
       });
     });
   }
@@ -6984,6 +7049,12 @@ export class DaemonCoordinator {
               lifecycle: targetLifecycle,
               keepWorktree,
               worktreeRetained: reclaim.worktreeRetained,
+              retentionReason: reclaim.worktreeRetained
+                ? (reclaim.retentionReason ?? null)
+                : null,
+              retentionDetail: reclaim.worktreeRetained
+                ? (reclaim.retentionDetail ?? null)
+                : null,
               ...(reclaim.reclamation !== undefined
                 ? { reclamation: reclaim.reclamation }
                 : {}),
@@ -7222,6 +7293,12 @@ export class DaemonCoordinator {
             });
             this.#storage.updateSessionWorkspace(session.sessionId, {
               worktreeRetained: reclaim.worktreeRetained,
+              retentionReason: reclaim.worktreeRetained
+                ? (reclaim.retentionReason ?? null)
+                : null,
+              retentionDetail: reclaim.worktreeRetained
+                ? (reclaim.retentionDetail ?? null)
+                : null,
               ...(reclaim.reclamation !== undefined
                 ? { reclamation: reclaim.reclamation }
                 : {}),
@@ -7282,6 +7359,8 @@ export class DaemonCoordinator {
             this.#creatingSessionIds.has(sessionId) ||
             this.#closingSessionIds.has(sessionId) ||
             this.#storage.getSession(sessionId) !== undefined ||
+            this.#storage.getManagedWorktreeByPath(candidatePath) !==
+              undefined ||
             this.#getInFlightWorktreeRefCount(candidatePath) > 0 ||
             this.#storage.listActiveWorktreeUsers({
               worktreePath: candidatePath,

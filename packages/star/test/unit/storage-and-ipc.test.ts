@@ -700,16 +700,19 @@ void describe("IPC endpoint and SQLite storage", () => {
           url: `http://admin:${embeddedPass}@127.0.0.1:4310`,
           secret: embeddedPass,
           ingestToken: "tok_val_1",
+          expectedPath: /hub\.url:/u,
         },
         {
           url: `http://127.0.0.1:4310?token=${querySecret}`,
           secret: querySecret,
           ingestToken: "tok_val_2",
+          expectedPath: /hub\.url:/u,
         },
         {
           url: `http://admin:${embeddedPass}@127.0.0.1:4310`,
           secret: embeddedPass,
           ingestToken: "",
+          expectedPath: /hub\.ingestToken:/u,
         },
       ] as const;
       for (const badCase of badHubInputs) {
@@ -734,7 +737,7 @@ void describe("IPC endpoint and SQLite storage", () => {
         assert.equal(badHubCorrupt.kind, "corrupt");
         if (badHubCorrupt.kind === "corrupt") {
           assert.equal(badHubCorrupt.corruptReason, "invalid_schema");
-          assert.match(badHubCorrupt.error, /hub\.url:/u);
+          assert.match(badHubCorrupt.error, badCase.expectedPath);
           assert.equal(badHubCorrupt.error.includes(badCase.secret), false);
           assert.equal(badHubCorrupt.error.includes(badCase.url), false);
         }
@@ -2816,6 +2819,256 @@ void describe("IPC endpoint and SQLite storage", () => {
           2,
         );
         assert.equal(storage.getStorageAndOutboxStats().transcriptGapsCount, 2);
+      } finally {
+        storage.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("tracks managed worktrees, shared users, monotonic keepWorktree, released_at leases, and unreclaimed archive queries", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-managed-wt-storage-"));
+    try {
+      const repoDir = path.join(dir, "repo");
+      const wtDir = path.join(dir, "worktrees", "repo-1234", "ses_creator");
+      mkdirSync(repoDir, { recursive: true });
+      mkdirSync(wtDir, { recursive: true });
+
+      const storage = new StarStorage({
+        stateDir: dir,
+        dbPath: path.join(dir, "star.sqlite"),
+        nodeId: "node-wt-storage",
+      });
+      try {
+        const created = storage.acceptCreate({
+          sessionId: "ses_creator",
+          requestHash: "req-wt-creator",
+          requestedTarget: { harness: "mcode", model: "acme/m" },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "worktree",
+            requestedCwd: repoDir,
+            effectiveCwd: wtDir,
+            repoRoot: repoDir,
+            repoRelativeCwd: "",
+            worktreePath: wtDir,
+            baseCommit: "abc1234",
+            keepWorktree: false,
+            worktreeRetained: true,
+          },
+          archiveMode: "hub",
+          archiveHubUrl: "https://hub.example.test",
+        });
+        assert.equal(created.kind, "accepted");
+        if (created.kind !== "accepted") {
+          return;
+        }
+        assert.equal(created.session.workspace.creatorSessionId, "ses_creator");
+        assert.deepStrictEqual(created.session.workspace.activeUserSessionIds, [
+          "ses_creator",
+        ]);
+
+        const wtInitial = storage.getManagedWorktreeByPath(wtDir);
+        assert.ok(wtInitial !== undefined);
+        assert.equal(wtInitial.creatorSessionId, "ses_creator");
+        assert.equal(wtInitial.state, "active");
+        assert.equal(wtInitial.keepWorktree, false);
+        assert.equal(wtInitial.archiveMode, "hub");
+        assert.equal(wtInitial.archiveHubUrl, "https://hub.example.test");
+        assert.deepStrictEqual(
+          storage.listWorktreeUsers(wtInitial.worktreeId).map((u) => ({
+            sessionId: u.sessionId,
+            role: u.role,
+            released: u.releasedAt !== undefined,
+          })),
+          [{ sessionId: "ses_creator", role: "creator", released: false }],
+        );
+
+        const shared = storage.acceptCreate({
+          sessionId: "ses_reviewer",
+          requestHash: "req-wt-shared",
+          requestedTarget: { harness: "mcode", model: "acme/m" },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "inherit",
+            requestedCwd: wtDir,
+            effectiveCwd: wtDir,
+            repoRoot: repoDir,
+            baseCommit: "abc1234",
+            keepWorktree: false,
+            worktreeRetained: false,
+          },
+          inheritedWorktreePath: wtDir,
+          archiveMode: "local_only",
+        });
+        assert.equal(shared.kind, "accepted");
+        if (shared.kind !== "accepted") {
+          return;
+        }
+        assert.equal(shared.session.workspace.creatorSessionId, "ses_creator");
+        assert.deepStrictEqual(shared.session.workspace.activeUserSessionIds, [
+          "ses_creator",
+          "ses_reviewer",
+        ]);
+
+        const external = storage.acceptCreate({
+          sessionId: "ses_external",
+          requestHash: "req-wt-ext",
+          requestedTarget: { harness: "mcode", model: "acme/m" },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "inherit",
+            requestedCwd: repoDir,
+            effectiveCwd: repoDir,
+            repoRoot: repoDir,
+            baseCommit: "abc1234",
+            keepWorktree: false,
+            worktreeRetained: false,
+          },
+          archiveMode: "local_only",
+        });
+        assert.equal(external.kind, "accepted");
+        if (external.kind !== "accepted") {
+          return;
+        }
+        assert.equal(external.session.workspace.creatorSessionId, undefined);
+        assert.equal(
+          external.session.workspace.activeUserSessionIds,
+          undefined,
+        );
+
+        // Close creator while reviewer stays active -> creator lease released, state retained as shared_in_use.
+        const closeCreator = storage.finalizeCloseSession({
+          sessionId: "ses_creator",
+          lifecycle: "closed",
+          keepWorktree: false,
+          worktreeRetained: true,
+          retentionReason: "shared_in_use",
+          retentionDetail: "still in use by ses_reviewer",
+        });
+        assert.equal(closeCreator.kind, "closed");
+        if (closeCreator.kind !== "closed") {
+          return;
+        }
+        assert.deepStrictEqual(
+          closeCreator.session.workspace.activeUserSessionIds,
+          ["ses_reviewer"],
+        );
+        const wtAfterCreator =
+          storage.getManagedWorktreeByCreator("ses_creator");
+        assert.equal(wtAfterCreator?.state, "retained");
+        assert.equal(wtAfterCreator?.retentionReason, "shared_in_use");
+        assert.deepStrictEqual(
+          storage.listActiveWorktreeUserSessionIds(wtInitial.worktreeId),
+          ["ses_reviewer"],
+        );
+
+        // Shared reviewer closing with keepWorktree=true monotonically sets keep_worktree=1 on managed_worktrees.
+        const closeReviewer = storage.finalizeCloseSession({
+          sessionId: "ses_reviewer",
+          lifecycle: "closed",
+          keepWorktree: true,
+          worktreeRetained: false,
+        });
+        assert.equal(closeReviewer.kind, "closed");
+        assert.equal(
+          storage.getManagedWorktreeByCreator("ses_creator")?.keepWorktree,
+          true,
+        );
+        assert.equal(
+          storage.getSession("ses_creator")?.workspace.keepWorktree,
+          true,
+        );
+        assert.deepStrictEqual(
+          storage.listActiveWorktreeUserSessionIds(wtInitial.worktreeId),
+          [],
+        );
+
+        // Hub-switch query returns unreclaimed hub-archived worktree, excluding local-only and reclaimed ones.
+        const localWtDir = path.join(dir, "worktrees", "repo-1234", "ses_loc");
+        mkdirSync(localWtDir, { recursive: true });
+        storage.acceptCreate({
+          sessionId: "ses_loc",
+          requestHash: "req-wt-loc",
+          requestedTarget: { harness: "mcode", model: "acme/m" },
+          effortSelection: "harness_default",
+          workspace: {
+            mode: "worktree",
+            requestedCwd: repoDir,
+            effectiveCwd: localWtDir,
+            repoRoot: repoDir,
+            repoRelativeCwd: "",
+            worktreePath: localWtDir,
+            baseCommit: "abc1234",
+            keepWorktree: false,
+            worktreeRetained: true,
+          },
+          archiveMode: "local_only",
+        });
+        assert.deepStrictEqual(
+          storage
+            .listUnreclaimedManagedWorktrees({
+              archiveMode: "hub",
+              archiveHubUrl: "https://hub.example.test",
+            })
+            .map((w) => w.creatorSessionId),
+          ["ses_creator"],
+        );
+
+        // Reclaiming transitions state to 'reclaimed', preserves evidence, and clears it from unreclaimed queries.
+        const reclamation = {
+          reclaimedAt: "2026-12-20T01:00:00.000Z",
+          commitHash: "def5678",
+          preservedGitRef: "refs/star/sessions/ses_creator",
+        };
+        storage.updateSessionWorkspace("ses_creator", {
+          worktreeRetained: false,
+          reclamation,
+        });
+        const reclaimedWt = storage.getManagedWorktreeByCreator("ses_creator");
+        assert.equal(reclaimedWt?.state, "reclaimed");
+        assert.deepStrictEqual(reclaimedWt?.reclamation, reclamation);
+        assert.equal(reclaimedWt?.retentionReason, undefined);
+        assert.deepStrictEqual(
+          storage.listUnreclaimedManagedWorktrees({
+            archiveMode: "hub",
+            archiveHubUrl: "https://hub.example.test",
+          }),
+          [],
+        );
+
+        // Reclaimed worktree rejects late keepWorktree flip and rejects new inherit attachment.
+        storage.finalizeCloseSession({
+          sessionId: "ses_creator",
+          lifecycle: "closed",
+          keepWorktree: false,
+          worktreeRetained: false,
+        });
+        assert.deepStrictEqual(
+          storage.getManagedWorktreeByCreator("ses_creator")?.reclamation,
+          reclamation,
+        );
+        assert.throws(
+          () =>
+            storage.acceptCreate({
+              sessionId: "ses_late_inherit",
+              requestHash: "req-wt-late",
+              requestedTarget: { harness: "mcode", model: "acme/m" },
+              effortSelection: "harness_default",
+              workspace: {
+                mode: "inherit",
+                requestedCwd: wtDir,
+                effectiveCwd: wtDir,
+                repoRoot: repoDir,
+                keepWorktree: false,
+                worktreeRetained: false,
+              },
+              inheritedWorktreePath: wtDir,
+              archiveMode: "local_only",
+            }),
+          /reclaimed/iu,
+        );
       } finally {
         storage.close();
       }

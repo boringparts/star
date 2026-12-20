@@ -53,10 +53,13 @@ import {
   executeSendCommand,
   executeSetupCommand,
   executeStatusCommand,
+  executeTicketsCheckCommand,
   executeTicketsCreateCommand,
+  executeTicketsDepsCommand,
   executeTicketsInitCommand,
   executeTicketsListCommand,
   executeTicketsShowCommand,
+  executeTicketsStatusCommand,
   executeToolCommand,
   executeToolsCommand,
   executeTranscriptCommand,
@@ -84,10 +87,13 @@ import {
   presentMilestoneLine,
   presentModelsText,
   presentQuotaText,
+  presentTicketsCheckText,
   presentTicketsCreateText,
+  presentTicketsDepsText,
   presentTicketsInitText,
   presentTicketsListText,
   presentTicketsShowText,
+  presentTicketsStatusText,
 } from "./cli/presenters.ts";
 import {
   attachmentFailurePayloadSchema,
@@ -138,14 +144,20 @@ import {
   setupOutputSchema,
   statusInputSchema,
   ticketFailurePayloadSchema,
+  ticketsCheckInputSchema,
+  ticketsCheckOutputSchema,
   ticketsCreateInputSchema,
   ticketsCreateOutputSchema,
+  ticketsDepsInputSchema,
+  ticketsDepsOutputSchema,
   ticketsInitInputSchema,
   ticketsInitOutputSchema,
   ticketsListInputSchema,
   ticketsListOutputSchema,
   ticketsShowInputSchema,
   ticketsShowOutputSchema,
+  ticketsStatusInputSchema,
+  ticketsStatusOutputSchema,
   toolInputSchema,
   toolOutputSchema,
   toolsInputSchema,
@@ -418,9 +430,7 @@ function createStarNotFoundTextFormatter(hint: string) {
   };
 }
 
-function formatArchiveNoticeLines(
-  archiveNotice?: ArchiveNotice  ,
-): string[] {
+function formatArchiveNoticeLines(archiveNotice?: ArchiveNotice): string[] {
   if (archiveNotice === undefined) {
     return [];
   }
@@ -467,6 +477,14 @@ function buildWorkspaceStatusLines(
   }
   if (ws.baseCommit !== undefined) {
     lines.push(`BaseCommit: ${ws.baseCommit}`);
+  }
+  if (ws.creatorSessionId !== undefined) {
+    lines.push(`CreatorSession: ${ws.creatorSessionId}`);
+  }
+  if (ws.activeUserSessionIds !== undefined) {
+    lines.push(
+      `ActiveUsers: ${ws.activeUserSessionIds.length > 0 ? ws.activeUserSessionIds.join(",") : "(none)"}`,
+    );
   }
   if (ws.reclamation !== undefined) {
     lines.push(
@@ -542,6 +560,12 @@ function buildTicketFailurePayload(failure: {
       : {}),
     ...(typeof details.filePath === "string"
       ? { filePath: details.filePath }
+      : {}),
+    ...(typeof details.field === "string" ? { field: details.field } : {}),
+    ...(Array.isArray(details.cyclePath) &&
+    details.cyclePath.length >= 2 &&
+    details.cyclePath.every((entry) => typeof entry === "string")
+      ? { cyclePath: details.cyclePath }
       : {}),
   };
 }
@@ -1135,8 +1159,18 @@ function buildCloseSuccessText(payload: {
   const wtPath = payload.worktreePath ?? payload.session.workspace.worktreePath;
   const reclamation =
     payload.reclamation ?? payload.session.workspace.reclamation;
+  const creatorSessionId = payload.session.workspace.creatorSessionId;
+  const activeUserSessionIds = payload.session.workspace.activeUserSessionIds;
   return text.lines([
     `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
+    ...(creatorSessionId !== undefined
+      ? [`CreatorSession: ${creatorSessionId}`]
+      : []),
+    ...(activeUserSessionIds !== undefined
+      ? [
+          `ActiveUsers: ${activeUserSessionIds.length > 0 ? activeUserSessionIds.join(",") : "(none)"}`,
+        ]
+      : []),
     ...(payload.worktreeRetained && wtPath !== undefined
       ? [`WorktreePath: ${wtPath}`]
       : []),
@@ -5258,7 +5292,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Passive node configuration:",
           "  Atomically updates single-hub node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
-          "  `--no-hub` immediately pauses reporting for the node (new sessions stay `local_only` and outbox sending stops) while keeping queued outbox entries intact and preserving each existing session's immutable archive destination until reporting to the original Hub resumes.",
+          "  `--no-hub` immediately pauses reporting for the node (new sessions stay `local_only` and pending archive uploads stop) while keeping queued archive uploads intact and preserving each existing session's immutable archive destination until reporting to the original Hub resumes.",
           "  `--apply` validates on-disk config.json and applies it if a daemon is running (validating silently on disk when stopped). Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
@@ -5304,7 +5338,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--no-hub",
             description:
-              "Pause node reporting so new sessions stay `local_only` and outbox sending stops, while keeping queued entries until reporting resumes.",
+              "Pause node reporting so new sessions stay `local_only` and pending archive uploads stop, while keeping queued uploads until reporting resumes.",
           },
           apply: {
             kind: "flag",
@@ -5434,7 +5468,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "tickets",
         description:
-          "Initialize, create, inspect, and list local Markdown ticket graphs.",
+          "Initialize, check, create, inspect, list, and update local Markdown ticket graphs.",
         helpSupplement: text.lines([
           "Local-only operation:",
           "  All `star tickets` subcommands read and write only the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`. They never require node setup, a running daemon, harnesses, or a Hub.",
@@ -5443,6 +5477,125 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "  Run `star tickets --schema` for this group directory or `star tickets <subcommand> --schema` for a command summary.",
         ]),
       },
+
+      ...define.command("ticketsCheck")({
+        kind: "command",
+        parent: "tickets",
+        name: "check",
+        description:
+          "Validate ticket graph integrity without modifying any file.",
+        helpSupplement: text.lines([
+          "Strictly read-only: checks all Markdown files inside `ticketsDir` for invalid fields, malformed frontmatter, duplicate ticket IDs, missing prerequisites, self-dependencies, dependency cycles (with `cyclePath`), and unsupported legacy Tickets 2.0 files.",
+          "Exits 0 when `ok` is true and 1 (`issuesFound`) when structural issues are detected.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+        },
+        examples: [
+          {
+            input: {},
+          },
+          {
+            input: {
+              config: "custom-tickets.json",
+            },
+          },
+        ],
+        input: ticketsCheckInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                checked: {
+                  description: "Ticket graph check passed with no issues",
+                  exitCode: 0,
+                  schema: ticketsCheckOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph configuration was not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description: "Ticket graph check conflict",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description:
+                  "Filesystem read failed for graph config or directory",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description: "Invalid graph configuration",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              issuesFound: {
+                description: "One or more structural issues found in the graph",
+                exitCode: 1,
+                schema: ticketsCheckOutputSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsCheckCommand(dependencies, input);
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              if (!res.data.ok) {
+                return outcome.failure.issuesFound(res.data);
+              }
+              return outcome.data.checked(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  checked: presentTicketsCheckText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                  issuesFound: presentTicketsCheckText,
+                },
+              }),
+            },
+          };
+        },
+      }),
 
       ...define.command("ticketsInit")({
         kind: "command",
@@ -5766,6 +5919,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Read a single ticket by exact ticket ID without rewriting any file.",
         helpSupplement: text.lines([
           "Strictly read-only: scans `ticketsDir` recursively by frontmatter `id` (leading zeros preserved: `01` and `1` are distinct) so tickets remain addressable after edits, title changes, or moves inside `ticketsDir`.",
+          "Reports `blockedBy`, `unfinishedDirectPrerequisites`, `completed`, and raw `body`.",
         ]),
         fields: {
           ticketId: {
@@ -5874,9 +6028,10 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "tickets",
         name: "list",
         description:
-          "List all tickets in a local ticket graph without rewriting any file.",
+          "List tickets in a local ticket graph with optional direct-prerequisite and status filters.",
         helpSupplement: text.lines([
           "Strictly read-only: scans `ticketsDir` recursively and fails loudly on missing, legacy, malformed, or duplicate ticket entries rather than returning an empty list.",
+          "When `--filter unblocked` or `--filter blocked` is used, only uncompleted tickets are returned, evaluated strictly against unfinished direct prerequisites.",
         ]),
         fields: {
           config: {
@@ -5886,6 +6041,19 @@ function createStarCliContract(identity: CliCommandIdentity) {
             description:
               "Path to the ticket graph config file (default: star-tickets.json in cwd).",
           },
+          filter: {
+            kind: "valueOption",
+            longOption: "--filter",
+            placeholder: "all|unblocked|blocked",
+            description:
+              "Filter tickets: 'all' (default), 'unblocked' (uncompleted with no unfinished direct prerequisites), or 'blocked' (uncompleted with unfinished direct prerequisites).",
+          },
+          status: {
+            kind: "valueOption",
+            longOption: "--status",
+            placeholder: "status",
+            description: "Optional exact status string filter.",
+          },
         },
         examples: [
           {
@@ -5893,7 +6061,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
           },
           {
             input: {
+              filter: "unblocked",
+            },
+          },
+          {
+            input: {
               config: "custom-tickets.json",
+              status: "open",
             },
           },
         ],
@@ -5962,6 +6136,292 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   listed: presentTicketsListText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsStatus")({
+        kind: "command",
+        parent: "tickets",
+        name: "status",
+        description:
+          "Update the status of one or more tickets without overriding prerequisites or rewriting unrelated content.",
+        helpSupplement: text.lines([
+          "Validates that every target ticket ID resolves uniquely before writing any file. Unrelated structural errors in other tickets do not block updating valid target tickets.",
+          "Rewrites only the frontmatter `status` line, preserving unrelated frontmatter fields, line endings, body text, and ticket IDs.",
+        ]),
+        fields: {
+          ticketIds: {
+            kind: "variadicPositional",
+            placeholder: "ticketId",
+            description:
+              "One or more exact ticket IDs (leading zeros preserved).",
+          },
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+          status: {
+            kind: "valueOption",
+            longOption: "--status",
+            placeholder: "status",
+            description:
+              "Target status string (any non-empty single-line value; completion follows graph config).",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "count",
+            fields: ["status"],
+            min: 1,
+            max: 1,
+          },
+        ],
+        examples: [
+          {
+            input: {
+              ticketIds: ["01"],
+              status: "resolved",
+            },
+          },
+          {
+            input: {
+              ticketIds: ["01", "02"],
+              status: "in-progress",
+            },
+          },
+        ],
+        input: ticketsStatusInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                updated: {
+                  description: "Ticket status updated",
+                  exitCode: 0,
+                  schema: ticketsStatusOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph config or target ticket not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration or target file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description: "Target ticket ID is ambiguous (duplicate ID)",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description: "Filesystem read or write failed",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid status update arguments, config, or target file",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsStatusCommand(
+                dependencies,
+                input,
+              );
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.updated(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  updated: presentTicketsStatusText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsDeps")({
+        kind: "command",
+        parent: "tickets",
+        name: "deps",
+        description:
+          "Replace or clear direct prerequisites (`blocked_by`) for a single ticket.",
+        helpSupplement: text.lines([
+          "Specify either one or more `--set <ticketId>` flags or `--clear` (mutually exclusive).",
+          "Validates target uniqueness, prerequisite existence and uniqueness, self-dependencies, and cycles through the target ticket while tolerating unrelated structural errors elsewhere in the graph.",
+        ]),
+        fields: {
+          ticketId: {
+            kind: "positional",
+            placeholder: "ticketId",
+            description: "Exact target ticket ID (leading zeros preserved).",
+          },
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+          set: {
+            kind: "repeatableOption",
+            longOption: "--set",
+            placeholder: "ticketId",
+            description:
+              "Direct prerequisite ticket ID to set (repeat for multiple; mutually exclusive with --clear).",
+          },
+          clear: {
+            kind: "flag",
+            longOption: "--clear",
+            description:
+              "Clear all direct prerequisites (mutually exclusive with --set).",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "count",
+            fields: ["set", "clear"],
+            min: 1,
+          },
+          {
+            kind: "forbiddenCombination",
+            all: [
+              { kind: "present", field: "set" },
+              { kind: "present", field: "clear" },
+            ],
+          },
+        ],
+        examples: [
+          {
+            input: {
+              ticketId: "15",
+              set: ["16"],
+            },
+          },
+          {
+            input: {
+              ticketId: "15",
+              clear: true,
+            },
+          },
+        ],
+        input: ticketsDepsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                updated: {
+                  description: "Ticket direct prerequisites updated",
+                  exitCode: 0,
+                  schema: ticketsDepsOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description:
+                  "Ticket graph config, target ticket, or prerequisite ticket not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration or target file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "Target or prerequisite ID is ambiguous, self-dependency, or dependency cycle",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description: "Filesystem read or write failed",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid dependency update arguments, config, or target file",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsDepsCommand(dependencies, input);
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.updated(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  updated: presentTicketsDepsText,
                 },
                 failures: {
                   managedForbidden: formatFailureTextLine,

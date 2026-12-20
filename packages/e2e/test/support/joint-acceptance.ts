@@ -954,21 +954,21 @@ export async function runJointArtifactAcceptance(
     assert.equal(hubBHealthzRes.status, 200);
     assert.deepStrictEqual(await hubBHealthzRes.json(), { status: "ok" });
 
-    const unauthReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`);
+    const unauthReadRes = await fetch(`${hubA.baseUrl}/api/v2/nodes`);
     assert.equal(unauthReadRes.status, 401);
-    const unauthIngestRes = await fetch(`${hubA.baseUrl}/api/v1/ingest/batch`, {
+    const unauthIngestRes = await fetch(`${hubA.baseUrl}/api/v2/ingest/batch`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
     });
     assert.equal(unauthIngestRes.status, 401);
 
-    const ingestOnReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`, {
+    const ingestOnReadRes = await fetch(`${hubA.baseUrl}/api/v2/nodes`, {
       headers: { authorization: `Bearer ${hubA.ingestToken}` },
     });
     assert.equal(ingestOnReadRes.status, 403);
 
-    const readOnIngestRes = await fetch(`${hubA.baseUrl}/api/v1/ingest/batch`, {
+    const readOnIngestRes = await fetch(`${hubA.baseUrl}/api/v2/ingest/batch`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${hubA.readToken}`,
@@ -978,13 +978,13 @@ export async function runJointArtifactAcceptance(
     });
     assert.equal(readOnIngestRes.status, 403);
 
-    const hubBUnauthRes = await fetch(`${hubB.baseUrl}/api/v1/nodes`);
+    const hubBUnauthRes = await fetch(`${hubB.baseUrl}/api/v2/nodes`);
     assert.equal(hubBUnauthRes.status, 401);
-    const hubBIngestOnReadRes = await fetch(`${hubB.baseUrl}/api/v1/nodes`, {
+    const hubBIngestOnReadRes = await fetch(`${hubB.baseUrl}/api/v2/nodes`, {
       headers: { authorization: `Bearer ${hubB.ingestToken}` },
     });
     assert.equal(hubBIngestOnReadRes.status, 403);
-    const hubATokenOnHubBRes = await fetch(`${hubB.baseUrl}/api/v1/nodes`, {
+    const hubATokenOnHubBRes = await fetch(`${hubB.baseUrl}/api/v2/nodes`, {
       headers: { authorization: `Bearer ${hubA.readToken}` },
     });
     assert.equal(hubATokenOnHubBRes.status, 401);

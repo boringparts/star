@@ -21,12 +21,19 @@ type ParsedScalar =
 function createTicketFileInvalid(
   filePath: string,
   detail: string,
+  options?: { readonly field?: string; readonly ticketId?: string },
 ): StarTicketsError {
   return new StarTicketsError({
     category: "invalid_argument",
     code: "TICKET_FILE_INVALID",
     message: `Invalid ticket Markdown file '${filePath}': ${detail}`,
-    details: { filePath },
+    details: {
+      filePath,
+      ...(options?.field !== undefined ? { field: options.field } : {}),
+      ...(options?.ticketId !== undefined
+        ? { ticketId: options.ticketId }
+        : {}),
+    },
   });
 }
 
@@ -35,7 +42,7 @@ function createLegacyTicketFileError(filePath: string): StarTicketsError {
     category: "unsupported_format",
     code: "UNSUPPORTED_LEGACY_TICKET_FORMAT",
     message: `Unsupported legacy ticket format at '${filePath}': frontmatter contains 'status' or 'blocked_by' without a required string 'id' field. Star does not modify, backfill, or adopt legacy Tickets 2.0 files.`,
-    details: { filePath },
+    details: { filePath, field: "id" },
   });
 }
 
@@ -144,6 +151,12 @@ function parseYamlScalar(raw: string): ParsedScalar {
   if (value.length === 0) {
     return { ok: false, reason: "Expected a non-empty scalar value." };
   }
+  if (value.startsWith("[") || value.startsWith("{")) {
+    return {
+      ok: false,
+      reason: "Expected a string scalar, not a YAML collection.",
+    };
+  }
   return { ok: true, value };
 }
 
@@ -227,6 +240,16 @@ function splitFrontmatter(
     return undefined;
   }
   const afterOpen = openMatch[0].length;
+  const emptyCloseMatch = /^---(\r?\n|$)/u.exec(content.slice(afterOpen));
+  if (emptyCloseMatch !== null) {
+    let body = content.slice(afterOpen + emptyCloseMatch[0].length);
+    if (body.startsWith("\r\n")) {
+      body = body.slice(2);
+    } else if (body.startsWith("\n")) {
+      body = body.slice(1);
+    }
+    return { frontmatter: "", body };
+  }
   const closeRegex = /(?:^|\r?\n)---(\r?\n|$)/gu;
   closeRegex.lastIndex = afterOpen;
   const closeMatch = closeRegex.exec(content);
@@ -234,6 +257,7 @@ function splitFrontmatter(
     throw createTicketFileInvalid(
       filePath,
       "unterminated YAML frontmatter block.",
+      { field: "frontmatter" },
     );
   }
   const frontmatter = content.slice(afterOpen, closeMatch.index);
@@ -279,6 +303,14 @@ export function parseTicketMarkdown(
   let rawIdValue: string | undefined;
   let rawStatusValue: string | undefined;
   let blockedByValues: string[] | undefined;
+  let pendingError:
+    | { readonly detail: string; readonly field: string }
+    | undefined;
+  const recordPendingError = (detail: string, field: string): void => {
+    if (pendingError === undefined) {
+      pendingError = { detail, field };
+    }
+  };
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
@@ -291,10 +323,11 @@ export function parseTicketMarkdown(
     }
     const match = /^([A-Za-z_][A-Za-z0-9_-]*):(.*)$/u.exec(line);
     if (match === null) {
-      throw createTicketFileInvalid(
-        filePath,
+      recordPendingError(
         `malformed frontmatter line '${line}'.`,
+        "frontmatter",
       );
+      continue;
     }
     const key = match[1]!;
     const rawValue = match[2]!;
@@ -304,6 +337,7 @@ export function parseTicketMarkdown(
         throw createTicketFileInvalid(
           filePath,
           "duplicate 'id' key in frontmatter.",
+          { field: "id" },
         );
       }
       hasId = true;
@@ -313,10 +347,8 @@ export function parseTicketMarkdown(
 
     if (key === "status") {
       if (hasStatus) {
-        throw createTicketFileInvalid(
-          filePath,
-          "duplicate 'status' key in frontmatter.",
-        );
+        recordPendingError("duplicate 'status' key in frontmatter.", "status");
+        continue;
       }
       hasStatus = true;
       rawStatusValue = rawValue;
@@ -325,20 +357,22 @@ export function parseTicketMarkdown(
 
     if (key === "blocked_by") {
       if (hasBlockedBy) {
-        throw createTicketFileInvalid(
-          filePath,
+        recordPendingError(
           "duplicate 'blocked_by' key in frontmatter.",
+          "blocked_by",
         );
+        continue;
       }
       hasBlockedBy = true;
       const trimmedValue = stripTrailingYamlComment(rawValue).trim();
       if (trimmedValue.length > 0) {
         const inline = parseInlineYamlStringArray(rawValue);
         if (!inline.ok) {
-          throw createTicketFileInvalid(
-            filePath,
+          recordPendingError(
             `invalid 'blocked_by' field: ${inline.reason}`,
+            "blocked_by",
           );
+          continue;
         }
         blockedByValues = inline.values;
       } else {
@@ -352,25 +386,36 @@ export function parseTicketMarkdown(
           }
           const itemMatch = /^[ \t]+-[ \t]+(.*)$/u.exec(next);
           if (itemMatch === null) {
+            if (next.startsWith(" ") || next.startsWith("\t")) {
+              recordPendingError(
+                `invalid 'blocked_by' list item line '${next}'.`,
+                "blocked_by",
+              );
+              j += 1;
+              continue;
+            }
             break;
           }
           const itemScalar = parseYamlScalar(itemMatch[1]!);
           if (!itemScalar.ok) {
-            throw createTicketFileInvalid(
-              filePath,
+            recordPendingError(
               `invalid 'blocked_by' list item: ${itemScalar.reason}`,
+              "blocked_by",
             );
+            j += 1;
+            continue;
           }
           items.push(itemScalar.value);
           j += 1;
         }
         if (items.length === 0) {
-          throw createTicketFileInvalid(
-            filePath,
+          recordPendingError(
             "invalid 'blocked_by' field: expected '[]' or a block sequence.",
+            "blocked_by",
           );
+        } else {
+          blockedByValues = items;
         }
-        blockedByValues = items;
         i = j - 1;
       }
     }
@@ -381,13 +426,21 @@ export function parseTicketMarkdown(
     throw createLegacyTicketFileError(filePath);
   }
   if (!hasId || rawIdValue === undefined) {
-    throw createTicketFileInvalid(filePath, "missing required 'id' field.");
+    if (pendingError !== undefined) {
+      throw createTicketFileInvalid(filePath, pendingError.detail, {
+        field: pendingError.field,
+      });
+    }
+    throw createTicketFileInvalid(filePath, "missing required 'id' field.", {
+      field: "id",
+    });
   }
   const parsedId = parseYamlScalar(rawIdValue);
   if (!parsedId.ok) {
     throw createTicketFileInvalid(
       filePath,
       `invalid 'id' field: ${parsedId.reason}`,
+      { field: "id" },
     );
   }
   const idCheck = ticketIdSchema.safeParse(parsedId.value);
@@ -395,17 +448,31 @@ export function parseTicketMarkdown(
     throw createTicketFileInvalid(
       filePath,
       `invalid 'id' value '${parsedId.value}': ${idCheck.error.issues[0]?.message ?? "invalid ID."}`,
+      { field: "id" },
     );
+  }
+  const ticketId = idCheck.data;
+
+  if (pendingError !== undefined) {
+    throw createTicketFileInvalid(filePath, pendingError.detail, {
+      field: pendingError.field,
+      ticketId,
+    });
   }
 
   if (!hasStatus || rawStatusValue === undefined) {
-    throw createTicketFileInvalid(filePath, "missing required 'status' field.");
+    throw createTicketFileInvalid(
+      filePath,
+      "missing required 'status' field.",
+      { field: "status", ticketId },
+    );
   }
   const parsedStatus = parseYamlScalar(rawStatusValue);
   if (!parsedStatus.ok) {
     throw createTicketFileInvalid(
       filePath,
       `invalid 'status' field: ${parsedStatus.reason}`,
+      { field: "status", ticketId },
     );
   }
   const statusCheck = ticketStatusSchema.safeParse(parsedStatus.value);
@@ -413,6 +480,7 @@ export function parseTicketMarkdown(
     throw createTicketFileInvalid(
       filePath,
       `invalid 'status' value: ${statusCheck.error.issues[0]?.message ?? "invalid status."}`,
+      { field: "status", ticketId },
     );
   }
 
@@ -421,17 +489,230 @@ export function parseTicketMarkdown(
     throw createTicketFileInvalid(
       filePath,
       `invalid 'blocked_by' value: ${blockedCheck.error.issues[0]?.message ?? "invalid blocked_by."}`,
+      { field: "blocked_by", ticketId },
     );
   }
 
   const title = extractLeadingTitle(split.body);
   return {
-    id: idCheck.data,
+    id: ticketId,
     status: statusCheck.data,
     blockedBy: blockedCheck.data,
     body: split.body,
     ...(title !== undefined ? { title } : {}),
   };
+}
+
+type RawFrontmatterLine = {
+  readonly text: string;
+  readonly eol: string;
+};
+
+function splitFrontmatterRaw(
+  content: string,
+  filePath: string,
+): {
+  readonly prefix: string;
+  readonly lines: RawFrontmatterLine[];
+  readonly suffix: string;
+} {
+  const openMatch = /^---(\r?\n)/u.exec(content);
+  if (openMatch === null) {
+    throw createTicketFileInvalid(
+      filePath,
+      "missing required YAML frontmatter block.",
+      { field: "frontmatter" },
+    );
+  }
+  const afterOpen = openMatch[0].length;
+  const closeRegex = /\r?\n---(?=\r?\n|$)/gu;
+  closeRegex.lastIndex = afterOpen;
+  const closeMatch = closeRegex.exec(content);
+  if (closeMatch === null) {
+    throw createTicketFileInvalid(
+      filePath,
+      "unterminated YAML frontmatter block.",
+      { field: "frontmatter" },
+    );
+  }
+  const eolBeforeClose = closeMatch[0].startsWith("\r\n") ? "\r\n" : "\n";
+  const closeStart = closeMatch.index + eolBeforeClose.length;
+  const rawFrontmatter = content.slice(afterOpen, closeStart);
+  const lines: RawFrontmatterLine[] = [];
+  const lineRegex = /([^\r\n]*)(\r\n|\n)/gu;
+  for (const match of rawFrontmatter.matchAll(lineRegex)) {
+    lines.push({ text: match[1]!, eol: match[2]! });
+  }
+  return {
+    prefix: content.slice(0, afterOpen),
+    lines,
+    suffix: content.slice(closeStart),
+  };
+}
+
+function extractTrailingYamlComment(raw: string): string {
+  let quote: '"' | "'" | undefined;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote === '"') {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (raw[i + 1] === "'") {
+          i += 1;
+        } else {
+          quote = undefined;
+        }
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t")) {
+      let start = i;
+      while (start > 0 && (raw[start - 1] === " " || raw[start - 1] === "\t")) {
+        start -= 1;
+      }
+      return raw.slice(start);
+    }
+  }
+  return "";
+}
+
+/**
+ * Rewrites only the top-level `status` value line inside a valid Star ticket
+ * Markdown file, preserving all other frontmatter keys, inline comments, line
+ * endings, and the entire body verbatim.
+ */
+export function replaceTicketStatusInMarkdown(
+  content: string,
+  filePath: string,
+  newStatus: string,
+): string {
+  const parsed = parseTicketMarkdown(content, filePath);
+  if (parsed === undefined) {
+    throw createTicketFileInvalid(
+      filePath,
+      "missing required YAML frontmatter block.",
+      { field: "frontmatter" },
+    );
+  }
+  const raw = splitFrontmatterRaw(content, filePath);
+  const statusIndex = raw.lines.findIndex((line) =>
+    /^status:(.*)$/u.test(line.text),
+  );
+  if (statusIndex === -1) {
+    throw createTicketFileInvalid(
+      filePath,
+      "missing required 'status' field.",
+      { field: "status", ticketId: parsed.id },
+    );
+  }
+  const line = raw.lines[statusIndex]!;
+  const rawValue = /^status:(.*)$/u.exec(line.text)![1]!;
+  const commentSuffix = extractTrailingYamlComment(rawValue);
+  raw.lines[statusIndex] = {
+    text: `status: ${JSON.stringify(newStatus)}${commentSuffix}`,
+    eol: line.eol,
+  };
+  return (
+    raw.prefix +
+    raw.lines.map((entry) => entry.text + entry.eol).join("") +
+    raw.suffix
+  );
+}
+
+/**
+ * Rewrites only the top-level `blocked_by` key interval (inline array or block
+ * sequence) inside a valid Star ticket Markdown file, preserving all unrelated
+ * frontmatter keys, inline comments, line endings, and body verbatim. If
+ * `blocked_by` is omitted, inserts it immediately after the `status` line.
+ */
+export function replaceTicketBlockedByInMarkdown(
+  content: string,
+  filePath: string,
+  newBlockedBy: readonly string[],
+): string {
+  const parsed = parseTicketMarkdown(content, filePath);
+  if (parsed === undefined) {
+    throw createTicketFileInvalid(
+      filePath,
+      "missing required YAML frontmatter block.",
+      { field: "frontmatter" },
+    );
+  }
+  const raw = splitFrontmatterRaw(content, filePath);
+  const formatted = `[${newBlockedBy.map((dep) => JSON.stringify(dep)).join(", ")}]`;
+  const blockedIndex = raw.lines.findIndex((line) =>
+    /^blocked_by:(.*)$/u.test(line.text),
+  );
+  if (blockedIndex === -1) {
+    const statusIndex = raw.lines.findIndex((line) =>
+      /^status:(.*)$/u.test(line.text),
+    );
+    if (statusIndex === -1) {
+      throw createTicketFileInvalid(
+        filePath,
+        "missing required 'status' field.",
+        { field: "status", ticketId: parsed.id },
+      );
+    }
+    raw.lines.splice(statusIndex + 1, 0, {
+      text: `blocked_by: ${formatted}`,
+      eol: raw.lines[statusIndex]!.eol,
+    });
+  } else {
+    const headerLine = raw.lines[blockedIndex]!;
+    const rawValue = /^blocked_by:(.*)$/u.exec(headerLine.text)![1]!;
+    const commentSuffix = extractTrailingYamlComment(rawValue);
+    const trimmedValue = stripTrailingYamlComment(rawValue).trim();
+    if (trimmedValue.length > 0) {
+      raw.lines[blockedIndex] = {
+        text: `blocked_by: ${formatted}${commentSuffix}`,
+        eol: headerLine.eol,
+      };
+    } else {
+      let lastItemIndex = blockedIndex;
+      for (let j = blockedIndex + 1; j < raw.lines.length; j += 1) {
+        const nextText = raw.lines[j]!.text;
+        if (
+          nextText.trim().length === 0 ||
+          nextText.trimStart().startsWith("#")
+        ) {
+          continue;
+        }
+        if (/^[ \t]+-[ \t]+(.*)$/u.test(nextText)) {
+          lastItemIndex = j;
+          continue;
+        }
+        break;
+      }
+      raw.lines.splice(blockedIndex, lastItemIndex - blockedIndex + 1, {
+        text: `blocked_by: ${formatted}${commentSuffix}`,
+        eol: raw.lines[lastItemIndex]!.eol,
+      });
+    }
+  }
+  return (
+    raw.prefix +
+    raw.lines.map((entry) => entry.text + entry.eol).join("") +
+    raw.suffix
+  );
 }
 
 /**

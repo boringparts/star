@@ -1202,7 +1202,8 @@ void describe("Archive intent adjudication and local-only isolation", () => {
                 localOnly: true,
               } as unknown as Parameters<typeof sdkClean.createSession>[0]),
             (err: unknown) =>
-              isStarClientError(err) && err.code === "ARCHIVE_OVERRIDE_FORBIDDEN",
+              isStarClientError(err) &&
+              err.code === "ARCHIVE_OVERRIDE_FORBIDDEN",
           );
 
           // 2. Reject destination overrides on `sendTurn`, `createSession`, and `invoke`.
@@ -1362,15 +1363,6 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               },
               code: "INVALID_HUB_INGEST_TOKEN",
             },
-            {
-              name: "Direction B paired caller vs local-only daemon",
-              env: {
-                ...ctx.env,
-                STAR_HUB_INGEST_URL: hubA,
-                STAR_HUB_INGEST_TOKEN: tokenA,
-              },
-              code: "ARCHIVE_DESTINATION_CONFLICT",
-            },
           ] as const;
 
           let expectedSessionsCount = sessionsBeforeConflicts;
@@ -1485,6 +1477,74 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             (await sdkClean.listSessions({ allRepos: true })).items.length,
             expectedSessionsCount,
           );
+
+          // Direction B paired caller vs local-only daemon degrades to local_only with archiveNotice (`queued: false`).
+          const dirBEnv = {
+            ...ctx.env,
+            STAR_HUB_INGEST_URL: hubA,
+            STAR_HUB_INGEST_TOKEN: tokenA,
+          };
+          const dirBSdk = createStarClient({ cwd: ctx.repoDir, env: dirBEnv });
+          const dirBSession = await dirBSdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+          });
+          assert.equal(dirBSession.session.archiveMode, "local_only");
+          assert.equal(
+            dirBSession.archiveNotice?.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          assert.equal(dirBSession.archiveNotice?.queued, false);
+          assert.equal(dirBSession.archiveNotice?.callerHubUrl, hubA);
+          assert.equal(dirBSession.archiveNotice?.nodeHubUrl, undefined);
+          assert.equal(
+            dirBSession.archiveNotice?.message.includes(tokenA),
+            false,
+          );
+          const dirBCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: dirBEnv,
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt",
+              "degraded-dir-b",
+            ],
+          });
+          assert.equal(dirBCli.exitCode, 0, dirBCli.stderr);
+          assert.equal(dirBCli.stdout.includes(tokenA), false);
+          assert.equal(dirBCli.stderr.includes(tokenA), false);
+          const dirBCliData = (
+            JSON.parse(dirBCli.stdout) as {
+              readonly data: {
+                readonly sessionId: string;
+                readonly archiveMode: string;
+                readonly archiveNotice?: {
+                  readonly code: string;
+                  readonly queued: boolean;
+                  readonly callerHubUrl?: string;
+                };
+              };
+            }
+          ).data;
+          assert.equal(dirBCliData.archiveMode, "local_only");
+          assert.equal(
+            dirBCliData.archiveNotice?.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          assert.equal(dirBCliData.archiveNotice?.queued, false);
+          assert.equal(dirBCliData.archiveNotice?.callerHubUrl, hubA);
+          expectedSessionsCount += 2;
+          await dirBSdk.closeSession({
+            sessionId: dirBSession.session.sessionId,
+          });
+          await dirBSdk.closeSession({ sessionId: dirBCliData.sessionId });
 
           // 4. Write unapplied config.json on disk -> UNAPPLIED_NODE_CONFIG blocks new default session,
           // while list/status/send/doctor/daemon-status/gc continue working!
@@ -2301,10 +2361,10 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           let synced = false;
           while (Date.now() < drainDeadline) {
             const diag = await ctx.readDiagnostics();
-            const resA = await fetch(`${hubA.realHubUrl}/api/v1/sessions`, {
+            const resA = await fetch(`${hubA.realHubUrl}/api/v2/sessions`, {
               headers: { authorization: `Bearer ${hubA.readToken}` },
             });
-            const resB = await fetch(`${hubB.realHubUrl}/api/v1/sessions`, {
+            const resB = await fetch(`${hubB.realHubUrl}/api/v2/sessions`, {
               headers: { authorization: `Bearer ${hubB.readToken}` },
             });
             const bodyA = (await resA.json()) as {
@@ -2341,11 +2401,11 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               authorization: `Bearer ${hub.readToken}`,
             };
             for (const route of [
-              "/api/v1/diagnostics",
-              "/api/v1/nodes",
-              "/api/v1/models",
-              "/api/v1/sessions",
-              "/api/v1/export/jsonl",
+              "/api/v2/diagnostics",
+              "/api/v2/nodes",
+              "/api/v2/models",
+              "/api/v2/sessions",
+              "/api/v2/export/jsonl",
             ]) {
               const r = await fetch(`${hub.realHubUrl}${route}`, {
                 headers: authHeaders,
@@ -2361,7 +2421,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             };
             for (const s of sessionsPayload.items) {
               const detailRes = await fetch(
-                `${hub.realHubUrl}/api/v1/sessions/${encodeURIComponent(s.sessionId)}`,
+                `${hub.realHubUrl}/api/v2/sessions/${encodeURIComponent(s.sessionId)}`,
                 { headers: authHeaders },
               );
               assert.equal(detailRes.status, 200);
@@ -2371,7 +2431,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
                 readonly turnsCount: number;
               };
               const turnsRes = await fetch(
-                `${hub.realHubUrl}/api/v1/sessions/${encodeURIComponent(s.sessionId)}/turns?limit=1000`,
+                `${hub.realHubUrl}/api/v2/sessions/${encodeURIComponent(s.sessionId)}/turns?limit=1000`,
                 { headers: authHeaders },
               );
               assert.equal(turnsRes.status, 200);
@@ -2388,7 +2448,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
                 "transcript?limit=1000",
               ]) {
                 const subRes = await fetch(
-                  `${hub.realHubUrl}/api/v1/sessions/${encodeURIComponent(s.sessionId)}/${subRoute}`,
+                  `${hub.realHubUrl}/api/v2/sessions/${encodeURIComponent(s.sessionId)}/${subRoute}`,
                   { headers: authHeaders },
                 );
                 assert.equal(subRes.status, 200);
@@ -2396,7 +2456,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               }
               for (const trn of turnsJson.items) {
                 const trnRes = await fetch(
-                  `${hub.realHubUrl}/api/v1/turns/${encodeURIComponent(trn.turnId)}`,
+                  `${hub.realHubUrl}/api/v2/turns/${encodeURIComponent(trn.turnId)}`,
                   { headers: authHeaders },
                 );
                 assert.equal(trnRes.status, 200);
@@ -2432,12 +2492,12 @@ void describe("Archive intent adjudication and local-only isolation", () => {
 
           // Positive check: Hub A has LEGITIMATE_HUB_A_REPLY + quota windows, Hub B has LEGITIMATE_HUB_B_REPLY + quota windows.
           const hubAExport = await (
-            await fetch(`${hubA.realHubUrl}/api/v1/export/jsonl`, {
+            await fetch(`${hubA.realHubUrl}/api/v2/export/jsonl`, {
               headers: { authorization: `Bearer ${hubA.readToken}` },
             })
           ).text();
           const hubBExport = await (
-            await fetch(`${hubB.realHubUrl}/api/v1/export/jsonl`, {
+            await fetch(`${hubB.realHubUrl}/api/v2/export/jsonl`, {
               headers: { authorization: `Bearer ${hubB.readToken}` },
             })
           ).text();
@@ -2447,7 +2507,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           assert.equal(hubBExport.includes("LEGITIMATE_HUB_A_REPLY"), false);
 
           const hubBNodes = (await (
-            await fetch(`${hubB.realHubUrl}/api/v1/nodes`, {
+            await fetch(`${hubB.realHubUrl}/api/v2/nodes`, {
               headers: { authorization: `Bearer ${hubB.readToken}` },
             })
           ).json()) as {
@@ -2457,7 +2517,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           assert.ok(nodeIdB !== undefined);
           const hubBNodeDetail = (await (
             await fetch(
-              `${hubB.realHubUrl}/api/v1/nodes/${encodeURIComponent(nodeIdB)}`,
+              `${hubB.realHubUrl}/api/v2/nodes/${encodeURIComponent(nodeIdB)}`,
               { headers: { authorization: `Bearer ${hubB.readToken}` } },
             )
           ).json()) as {
@@ -2495,10 +2555,13 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
-        if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
+        if (req.url === "/api/v2/ingest/batch" && req.method === "POST") {
           ingestBatchCount += 1;
           if (rejectWith503) {
-            res.writeHead(503, { "content-type": "text/plain" });
+            res.writeHead(503, {
+              "content-type": "text/plain",
+              "x-star-archive-protocol": "2",
+            });
             res.end("temporary maintenance");
             return;
           }
@@ -2539,7 +2602,10 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           for (const s of body.sessions) {
             ackedSessionIds.add(s.session.sessionId);
           }
-          res.writeHead(200, { "content-type": "application/json" });
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "x-star-archive-protocol": "2",
+          });
           res.end(
             JSON.stringify({
               acked: [
@@ -2987,7 +3053,6 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           prompt: "local-with-read-env",
         });
         assert.equal(unconfiguredSend.turn.status, "completed");
-        await readSdk.closeSession({ sessionId: unconfiguredSid.sessionId });
         assert.equal(hubA.observedRequests.length, 0);
         assert.equal(hubB.observedRequests.length, 0);
 
@@ -3107,12 +3172,13 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         await readSdk.closeSession({ sessionId: cliData.sessionId });
         await readSdk.closeSession({ sessionId: sdkInvoke.session.sessionId });
         await readSdk.closeSession({ sessionId: localOnlyData.sessionId });
+        await readSdk.closeSession({ sessionId: unconfiguredSid.sessionId });
 
         // Wait for Hub A to confirm both CLI and SDK sessions.
         const confirmDeadline = Date.now() + 8000;
         let hubASessionIds: string[] = [];
         while (Date.now() < confirmDeadline) {
-          const res = await fetch(`${hubA.realUrl}/api/v1/sessions`, {
+          const res = await fetch(`${hubA.realUrl}/api/v2/sessions`, {
             headers: { authorization: `Bearer ${hubA.readToken}` },
           });
           if (res.status === 200) {
@@ -3141,7 +3207,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         // Hub B must receive ZERO requests from the node and hold ZERO sessions/nodes.
         assert.equal(hubB.observedRequests.length, 0);
         const hubBSessions = (await (
-          await fetch(`${hubB.realUrl}/api/v1/sessions`, {
+          await fetch(`${hubB.realUrl}/api/v2/sessions`, {
             headers: { authorization: `Bearer ${hubB.readToken}` },
           })
         ).json()) as { readonly items: readonly unknown[] };

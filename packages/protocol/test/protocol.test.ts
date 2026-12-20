@@ -42,6 +42,8 @@ import {
   formatManagedSubagentCliFailure,
   gcRequestSchema,
   gcResponseSchema,
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubDiagnosticsSchema,
   hubErrorBodySchema,
   hubExportJsonlQuerySchema,
@@ -102,6 +104,7 @@ import {
   turnIdSchema,
   turnSchema,
   turnsPageResponseSchema,
+  verifyHubArchiveProtocolHeader,
   turnSummarySchema,
   urlSafeIdSchema,
   usageLedgerEntrySchema,
@@ -765,6 +768,35 @@ void describe("@star/protocol domain contracts", () => {
       commitHash: "def456",
       preservedGitRef: "refs/star/sessions/ses_c1",
     });
+    assert.equal(parsedWs.creatorSessionId, undefined);
+    assert.equal(parsedWs.activeUserSessionIds, undefined);
+
+    const parsedSharedWs = workspaceSchema.parse({
+      mode: "inherit",
+      requestedCwd: "/tmp/wt/ses_c1/packages/sub",
+      effectiveCwd: "/tmp/wt/ses_c1/packages/sub",
+      keepWorktree: false,
+      worktreeRetained: false,
+      creatorSessionId: "ses_c1",
+      activeUserSessionIds: ["ses_c1", "ses_c2"],
+    });
+    assert.equal(parsedSharedWs.creatorSessionId, "ses_c1");
+    assert.deepStrictEqual(parsedSharedWs.activeUserSessionIds, [
+      "ses_c1",
+      "ses_c2",
+    ]);
+    assert.equal(Object.isFrozen(parsedSharedWs.activeUserSessionIds), true);
+    assert.equal(
+      workspaceSchema.safeParse({
+        mode: "inherit",
+        requestedCwd: "/tmp/repo",
+        effectiveCwd: "/tmp/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+        creatorSessionId: "../bad",
+      }).success,
+      false,
+    );
 
     assert.equal(
       worktreeReclamationEvidenceSchema.safeParse({
@@ -3284,5 +3316,76 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(nonEmptyPage.items.length, 2);
     assert.equal(nonEmptyPage.nextCursor, "cur_next");
+  });
+
+  void it("verifies the X-Star-Archive-Protocol v2 header strictly and distinguishes missing from mismatch", () => {
+    assert.equal(HUB_ARCHIVE_PROTOCOL_HEADER, "x-star-archive-protocol");
+    assert.equal(HUB_ARCHIVE_PROTOCOL_VERSION, "2");
+
+    assert.deepStrictEqual(
+      verifyHubArchiveProtocolHeader(
+        new Headers({ "X-Star-Archive-Protocol": "2" }),
+      ),
+      { ok: true, version: "2" },
+    );
+    assert.deepStrictEqual(
+      verifyHubArchiveProtocolHeader(
+        new Headers({ "x-star-archive-protocol": "  2  " }),
+      ),
+      { ok: true, version: "2" },
+    );
+    assert.deepStrictEqual(
+      verifyHubArchiveProtocolHeader({ "X-Star-Archive-Protocol": "2" }),
+      { ok: true, version: "2" },
+    );
+    assert.deepStrictEqual(
+      verifyHubArchiveProtocolHeader({
+        "X-Star-Archive-Protocol": "2",
+        "x-star-archive-protocol": undefined,
+      }),
+      { ok: true, version: "2" },
+    );
+
+    for (const missingHeaders of [
+      new Headers(),
+      new Headers({ "x-star-archive-protocol": "" }),
+      new Headers({ "x-star-archive-protocol": "   " }),
+      {},
+      { "X-Star-Archive-Protocol": undefined },
+      { "x-star-archive-protocol": "  " },
+    ]) {
+      const result = verifyHubArchiveProtocolHeader(missingHeaders);
+      assert.equal(result.ok, false);
+      if (!result.ok) {
+        assert.equal(result.code, "HUB_PROTOCOL_MISSING");
+        assert.equal(result.actualVersion, undefined);
+        assert.match(result.message, /X-Star-Archive-Protocol: 2/u);
+        assert.match(result.message, /URL/iu);
+        assert.match(result.message, /upgrade/iu);
+      }
+    }
+
+    for (const [headers, expectedActual] of [
+      [new Headers({ "x-star-archive-protocol": "1" }), "1"],
+      [new Headers({ "x-star-archive-protocol": "3" }), "3"],
+      [new Headers({ "x-star-archive-protocol": "v2" }), "v2"],
+      [new Headers({ "x-star-archive-protocol": "2, 2" }), "2, 2"],
+      [new Headers({ "x-star-archive-protocol": "2, 1" }), "2, 1"],
+      [{ "x-star-archive-protocol": "1" }, "1"],
+      [
+        { "X-Star-Archive-Protocol": "2", "x-star-archive-protocol": "1" },
+        "2, 1",
+      ],
+    ] as const) {
+      const result = verifyHubArchiveProtocolHeader(headers);
+      assert.equal(result.ok, false);
+      if (!result.ok) {
+        assert.equal(result.code, "HUB_PROTOCOL_MISMATCH");
+        assert.equal(result.actualVersion, expectedActual);
+        assert.match(result.message, /expected '2'/iu);
+        assert.match(result.message, /URL/iu);
+        assert.match(result.message, /upgrade/iu);
+      }
+    }
   });
 });

@@ -1606,7 +1606,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           /(sqlite|hono|ipc|outbox|config\.json|defaultHubUrl|local node service)/iu,
         );
 
-        // `setup --help` documents `--no-hub` retaining credentials only for open sessions / pending archive uploads and pruning unreferenced retired hubs.
+        // `setup --help` documents `--no-hub` pausing reporting while keeping queued uploads and immutable destinations until resumed.
         const setupHelp = await runSourceCliCommand({
           args: ["setup", "--help"],
           cwd: envCtx.repoDir,
@@ -1614,9 +1614,10 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         });
         assert.equal(setupHelp.exitCode, 0);
         assert.match(setupHelp.stdout, /--no-hub/u);
-        assert.match(setupHelp.stdout, /open sessions/iu);
-        assert.match(setupHelp.stdout, /pending Hub archive uploads/iu);
-        assert.match(setupHelp.stdout, /prun/iu);
+        assert.match(setupHelp.stdout, /pauses reporting/iu);
+        assert.match(setupHelp.stdout, /local_only/u);
+        assert.match(setupHelp.stdout, /queued archive uploads/iu);
+        assert.match(setupHelp.stdout, /resumes/iu);
 
         // 2. `status --help` omits `queued` and matches `--schema=wire:structured` status enum, plus `unknown` resolution docs.
         const statusHelp = await runSourceCliCommand({
@@ -1954,8 +1955,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         });
         assert.equal(promptConflict.exitCode, 1);
         assert.equal(
-          parseJsonStderr<{ readonly code: string }>(promptConflict.stderr)
-            .data.code,
+          parseJsonStderr<{ readonly code: string }>(promptConflict.stderr).data
+            .code,
           "IDEMPOTENCY_CONFLICT",
         );
 

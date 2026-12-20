@@ -61,7 +61,7 @@ async function fetchAllHubTranscriptEntries(
   const items: TranscriptEntryIndex[] = [];
   let cursor: string | undefined;
   while (true) {
-    const res = await client.api.v1.sessions[":sessionId"].transcript.$get({
+    const res = await client.api.v2.sessions[":sessionId"].transcript.$get({
       param: { sessionId },
       query: { limit: "1000", ...(cursor !== undefined ? { cursor } : {}) },
     });
@@ -82,7 +82,7 @@ async function fetchAllHubUsageLedger(
   const items: UsageLedgerEntry[] = [];
   let cursor: string | undefined;
   while (true) {
-    const res = await client.api.v1.sessions[":sessionId"].ledger.$get({
+    const res = await client.api.v2.sessions[":sessionId"].ledger.$get({
       param: { sessionId },
       query: { limit: "1000", ...(cursor !== undefined ? { cursor } : {}) },
     });
@@ -103,7 +103,7 @@ async function fetchAllHubToolCalls(
   const items: TranscriptToolCall[] = [];
   let cursor: string | undefined;
   while (true) {
-    const res = await client.api.v1.sessions[":sessionId"].tools.$get({
+    const res = await client.api.v2.sessions[":sessionId"].tools.$get({
       param: { sessionId },
       query: { limit: "1000", ...(cursor !== undefined ? { cursor } : {}) },
     });
@@ -286,7 +286,7 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
   const server = http.createServer((req, res) => {
     const currentMode = mode;
     seenModes.push(currentMode);
-    if (req.url === "/api/v1/ingest/batch") {
+    if (req.url === "/api/v2/ingest/batch") {
       batchRequestCount += 1;
       seenAuthHeaders.push(
         typeof req.headers.authorization === "string"
@@ -304,22 +304,34 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
         return;
       }
       if (currentMode === "401") {
-        res.writeHead(401, { "content-type": "application/json" });
+        res.writeHead(401, {
+          "content-type": "application/json",
+          "x-star-archive-protocol": "2",
+        });
         res.end(JSON.stringify({ code: "UNAUTHORIZED", message: "Bad token" }));
         return;
       }
       if (currentMode === "403") {
-        res.writeHead(403, { "content-type": "application/json" });
+        res.writeHead(403, {
+          "content-type": "application/json",
+          "x-star-archive-protocol": "2",
+        });
         res.end(JSON.stringify({ code: "FORBIDDEN", message: "Scope denied" }));
         return;
       }
       if (currentMode === "500") {
-        res.writeHead(500, { "content-type": "text/plain" });
+        res.writeHead(500, {
+          "content-type": "text/plain",
+          "x-star-archive-protocol": "2",
+        });
         res.end("Transient server failure");
         return;
       }
       if (currentMode === "malformed_200") {
-        res.writeHead(200, { "content-type": "application/json" });
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "x-star-archive-protocol": "2",
+        });
         res.end(JSON.stringify({ broken: true }));
         return;
       }
@@ -330,7 +342,7 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
       };
       if (
         currentMode === "out_of_order_once" &&
-        req.url === "/api/v1/ingest/batch" &&
+        req.url === "/api/v2/ingest/batch" &&
         req.method === "POST"
       ) {
         const parsed = JSON.parse(
@@ -1240,7 +1252,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             proxyA.setMode("drop_ack_after_hub_persist");
             await waitFor(
               async () => {
-                const res = await hubARead.api.v1.nodes[":nodeId"].$get({
+                const res = await hubARead.api.v2.nodes[":nodeId"].$get({
                   param: { nodeId: "node-sync" },
                 });
                 if (res.status !== 200) return undefined;
@@ -1303,7 +1315,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             // Verify pre-existing local_only sessions NEVER appeared on Hub A.
             assert.equal(
               (
-                await hubARead.api.v1.sessions[":sessionId"].$get({
+                await hubARead.api.v2.sessions[":sessionId"].$get({
                   param: { sessionId: localCreatedSid },
                 })
               ).status,
@@ -1311,7 +1323,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             );
             assert.equal(
               (
-                await hubARead.api.v1.sessions[":sessionId"].$get({
+                await hubARead.api.v2.sessions[":sessionId"].$get({
                   param: { sessionId: localActiveSid },
                 })
               ).status,
@@ -1321,7 +1333,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             // Verify all 4 harnesses + binary PNG attachment + large output + unknown fields + non-mixed quotas on Hub A!
             const nodeA = await waitFor(
               async () => {
-                const nodeARes = await hubARead.api.v1.nodes[":nodeId"].$get({
+                const nodeARes = await hubARead.api.v2.nodes[":nodeId"].$get({
                   param: { nodeId: "node-sync" },
                 });
                 if (nodeARes.status !== 200) return undefined;
@@ -1438,7 +1450,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             const getHubSession = async (
               sid: string,
             ): Promise<HubSessionDetailResponse> => {
-              const r = await hubARead.api.v1.sessions[":sessionId"].$get({
+              const r = await hubARead.api.v2.sessions[":sessionId"].$get({
                 param: { sessionId: sid },
               });
               assert.equal(r.status, 200);
@@ -1489,7 +1501,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               (e) => e.kind === "assistant_message",
             );
             assert.ok(codexMsgIdx !== undefined);
-            const codexEntryRes = await hubARead.api.v1["transcript-entries"][
+            const codexEntryRes = await hubARead.api.v2["transcript-entries"][
               ":entryId"
             ].$get({ param: { entryId: codexMsgIdx.entryId } });
             assert.equal(codexEntryRes.status, 200);
@@ -1597,7 +1609,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 "diagram.png",
               ),
             );
-            const attDownload = await hubARead.api.v1.attachments[
+            const attDownload = await hubARead.api.v2.attachments[
               ":attachmentId"
             ].$get({
               param: { attachmentId: inlineAttEntry.attachment.attachmentId },
@@ -1612,7 +1624,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             );
             assert.ok(largeMcodeEntryIdx !== undefined);
             const largeMcodeRec = (await (
-              await hubARead.api.v1["transcript-entries"][":entryId"].$get({
+              await hubARead.api.v2["transcript-entries"][":entryId"].$get({
                 param: { entryId: largeMcodeEntryIdx.entryId },
               })
             ).json()) as TranscriptRecord & {
@@ -1736,7 +1748,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
 
             await waitFor(
               async () => {
-                const rB = await hubBRead.api.v1.sessions[":sessionId"].$get({
+                const rB = await hubBRead.api.v2.sessions[":sessionId"].$get({
                   param: { sessionId: hubBSid },
                 });
                 return rB.status === 200 ? true : undefined;
@@ -1863,7 +1875,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             await waitFor(
               async () => {
                 const sA = await getHubSession(sidCodex);
-                const rUnstarted = await hubARead.api.v1.sessions[
+                const rUnstarted = await hubARead.api.v2.sessions[
                   ":sessionId"
                 ].$get({
                   param: { sessionId: sidAUnstarted.sessionId },
@@ -1903,7 +1915,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             );
             assert.equal(
               (
-                await hubBRead.api.v1.sessions[":sessionId"].$get({
+                await hubBRead.api.v2.sessions[":sessionId"].$get({
                   param: { sessionId: sidCodex },
                 })
               ).status,
@@ -1911,7 +1923,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             );
             assert.equal(
               (
-                await hubBRead.api.v1.sessions[":sessionId"].$get({
+                await hubBRead.api.v2.sessions[":sessionId"].$get({
                   param: { sessionId: sidAUnstarted.sessionId },
                 })
               ).status,
@@ -1919,7 +1931,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             );
             assert.equal(
               (
-                await hubARead.api.v1.sessions[":sessionId"].$get({
+                await hubARead.api.v2.sessions[":sessionId"].$get({
                   param: { sessionId: hubBSid },
                 })
               ).status,
@@ -1976,29 +1988,39 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               env: hubBEnv,
             });
             assert.equal(startedRetiredB.exitCode, 0, startedRetiredB.stderr);
-            const retiredDoctor = parseStructuredData<{
-              readonly diagnostics: {
-                readonly outbox: {
-                  readonly configuredHubUrl?: string;
-                  readonly pendingCount: number;
-                  readonly sync?: {
-                    readonly hubUrl: string;
-                    readonly authState: string;
-                    readonly pendingCount: number;
-                    readonly lastSyncError?: string;
+            const retiredDoctor = await waitFor(
+              async () => {
+                const d = parseStructuredData<{
+                  readonly diagnostics: {
+                    readonly outbox: {
+                      readonly configuredHubUrl?: string;
+                      readonly pendingCount: number;
+                      readonly sync?: {
+                        readonly hubUrl: string;
+                        readonly authState: string;
+                        readonly pendingCount: number;
+                        readonly lastSyncError?: string;
+                      };
+                    };
                   };
-                };
-              };
-            }>(
-              (
-                await runSourceCliCommand({
-                  args: ["doctor", "--no-refresh"],
-                  cwd: envCtx.repoDir,
-                  env: hubBEnv,
-                })
-              ).stdout,
-            ).data.diagnostics;
-            assert.equal(retiredDoctor.outbox.configuredHubUrl, proxyB.proxyUrl);
+                }>(
+                  (
+                    await runSourceCliCommand({
+                      args: ["doctor", "--no-refresh"],
+                      cwd: envCtx.repoDir,
+                      env: hubBEnv,
+                    })
+                  ).stdout,
+                ).data.diagnostics;
+                return d.outbox.pendingCount === 0 ? d : undefined;
+              },
+              10_000,
+              "Hub B backlog finishes draining after switching back",
+            );
+            assert.equal(
+              retiredDoctor.outbox.configuredHubUrl,
+              proxyB.proxyUrl,
+            );
             assert.equal(retiredDoctor.outbox.sync?.hubUrl, proxyB.proxyUrl);
             assert.equal(retiredDoctor.outbox.sync?.authState, "ok");
             assert.equal(retiredDoctor.outbox.pendingCount, 0);
@@ -2030,7 +2052,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             // Confirm telemetry uploaded to Hub B also reflects single-hub sync for Hub B.
             const hubBNodeAfterRetire = await waitFor(
               async () => {
-                const res = await hubBRead.api.v1.nodes[":nodeId"].$get({
+                const res = await hubBRead.api.v2.nodes[":nodeId"].$get({
                   param: { nodeId: "node-sync" },
                 });
                 if (res.status !== 200) return undefined;
@@ -2090,7 +2112,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               ),
             );
             const hubDiag = (await (
-              await hubARead.api.v1.diagnostics.$get()
+              await hubARead.api.v2.diagnostics.$get()
             ).json()) as HubDiagnostics;
             assert.ok(hubDiag.storage.sessionsCount >= 5);
           },
@@ -2277,7 +2299,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               proxyA.setMode("normal");
               await waitFor(
                 async () => {
-                  const r = await hubARead.api.v1.sessions[":sessionId"].$get({
+                  const r = await hubARead.api.v2.sessions[":sessionId"].$get({
                     param: { sessionId: invAData.sessionId },
                   });
                   return r.status === 200 ? true : undefined;
@@ -2384,7 +2406,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               proxyA.setMode("normal");
               await waitFor(
                 async () => {
-                  const r = await hubARead.api.v1.sessions[":sessionId"].$get({
+                  const r = await hubARead.api.v2.sessions[":sessionId"].$get({
                     param: { sessionId: invAData.sessionId },
                   });
                   if (r.status !== 200) return undefined;
@@ -2400,14 +2422,14 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 "Hub B must not receive concurrent retries while Hub A is the sole active Hub",
               );
 
-              const exportARes = await hubARead.api.v1.export.jsonl.$get({
+              const exportARes = await hubARead.api.v2.export.jsonl.$get({
                 query: {},
               });
               assert.equal(exportARes.status, 200);
               const exportAText = await exportARes.text();
               assert.equal(exportAText.includes(invAData.sessionId), true);
               assert.equal(exportAText.includes("ses_concurrent_hub_b"), false);
-              const hubBSessionRes = await hubBRead.api.v1.sessions[
+              const hubBSessionRes = await hubBRead.api.v2.sessions[
                 ":sessionId"
               ].$get({
                 param: { sessionId: "ses_concurrent_hub_b" },
@@ -2618,7 +2640,7 @@ rl.on("line", (line) => {
             // Wait until Hub confirms BOTH initial deltas before finals arrive!
             await waitFor(
               async () => {
-                const r = await hubRead.api.v1.sessions[":sessionId"].$get({
+                const r = await hubRead.api.v2.sessions[":sessionId"].$get({
                   param: { sessionId: sid },
                 });
                 if (r.status !== 200) return undefined;
@@ -2645,7 +2667,7 @@ rl.on("line", (line) => {
             );
 
             const hubDiagBeforeFinals = (await (
-              await hubRead.api.v1.diagnostics.$get()
+              await hubRead.api.v2.diagnostics.$get()
             ).json()) as HubDiagnostics;
 
             // Release equivalent & differing finals
@@ -2660,7 +2682,7 @@ rl.on("line", (line) => {
 
             const hubFinalEntries = await waitFor(
               async () => {
-                const r = await hubRead.api.v1.sessions[":sessionId"].$get({
+                const r = await hubRead.api.v2.sessions[":sessionId"].$get({
                   param: { sessionId: sid },
                 });
                 const s = (await r.json()) as HubSessionDetailResponse;
@@ -2713,22 +2735,22 @@ rl.on("line", (line) => {
             assert.equal(diffFinal.replacesEquivalentEntryIds, undefined);
 
             const eqDeltaBody = (await (
-              await hubRead.api.v1["transcript-entries"][":entryId"].$get({
+              await hubRead.api.v2["transcript-entries"][":entryId"].$get({
                 param: { entryId: eqDelta.entryId },
               })
             ).json()) as TranscriptRecord;
             const eqFinalBody = (await (
-              await hubRead.api.v1["transcript-entries"][":entryId"].$get({
+              await hubRead.api.v2["transcript-entries"][":entryId"].$get({
                 param: { entryId: eqFinal.entryId },
               })
             ).json()) as TranscriptRecord;
             const diffDeltaBody = (await (
-              await hubRead.api.v1["transcript-entries"][":entryId"].$get({
+              await hubRead.api.v2["transcript-entries"][":entryId"].$get({
                 param: { entryId: diffDelta.entryId },
               })
             ).json()) as TranscriptRecord;
             const diffFinalBody = (await (
-              await hubRead.api.v1["transcript-entries"][":entryId"].$get({
+              await hubRead.api.v2["transcript-entries"][":entryId"].$get({
                 param: { entryId: diffFinal.entryId },
               })
             ).json()) as TranscriptRecord;
@@ -2739,7 +2761,7 @@ rl.on("line", (line) => {
             assert.equal(diffFinalBody.contentText, "revised-distinct-final");
 
             const hubDiagAfter = (await (
-              await hubRead.api.v1.diagnostics.$get()
+              await hubRead.api.v2.diagnostics.$get()
             ).json()) as HubDiagnostics;
             // Only the differing final ("revised-distinct-final") adds blob bytes;
             // the equivalent final reuses the already-confirmed delta's blob without duplication.
@@ -3145,7 +3167,7 @@ rl.on("line", (line) => {
 
           await waitFor(
             async () => {
-              const r = await hubRead.api.v1.sessions[":sessionId"].$get({
+              const r = await hubRead.api.v2.sessions[":sessionId"].$get({
                 param: { sessionId: d2.sessionId },
               });
               if (r.status !== 200) return undefined;
@@ -3182,7 +3204,7 @@ rl.on("line", (line) => {
             .filter((item) => item.kind === "record")
             .map((item) => item.data);
 
-          const hubSesMilRes = await hubRead.api.v1.sessions[
+          const hubSesMilRes = await hubRead.api.v2.sessions[
             ":sessionId"
           ].milestones.$get({
             param: { sessionId: d2.sessionId },
@@ -3224,7 +3246,7 @@ rl.on("line", (line) => {
             .filter((item) => item.kind === "record")
             .map((item) => item.data);
 
-          const hubTrnMilRes = await hubRead.api.v1.turns[
+          const hubTrnMilRes = await hubRead.api.v2.turns[
             ":turnId"
           ].milestones.$get({
             param: { turnId: d2.turnId },
@@ -3494,7 +3516,7 @@ rl.on("line", (line) => {
           // Wait for terminal turn (with hasTranscriptGap: true) to sync to Hub BEFORE space recovers.
           const hubBeforeFlush = await waitFor(
             async () => {
-              const r = await hubReadFull.api.v1.sessions[":sessionId"].$get({
+              const r = await hubReadFull.api.v2.sessions[":sessionId"].$get({
                 param: { sessionId: invFull.body.session.sessionId },
               });
               if (r.status !== 200) return undefined;
@@ -3530,7 +3552,7 @@ rl.on("line", (line) => {
               if (stats.outbox.pendingCount > 0) {
                 return undefined;
               }
-              const r = await hubReadFull.api.v1.sessions[":sessionId"].$get({
+              const r = await hubReadFull.api.v2.sessions[":sessionId"].$get({
                 param: { sessionId: invFull.body.session.sessionId },
               });
               if (r.status !== 200) return undefined;

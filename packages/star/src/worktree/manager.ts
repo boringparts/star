@@ -731,6 +731,13 @@ export async function reclaimWorktreeIfSafe(options: {
 
   const worktreePath = workspace.worktreePath;
   if (worktreePath === undefined || !existsSync(worktreePath)) {
+    if (workspace.reclamation !== undefined) {
+      return {
+        worktreeRetained: false,
+        removed: false,
+        reclamation: workspace.reclamation,
+      };
+    }
     if (workspace.repoRoot !== undefined && existsSync(workspace.repoRoot)) {
       try {
         await runGit(workspace.repoRoot, ["worktree", "prune"]);
@@ -741,9 +748,6 @@ export async function reclaimWorktreeIfSafe(options: {
     return {
       worktreeRetained: false,
       removed: false,
-      ...(workspace.reclamation !== undefined
-        ? { reclamation: workspace.reclamation }
-        : {}),
     };
   }
 
