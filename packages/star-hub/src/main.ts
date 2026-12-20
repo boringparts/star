@@ -31,6 +31,7 @@ import {
   executeSessionCommand,
   executeSessionHistoryCommand,
   executeSessionsCommand,
+  executeTicketChangesCommand,
   executeTicketsGraphsCommand,
   executeTicketsHistoryCommand,
   executeTicketsListCommand,
@@ -60,6 +61,7 @@ import {
   presentSessionDetailText,
   presentSessionHistoryText,
   presentSessionsText,
+  presentTicketChangesText,
   presentTicketsGraphsText,
   presentTicketsHistoryText,
   presentTicketsListText,
@@ -102,6 +104,8 @@ import {
   sessionHistoryOutputSchema,
   sessionsInputSchema,
   sessionsOutputSchema,
+  ticketChangesInputSchema,
+  ticketChangesOutputSchema,
   ticketsGraphsInputSchema,
   ticketsGraphsOutputSchema,
   ticketsHistoryInputSchema,
@@ -811,7 +815,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns only the archived session object, nodeLastHeartbeatAt, a compact latestTurn summary (omitted for empty sessions), turnsCount, and aggregate counts (toolCallsCount, transcriptEntriesCount, transcriptGapsCount, milestonesCount including session-level null-turnId milestones, usageLedgerCount).",
           "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds turns, toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, and `star-hub transcript <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, `star-hub transcript <sessionId>`, and `star-hub ticket-changes <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -980,7 +984,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns static sessionContext (omitting summaryStatus, latestTurnId, and latestTurnStatus so inspecting an earlier turn never mixes in latest-turn state), nodeLastHeartbeatAt, the single archived turn (including daemonVersion, replyDeliveryStatus, observationGaps, promptText, resultText, error, and hasTranscriptGap), and per-turn counts.",
           "Reflects acknowledged Hub archive snapshots only (excludes unconfirmed node-local state) and never infers live node execution state; never embeds toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, `star-hub ticket-changes <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -2007,6 +2011,208 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: { exported: presentExportText },
                 failures: { requestFailed: formatFailureLine },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketChanges")({
+        kind: "command",
+        parent: "starHub",
+        name: "ticket-changes",
+        description:
+          "List confirmed written ticket changes linked to a turn or session via ticketChangeOrigin.",
+        helpSupplement: text.lines([
+          'Reverse lookup from a turn ID (`trn_*`) or session ID (`ses_*`) to confirmed written ticket changes (`fileState: "written"`) archived on this Hub, ordered ascending by observedAt then changeId (server default limit=50, max 1000).',
+          "Reflects only structured `ticketChangeOrigin` links established when both the originating turn/session and the ticket write reported to this Hub at write time (distinct from `dispatchOrigin`, which records nested dispatch). Text pasted into prompts or tool outputs inside transcripts never creates `ticketChangeOrigin` links.",
+          "Supports out-of-order archive delivery: returns matching changes even if the originating turn or session has not arrived yet. Exits 1 (notFound / NOT_FOUND) only when neither execution records nor write-origin index entries exist for <id>. Pass nextCursor via --cursor verbatim to continue.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "trn_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "ses_1",
+              includeContent: true,
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Turn ID (`trn_*`) or session ID (`ses_*`).",
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include archived Markdown body text for each returned ticket change.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous ticket-changes call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of ticket changes per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: ticketChangesInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                ticketChanges: {
+                  description:
+                    "Paginated confirmed written ticket changes linked via ticketChangeOrigin",
+                  exitCode: 0,
+                  schema: ticketChangesOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketChangesCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.ticketChanges(res.data)
+                : mapHubFailure(res, outcome, input.id);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { ticketChanges: presentTicketChangesText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketChanges")({
+        kind: "command",
+        parent: "starHub",
+        name: "ticket-changes",
+        description:
+          "List confirmed written ticket changes linked to a turn or session via ticketChangeOrigin.",
+        helpSupplement: text.lines([
+          'Reverse lookup from a turn ID (`trn_*`) or session ID (`ses_*`) to confirmed written ticket changes (`fileState: "written"`) archived on this Hub, ordered ascending by observedAt then changeId (server default limit=50, max 1000).',
+          "Reflects only structured `ticketChangeOrigin` links established when both the originating turn/session and the ticket write reported to this Hub at write time (distinct from `dispatchOrigin`, which records nested dispatch). Text pasted into prompts or tool outputs inside transcripts never creates `ticketChangeOrigin` links.",
+          "Supports out-of-order archive delivery: returns matching changes even if the originating turn or session has not arrived yet. Exits 1 (notFound / NOT_FOUND) only when neither execution records nor write-origin index entries exist for <id>. Pass nextCursor via --cursor verbatim to continue.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "trn_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "ses_1",
+              includeContent: true,
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Turn ID (`trn_*`) or session ID (`ses_*`).",
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include archived Markdown body text for each returned ticket change.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous ticket-changes call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of ticket changes per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: ticketChangesInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                ticketChanges: {
+                  description:
+                    "Paginated confirmed written ticket changes linked via ticketChangeOrigin",
+                  exitCode: 0,
+                  schema: ticketChangesOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketChangesCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.ticketChanges(res.data)
+                : mapHubFailure(res, outcome, input.id);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { ticketChanges: presentTicketChangesText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
               }),
             },
           };

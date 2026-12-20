@@ -935,6 +935,14 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
                 ...managedFreshEnv,
                 STAR_STATE_DIR: managedTicketStateDir,
               };
+              delete (managedTicketsEnv as Record<string, string | undefined>)
+                .STAR_HUB_INGEST_URL;
+              delete (managedTicketsEnv as Record<string, string | undefined>)
+                .STAR_HUB_INGEST_TOKEN;
+              delete (managedTicketsEnv as Record<string, string | undefined>)
+                .STAR_HUB_READ_URL;
+              delete (managedTicketsEnv as Record<string, string | undefined>)
+                .STAR_HUB_READ_TOKEN;
               const initRes = await runSourceCliCommand({
                 args: [
                   "tickets",

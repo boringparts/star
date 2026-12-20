@@ -25,7 +25,7 @@ import {
   type TicketGraphObservationFactPayload,
 } from "@star/protocol";
 
-import { stripParentAgentPollution } from "../shared/env.ts";
+import { normalizeHubUrl, stripParentAgentPollution } from "../shared/env.ts";
 import {
   ensureNodeIdentityAnchor,
   ensurePersistedNodeId,
@@ -297,6 +297,42 @@ async function wakeOrSpawnDaemonForOutbox(
   }
 }
 
+const TICKET_WRITE_OPERATIONS = new Set<
+  PendingArchiveObservationHook["operation"]
+>(["create", "batch", "status", "deps"]);
+
+function resolveHubTicketChangeOrigin(
+  obs: PendingArchiveObservationHook,
+  items: readonly ArchivedTicketItem[],
+): { readonly sessionId: string; readonly turnId: string } | undefined {
+  if (!TICKET_WRITE_OPERATIONS.has(obs.operation)) {
+    return undefined;
+  }
+  if (!items.some((item) => item.fileState === "written")) {
+    return undefined;
+  }
+  if (obs.archiveMode !== "hub" || obs.archiveHubUrl === undefined) {
+    return undefined;
+  }
+  if (
+    obs.originSessionId === undefined ||
+    obs.originTurnId === undefined ||
+    obs.originArchiveMode !== "hub" ||
+    obs.originArchiveHubUrl === undefined
+  ) {
+    return undefined;
+  }
+  const opHub = normalizeHubUrl(obs.archiveHubUrl);
+  const originHub = normalizeHubUrl(obs.originArchiveHubUrl);
+  if (!opHub.ok || !originHub.ok || opHub.hubUrl !== originHub.hubUrl) {
+    return undefined;
+  }
+  return {
+    sessionId: obs.originSessionId,
+    turnId: obs.originTurnId,
+  };
+}
+
 function buildObservationFactPayloadAndBlobs(
   obs: PendingArchiveObservationHook,
 ): {
@@ -410,6 +446,8 @@ function buildObservationFactPayloadAndBlobs(
     completeness = "partial_write";
   }
 
+  const ticketChangeOrigin = resolveHubTicketChangeOrigin(obs, items);
+
   const payload = ticketGraphObservationFactPayloadSchema.parse({
     observationId: obs.observationId,
     operation: obs.operation,
@@ -429,6 +467,7 @@ function buildObservationFactPayloadAndBlobs(
     ...(manifestTicketIds !== undefined ? { manifestTicketIds } : {}),
     items,
     ...(gaps.length > 0 ? { gaps } : {}),
+    ...(ticketChangeOrigin !== undefined ? { ticketChangeOrigin } : {}),
   });
 
   const blobs = [...blobsByHash.entries()].map(([blobHash, contentBytes]) => ({

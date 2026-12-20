@@ -379,6 +379,7 @@ void test(
         "tools",
         "tool",
         "tool-history",
+        "ticket-changes",
         "entry",
         "attachment",
         "diagnostics",
@@ -483,6 +484,17 @@ void test(
             c.command === "toolHistory" &&
             "name" in c &&
             c.name === "tool-history",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "ticketChanges" &&
+            "name" in c &&
+            c.name === "ticket-changes",
         ),
       );
       assert.ok(
@@ -640,6 +652,28 @@ void test(
         })
         .parse(packedToolHistorySchemaRaw);
       assert.equal(packedToolHistorySchema.schemaVersion, "7");
+
+      const packedTicketChangesHelp = runExec(
+        packedBin,
+        ["ticket-changes", "--help"],
+        consumerDir,
+      );
+      assert.match(packedTicketChangesHelp, /--include-content/u);
+      assert.match(packedTicketChangesHelp, /--cursor <nextCursor>/u);
+      assert.match(packedTicketChangesHelp, /dispatchOrigin/u);
+      assert.match(packedTicketChangesHelp, /\nExamples\n/u);
+
+      const packedTicketChangesSchemaRaw: unknown = JSON.parse(
+        runExec(packedBin, ["ticket-changes", "--schema"], consumerDir),
+      );
+      const packedTicketChangesSchema = z
+        .object({
+          command: z.literal("ticketChanges"),
+          name: z.literal("ticket-changes"),
+          examples: z.array(z.unknown()),
+        })
+        .parse(packedTicketChangesSchemaRaw);
+      assert.ok(packedTicketChangesSchema.examples.length >= 1);
 
       const packedExportInputRaw: unknown = JSON.parse(
         runExec(packedBin, ["export", "--schema=input"], consumerDir),

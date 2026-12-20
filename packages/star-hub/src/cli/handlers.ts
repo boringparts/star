@@ -6,6 +6,7 @@ import {
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
+  hubOriginTicketChangesPageResponseSchema,
   hubQuotasQuerySchema,
   hubQuotasResponseSchema,
   hubSessionDetailResponseSchema,
@@ -32,6 +33,7 @@ import {
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
+  type HubOriginTicketChangesPageResponse,
   type HubQuotasResponse,
   type HubSessionDetailResponse,
   type HubSessionHistoryPageResponse,
@@ -1674,6 +1676,72 @@ export async function executeTicketsObservationDetailCommand(
         baseUrl,
         signal,
         schema: hubTicketObservationDetailResponseSchema,
+      });
+    },
+  );
+}
+
+/**
+ * Queries `GET /api/v2/turns/:turnId/ticket-changes` or
+ * `GET /api/v2/sessions/:sessionId/ticket-changes`, routing by ID prefix
+ * (`trn_` vs `ses_`) with exact primary-404 fallback.
+ */
+export async function executeTicketChangesCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly id: string;
+    readonly includeContent?: boolean | undefined;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubOriginTicketChangesPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const query = {
+        ...(input.includeContent === true
+          ? { includeContent: "true" as const }
+          : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      };
+      return executeScopedHubQuery({
+        id: input.id,
+        fetchByTurn: async () => {
+          const res = await client.api.v2.turns[":turnId"][
+            "ticket-changes"
+          ].$get(
+            {
+              param: { turnId: input.id },
+              query,
+            },
+            requestInit(headers, signal),
+          );
+          return parseHubJsonResponse({
+            response: res,
+            baseUrl,
+            signal,
+            schema: hubOriginTicketChangesPageResponseSchema,
+          });
+        },
+        fetchBySession: async () => {
+          const res = await client.api.v2.sessions[":sessionId"][
+            "ticket-changes"
+          ].$get(
+            {
+              param: { sessionId: input.id },
+              query,
+            },
+            requestInit(headers, signal),
+          );
+          return parseHubJsonResponse({
+            response: res,
+            baseUrl,
+            signal,
+            schema: hubOriginTicketChangesPageResponseSchema,
+          });
+        },
       });
     },
   );

@@ -2074,4 +2074,50 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(trap.requestCount(), 0);
     },
   );
+
+  void it("exposes ticket-changes in root --schema, --help, --schema=input, and rejects unknown options with exit 2", async () => {
+    const rootSchema = testRuntime({ args: ["--schema"] });
+    assert.equal(await runCli(rootSchema.runtime), 0, rootSchema.stderr());
+    const rootDoc = JSON.parse(rootSchema.stdout()) as {
+      readonly children: readonly {
+        readonly command?: string;
+        readonly name?: string;
+      }[];
+    };
+    assert.ok(
+      rootDoc.children.some(
+        (c) => c.command === "ticketChanges" && c.name === "ticket-changes",
+      ),
+    );
+
+    const summary = testRuntime({ args: ["ticket-changes", "--schema"] });
+    assert.equal(await runCli(summary.runtime), 0, summary.stderr());
+    const summaryDoc = schemaSummaryDocSchema.parse(
+      JSON.parse(summary.stdout()),
+    );
+    assert.ok(summaryDoc.examples.length >= 1);
+
+    const inputSchema = testRuntime({
+      args: ["ticket-changes", "--schema=input"],
+    });
+    assert.equal(await runCli(inputSchema.runtime), 0, inputSchema.stderr());
+    const inputDoc = schemaInputDocSchema.parse(
+      JSON.parse(inputSchema.stdout()),
+    );
+    assert.ok(inputDoc.fields.some((f) => f.key === "includeContent"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "cursor"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "limit"));
+
+    const help = testRuntime({ args: ["ticket-changes", "--help"] });
+    assert.equal(await runCli(help.runtime), 0, help.stderr());
+    assert.match(help.stdout(), /ticketChangeOrigin/u);
+    assert.match(help.stdout(), /dispatchOrigin/u);
+    assert.match(help.stdout(), /--include-content/u);
+
+    const badFlag = testRuntime({
+      args: ["ticket-changes", "trn_1", "--unknown-flag"],
+    });
+    assert.equal(await runCli(badFlag.runtime), 2);
+    assert.equal(badFlag.stdout(), "");
+  });
 });
