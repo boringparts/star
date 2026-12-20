@@ -174,20 +174,15 @@ void describe("ticket 25: real node to offline star-hub tickets export --include
         mkdirSync(projectDir, { recursive: true });
         mkdirSync(outDir, { recursive: true });
         const configPath = path.join(projectDir, "star-tickets.json");
-        const batchPath = path.join(projectDir, "batch.json");
-
-        writeFileSync(
-          batchPath,
-          JSON.stringify({
-            tickets: [
-              { id: "01", status: "open", body: "# Ticket 01\n" },
-              { id: "02", status: "open", body: "# Ticket 02\n" },
-              { id: "03", status: "open", body: "# Ticket 03\n" },
-              { id: "04", status: "open", body: "# Ticket 04\n" },
-            ],
-          }),
-          "utf8",
-        );
+        const issuesDir = path.join(projectDir, "issues");
+        mkdirSync(issuesDir, { recursive: true });
+        for (const id of ["01", "02", "03", "04", "05"]) {
+          writeFileSync(
+            path.join(issuesDir, `${id}.md`),
+            `---\nid: "${id}"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket ${id}\n`,
+            "utf8",
+          );
+        }
 
         const hub = await startBuiltHubServer({
           dbPath: path.join(ctx.rootDir, "hub-v2.sqlite"),
@@ -215,15 +210,14 @@ void describe("ticket 25: real node to offline star-hub tickets export --include
             completedStatuses: ["resolved"],
           });
 
-          // Manual ticket written outside any session (no ticketChangeOrigin).
-          await tickets.createTicket({
+          // Manual ticket update outside any session (no ticketChangeOrigin).
+          await tickets.updateTicketStatus({
             configPath,
-            id: "05",
-            status: "open",
-            body: "# Manual Ticket 05\n",
+            ticketIds: ["05"],
+            status: "in_progress",
           });
 
-          const batchOutFile = path.join(outDir, "batch-write.json");
+          const statusOutFile = path.join(outDir, "status-write.json");
           ctx.writeFakeConfig({
             harnessVersion: "0.9.1",
             authenticated: true,
@@ -255,13 +249,17 @@ void describe("ticket 25: real node to offline star-hub tickets export --include
                     args: [
                       ...CLI_PREFIX,
                       "tickets",
-                      "batch",
+                      "status",
+                      "01",
+                      "02",
+                      "03",
+                      "04",
+                      "--status",
+                      "in_progress",
                       "--config",
                       configPath,
-                      "--input",
-                      batchPath,
                     ],
-                    outputFile: batchOutFile,
+                    outputFile: statusOutFile,
                   },
                 ],
               },
@@ -284,13 +282,13 @@ void describe("ticket 25: real node to offline star-hub tickets export --include
             prompt: "WRITE_FOUR_TICKETS",
           });
           assert.equal(writeRun.turn.status, "completed");
-          const batchStatus = JSON.parse(
-            readFileSync(batchOutFile, "utf8"),
+          const statusResult = JSON.parse(
+            readFileSync(statusOutFile, "utf8"),
           ) as {
             readonly status: number;
             readonly stderr: string;
           };
-          assert.equal(batchStatus.status, 0, batchStatus.stderr);
+          assert.equal(statusResult.status, 0, statusResult.stderr);
 
           const reviewRun = await starClient.sendTurnAndWait({
             sessionId: writeRun.session.sessionId,

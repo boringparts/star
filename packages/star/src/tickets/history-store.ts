@@ -61,6 +61,32 @@ export const TICKETS_SCHEMA_VERSION = "2";
 export const DEFAULT_TICKET_HISTORY_LIMIT = 50;
 export const MAX_TICKET_HISTORY_LIMIT = 200;
 
+/**
+ * Operations that may attribute a `ticketChangeOrigin` when at least one item
+ * was actually written (`fileState === "written"`). `init`, `sync`, and
+ * `fork_id` never establish ticket authorship.
+ */
+export const TICKET_WRITE_OPERATIONS = new Set<TicketObservationOperation>([
+  "create",
+  "batch",
+  "status",
+  "deps",
+]);
+
+/**
+ * Returns true only when an observation belongs to a ticket write operation
+ * and includes at least one item whose file was actually written.
+ */
+export function hasWrittenTicketChange(
+  operation: TicketObservationOperation,
+  items: readonly { readonly fileState: string }[],
+): boolean {
+  return (
+    TICKET_WRITE_OPERATIONS.has(operation) &&
+    items.some((item) => item.fileState === "written")
+  );
+}
+
 export type PendingArchiveObservationHook = {
   readonly observationId: TicketObservationId;
   readonly factId: TicketObservationId;
@@ -812,7 +838,11 @@ export function recordTicketObservation(
       );
     }
 
-    const origin = input.writeOrigin ?? context.writeOrigin;
+    // Record write origin only when a write operation actually modified a file,
+    // keeping local history aligned with Hub `ticketChangeOrigin` semantics.
+    const origin = hasWrittenTicketChange(input.operation, input.items)
+      ? (input.writeOrigin ?? context.writeOrigin)
+      : undefined;
     db.prepare(
       `INSERT INTO ticket_observations (
         observation_id,
@@ -1060,18 +1090,30 @@ export function listTicketHistory(
       params.push(options.ticketGraphId);
     }
     if (options.turnId !== undefined) {
+      const writeOps = [...TICKET_WRITE_OPERATIONS];
       conditions.push("o.origin_turn_id = ?");
       params.push(options.turnId);
+      conditions.push(`o.operation IN (${writeOps.map(() => "?").join(", ")})`);
+      params.push(...writeOps);
     }
     if (options.copyRoot !== undefined) {
       conditions.push("o.copy_root = ?");
       params.push(options.copyRoot);
     }
-    if (options.ticketId !== undefined) {
+    if (options.ticketId !== undefined || options.turnId !== undefined) {
+      // Check ticketId and file_state='written' on the same row so a turnId query
+      // never matches an observation via an unchanged ticket alongside a written one.
+      const existsClauses = ["fi.observation_id = o.observation_id"];
+      if (options.ticketId !== undefined) {
+        existsClauses.push("fi.ticket_id = ?");
+        params.push(options.ticketId);
+      }
+      if (options.turnId !== undefined) {
+        existsClauses.push("fi.file_state = 'written'");
+      }
       conditions.push(
-        "EXISTS (SELECT 1 FROM ticket_observation_items fi WHERE fi.observation_id = o.observation_id AND fi.ticket_id = ?)",
+        `EXISTS (SELECT 1 FROM ticket_observation_items fi WHERE ${existsClauses.join(" AND ")})`,
       );
-      params.push(options.ticketId);
     }
     if (cursorPayload !== undefined) {
       conditions.push(
@@ -1122,11 +1164,14 @@ export function listTicketHistory(
 
     const obsIds = selectedRows.map((row) => String(row.observation_id));
     const placeholders = obsIds.map(() => "?").join(", ");
+    const itemClauses = [`i.observation_id IN (${placeholders})`];
     const itemParams: string[] = [...obsIds];
-    const ticketClause =
-      options.ticketId !== undefined ? "AND i.ticket_id = ?" : "";
     if (options.ticketId !== undefined) {
+      itemClauses.push("i.ticket_id = ?");
       itemParams.push(options.ticketId);
+    }
+    if (options.turnId !== undefined) {
+      itemClauses.push("i.file_state = 'written'");
     }
 
     const contentSelect = includeContent ? ", b.content AS blob_content" : "";
@@ -1149,7 +1194,7 @@ export function listTicketHistory(
           b.byte_length AS blob_byte_length${contentSelect}
         FROM ticket_observation_items i
         LEFT JOIN ticket_content_blobs b ON b.content_hash = i.content_hash
-        WHERE i.observation_id IN (${placeholders}) ${ticketClause}
+        WHERE ${itemClauses.join(" AND ")}
         ORDER BY i.observation_id, i.seq ASC`,
       )
       .all(...itemParams) as readonly Record<string, unknown>[];

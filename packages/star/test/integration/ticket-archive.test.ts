@@ -337,15 +337,23 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
 
     try {
       // --- AC4a: Unconfigured reporting stays strictly local (no star.sqlite, no daemon) ---
+      const repoAIssues = path.join(repoA, "issues");
+      const repoBIssues = path.join(repoB, "issues");
+      mkdirSync(repoAIssues, { recursive: true });
+      mkdirSync(repoBIssues, { recursive: true });
       const localInit = await sdkA.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
       const graphA = localInit.ticketGraphId;
-      await sdkA.createTicket({
-        id: "08",
-        status: "open",
-        body: "# Prerequisite 08 (local-only, never uploaded)\nLOCAL_ONLY_08_BODY\n",
+      writeFileSync(
+        path.join(repoAIssues, "08.md"),
+        '---\nid: "08"\nstatus: "open"\nblocked_by: []\n---\n\n# Prerequisite 08 (local-only, never uploaded)\nLOCAL_ONLY_08_BODY\n',
+        "utf8",
+      );
+      await sdkA.updateTicketStatus({
+        ticketIds: ["08"],
+        status: "in_progress",
       });
       assert.equal(existsSync(path.join(stateDir, "star.sqlite")), false);
       assert.equal(
@@ -361,6 +369,11 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       });
 
       // --- AC4b: Terminal STAR_HUB_INGEST_URL conflict keeps write local with explicit notice, no backfill ---
+      writeFileSync(
+        path.join(repoAIssues, "90.md"),
+        '---\nid: "90"\nstatus: "open"\nblocked_by: []\n---\n\n# Conflicted local ticket 90\nNEVER_BACKFILL_90\n',
+        "utf8",
+      );
       const conflictEnv = {
         ...baseEnv,
         STAR_HUB_INGEST_URL: otherHubUrl,
@@ -369,13 +382,10 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         entry: STAR_CLI_ENTRY,
         args: [
           "tickets",
-          "create",
-          "--id",
+          "status",
           "90",
           "--status",
-          "open",
-          "--body",
-          "# Conflicted local ticket 90\nNEVER_BACKFILL_90\n",
+          "in_progress",
           "--output",
           "structured",
         ],
@@ -408,15 +418,19 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
 
       // Also verify --no-hub pause keeps writes local-only without queueing.
       await starClient.configureNode({ noHub: true });
-      const pausedCreate = await sdkA.createTicket({
-        id: "91",
-        status: "open",
-        body: "# Paused local ticket 91\nPAUSED_ONLY_91\n",
+      writeFileSync(
+        path.join(repoAIssues, "91.md"),
+        '---\nid: "91"\nstatus: "open"\nblocked_by: []\n---\n\n# Paused local ticket 91\nPAUSED_ONLY_91\n',
+        "utf8",
+      );
+      const pausedWrite = await sdkA.updateTicketStatus({
+        ticketIds: ["91"],
+        status: "in_progress",
       });
-      assert.equal(pausedCreate.archiveStatus, undefined);
+      assert.equal(pausedWrite.archiveStatus, undefined);
       await starClient.configureNode({ hubUrl, ingestToken: INGEST_TOKEN });
 
-      // --- AC1 & AC2: Repo B init + create (CLI) + Repo A create/deps (SDK) share node setting ---
+      // --- AC1 & AC2: Repo B init + status (CLI) + Repo A deps/status (SDK) share node setting ---
       // Repo B init via CLI (must NOT backfill repoA's local 08, conflicted 90, or paused 91!)
       const repoBInitRes = await runNodeCli({
         entry: STAR_CLI_ENTRY,
@@ -443,23 +457,30 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       assert.equal(repoBInit.data.archiveStatus?.queued, true);
       assert.equal(repoBInitRes.stderr.includes("ExperimentalWarning"), false);
 
-      // Repo B create ticket with verbatim unreachable URL & missing file path
+      // Repo B ticket with verbatim unreachable URL & missing file path
       const repoBBody = `# Repo B Ticket\nExternal: ${decoyRefUrl}\nMissingFile: ./does-not-exist.md\nCommit: deadbeef1234\n`;
-      const repoBCreate = await sdkB.createTicket({
-        id: "01",
-        status: "open",
-        body: repoBBody,
+      writeFileSync(
+        path.join(repoBIssues, "01.md"),
+        `---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n${repoBBody}`,
+        "utf8",
+      );
+      const repoBUpdate = await sdkB.updateTicketStatus({
+        ticketIds: ["01"],
+        status: "in_progress",
       });
-      assert.equal(repoBCreate.archiveStatus?.state, "queued");
+      assert.equal(repoBUpdate.archiveStatus?.state, "queued");
 
-      // Repo A create 07 depending on local-only 08, then update deps on 07 -> 08 MUST NOT be archived!
-      const create07 = await sdkA.createTicket({
-        id: "07",
-        status: "open",
+      // Repo A updates deps on 07 depending on local-only 08 -> 08 MUST NOT be archived!
+      writeFileSync(
+        path.join(repoAIssues, "07.md"),
+        `---\nid: "07"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 07\nRef: ${decoyRefUrl}\n`,
+        "utf8",
+      );
+      const addDep07 = await sdkA.updateTicketDeps({
+        ticketId: "07",
         blockedBy: ["08"],
-        body: `# Ticket 07\nRef: ${decoyRefUrl}\n`,
       });
-      assert.equal(create07.archiveStatus?.state, "queued");
+      assert.equal(addDep07.archiveStatus?.state, "queued");
 
       const deps07 = await sdkA.updateTicketDeps({
         ticketId: "07",
@@ -475,7 +496,6 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       // Pure queries and pre-check rejections must create ZERO observations
       await sdkA.checkGraph();
       await sdkA.listTickets();
-      await sdkA.showTicket({ ticketId: "07" });
       await sdkA.listHistory({ graphId: graphA });
       await assert.rejects(() =>
         sdkA.batchCreateTickets({
@@ -612,12 +632,16 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           STAR_SOCKET_PATH: path.join(root, "gap.sock"),
         },
       });
-      const gapRes = await gapSdk.createTicket({
-        id: "10",
-        status: "open",
-        body: "# History gap test 10\n",
+      writeFileSync(
+        path.join(repoBIssues, "10.md"),
+        '---\nid: "10"\nstatus: "open"\nblocked_by: []\n---\n\n# History gap test 10\n',
+        "utf8",
+      );
+      const gapRes = await gapSdk.updateTicketStatus({
+        ticketIds: ["10"],
+        status: "in_progress",
       });
-      assert.equal(gapRes.fileWritten, true);
+      assert.equal(gapRes.items[0]?.fileWritten, true);
       assert.equal(gapRes.historyRecorded, false);
       assert.ok(gapRes.historyGap !== undefined);
       assert.equal(gapRes.archiveStatus?.state, "queued");
@@ -979,13 +1003,18 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           STAR_HUB_INGEST_TOKEN: "tok_eph_b",
         },
       });
-      const localWrite = await ticketsLocal.createTicket({
+      mkdirSync(path.join(repo, "issues-eph"), { recursive: true });
+      writeFileSync(
+        path.join(repo, "issues-eph", "01.md"),
+        '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# Conflict against local_only daemon\n',
+        "utf8",
+      );
+      const localWrite = await ticketsLocal.updateTicketStatus({
         configPath: graphEph.configPath,
-        id: "01",
-        status: "open",
-        body: "# Conflict against local_only daemon\n",
+        ticketIds: ["01"],
+        status: "in_progress",
       });
-      assert.equal(localWrite.fileWritten, true);
+      assert.equal(localWrite.items[0]?.fileWritten, true);
       assert.equal(localWrite.archiveStatus?.archiveMode, "local_only");
       assert.equal(localWrite.archiveStatus?.state, "local_only");
       assert.equal(localWrite.archiveStatus?.queued, false);
@@ -1041,6 +1070,12 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       };
       const starClient = createStarClient({ cwd: ctx.repoDir, env: ephEnv });
       try {
+        mkdirSync(path.join(ctx.repoDir, "issues"), { recursive: true });
+        writeFileSync(
+          path.join(ctx.repoDir, "issues", "42.md"),
+          '---\nid: "42"\nstatus: "open"\nblocked_by: []\n---\n\n# Written under ephemeral env\n',
+          "utf8",
+        );
         const tickets = createTicketsClient({
           cwd: ctx.repoDir,
           stateDir: ctx.stateDir,
@@ -1050,7 +1085,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           ticketsDir: "issues",
           completedStatuses: ["done"],
         });
-        const createOut = path.join(ctx.rootDir, "managed-create.json");
+        const statusOut = path.join(ctx.rootDir, "managed-status.json");
         ctx.writeFakeConfig({
           harnessVersion: "0.8.8",
           authenticated: true,
@@ -1075,17 +1110,14 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
                     "--conditions=source",
                     STAR_CLI_ENTRY,
                     "tickets",
-                    "create",
-                    "--id",
+                    "status",
                     "42",
                     "--status",
-                    "open",
-                    "--body",
-                    "# Written under ephemeral env\n",
+                    "in_progress",
                     "--config",
                     graph.configPath,
                   ],
-                  outputFile: createOut,
+                  outputFile: statusOut,
                 },
               ],
             },
@@ -1101,7 +1133,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         });
         assert.equal(run.turn.status, "completed");
 
-        const childCapture = JSON.parse(readFileSync(createOut, "utf8")) as {
+        const childCapture = JSON.parse(readFileSync(statusOut, "utf8")) as {
           readonly status: number;
           readonly stdout: string;
           readonly stderr: string;
@@ -1213,13 +1245,18 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           STAR_STATE_DIR: stateCorrupt,
         },
       });
-      const corruptWrite = await corruptTickets.createTicket({
+      mkdirSync(path.join(repo, "issues"), { recursive: true });
+      writeFileSync(
+        path.join(repo, "issues", "01.md"),
+        '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# Corrupt config write\n',
+        "utf8",
+      );
+      const corruptWrite = await corruptTickets.updateTicketStatus({
         configPath: graph.configPath,
-        id: "01",
-        status: "open",
-        body: "# Corrupt config write\n",
+        ticketIds: ["01"],
+        status: "in_progress",
       });
-      assert.equal(corruptWrite.fileWritten, true);
+      assert.equal(corruptWrite.items[0]?.fileWritten, true);
       assert.equal(corruptWrite.archiveStatus?.archiveMode, "local_only");
       assert.equal(corruptWrite.archiveStatus?.state, "failed");
       assert.equal(corruptWrite.archiveStatus?.queued, false);
@@ -1249,13 +1286,17 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           STAR_STATE_DIR: stateUnapplied,
         },
       });
-      const unappliedWrite = await unappliedTickets.createTicket({
+      writeFileSync(
+        path.join(repo, "issues", "02.md"),
+        '---\nid: "02"\nstatus: "open"\nblocked_by: []\n---\n\n# Unapplied config write\n',
+        "utf8",
+      );
+      const unappliedWrite = await unappliedTickets.updateTicketStatus({
         configPath: graph.configPath,
-        id: "02",
-        status: "open",
-        body: "# Unapplied config write\n",
+        ticketIds: ["02"],
+        status: "in_progress",
       });
-      assert.equal(unappliedWrite.fileWritten, true);
+      assert.equal(unappliedWrite.items[0]?.fileWritten, true);
       assert.equal(unappliedWrite.archiveStatus?.archiveMode, "local_only");
       assert.equal(unappliedWrite.archiveStatus?.state, "failed");
       assert.equal(unappliedWrite.archiveStatus?.queued, false);

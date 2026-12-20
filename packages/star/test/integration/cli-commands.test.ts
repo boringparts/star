@@ -957,35 +957,31 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
               });
               assert.equal(initRes.exitCode, 0, initRes.stderr);
 
-              const createTicketRes = await runSourceCliCommand({
-                args: [
-                  "tickets",
-                  "create",
-                  "--id",
-                  "06",
-                  "--status",
-                  "open",
-                  "--body",
-                  "# Managed Ticket\n",
-                ],
-                cwd: managedTicketProjectDir,
-                env: managedTicketsEnv,
-              });
-              assert.equal(createTicketRes.exitCode, 0, createTicketRes.stderr);
+              const managedIssuesDir = path.join(
+                managedTicketProjectDir,
+                "issues",
+              );
+              mkdirSync(managedIssuesDir, { recursive: true });
+              writeFileSync(
+                path.join(managedIssuesDir, "06.md"),
+                '---\nid: "06"\nstatus: "open"\nblocked_by: []\n---\n\n# Managed Ticket\n',
+                "utf8",
+              );
 
-              const showTicketRes = await runSourceCliCommand({
-                args: ["tickets", "show", "06"],
+              const listTicketRes = await runSourceCliCommand({
+                args: ["tickets", "list"],
                 cwd: managedTicketProjectDir,
                 env: managedTicketsEnv,
               });
-              assert.equal(showTicketRes.exitCode, 0, showTicketRes.stderr);
+              assert.equal(listTicketRes.exitCode, 0, listTicketRes.stderr);
               assert.equal(
                 parseStructuredData<{
-                  readonly ticket: {
+                  readonly items: readonly {
                     readonly id: string;
                     readonly status: string;
-                  };
-                }>(showTicketRes.stdout).data.ticket.status,
+                    readonly filePath: string;
+                  }[];
+                }>(listTicketRes.stdout).data.items[0]?.status,
                 "open",
               );
 
@@ -995,6 +991,13 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
                 env: managedTicketsEnv,
               });
               assert.equal(updateTicketRes.exitCode, 0, updateTicketRes.stderr);
+
+              const syncTicketRes = await runSourceCliCommand({
+                args: ["tickets", "sync"],
+                cwd: managedTicketProjectDir,
+                env: managedTicketsEnv,
+              });
+              assert.equal(syncTicketRes.exitCode, 0, syncTicketRes.stderr);
 
               const historyRes = await runSourceCliCommand({
                 args: ["tickets", "history", "--ticket", "06"],
