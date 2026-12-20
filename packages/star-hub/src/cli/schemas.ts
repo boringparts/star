@@ -7,6 +7,7 @@ import {
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
   hubSessionDetailResponseSchema,
+  hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
   hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
@@ -82,6 +83,13 @@ export const turnsInputSchema = z.object({
 
 export const sessionDetailInputSchema = z.object({
   sessionId: sessionIdSchema,
+  ...connectionInputShape,
+});
+
+export const sessionHistoryInputSchema = z.object({
+  sessionId: sessionIdSchema,
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
   ...connectionInputShape,
 });
 
@@ -189,6 +197,7 @@ export const modelsOutputSchema = hubModelsResponseSchema;
 export const sessionsOutputSchema = hubSessionsResponseSchema;
 export const turnsOutputSchema = turnsPageResponseSchema;
 export const sessionDetailOutputSchema = hubSessionDetailResponseSchema;
+export const sessionHistoryOutputSchema = hubSessionHistoryPageResponseSchema;
 export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
 export const ledgerOutputSchema = ledgerPageResponseSchema;
 export const toolsOutputSchema = toolsPageResponseSchema;

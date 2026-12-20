@@ -6,6 +6,7 @@ import {
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
   hubSessionDetailResponseSchema,
+  hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
   hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
@@ -22,6 +23,7 @@ import {
   type HubNodeDetailResponse,
   type HubNodesResponse,
   type HubSessionDetailResponse,
+  type HubSessionHistoryPageResponse,
   type HubSessionsResponse,
   type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
@@ -554,6 +556,39 @@ export async function executeSessionCommand(
         baseUrl,
         signal,
         schema: hubSessionDetailResponseSchema,
+      });
+    },
+  );
+}
+
+/** Queries `GET /api/v2/sessions/:sessionId/history` via `hc<HubApi>`. */
+export async function executeSessionHistoryCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly sessionId: string;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubSessionHistoryPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v2.sessions[":sessionId"].history.$get(
+        {
+          param: { sessionId: input.sessionId },
+          query: {
+            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          },
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: hubSessionHistoryPageResponseSchema,
       });
     },
   );
