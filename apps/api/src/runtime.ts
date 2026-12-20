@@ -10,6 +10,7 @@ import {
   hubMilestonesQuerySchema,
   hubModelsQuerySchema,
   hubNodesQuerySchema,
+  hubOriginTicketChangesQuerySchema,
   hubQuotasQuerySchema,
   hubSessionsQuerySchema,
   hubTicketGraphsQuerySchema,
@@ -947,6 +948,60 @@ export function createHubApp(options: HubAppOptions) {
           );
         }
         return context.json(detail, 200);
+      },
+    )
+    .get(
+      "/api/v2/turns/:turnId/ticket-changes",
+      requireReadAuth,
+      zValidator("param", turnIdParamSchema),
+      zValidator("query", hubOriginTicketChangesQuerySchema),
+      (context) => {
+        const { turnId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listOriginTicketChanges("turn", turnId, query);
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "TURN_NOT_FOUND",
+                message: `Turn '${turnId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          return mapCursorErrorResponse(context, error);
+        }
+      },
+    )
+    .get(
+      "/api/v2/sessions/:sessionId/ticket-changes",
+      requireReadAuth,
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", hubOriginTicketChangesQuerySchema),
+      (context) => {
+        const { sessionId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listOriginTicketChanges(
+            "session",
+            sessionId,
+            query,
+          );
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${sessionId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          return mapCursorErrorResponse(context, error);
+        }
       },
     );
 }

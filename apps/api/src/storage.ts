@@ -99,6 +99,9 @@ import {
   type HubNodeSummary,
   type HubNodesQuery,
   type HubNodesResponse,
+  type HubOriginTicketChangeItem,
+  type HubOriginTicketChangesPageResponse,
+  type HubOriginTicketChangesQuery,
   type HubQuotasQuery,
   type HubQuotasResponse,
   type HubRecordCounts,
@@ -305,6 +308,14 @@ const ticketObservationsCursorSchema = z.strictObject({
   kind: z.literal("ticket_observations"),
   observedAtMs: z.number().int(),
   factId: z.string().min(1),
+});
+
+const originTicketChangesCursorSchema = z.strictObject({
+  kind: z.literal("origin_ticket_changes"),
+  scope: z.enum(["turn", "session"]),
+  scopeId: z.string().min(1),
+  observedAtMs: z.number().int(),
+  changeId: z.string().min(1),
 });
 
 export class InvalidCursorError extends Error {
@@ -7684,6 +7695,158 @@ export class HubStorage {
       ...(gaps !== undefined ? { gaps } : {}),
       ...(origin !== undefined ? { ticketChangeOrigin: origin } : {}),
       items,
+    };
+  }
+
+  /**
+   * Lists confirmed written ticket changes (`file_state = 'written'`) linked to
+   * a given turn or session via `ticketChangeOrigin`, ordered ascending by
+   * `(observed_at_ms, change_id)`. Returns `undefined` only when the target
+   * turn/session exists in neither the execution tables nor the origin index.
+   */
+  listOriginTicketChanges(
+    scope: "turn" | "session",
+    scopeId: string,
+    query: HubOriginTicketChangesQuery,
+  ): HubOriginTicketChangesPageResponse | undefined {
+    const exists =
+      scope === "turn"
+        ? this.#db
+            .prepare("SELECT 1 FROM hub_turns WHERE turn_id = ? LIMIT 1")
+            .get(scopeId) !== undefined ||
+          this.#db
+            .prepare(
+              "SELECT 1 FROM hub_turn_observations WHERE turn_id = ? LIMIT 1",
+            )
+            .get(scopeId) !== undefined ||
+          this.#db
+            .prepare(
+              "SELECT 1 FROM hub_ticket_items WHERE origin_turn_id = ? LIMIT 1",
+            )
+            .get(scopeId) !== undefined
+        : this.#db
+            .prepare("SELECT 1 FROM hub_sessions WHERE session_id = ? LIMIT 1")
+            .get(scopeId) !== undefined ||
+          this.#db
+            .prepare(
+              "SELECT 1 FROM hub_session_events WHERE session_id = ? LIMIT 1",
+            )
+            .get(scopeId) !== undefined ||
+          this.#db
+            .prepare(
+              "SELECT 1 FROM hub_ticket_items WHERE origin_session_id = ? LIMIT 1",
+            )
+            .get(scopeId) !== undefined;
+    if (!exists) {
+      return undefined;
+    }
+
+    if (query.cursor !== undefined) {
+      const parsed = decodeCursor(
+        query.cursor,
+        originTicketChangesCursorSchema,
+      );
+      if (parsed.scope !== scope || parsed.scopeId !== scopeId) {
+        throw new InvalidCursorError(
+          "Pagination cursor belongs to a different turn or session scope.",
+        );
+      }
+    }
+
+    const originColumn =
+      scope === "turn" ? "i.origin_turn_id" : "i.origin_session_id";
+    const includeContent = query.includeContent === "true";
+    const rows = this.#db
+      .prepare(
+        `SELECT i.*, o.config_path
+         FROM hub_ticket_items i
+         JOIN hub_ticket_observations o ON o.fact_id = i.observation_fact_id
+         WHERE ${originColumn} = ? AND i.file_state = 'written'
+         ORDER BY i.observed_at_ms ASC, i.change_id ASC`,
+      )
+      .all(scopeId)
+      .map(asPlainRow);
+
+    const mapped: HubOriginTicketChangeItem[] = [];
+    for (const row of rows) {
+      const origin = this.#projectTicketOrigin(row);
+      if (origin === undefined) {
+        continue;
+      }
+      const filePath = optStr(row, "file_path");
+      const statusBefore = optStr(row, "status_before");
+      const statusAfter = optStr(row, "status_after");
+      const blockedByBefore = parseJsonWithSchema(
+        optStr(row, "blocked_by_before_json"),
+        stringArraySchema,
+      );
+      const blockedByAfter = parseJsonWithSchema(
+        optStr(row, "blocked_by_after_json"),
+        stringArraySchema,
+      );
+      const contentBlobHash = optStr(row, "content_blob_hash");
+      const content =
+        includeContent && contentBlobHash !== undefined
+          ? this.#readBlobText(contentBlobHash)
+          : undefined;
+      mapped.push({
+        changeId: reqStr(row, "change_id"),
+        observationFactId: reqStr(row, "observation_fact_id"),
+        nodeId: reqStr(row, "node_id"),
+        ticketGraphId: reqStr(row, "ticket_graph_id"),
+        ticketId: reqStr(row, "ticket_id"),
+        operation: ticketObservationOperationSchema.parse(
+          reqStr(row, "operation"),
+        ),
+        observedAt: reqStr(row, "observed_at"),
+        replica: {
+          copyRoot: reqStr(row, "copy_root"),
+          configPath: reqStr(row, "config_path"),
+        },
+        ...(filePath !== undefined ? { filePath } : {}),
+        fileState: archivedTicketFileStateSchema.parse(
+          reqStr(row, "file_state"),
+        ),
+        historyState: ticketHistoryStateSchema.parse(
+          reqStr(row, "history_state"),
+        ),
+        ...(statusBefore !== undefined ? { statusBefore } : {}),
+        ...(statusAfter !== undefined ? { statusAfter } : {}),
+        ...(blockedByBefore !== undefined ? { blockedByBefore } : {}),
+        ...(blockedByAfter !== undefined ? { blockedByAfter } : {}),
+        ...(contentBlobHash !== undefined ? { contentBlobHash } : {}),
+        ...(content !== undefined ? { content } : {}),
+        ticketChangeOrigin: origin,
+      });
+    }
+
+    const page = paginateSorted({
+      items: mapped,
+      cursor: query.cursor,
+      limit: query.limit,
+      cursorSchema: originTicketChangesCursorSchema,
+      isAfterCursor: (item, key) => {
+        const ms = toEpochMs(item.observedAt);
+        if (ms !== key.observedAtMs) {
+          return ms > key.observedAtMs;
+        }
+        return compareStrings(item.changeId, key.changeId) > 0;
+      },
+      toCursorKey: (item) => ({
+        kind: "origin_ticket_changes" as const,
+        scope,
+        scopeId,
+        observedAtMs: toEpochMs(item.observedAt),
+        changeId: item.changeId,
+      }),
+    });
+
+    return {
+      scope,
+      scopeId,
+      items: page.items,
+      totalCount: page.totalCount,
+      ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
     };
   }
 }

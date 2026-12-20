@@ -7,6 +7,7 @@ import {
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
+  type HubOriginTicketChangesPageResponse,
   type HubQuotasResponse,
   type HubSessionDetailResponse,
   type HubSessionHistoryPageResponse,
@@ -660,6 +661,15 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
     `ObservedTarget: provider=${obs?.provider ?? "-"} model=${toSingleSafeLine(obs?.model, "-")} effort=${obs?.effort ?? "-"} version=${obs?.harnessVersion ?? "-"} nativeSession=${obs?.nativeSessionId ?? "-"}`,
   ];
   lines.push(...formatWorkspaceLines(s.workspace));
+  if (s.dispatchOrigin !== undefined) {
+    const turnPart =
+      s.dispatchOrigin.turnId !== undefined
+        ? ` turn=${s.dispatchOrigin.turnId}`
+        : "";
+    lines.push(
+      `DispatchOrigin: session=${s.dispatchOrigin.sessionId}${turnPart} (nested dispatch source; distinct from ticketChangeOrigin)`,
+    );
+  }
   lines.push(
     `Counts: turns=${String(payload.turnsCount)} toolCalls=${String(payload.toolCallsCount)} transcriptEntries=${String(payload.transcriptEntriesCount)} transcriptGaps=${String(payload.transcriptGapsCount)} milestones=${String(payload.milestonesCount)} usageLedger=${String(payload.usageLedgerCount)}`,
   );
@@ -682,6 +692,7 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
     `star-hub ledger ${s.sessionId}`,
     `star-hub tools ${s.sessionId}`,
     `star-hub transcript ${s.sessionId}`,
+    `star-hub ticket-changes ${s.sessionId}`,
   ];
   lines.push(`InspectMore: ${inspectTargets.join(" | ")}`);
   return text.lines(lines);
@@ -747,12 +758,21 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
     `SessionTarget: ${toSingleSafeLine(`${ctx.executionTarget.harness}/${ctx.executionTarget.model}`, "-")} effort=${ctx.executionTarget.effort ?? "-"} (${ctx.effortSelection})`,
   ];
   lines.push(...formatWorkspaceLines(ctx.workspace));
+  if (t.dispatchOrigin !== undefined) {
+    const turnPart =
+      t.dispatchOrigin.turnId !== undefined
+        ? ` turn=${t.dispatchOrigin.turnId}`
+        : "";
+    lines.push(
+      `DispatchOrigin: session=${t.dispatchOrigin.sessionId}${turnPart} (nested dispatch source; distinct from ticketChangeOrigin)`,
+    );
+  }
   lines.push(...formatTurnDetailLines(t));
   lines.push(
     `Counts: toolCalls=${String(payload.toolCallsCount)} transcriptEntries=${String(payload.transcriptEntriesCount)} transcriptGaps=${String(payload.transcriptGapsCount)} milestones=${String(payload.milestonesCount)} usageLedger=${String(payload.usageLedgerCount)}`,
   );
   lines.push(
-    `InspectMore: star-hub turn-history ${t.turnId} | star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub session ${ctx.sessionId}`,
+    `InspectMore: star-hub turn-history ${t.turnId} | star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub ticket-changes ${t.turnId} | star-hub session ${ctx.sessionId}`,
   );
   return text.lines(lines);
 }
@@ -1174,7 +1194,7 @@ export function presentTicketsHistoryText(
           : "";
       const originPart =
         item.ticketChangeOrigin !== undefined
-          ? `  origin=${item.ticketChangeOrigin.sessionId}/${item.ticketChangeOrigin.turnId}`
+          ? `  ticketChangeOrigin=${item.ticketChangeOrigin.sessionId}/${item.ticketChangeOrigin.turnId}`
           : "";
       lines.push(
         `  ${item.changeId}  ${item.observedAt}  node=${item.nodeId}  op=${item.operation}  completeness=${item.completeness}  fileState=${item.fileState}  historyState=${item.historyState}${refPart}${statusPart}${originPart}`,
@@ -1212,8 +1232,12 @@ export function presentTicketsObservationsText(
         obs.manifestTicketIdsCount !== undefined
           ? `  manifest=${String(obs.manifestTicketIdsCount)}`
           : "";
+      const originPart =
+        obs.ticketChangeOrigin !== undefined
+          ? `  ticketChangeOrigin=${obs.ticketChangeOrigin.sessionId}/${obs.ticketChangeOrigin.turnId}`
+          : "";
       lines.push(
-        `  ${obs.factId}  ${obs.observedAt}  graph=${obs.ticketGraphId}  node=${obs.nodeId}  op=${obs.operation}  completeness=${obs.completeness}  items=${String(obs.itemsCount)}  gaps=${String(obs.gapsCount)}${manifestPart}`,
+        `  ${obs.factId}  ${obs.observedAt}  graph=${obs.ticketGraphId}  node=${obs.nodeId}  op=${obs.operation}  completeness=${obs.completeness}  items=${String(obs.itemsCount)}  gaps=${String(obs.gapsCount)}${manifestPart}${originPart}`,
       );
     }
   }
@@ -1232,6 +1256,14 @@ export function presentTicketsObservationDetailText(
     `Replica: copyRoot=${toSingleSafeLine(payload.replica.copyRoot, "-")}  config=${toSingleSafeLine(payload.replica.configPath, "-")}`,
     `ObservedAt: ${payload.observedAt}  ReceivedAt: ${payload.receivedAt}`,
   ];
+  if (payload.ticketChangeOrigin !== undefined) {
+    lines.push(
+      `TicketChangeOrigin: session=${payload.ticketChangeOrigin.sessionId} turn=${payload.ticketChangeOrigin.turnId} (confirmed ticket write source; distinct from dispatchOrigin)`,
+    );
+    lines.push(
+      `InspectMore: star-hub ticket-changes ${payload.ticketChangeOrigin.turnId} | star-hub turn ${payload.ticketChangeOrigin.turnId} | star-hub session ${payload.ticketChangeOrigin.sessionId}`,
+    );
+  }
   if (payload.manifestTicketIds !== undefined) {
     const manifestText =
       payload.manifestTicketIds.length > 0
@@ -1267,6 +1299,47 @@ export function presentTicketsObservationDetailText(
         lines.push(`    ${contentLine}`);
       }
     }
+  }
+  return text.lines(lines);
+}
+
+/**
+ * Formats paginated confirmed written ticket changes (`file_state = 'written'`)
+ * attributed to a turn or session via `ticketChangeOrigin`.
+ */
+export function presentTicketChangesText(
+  payload: HubOriginTicketChangesPageResponse,
+) {
+  const lines: [string, ...string[]] = [
+    `TicketChanges: scope=${payload.scope} id=${payload.scopeId} count=${String(payload.items.length)} total=${String(payload.totalCount)} (confirmed written changes via ticketChangeOrigin; distinct from dispatchOrigin)`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push(
+      `  No confirmed written ticket changes found for this ${payload.scope}.`,
+    );
+  } else {
+    for (const item of payload.items) {
+      const statusPart =
+        item.statusBefore !== undefined || item.statusAfter !== undefined
+          ? `  status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`
+          : "";
+      const depsPart =
+        item.blockedByBefore !== undefined || item.blockedByAfter !== undefined
+          ? `  blockedBy=${toSingleSafeLine(item.blockedByBefore?.join(",") ?? "none", "none")} -> ${toSingleSafeLine(item.blockedByAfter?.join(",") ?? "none", "none")}`
+          : "";
+      lines.push(
+        `  ${item.changeId}  ${item.observedAt}  graph=${item.ticketGraphId}  ticket=${item.ticketId}  op=${item.operation}  node=${item.nodeId}  obs=${item.observationFactId}  fileState=${item.fileState}  historyState=${item.historyState}${statusPart}${depsPart}  ticketChangeOrigin=${item.ticketChangeOrigin.sessionId}/${item.ticketChangeOrigin.turnId}`,
+      );
+      if (item.content !== undefined && item.content.length > 0) {
+        lines.push("    ---");
+        for (const contentLine of toSafeTextLines(item.content, "")) {
+          lines.push(`    ${contentLine}`);
+        }
+      }
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
 }

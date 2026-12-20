@@ -26,6 +26,8 @@ Standalone read-only Hub client requiring no local `star` daemon, node config, o
   - `star-hub ledger <id> [--limit N] [--cursor <c>]` — sparse usage ledger and linked quota snapshots
   - `star-hub tools <id> [--limit N] [--cursor <c>]` and `star-hub tool <id> <toolCallId>` — tool call index and evidence-backed detail
   - `star-hub transcript <id> [--limit N] [--cursor <c>]`, `star-hub entry <entryId>`, and `star-hub attachment <attachmentId> --out <file>` (inline bytes only; `external_reference` fails 422 `UNPROCESSABLE_ENTITY`)
+  - `star-hub ticket-changes <turnId|sessionId> [--include-content] [--limit N] [--cursor <c>]` — reverse lookup of confirmed written ticket changes (`fileState: "written"`) linked via `ticketChangeOrigin` (distinct from `dispatchOrigin`, which records nested dispatch)
+  - `star-hub tickets graphs|list|history|observations|observation` — read-only ticket graph history and observations (showing `ticketChangeOrigin` when both the originating turn/session and ticket write reported to this Hub at write time). Ticket text pasted into prompts or returned by harness tool output is archived verbatim inside that session's transcript under the session's archive destination; Star never rewrites transcript text or infers `ticketChangeOrigin` from it.
 - Pass each returned `nextCursor` (`NextCursor:` in text mode) verbatim to `--cursor`. Preserve missing usage/cost fields as unknown and treat quotas as advisory only.
 
 ## Freshness, Git boundaries, and Hub export

@@ -8,6 +8,7 @@ import {
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
+  hubOriginTicketChangesPageResponseSchema,
   hubQuotasResponseSchema,
   hubSessionDetailResponseSchema,
   hubSessionHistoryPageResponseSchema,
@@ -321,3 +322,14 @@ export const ticketsObservationsOutputSchema =
   hubTicketObservationsPageResponseSchema;
 export const ticketsObservationDetailOutputSchema =
   hubTicketObservationDetailResponseSchema;
+
+export const ticketChangesInputSchema = z.object({
+  id: urlSafeIdSchema,
+  includeContent: z.boolean().default(false),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const ticketChangesOutputSchema =
+  hubOriginTicketChangesPageResponseSchema;

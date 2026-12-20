@@ -81,6 +81,10 @@ export type PendingArchiveObservationHook = {
     | undefined;
   readonly historyRecorded: boolean;
   readonly historyGap?: TicketHistoryGap | undefined;
+  readonly originSessionId?: string | undefined;
+  readonly originTurnId?: string | undefined;
+  readonly originArchiveMode?: "local_only" | "hub" | undefined;
+  readonly originArchiveHubUrl?: string | undefined;
   readonly items: readonly TicketObservationItemInput[];
   readonly archiveMode: "local_only" | "hub";
   readonly archiveHubUrl?: string | undefined;
