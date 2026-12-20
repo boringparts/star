@@ -1348,6 +1348,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                   status: "completed",
                   requestedTarget: tgt,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "no_reply_body",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t0,
@@ -1362,6 +1363,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                   status: "completed",
                   requestedTarget: tgt,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "no_reply_body",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t0,
@@ -2447,6 +2449,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                   status: "completed",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "no_reply_body",
                   hasTranscriptGap: false,
                   startedAt: t1,
                   endedAt: t1,
@@ -2915,6 +2918,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                   status: "interrupted",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "unknown",
                   hasTranscriptGap: true,
                   startedAt: t0,
                   endedAt: t0,
@@ -3940,6 +3944,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                   effortSelection: "harness_default",
                   promptText: "SECRET_PROMPT",
                   resultText: "SECRET_RESULT",
+                  replyDeliveryStatus: "delivered",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t0,
@@ -3954,6 +3959,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                   status: "completed",
                   requestedTarget: { harness: "mcode", model: "acme/model" },
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "no_reply_body",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t0,
@@ -4372,6 +4378,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                   effortSelection: "harness_default",
                   promptText: "Run task",
                   resultText: "Reclaimed session reply",
+                  replyDeliveryStatus: "delivered",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t1,
@@ -4586,6 +4593,10 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                   },
                 }
               : {}),
+          replyDeliveryStatus:
+            isInterrupted || isFailed
+              ? ("unknown" as const)
+              : ("delivered" as const),
           hasTranscriptGap: isInterrupted || isFailed,
           startedAt: new Date(Date.UTC(2026, 11, 16, 0, 1, seq)).toISOString(),
           endedAt: new Date(
@@ -4605,6 +4616,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
           effortSelection: "harness_default" as const,
           promptText: `Other ${String(seq)}`,
           resultText: `Other reply ${String(seq)}`,
+          replyDeliveryStatus: "delivered" as const,
           hasTranscriptGap: false,
           startedAt: new Date(Date.UTC(2026, 11, 16, 0, 2, seq)).toISOString(),
           endedAt: new Date(
@@ -5001,6 +5013,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         effortSelection: "harness_default" as const,
         promptText: turn1Prompt,
         resultText: turn1Reply,
+        replyDeliveryStatus: "delivered" as const,
         hasTranscriptGap: false,
         startedAt: t0,
         endedAt: t0,
@@ -5187,6 +5200,9 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                 },
               }
             : {}),
+          replyDeliveryStatus: isFinal
+            ? ("unknown" as const)
+            : ("delivered" as const),
           hasTranscriptGap: isFinal,
           startedAt: t1,
           endedAt: t1,

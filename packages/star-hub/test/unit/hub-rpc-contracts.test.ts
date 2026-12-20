@@ -741,6 +741,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
         effortSelection: "harness_default",
         promptText: "First prompt",
         resultText: "First reply",
+        replyDeliveryStatus: "delivered",
         hasTranscriptGap: false,
         startedAt: t0,
         endedAt: t0,

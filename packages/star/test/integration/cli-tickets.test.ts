@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -57,6 +59,7 @@ void describe("star tickets CLI", () => {
           "list",
           "status",
           "deps",
+          "history",
         ];
         const groupHelp = await runSourceCliCommand({
           args: ["tickets", "--help"],
@@ -261,7 +264,21 @@ void describe("star tickets CLI", () => {
         // Queries must never rewrite files or create daemon/state artifacts.
         assert.equal(readFileSync(movedPath, "utf8"), edited);
         assert.equal(statSync(movedPath).mtimeMs, mtimeBefore);
-        assert.deepStrictEqual(readdirSync(envCtx.stateDir), []);
+        assert.deepStrictEqual(
+          readdirSync(envCtx.stateDir).filter((name) =>
+            name.startsWith("tickets.sqlite"),
+          ).length > 0,
+          true,
+        );
+        assert.equal(
+          readdirSync(envCtx.stateDir).some(
+            (name) =>
+              name === "star.sqlite" ||
+              name === "node-identity.json" ||
+              name === "config.json",
+          ),
+          false,
+        );
         assert.equal(existsSync(envCtx.socketPath), false);
         assert.deepStrictEqual(
           readdirSync(envCtx.repoDir)
@@ -627,8 +644,307 @@ void describe("star tickets CLI", () => {
           true,
         );
 
-        assert.deepStrictEqual(readdirSync(envCtx.stateDir), []);
+        assert.equal(
+          readdirSync(envCtx.stateDir).some(
+            (name) =>
+              name === "star.sqlite" ||
+              name === "node-identity.json" ||
+              name === "config.json",
+          ),
+          false,
+        );
         assert.equal(existsSync(envCtx.socketPath), false);
+      });
+    },
+  );
+
+  void it(
+    "queries local history identically via CLI and SDK across moves, worktree deletion, fresh stateDir copies, ID rules, and history gaps without starting a daemon",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const secretToken = "cli-secret-ingest-token-canary-98765";
+        const privateEnvCanary = "cli-private-env-canary-54321";
+        const envWithSecrets = {
+          ...envCtx.env,
+          STAR_HUB_INGEST_URL: "https://hub.cli.example.test",
+          STAR_HUB_INGEST_TOKEN: secretToken,
+          STAR_PRIVATE_TEST_CANARY: privateEnvCanary,
+        };
+        const projectDir = path.join(envCtx.rootDir, "proj-a");
+        const movedDir = path.join(envCtx.rootDir, "proj-a-moved");
+        const copiedDir = path.join(envCtx.rootDir, "proj-a-copy");
+        const freshStateDir = path.join(envCtx.rootDir, "fresh-state");
+        const corruptStateDir = path.join(envCtx.rootDir, "corrupt-state");
+        mkdirSync(projectDir, { recursive: true });
+        mkdirSync(corruptStateDir, { recursive: true });
+
+        // Initialize and write tickets via CLI and SDK.
+        const initRes = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "init",
+            "--tickets-dir",
+            "issues",
+            "--completed-status",
+            "resolved",
+          ],
+          cwd: projectDir,
+          env: envWithSecrets,
+        });
+        assert.equal(initRes.exitCode, 0, initRes.stderr);
+        assert.equal(initRes.stderr, "");
+        const graphId = parseJson<{
+          readonly ticketGraphId: string;
+          readonly historyRecorded: boolean;
+        }>(initRes.stdout).data.ticketGraphId;
+
+        const create01 = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "create",
+            "--status",
+            "open",
+            "--body",
+            "# Ticket 01\n\nInitial body 01.\n",
+          ],
+          cwd: projectDir,
+          env: envWithSecrets,
+        });
+        assert.equal(create01.exitCode, 0, create01.stderr);
+        assert.equal(create01.stderr, "");
+
+        const sdk = createTicketsClient({
+          cwd: projectDir,
+          env: envWithSecrets,
+        });
+        const ticket02 = await sdk.createTicket({
+          status: "open",
+          body: "# Ticket 02\n\nInitial body 02.\n",
+        });
+        assert.equal(ticket02.ticket.id, "02");
+
+        // Edit 01 directly like an editor before referencing it from 02's deps.
+        const path01 = path.join(projectDir, "issues", "01.md");
+        writeFileSync(
+          path01,
+          readFileSync(path01, "utf8").replace(
+            "Initial body 01.",
+            "EDITOR-ONLY-CLI-01",
+          ),
+          "utf8",
+        );
+        const depsRes = await runSourceCliCommand({
+          args: ["tickets", "deps", "02", "--set", "01"],
+          cwd: projectDir,
+          env: envWithSecrets,
+        });
+        assert.equal(depsRes.exitCode, 0, depsRes.stderr);
+        assert.equal(depsRes.stderr, "");
+
+        // Move project dir, update status of 02, then query CLI vs SDK history parity.
+        renameSync(projectDir, movedDir);
+        const statusRes = await runSourceCliCommand({
+          args: ["tickets", "status", "02", "--status", "resolved"],
+          cwd: movedDir,
+          env: envWithSecrets,
+        });
+        assert.equal(statusRes.exitCode, 0, statusRes.stderr);
+
+        const cliHist = await runSourceCliCommand({
+          args: ["tickets", "history", "--include-content"],
+          cwd: movedDir,
+          env: envWithSecrets,
+        });
+        assert.equal(cliHist.exitCode, 0, cliHist.stderr);
+        assert.equal(cliHist.stderr, "");
+        const cliHistData = parseJson<{
+          readonly ticketGraphId?: string;
+          readonly items: readonly unknown[];
+        }>(cliHist.stdout).data;
+
+        const movedSdk = createTicketsClient({
+          cwd: movedDir,
+          env: envWithSecrets,
+        });
+        const sdkHistData = await movedSdk.listHistory({
+          includeContent: true,
+        });
+        assert.deepStrictEqual(cliHistData, sdkHistData);
+        assert.equal(cliHist.stdout.includes("EDITOR-ONLY-CLI-01"), false);
+        assert.equal(cliHist.stdout.includes(secretToken), false);
+        assert.equal(cliHist.stdout.includes(privateEnvCanary), false);
+        assert.equal(cliHist.stdout.includes("--include-content"), false);
+
+        // Mutually exclusive --config and --graph-id must exit 2.
+        const bothFlags = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--config",
+            "star-tickets.json",
+            "--graph-id",
+            graphId,
+          ],
+          cwd: movedDir,
+          env: envCtx.env,
+        });
+        assert.equal(bothFlags.exitCode, 2);
+
+        // Pagination via --limit and --cursor matches SDK exactly.
+        const page1Res = await runSourceCliCommand({
+          args: ["tickets", "history", "--limit", "2"],
+          cwd: movedDir,
+          env: envCtx.env,
+        });
+        assert.equal(page1Res.exitCode, 0, page1Res.stderr);
+        const page1 = parseJson<{
+          readonly items: ReadonlyArray<{ readonly observationId: string }>;
+          readonly nextCursor?: string;
+        }>(page1Res.stdout).data;
+        assert.equal(page1.items.length, 2);
+        assert.ok(page1.nextCursor !== undefined);
+
+        const page2Res = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--limit",
+            "2",
+            "--cursor",
+            page1.nextCursor,
+          ],
+          cwd: movedDir,
+          env: envCtx.env,
+        });
+        assert.equal(page2Res.exitCode, 0, page2Res.stderr);
+        const page2 = parseJson<{
+          readonly items: ReadonlyArray<{ readonly observationId: string }>;
+        }>(page2Res.stdout).data;
+        assert.deepStrictEqual(
+          [...page1.items, ...page2.items].map((obs) => obs.observationId),
+          sdkHistData.items.slice(0, 4).map((obs) => obs.observationId),
+        );
+
+        // Copy to fresh STAR_STATE_DIR: current state readable, history empty.
+        cpSync(movedDir, copiedDir, { recursive: true });
+        const freshEnv = { ...envCtx.env, STAR_STATE_DIR: freshStateDir };
+        const freshHist = await runSourceCliCommand({
+          args: ["tickets", "history"],
+          cwd: copiedDir,
+          env: freshEnv,
+        });
+        assert.equal(freshHist.exitCode, 0, freshHist.stderr);
+        assert.deepStrictEqual(
+          parseJson<{ readonly items: readonly unknown[] }>(freshHist.stdout)
+            .data.items,
+          [],
+        );
+
+        // Delete original worktree completely; --graph-id still returns full history in original stateDir.
+        rmSync(movedDir, { recursive: true, force: true });
+        const afterDelete = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--graph-id",
+            graphId,
+            "--ticket",
+            "02",
+            "--include-content",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(afterDelete.exitCode, 0, afterDelete.stderr);
+        const afterDeleteData = parseJson<{
+          readonly ticketGraphId?: string;
+          readonly ticketId?: string;
+          readonly items: ReadonlyArray<{ readonly operation: string }>;
+        }>(afterDelete.stdout).data;
+        assert.equal(afterDeleteData.ticketGraphId, graphId);
+        assert.equal(afterDeleteData.ticketId, "02");
+        assert.deepStrictEqual(
+          afterDeleteData.items.map((obs) => obs.operation),
+          ["status", "deps", "create"],
+        );
+
+        const afterDeleteText = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--graph-id",
+            graphId,
+            "--ticket",
+            "02",
+            "--include-content",
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(afterDeleteText.exitCode, 0, afterDeleteText.stderr);
+        assert.equal(afterDeleteText.stdout.includes(graphId), true);
+        assert.equal(afterDeleteText.stdout.includes("open -> resolved"), true);
+        assert.equal(afterDeleteText.stdout.includes("Initial body 02."), true);
+
+        // Corrupt stateDir: CLI write keeps file, exits 0, reports historyRecorded=false & historyGap in structured and text output.
+        writeFileSync(
+          path.join(corruptStateDir, "tickets.sqlite"),
+          "corrupt-sqlite-bytes",
+          "utf8",
+        );
+        const corruptEnv = { ...envCtx.env, STAR_STATE_DIR: corruptStateDir };
+        const gapWriteRes = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "create",
+            "--id",
+            "09",
+            "--status",
+            "open",
+            "--body",
+            "# Gap ticket\n",
+            "--output",
+            "text",
+          ],
+          cwd: copiedDir,
+          env: corruptEnv,
+        });
+        assert.equal(gapWriteRes.exitCode, 0, gapWriteRes.stderr);
+        assert.equal(
+          gapWriteRes.stdout.includes("HistoryRecorded: false"),
+          true,
+        );
+        assert.equal(
+          gapWriteRes.stdout.includes("TICKET_HISTORY_CORRUPT"),
+          true,
+        );
+        assert.equal(existsSync(path.join(copiedDir, "issues", "09.md")), true);
+
+        const corruptHistRes = await runSourceCliCommand({
+          args: ["tickets", "history", "--graph-id", graphId],
+          cwd: envCtx.repoDir,
+          env: corruptEnv,
+        });
+        assert.equal(corruptHistRes.exitCode, 1);
+        assert.equal(
+          parseJson<{ readonly code: string }>(corruptHistRes.stderr).data.code,
+          "TICKET_HISTORY_CORRUPT",
+        );
+
+        // No daemon state files or socket created anywhere.
+        assert.equal(existsSync(envCtx.socketPath), false);
+        assert.equal(
+          readdirSync(envCtx.stateDir).some(
+            (name) =>
+              name === "star.sqlite" ||
+              name === "node-identity.json" ||
+              name === "config.json",
+          ),
+          false,
+        );
       });
     },
   );

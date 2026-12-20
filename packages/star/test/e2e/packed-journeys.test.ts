@@ -435,10 +435,13 @@ import {
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type InitTicketGraphResult,
+  type ListTicketHistoryResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsClient,
   type TicketGraphIssue,
+  type TicketHistoryGap,
+  type TicketHistoryObservation,
   type TicketListFilter,
   type UpdateTicketDepsResult,
   type UpdateTicketStatusResult,
@@ -581,6 +584,13 @@ async function exerciseTypes(): Promise<void> {
     const firstTurnSummary: TurnSummary | undefined = turnsPage.items[0];
     void firstTurnSummary?.hasPromptText;
     void firstTurnSummary?.hasResultText;
+    void firstTurnSummary?.replyDeliveryStatus;
+    void firstTurnSummary?.replyDeliveryDetail;
+    void firstTurnSummary?.observationGaps;
+    void turnsPage.archiveSync;
+    void invokedAndWaited.archiveSync;
+    void invokedAndWaited.turn.replyDeliveryStatus;
+    void invokedAndWaited.turn.observationGaps;
     if (ss.latestTurn !== undefined) {
       const ts: TurnStatusResponse = await client.getTurnStatus({
         turnId: ss.latestTurn.turnId,
@@ -719,6 +729,17 @@ async function exerciseTypes(): Promise<void> {
       blockedBy: [],
     });
   void depsUpdated.afterBlockedBy;
+  void depsUpdated.historyRecorded;
+  const maybeGap: TicketHistoryGap | undefined = depsUpdated.historyGap;
+  void maybeGap;
+  const historyPage: ListTicketHistoryResult = await ticketsClient.listHistory({
+    graphId: initializedGraph.ticketGraphId,
+    ticketId: "01",
+    includeContent: true,
+    limit: 10,
+  });
+  const firstObs: TicketHistoryObservation | undefined = historyPage.items[0];
+  void firstObs?.factId;
   try {
     await ticketsClient.showTicket({ ticketId: "missing" });
   } catch (error) {
@@ -1013,7 +1034,7 @@ void client.configureNode({ hubUrl: "http://127.0.0.1:4310", ingestToken: "tok",
           path.join(consumerDir, "verify-runtime.mjs"),
           `import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
@@ -1134,9 +1155,10 @@ const setupSchema = JSON.parse(execFileSync(packedBin, ["setup", "--schema=input
 assert.equal("authOnly" in setupSchema.input.inputSchema.properties, false);
 
 // A3. Pure local ticket graph alternating CLI and @boringparts/star/tickets SDK without node config, daemon, harnesses, or Hub.
+const ticketStateDir = path.join(path.dirname(repoDir), "packed-tickets-state");
 const ticketEnv = {
   ...process.env,
-  STAR_STATE_DIR: untouchedStateDir,
+  STAR_STATE_DIR: ticketStateDir,
   STAR_SOCKET_PATH: untouchedSocketPath,
 };
 const ticketProjectDir = path.join(path.dirname(repoDir), "packed-tickets-project");
@@ -1149,6 +1171,7 @@ const ticketInitOut = JSON.parse(
   ),
 );
 assert.equal(ticketInitOut.kind, "data");
+assert.equal(ticketInitOut.data.historyRecorded, true);
 assert.match(ticketInitOut.data.ticketGraphId, /^tg_[0-9a-f]{24}$/u);
 
 const ticketsSdk = createTicketsClient({ cwd: ticketProjectDir, env: ticketEnv });
@@ -1251,8 +1274,48 @@ await assert.rejects(
 );
 assert.equal(readFileSync(sdkTicket.ticket.filePath, "utf8"), editedTicketText);
 
+const packedHistoryCli = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "history", "--ticket", "01", "--include-content"],
+    { cwd: ticketProjectDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+const packedHistorySdk = await ticketsSdk.listHistory({
+  ticketId: "01",
+  includeContent: true,
+});
+assert.deepStrictEqual(packedHistoryCli.data, packedHistorySdk);
+assert.deepStrictEqual(
+  packedHistorySdk.items.map((obs) => obs.operation),
+  ["status", "status", "create"],
+);
+rmSync(ticketProjectDir, { recursive: true, force: true });
+const packedHistoryAfterDelete = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "history", "--graph-id", ticketInitOut.data.ticketGraphId],
+    { cwd: repoDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+assert.equal(
+  packedHistoryAfterDelete.data.ticketGraphId,
+  ticketInitOut.data.ticketGraphId,
+);
+assert.equal(packedHistoryAfterDelete.data.items.length, 7);
+assert.equal(existsSync(path.join(ticketStateDir, "tickets.sqlite")), true);
+assert.equal(
+  readdirSync(ticketStateDir).some(
+    (name) =>
+      name === "star.sqlite" ||
+      name === "node-identity.json" ||
+      name === "config.json",
+  ),
+  false,
+);
+
 const ticketsHelpOut = execFileSync(packedBin, ["tickets", "--help"], {
-  cwd: ticketProjectDir,
+  cwd: repoDir,
   env: ticketEnv,
   encoding: "utf8",
 });
@@ -1263,6 +1326,7 @@ assert.equal(ticketsHelpOut.includes("show"), true);
 assert.equal(ticketsHelpOut.includes("list"), true);
 assert.equal(ticketsHelpOut.includes("status"), true);
 assert.equal(ticketsHelpOut.includes("deps"), true);
+assert.equal(ticketsHelpOut.includes("history"), true);
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 

@@ -22,7 +22,9 @@ import {
   type DaemonStopResult,
   type DispatchOrigin,
   type ExecutionTarget,
+  type ObservationGap,
   type ObservedTarget,
+  type ReplyDeliveryStatus,
   type SessionArchiveSyncStatus,
   type TargetDivergence,
   type Turn,
@@ -56,6 +58,7 @@ import {
   executeTicketsCheckCommand,
   executeTicketsCreateCommand,
   executeTicketsDepsCommand,
+  executeTicketsHistoryCommand,
   executeTicketsInitCommand,
   executeTicketsListCommand,
   executeTicketsShowCommand,
@@ -90,6 +93,7 @@ import {
   presentTicketsCheckText,
   presentTicketsCreateText,
   presentTicketsDepsText,
+  presentTicketsHistoryText,
   presentTicketsInitText,
   presentTicketsListText,
   presentTicketsShowText,
@@ -150,6 +154,8 @@ import {
   ticketsCreateOutputSchema,
   ticketsDepsInputSchema,
   ticketsDepsOutputSchema,
+  ticketsHistoryInputSchema,
+  ticketsHistoryOutputSchema,
   ticketsInitInputSchema,
   ticketsInitOutputSchema,
   ticketsListInputSchema,
@@ -472,6 +478,31 @@ function createStarNotFoundTextFormatter(hint: string) {
   };
 }
 
+function formatReplyDeliveryLine(
+  replyDeliveryStatus: ReplyDeliveryStatus,
+  replyDeliveryDetail?: string,
+): string {
+  return replyDeliveryDetail !== undefined
+    ? `ReplyDelivery: ${replyDeliveryStatus} - ${toSingleSafeLine(replyDeliveryDetail, replyDeliveryDetail)}`
+    : `ReplyDelivery: ${replyDeliveryStatus}`;
+}
+
+function formatTranscriptGapLine(
+  hasTranscriptGap: boolean,
+  observationGaps?: readonly ObservationGap[],
+): string {
+  if (observationGaps === undefined || observationGaps.length === 0) {
+    return `TranscriptGap: ${String(hasTranscriptGap)}`;
+  }
+  const summary = observationGaps
+    .map(
+      (g) =>
+        `${g.scope}:${g.code}(${toSingleSafeLine(g.message, g.code)}${g.omittedBytes !== undefined ? `, omittedBytes=${String(g.omittedBytes)}` : ""})`,
+    )
+    .join("; ");
+  return `TranscriptGap: ${String(hasTranscriptGap)} (${summary})`;
+}
+
 function formatArchiveNoticeLines(archiveNotice?: ArchiveNotice): string[] {
   if (archiveNotice === undefined) {
     return [];
@@ -485,6 +516,12 @@ function formatTurnOutcomeFailureText(payload: {
   readonly sessionId?: string | undefined;
   readonly turnId?: string | undefined;
   readonly status?: string | undefined;
+  readonly replyDeliveryStatus?: ReplyDeliveryStatus | undefined;
+  readonly replyDeliveryDetail?: string | undefined;
+  readonly hasTranscriptGap?: boolean | undefined;
+  readonly observationGaps?: readonly ObservationGap[] | undefined;
+  readonly archiveMode?: AgentSession["archiveMode"] | undefined;
+  readonly archiveSync?: SessionArchiveSyncStatus | undefined;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
   readonly archiveNotice?: ArchiveNotice | undefined;
@@ -493,18 +530,42 @@ function formatTurnOutcomeFailureText(payload: {
   const turnTarget = payload.turnId ?? "<turnId>";
   const sessionSuffix =
     payload.sessionId !== undefined ? ` (session ${payload.sessionId})` : "";
-  return text.lines([
+  const lines: [string, ...string[]] = [
     toSingleSafeLine(
       `Turn ${payload.turnId ?? ""} (${payload.status ?? "failed"}): ${payload.message}`,
       "Turn failed.",
     ),
+  ];
+  if (payload.replyDeliveryStatus !== undefined) {
+    lines.push(
+      formatReplyDeliveryLine(
+        payload.replyDeliveryStatus,
+        payload.replyDeliveryDetail,
+      ),
+    );
+  }
+  if (payload.hasTranscriptGap !== undefined) {
+    lines.push(
+      formatTranscriptGapLine(
+        payload.hasTranscriptGap,
+        payload.observationGaps,
+      ),
+    );
+  }
+  if (payload.archiveSync !== undefined) {
+    lines.push(
+      `ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode ?? payload.archiveSync.archiveMode, payload.archiveSync)}`,
+    );
+  }
+  lines.push(
     ...formatArchiveNoticeLines(payload.archiveNotice),
     ...formatTargetObservationLines({
       observedTarget: payload.observedTarget,
       targetDivergence: payload.targetDivergence,
     }),
     `Next: Inspect diagnostics with 'star status ${turnTarget}' or 'star logs ${turnTarget}'${sessionSuffix}.`,
-  ]);
+  );
+  return text.lines(lines);
 }
 
 function buildWorkspaceStatusLines(
@@ -609,6 +670,26 @@ function buildTicketFailurePayload(failure: {
     details.cyclePath.every((entry) => typeof entry === "string")
       ? { cyclePath: details.cyclePath }
       : {}),
+    ...(typeof details.fileWritten === "boolean"
+      ? { fileWritten: details.fileWritten }
+      : {}),
+    ...(typeof details.historyRecorded === "boolean"
+      ? { historyRecorded: details.historyRecorded }
+      : {}),
+    ...(typeof details.historyGap === "object" &&
+    details.historyGap !== null &&
+    "code" in details.historyGap &&
+    typeof details.historyGap.code === "string" &&
+    "message" in details.historyGap &&
+    typeof details.historyGap.message === "string"
+      ? {
+          historyGap: {
+            code: details.historyGap.code,
+            message: details.historyGap.message,
+          },
+        }
+      : {}),
+    ...(Array.isArray(details.items) ? { items: details.items } : {}),
   };
 }
 
@@ -1240,13 +1321,18 @@ function buildAcceptedTurnText(payload: {
   readonly sessionId: string;
   readonly turnId: string;
   readonly status: string;
+  readonly replyDeliveryStatus: ReplyDeliveryStatus;
+  readonly replyDeliveryDetail?: string | undefined;
+  readonly hasTranscriptGap: boolean;
+  readonly observationGaps?: readonly ObservationGap[] | undefined;
   readonly executionTarget: ExecutionTarget;
   readonly effortSelection: string;
   readonly workspace: Workspace;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
-  readonly archiveMode: string;
+  readonly archiveMode: AgentSession["archiveMode"];
   readonly archiveHubUrl?: string | undefined;
+  readonly archiveSync?: SessionArchiveSyncStatus | undefined;
   readonly archiveNotice?: ArchiveNotice | undefined;
   readonly allowNestedDispatch?: boolean | undefined;
   readonly dispatchOrigin?: DispatchOrigin | undefined;
@@ -1255,9 +1341,14 @@ function buildAcceptedTurnText(payload: {
     payload.allowNestedDispatch !== undefined
       ? ` | NestedDispatch: ${String(payload.allowNestedDispatch)}`
       : "";
-  return text.lines([
+  const lines: [string, ...string[]] = [
     `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: ${payload.status}`,
-    `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}${nestedLabel}`,
+    formatReplyDeliveryLine(
+      payload.replyDeliveryStatus,
+      payload.replyDeliveryDetail,
+    ),
+    formatTranscriptGapLine(payload.hasTranscriptGap, payload.observationGaps),
+    `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}${nestedLabel}`,
     ...formatDispatchOriginLines(payload.dispatchOrigin),
     ...formatArchiveNoticeLines(payload.archiveNotice),
     ...formatTargetObservationLines({
@@ -1265,20 +1356,26 @@ function buildAcceptedTurnText(payload: {
       targetDivergence: payload.targetDivergence,
     }),
     ...buildWorkspaceStatusLines(payload.workspace),
-  ]);
+  ];
+  return text.lines(lines);
 }
 
 function buildCompletedTurnText(payload: {
   readonly sessionId: string;
   readonly turnId: string;
+  readonly replyDeliveryStatus: ReplyDeliveryStatus;
+  readonly replyDeliveryDetail?: string | undefined;
+  readonly hasTranscriptGap: boolean;
+  readonly observationGaps?: readonly ObservationGap[] | undefined;
   readonly executionTarget: ExecutionTarget;
   readonly effortSelection?: string | undefined;
   readonly workspace: Workspace;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
   readonly resultText?: string | undefined;
-  readonly archiveMode: string;
+  readonly archiveMode: AgentSession["archiveMode"];
   readonly archiveHubUrl?: string | undefined;
+  readonly archiveSync?: SessionArchiveSyncStatus | undefined;
   readonly archiveNotice?: ArchiveNotice | undefined;
   readonly allowNestedDispatch?: boolean | undefined;
   readonly dispatchOrigin?: DispatchOrigin | undefined;
@@ -1287,7 +1384,7 @@ function buildCompletedTurnText(payload: {
     payload.allowNestedDispatch !== undefined
       ? ` | NestedDispatch: ${String(payload.allowNestedDispatch)}`
       : "";
-  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}${nestedLabel}`;
+  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}${nestedLabel}`;
   const requestedLine =
     payload.effortSelection !== undefined
       ? [
@@ -1301,12 +1398,20 @@ function buildCompletedTurnText(payload: {
     targetDivergence: payload.targetDivergence,
   });
   const workspaceLines = buildWorkspaceStatusLines(payload.workspace);
-  const replyLines = toSafeTextLines(
-    payload.resultText,
-    "(No text result returned.)",
-  );
+  const emptyFallback =
+    payload.replyDeliveryStatus === "delivery_failed"
+      ? "(Reply delivery failed; see ReplyDelivery detail above.)"
+      : payload.replyDeliveryStatus === "unknown"
+        ? "(Reply delivery status is unknown; cannot confirm whether harness returned a reply body.)"
+        : "(No reply body returned by harness.)";
+  const replyLines = toSafeTextLines(payload.resultText, emptyFallback);
   return text.lines([
     header,
+    formatReplyDeliveryLine(
+      payload.replyDeliveryStatus,
+      payload.replyDeliveryDetail,
+    ),
+    formatTranscriptGapLine(payload.hasTranscriptGap, payload.observationGaps),
     ...originLines,
     ...noticeLines,
     ...requestedLine,
@@ -1332,6 +1437,10 @@ function presentInvokeOrSendResult<
         readonly sessionId: string;
         readonly turnId: string;
         readonly status: TurnStatus;
+        readonly replyDeliveryStatus: ReplyDeliveryStatus;
+        readonly replyDeliveryDetail?: string;
+        readonly hasTranscriptGap: boolean;
+        readonly observationGaps?: ObservationGap[];
         readonly executionTarget: ExecutionTarget;
         readonly effortSelection: AgentSession["effortSelection"];
         readonly workspace: Workspace;
@@ -1339,6 +1448,7 @@ function presentInvokeOrSendResult<
         readonly targetDivergence?: TargetDivergence;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
+        readonly archiveSync?: SessionArchiveSyncStatus;
         readonly archiveNotice?: ArchiveNotice;
         readonly allowNestedDispatch: boolean;
         readonly dispatchOrigin?: DispatchOrigin;
@@ -1349,6 +1459,10 @@ function presentInvokeOrSendResult<
         readonly sessionId: string;
         readonly turnId: string;
         readonly status: "completed";
+        readonly replyDeliveryStatus: ReplyDeliveryStatus;
+        readonly replyDeliveryDetail?: string;
+        readonly hasTranscriptGap: boolean;
+        readonly observationGaps?: ObservationGap[];
         readonly executionTarget: ExecutionTarget;
         readonly effortSelection: AgentSession["effortSelection"];
         readonly workspace: Workspace;
@@ -1357,6 +1471,7 @@ function presentInvokeOrSendResult<
         readonly resultText?: string;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
+        readonly archiveSync?: SessionArchiveSyncStatus;
         readonly archiveNotice?: ArchiveNotice;
         readonly allowNestedDispatch: boolean;
         readonly dispatchOrigin?: DispatchOrigin;
@@ -1393,6 +1508,11 @@ function presentInvokeOrSendResult<
         readonly sessionId: string;
         readonly turnId: string;
         readonly status: TurnStatus;
+        readonly replyDeliveryStatus: ReplyDeliveryStatus;
+        readonly replyDeliveryDetail?: string;
+        readonly hasTranscriptGap: boolean;
+        readonly observationGaps?: ObservationGap[];
+        readonly archiveSync?: SessionArchiveSyncStatus;
         readonly observedTarget?: ObservedTarget;
         readonly targetDivergence?: TargetDivergence;
         readonly archiveNotice?: ArchiveNotice;
@@ -1464,6 +1584,14 @@ function presentInvokeOrSendResult<
       sessionId: result.session.sessionId,
       turnId: result.turn.turnId,
       status: result.turn.status,
+      replyDeliveryStatus: result.turn.replyDeliveryStatus,
+      ...(result.turn.replyDeliveryDetail !== undefined
+        ? { replyDeliveryDetail: result.turn.replyDeliveryDetail }
+        : {}),
+      hasTranscriptGap: result.turn.hasTranscriptGap,
+      ...(result.turn.observationGaps !== undefined
+        ? { observationGaps: [...result.turn.observationGaps] }
+        : {}),
       executionTarget: result.session.executionTarget,
       effortSelection: result.session.effortSelection,
       workspace: result.session.workspace,
@@ -1476,6 +1604,9 @@ function presentInvokeOrSendResult<
       archiveMode: result.session.archiveMode,
       ...(result.session.archiveHubUrl !== undefined
         ? { archiveHubUrl: result.session.archiveHubUrl }
+        : {}),
+      ...(result.archiveSync !== undefined
+        ? { archiveSync: result.archiveSync }
         : {}),
       ...(result.archiveNotice !== undefined
         ? { archiveNotice: result.archiveNotice }
@@ -1494,6 +1625,14 @@ function presentInvokeOrSendResult<
       sessionId: result.session.sessionId,
       turnId: result.turn.turnId,
       status: "completed",
+      replyDeliveryStatus: result.turn.replyDeliveryStatus,
+      ...(result.turn.replyDeliveryDetail !== undefined
+        ? { replyDeliveryDetail: result.turn.replyDeliveryDetail }
+        : {}),
+      hasTranscriptGap: result.turn.hasTranscriptGap,
+      ...(result.turn.observationGaps !== undefined
+        ? { observationGaps: [...result.turn.observationGaps] }
+        : {}),
       executionTarget: result.session.executionTarget,
       effortSelection: result.session.effortSelection,
       workspace: result.session.workspace,
@@ -1509,6 +1648,9 @@ function presentInvokeOrSendResult<
       archiveMode: result.session.archiveMode,
       ...(result.session.archiveHubUrl !== undefined
         ? { archiveHubUrl: result.session.archiveHubUrl }
+        : {}),
+      ...(result.archiveSync !== undefined
+        ? { archiveSync: result.archiveSync }
         : {}),
       ...(result.archiveNotice !== undefined
         ? { archiveNotice: result.archiveNotice }
@@ -1535,6 +1677,17 @@ function presentInvokeOrSendResult<
     sessionId: result.session.sessionId,
     turnId: result.turn.turnId,
     status: result.turn.status,
+    replyDeliveryStatus: result.turn.replyDeliveryStatus,
+    ...(result.turn.replyDeliveryDetail !== undefined
+      ? { replyDeliveryDetail: result.turn.replyDeliveryDetail }
+      : {}),
+    hasTranscriptGap: result.turn.hasTranscriptGap,
+    ...(result.turn.observationGaps !== undefined
+      ? { observationGaps: [...result.turn.observationGaps] }
+      : {}),
+    ...(result.archiveSync !== undefined
+      ? { archiveSync: result.archiveSync }
+      : {}),
     ...(result.turn.observedTarget !== undefined
       ? { observedTarget: result.turn.observedTarget }
       : {}),
@@ -2545,6 +2698,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
             readonly blockedByUnknown?: boolean | undefined;
             readonly timedOut?: boolean | undefined;
             readonly turns: readonly Turn[];
+            readonly archiveSyncBySessionId?:
+              | Readonly<Record<string, SessionArchiveSyncStatus>>
+              | undefined;
           }) => {
             const counts: Record<string, number> = {
               completed: 0,
@@ -2599,6 +2755,19 @@ function createStarCliContract(identity: CliCommandIdentity) {
               lines.push(
                 `${turn.turnId} (${turn.sessionId}): ${turn.status}${suffix}`,
               );
+              lines.push(
+                `  ${formatReplyDeliveryLine(turn.replyDeliveryStatus, turn.replyDeliveryDetail)}`,
+              );
+              lines.push(
+                `  ${formatTranscriptGapLine(turn.hasTranscriptGap, turn.observationGaps)}`,
+              );
+              const sessionSync =
+                payload.archiveSyncBySessionId?.[turn.sessionId];
+              if (sessionSync !== undefined) {
+                lines.push(
+                  `  ArchiveSync: ${formatSessionArchiveSyncSummary(sessionSync.archiveMode, sessionSync)}`,
+                );
+              }
               lines.push(
                 ...formatTargetObservationLines({
                   observedTarget: turn.observedTarget,
@@ -2781,6 +2950,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         `Latest Turn ${payload.latestTurn.turnId}: ${payload.latestTurn.status}`,
                       );
                       lines.push(
+                        formatReplyDeliveryLine(
+                          payload.latestTurn.replyDeliveryStatus,
+                          payload.latestTurn.replyDeliveryDetail,
+                        ),
+                      );
+                      lines.push(
+                        formatTranscriptGapLine(
+                          payload.latestTurn.hasTranscriptGap,
+                          payload.latestTurn.observationGaps,
+                        ),
+                      );
+                      lines.push(
                         ...formatDispatchOriginLines(
                           payload.latestTurn.dispatchOrigin,
                           "LatestTurnDispatchOrigin",
@@ -2832,6 +3013,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       ...formatDispatchOriginLines(
                         payload.session.dispatchOrigin,
                         "SessionDispatchOrigin",
+                      ),
+                      formatReplyDeliveryLine(
+                        payload.turn.replyDeliveryStatus,
+                        payload.turn.replyDeliveryDetail,
+                      ),
+                      formatTranscriptGapLine(
+                        payload.turn.hasTranscriptGap,
+                        payload.turn.observationGaps,
                       ),
                       formatSessionFollowUpLine(payload.session),
                       `RequestedTarget: ${formatRequestedTargetSummary(payload.turn.requestedTarget, payload.turn.effortSelection)}`,
@@ -3219,6 +3408,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 items: [...res.data.items],
                 ...(res.data.nextCursor !== undefined
                   ? { nextCursor: res.data.nextCursor }
+                  : {}),
+                ...(res.data.archiveSync !== undefined
+                  ? { archiveSync: res.data.archiveSync }
                   : {}),
               });
             },
@@ -5572,10 +5764,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "tickets",
         description:
-          "Initialize, check, create, inspect, list, and update local Markdown ticket graphs.",
+          "Initialize, check, create, inspect, list, update, and query local history for Markdown ticket graphs.",
         helpSupplement: text.lines([
           "Local-only operation:",
-          "  All `star tickets` subcommands read and write only the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  All `star tickets` subcommands read and write the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`, storing local operation history outside the project in `<stateDir>/tickets.sqlite`. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  Queries (`check`, `list`, `show`, `history`) are strictly read-only and never add history observations.",
           "  Ticket IDs are preserved verbatim as strings (leading zeros matter: `01` and `1` are distinct tickets). References inside ticket bodies (paths, URLs, commit hashes) are preserved unchanged and never accessed.",
           "  Legacy Tickets 2.0 configurations and ticket files lacking `id` are rejected with `UNSUPPORTED_LEGACY_TICKET_FORMAT` without modifying original files.",
           "  Run `star tickets --schema` for this group directory or `star tickets <subcommand> --schema` for a command summary.",
@@ -6526,6 +6719,168 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   updated: presentTicketsDepsText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsHistory")({
+        kind: "command",
+        parent: "tickets",
+        name: "history",
+        description:
+          "Query local ticket graph or single-ticket observation history without adding new records.",
+        helpSupplement: text.lines([
+          "Strictly read-only: reads `<stateDir>/tickets.sqlite` without starting a daemon or adding observations.",
+          "Use `--config <path>` (default: `star-tickets.json` in cwd) or `--graph-id <id>` (mutually exclusive) so history remains queryable even after moving or deleting the original worktree.",
+          "Pass `--ticket <ticketId>` to filter to one exact ticket ID (leading zeros preserved), `--include-content` to include saved Markdown snapshots, and `--limit`/`--cursor` for opaque cursor pagination.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (mutually exclusive with --graph-id; default: star-tickets.json in cwd).",
+          },
+          graphId: {
+            kind: "valueOption",
+            longOption: "--graph-id",
+            placeholder: "ticketGraphId",
+            description:
+              "Stable ticket graph identifier `tg_*` (mutually exclusive with --config; works after worktree deletion).",
+          },
+          ticket: {
+            kind: "valueOption",
+            longOption: "--ticket",
+            placeholder: "ticketId",
+            description:
+              "Optional exact ticket ID filter (leading zeros preserved).",
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include full saved Markdown snapshots for returned items.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum observations to return per page (1-200, default: 50).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "token",
+            description:
+              "Opaque pagination cursor returned by a previous history query.",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "forbiddenCombination",
+            all: [
+              { kind: "present", field: "config" },
+              { kind: "present", field: "graphId" },
+            ],
+          },
+        ],
+        examples: [
+          {
+            input: {},
+          },
+          {
+            input: {
+              graphId: "tg_0123456789abcdef01234567",
+              ticket: "01",
+              includeContent: true,
+              limit: "20",
+            },
+          },
+        ],
+        input: ticketsHistoryInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                listed: {
+                  description: "Local ticket history page returned",
+                  exitCode: 0,
+                  schema: ticketsHistoryOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph configuration was not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "State directory or history database generation is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description:
+                  "Local ticket history database could not be read or is corrupt",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid history query arguments, ticket ID, limit, or pagination cursor",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsHistoryCommand(
+                dependencies,
+                input,
+              );
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.listed(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  listed: presentTicketsHistoryText,
                 },
                 failures: {
                   managedForbidden: formatFailureTextLine,

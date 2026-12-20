@@ -42,6 +42,7 @@ import {
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type InitTicketGraphResult,
+  type ListTicketHistoryResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsErrorCategory,
@@ -246,6 +247,7 @@ export type InvokeCommandResult =
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveSync?: SessionArchiveSyncStatus;
       readonly archiveNotice?: ArchiveNotice;
     }
   | {
@@ -253,6 +255,7 @@ export type InvokeCommandResult =
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveSync?: SessionArchiveSyncStatus;
       readonly archiveNotice?: ArchiveNotice;
     }
   | RejectionResult
@@ -261,6 +264,7 @@ export type InvokeCommandResult =
       readonly kind: "turn_not_completed";
       readonly session: AgentSession;
       readonly turn: Turn;
+      readonly archiveSync?: SessionArchiveSyncStatus;
       readonly archiveNotice?: ArchiveNotice;
     };
 
@@ -272,12 +276,14 @@ async function runDispatchCommand(options: {
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveSync?: SessionArchiveSyncStatus;
     readonly archiveNotice?: ArchiveNotice;
   }>;
   readonly onWait: (client: ReturnType<typeof createStarClient>) => Promise<{
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveSync?: SessionArchiveSyncStatus;
     readonly archiveNotice?: ArchiveNotice;
   }>;
 }): Promise<InvokeCommandResult> {
@@ -295,6 +301,9 @@ async function runDispatchCommand(options: {
         session: accepted.session,
         turn: accepted.turn,
         idempotentReplay: accepted.reused,
+        ...(accepted.archiveSync !== undefined
+          ? { archiveSync: accepted.archiveSync }
+          : {}),
         ...(accepted.archiveNotice !== undefined
           ? { archiveNotice: accepted.archiveNotice }
           : {}),
@@ -307,6 +316,9 @@ async function runDispatchCommand(options: {
         session: settled.session,
         turn: settled.turn,
         idempotentReplay: settled.reused,
+        ...(settled.archiveSync !== undefined
+          ? { archiveSync: settled.archiveSync }
+          : {}),
         ...(settled.archiveNotice !== undefined
           ? { archiveNotice: settled.archiveNotice }
           : {}),
@@ -316,6 +328,9 @@ async function runDispatchCommand(options: {
       kind: "turn_not_completed",
       session: settled.session,
       turn: settled.turn,
+      ...(settled.archiveSync !== undefined
+        ? { archiveSync: settled.archiveSync }
+        : {}),
       ...(settled.archiveNotice !== undefined
         ? { archiveNotice: settled.archiveNotice }
         : {}),
@@ -2182,6 +2197,33 @@ export function executeTicketsDepsCommand(
       ...(input.config !== undefined ? { configPath: input.config } : {}),
       ticketId: input.ticketId,
       blockedBy: input.clear ? [] : input.set,
+    }),
+  );
+}
+
+export function executeTicketsHistoryCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly config?: string | undefined;
+    readonly graphId?: string | undefined;
+    readonly ticket?: string | undefined;
+    readonly includeContent?: boolean | undefined;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
+  },
+): Promise<TicketsCliResult<ListTicketHistoryResult>> {
+  const limit =
+    input.limit !== undefined ? Number.parseInt(input.limit, 10) : undefined;
+  return runTicketsSdkCall(deps, (client) =>
+    client.listHistory({
+      ...(input.config !== undefined ? { configPath: input.config } : {}),
+      ...(input.graphId !== undefined ? { graphId: input.graphId } : {}),
+      ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),
+      ...(input.includeContent !== undefined
+        ? { includeContent: input.includeContent }
+        : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
     }),
   );
 }

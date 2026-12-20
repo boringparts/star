@@ -256,8 +256,49 @@ export default defineConfig({
               {
                 name: "node:sqlite",
                 message:
-                  "Ticket graph core must remain independent of node:sqlite (reserved for future history-store.ts).",
+                  "Ticket graph core must remain independent of node:sqlite (use history-store.ts).",
               },
+              {
+                name: "hono",
+                message: "Ticket graph module must not depend on hono.",
+              },
+              {
+                name: "@hono/node-server",
+                message:
+                  "Ticket graph module must not depend on @hono/node-server.",
+              },
+            ],
+            patterns: [
+              {
+                group: [
+                  "**/cli/**",
+                  "**/cli.ts",
+                  "**/main.ts",
+                  "**/client/**",
+                  "**/rpc/**",
+                  "**/daemon/**",
+                  "**/storage/**",
+                  "**/worktree/**",
+                  "**/adapters/**",
+                  "**/sync/**",
+                ],
+                message:
+                  "Ticket graph module must stay strictly local and decoupled from daemon, RPC, client, CLI, storage, worktree, adapters, and sync layers.",
+              },
+              restrictApiRuntimeImport,
+            ],
+          },
+        ],
+      },
+    },
+    {
+      // Dedicated local ticket history store loads node:sqlite lazily without starting a daemon.
+      files: ["src/tickets/history-store.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            paths: [
               {
                 name: "hono",
                 message: "Ticket graph module must not depend on hono.",
