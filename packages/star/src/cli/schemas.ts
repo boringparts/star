@@ -4,6 +4,7 @@ import {
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
   attachmentIdSchema,
+  createTicketResultSchema,
   daemonStatusResultSchema,
   daemonStopBlockerSchema,
   daemonStopResultSchema,
@@ -13,8 +14,10 @@ import {
   entryIdSchema,
   executionTargetSchema,
   harnessSchema,
+  initTicketGraphResultSchema,
   isoTimestampSchema,
   ledgerPageResponseSchema,
+  listTicketsResultSchema,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
   milestoneControlEventSchema,
@@ -32,7 +35,10 @@ import {
   sessionIdSchema,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
+  showTicketResultSchema,
   targetDivergenceSchema,
+  ticketIdSchema,
+  ticketStatusSchema,
   toolCallDetailResponseSchema,
   toolCallIdSchema,
   toolsPageResponseSchema,
@@ -442,4 +448,46 @@ export const exportOutputSchema = z.object({
   externalReferencesCount: z.number().int().nonnegative(),
   totalAttachmentBytes: z.number().int().nonnegative(),
   attachmentPaths: z.array(z.string().min(1)),
+});
+
+export const ticketsInitInputSchema = z.object({
+  config: z.string().min(1).optional(),
+  ticketsDir: z.string().min(1).default("issues"),
+  completedStatus: z.array(ticketStatusSchema).min(1),
+});
+
+export const ticketsInitOutputSchema = initTicketGraphResultSchema;
+
+export const ticketsCreateInputSchema = z.object({
+  config: z.string().min(1).optional(),
+  id: ticketIdSchema.optional(),
+  status: ticketStatusSchema,
+  blockedBy: z.array(ticketIdSchema).default([]),
+  body: z.string().optional(),
+  bodyStdin: z.boolean().default(false),
+  filename: z.string().min(1).optional(),
+});
+
+export const ticketsCreateOutputSchema = createTicketResultSchema;
+
+export const ticketsShowInputSchema = z.object({
+  ticketId: ticketIdSchema,
+  config: z.string().min(1).optional(),
+});
+
+export const ticketsShowOutputSchema = showTicketResultSchema;
+
+export const ticketsListInputSchema = z.object({
+  config: z.string().min(1).optional(),
+});
+
+export const ticketsListOutputSchema = listTicketsResultSchema;
+
+export const ticketFailurePayloadSchema = z.object({
+  code: z.string().min(1),
+  message: z.string().min(1),
+  configPath: z.string().min(1).optional(),
+  ticketGraphId: z.string().min(1).optional(),
+  ticketId: z.string().min(1).optional(),
+  filePath: z.string().min(1).optional(),
 });

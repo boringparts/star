@@ -52,6 +52,10 @@ import {
   executeSendCommand,
   executeSetupCommand,
   executeStatusCommand,
+  executeTicketsCreateCommand,
+  executeTicketsInitCommand,
+  executeTicketsListCommand,
+  executeTicketsShowCommand,
   executeToolCommand,
   executeToolsCommand,
   executeTranscriptCommand,
@@ -63,6 +67,7 @@ import {
   type InvokeCommandResult,
   type SetupCommandResult,
   type StarCliDependencies,
+  type TicketsCliFailure,
 } from "./cli/handlers.ts";
 import {
   presentDoctorText,
@@ -78,6 +83,10 @@ import {
   presentMilestoneLine,
   presentModelsText,
   presentQuotaText,
+  presentTicketsCreateText,
+  presentTicketsInitText,
+  presentTicketsListText,
+  presentTicketsShowText,
 } from "./cli/presenters.ts";
 import {
   attachmentFailurePayloadSchema,
@@ -127,6 +136,15 @@ import {
   setupInputSchema,
   setupOutputSchema,
   statusInputSchema,
+  ticketFailurePayloadSchema,
+  ticketsCreateInputSchema,
+  ticketsCreateOutputSchema,
+  ticketsInitInputSchema,
+  ticketsInitOutputSchema,
+  ticketsListInputSchema,
+  ticketsListOutputSchema,
+  ticketsShowInputSchema,
+  ticketsShowOutputSchema,
   toolInputSchema,
   toolOutputSchema,
   toolsInputSchema,
@@ -486,6 +504,85 @@ function formatFailureTextString(payload: {
     `[${payload.code}] ${payload.message}${actionSuffix}`,
     "Request failed.",
   );
+}
+
+function buildTicketFailurePayload(failure: {
+  readonly code: string;
+  readonly message: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+}) {
+  const details = failure.details ?? {};
+  return {
+    code: failure.code,
+    message: failure.message,
+    ...(typeof details.configPath === "string"
+      ? { configPath: details.configPath }
+      : {}),
+    ...(typeof details.ticketGraphId === "string"
+      ? { ticketGraphId: details.ticketGraphId }
+      : {}),
+    ...(typeof details.ticketId === "string"
+      ? { ticketId: details.ticketId }
+      : {}),
+    ...(typeof details.filePath === "string"
+      ? { filePath: details.filePath }
+      : {}),
+  };
+}
+
+function mapTicketCommandFailure<
+  TManaged,
+  TUnsupported,
+  TConflict,
+  TStorage,
+  TRejected,
+  TNotFound = TRejected,
+>(
+  failure: TicketsCliFailure,
+  outcome: {
+    readonly failure: {
+      readonly managedForbidden: (payload: {
+        readonly code: string;
+        readonly message: string;
+      }) => TManaged;
+      readonly notFound?: (
+        payload: ReturnType<typeof buildTicketFailurePayload>,
+      ) => TNotFound;
+      readonly unsupportedFormat: (
+        payload: ReturnType<typeof buildTicketFailurePayload>,
+      ) => TUnsupported;
+      readonly conflict: (
+        payload: ReturnType<typeof buildTicketFailurePayload>,
+      ) => TConflict;
+      readonly storageError: (
+        payload: ReturnType<typeof buildTicketFailurePayload>,
+      ) => TStorage;
+      readonly rejected: (
+        payload: ReturnType<typeof buildTicketFailurePayload>,
+      ) => TRejected;
+    };
+  },
+): TManaged | TNotFound | TUnsupported | TConflict | TStorage | TRejected {
+  const payload = buildTicketFailurePayload(failure);
+  switch (failure.category) {
+    case "managed_forbidden":
+      return outcome.failure.managedForbidden({
+        code: failure.code,
+        message: failure.message,
+      });
+    case "not_found":
+      return outcome.failure.notFound !== undefined
+        ? outcome.failure.notFound(payload)
+        : outcome.failure.rejected(payload);
+    case "unsupported_format":
+      return outcome.failure.unsupportedFormat(payload);
+    case "state_conflict":
+      return outcome.failure.conflict(payload);
+    case "storage_error":
+      return outcome.failure.storageError(payload);
+    case "invalid_argument":
+      return outcome.failure.rejected(payload);
+  }
 }
 
 function formatFailureTextLine(payload: {
@@ -5332,6 +5429,554 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   nodeConflict: formatFailureTextLine,
                   configConflict: formatFailureTextLine,
                   unresponsive: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      tickets: {
+        kind: "commandGroup",
+        parent: "star",
+        name: "tickets",
+        description:
+          "Initialize, create, inspect, and list local Markdown ticket graphs.",
+        helpSupplement: text.lines([
+          "Local-only operation:",
+          "  All `star tickets` subcommands read and write only the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  Ticket IDs are preserved verbatim as strings (leading zeros matter: `01` and `1` are distinct tickets). References inside ticket bodies (paths, URLs, commit hashes) are preserved unchanged and never accessed.",
+          "  Legacy Tickets 2.0 configurations and ticket files lacking `id` are rejected with `UNSUPPORTED_LEGACY_TICKET_FORMAT` without modifying original files.",
+          "  Run `star tickets --schema` for this group directory or `star tickets <subcommand> --schema` for a command summary.",
+        ]),
+      },
+
+      ...define.command("ticketsInit")({
+        kind: "command",
+        parent: "tickets",
+        name: "init",
+        description:
+          "Initialize a new local Markdown ticket graph configuration and tickets directory.",
+        helpSupplement: text.lines([
+          "Creates a new Star ticket graph configuration with a unique stable `ticketGraphId` (`tg_*`), normalized `ticketsDir`, and caller-declared `completedStatuses`.",
+          "Refuses to overwrite an existing graph config or adopt a legacy Tickets 2.0 configuration or ticket file.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+          ticketsDir: {
+            kind: "valueOption",
+            longOption: "--tickets-dir",
+            placeholder: "relPath",
+            description:
+              "Relative POSIX directory for ticket Markdown files (default: issues).",
+          },
+          completedStatus: {
+            kind: "repeatableOption",
+            longOption: "--completed-status",
+            placeholder: "status",
+            description:
+              "Status value that counts as completed in this graph (repeat to add multiple; at least one required).",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "count",
+            fields: ["completedStatus"],
+            min: 1,
+          },
+        ],
+        examples: [
+          {
+            input: {
+              ticketsDir: "issues",
+              completedStatus: ["resolved"],
+            },
+          },
+          {
+            input: {
+              config: "custom-tickets.json",
+              ticketsDir: "docs/issues",
+              completedStatus: ["done", "closed"],
+            },
+          },
+        ],
+        input: ticketsInitInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                initialized: {
+                  description: "Ticket graph initialized",
+                  exitCode: 0,
+                  schema: ticketsInitOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Existing legacy Tickets 2.0 configuration or ticket file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description: "Ticket graph configuration already exists",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description: "Filesystem read or write failed",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description: "Invalid ticket graph initialization input",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsInitCommand(dependencies, input);
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.initialized(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  initialized: presentTicketsInitText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsCreate")({
+        kind: "command",
+        parent: "tickets",
+        name: "create",
+        description:
+          "Create a single Markdown ticket with an explicit or auto-assigned ticket ID.",
+        helpSupplement: text.lines([
+          "Writes a single Markdown file with explicit string `id` (preserving leading zeros), `status`, and `blocked_by` frontmatter.",
+          "Fails without modifying existing files if the requested ticket ID or target filename already exists. Body references (paths, URLs, commit hashes) are preserved verbatim and never accessed.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+          id: {
+            kind: "valueOption",
+            longOption: "--id",
+            placeholder: "ticketId",
+            description:
+              "Explicit ticket ID (leading zeros preserved; auto-assigned when omitted).",
+          },
+          status: {
+            kind: "valueOption",
+            longOption: "--status",
+            placeholder: "status",
+            description: "Initial status string for the ticket.",
+          },
+          blockedBy: {
+            kind: "repeatableOption",
+            longOption: "--blocked-by",
+            placeholder: "ticketId",
+            description:
+              "Direct prerequisite ticket ID (repeat for multiple prerequisites).",
+          },
+          body: {
+            kind: "valueOption",
+            longOption: "--body",
+            placeholder: "markdown",
+            description:
+              "Markdown body text for the ticket (mutually exclusive with --body-stdin).",
+          },
+          bodyStdin: {
+            kind: "flag",
+            longOption: "--body-stdin",
+            description:
+              "Read raw Markdown ticket body verbatim from piped or redirected stdin (mutually exclusive with --body).",
+          },
+          filename: {
+            kind: "valueOption",
+            longOption: "--filename",
+            placeholder: "relPath",
+            description:
+              "Optional relative POSIX '.md' path inside ticketsDir (default: <id>.md).",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "count",
+            fields: ["status"],
+            min: 1,
+            max: 1,
+          },
+          {
+            kind: "count",
+            fields: ["body", "bodyStdin"],
+            max: 1,
+          },
+        ],
+        examples: [
+          {
+            input: {
+              id: "01",
+              status: "open",
+              body: "# First ticket\n",
+            },
+          },
+          {
+            input: {
+              status: "open",
+              blockedBy: ["01"],
+              bodyStdin: true,
+            },
+          },
+        ],
+        input: ticketsCreateInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                created: {
+                  description: "Ticket Markdown file created",
+                  exitCode: 0,
+                  schema: ticketsCreateOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph configuration was not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration or ticket file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "Ticket ID or target file already exists, or graph has duplicate IDs",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description: "Filesystem read or write failed",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              aborted: {
+                description: "Reading ticket body from stdin was aborted",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid ticket input, config, or existing ticket Markdown",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsCreateCommand(
+                dependencies,
+                input,
+              );
+              if (res.kind === "aborted") {
+                return outcome.failure.aborted({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.created(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  created: presentTicketsCreateText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
+                  aborted: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsShow")({
+        kind: "command",
+        parent: "tickets",
+        name: "show",
+        description:
+          "Read a single ticket by exact ticket ID without rewriting any file.",
+        helpSupplement: text.lines([
+          "Strictly read-only: scans `ticketsDir` recursively by frontmatter `id` (leading zeros preserved: `01` and `1` are distinct) so tickets remain addressable after edits, title changes, or moves inside `ticketsDir`.",
+        ]),
+        fields: {
+          ticketId: {
+            kind: "positional",
+            placeholder: "ticketId",
+            description: "Exact ticket ID (leading zeros preserved).",
+          },
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+        },
+        examples: [
+          {
+            input: {
+              ticketId: "01",
+            },
+          },
+        ],
+        input: ticketsShowInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                found: {
+                  description: "Ticket record read from disk",
+                  exitCode: 0,
+                  schema: ticketsShowOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph config or ticket ID was not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration or ticket file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description: "Duplicate ticket ID detected in graph",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description: "Filesystem read failed",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid ticket ID, config, or ticket Markdown file",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsShowCommand(dependencies, input);
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.found(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  found: presentTicketsShowText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsList")({
+        kind: "command",
+        parent: "tickets",
+        name: "list",
+        description:
+          "List all tickets in a local ticket graph without rewriting any file.",
+        helpSupplement: text.lines([
+          "Strictly read-only: scans `ticketsDir` recursively and fails loudly on missing, legacy, malformed, or duplicate ticket entries rather than returning an empty list.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+        },
+        examples: [
+          {
+            input: {},
+          },
+          {
+            input: {
+              config: "custom-tickets.json",
+            },
+          },
+        ],
+        input: ticketsListInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                listed: {
+                  description: "Ticket list read from disk",
+                  exitCode: 0,
+                  schema: ticketsListOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph configuration was not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration or ticket file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description: "Duplicate ticket ID detected in graph",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description: "Filesystem read failed",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description: "Invalid config or ticket Markdown file",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsListCommand(dependencies, input);
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.listed(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  listed: presentTicketsListText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
                   rejected: formatFailureTextLine,
                 },
               }),

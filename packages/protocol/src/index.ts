@@ -9,4 +9,5 @@ export * from "./milestone.ts";
 export * from "./usage.ts";
 export * from "./diagnostics.ts";
 export * from "./export.ts";
+export * from "./tickets.ts";
 export * from "./rpc-payloads.ts";

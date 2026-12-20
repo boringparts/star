@@ -1,13 +1,17 @@
 import { text } from "@boringparts/cli-contract";
 import {
   transcriptRecordSchema,
+  type CreateTicketResult,
   type DoctorResponse,
+  type InitTicketGraphResult,
   type LedgerPageResponse,
+  type ListTicketsResult,
   type MilestoneEvent,
   type ModelsResponse,
   type QuotaResponse,
   type QuotaSnapshot,
   type QuotaWindow,
+  type ShowTicketResult,
   type ToolCallDetailResponse,
   type ToolCallSection,
   type ToolsPageResponse,
@@ -907,6 +911,73 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
   }
   if (payload.nextCursor !== undefined) {
     lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
+export function presentTicketsInitText(payload: InitTicketGraphResult) {
+  return text.lines([
+    `TicketGraph: ${payload.ticketGraphId}`,
+    `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
+    `TicketsDir: ${toSingleSafeLine(payload.ticketsDir, "issues")}`,
+    `CompletedStatuses: ${payload.completedStatuses.map((status) => toSingleSafeLine(status, "-")).join(", ")}`,
+  ]);
+}
+
+export function presentTicketsCreateText(payload: CreateTicketResult) {
+  const blocked =
+    payload.ticket.blockedBy.length > 0
+      ? payload.ticket.blockedBy.join(", ")
+      : "none";
+  return text.lines([
+    `TicketGraph: ${payload.ticketGraphId}`,
+    `Ticket: ${payload.ticket.id} status=${toSingleSafeLine(payload.ticket.status, "-")} completed=${String(payload.ticket.completed)}`,
+    `BlockedBy: ${toSingleSafeLine(blocked, "none")}`,
+    `File: ${toSingleSafeLine(payload.ticket.filePath, "-")}`,
+  ]);
+}
+
+export function presentTicketsShowText(payload: ShowTicketResult) {
+  const blocked =
+    payload.ticket.blockedBy.length > 0
+      ? payload.ticket.blockedBy.join(", ")
+      : "none";
+  const lines: [string, ...string[]] = [
+    `TicketGraph: ${payload.ticketGraphId}`,
+    `Ticket: ${payload.ticket.id} status=${toSingleSafeLine(payload.ticket.status, "-")} completed=${String(payload.ticket.completed)}`,
+    `BlockedBy: ${toSingleSafeLine(blocked, "none")}`,
+    `File: ${toSingleSafeLine(payload.ticket.filePath, "-")}`,
+  ];
+  if (payload.ticket.title !== undefined) {
+    lines.push(`Title: ${toSingleSafeLine(payload.ticket.title, "-")}`);
+  }
+  if (payload.ticket.body.length > 0) {
+    lines.push("");
+    lines.push(...toSafeTextLines(payload.ticket.body, ""));
+  }
+  return text.lines(lines);
+}
+
+export function presentTicketsListText(payload: ListTicketsResult) {
+  const lines: [string, ...string[]] = [
+    `TicketGraph: ${payload.ticketGraphId} count=${String(payload.items.length)}`,
+    `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
+    `CompletedStatuses: ${payload.completedStatuses.map((status) => toSingleSafeLine(status, "-")).join(", ")}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No tickets found.");
+  } else {
+    for (const item of payload.items) {
+      const blocked =
+        item.blockedBy.length > 0 ? item.blockedBy.join(",") : "none";
+      const titlePart =
+        item.title !== undefined
+          ? `  title=${toSingleSafeLine(item.title, "-")}`
+          : "";
+      lines.push(
+        `  ${item.id}  status=${toSingleSafeLine(item.status, "-")}  completed=${String(item.completed)}  blockedBy=${toSingleSafeLine(blocked, "none")}${titlePart}  file=${toSingleSafeLine(item.filePath, "-")}`,
+      );
+    }
   }
   return text.lines(lines);
 }

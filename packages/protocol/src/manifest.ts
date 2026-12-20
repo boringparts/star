@@ -17,6 +17,7 @@ export const protocolBuildManifest = {
     "session",
     "sha256",
     "target",
+    "tickets",
     "transcript",
     "usage",
     "workspace",
