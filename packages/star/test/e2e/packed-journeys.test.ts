@@ -439,11 +439,13 @@ import {
   type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
+  type ForkTicketGraphIdResult,
   type InitTicketGraphResult,
   type ListTicketHistoryResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsClient,
+  type SyncTicketGraphResult,
   type TicketBatchIssue,
   type TicketGraphIssue,
   type TicketHistoryGap,
@@ -766,12 +768,21 @@ async function exerciseTypes(): Promise<void> {
   void maybeGap;
   const historyPage: ListTicketHistoryResult = await ticketsClient.listHistory({
     graphId: initializedGraph.ticketGraphId,
+    copyRoot: "/tmp",
     ticketId: "01",
     includeContent: true,
     limit: 10,
   });
   const firstObs: TicketHistoryObservation | undefined = historyPage.items[0];
   void firstObs?.factId;
+  void firstObs?.details?.manifestTicketIds;
+  const forkedGraph: ForkTicketGraphIdResult =
+    await ticketsClient.forkGraphId();
+  void forkedGraph.previousTicketGraphId;
+  const syncedGraph: SyncTicketGraphResult = await ticketsClient.syncGraph();
+  void syncedGraph.complete;
+  void syncedGraph.manifestTicketIds;
+  void syncedGraph.gaps;
   try {
     await ticketsClient.showTicket({ ticketId: "missing" });
   } catch (error) {
@@ -1124,6 +1135,11 @@ for (const args of [
   ["attachment", "att_x", "--out", path.join(repoDir, "never.bin")],
   ["export", "--session", "ses_x", "--out", path.join(repoDir, "never-export")],
   ["ledger", "ses_x"],
+  ["setup", "--no-hub"],
+  ["daemon", "status"],
+  ["daemon", "stop"],
+  ["-p", "tickets"],
+  ["--", "tickets", "list"],
 ]) {
   const res = spawnSync(packedBin, args, {
     cwd: repoDir,
@@ -1146,9 +1162,62 @@ for (const args of [
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 
+// A1. Under STAR_MANAGED=1 without nested dispatch, packed star tickets CLI and @boringparts/star/tickets SDK both work without starting the daemon.
+const managedTicketStateDir = path.join(path.dirname(repoDir), "packed-managed-tickets-state");
+const managedTicketDir = path.join(path.dirname(repoDir), "packed-managed-tickets-project");
+mkdirSync(managedTicketDir, { recursive: true });
+const managedTicketEnv = {
+  ...process.env,
+  STAR_MANAGED: "1",
+  STAR_STATE_DIR: managedTicketStateDir,
+  STAR_SOCKET_PATH: untouchedSocketPath,
+};
+assert.equal(
+  execFileSync(packedBin, ["tickets", "--help"], {
+    cwd: managedTicketDir,
+    env: managedTicketEnv,
+    encoding: "utf8",
+  }).includes("init"),
+  true,
+);
+execFileSync(packedBin, ["tickets", "--schema"], {
+  cwd: managedTicketDir,
+  env: managedTicketEnv,
+  encoding: "utf8",
+});
+execFileSync(
+  packedBin,
+  ["tickets", "init", "--tickets-dir", "issues", "--completed-status", "resolved"],
+  { cwd: managedTicketDir, env: managedTicketEnv, encoding: "utf8" },
+);
+const managedTicketsSdk = createTicketsClient({
+  cwd: managedTicketDir,
+  env: managedTicketEnv,
+});
+const managedTicket = await managedTicketsSdk.createTicket({
+  id: "06",
+  status: "open",
+  body: "# Packed Managed Ticket\\n",
+});
+assert.equal(managedTicket.ticket.id, "06");
+const managedTicketCliStatus = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "status", "06", "--status", "resolved"],
+    { cwd: managedTicketDir, env: managedTicketEnv, encoding: "utf8" },
+  ),
+);
+assert.equal(managedTicketCliStatus.data.items[0].completed, true);
+assert.equal((await managedTicketsSdk.showTicket({ ticketId: "06" })).ticket.status, "resolved");
+assert.equal(existsSync(untouchedStateDir), false);
+assert.equal(existsSync(untouchedSocketPath), false);
+assert.equal(existsSync(path.join(managedTicketStateDir, "star.sqlite")), false);
+assert.equal(existsSync(path.join(managedTicketStateDir, "config.json")), false);
+
 // A2. Packed CLI --help / --schema contract parity (without starting daemon).
 const rootHelpOut = execFileSync(packedBin, ["--help"], { cwd: repoDir, encoding: "utf8" });
 assert.equal(rootHelpOut.includes("STAR_MANAGED"), true);
+assert.equal(rootHelpOut.includes("star tickets"), true);
 assert.equal(rootHelpOut.includes("daemon status"), true);
 assert.equal(rootHelpOut.includes("doctor --no-refresh"), true);
 
@@ -1335,6 +1404,48 @@ assert.equal(
   ticketInitOut.data.ticketGraphId,
 );
 assert.equal(packedHistoryAfterDelete.data.items.length, 7);
+
+// Exercise replica sync, history --replica, and fork-id on a fresh copy without starting a daemon.
+const packedReplicaDir = path.join(path.dirname(repoDir), "packed-tickets-replica");
+const packedReplicaSdk = createTicketsClient({ cwd: packedReplicaDir, env: ticketEnv });
+await packedReplicaSdk.initGraph({ ticketsDir: "issues", completedStatuses: ["resolved"] });
+await packedReplicaSdk.createTicket({ id: "01", status: "open", body: "# Replica One\\n" });
+const packedSyncOut = JSON.parse(
+  execFileSync(packedBin, ["tickets", "sync"], {
+    cwd: packedReplicaDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.equal(packedSyncOut.data.complete, true);
+assert.equal(packedSyncOut.data.completeness, "complete");
+assert.deepStrictEqual(packedSyncOut.data.manifestTicketIds, ["01"]);
+const packedReplicaHistory = JSON.parse(
+  execFileSync(
+    packedBin,
+    [
+      "tickets",
+      "history",
+      "--graph-id",
+      packedSyncOut.data.ticketGraphId,
+      "--replica",
+      packedReplicaDir,
+    ],
+    { cwd: repoDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+assert.equal(packedReplicaHistory.data.copyRoot, packedReplicaDir);
+const packedForkOut = JSON.parse(
+  execFileSync(packedBin, ["tickets", "fork-id"], {
+    cwd: packedReplicaDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.notEqual(packedForkOut.data.ticketGraphId, packedSyncOut.data.ticketGraphId);
+assert.equal(packedForkOut.data.previousTicketGraphId, packedSyncOut.data.ticketGraphId);
+rmSync(packedReplicaDir, { recursive: true, force: true });
+
 assert.equal(existsSync(path.join(ticketStateDir, "tickets.sqlite")), true);
 assert.equal(
   readdirSync(ticketStateDir).some(
@@ -1359,6 +1470,8 @@ assert.equal(ticketsHelpOut.includes("list"), true);
 assert.equal(ticketsHelpOut.includes("status"), true);
 assert.equal(ticketsHelpOut.includes("deps"), true);
 assert.equal(ticketsHelpOut.includes("history"), true);
+assert.equal(ticketsHelpOut.includes("fork-id"), true);
+assert.equal(ticketsHelpOut.includes("sync"), true);
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 

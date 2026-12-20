@@ -59,11 +59,13 @@ import {
   executeTicketsCheckCommand,
   executeTicketsCreateCommand,
   executeTicketsDepsCommand,
+  executeTicketsForkIdCommand,
   executeTicketsHistoryCommand,
   executeTicketsInitCommand,
   executeTicketsListCommand,
   executeTicketsShowCommand,
   executeTicketsStatusCommand,
+  executeTicketsSyncCommand,
   executeToolCommand,
   executeToolsCommand,
   executeTranscriptCommand,
@@ -96,11 +98,13 @@ import {
   presentTicketsCheckText,
   presentTicketsCreateText,
   presentTicketsDepsText,
+  presentTicketsForkIdText,
   presentTicketsHistoryText,
   presentTicketsInitText,
   presentTicketsListText,
   presentTicketsShowText,
   presentTicketsStatusText,
+  presentTicketsSyncText,
 } from "./cli/presenters.ts";
 import {
   attachmentFailurePayloadSchema,
@@ -160,6 +164,8 @@ import {
   ticketsCreateOutputSchema,
   ticketsDepsInputSchema,
   ticketsDepsOutputSchema,
+  ticketsForkIdInputSchema,
+  ticketsForkIdOutputSchema,
   ticketsHistoryInputSchema,
   ticketsHistoryOutputSchema,
   ticketsInitInputSchema,
@@ -170,6 +176,8 @@ import {
   ticketsShowOutputSchema,
   ticketsStatusInputSchema,
   ticketsStatusOutputSchema,
+  ticketsSyncInputSchema,
+  ticketsSyncOutputSchema,
   toolInputSchema,
   toolOutputSchema,
   toolsInputSchema,
@@ -229,6 +237,10 @@ function isRestrictedManagedCommand(command: string): boolean {
   return (
     command === "setup" || command === "daemon" || /^daemon[A-Z]/u.test(command)
   );
+}
+
+function isTicketsCommandId(command: string): boolean {
+  return command === "tickets" || /^tickets[A-Z]/u.test(command);
 }
 
 function formatRequestedTargetSummary(
@@ -1841,7 +1853,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Dispatch and manage local agent sessions across coding harnesses.",
         helpSupplement: text.lines([
           "Managed caller boundary:",
-          "  STAR_MANAGED=1 (or active managed session identity) rejects all `star` commands, queries, and discovery flags before option parsing (`MANAGED_RECURSION_FORBIDDEN`, exit 1, structured JSON on stderr). Managed sub-agents cannot call `star` recursively and must report back to the outer caller.",
+          "  In a managed session (`STAR_MANAGED=1` or active managed session identity), `star tickets` commands (including `star tickets --help` and `star tickets --schema`) are allowed by default for local ticket graph reads and writes without `--allow-nested-dispatch`. Session control commands require a session created with `--allow-nested-dispatch` and verifiable session credentials. `setup`, `daemon`, and `star-hub` are always rejected, and unauthorized commands or top-level discovery flags (`--help`, `--version`, `--schema`) fail before option parsing with `MANAGED_RECURSION_FORBIDDEN` (exit 1, structured JSON on stderr).",
           "",
           "Daemon activation:",
           "  Strictly passive commands (`doctor --no-refresh`, `daemon status`, `daemon stop`, and `setup`) never start a stopped daemon (`setup` hot-applies only when a daemon is already running). All other subcommands connect to or auto-start the local node daemon.",
@@ -5661,7 +5673,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Passive node configuration:",
           "  Atomically updates single-hub node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
-          "  `--no-hub` immediately pauses reporting and heartbeats (new sessions stay `local_only`) while retaining queued outbox items, preserving existing sessions' immutable archive destinations, and reporting `retainedHubUrl`, `pendingOutboxCount`, `activeArchivedSessionIds`, and `retainedArchivedWorktreeSessionIds`. While unfinished work remains for the original Hub, switching to a different `--hub-url` fails with `HUB_SWITCH_BLOCKED` even when paused; updating the token for the same `--hub-url` succeeds immediately.",
+          "  `--no-hub` immediately pauses reporting and heartbeats (new sessions stay `local_only`) while retaining queued archive uploads, preserving existing sessions' immutable archive destinations, and reporting the retained Hub URL, pending upload count, open archived session IDs, and retained archived worktree session IDs. While unfinished work remains for the original Hub, switching to a different `--hub-url` fails with `HUB_SWITCH_BLOCKED` even when paused; updating the token for the same `--hub-url` succeeds immediately.",
           "  `--apply` validates on-disk config.json and applies it if a daemon is running (validating silently on disk when stopped). Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
@@ -5841,6 +5853,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Local-only operation:",
           "  All `star tickets` subcommands read and write the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`, storing local operation history outside the project in `<stateDir>/tickets.sqlite`. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  Managed sub-agents (`STAR_MANAGED=1`) may run `star tickets` directly without `--allow-nested-dispatch`; doing so never grants session control, `setup`/`daemon` access, or `star-hub` access.",
           "  Queries (`check`, `list`, `show`, `history`) are strictly read-only and never add history observations.",
           "  Ticket IDs are preserved verbatim as strings (leading zeros matter: `01` and `1` are distinct tickets). References inside ticket bodies (paths, URLs, commit hashes) are preserved unchanged and never accessed.",
           "  Legacy Tickets 2.0 configurations and ticket files lacking `id` are rejected with `UNSUPPORTED_LEGACY_TICKET_FORMAT` without modifying original files.",
@@ -6965,7 +6978,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Strictly read-only: reads `<stateDir>/tickets.sqlite` without starting a daemon or adding observations.",
           "Use `--config <path>` (default: `star-tickets.json` in cwd) or `--graph-id <id>` (mutually exclusive) so history remains queryable even after moving or deleting the original worktree.",
-          "Pass `--ticket <ticketId>` to filter to one exact ticket ID (leading zeros preserved), `--include-content` to include saved Markdown snapshots, and `--limit`/`--cursor` for opaque cursor pagination.",
+          "Pass `--replica <copyRoot>` to filter observations to a single replica directory, `--ticket <ticketId>` to filter to one exact ticket ID (leading zeros preserved), `--include-content` to include saved Markdown snapshots, and `--limit`/`--cursor` for opaque cursor pagination.",
         ]),
         fields: {
           config: {
@@ -6981,6 +6994,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
             placeholder: "ticketGraphId",
             description:
               "Stable ticket graph identifier `tg_*` (mutually exclusive with --config; works after worktree deletion).",
+          },
+          replica: {
+            kind: "valueOption",
+            longOption: "--replica",
+            placeholder: "copyRoot",
+            description:
+              "Optional replica copy root directory filter (resolved against cwd).",
           },
           ticket: {
             kind: "valueOption",
@@ -7117,6 +7137,230 @@ function createStarCliContract(identity: CliCommandIdentity) {
           };
         },
       }),
+
+      ...define.command("ticketsForkId")({
+        kind: "command",
+        parent: "tickets",
+        name: "fork-id",
+        description:
+          "Assign a new ticketGraphId to a copied graph config without altering tickets or original history.",
+        helpSupplement: text.lines([
+          "Replaces only `ticketGraphId` in the target config file with a fresh `tg_*` identifier.",
+          "All ticket Markdown files, IDs, dependencies, bodies, the original replica, and the original graph's history remain unchanged. Records a `fork_id` observation for the new graph referencing `previousTicketGraphId`.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+        },
+        examples: [
+          {
+            input: {},
+          },
+          {
+            input: {
+              config: "custom-tickets.json",
+            },
+          },
+        ],
+        input: ticketsForkIdInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                forked: {
+                  description: "Ticket graph ID forked cleanly",
+                  exitCode: 0,
+                  schema: ticketsForkIdOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph configuration was not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "State directory or history database generation is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description: "Failed to update ticket graph configuration",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description: "Invalid ticket graph configuration or arguments",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsForkIdCommand(
+                dependencies,
+                input,
+              );
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.forked(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  forked: presentTicketsForkIdText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatTicketFailurePayloadText,
+                  unsupportedFormat: formatTicketFailurePayloadText,
+                  conflict: formatTicketFailurePayloadText,
+                  storageError: formatTicketFailurePayloadText,
+                  rejected: formatTicketFailurePayloadText,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsSync")({
+        kind: "command",
+        parent: "tickets",
+        name: "sync",
+        description:
+          "Explicitly scan a replica and record a graph-wide observation with manifest or gaps.",
+        helpSupplement: text.lines([
+          "Scans the replica's current graph config and all Markdown ticket files without modifying project files.",
+          'When all directories and ticket files are read and valid, records `completeness: "complete"` with `manifestTicketIds` and each ticket\'s full Markdown snapshot at `observedAt`. If any directory, file, format, or duplicate-ID gap occurs, records `completeness: "incomplete"`, omits `manifestTicketIds`, and lists each gap alongside successfully read tickets.',
+          "Read queries never auto-collect editor edits; each `sync` creates a new observation ID and `observedAt` distinct from unknown editor modification times.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+        },
+        examples: [
+          {
+            input: {},
+          },
+          {
+            input: {
+              config: "custom-tickets.json",
+            },
+          },
+        ],
+        input: ticketsSyncInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                synced: {
+                  description: "Ticket graph sync observation recorded",
+                  exitCode: 0,
+                  schema: ticketsSyncOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph configuration was not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "State directory or history database generation is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description: "Failed to read ticket graph configuration",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description: "Invalid ticket graph configuration or arguments",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsSyncCommand(dependencies, input);
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.synced(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  synced: presentTicketsSyncText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatTicketFailurePayloadText,
+                  unsupportedFormat: formatTicketFailurePayloadText,
+                  conflict: formatTicketFailurePayloadText,
+                  storageError: formatTicketFailurePayloadText,
+                  rejected: formatTicketFailurePayloadText,
+                },
+              }),
+            },
+          };
+        },
+      }),
     },
   });
 }
@@ -7135,10 +7379,12 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
     const args = runtime.argv.slice(2);
     if (managedEnv.isManaged) {
       const topLevelCommand = extractTopLevelCommandToken(args);
+      const isAllowedTickets = args[0] === "tickets";
       if (
-        !managedEnv.hasDaemonCredentials ||
-        (topLevelCommand !== undefined &&
-          isRestrictedManagedCommand(topLevelCommand))
+        !isAllowedTickets &&
+        (!managedEnv.hasDaemonCredentials ||
+          (topLevelCommand !== undefined &&
+            isRestrictedManagedCommand(topLevelCommand)))
       ) {
         try {
           await runtime.write(
@@ -7163,7 +7409,9 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
     if (
       managedEnv.isManaged &&
       invocation.kind === "parsed" &&
-      isRestrictedManagedCommand(invocation.command)
+      (isRestrictedManagedCommand(invocation.command) ||
+        (!managedEnv.hasDaemonCredentials &&
+          !isTicketsCommandId(invocation.command)))
     ) {
       try {
         await runtime.write(

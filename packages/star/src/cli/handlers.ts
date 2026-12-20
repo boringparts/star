@@ -46,11 +46,13 @@ import {
   type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
+  type ForkTicketGraphIdResult,
   type InitTicketGraphResult,
   type ListTicketHistoryResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsErrorCategory,
+  type SyncTicketGraphResult,
   type TicketListFilter,
   type UpdateTicketDepsResult,
   type UpdateTicketStatusResult,
@@ -2422,6 +2424,7 @@ export function executeTicketsHistoryCommand(
   input: {
     readonly config?: string | undefined;
     readonly graphId?: string | undefined;
+    readonly replica?: string | undefined;
     readonly ticket?: string | undefined;
     readonly includeContent?: boolean | undefined;
     readonly limit?: string | undefined;
@@ -2434,6 +2437,7 @@ export function executeTicketsHistoryCommand(
     client.listHistory({
       ...(input.config !== undefined ? { configPath: input.config } : {}),
       ...(input.graphId !== undefined ? { graphId: input.graphId } : {}),
+      ...(input.replica !== undefined ? { copyRoot: input.replica } : {}),
       ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),
       ...(input.includeContent !== undefined
         ? { includeContent: input.includeContent }
@@ -2441,5 +2445,31 @@ export function executeTicketsHistoryCommand(
       ...(limit !== undefined ? { limit } : {}),
       ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
     }),
+  );
+}
+
+export function executeTicketsForkIdCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly config?: string | undefined;
+  },
+): Promise<TicketsCliResult<ForkTicketGraphIdResult>> {
+  return runTicketsSdkCall(deps, (client) =>
+    client.forkGraphId(
+      input.config !== undefined ? { configPath: input.config } : {},
+    ),
+  );
+}
+
+export function executeTicketsSyncCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly config?: string | undefined;
+  },
+): Promise<TicketsCliResult<SyncTicketGraphResult>> {
+  return runTicketsSdkCall(deps, (client) =>
+    client.syncGraph(
+      input.config !== undefined ? { configPath: input.config } : {},
+    ),
   );
 }

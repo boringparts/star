@@ -87,6 +87,7 @@ export type RecordTicketObservationInput = {
   readonly copyRoot: string;
   readonly configPath: string;
   readonly completeness: TicketObservationCompleteness;
+  readonly observedAt?: string | undefined;
   readonly gaps?: readonly TicketHistoryGap[] | undefined;
   readonly resultStatus: TicketObservationResultStatus;
   readonly details?: TicketObservationDetails | undefined;
@@ -103,6 +104,7 @@ const historyCursorSchema = z.strictObject({
   v: z.literal(1),
   kind: z.literal("ticket_history"),
   graphId: z.string().min(1),
+  copyRoot: z.string().min(1).nullable(),
   ticketId: z.string().min(1).nullable(),
   observedAt: z.string().min(1),
   rowSeq: z.number().int().positive(),
@@ -551,6 +553,7 @@ function sanitizeObservationDetails(
     targetStatus?: string;
     previousTicketGraphId?: string;
     ticketIds?: string[];
+    manifestTicketIds?: string[];
     refToTicketId?: Record<string, string>;
     error?: TicketHistoryError;
   } = {};
@@ -568,6 +571,9 @@ function sanitizeObservationDetails(
   }
   if (details.ticketIds !== undefined) {
     clean.ticketIds = [...details.ticketIds];
+  }
+  if (details.manifestTicketIds !== undefined) {
+    clean.manifestTicketIds = [...details.manifestTicketIds];
   }
   if (details.refToTicketId !== undefined) {
     const cleanMap: Record<string, string> = {};
@@ -650,11 +656,16 @@ export function recordTicketObservation(
   );
   const observationId = generateObservationId();
   const factId = observationId;
-  const observedAt = new Date().toISOString();
+  const observedAt = input.observedAt ?? new Date().toISOString();
   const cleanDetails = sanitizeObservationDetails(input.details);
   const cleanGaps =
     input.gaps !== undefined && input.gaps.length > 0
-      ? input.gaps.map((gap) => ({ code: gap.code, message: gap.message }))
+      ? input.gaps.map((gap) => ({
+          code: gap.code,
+          ...(gap.filePath !== undefined ? { filePath: gap.filePath } : {}),
+          ...(gap.ticketId !== undefined ? { ticketId: gap.ticketId } : {}),
+          message: gap.message,
+        }))
       : undefined;
 
   let db: DatabaseSync | undefined;
@@ -877,6 +888,7 @@ export function listTicketHistory(
   stateDirRealpath: string,
   options: {
     readonly ticketGraphId: string;
+    readonly copyRoot?: string | undefined;
     readonly ticketId?: string | undefined;
     readonly includeContent?: boolean | undefined;
     readonly limit?: number | undefined;
@@ -903,6 +915,7 @@ export function listTicketHistory(
     if (
       cursorPayload === undefined ||
       cursorPayload.graphId !== options.ticketGraphId ||
+      cursorPayload.copyRoot !== (options.copyRoot ?? null) ||
       cursorPayload.ticketId !== (options.ticketId ?? null)
     ) {
       throw new StarTicketsError({
@@ -918,6 +931,10 @@ export function listTicketHistory(
   const page = withReadOnlyTicketsDb(stateDirRealpath, (db) => {
     const conditions: string[] = ["o.ticket_graph_id = ?"];
     const params: (string | number)[] = [options.ticketGraphId];
+    if (options.copyRoot !== undefined) {
+      conditions.push("o.copy_root = ?");
+      params.push(options.copyRoot);
+    }
     if (options.ticketId !== undefined) {
       conditions.push(
         "EXISTS (SELECT 1 FROM ticket_observation_items fi WHERE fi.observation_id = o.observation_id AND fi.ticket_id = ?)",
@@ -1097,6 +1114,7 @@ export function listTicketHistory(
             v: 1,
             kind: "ticket_history",
             graphId: options.ticketGraphId,
+            copyRoot: options.copyRoot ?? null,
             ticketId: options.ticketId ?? null,
             observedAt: String(lastRow.observed_at),
             rowSeq: Number(lastRow.row_seq),
@@ -1112,6 +1130,7 @@ export function listTicketHistory(
   return {
     ticketGraphId: options.ticketGraphId as `tg_${string}`,
     ...(options.ticketId !== undefined ? { ticketId: options.ticketId } : {}),
+    ...(options.copyRoot !== undefined ? { copyRoot: options.copyRoot } : {}),
     items: page?.items ?? [],
     ...(page?.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
   };

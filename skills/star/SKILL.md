@@ -5,12 +5,12 @@ description: Dispatch, monitor, inspect, or export local coding agent sessions o
 
 # Star
 
-In a managed session (`STAR_MANAGED=1`), report results to the outer caller. All `star` commands—including `--help` and `--schema`—are rejected before option parsing with structured `managedForbidden` JSON (`exit 1`) on stderr.
+In a managed session (`STAR_MANAGED=1`), `star tickets` commands (and `@boringparts/star/tickets`) are allowed by default for local ticket graph reads and writes. Session control commands are only available when the session was created with `--allow-nested-dispatch` and carries verifiable session credentials. `setup`, `daemon`, and `star-hub` are always rejected; unauthorized commands and top-level discovery flags (`--help`, `--schema`, `--version`) fail before option parsing with structured `managedForbidden` JSON (`exit 1`) on stderr.
 
 ## Output, errors, and `--schema` discovery
 
 - Output defaults to `--output structured` JSON (only `structured` and `text` modes exist). Pass `--output text` for concise human-readable diagnostics with actionable `Next:` error hints.
-- Error channels: business/runtime errors follow the selected `--output` mode (`exit 1`); invalid arguments/flags always write structured `usageFailure` JSON (`schemaVersion: "3"`) to stderr and exit `2` even with `--output text`; `STAR_MANAGED=1` always writes structured `managedForbidden` JSON (`exit 1`).
+- Error channels: business/runtime errors follow the selected `--output` mode (`exit 1`); invalid arguments/flags always write structured `usageFailure` JSON (`schemaVersion: "3"`) to stderr and exit `2` even with `--output text`; rejected `STAR_MANAGED=1` invocations always write structured `managedForbidden` JSON (`exit 1`).
 - Discover contracts dynamically instead of guessing:
   - `star --schema` (or `star daemon --schema`): command directory
   - `star <cmd> --schema`: command summary and next selectors

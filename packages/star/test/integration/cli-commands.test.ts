@@ -670,7 +670,7 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
   );
 
   void it(
-    "rejects all star CLI commands and discovery flags under STAR_MANAGED without side effects while stripping Hub tokens from managed harness env",
+    "allows star tickets while rejecting unauthorized session controls, node setup, daemon controls, and top-level discovery flags under STAR_MANAGED without side effects",
     { timeout: 60_000 },
     async (t) => {
       const closedPortServer = http.createServer();
@@ -798,9 +798,29 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
                   "nested",
                 ],
                 ["send", sessionId, "-p", "nested"],
+                ["wait", sessionId],
+                ["interrupt", sessionId],
                 ["close", sessionId],
+                ["kill", sessionId],
+                ["turns", sessionId],
+                ["logs", sessionId],
+                ["tools", sessionId],
+                ["transcript", sessionId],
+                ["ledger", sessionId],
+                [
+                  "export",
+                  "--session",
+                  sessionId,
+                  "--out",
+                  path.join(freshRoot, "never-export"),
+                ],
                 ["setup", "--help"],
                 ["setup", "--no-hub"],
+                ["daemon", "status"],
+                ["daemon", "stop"],
+                ["-p", "tickets"],
+                ["--", "tickets", "list"],
+                ["--output", "text", "tickets", "list"],
               ];
 
               for (const args of blockedInvocations) {
@@ -877,6 +897,120 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
 
               assert.equal(existsSync(untouchedStateDir), false);
               assert.equal(existsSync(untouchedSocket), false);
+
+              // Managed caller without nested dispatch may still run `star tickets` discovery and local CRUD without touching daemon state/socket.
+              const managedTicketsHelp = await runSourceCliCommand({
+                args: ["tickets", "--help"],
+                cwd: envCtx.repoDir,
+                env: managedFreshEnv,
+              });
+              assert.equal(
+                managedTicketsHelp.exitCode,
+                0,
+                managedTicketsHelp.stderr,
+              );
+              assert.match(managedTicketsHelp.stdout, /init/u);
+
+              const managedTicketsSchema = await runSourceCliCommand({
+                args: ["tickets", "--schema"],
+                cwd: envCtx.repoDir,
+                env: managedFreshEnv,
+              });
+              assert.equal(
+                managedTicketsSchema.exitCode,
+                0,
+                managedTicketsSchema.stderr,
+              );
+
+              const managedTicketProjectDir = path.join(
+                freshRoot,
+                "managed-tickets-project",
+              );
+              mkdirSync(managedTicketProjectDir, { recursive: true });
+              const managedTicketStateDir = path.join(
+                freshRoot,
+                "managed-tickets-state",
+              );
+              const managedTicketsEnv = {
+                ...managedFreshEnv,
+                STAR_STATE_DIR: managedTicketStateDir,
+              };
+              const initRes = await runSourceCliCommand({
+                args: [
+                  "tickets",
+                  "init",
+                  "--tickets-dir",
+                  "issues",
+                  "--completed-status",
+                  "resolved",
+                ],
+                cwd: managedTicketProjectDir,
+                env: managedTicketsEnv,
+              });
+              assert.equal(initRes.exitCode, 0, initRes.stderr);
+
+              const createTicketRes = await runSourceCliCommand({
+                args: [
+                  "tickets",
+                  "create",
+                  "--id",
+                  "06",
+                  "--status",
+                  "open",
+                  "--body",
+                  "# Managed Ticket\n",
+                ],
+                cwd: managedTicketProjectDir,
+                env: managedTicketsEnv,
+              });
+              assert.equal(createTicketRes.exitCode, 0, createTicketRes.stderr);
+
+              const showTicketRes = await runSourceCliCommand({
+                args: ["tickets", "show", "06"],
+                cwd: managedTicketProjectDir,
+                env: managedTicketsEnv,
+              });
+              assert.equal(showTicketRes.exitCode, 0, showTicketRes.stderr);
+              assert.equal(
+                parseStructuredData<{
+                  readonly ticket: {
+                    readonly id: string;
+                    readonly status: string;
+                  };
+                }>(showTicketRes.stdout).data.ticket.status,
+                "open",
+              );
+
+              const updateTicketRes = await runSourceCliCommand({
+                args: ["tickets", "status", "06", "--status", "resolved"],
+                cwd: managedTicketProjectDir,
+                env: managedTicketsEnv,
+              });
+              assert.equal(updateTicketRes.exitCode, 0, updateTicketRes.stderr);
+
+              const historyRes = await runSourceCliCommand({
+                args: ["tickets", "history", "--ticket", "06"],
+                cwd: managedTicketProjectDir,
+                env: managedTicketsEnv,
+              });
+              assert.equal(historyRes.exitCode, 0, historyRes.stderr);
+              assert.equal(
+                parseStructuredData<{ readonly items: readonly unknown[] }>(
+                  historyRes.stdout,
+                ).data.items.length,
+                2,
+              );
+
+              assert.equal(existsSync(untouchedStateDir), false);
+              assert.equal(existsSync(untouchedSocket), false);
+              assert.equal(
+                existsSync(path.join(managedTicketStateDir, "star.sqlite")),
+                false,
+              );
+              assert.equal(
+                existsSync(path.join(managedTicketStateDir, "config.json")),
+                false,
+              );
             } finally {
               rmSync(untouchedSockDir, { recursive: true, force: true });
             }
