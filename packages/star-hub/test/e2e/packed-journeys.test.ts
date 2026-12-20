@@ -377,6 +377,7 @@ void test(
         "logs",
         "tools",
         "tool",
+        "tool-history",
         "entry",
         "attachment",
         "diagnostics",
@@ -461,6 +462,17 @@ void test(
             c !== null &&
             "command" in c &&
             c.command === "logs",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "toolHistory" &&
+            "name" in c &&
+            c.name === "tool-history",
         ),
       );
       assert.ok(
@@ -591,6 +603,33 @@ void test(
       assert.match(packedExportHelp, /observedAt/u);
       assert.match(packedExportHelp, /recordsCount: 0/u);
       assert.match(packedExportHelp, /\nExamples\n/u);
+
+      const packedToolHistoryHelp = runExec(
+        packedBin,
+        ["tool-history", "--help"],
+        consumerDir,
+      );
+      assert.match(packedToolHistoryHelp, /--cursor <nextCursor>/u);
+      assert.match(packedToolHistoryHelp, /--limit <n>/u);
+      assert.match(packedToolHistoryHelp, /TOOL_CALL_TURN_MISMATCH/u);
+      assert.match(packedToolHistoryHelp, /\nExamples\n/u);
+
+      const packedToolHistorySchemaRaw: unknown = JSON.parse(
+        runExec(packedBin, ["tool-history", "--schema"], consumerDir),
+      );
+      const packedToolHistorySchema = z
+        .object({
+          schemaVersion: z.literal("7"),
+          outputs: z.object({
+            default: z.literal("structured"),
+            modes: z.object({
+              structured: z.unknown(),
+              text: z.unknown(),
+            }),
+          }),
+        })
+        .parse(packedToolHistorySchemaRaw);
+      assert.equal(packedToolHistorySchema.schemaVersion, "7");
 
       const packedExportInputRaw: unknown = JSON.parse(
         runExec(packedBin, ["export", "--schema=input"], consumerDir),
@@ -789,6 +828,7 @@ void test(
           ["nodes"],
           ["nodes", "--output", "text"],
           ["turn-history", "trn_1"],
+          ["tool-history", "ses_1", "call_1"],
           ["export", "--out", untouchedExportDir],
         ]) {
           const managedRes = spawnSync(packedBin, args, {

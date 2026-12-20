@@ -31,6 +31,7 @@ import {
   executeSessionHistoryCommand,
   executeSessionsCommand,
   executeToolCommand,
+  executeToolHistoryCommand,
   executeToolsCommand,
   executeTranscriptCommand,
   executeTurnCommand,
@@ -53,6 +54,7 @@ import {
   presentSessionHistoryText,
   presentSessionsText,
   presentToolDetailText,
+  presentToolHistoryText,
   presentToolsText,
   presentTranscriptText,
   presentTurnDetailText,
@@ -86,6 +88,8 @@ import {
   sessionHistoryOutputSchema,
   sessionsInputSchema,
   sessionsOutputSchema,
+  toolHistoryInputSchema,
+  toolHistoryOutputSchema,
   toolInputSchema,
   toolOutputSchema,
   toolsInputSchema,
@@ -1362,6 +1366,111 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: { tool: presentToolDetailText },
+                failures: {
+                  notFound: formatFailureLine,
+                  conflict: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("toolHistory")({
+        kind: "command",
+        parent: "starHub",
+        name: "tool-history",
+        description:
+          "List every archived status observation for a tool call in chronological observation order.",
+        helpSupplement: text.lines([
+          "Returns every archived tool_call_observation fact scoped strictly to (sessionId, toolCallId) in ascending (observedAt, factId) order (server default limit=50, max 1000).",
+          "Passing a turn ID verifies exact turn ownership and exits 1 (conflict / TOOL_CALL_TURN_MISMATCH) when the tool call belongs to another turn in the same session.",
+          "Late observations (such as a delayed started frame arriving after completed) remain visible here without regressing the current state returned by `star-hub tool`. Pass nextCursor via --cursor verbatim to continue.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_1",
+              toolCallId: "call_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_1",
+              toolCallId: "call_1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Session ID or turn ID.",
+          },
+          toolCallId: {
+            kind: "positional",
+            placeholder: "toolCallId",
+            description: "Session-scoped tool call identifier.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous tool-history call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of observations per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: toolHistoryInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                toolHistory: {
+                  description:
+                    "Paginated archived tool call state observations in ascending observation order",
+                  exitCode: 0,
+                  schema: toolHistoryOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              conflict: conflictDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeToolHistoryCommand(dependencies, input);
+              if (res.kind === "ok") {
+                return outcome.data.toolHistory(res.data);
+              }
+              const notFoundId =
+                res.serverCode === "TOOL_CALL_NOT_FOUND"
+                  ? input.toolCallId
+                  : input.id;
+              return mapHubFailure(res, outcome, notFoundId);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { toolHistory: presentToolHistoryText },
                 failures: {
                   notFound: formatFailureLine,
                   conflict: formatFailureLine,

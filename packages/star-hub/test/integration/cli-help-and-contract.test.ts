@@ -195,6 +195,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
               command: z.string(),
               name: z.string(),
               kind: z.enum(["group", "command"]),
+              path: z.array(z.string()),
               nextArgv: z.array(z.string()),
             }),
           ),
@@ -205,6 +206,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       for (const child of rootSchema.children) {
         assert.equal(child.kind, "command");
         assert.equal(child.nextArgv[0], child.name);
+        assert.deepStrictEqual(child.path, [child.name]);
         const summaryRun = testRuntime({ args: child.nextArgv });
         assert.equal(await runCli(summaryRun.runtime), 0);
         const summaryDoc = schemaSummaryDocSchema.parse(
