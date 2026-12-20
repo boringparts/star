@@ -438,6 +438,9 @@ export function createDaemonApp(
       hooks?.onShutdownRequested?.();
       return response;
     })
+    .get("/v1/config/hub-work", (c) =>
+      c.json({ hubs: coordinator.getHubWorkSummaries() }, 200),
+    )
     .post(
       "/v1/config/apply",
       zValidator("json", configApplyRequestSchema),

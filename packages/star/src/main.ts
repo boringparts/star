@@ -333,6 +333,8 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Run 'star setup --hub-url <url> --token-stdin' (or 'star setup --node-name <name>' / 'star setup --no-hub') to initialize config.json.",
   NODE_CONFIG_CORRUPT:
     "Fix or re-write config.json via 'star setup --hub-url <url> --token-stdin' (or '--no-hub'), then run 'star setup --apply'.",
+  HUB_SWITCH_BLOCKED:
+    "Close all open archived sessions, reclaim retained archived worktrees, and resume/drain pending outbox entries to the original Hub before switching (or update the token for the original Hub directly).",
   UNAPPLIED_NODE_CONFIG:
     "Run 'star setup --apply' or 'star daemon restart' to activate the updated config.json.",
   NODE_ALREADY_INITIALIZED:
@@ -1129,6 +1131,29 @@ function buildSetupFailurePayload(
     ...(typeof details.requestedNodeId === "string"
       ? { requestedNodeId: details.requestedNodeId }
       : {}),
+    ...(typeof details.lockedHubUrl === "string"
+      ? { lockedHubUrl: details.lockedHubUrl }
+      : {}),
+    ...(typeof details.requestedHubUrl === "string"
+      ? { requestedHubUrl: details.requestedHubUrl }
+      : {}),
+    ...(typeof details.pendingOutboxCount === "number"
+      ? { pendingOutboxCount: details.pendingOutboxCount }
+      : {}),
+    ...(Array.isArray(details.openSessionIds)
+      ? {
+          openSessionIds: details.openSessionIds.filter(
+            (item): item is string => typeof item === "string",
+          ),
+        }
+      : {}),
+    ...(Array.isArray(details.pendingWorktreeSessionIds)
+      ? {
+          pendingWorktreeSessionIds: details.pendingWorktreeSessionIds.filter(
+            (item): item is string => typeof item === "string",
+          ),
+        }
+      : {}),
   };
 }
 
@@ -1193,6 +1218,24 @@ function formatSetupResultText(result: NodeSetupResult) {
     lines.push(`Node ID: ${result.nodeId}`);
   } else if (result.preConfiguredNodeId !== undefined) {
     lines.push(`Pre-configured Node ID: ${result.preConfiguredNodeId}`);
+  }
+  if (result.paused) {
+    if (result.retainedHubUrl !== undefined) {
+      lines.push(`RetainedHub: ${result.retainedHubUrl}`);
+    }
+    if (result.pendingOutboxCount !== undefined) {
+      lines.push(`PendingOutbox: ${String(result.pendingOutboxCount)}`);
+    }
+    if (result.activeArchivedSessionIds !== undefined) {
+      lines.push(
+        `ActiveArchivedSessions: ${result.activeArchivedSessionIds.length > 0 ? result.activeArchivedSessionIds.join(", ") : "none"}`,
+      );
+    }
+    if (result.retainedArchivedWorktreeSessionIds !== undefined) {
+      lines.push(
+        `RetainedArchivedWorktreeSessions: ${result.retainedArchivedWorktreeSessionIds.length > 0 ? result.retainedArchivedWorktreeSessionIds.join(", ") : "none"}`,
+      );
+    }
   }
   lines.push(
     result.daemonRunning
@@ -5618,7 +5661,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Passive node configuration:",
           "  Atomically updates single-hub node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
-          "  `--no-hub` immediately pauses reporting for the node (new sessions stay `local_only` and pending archive uploads stop) while keeping queued archive uploads intact and preserving each existing session's immutable archive destination until reporting to the original Hub resumes.",
+          "  `--no-hub` immediately pauses reporting and heartbeats (new sessions stay `local_only`) while retaining queued outbox items, preserving existing sessions' immutable archive destinations, and reporting `retainedHubUrl`, `pendingOutboxCount`, `activeArchivedSessionIds`, and `retainedArchivedWorktreeSessionIds`. While unfinished work remains for the original Hub, switching to a different `--hub-url` fails with `HUB_SWITCH_BLOCKED` even when paused; updating the token for the same `--hub-url` succeeds immediately.",
           "  `--apply` validates on-disk config.json and applies it if a daemon is running (validating silently on disk when stopped). Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
@@ -5664,7 +5707,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--no-hub",
             description:
-              "Pause node reporting so new sessions stay `local_only` and pending archive uploads stop, while keeping queued uploads until reporting resumes.",
+              "Pause node reporting and heartbeats immediately (new sessions stay `local_only`), keeping queued uploads and the original Hub lock while unfinished work remains, and reporting pending counts and session IDs.",
           },
           apply: {
             kind: "flag",
@@ -5717,7 +5760,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             },
             configConflict: {
               description:
-                "Node configuration file is corrupt or missing on disk",
+                "Node configuration file is corrupt or missing on disk, or Hub switching is blocked by unfinished work",
               exitCode: 1,
               schema: setupFailurePayloadSchema,
             },

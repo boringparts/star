@@ -1616,8 +1616,9 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         assert.match(setupHelp.stdout, /--no-hub/u);
         assert.match(setupHelp.stdout, /pauses reporting/iu);
         assert.match(setupHelp.stdout, /local_only/u);
-        assert.match(setupHelp.stdout, /queued archive uploads/iu);
-        assert.match(setupHelp.stdout, /resumes/iu);
+        assert.match(setupHelp.stdout, /queued outbox items/iu);
+        assert.match(setupHelp.stdout, /retainedHubUrl/u);
+        assert.match(setupHelp.stdout, /HUB_SWITCH_BLOCKED/u);
 
         // 2. `status --help` omits `queued` and matches `--schema=wire:structured` status enum, plus `unknown` resolution docs.
         const statusHelp = await runSourceCliCommand({
