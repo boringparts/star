@@ -29,6 +29,7 @@ import {
   type TranscriptRecord,
   type Turn,
   type UsageLedgerEntry,
+  type WorktreeReclamationFactPayload,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
@@ -79,6 +80,12 @@ export type TestBatchInput = {
     readonly entry: UsageLedgerEntry;
   }[];
   readonly quotaSnapshots?: readonly QuotaSnapshot[];
+  readonly worktreeReclamations?: readonly {
+    readonly factId?: string;
+    readonly sessionId: string;
+    readonly observedAt: string;
+    readonly payload: WorktreeReclamationFactPayload;
+  }[];
   readonly catalog?: RawCatalog;
   readonly diagnostics?: DaemonDiagnostics;
 };
@@ -261,6 +268,18 @@ export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
       }),
     );
   }
+  for (const item of input.worktreeReclamations ?? []) {
+    facts.push(
+      makeFact({
+        factId: item.factId,
+        factType: "worktree_reclamation",
+        nodeId: input.nodeId,
+        observedAt: item.observedAt,
+        subject: { sessionId: item.sessionId },
+        payload: item.payload,
+      }),
+    );
+  }
   return {
     nodeId: input.nodeId,
     sentAt: input.sentAt,
@@ -328,11 +347,15 @@ export type StartedHubServer = {
  * an isolated SQLite DB under `os.tmpdir()`.
  */
 export async function startBuiltHubServer(options?: {
+  readonly dbPath?: string;
   readonly ingestToken?: string;
   readonly readToken?: string;
 }): Promise<StartedHubServer> {
-  const dir = mkdtempSync(path.join(tmpdir(), "star-hub-api-"));
-  const dbPath = path.join(dir, "data", "hub.sqlite");
+  const ownedDir =
+    options?.dbPath === undefined
+      ? mkdtempSync(path.join(tmpdir(), "star-hub-api-"))
+      : undefined;
+  const dbPath = options?.dbPath ?? path.join(ownedDir!, "data", "hub.sqlite");
   const ingestToken = options?.ingestToken ?? TEST_INGEST_TOKEN;
   const readToken = options?.readToken ?? TEST_READ_TOKEN;
   const entry = fileURLToPath(import.meta.resolve("@star/api/server"));
@@ -375,7 +398,9 @@ export async function startBuiltHubServer(options?: {
       }
     }
     server.unref();
-    rmSync(dir, { recursive: true, force: true });
+    if (ownedDir !== undefined) {
+      rmSync(ownedDir, { recursive: true, force: true });
+    }
   };
 
   const onProcessExit = () => {

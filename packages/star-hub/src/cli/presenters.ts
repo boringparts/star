@@ -13,14 +13,11 @@ import {
   type HubNodesResponse,
   type HubQuotasResponse,
   type HubSessionDetailResponse,
-  type HubSessionHistoryPageResponse,
   type HubSessionsResponse,
   type HubTicketGraphsPageResponse,
   type HubTicketHistoryPageResponse,
   type HubTicketObservationDetailResponse,
-  type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
-  type HubTurnHistoryPageResponse,
   type LedgerPageResponse,
   type MilestoneEvent,
   type QuotaSnapshot,
@@ -693,7 +690,7 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
     );
   }
   const inspectTargets = [
-    `star-hub session-history ${s.sessionId}`,
+    `star-hub execution-events --session ${s.sessionId}`,
     `star-hub dispatched ${s.sessionId}`,
     `star-hub turns ${s.sessionId}`,
     ...(payload.latestTurn !== undefined
@@ -711,57 +708,6 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
   return text.lines(lines);
 }
 
-/** Formats paginated `session_state` and `worktree_reclamation` archive facts for a session. */
-export function presentSessionHistoryText(
-  payload: HubSessionHistoryPageResponse,
-) {
-  const lines: [string, ...string[]] = [
-    `SessionHistory: session=${payload.sessionId} count=${String(payload.items.length)}`,
-  ];
-  if (payload.items.length === 0) {
-    lines.push("  (no session history facts recorded)");
-  } else {
-    for (const item of payload.items) {
-      lines.push(
-        `  [${item.factType}] ${item.factId} node=${item.nodeId} observedAt=${item.observedAt} sha256=${item.contentSha256}`,
-      );
-      if (item.factType === "session_state") {
-        const s = item.payload;
-        const ws = s.workspace;
-        lines.push(
-          `    lifecycle=${s.lifecycle} summary=${s.summaryStatus} turns=${String(s.turnCount)} latestTurn=${s.latestTurnId ?? "none"}(${s.latestTurnStatus ?? "none"}) updatedAt=${s.updatedAt}${s.closedAt !== undefined ? ` closedAt=${s.closedAt}` : ""}`,
-        );
-        lines.push(
-          `    workspace mode=${ws.mode} worktreeRetained=${String(ws.worktreeRetained)} keepWorktree=${String(ws.keepWorktree)}${ws.worktreePath !== undefined ? ` path=${toSingleSafeLine(ws.worktreePath, "-")}` : ""}${ws.worktreeRetainedReason !== undefined ? ` reason=${ws.worktreeRetainedReason}` : ""}${ws.reclamation !== undefined ? ` reclaimedAt=${ws.reclamation.reclaimedAt} commit=${ws.reclamation.commitHash} ref=${toSingleSafeLine(ws.reclamation.preservedGitRef, "-")}` : ""}`,
-        );
-        if (ws.worktreeRetainedDetail !== undefined) {
-          lines.push(
-            `    detail=${toSingleSafeLine(ws.worktreeRetainedDetail, "-")}`,
-          );
-        }
-      } else {
-        const p = item.payload;
-        lines.push(
-          `    outcome=${p.outcome} worktreePath=${toSingleSafeLine(p.worktreePath, "-")}${p.repoRoot !== undefined ? ` repoRoot=${toSingleSafeLine(p.repoRoot, "-")}` : ""}${p.baseCommit !== undefined ? ` baseCommit=${p.baseCommit}` : ""}`,
-        );
-        if (p.outcome === "reclaimed") {
-          lines.push(
-            `    reclaimedAt=${p.reclamation.reclaimedAt} commitHash=${p.reclamation.commitHash} preservedGitRef=${toSingleSafeLine(p.reclamation.preservedGitRef, "-")}`,
-          );
-        } else {
-          lines.push(
-            `    retentionReason=${p.retentionReason} retentionDetail=${toSingleSafeLine(p.retentionDetail, "-")}`,
-          );
-        }
-      }
-    }
-  }
-  if (payload.nextCursor !== undefined) {
-    lines.push(`NextCursor: ${payload.nextCursor}`);
-  }
-  return text.lines(lines);
-}
-
 export function presentTurnDetailText(payload: HubTurnDetailResponse) {
   const ctx = payload.sessionContext;
   const t = payload.turn;
@@ -776,7 +722,7 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
     `Counts: toolCalls=${String(payload.toolCallsCount)} transcriptEntries=${String(payload.transcriptEntriesCount)} transcriptGaps=${String(payload.transcriptGapsCount)} milestones=${String(payload.milestonesCount)} usageLedger=${String(payload.usageLedgerCount)}`,
   );
   lines.push(
-    `InspectMore: star-hub turn-history ${t.turnId} | star-hub dispatched ${t.turnId} | star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub tickets history --turn ${t.turnId} | star-hub session ${ctx.sessionId}`,
+    `InspectMore: star-hub execution-events --turn ${t.turnId} | star-hub dispatched ${t.turnId} | star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub tickets history --turn ${t.turnId} | star-hub session ${ctx.sessionId}`,
   );
   return text.lines(lines);
 }
@@ -798,43 +744,6 @@ export function presentDispatchedText(payload: HubDispatchedPageResponse) {
           : " parentTurn=unknown";
       lines.push(
         `  child=${item.childSessionId}${childTurnPart} parent=${item.parentSessionId}${parentTurnPart} node=${item.nodeId} observedAt=${item.observedAt} fact=${item.sourceFactId} childArchived=${String(item.childArchived)}`,
-      );
-    }
-  }
-  if (payload.nextCursor !== undefined) {
-    lines.push(`NextCursor: ${payload.nextCursor}`);
-  }
-  return text.lines(lines);
-}
-
-/** Formats paginated append-only archived observations for a single turn. */
-export function presentTurnHistoryText(payload: HubTurnHistoryPageResponse) {
-  const lines: [string, ...string[]] = [
-    `TurnHistory (archived observations on Hub; excludes unconfirmed node-local state): turn=${payload.turnId} session=${payload.sessionId} count=${String(payload.items.length)}`,
-  ];
-  if (payload.items.length === 0) {
-    lines.push("  No archived turn observations found for this turn.");
-  } else {
-    for (const item of payload.items) {
-      const obs = item.observedTarget;
-      const obsPart =
-        obs !== undefined
-          ? ` observedTarget=[provider=${obs.provider ?? "-"} model=${toSingleSafeLine(obs.model, "-")} effort=${obs.effort ?? "-"} version=${obs.harnessVersion ?? "-"} nativeSession=${obs.nativeSessionId ?? "-"}]`
-          : "";
-      const detailPart =
-        item.replyDeliveryDetail !== undefined
-          ? ` (${toSingleSafeLine(item.replyDeliveryDetail, item.replyDeliveryDetail)})`
-          : "";
-      const errPart =
-        item.error !== undefined
-          ? ` error=${item.error.code}:${toSingleSafeLine(item.error.message, item.error.code)}`
-          : "";
-      const gapsPart =
-        item.observationGaps !== undefined && item.observationGaps.length > 0
-          ? ` observationGaps=[${item.observationGaps.map((g) => `${g.scope}:${g.code}(${toSingleSafeLine(g.message, g.code)})`).join("; ")}]`
-          : "";
-      lines.push(
-        `  ${item.factId} node=${item.nodeId} observedAt=${item.observedAt} #${String(item.turnSeq)} status=${item.status} daemonVersion=${item.daemonVersion !== undefined ? toSingleSafeLine(item.daemonVersion, "-") : "-"} ReplyDelivery: ${item.replyDeliveryStatus}${detailPart} gap=${String(item.hasTranscriptGap)} startedAt=${item.startedAt} endedAt=${item.endedAt ?? "-"} sha256=${item.contentSha256}${obsPart}${errPart}${gapsPart}`,
       );
     }
   }
@@ -1002,30 +911,6 @@ export function presentToolDetailText(payload: ToolCallDetailResponse) {
   return text.lines(lines);
 }
 
-export function presentToolHistoryText(
-  payload: HubToolCallHistoryPageResponse,
-) {
-  const turnLabel =
-    payload.turnId !== undefined ? ` turn=${payload.turnId}` : "";
-  const lines: [string, ...string[]] = [
-    `ToolCallHistory: session=${payload.sessionId}${turnLabel} toolCall=${toSingleSafeLine(payload.toolCallId, "tool")} count=${String(payload.items.length)}`,
-  ];
-  if (payload.items.length === 0) {
-    lines.push("  (no tool call observations recorded)");
-  } else {
-    for (const item of payload.items) {
-      const tc = item.toolCall;
-      lines.push(
-        `  Observation ${item.factId}: observedAt=${item.observedAt} status=${item.status} completeness=${tc.completeness} turn=${item.turnId} parent=${tc.parentToolCallId !== undefined ? toSingleSafeLine(tc.parentToolCallId, "root") : "root"} endedAt=${tc.endedAt ?? "-"} durationMs=${tc.durationMs !== undefined ? String(tc.durationMs) : "-"} inputEntry=${tc.inputEntryId ?? "-"} outputEntry=${tc.outputEntryId ?? "-"}`,
-      );
-    }
-  }
-  if (payload.nextCursor !== undefined) {
-    lines.push(`NextCursor: ${payload.nextCursor}`);
-  }
-  return text.lines(lines);
-}
-
 export function presentTranscriptText(payload: TranscriptPageResponse) {
   const turnLabel =
     payload.turnId !== undefined ? ` turn=${payload.turnId}` : "";
@@ -1153,8 +1038,24 @@ export function presentExecutionEventsText(
     lines.push("  No matching execution events found.");
   } else {
     for (const item of payload.items) {
+      const toolPart =
+        item.toolCallId !== undefined
+          ? ` tool=${toSingleSafeLine(item.toolCallId, "-")}`
+          : "";
+      const statePart =
+        item.factType === "session_state" &&
+        typeof item.payload.lifecycle === "string"
+          ? ` lifecycle=${toSingleSafeLine(item.payload.lifecycle, "-")}`
+          : item.factType === "worktree_reclamation" &&
+              typeof item.payload.outcome === "string"
+            ? ` outcome=${toSingleSafeLine(item.payload.outcome, "-")}`
+            : (item.factType === "turn_observation" ||
+                  item.factType === "tool_call_observation") &&
+                typeof item.payload.status === "string"
+              ? ` status=${toSingleSafeLine(item.payload.status, "-")}`
+              : "";
       lines.push(
-        `  [${item.factType}] ${item.factId} node=${item.nodeId} session=${item.sessionId ?? "-"} turn=${item.turnId ?? "-"} observedAt=${item.observedAt} receivedAt=${item.receivedAt} sha256=${item.contentSha256}`,
+        `  [${item.factType}] ${item.factId} node=${item.nodeId} session=${item.sessionId ?? "-"} turn=${item.turnId ?? "-"}${toolPart}${statePart} observedAt=${item.observedAt} receivedAt=${item.receivedAt} sha256=${item.contentSha256}`,
       );
     }
   }

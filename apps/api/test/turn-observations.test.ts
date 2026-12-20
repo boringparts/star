@@ -10,9 +10,9 @@ import {
   computeArchiveFactContentSha256,
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
+  hubExecutionEventsPageResponseSchema,
   hubIngestBatchAckSchema,
   hubTurnDetailResponseSchema,
-  hubTurnHistoryPageResponseSchema,
   turnsPageResponseSchema,
   type ArchiveFact,
 } from "@star/protocol";
@@ -49,8 +49,8 @@ function makeNormalizedFact(
   };
 }
 
-void describe("Hub v2 GET /api/v2/turns/:turnId/history", () => {
-  void it("paginates out-of-order observations with tie-break order, enforces auth and cursor binding, and keeps current turn state settled", async () => {
+void describe("Hub v2 turn_observation invariants and execution-events readback", () => {
+  void it("paginates out-of-order observations with tie-break order, enforces auth and cursor binding, rejects invariant conflicts, and keeps current turn state settled", async () => {
     const { dir, dbPath } = makeTempDbPath();
     const ingestToken = "ingest-history-secret";
     const readToken = "read-history-secret";
@@ -222,28 +222,44 @@ void describe("Hub v2 GET /api/v2/turns/:turnId/history", () => {
       );
 
       // Auth checks: missing token -> 401, ingest token -> 403.
-      const unauth = await app.request("/api/v2/turns/trn_h1/history");
+      const unauth = await app.request(
+        "/api/v2/execution-events?recordKind=turn_observation&turnId=trn_h1",
+      );
       assert.equal(unauth.status, 401);
       assert.equal(
         unauth.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
-      const forbidden = await app.request("/api/v2/turns/trn_h1/history", {
-        headers: { authorization: `Bearer ${ingestToken}` },
-      });
+      const forbidden = await app.request(
+        "/api/v2/execution-events?recordKind=turn_observation&turnId=trn_h1",
+        {
+          headers: { authorization: `Bearer ${ingestToken}` },
+        },
+      );
       assert.equal(forbidden.status, 403);
       assert.equal(
         forbidden.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
 
-      // Missing turn -> 404 TURN_NOT_FOUND.
-      const missingRes = await app.request(
-        "/api/v2/turns/trn_missing/history",
+      // Missing turn in execution-events -> 200 empty list; turn detail -> 404 TURN_NOT_FOUND.
+      const missingFilterRes = await app.request(
+        "/api/v2/execution-events?recordKind=turn_observation&turnId=trn_missing",
         {
           headers: { authorization: `Bearer ${readToken}` },
         },
       );
+      assert.equal(missingFilterRes.status, 200);
+      assert.deepStrictEqual(
+        hubExecutionEventsPageResponseSchema.parse(
+          await missingFilterRes.json(),
+        ),
+        { items: [] },
+      );
+
+      const missingRes = await app.request("/api/v2/turns/trn_missing", {
+        headers: { authorization: `Bearer ${readToken}` },
+      });
       assert.equal(missingRes.status, 404);
       assert.equal(
         missingRes.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
@@ -256,7 +272,7 @@ void describe("Hub v2 GET /api/v2/turns/:turnId/history", () => {
 
       // Paginate through all 3 observations with limit=1.
       const page1Res = await app.request(
-        "/api/v2/turns/trn_h1/history?limit=1",
+        "/api/v2/execution-events?recordKind=turn_observation&turnId=trn_h1&limit=1",
         {
           headers: { authorization: `Bearer ${readToken}` },
         },
@@ -266,27 +282,26 @@ void describe("Hub v2 GET /api/v2/turns/:turnId/history", () => {
         page1Res.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
-      const page1 = hubTurnHistoryPageResponseSchema.parse(
+      const page1 = hubExecutionEventsPageResponseSchema.parse(
         await page1Res.json(),
       );
-      assert.equal(page1.turnId, "trn_h1");
-      assert.equal(page1.sessionId, "ses_h1");
       assert.equal(page1.items.length, 1);
+      assert.equal(page1.items[0]?.turnId, "trn_h1");
+      assert.equal(page1.items[0]?.sessionId, "ses_h1");
       assert.equal(page1.items[0]?.factId, runningLateA.factId);
-      assert.equal(page1.items[0]?.status, "running");
-      assert.equal(page1.items[0]?.daemonVersion, "0.2.0");
-      assert.equal(page1.items[0]?.replyDeliveryStatus, "pending");
+      assert.equal(page1.items[0]?.payload.status, "running");
+      assert.equal(page1.items[0]?.payload.daemonVersion, "0.2.0");
+      assert.equal(page1.items[0]?.payload.replyDeliveryStatus, "pending");
       assert.ok(page1.nextCursor !== undefined);
 
       // Cursor from trn_h1 must be rejected for another turnId and forged cursors.
       const badScopeRes = await app.request(
-        `/api/v2/turns/trn_other/history?cursor=${encodeURIComponent(page1.nextCursor)}`,
+        `/api/v2/execution-events?recordKind=turn_observation&turnId=trn_other&cursor=${encodeURIComponent(page1.nextCursor)}`,
         {
           headers: { authorization: `Bearer ${readToken}` },
         },
       );
-      // trn_other does not exist -> 404 before cursor check.
-      assert.equal(badScopeRes.status, 404);
+      assert.equal(badScopeRes.status, 400);
 
       const secondTurnFact = makeNormalizedFact({
         factId: "fct_000000000000000000001610",
@@ -323,7 +338,7 @@ void describe("Hub v2 GET /api/v2/turns/:turnId/history", () => {
       });
 
       const crossTurnCursorRes = await app.request(
-        `/api/v2/turns/trn_h2/history?cursor=${encodeURIComponent(page1.nextCursor)}`,
+        `/api/v2/execution-events?recordKind=turn_observation&turnId=trn_h2&cursor=${encodeURIComponent(page1.nextCursor)}`,
         {
           headers: { authorization: `Bearer ${readToken}` },
         },
@@ -335,7 +350,7 @@ void describe("Hub v2 GET /api/v2/turns/:turnId/history", () => {
       );
 
       const forgedCursorRes = await app.request(
-        `/api/v2/turns/trn_h1/history?cursor=${encodeURIComponent(Buffer.from('{"kind":"turns","scope":"session","scopeId":"ses_h1","turnSeq":1}', "utf8").toString("base64url"))}`,
+        `/api/v2/execution-events?recordKind=turn_observation&turnId=trn_h1&cursor=${encodeURIComponent(Buffer.from('{"kind":"turns","scope":"session","scopeId":"ses_h1","turnSeq":1}', "utf8").toString("base64url"))}`,
         {
           headers: { authorization: `Bearer ${readToken}` },
         },
@@ -343,37 +358,44 @@ void describe("Hub v2 GET /api/v2/turns/:turnId/history", () => {
       assert.equal(forgedCursorRes.status, 400);
 
       const page2Res = await app.request(
-        `/api/v2/turns/trn_h1/history?limit=1&cursor=${encodeURIComponent(page1.nextCursor)}`,
+        `/api/v2/execution-events?recordKind=turn_observation&turnId=trn_h1&limit=1&cursor=${encodeURIComponent(page1.nextCursor)}`,
         {
           headers: { authorization: `Bearer ${readToken}` },
         },
       );
       assert.equal(page2Res.status, 200);
-      const page2 = hubTurnHistoryPageResponseSchema.parse(
+      const page2 = hubExecutionEventsPageResponseSchema.parse(
         await page2Res.json(),
       );
       assert.equal(page2.items.length, 1);
       assert.equal(page2.items[0]?.factId, runningLateB.factId);
-      assert.equal(page2.items[0]?.status, "stopping");
+      assert.equal(page2.items[0]?.payload.status, "stopping");
       assert.ok(page2.nextCursor !== undefined);
 
       const page3Res = await app.request(
-        `/api/v2/turns/trn_h1/history?limit=1&cursor=${encodeURIComponent(page2.nextCursor)}`,
+        `/api/v2/execution-events?recordKind=turn_observation&turnId=trn_h1&limit=1&cursor=${encodeURIComponent(page2.nextCursor)}`,
         {
           headers: { authorization: `Bearer ${readToken}` },
         },
       );
       assert.equal(page3Res.status, 200);
-      const page3 = hubTurnHistoryPageResponseSchema.parse(
+      const page3 = hubExecutionEventsPageResponseSchema.parse(
         await page3Res.json(),
       );
       assert.equal(page3.items.length, 1);
       assert.equal(page3.items[0]?.factId, completedFact.factId);
-      assert.equal(page3.items[0]?.status, "completed");
-      assert.equal(page3.items[0]?.daemonVersion, undefined);
-      assert.equal(page3.items[0]?.replyDeliveryStatus, "delivered");
-      assert.equal(page3.items[0]?.hasTranscriptGap, true);
-      assert.equal(page3.items[0]?.observationGaps?.[0]?.code, "delta_dropped");
+      assert.equal(page3.items[0]?.payload.status, "completed");
+      assert.equal(page3.items[0]?.payload.daemonVersion, undefined);
+      assert.equal(page3.items[0]?.payload.replyDeliveryStatus, "delivered");
+      assert.equal(page3.items[0]?.payload.hasTranscriptGap, true);
+      assert.equal(
+        (
+          page3.items[0]?.payload.observationGaps as
+            | readonly { readonly code?: string }[]
+            | undefined
+        )?.[0]?.code,
+        "delta_dropped",
+      );
       assert.equal(page3.nextCursor, undefined);
 
       // Current turn detail stays completed and backfilled promptText + daemonVersion.
@@ -461,12 +483,12 @@ void describe("Hub v2 GET /api/v2/turns/:turnId/history", () => {
       );
       // History still has exactly the 3 valid observations.
       const afterConflictRes = await app.request(
-        "/api/v2/turns/trn_h1/history",
+        "/api/v2/execution-events?recordKind=turn_observation&turnId=trn_h1",
         {
           headers: { authorization: `Bearer ${readToken}` },
         },
       );
-      const afterConflictPage = hubTurnHistoryPageResponseSchema.parse(
+      const afterConflictPage = hubExecutionEventsPageResponseSchema.parse(
         await afterConflictRes.json(),
       );
       assert.equal(afterConflictPage.items.length, 3);

@@ -12,12 +12,13 @@ import { createStarClient, isStarClientError } from "@boringparts/star";
 import {
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
+  hubExecutionEventsPageResponseSchema,
   hubIngestBatchAckSchema,
   hubSessionDetailResponseSchema,
-  hubSessionHistoryPageResponseSchema,
+  sessionStateFactSchema,
+  worktreeReclamationFactSchema,
   type ArchiveFact,
   type HubSessionDetailResponse,
-  type HubSessionHistoryPageResponse,
 } from "@star/protocol";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
@@ -184,22 +185,45 @@ async function fetchSessionDetail(
 async function fetchSessionHistory(
   hubUrl: string,
   sessionId: string,
-): Promise<HubSessionHistoryPageResponse | undefined> {
+): Promise<{
+  readonly items: readonly Extract<
+    ArchiveFact,
+    { readonly factType: "session_state" | "worktree_reclamation" }
+  >[];
+}> {
   const res = await fetch(
-    `${hubUrl}/api/v2/sessions/${sessionId}/history?limit=100`,
+    `${hubUrl}/api/v2/execution-events?sessionId=${encodeURIComponent(sessionId)}&limit=100`,
     {
       headers: { authorization: `Bearer ${READ_TOKEN}` },
     },
   );
-  if (res.status === 404) {
-    return undefined;
-  }
   assert.equal(res.status, 200);
   assert.equal(
     res.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
     HUB_ARCHIVE_PROTOCOL_VERSION,
   );
-  return hubSessionHistoryPageResponseSchema.parse(await res.json());
+  const page = hubExecutionEventsPageResponseSchema.parse(await res.json());
+  const items: Extract<
+    ArchiveFact,
+    { readonly factType: "session_state" | "worktree_reclamation" }
+  >[] = [];
+  for (const item of page.items) {
+    const rawFact = {
+      factId: item.factId,
+      factType: item.factType,
+      nodeId: item.nodeId,
+      observedAt: item.observedAt,
+      contentSha256: item.contentSha256,
+      subject: item.subject,
+      payload: item.payload,
+    };
+    if (item.factType === "session_state") {
+      items.push(sessionStateFactSchema.parse(rawFact));
+    } else if (item.factType === "worktree_reclamation") {
+      items.push(worktreeReclamationFactSchema.parse(rawFact));
+    }
+  }
+  return { items };
 }
 
 async function postFacts(

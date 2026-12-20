@@ -19,26 +19,27 @@ import { pathToFileURL } from "node:url";
 import {
   hubDiagnosticsSchema,
   hubDispatchedPageResponseSchema,
+  hubExecutionEventsPageResponseSchema,
   hubGraphTicketsPageResponseSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
   hubSessionDetailResponseSchema,
-  hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
-  hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
-  hubTurnHistoryPageResponseSchema,
   ledgerPageResponseSchema,
   sessionListResponseSchema,
+  sessionStateFactSchema,
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
   transcriptPageResponseSchema,
   transcriptRecordSchema,
   turnsPageResponseSchema,
+  worktreeReclamationFactSchema,
   type ArchiveExportRecordType,
+  type ArchiveFact,
 } from "@star/protocol";
 
 import { installCliPackages, type InstalledClis } from "./cli-install.ts";
@@ -5011,25 +5012,45 @@ export async function runJointArtifactAcceptance(
 
       // Session close & independent post-close worktree_reclamation facts.
       const outerHistory = await runEnvHub(
-        ["session-history", outerSessionId],
-        "session-history outer",
-        (raw) => hubSessionHistoryPageResponseSchema.parse(raw),
+        ["execution-events", "--session", outerSessionId, "--limit", "100"],
+        "execution-events outer session",
+        (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
       );
-      const closeFact = outerHistory.items.find(
+      const outerSessionFacts: Extract<
+        ArchiveFact,
+        { readonly factType: "session_state" | "worktree_reclamation" }
+      >[] = [];
+      for (const item of outerHistory.items) {
+        const rawFact = {
+          factId: item.factId,
+          factType: item.factType,
+          nodeId: item.nodeId,
+          observedAt: item.observedAt,
+          contentSha256: item.contentSha256,
+          subject: item.subject,
+          payload: item.payload,
+        };
+        if (item.factType === "session_state") {
+          outerSessionFacts.push(sessionStateFactSchema.parse(rawFact));
+        } else if (item.factType === "worktree_reclamation") {
+          outerSessionFacts.push(worktreeReclamationFactSchema.parse(rawFact));
+        }
+      }
+      const closeFact = outerSessionFacts.find(
         (
           item,
         ): item is Extract<
-          (typeof outerHistory.items)[number],
+          (typeof outerSessionFacts)[number],
           { readonly factType: "session_state" }
         > =>
           item.factType === "session_state" &&
           item.payload.lifecycle === "closed",
       );
-      const reclaimFact = outerHistory.items.find(
+      const reclaimFact = outerSessionFacts.find(
         (
           item,
         ): item is Extract<
-          (typeof outerHistory.items)[number],
+          (typeof outerSessionFacts)[number],
           { readonly factType: "worktree_reclamation" }
         > =>
           item.factType === "worktree_reclamation" &&
@@ -5069,12 +5090,18 @@ export async function runJointArtifactAcceptance(
       assert.equal(outerTurn1Detail.turn.daemonVersion, starVersion);
       assert.equal(outerTurn1Detail.turn.replyDeliveryStatus, "delivered");
       const outerTurn1History = await runEnvHub(
-        ["turn-history", outerTurn1Id],
-        "turn-history outerTurn1",
-        (raw) => hubTurnHistoryPageResponseSchema.parse(raw),
+        [
+          "execution-events",
+          "--kind",
+          "turn_observation",
+          "--turn",
+          outerTurn1Id,
+        ],
+        "execution-events outerTurn1",
+        (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
       );
       const outerTurn1Statuses = new Set(
-        outerTurn1History.items.map((item) => item.status),
+        outerTurn1History.items.map((item) => item.payload.status),
       );
       assert.ok(
         outerTurn1Statuses.has("running") &&
@@ -5102,22 +5129,48 @@ export async function runJointArtifactAcceptance(
         childSharedTool.transcriptEntryIds,
       );
       const outerSharedToolHist = await runEnvHub(
-        ["tool-history", outerReviewTurnId, sharedToolCallId],
-        "tool-history outer sharedToolCallId",
-        (raw) => hubToolCallHistoryPageResponseSchema.parse(raw),
+        [
+          "execution-events",
+          "--kind",
+          "tool_call_observation",
+          "--session",
+          outerSessionId,
+          "--turn",
+          outerReviewTurnId,
+          "--tool-call",
+          sharedToolCallId,
+        ],
+        "execution-events outer sharedToolCallId",
+        (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
       );
       const childSharedToolHist = await runEnvHub(
-        ["tool-history", childTurnId, sharedToolCallId],
-        "tool-history child sharedToolCallId",
-        (raw) => hubToolCallHistoryPageResponseSchema.parse(raw),
+        [
+          "execution-events",
+          "--kind",
+          "tool_call_observation",
+          "--session",
+          childSessionId,
+          "--turn",
+          childTurnId,
+          "--tool-call",
+          sharedToolCallId,
+        ],
+        "execution-events child sharedToolCallId",
+        (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
       );
       assert.ok(outerSharedToolHist.items.length >= 1);
       assert.ok(childSharedToolHist.items.length >= 1);
       assert.ok(
-        outerSharedToolHist.items.every((i) => i.sessionId === outerSessionId),
+        outerSharedToolHist.items.every(
+          (i) =>
+            i.sessionId === outerSessionId && i.toolCallId === sharedToolCallId,
+        ),
       );
       assert.ok(
-        childSharedToolHist.items.every((i) => i.sessionId === childSessionId),
+        childSharedToolHist.items.every(
+          (i) =>
+            i.sessionId === childSessionId && i.toolCallId === sharedToolCallId,
+        ),
       );
 
       // Bidirectional dispatchOrigin checks.

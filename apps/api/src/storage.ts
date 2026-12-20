@@ -39,9 +39,9 @@ import {
   factIdSchema,
   hubExecutionEventFactTypeSchema,
   hubExecutionEventFactTypeValues,
-  hubSessionHistoryItemSchema,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
+  isoTimestampSchema,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
   MAX_PAGE_LIMIT,
@@ -50,6 +50,7 @@ import {
   mergeObservedTargetsForExport,
   milestoneEventSchema,
   milestoneKindSchema,
+  nodeIdSchema,
   normalizeExportAttachmentRef,
   observationGapSchema,
   quotaSnapshotSchema,
@@ -96,9 +97,10 @@ import {
   type HubDiagnostics,
   type HubDispatchedItem,
   type HubDispatchedPageResponse,
+  type HubExecutionEventFactType,
   type HubExecutionEventItem,
   type HubExecutionEventsPageResponse,
-  type HubExecutionWindowQuery,
+  type HubExecutionEventsQuery,
   type HubExportExecutionQuery,
   type HubExportTicketsQuery,
   type HubGraphTicketHead,
@@ -120,8 +122,6 @@ import {
   type HubQuotasResponse,
   type HubRecordCounts,
   type HubSessionDetailResponse,
-  type HubSessionHistoryItem,
-  type HubSessionHistoryPageResponse,
   type HubSessionListItem,
   type HubSessionsQuery,
   type HubSessionsResponse,
@@ -135,11 +135,7 @@ import {
   type HubTicketHistoryQuery,
   type HubTicketObservationDetailItem,
   type HubTicketObservationDetailResponse,
-  type HubToolCallHistoryItem,
-  type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
-  type HubTurnHistoryItem,
-  type HubTurnHistoryPageResponse,
   type HubTurnSessionContext,
   type HubUnconfirmedFactItem,
   type LedgerPageResponse,
@@ -152,7 +148,6 @@ import {
   type TicketGraphObservationFactPayload,
   type ToolCall,
   type ToolCallDetailResponse,
-  type ToolHistoryQuery,
   type ToolsPageResponse,
   type TranscriptAttachmentRef,
   type TranscriptEntryIndex,
@@ -186,17 +181,6 @@ export type HubIngestResult =
 
 export type HubToolCallLookupOutcome =
   | { readonly kind: "ok"; readonly detail: ToolCallDetailResponse }
-  | { readonly kind: "session_not_found" }
-  | { readonly kind: "turn_not_found" }
-  | { readonly kind: "tool_call_not_found" }
-  | {
-      readonly kind: "turn_mismatch";
-      readonly sessionId: string;
-      readonly actualTurnId: string;
-    };
-
-export type HubToolCallHistoryLookupOutcome =
-  | { readonly kind: "ok"; readonly page: HubToolCallHistoryPageResponse }
   | { readonly kind: "session_not_found" }
   | { readonly kind: "turn_not_found" }
   | { readonly kind: "tool_call_not_found" }
@@ -243,28 +227,12 @@ const sessionsCursorSchema = z.strictObject({
   sessionId: z.string().min(1),
 });
 
-const sessionHistoryCursorSchema = z.strictObject({
-  kind: z.literal("session_history"),
-  scopeId: sessionIdSchema,
-  observedAtMs: z.number().finite(),
-  factId: factIdSchema,
-});
-
 const toolsCursorSchema = z.strictObject({
   kind: z.literal("tools"),
   scope: z.enum(["session", "turn"]),
   scopeId: z.string().min(1),
   startedAtMs: z.number().int(),
   toolCallId: z.string().min(1),
-});
-
-const toolHistoryCursorSchema = z.strictObject({
-  kind: z.literal("tool_history"),
-  scope: z.enum(["session", "turn"]),
-  scopeId: z.string().min(1),
-  toolCallId: toolCallIdSchema,
-  observedAtMs: z.number().int(),
-  factId: factIdSchema,
 });
 
 const transcriptCursorSchema = z.strictObject({
@@ -289,15 +257,15 @@ const turnsCursorSchema = z.strictObject({
   turnSeq: z.number().int().positive(),
 });
 
-const turnHistoryCursorSchema = z.strictObject({
-  kind: z.literal("turn_history"),
-  scopeId: turnIdSchema,
-  observedAtMs: z.number().int(),
-  factId: factIdSchema,
-});
-
 const executionEventsCursorSchema = z.strictObject({
   kind: z.literal("execution_events"),
+  recordKind: hubExecutionEventFactTypeSchema.nullable(),
+  nodeId: nodeIdSchema.nullable(),
+  sessionId: sessionIdSchema.nullable(),
+  turnId: turnIdSchema.nullable(),
+  toolCallId: toolCallIdSchema.nullable(),
+  from: isoTimestampSchema.nullable(),
+  to: isoTimestampSchema.nullable(),
   observedAtMs: z.number().int(),
   factId: factIdSchema,
 });
@@ -4894,97 +4862,6 @@ export class HubStorage {
   }
 
   /**
-   * Lists append-only `session_state` and `worktree_reclamation` archive facts
-   * for `sessionId` ordered by `(observedAtMs ASC, factId ASC)`. Returns
-   * `undefined` only when neither `hub_sessions` nor `hub_session_events` has
-   * any record for the session.
-   */
-  listSessionHistory(
-    sessionId: string,
-    query: PaginationQuery = {},
-  ): HubSessionHistoryPageResponse | undefined {
-    const hasSession = this.#db
-      .prepare("SELECT 1 FROM hub_sessions WHERE session_id = ?")
-      .get(sessionId);
-    const hasEvent = this.#db
-      .prepare("SELECT 1 FROM hub_session_events WHERE session_id = ? LIMIT 1")
-      .get(sessionId);
-    if (hasSession === undefined && hasEvent === undefined) {
-      return undefined;
-    }
-
-    const cursorKey =
-      query.cursor !== undefined
-        ? decodeCursor(query.cursor, sessionHistoryCursorSchema)
-        : undefined;
-    if (cursorKey !== undefined && cursorKey.scopeId !== sessionId) {
-      throw new InvalidCursorError("Cursor does not belong to this session.");
-    }
-
-    const limit = query.limit ?? DEFAULT_PAGE_LIMIT;
-    const rows =
-      cursorKey !== undefined
-        ? this.#db
-            .prepare(
-              `SELECT fact_id, fact_type, node_id, observed_at, observed_at_ms, content_sha256, subject_json, payload_json
-               FROM hub_session_events
-               WHERE session_id = ?
-                 AND (observed_at_ms > ? OR (observed_at_ms = ? AND fact_id > ?))
-               ORDER BY observed_at_ms ASC, fact_id ASC
-               LIMIT ?`,
-            )
-            .all(
-              sessionId,
-              cursorKey.observedAtMs,
-              cursorKey.observedAtMs,
-              cursorKey.factId,
-              limit + 1,
-            )
-            .map(asPlainRow)
-        : this.#db
-            .prepare(
-              `SELECT fact_id, fact_type, node_id, observed_at, observed_at_ms, content_sha256, subject_json, payload_json
-               FROM hub_session_events
-               WHERE session_id = ?
-               ORDER BY observed_at_ms ASC, fact_id ASC
-               LIMIT ?`,
-            )
-            .all(sessionId, limit + 1)
-            .map(asPlainRow);
-
-    const hasMore = rows.length > limit;
-    const pageRows = rows.slice(0, limit);
-    const items: HubSessionHistoryItem[] = pageRows.map((row) =>
-      hubSessionHistoryItemSchema.parse({
-        factId: reqStr(row, "fact_id"),
-        factType: reqStr(row, "fact_type"),
-        nodeId: reqStr(row, "node_id"),
-        observedAt: reqStr(row, "observed_at"),
-        contentSha256: reqStr(row, "content_sha256"),
-        subject: JSON.parse(reqStr(row, "subject_json")),
-        payload: JSON.parse(reqStr(row, "payload_json")),
-      }),
-    );
-
-    const lastRow = pageRows.at(-1);
-    const nextCursor =
-      hasMore && lastRow !== undefined
-        ? encodeCursor({
-            kind: "session_history",
-            scopeId: sessionId,
-            observedAtMs: reqNum(lastRow, "observed_at_ms"),
-            factId: reqStr(lastRow, "fact_id"),
-          })
-        : undefined;
-
-    return {
-      sessionId,
-      items,
-      ...(nextCursor !== undefined ? { nextCursor } : {}),
-    };
-  }
-
-  /**
    * Lists child sessions and turns dispatched by `parentSessionId` ordered by
    * `(observedAtMs ASC, childSessionId ASC, childTurnId ASC)`. Returns
    * `undefined` only when neither `hub_sessions` nor `hub_dispatch_origins`
@@ -5663,178 +5540,6 @@ export class HubStorage {
     };
   }
 
-  /**
-   * Lists archived `tool_call_observation` records for `(sessionId, toolCallId)`
-   * in `(observed_at_ms ASC, fact_id ASC)` order using keyset pagination.
-   */
-  getSessionToolCallHistory(
-    sessionId: string,
-    query: ToolHistoryQuery,
-  ): HubToolCallHistoryLookupOutcome {
-    const rawSession = this.#db
-      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
-      .get(sessionId);
-    if (rawSession === undefined) {
-      return { kind: "session_not_found" };
-    }
-    const rawTool = this.#db
-      .prepare(
-        "SELECT tool_call_id FROM hub_tool_calls WHERE session_id = ? AND tool_call_id = ?",
-      )
-      .get(sessionId, query.toolCallId);
-    if (rawTool === undefined) {
-      return { kind: "tool_call_not_found" };
-    }
-    return {
-      kind: "ok",
-      page: this.#queryToolCallHistoryPage({
-        scope: "session",
-        scopeId: sessionId,
-        sessionId,
-        turnId: undefined,
-        query,
-      }),
-    };
-  }
-
-  /**
-   * Lists archived `tool_call_observation` records for a tool call scoped to a
-   * turn, returning `turn_mismatch` when it belongs to another turn in the same session.
-   */
-  getTurnToolCallHistory(
-    turnId: string,
-    query: ToolHistoryQuery,
-  ): HubToolCallHistoryLookupOutcome {
-    const rawTurn = this.#db
-      .prepare("SELECT session_id FROM hub_turns WHERE turn_id = ?")
-      .get(turnId);
-    if (rawTurn === undefined) {
-      return { kind: "turn_not_found" };
-    }
-    const sessionId = reqStr(asPlainRow(rawTurn), "session_id");
-    const rawSession = this.#db
-      .prepare("SELECT session_id FROM hub_sessions WHERE session_id = ?")
-      .get(sessionId);
-    if (rawSession === undefined) {
-      return { kind: "turn_not_found" };
-    }
-    const rawTool = this.#db
-      .prepare(
-        "SELECT turn_id FROM hub_tool_calls WHERE session_id = ? AND tool_call_id = ?",
-      )
-      .get(sessionId, query.toolCallId);
-    if (rawTool === undefined) {
-      return { kind: "tool_call_not_found" };
-    }
-    const actualTurnId = reqStr(asPlainRow(rawTool), "turn_id");
-    if (actualTurnId !== turnId) {
-      return {
-        kind: "turn_mismatch",
-        sessionId,
-        actualTurnId,
-      };
-    }
-    return {
-      kind: "ok",
-      page: this.#queryToolCallHistoryPage({
-        scope: "turn",
-        scopeId: turnId,
-        sessionId,
-        turnId,
-        query,
-      }),
-    };
-  }
-
-  #queryToolCallHistoryPage(options: {
-    readonly scope: "session" | "turn";
-    readonly scopeId: string;
-    readonly sessionId: string;
-    readonly turnId: string | undefined;
-    readonly query: ToolHistoryQuery;
-  }): HubToolCallHistoryPageResponse {
-    const effectiveLimit = Math.min(
-      options.query.limit ?? DEFAULT_PAGE_LIMIT,
-      MAX_PAGE_LIMIT,
-    );
-    const cursorKey =
-      options.query.cursor !== undefined
-        ? decodeCursor(options.query.cursor, toolHistoryCursorSchema)
-        : undefined;
-    if (
-      cursorKey !== undefined &&
-      (cursorKey.scope !== options.scope ||
-        cursorKey.scopeId !== options.scopeId ||
-        cursorKey.toolCallId !== options.query.toolCallId)
-    ) {
-      throw new InvalidCursorError();
-    }
-
-    const clauses: string[] = ["session_id = ?", "tool_call_id = ?"];
-    const params: SQLInputValue[] = [
-      options.sessionId,
-      options.query.toolCallId,
-    ];
-    if (cursorKey !== undefined) {
-      clauses.push(
-        "(observed_at_ms > ? OR (observed_at_ms = ? AND fact_id > ?))",
-      );
-      params.push(
-        cursorKey.observedAtMs,
-        cursorKey.observedAtMs,
-        cursorKey.factId,
-      );
-    }
-    params.push(effectiveLimit + 1);
-
-    const rows = this.#db
-      .prepare(
-        `SELECT fact_id, node_id, session_id, turn_id, tool_call_id, status,
-                observed_at, observed_at_ms, content_sha256, payload_json, received_at
-         FROM hub_tool_call_observations
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY observed_at_ms ASC, fact_id ASC
-         LIMIT ?`,
-      )
-      .all(...params)
-      .map(asPlainRow);
-
-    const hasMore = rows.length > effectiveLimit;
-    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
-    const items: HubToolCallHistoryItem[] = pageRows.map((row) => ({
-      factId: reqStr(row, "fact_id"),
-      nodeId: reqStr(row, "node_id"),
-      sessionId: reqStr(row, "session_id"),
-      turnId: reqStr(row, "turn_id"),
-      toolCallId: reqStr(row, "tool_call_id"),
-      status: toolCallStatusSchema.parse(reqStr(row, "status")),
-      observedAt: reqStr(row, "observed_at"),
-      contentSha256: reqStr(row, "content_sha256"),
-      receivedAt: reqStr(row, "received_at"),
-      toolCall: toolCallSchema.parse(JSON.parse(reqStr(row, "payload_json"))),
-    }));
-
-    const nextCursor =
-      hasMore && pageRows.length > 0
-        ? encodeCursor({
-            kind: "tool_history",
-            scope: options.scope,
-            scopeId: options.scopeId,
-            toolCallId: options.query.toolCallId,
-            observedAtMs: reqNum(pageRows.at(-1)!, "observed_at_ms"),
-            factId: items.at(-1)!.factId,
-          })
-        : undefined;
-
-    return {
-      sessionId: options.sessionId,
-      ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
-      toolCallId: options.query.toolCallId,
-      items,
-      ...(nextCursor !== undefined ? { nextCursor } : {}),
-    };
-  }
-
   #queryToolCallsPage(options: {
     readonly scope: "session" | "turn";
     readonly scopeId: string;
@@ -6500,117 +6205,26 @@ export class HubStorage {
     };
   }
 
-  /**
-   * Lists archived `turn_observation` facts for one turn in ascending
-   * `(observed_at_ms, fact_id)` order using strict keyset pagination.
-   */
-  listTurnHistory(
-    turnId: string,
-    query: PaginationQuery = {},
-  ): HubTurnHistoryPageResponse | undefined {
-    const rawTurn = this.#db
-      .prepare("SELECT session_id FROM hub_turns WHERE turn_id = ?")
-      .get(turnId);
-    if (rawTurn === undefined) {
-      return undefined;
-    }
-    const sessionId = reqStr(asPlainRow(rawTurn), "session_id");
-
-    const cursorKey =
-      query.cursor !== undefined
-        ? decodeCursor(query.cursor, turnHistoryCursorSchema)
-        : undefined;
-    if (cursorKey !== undefined && cursorKey.scopeId !== turnId) {
-      throw new InvalidCursorError();
-    }
-
-    const limit = query.limit ?? DEFAULT_PAGE_LIMIT;
-    const params: SQLInputValue[] = [turnId];
-    const cursorClause =
-      cursorKey !== undefined
-        ? " AND (observed_at_ms > ? OR (observed_at_ms = ? AND fact_id > ?))"
-        : "";
-    if (cursorKey !== undefined) {
-      params.push(
-        cursorKey.observedAtMs,
-        cursorKey.observedAtMs,
-        cursorKey.factId,
-      );
-    }
-    params.push(limit + 1);
-
-    const rows = this.#db
-      .prepare(
-        `SELECT fact_id, node_id, observed_at, observed_at_ms, content_sha256,
-                turn_seq, status, payload_json
-         FROM hub_turn_observations
-         WHERE turn_id = ?${cursorClause}
-         ORDER BY observed_at_ms ASC, fact_id ASC
-         LIMIT ?`,
-      )
-      .all(...params)
-      .map(asPlainRow);
-
-    const hasMore = rows.length > limit;
-    const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const items: HubTurnHistoryItem[] = pageRows.map((row) => {
-      const payload = parseJsonWithSchema(
-        reqStr(row, "payload_json"),
-        turnObservationPayloadSchema,
-      )!;
-      return {
-        factId: reqStr(row, "fact_id"),
-        nodeId: reqStr(row, "node_id"),
-        observedAt: reqStr(row, "observed_at"),
-        contentSha256: reqStr(row, "content_sha256"),
-        turnSeq: reqNum(row, "turn_seq"),
-        status: turnStatusSchema.parse(reqStr(row, "status")),
-        ...(payload.daemonVersion !== undefined
-          ? { daemonVersion: payload.daemonVersion }
-          : {}),
-        replyDeliveryStatus: payload.replyDeliveryStatus,
-        ...(payload.replyDeliveryDetail !== undefined
-          ? { replyDeliveryDetail: payload.replyDeliveryDetail }
-          : {}),
-        ...(payload.observedTarget !== undefined
-          ? { observedTarget: payload.observedTarget }
-          : {}),
-        ...(payload.error !== undefined ? { error: payload.error } : {}),
-        hasTranscriptGap: payload.hasTranscriptGap,
-        ...(payload.observationGaps !== undefined &&
-        payload.observationGaps.length > 0
-          ? { observationGaps: payload.observationGaps }
-          : {}),
-        startedAt: payload.startedAt,
-        ...(payload.endedAt !== undefined ? { endedAt: payload.endedAt } : {}),
-      };
-    });
-
-    const lastRow = pageRows.at(-1);
-    const nextCursor =
-      hasMore && lastRow !== undefined
-        ? encodeCursor({
-            kind: "turn_history",
-            scopeId: turnId,
-            observedAtMs: reqNum(lastRow, "observed_at_ms"),
-            factId: reqStr(lastRow, "fact_id"),
-          })
-        : undefined;
-
-    return {
-      turnId,
-      sessionId,
-      items,
-      ...(nextCursor !== undefined ? { nextCursor } : {}),
-    };
-  }
-
-  #buildExecutionFactsFilter(query: HubExportExecutionQuery): {
+  #buildExecutionFactsFilter(query: {
+    readonly recordKind?: HubExecutionEventFactType | undefined;
+    readonly nodeId?: string | undefined;
+    readonly sessionId?: string | undefined;
+    readonly turnId?: string | undefined;
+    readonly toolCallId?: string | undefined;
+    readonly from?: string | undefined;
+    readonly to?: string | undefined;
+  }): {
     readonly whereSql: string;
     readonly params: SQLInputValue[];
   } {
-    const clauses: string[] = [`fact_type IN (${EXECUTION_FACT_TYPES_SQL})`];
+    const clauses: string[] = [];
     const params: SQLInputValue[] = [];
+    if (query.recordKind !== undefined) {
+      clauses.push("fact_type = ?");
+      params.push(query.recordKind);
+    } else {
+      clauses.push(`fact_type IN (${EXECUTION_FACT_TYPES_SQL})`);
+    }
     if (query.nodeId !== undefined) {
       clauses.push("node_id = ?");
       params.push(query.nodeId);
@@ -6622,6 +6236,12 @@ export class HubStorage {
     if (query.turnId !== undefined) {
       clauses.push("json_extract(subject_json, '$.turnId') = ?");
       params.push(query.turnId);
+    }
+    if (query.toolCallId !== undefined) {
+      clauses.push(
+        "COALESCE(json_extract(subject_json, '$.toolCallId'), json_extract(payload_json, '$.toolCallId')) = ?",
+      );
+      params.push(query.toolCallId);
     }
     if (query.from !== undefined) {
       clauses.push("observed_at_ms >= ?");
@@ -6643,12 +6263,40 @@ export class HubStorage {
    * non-execution (e.g. `ticket_graph_observation`) facts.
    */
   listExecutionEvents(
-    query: HubExecutionWindowQuery = {},
+    query: HubExecutionEventsQuery = {},
   ): HubExecutionEventsPageResponse {
+    if (query.toolCallId !== undefined && query.sessionId === undefined) {
+      throw new Error(
+        "`sessionId` is required when filtering execution events by `toolCallId`.",
+      );
+    }
+    const filterDigest = {
+      recordKind: query.recordKind ?? null,
+      nodeId: query.nodeId ?? null,
+      sessionId: query.sessionId ?? null,
+      turnId: query.turnId ?? null,
+      toolCallId: query.toolCallId ?? null,
+      from: query.from ?? null,
+      to: query.to ?? null,
+    };
     const cursorKey =
       query.cursor !== undefined
         ? decodeCursor(query.cursor, executionEventsCursorSchema)
         : undefined;
+    if (
+      cursorKey !== undefined &&
+      (cursorKey.recordKind !== filterDigest.recordKind ||
+        cursorKey.nodeId !== filterDigest.nodeId ||
+        cursorKey.sessionId !== filterDigest.sessionId ||
+        cursorKey.turnId !== filterDigest.turnId ||
+        cursorKey.toolCallId !== filterDigest.toolCallId ||
+        cursorKey.from !== filterDigest.from ||
+        cursorKey.to !== filterDigest.to)
+    ) {
+      throw new InvalidCursorError(
+        "Cursor does not match execution-events filters.",
+      );
+    }
     const limit = Math.min(query.limit ?? DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
     const { whereSql, params } = this.#buildExecutionFactsFilter(query);
     const cursorClause =
@@ -6691,6 +6339,12 @@ export class HubStorage {
         typeof subject.sessionId === "string" ? subject.sessionId : undefined;
       const turnId =
         typeof subject.turnId === "string" ? subject.turnId : undefined;
+      const toolCallId =
+        typeof subject.toolCallId === "string"
+          ? subject.toolCallId
+          : typeof payload.toolCallId === "string"
+            ? payload.toolCallId
+            : undefined;
       return {
         factId: reqStr(row, "fact_id"),
         factType: hubExecutionEventFactTypeSchema.parse(
@@ -6699,6 +6353,7 @@ export class HubStorage {
         nodeId: reqStr(row, "node_id"),
         ...(sessionId !== undefined ? { sessionId } : {}),
         ...(turnId !== undefined ? { turnId } : {}),
+        ...(toolCallId !== undefined ? { toolCallId } : {}),
         observedAt: reqStr(row, "observed_at"),
         receivedAt: reqStr(row, "received_at"),
         contentSha256: reqStr(row, "content_sha256"),
@@ -6712,6 +6367,7 @@ export class HubStorage {
       hasMore && lastRow !== undefined
         ? encodeCursor({
             kind: "execution_events",
+            ...filterDigest,
             observedAtMs: reqNum(lastRow, "observed_at_ms"),
             factId: reqStr(lastRow, "fact_id"),
           })

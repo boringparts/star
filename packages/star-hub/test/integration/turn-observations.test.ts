@@ -4,8 +4,8 @@ import { describe, it } from "node:test";
 
 import type { HubApi } from "@star/api/rpc";
 import {
+  hubExecutionEventsPageResponseSchema,
   hubTurnDetailResponseSchema,
-  hubTurnHistoryPageResponseSchema,
   turnsPageResponseSchema,
   type AgentSession,
   type Turn,
@@ -56,7 +56,7 @@ function parseStructuredData(stdout: string): unknown {
   return envelope.data;
 }
 
-void describe("star-hub turn-history, turn, and turns integration", () => {
+void describe("star-hub execution-events turn observations, turn, and turns integration", () => {
   void it("paginates out-of-order observations after receipt retry, exposes daemonVersion and gaps, and distinguishes archived Hub records from unconfirmed node-local state", async () => {
     const hub = await startBuiltHubServer();
     try {
@@ -228,35 +228,55 @@ void describe("star-hub turn-history, turn, and turns integration", () => {
       );
 
       // Query after source node is completely absent.
-      // 1. turn-history structured pagination (limit=1).
+      // 1. execution-events structured pagination (limit=1).
       const p1 = await runHubCli({
-        args: ["turn-history", "trn_th_ok", "--limit", "1"],
+        args: [
+          "execution-events",
+          "--kind",
+          "turn_observation",
+          "--turn",
+          "trn_th_ok",
+          "--limit",
+          "1",
+        ],
         env: readEnv,
       });
       assert.equal(p1.exitCode, 0, p1.stderr);
-      const page1 = hubTurnHistoryPageResponseSchema.parse(
+      const page1 = hubExecutionEventsPageResponseSchema.parse(
         parseStructuredData(p1.stdout),
       );
       assert.equal(page1.items.length, 1);
       assert.equal(page1.items[0]?.factId, "fct_00000000000000000000a001");
-      assert.equal(page1.items[0]?.status, "running");
-      assert.equal(page1.items[0]?.daemonVersion, "0.2.0");
+      assert.equal(page1.items[0]?.payload.status, "running");
+      assert.equal(page1.items[0]?.payload.daemonVersion, "0.2.0");
       assert.ok(page1.nextCursor !== undefined);
 
-      // 2. turn-history text output page 1 and page 2 using copyable NextCursor.
+      // 2. execution-events text output page 1 and page 2 using copyable NextCursor.
       const p1Text = await runHubCli({
-        args: ["turn-history", "trn_th_ok", "--limit", "1", "--output", "text"],
+        args: [
+          "execution-events",
+          "--kind",
+          "turn_observation",
+          "--turn",
+          "trn_th_ok",
+          "--limit",
+          "1",
+          "--output",
+          "text",
+        ],
         env: readEnv,
       });
       assert.equal(p1Text.exitCode, 0, p1Text.stderr);
-      assert.match(p1Text.stdout, /unconfirmed node-local state/iu);
-      assert.match(p1Text.stdout, /daemonVersion=0\.2\.0/u);
+      assert.match(p1Text.stdout, /status=running/u);
       const cursorMatch = p1Text.stdout.match(/^NextCursor:\s*(\S+)$/mu);
       assert.ok(cursorMatch?.[1] !== undefined);
 
       const p2 = await runHubCli({
         args: [
-          "turn-history",
+          "execution-events",
+          "--kind",
+          "turn_observation",
+          "--turn",
           "trn_th_ok",
           "--limit",
           "1",
@@ -266,18 +286,25 @@ void describe("star-hub turn-history, turn, and turns integration", () => {
         env: readEnv,
       });
       assert.equal(p2.exitCode, 0, p2.stderr);
-      const page2 = hubTurnHistoryPageResponseSchema.parse(
+      const page2 = hubExecutionEventsPageResponseSchema.parse(
         parseStructuredData(p2.stdout),
       );
       assert.equal(page2.items.length, 1);
       assert.equal(page2.items[0]?.factId, "fct_00000000000000000000a002");
-      assert.equal(page2.items[0]?.status, "completed");
-      assert.equal(page2.items[0]?.replyDeliveryStatus, "delivered");
-      assert.equal(page2.items[0]?.hasTranscriptGap, true);
-      assert.equal(page2.items[0]?.observationGaps?.[0]?.code, "delta_dropped");
+      assert.equal(page2.items[0]?.payload.status, "completed");
+      assert.equal(page2.items[0]?.payload.replyDeliveryStatus, "delivered");
+      assert.equal(page2.items[0]?.payload.hasTranscriptGap, true);
+      assert.equal(
+        (
+          page2.items[0]?.payload.observationGaps as
+            | readonly { readonly code?: string }[]
+            | undefined
+        )?.[0]?.code,
+        "delta_dropped",
+      );
       assert.equal(page2.nextCursor, undefined);
 
-      // 3. turn detail stays completed (no regression) and shows daemonVersion, ReplyDelivery, ObservationGaps, and turn-history hint.
+      // 3. turn detail stays completed (no regression) and shows daemonVersion, ReplyDelivery, ObservationGaps, and execution-events hint.
       const detailStruct = await runHubCli({
         args: ["turn", "trn_th_ok"],
         env: readEnv,
@@ -300,7 +327,10 @@ void describe("star-hub turn-history, turn, and turns integration", () => {
       assert.match(detailText.stdout, /DaemonVersion:\s*0\.2\.0/u);
       assert.match(detailText.stdout, /ReplyDelivery:\s*delivered/u);
       assert.match(detailText.stdout, /ObservationGaps:.*delta_dropped/u);
-      assert.match(detailText.stdout, /star-hub turn-history trn_th_ok/u);
+      assert.match(
+        detailText.stdout,
+        /star-hub execution-events --turn trn_th_ok/u,
+      );
 
       // 4. turns list exposes daemonVersion, replyDeliveryStatus, and observationGaps.
       const turnsStruct = await runHubCli({
@@ -329,9 +359,27 @@ void describe("star-hub turn-history, turn, and turns integration", () => {
       );
       assert.match(turnsText.stdout, /ReplyDelivery:\s*no_reply_body/u);
 
-      // 5. Missing turn reports NOT_FOUND clearly.
+      // 5. Missing turn filter returns exit 0 empty list; turn detail reports NOT_FOUND clearly.
+      const emptyFilterRes = await runHubCli({
+        args: [
+          "execution-events",
+          "--kind",
+          "turn_observation",
+          "--turn",
+          "trn_never_archived",
+        ],
+        env: readEnv,
+      });
+      assert.equal(emptyFilterRes.exitCode, 0, emptyFilterRes.stderr);
+      assert.deepStrictEqual(
+        hubExecutionEventsPageResponseSchema.parse(
+          parseStructuredData(emptyFilterRes.stdout),
+        ),
+        { items: [] },
+      );
+
       const missingRes = await runHubCli({
-        args: ["turn-history", "trn_never_archived"],
+        args: ["turn", "trn_never_archived"],
         env: readEnv,
       });
       assert.equal(missingRes.exitCode, 1);

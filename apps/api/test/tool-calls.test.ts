@@ -9,7 +9,7 @@ import {
   computeArchiveFactContentSha256,
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
-  hubToolCallHistoryPageResponseSchema,
+  hubExecutionEventsPageResponseSchema,
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
   type AgentSession,
@@ -580,7 +580,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
     }
   });
 
-  void it("records every tool_call_observation, preserves terminal state with COALESCE backfill on late started frames, rejects conflicting terminals, isolates same toolCallId across sessions, and paginates tool/history", async () => {
+  void it("records every tool_call_observation, preserves terminal state with COALESCE backfill on late started frames, rejects conflicting terminals, isolates same toolCallId across sessions, and paginates execution-events", async () => {
     const hub = makeTempHub();
     try {
       const t0 = "2026-12-16T03:00:00.000Z";
@@ -832,9 +832,9 @@ void describe("Hub API tool calls pagination and detail routes", () => {
         "call_1",
       ]);
 
-      // Paginate session tool/history in (observed_at_ms ASC, fact_id ASC) order.
+      // Paginate session-scoped tool_call_observation events in (observed_at_ms ASC, fact_id ASC) order.
       const histP1Res = await hub.app.request(
-        "/api/v2/sessions/ses_hist_a/tool/history?toolCallId=call_1&limit=2",
+        "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&toolCallId=call_1&limit=2",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(histP1Res.status, 200);
@@ -842,74 +842,94 @@ void describe("Hub API tool calls pagination and detail routes", () => {
         histP1Res.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
-      const histP1 = hubToolCallHistoryPageResponseSchema.parse(
+      const histP1 = hubExecutionEventsPageResponseSchema.parse(
         await histP1Res.json(),
       );
-      assert.equal(histP1.sessionId, "ses_hist_a");
-      assert.equal(histP1.toolCallId, "call_1");
       assert.deepStrictEqual(
-        histP1.items.map((item) => [item.factId, item.status]),
+        histP1.items.map((item) => [
+          item.factId,
+          item.sessionId,
+          item.toolCallId,
+          item.payload.status,
+        ]),
         [
-          ["fct_hist_a_start_000000001", "started"],
-          ["fct_hist_a_mid_00000000001", "in_progress"],
+          ["fct_hist_a_start_000000001", "ses_hist_a", "call_1", "started"],
+          ["fct_hist_a_mid_00000000001", "ses_hist_a", "call_1", "in_progress"],
         ],
       );
       assert.ok(histP1.nextCursor !== undefined);
 
       const histP2Res = await hub.app.request(
-        `/api/v2/sessions/ses_hist_a/tool/history?toolCallId=call_1&limit=2&cursor=${encodeURIComponent(histP1.nextCursor)}`,
+        `/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&toolCallId=call_1&limit=2&cursor=${encodeURIComponent(histP1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(histP2Res.status, 200);
-      const histP2 = hubToolCallHistoryPageResponseSchema.parse(
+      const histP2 = hubExecutionEventsPageResponseSchema.parse(
         await histP2Res.json(),
       );
       assert.deepStrictEqual(
-        histP2.items.map((item) => [item.factId, item.status]),
+        histP2.items.map((item) => [item.factId, item.payload.status]),
         [["fct_hist_a_done_0000000001", "completed"]],
       );
       assert.equal(histP2.nextCursor, undefined);
 
       // Session B same toolCallId history is strictly isolated.
       const histBRes = await hub.app.request(
-        "/api/v2/sessions/ses_hist_b/tool/history?toolCallId=call_1",
+        "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_b&toolCallId=call_1",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(histBRes.status, 200);
-      const histB = hubToolCallHistoryPageResponseSchema.parse(
+      const histB = hubExecutionEventsPageResponseSchema.parse(
         await histBRes.json(),
       );
       assert.deepStrictEqual(
-        histB.items.map((item) => [item.factId, item.status]),
-        [["fct_hist_b_fail_0000000001", "failed"]],
+        histB.items.map((item) => [
+          item.factId,
+          item.sessionId,
+          item.toolCallId,
+          item.payload.status,
+        ]),
+        [["fct_hist_b_fail_0000000001", "ses_hist_b", "call_1", "failed"]],
       );
 
-      // Turn endpoint works, mismatch returns 409 TOOL_CALL_TURN_MISMATCH, and cross-scope/cross-session/cross-tool cursors return 400.
+      // Filtering by turnId works; mismatched turn returns empty list while detail endpoint stays 409; cross-filter cursors return 400.
       const histTurnRes = await hub.app.request(
-        "/api/v2/turns/trn_hist_a1/tool/history?toolCallId=call_1",
+        "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&turnId=trn_hist_a1&toolCallId=call_1",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(histTurnRes.status, 200);
       assert.equal(
-        hubToolCallHistoryPageResponseSchema.parse(await histTurnRes.json())
-          .turnId,
+        hubExecutionEventsPageResponseSchema.parse(await histTurnRes.json())
+          .items[0]?.turnId,
         "trn_hist_a1",
       );
 
-      const mismatchHistRes = await hub.app.request(
-        "/api/v2/turns/trn_hist_a2/tool/history?toolCallId=call_1",
+      const mismatchFilterRes = await hub.app.request(
+        "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&turnId=trn_hist_a2&toolCallId=call_1",
         { headers: authHeaders(READ_TOKEN) },
       );
-      assert.equal(mismatchHistRes.status, 409);
+      assert.equal(mismatchFilterRes.status, 200);
+      assert.deepStrictEqual(
+        hubExecutionEventsPageResponseSchema.parse(
+          await mismatchFilterRes.json(),
+        ),
+        { items: [] },
+      );
+
+      const mismatchDetailRes = await hub.app.request(
+        "/api/v2/turns/trn_hist_a2/tool?toolCallId=call_1",
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(mismatchDetailRes.status, 409);
       assert.equal(
-        ((await mismatchHistRes.json()) as { readonly code: string }).code,
+        ((await mismatchDetailRes.json()) as { readonly code: string }).code,
         "TOOL_CALL_TURN_MISMATCH",
       );
 
       for (const badPath of [
-        `/api/v2/sessions/ses_hist_b/tool/history?toolCallId=call_1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
-        `/api/v2/sessions/ses_hist_a/tool/history?toolCallId=parent_1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
-        `/api/v2/turns/trn_hist_a1/tool/history?toolCallId=call_1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
+        `/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_b&toolCallId=call_1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
+        `/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&toolCallId=parent_1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
+        `/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&turnId=trn_hist_a1&toolCallId=call_1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
       ]) {
         const badRes = await hub.app.request(badPath, {
           headers: authHeaders(READ_TOKEN),
@@ -917,29 +937,30 @@ void describe("Hub API tool calls pagination and detail routes", () => {
         assert.equal(badRes.status, 400, `Expected 400 for ${badPath}`);
       }
 
-      // Missing session/turn/toolCall returns 404.
+      // Missing toolCallId filter without sessionId fails 400; valid no-match returns 200 empty list.
       assert.equal(
         (
-          await hub.app.request(
-            "/api/v2/sessions/ses_missing/tool/history?toolCallId=call_1&cursor=bad",
-            { headers: authHeaders(READ_TOKEN) },
-          )
+          await hub.app.request("/api/v2/execution-events?toolCallId=call_1", {
+            headers: authHeaders(READ_TOKEN),
+          })
         ).status,
-        404,
+        400,
+      );
+      assert.deepStrictEqual(
+        hubExecutionEventsPageResponseSchema.parse(
+          await (
+            await hub.app.request(
+              "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&toolCallId=missing_call",
+              { headers: authHeaders(READ_TOKEN) },
+            )
+          ).json(),
+        ),
+        { items: [] },
       );
       assert.equal(
         (
           await hub.app.request(
-            "/api/v2/turns/trn_missing/tool/history?toolCallId=call_1",
-            { headers: authHeaders(READ_TOKEN) },
-          )
-        ).status,
-        404,
-      );
-      assert.equal(
-        (
-          await hub.app.request(
-            "/api/v2/sessions/ses_hist_a/tool/history?toolCallId=missing_call",
+            "/api/v2/sessions/ses_hist_a/tool?toolCallId=missing_call",
             { headers: authHeaders(READ_TOKEN) },
           )
         ).status,
@@ -950,7 +971,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
       assert.equal(
         (
           await hub.app.request(
-            "/api/v2/sessions/ses_hist_a/tool/history?toolCallId=call_1",
+            "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&toolCallId=call_1",
           )
         ).status,
         401,
@@ -958,7 +979,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
       assert.equal(
         (
           await hub.app.request(
-            "/api/v2/turns/trn_hist_a1/tool/history?toolCallId=call_1",
+            "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&toolCallId=call_1",
             { headers: authHeaders(INGEST_TOKEN) },
           )
         ).status,
@@ -975,7 +996,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
       ).json()) as { readonly observationsCount?: number };
       assert.equal(beforeObs.observationsCount, 3);
       await hub.app.request(
-        "/api/v2/sessions/ses_hist_a/tool/history?toolCallId=call_1",
+        "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_hist_a&toolCallId=call_1",
         { headers: authHeaders(READ_TOKEN) },
       );
       const afterDiag = hub.storage.getDiagnostics();
@@ -1199,16 +1220,16 @@ void describe("Hub API tool calls pagination and detail routes", () => {
         [["fct_mono_bad_parent_0001", "OBJECT_INVARIANT_CONFLICT"]],
       );
 
-      const finalHist = hubToolCallHistoryPageResponseSchema.parse(
+      const finalHist = hubExecutionEventsPageResponseSchema.parse(
         await (
           await hub.app.request(
-            "/api/v2/sessions/ses_mono_1/tool/history?toolCallId=call_mono",
+            "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_mono_1&toolCallId=call_mono",
             { headers: authHeaders(READ_TOKEN) },
           )
         ).json(),
       );
       assert.deepStrictEqual(
-        finalHist.items.map((item) => item.status),
+        finalHist.items.map((item) => item.payload.status),
         ["started", "in_progress", "unknown", "completed"],
       );
     } finally {
