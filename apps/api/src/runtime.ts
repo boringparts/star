@@ -221,32 +221,27 @@ export function createHubApp(options: HubAppOptions) {
       zValidator("query", hubExportTicketsQuerySchema),
       (context) => {
         const query = context.req.valid("query");
-        const stream = createNdjsonExportStream(
-          storage.iterateTicketExportRecords(query),
-        );
-        return context.body(stream, 200, {
-          "content-type": "application/x-ndjson; charset=utf-8",
-          "cache-control": "no-store",
-        });
-      },
-    )
-    .get(
-      "/api/v2/export/ticket-graph/:ticketGraphId",
-      requireReadAuth,
-      zValidator("param", ticketGraphIdParamSchema),
-      (context) => {
-        const { ticketGraphId } = context.req.valid("param");
-        if (!storage.hasTicketGraph(ticketGraphId)) {
-          return context.json(
-            {
-              code: "TICKET_GRAPH_NOT_FOUND",
-              message: `Ticket graph '${ticketGraphId}' not found.`,
-            },
-            404,
+        if (query.includeWriteTurns === "true") {
+          const ticketGraphId = query.ticketGraphId!;
+          if (!storage.hasTicketGraph(ticketGraphId)) {
+            return context.json(
+              {
+                code: "TICKET_GRAPH_NOT_FOUND",
+                message: `Ticket graph '${ticketGraphId}' not found.`,
+              },
+              404,
+            );
+          }
+          const stream = createNdjsonExportStream(
+            storage.iterateTicketGraphExportRecords(ticketGraphId),
           );
+          return context.body(stream, 200, {
+            "content-type": "application/x-ndjson; charset=utf-8",
+            "cache-control": "no-store",
+          });
         }
         const stream = createNdjsonExportStream(
-          storage.iterateTicketGraphExportRecords(ticketGraphId),
+          storage.iterateTicketExportRecords(query),
         );
         return context.body(stream, 200, {
           "content-type": "application/x-ndjson; charset=utf-8",

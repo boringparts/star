@@ -19,6 +19,8 @@ import {
   archiveExportRecordSchema,
   buildSafeAttachmentExportPath,
   computeArchiveFactContentSha256,
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubExecutionEventsPageResponseSchema,
   type AgentSession,
   type ArchiveFact,
@@ -159,8 +161,8 @@ function listenNodeServer(
   });
 }
 
-void describe("star-hub tickets export-graph command", () => {
-  void it("exports a ticket graph with deduplicated write-turn evidence and inline attachments, guards missing write turns, protects reserved names, and validates protocol headers", async (t) => {
+void describe("star-hub tickets export --include-write-turns command", () => {
+  void it("exports a ticket graph with deduplicated write-turn evidence and inline attachments, enforces unified scope preflight, removes export-graph, guards missing write turns/interrupted streams, protects reserved names, and validates protocol headers", async (t) => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-hub-cli-tg-exp-"));
     const trap = await startExternalTrapServer();
     const hub = await startBuiltHubServer({
@@ -565,9 +567,28 @@ void describe("star-hub tickets export-graph command", () => {
       STAR_HUB_READ_TOKEN: READ_TOKEN,
     };
 
-    // Schema discovery.
+    // Schema discovery: unified command present, export-graph removed.
+    const groupSchemaRun = await runStarHub({
+      args: ["tickets", "--schema"],
+      env: readEnv,
+      cwd: dir,
+    });
+    assert.equal(groupSchemaRun.exitCode, 0, groupSchemaRun.stderr);
+    const groupDoc = JSON.parse(groupSchemaRun.stdout) as {
+      readonly children: readonly {
+        readonly command?: string;
+        readonly name?: string;
+      }[];
+    };
+    assert.equal(
+      groupDoc.children.some(
+        (c) => c.command === "exportGraph" || c.name === "export-graph",
+      ),
+      false,
+    );
+
     const schemaRun = await runStarHub({
-      args: ["tickets", "export-graph", "--schema"],
+      args: ["tickets", "export", "--schema"],
       env: readEnv,
       cwd: dir,
     });
@@ -576,15 +597,89 @@ void describe("star-hub tickets export-graph command", () => {
       readonly command: string;
       readonly name: string;
     };
-    assert.equal(schemaDoc.command, "exportGraph");
-    assert.equal(schemaDoc.name, "export-graph");
+    assert.equal(schemaDoc.command, "ticketsExport");
+    assert.equal(schemaDoc.name, "export");
+
+    // Removed export-graph command fails with usage exit code 2 without creating outDir.
+    const removedOut = path.join(dir, "removed-cmd-out");
+    const removedRun = await runStarHub({
+      args: ["tickets", "export-graph", graphMain, "--out", removedOut],
+      env: readEnv,
+      cwd: dir,
+    });
+    assert.equal(removedRun.exitCode, 2);
+    assert.equal(removedRun.stdout, "");
+    assert.equal(existsSync(removedOut), false);
+
+    // Local preflight rejects --include-write-turns without --graph or with --node/--from/--to
+    // before touching --out or sending any HTTP request.
+    let preflightHttpHits = 0;
+    const preflightTrap = await listenNodeServer((_req, res) => {
+      preflightHttpHits += 1;
+      res.writeHead(500);
+      res.end();
+    });
+    try {
+      const preflightEnv = {
+        STAR_HUB_READ_URL: preflightTrap.url,
+        STAR_HUB_READ_TOKEN: READ_TOKEN,
+      };
+      for (const badArgs of [
+        ["tickets", "export", "--include-write-turns"],
+        [
+          "tickets",
+          "export",
+          "--graph",
+          graphMain,
+          "--node",
+          "node-g",
+          "--include-write-turns",
+        ],
+        [
+          "tickets",
+          "export",
+          "--graph",
+          graphMain,
+          "--from",
+          "2026-12-20T00:00:00Z",
+          "--include-write-turns",
+        ],
+        [
+          "tickets",
+          "export",
+          "--graph",
+          graphMain,
+          "--to",
+          "2026-12-20T23:59:59Z",
+          "--include-write-turns",
+        ],
+      ]) {
+        const preflightOut = path.join(
+          dir,
+          `preflight-${String(badArgs.length)}-${badArgs[badArgs.length - 2] ?? "x"}`,
+        );
+        const badRun = await runStarHub({
+          args: [...badArgs, "--out", preflightOut],
+          env: preflightEnv,
+          cwd: dir,
+        });
+        assert.equal(badRun.exitCode, 1, badArgs.join(" "));
+        assert.equal(parseEnvelopeFailure(badRun.stderr).code, "BAD_REQUEST");
+        assert.equal(existsSync(preflightOut), false);
+      }
+      assert.equal(preflightHttpHits, 0);
+    } finally {
+      await preflightTrap.close();
+    }
 
     // Ingest token rejected with FORBIDDEN (403).
     const forbiddenRun = await runStarHub({
       args: [
         "tickets",
-        "export-graph",
+        "export",
+        "--graph",
         graphMain,
+        "--include-write-turns",
         "--out",
         path.join(dir, "forbid-out"),
       ],
@@ -602,8 +697,10 @@ void describe("star-hub tickets export-graph command", () => {
     const unknownRun = await runStarHub({
       args: [
         "tickets",
-        "export-graph",
+        "export",
+        "--graph",
         "tg_000000000000000000000000",
+        "--include-write-turns",
         "--out",
         unknownOut,
       ],
@@ -621,7 +718,16 @@ void describe("star-hub tickets export-graph command", () => {
     mkdirSync(outDir);
     writeFileSync(path.join(outDir, "notes.txt"), "keep-unrelated", "utf8");
     const exportRun = await runStarHub({
-      args: ["tickets", "export-graph", graphMain, "--out", outDir, "--strict"],
+      args: [
+        "tickets",
+        "export",
+        "--graph",
+        graphMain,
+        "--include-write-turns",
+        "--out",
+        outDir,
+        "--strict",
+      ],
       env: readEnv,
       cwd: dir,
     });
@@ -641,8 +747,10 @@ void describe("star-hub tickets export-graph command", () => {
     const textRun = await runStarHub({
       args: [
         "tickets",
-        "export-graph",
+        "export",
+        "--graph",
         graphMain,
+        "--include-write-turns",
         "--out",
         textOutDir,
         "--output",
@@ -661,7 +769,15 @@ void describe("star-hub tickets export-graph command", () => {
       "utf8",
     );
     const overwriteRun = await runStarHub({
-      args: ["tickets", "export-graph", graphMain, "--out", outDir],
+      args: [
+        "tickets",
+        "export",
+        "--graph",
+        graphMain,
+        "--include-write-turns",
+        "--out",
+        outDir,
+      ],
       env: readEnv,
       cwd: dir,
     });
@@ -684,8 +800,10 @@ void describe("star-hub tickets export-graph command", () => {
     const lateOk = await runStarHub({
       args: [
         "tickets",
-        "export-graph",
+        "export",
+        "--graph",
         graphMissingTurn,
+        "--include-write-turns",
         "--out",
         lateNonStrict,
       ],
@@ -703,8 +821,10 @@ void describe("star-hub tickets export-graph command", () => {
     const lateReject = await runStarHub({
       args: [
         "tickets",
-        "export-graph",
+        "export",
+        "--graph",
         graphMissingTurn,
+        "--include-write-turns",
         "--out",
         lateStrict,
         "--strict",
@@ -786,18 +906,26 @@ void describe("star-hub tickets export-graph command", () => {
       0,
     );
 
-    // Protocol v2 header check rejects legacy/v1 response without writing files.
+    // Protocol header mismatch rejects legacy response without writing files.
     const legacyServer = await listenNodeServer((_req, res) => {
       res.writeHead(200, {
         "content-type": "application/x-ndjson",
-        "x-star-archive-protocol": "1",
+        [HUB_ARCHIVE_PROTOCOL_HEADER]: "1",
       });
       res.end('{"shouldNot":"write"}\n');
     });
     try {
       const compatOut = path.join(dir, "compat-out");
       const compatRun = await runStarHub({
-        args: ["tickets", "export-graph", graphMain, "--out", compatOut],
+        args: [
+          "tickets",
+          "export",
+          "--graph",
+          graphMain,
+          "--include-write-turns",
+          "--out",
+          compatOut,
+        ],
         env: {
           STAR_HUB_READ_URL: legacyServer.url,
           STAR_HUB_READ_TOKEN: READ_TOKEN,
@@ -812,6 +940,45 @@ void describe("star-hub tickets export-graph command", () => {
       assert.equal(existsSync(compatOut), false);
     } finally {
       await legacyServer.close();
+    }
+
+    // Mid-stream truncation leaves sibling file intact and writes no partial archive.jsonl.
+    const interruptedServer = await listenNodeServer((_req, res) => {
+      res.writeHead(200, {
+        "content-type": "application/x-ndjson",
+        [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+      });
+      res.write('{"partial":');
+      res.destroy();
+    });
+    try {
+      const interruptOut = path.join(dir, "interrupt-out");
+      mkdirSync(interruptOut);
+      writeFileSync(path.join(interruptOut, "keep.txt"), "safe", "utf8");
+      const interruptRun = await runStarHub({
+        args: [
+          "tickets",
+          "export",
+          "--graph",
+          graphMain,
+          "--include-write-turns",
+          "--out",
+          interruptOut,
+        ],
+        env: {
+          STAR_HUB_READ_URL: interruptedServer.url,
+          STAR_HUB_READ_TOKEN: READ_TOKEN,
+        },
+        cwd: dir,
+      });
+      assert.equal(interruptRun.exitCode, 1);
+      assert.equal(existsSync(path.join(interruptOut, "archive.jsonl")), false);
+      assert.equal(
+        readFileSync(path.join(interruptOut, "keep.txt"), "utf8"),
+        "safe",
+      );
+    } finally {
+      await interruptedServer.close();
     }
   });
 });
