@@ -619,4 +619,307 @@ void describe("Hub API transcript pagination routes", () => {
       hub.cleanup();
     }
   });
+
+  void it("preserves byte-identical independent entries, ticket text verbatim, inline vs reference/mention boundaries, and keeps reads side-effect free", async () => {
+    const hub = makeTempHub();
+    try {
+      const t0 = "2026-12-16T05:00:00.000Z";
+      const t1 = "2026-12-16T05:00:01.000Z";
+      const t2 = "2026-12-16T05:00:02.000Z";
+      const session = makeSession("ses_tx_dup", t0);
+      const turn = makeTurn("ses_tx_dup", "trn_tx_dup", 1, t0);
+
+      const identicalBody = "IDENTICAL_TOOL_OUTPUT_BODY";
+      const identicalHash = sha256Hex(Buffer.from(identicalBody, "utf8"));
+      const ticketTextWithRefs =
+        "Ticket 18 body:\nPath: /tmp/not-attached.md\nURL: https://example.invalid/doc\nCommit: 483ff368710af338f3cab1e2b88d15af926bc111";
+      const ticketTextHash = sha256Hex(Buffer.from(ticketTextWithRefs, "utf8"));
+      const attBytes = Buffer.from("REAL_INLINE_ATTACHMENT_BYTES", "utf8");
+      const attHash = sha256Hex(attBytes);
+
+      const entries: TranscriptRecord[] = [
+        {
+          entryId: "ent_dup_prompt",
+          sessionId: "ses_tx_dup",
+          sequence: 1,
+          turnId: "trn_tx_dup",
+          observedAt: t0,
+          source: "star",
+          kind: "user_prompt",
+          role: "standalone",
+          contentBlobHash: ticketTextHash,
+          byteLength: Buffer.byteLength(ticketTextWithRefs, "utf8"),
+          completeness: "complete",
+          contentText: ticketTextWithRefs,
+        },
+        {
+          entryId: "ent_dup_thought",
+          sessionId: "ses_tx_dup",
+          sequence: 2,
+          turnId: "trn_tx_dup",
+          observedAt: t0,
+          source: "harness",
+          kind: "thought_summary",
+          role: "standalone",
+          byteLength: 16,
+          completeness: "complete",
+          contentText: "checking ticket.",
+        },
+        {
+          entryId: "ent_dup_call_1",
+          sessionId: "ses_tx_dup",
+          sequence: 3,
+          turnId: "trn_tx_dup",
+          observedAt: t1,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: "read_1",
+          role: "standalone",
+          contentBlobHash: identicalHash,
+          byteLength: Buffer.byteLength(identicalBody, "utf8"),
+          completeness: "complete",
+          contentText: identicalBody,
+        },
+        {
+          entryId: "ent_dup_call_2",
+          sessionId: "ses_tx_dup",
+          sequence: 4,
+          turnId: "trn_tx_dup",
+          observedAt: t2,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: "read_2",
+          role: "standalone",
+          contentBlobHash: identicalHash,
+          byteLength: Buffer.byteLength(identicalBody, "utf8"),
+          completeness: "complete",
+          contentText: identicalBody,
+        },
+        {
+          entryId: "ent_dup_ticket_output",
+          sessionId: "ses_tx_dup",
+          sequence: 5,
+          turnId: "trn_tx_dup",
+          observedAt: t2,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: "read_ticket",
+          role: "standalone",
+          contentBlobHash: ticketTextHash,
+          byteLength: Buffer.byteLength(ticketTextWithRefs, "utf8"),
+          completeness: "complete",
+          contentText: ticketTextWithRefs,
+        },
+        {
+          entryId: "ent_dup_att",
+          sessionId: "ses_tx_dup",
+          sequence: 6,
+          turnId: "trn_tx_dup",
+          observedAt: t2,
+          source: "harness",
+          kind: "attachment",
+          role: "standalone",
+          byteLength: attBytes.byteLength,
+          completeness: "complete",
+          attachment: {
+            attachmentId: "att_dup_inline",
+            delivery: "inline_bytes",
+            mediaType: "application/octet-stream",
+            originalName: "evidence.bin",
+            byteLength: attBytes.byteLength,
+            sha256: attHash,
+          },
+        },
+        {
+          entryId: "ent_dup_ext",
+          sessionId: "ses_tx_dup",
+          sequence: 7,
+          turnId: "trn_tx_dup",
+          observedAt: t2,
+          source: "harness",
+          kind: "attachment",
+          role: "standalone",
+          byteLength: 0,
+          completeness: "complete",
+          attachment: {
+            attachmentId: "att_dup_ext",
+            delivery: "external_reference",
+            externalUri: "https://example.invalid/external.bin",
+          },
+        },
+      ];
+
+      const ingestRes = await hub.app.request("/api/v2/ingest/batch", {
+        method: "POST",
+        headers: {
+          ...authHeaders(INGEST_TOKEN),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(
+          makeBatch({
+            blobs: [
+              {
+                blobHash: identicalHash,
+                byteLength: Buffer.byteLength(identicalBody, "utf8"),
+                encoding: "base64",
+                contentBase64: Buffer.from(identicalBody, "utf8").toString(
+                  "base64",
+                ),
+              },
+              {
+                blobHash: ticketTextHash,
+                byteLength: Buffer.byteLength(ticketTextWithRefs, "utf8"),
+                encoding: "base64",
+                contentBase64: Buffer.from(ticketTextWithRefs, "utf8").toString(
+                  "base64",
+                ),
+              },
+              {
+                blobHash: attHash,
+                byteLength: attBytes.byteLength,
+                encoding: "base64",
+                contentBase64: attBytes.toString("base64"),
+              },
+            ],
+            attachments: [
+              {
+                attachmentId: "att_dup_inline",
+                sessionId: "ses_tx_dup",
+                turnId: "trn_tx_dup",
+                delivery: "inline_bytes",
+                mediaType: "application/octet-stream",
+                originalName: "evidence.bin",
+                byteLength: attBytes.byteLength,
+                sha256: attHash,
+                blobHash: attHash,
+              },
+              {
+                attachmentId: "att_dup_ext",
+                sessionId: "ses_tx_dup",
+                turnId: "trn_tx_dup",
+                delivery: "external_reference",
+                externalUri: "https://example.invalid/external.bin",
+              },
+            ],
+            sessions: [{ session }],
+            turns: [{ turn }],
+            toolCalls: [
+              {
+                toolCall: {
+                  toolCallId: "read_1",
+                  sessionId: "ses_tx_dup",
+                  turnId: "trn_tx_dup",
+                  toolName: "read_file",
+                  status: "completed",
+                  startedAt: t1,
+                  endedAt: t1,
+                  outputEntryId: "ent_dup_call_1",
+                  completeness: "complete",
+                },
+              },
+              {
+                toolCall: {
+                  toolCallId: "read_2",
+                  sessionId: "ses_tx_dup",
+                  turnId: "trn_tx_dup",
+                  toolName: "read_file",
+                  status: "completed",
+                  startedAt: t2,
+                  endedAt: t2,
+                  outputEntryId: "ent_dup_call_2",
+                  completeness: "complete",
+                },
+              },
+              {
+                toolCall: {
+                  toolCallId: "read_ticket",
+                  sessionId: "ses_tx_dup",
+                  turnId: "trn_tx_dup",
+                  toolName: "read_file",
+                  status: "completed",
+                  startedAt: t2,
+                  endedAt: t2,
+                  outputEntryId: "ent_dup_ticket_output",
+                  completeness: "complete",
+                },
+              },
+            ],
+            transcriptEntries: entries.map((entry) => ({ entry })),
+          }),
+        ),
+      });
+      assert.equal(ingestRes.status, 200);
+
+      const beforeDiag = hub.storage.getDiagnostics();
+
+      // Both byte-identical independent calls stay separate and retrievable.
+      const page = transcriptPageResponseSchema.parse(
+        await (
+          await hub.app.request("/api/v2/turns/trn_tx_dup/transcript", {
+            headers: authHeaders(READ_TOKEN),
+          })
+        ).json(),
+      );
+      assert.deepStrictEqual(
+        page.items.map((item) => item.entryId),
+        entries.map((entry) => entry.entryId),
+      );
+      // Only the 2 explicitly declared attachment entries carry attachment metadata; mentioned path/URL/commit hash do not.
+      assert.deepStrictEqual(
+        page.items
+          .filter((item) => item.attachment !== undefined)
+          .map((item) => item.attachment?.attachmentId),
+        ["att_dup_inline", "att_dup_ext"],
+      );
+
+      for (const entryId of ["ent_dup_call_1", "ent_dup_call_2"]) {
+        const rec = transcriptRecordSchema.parse(
+          await (
+            await hub.app.request(`/api/v2/transcript-entries/${entryId}`, {
+              headers: authHeaders(READ_TOKEN),
+            })
+          ).json(),
+        );
+        assert.equal(rec.contentText, identicalBody);
+      }
+
+      // Ticket text returned by harness tool output is preserved verbatim.
+      const ticketRec = transcriptRecordSchema.parse(
+        await (
+          await hub.app.request(
+            "/api/v2/transcript-entries/ent_dup_ticket_output",
+            { headers: authHeaders(READ_TOKEN) },
+          )
+        ).json(),
+      );
+      assert.equal(ticketRec.contentText, ticketTextWithRefs);
+
+      // Inline attachment returns exact bytes + SHA-256; external reference returns 422.
+      const attRes = await hub.app.request(
+        "/api/v2/attachments/att_dup_inline",
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(attRes.status, 200);
+      assert.equal(attRes.headers.get("x-content-sha256"), attHash);
+      assert.deepStrictEqual(Buffer.from(await attRes.arrayBuffer()), attBytes);
+
+      const extRes = await hub.app.request("/api/v2/attachments/att_dup_ext", {
+        headers: authHeaders(READ_TOKEN),
+      });
+      assert.equal(extRes.status, 422);
+
+      // Repeated reads create no new history.
+      const afterDiag = hub.storage.getDiagnostics();
+      assert.equal(
+        afterDiag.storage.transcriptEntriesCount,
+        beforeDiag.storage.transcriptEntriesCount,
+      );
+      assert.equal(
+        afterDiag.storage.attachmentBytes,
+        beforeDiag.storage.attachmentBytes,
+      );
+    } finally {
+      hub.cleanup();
+    }
+  });
 });
