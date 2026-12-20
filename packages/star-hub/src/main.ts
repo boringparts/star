@@ -35,6 +35,7 @@ import {
   executeToolsCommand,
   executeTranscriptCommand,
   executeTurnCommand,
+  executeTurnHistoryCommand,
   executeTurnsCommand,
   streamHubMilestones,
   type HubQueryResult,
@@ -57,6 +58,7 @@ import {
   presentToolsText,
   presentTranscriptText,
   presentTurnDetailText,
+  presentTurnHistoryText,
   presentTurnsText,
 } from "./cli/presenters.ts";
 import {
@@ -96,6 +98,8 @@ import {
   transcriptOutputSchema,
   turnDetailInputSchema,
   turnDetailOutputSchema,
+  turnHistoryInputSchema,
+  turnHistoryOutputSchema,
   turnsInputSchema,
   turnsOutputSchema,
 } from "./cli/schemas.ts";
@@ -841,9 +845,9 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         description:
           "Inspect a single archived turn (targets, status, prompt, result or error), static session context, and per-turn record counts.",
         helpSupplement: text.lines([
-          "Returns static sessionContext (omitting summaryStatus, latestTurnId, and latestTurnStatus so inspecting an earlier turn never mixes in latest-turn state), nodeLastHeartbeatAt, the single archived turn (including promptText, resultText, error, and hasTranscriptGap), and per-turn counts.",
-          "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Returns static sessionContext (omitting summaryStatus, latestTurnId, and latestTurnStatus so inspecting an earlier turn never mixes in latest-turn state), nodeLastHeartbeatAt, the single archived turn (including daemonVersion, replyDeliveryStatus, observationGaps, promptText, resultText, error, and hasTranscriptGap), and per-turn counts.",
+          "Reflects acknowledged Hub archive snapshots only (excludes unconfirmed node-local state) and never infers live node execution state; never embeds toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
+          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -899,6 +903,97 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: { turn: presentTurnDetailText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("turnHistory")({
+        kind: "command",
+        parent: "starHub",
+        name: "turn-history",
+        description:
+          "List paginated append-only archived turn observations for a turn in ascending observedAt order.",
+        helpSupplement: text.lines([
+          "Lists every acknowledged turn_observation fact archived on this Hub for <turnId>, ordered ascending by observedAt then factId (server default limit=50, max 1000). Pass nextCursor via --cursor verbatim to continue.",
+          "Shows only observations acknowledged by this Hub (unconfirmed node-local records or pending uploads are absent). Late observations remain visible here without regressing current turn status returned by `star-hub turn <turnId>`.",
+          "Exits 1 (notFound / NOT_FOUND) if the turn is absent on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              turnId: "trn_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              turnId: "trn_1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          turnId: {
+            kind: "positional",
+            placeholder: "turnId",
+            description: "Turn identifier.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous turn-history call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of turn observations per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: turnHistoryInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                turnHistory: {
+                  description:
+                    "Paginated append-only archived turn observations",
+                  exitCode: 0,
+                  schema: turnHistoryOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTurnHistoryCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.turnHistory(res.data)
+                : mapHubFailure(res, outcome, input.turnId);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { turnHistory: presentTurnHistoryText },
                 failures: {
                   notFound: formatFailureLine,
                   requestFailed: formatFailureLine,

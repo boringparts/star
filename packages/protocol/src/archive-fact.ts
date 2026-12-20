@@ -227,6 +227,14 @@ export const worktreeReclamationFactSchema = z.strictObject({
   payload: worktreeReclamationFactPayloadSchema,
 });
 
+export const turnObservationPayloadSchema = turnSchema.extend({
+  promptBlobHash: sha256HexSchema.optional(),
+  resultBlobHash: sha256HexSchema.optional(),
+});
+export type TurnObservationPayload = z.output<
+  typeof turnObservationPayloadSchema
+>;
+
 export const turnObservationFactSubjectSchema = z.strictObject({
   sessionId: sessionIdSchema,
   turnId: turnIdSchema,
@@ -235,7 +243,7 @@ export const turnObservationFactSchema = z.strictObject({
   ...archiveFactEnvelopeBaseShape,
   factType: z.literal("turn_observation"),
   subject: turnObservationFactSubjectSchema,
-  payload: turnSchema,
+  payload: turnObservationPayloadSchema,
 });
 
 export const milestoneFactSubjectSchema = z.strictObject({

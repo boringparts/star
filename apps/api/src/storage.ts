@@ -57,6 +57,8 @@ import {
   transcriptEntryKindSchema,
   transcriptEntryRoleSchema,
   turnErrorSchema,
+  turnIdSchema,
+  turnObservationPayloadSchema,
   turnStatusSchema,
   usageCostSchema,
   workspaceSchema,
@@ -95,6 +97,8 @@ import {
   type HubToolCallHistoryItem,
   type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
+  type HubTurnHistoryItem,
+  type HubTurnHistoryPageResponse,
   type HubTurnSessionContext,
   type HubUnconfirmedFactItem,
   type LedgerPageResponse,
@@ -113,6 +117,7 @@ import {
   type TranscriptRecord,
   type TranscriptToolCall,
   type Turn,
+  type TurnObservationPayload,
   type TurnStatus,
   type TurnSummary,
   type TurnsPageResponse,
@@ -233,6 +238,13 @@ const turnsCursorSchema = z.strictObject({
   scope: z.literal("session"),
   scopeId: sessionIdSchema,
   turnSeq: z.number().int().positive(),
+});
+
+const turnHistoryCursorSchema = z.strictObject({
+  kind: z.literal("turn_history"),
+  scopeId: turnIdSchema,
+  observedAtMs: z.number().int(),
+  factId: factIdSchema,
 });
 
 export class InvalidCursorError extends Error {
@@ -1008,6 +1020,7 @@ export class HubStorage {
         session_id TEXT NOT NULL,
         turn_seq INTEGER NOT NULL,
         status TEXT NOT NULL,
+        daemon_version TEXT,
         reply_delivery_status TEXT NOT NULL DEFAULT 'pending',
         reply_delivery_detail TEXT,
         requested_target_json TEXT NOT NULL,
@@ -1236,6 +1249,7 @@ export class HubStorage {
     this.#ensureColumn("hub_sessions", "reclaimed_commit_hash", "TEXT");
     this.#ensureColumn("hub_sessions", "preserved_git_ref", "TEXT");
     this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn("hub_turns", "daemon_version", "TEXT");
     this.#ensureColumn(
       "hub_turns",
       "reply_delivery_status",
@@ -1568,6 +1582,35 @@ export class HubStorage {
           factType: fact.factType,
           reason: "MISSING_ATTACHMENT",
           missingId: att.attachmentId,
+        };
+      }
+      return undefined;
+    }
+
+    if (fact.factType === "turn_observation") {
+      const turn = fact.payload;
+      if (
+        turn.promptText === undefined &&
+        turn.promptBlobHash !== undefined &&
+        this.#blobExists(turn.promptBlobHash) === undefined
+      ) {
+        return {
+          factId: fact.factId,
+          factType: fact.factType,
+          reason: "MISSING_BLOB",
+          missingId: turn.promptBlobHash,
+        };
+      }
+      if (
+        turn.resultText === undefined &&
+        turn.resultBlobHash !== undefined &&
+        this.#blobExists(turn.resultBlobHash) === undefined
+      ) {
+        return {
+          factId: fact.factId,
+          factType: fact.factType,
+          reason: "MISSING_BLOB",
+          missingId: turn.resultBlobHash,
         };
       }
       return undefined;
@@ -3055,12 +3098,39 @@ export class HubStorage {
     readonly nodeId: string;
     readonly observedAt: string;
     readonly contentSha256: string;
-    readonly turn: Turn;
+    readonly turn: TurnObservationPayload;
     readonly receivedAt: string;
   }): HubConflictedFactItem | undefined {
     const { factId, nodeId, observedAt, contentSha256, turn, receivedAt } =
       options;
     const incomingObserved = normalizeObservedTarget(turn.observedTarget);
+
+    if (
+      turn.promptText !== undefined &&
+      turn.promptBlobHash !== undefined &&
+      sha256Bytes(Buffer.from(turn.promptText, "utf8")) !== turn.promptBlobHash
+    ) {
+      return this.#makeConflict({
+        factId,
+        factType: "turn_observation",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        incomingContentSha256: contentSha256,
+        message: `Turn '${turn.turnId}' promptBlobHash does not match promptText SHA-256 digest.`,
+      });
+    }
+    if (
+      turn.resultText !== undefined &&
+      turn.resultBlobHash !== undefined &&
+      sha256Bytes(Buffer.from(turn.resultText, "utf8")) !== turn.resultBlobHash
+    ) {
+      return this.#makeConflict({
+        factId,
+        factType: "turn_observation",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        incomingContentSha256: contentSha256,
+        message: `Turn '${turn.turnId}' resultBlobHash does not match resultText SHA-256 digest.`,
+      });
+    }
 
     this.#db
       .prepare(
@@ -3087,6 +3157,19 @@ export class HubStorage {
       .prepare("SELECT * FROM hub_turns WHERE turn_id = ?")
       .get(turn.turnId);
 
+    const resolvePromptBlobHash = (): string | undefined => {
+      if (turn.promptText !== undefined) {
+        return this.#ensureInternalTextBlobInTx(turn.promptText, receivedAt);
+      }
+      return turn.promptBlobHash;
+    };
+    const resolveResultBlobHash = (): string | undefined => {
+      if (turn.resultText !== undefined) {
+        return this.#ensureInternalTextBlobInTx(turn.resultText, receivedAt);
+      }
+      return turn.resultBlobHash;
+    };
+
     if (existingRaw === undefined) {
       const existingSeqRaw = this.#db
         .prepare(
@@ -3106,27 +3189,21 @@ export class HubStorage {
         });
       }
 
-      const promptBlobHash =
-        turn.promptText !== undefined
-          ? this.#ensureInternalTextBlobInTx(turn.promptText, receivedAt)
-          : undefined;
-      const resultBlobHash =
-        turn.resultText !== undefined
-          ? this.#ensureInternalTextBlobInTx(turn.resultText, receivedAt)
-          : undefined;
+      const promptBlobHash = resolvePromptBlobHash();
+      const resultBlobHash = resolveResultBlobHash();
 
       this.#db
         .prepare(
           `INSERT INTO hub_turns (
             turn_id, source_fact_id, fact_hash, session_id, turn_seq, status,
-            reply_delivery_status, reply_delivery_detail,
+            daemon_version, reply_delivery_status, reply_delivery_detail,
             requested_target_json, effort_selection,
             observed_harness_version, observed_provider, observed_model,
             observed_effort, observed_native_session_id,
             target_divergence_json,
             prompt_blob_hash, result_blob_hash, error_json,
             has_transcript_gap, observation_gaps_json, started_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           turn.turnId,
@@ -3135,6 +3212,7 @@ export class HubStorage {
           turn.sessionId,
           turn.turnSeq,
           turn.status,
+          turn.daemonVersion ?? null,
           turn.replyDeliveryStatus,
           turn.replyDeliveryDetail ?? null,
           JSON.stringify(turn.requestedTarget),
@@ -3163,7 +3241,11 @@ export class HubStorage {
     const row = asPlainRow(existingRaw);
     const existingFactId = optStr(row, "source_fact_id");
     const existingFactHash = reqStr(row, "fact_hash");
+    const existingPromptBlobHash = optStr(row, "prompt_blob_hash");
+    const existingResultBlobHash = optStr(row, "result_blob_hash");
     const existingTurn = this.#projectTurn(row);
+    const incomingPromptBlobHash = resolvePromptBlobHash();
+    const incomingResultBlobHash = resolveResultBlobHash();
 
     const immutableMismatch =
       existingTurn.sessionId !== turn.sessionId ||
@@ -3174,9 +3256,12 @@ export class HubStorage {
       ) ||
       existingTurn.effortSelection !== turn.effortSelection ||
       existingTurn.startedAt !== turn.startedAt ||
-      (existingTurn.promptText !== undefined &&
-        turn.promptText !== undefined &&
-        existingTurn.promptText !== turn.promptText);
+      (existingTurn.daemonVersion !== undefined &&
+        turn.daemonVersion !== undefined &&
+        existingTurn.daemonVersion !== turn.daemonVersion) ||
+      (existingPromptBlobHash !== undefined &&
+        incomingPromptBlobHash !== undefined &&
+        existingPromptBlobHash !== incomingPromptBlobHash);
 
     if (immutableMismatch) {
       return this.#makeConflict({
@@ -3196,20 +3281,31 @@ export class HubStorage {
     if (existingTerminal) {
       if (!incomingTerminal) {
         // Late non-terminal observation stays in hub_facts and hub_turn_observations
-        // without regressing hub_turns; backfill missing immutable promptBlobHash only.
+        // without regressing hub_turns; backfill missing immutable initial fields only.
+        const backfillPromptHash =
+          existingPromptBlobHash === undefined
+            ? incomingPromptBlobHash
+            : undefined;
+        const backfillDaemonVersion =
+          existingTurn.daemonVersion === undefined
+            ? turn.daemonVersion
+            : undefined;
         if (
-          optStr(row, "prompt_blob_hash") === undefined &&
-          turn.promptText !== undefined
+          backfillPromptHash !== undefined ||
+          backfillDaemonVersion !== undefined
         ) {
-          const promptBlobHash = this.#ensureInternalTextBlobInTx(
-            turn.promptText,
-            receivedAt,
-          );
           this.#db
             .prepare(
-              "UPDATE hub_turns SET prompt_blob_hash = COALESCE(prompt_blob_hash, ?) WHERE turn_id = ?",
+              `UPDATE hub_turns SET
+                prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
+                daemon_version = COALESCE(daemon_version, ?)
+               WHERE turn_id = ?`,
             )
-            .run(promptBlobHash, turn.turnId);
+            .run(
+              backfillPromptHash ?? null,
+              backfillDaemonVersion ?? null,
+              turn.turnId,
+            );
         }
         return undefined;
       }
@@ -3220,15 +3316,16 @@ export class HubStorage {
         (existingTurn.replyDeliveryDetail ?? undefined) ===
           (turn.replyDeliveryDetail ?? undefined) &&
         (existingTurn.endedAt ?? undefined) === (turn.endedAt ?? undefined) &&
-        (existingTurn.resultText ?? undefined) ===
-          (turn.resultText ?? undefined) &&
+        (existingResultBlobHash ?? undefined) ===
+          (incomingResultBlobHash ?? undefined) &&
         canonicalJsonEqual(existingTurn.error, turn.error) &&
         canonicalJsonEqual(
           existingTurn.targetDivergence,
           turn.targetDivergence,
         ) &&
-        (turn.promptText === undefined ||
-          existingTurn.promptText === turn.promptText) &&
+        (incomingPromptBlobHash === undefined ||
+          existingPromptBlobHash === undefined ||
+          existingPromptBlobHash === incomingPromptBlobHash) &&
         observedTargetIsSubset(existingTurn.observedTarget, incomingObserved);
 
       if (!terminalCompatible) {
@@ -3243,10 +3340,13 @@ export class HubStorage {
         });
       }
 
-      const promptBlobHash =
-        optStr(row, "prompt_blob_hash") === undefined &&
-        turn.promptText !== undefined
-          ? this.#ensureInternalTextBlobInTx(turn.promptText, receivedAt)
+      const backfillPromptHash =
+        existingPromptBlobHash === undefined
+          ? incomingPromptBlobHash
+          : undefined;
+      const backfillDaemonVersion =
+        existingTurn.daemonVersion === undefined
+          ? turn.daemonVersion
           : undefined;
       const mergedGaps = mergeObservationGaps(
         existingTurn.observationGaps,
@@ -3257,7 +3357,8 @@ export class HubStorage {
         mergedGaps,
       );
       if (
-        promptBlobHash !== undefined ||
+        backfillPromptHash !== undefined ||
+        backfillDaemonVersion !== undefined ||
         (turn.hasTranscriptGap && !existingTurn.hasTranscriptGap) ||
         gapsChanged
       ) {
@@ -3265,12 +3366,14 @@ export class HubStorage {
           .prepare(
             `UPDATE hub_turns SET
               prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
+              daemon_version = COALESCE(daemon_version, ?),
               has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
               observation_gaps_json = ?
              WHERE turn_id = ?`,
           )
           .run(
-            promptBlobHash ?? null,
+            backfillPromptHash ?? null,
+            backfillDaemonVersion ?? null,
             turn.hasTranscriptGap ? 1 : 0,
             mergedGaps !== undefined && mergedGaps.length > 0
               ? JSON.stringify(mergedGaps)
@@ -3284,19 +3387,30 @@ export class HubStorage {
     const existingRank = turnStatusRank(existingTurn.status);
     const incomingRank = turnStatusRank(turn.status);
     if (incomingRank < existingRank) {
+      const backfillPromptHash =
+        existingPromptBlobHash === undefined
+          ? incomingPromptBlobHash
+          : undefined;
+      const backfillDaemonVersion =
+        existingTurn.daemonVersion === undefined
+          ? turn.daemonVersion
+          : undefined;
       if (
-        optStr(row, "prompt_blob_hash") === undefined &&
-        turn.promptText !== undefined
+        backfillPromptHash !== undefined ||
+        backfillDaemonVersion !== undefined
       ) {
-        const promptBlobHash = this.#ensureInternalTextBlobInTx(
-          turn.promptText,
-          receivedAt,
-        );
         this.#db
           .prepare(
-            "UPDATE hub_turns SET prompt_blob_hash = COALESCE(prompt_blob_hash, ?) WHERE turn_id = ?",
+            `UPDATE hub_turns SET
+              prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
+              daemon_version = COALESCE(daemon_version, ?)
+             WHERE turn_id = ?`,
           )
-          .run(promptBlobHash, turn.turnId);
+          .run(
+            backfillPromptHash ?? null,
+            backfillDaemonVersion ?? null,
+            turn.turnId,
+          );
       }
       return undefined;
     }
@@ -3305,16 +3419,8 @@ export class HubStorage {
       existingTurn.observedTarget,
       incomingObserved,
     );
-    const promptBlobHash =
-      optStr(row, "prompt_blob_hash") ??
-      (turn.promptText !== undefined
-        ? this.#ensureInternalTextBlobInTx(turn.promptText, receivedAt)
-        : undefined);
-    const resultBlobHash =
-      optStr(row, "result_blob_hash") ??
-      (turn.resultText !== undefined
-        ? this.#ensureInternalTextBlobInTx(turn.resultText, receivedAt)
-        : undefined);
+    const promptBlobHash = existingPromptBlobHash ?? incomingPromptBlobHash;
+    const resultBlobHash = existingResultBlobHash ?? incomingResultBlobHash;
     const nextTargetDivergence =
       turn.targetDivergence ?? existingTurn.targetDivergence;
     const nextHasGap = existingTurn.hasTranscriptGap || turn.hasTranscriptGap;
@@ -3335,6 +3441,7 @@ export class HubStorage {
           source_fact_id = ?,
           fact_hash = ?,
           status = ?,
+          daemon_version = COALESCE(daemon_version, ?),
           reply_delivery_status = ?,
           reply_delivery_detail = ?,
           observed_harness_version = ?,
@@ -3355,6 +3462,7 @@ export class HubStorage {
         factId,
         contentSha256,
         turn.status,
+        turn.daemonVersion ?? null,
         nextReplyDeliveryStatus,
         nextReplyDeliveryDetail ?? null,
         mergedObserved?.harnessVersion ?? null,
@@ -4056,6 +4164,7 @@ export class HubStorage {
           t.session_id,
           t.turn_seq,
           t.status,
+          t.daemon_version,
           t.reply_delivery_status,
           t.reply_delivery_detail,
           t.requested_target_json,
@@ -5398,6 +5507,7 @@ export class HubStorage {
           t.session_id,
           t.turn_seq,
           t.status,
+          t.daemon_version,
           t.reply_delivery_status,
           t.reply_delivery_detail,
           t.requested_target_json,
@@ -5443,6 +5553,111 @@ export class HubStorage {
         : undefined;
 
     return {
+      sessionId,
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
+  }
+
+  /**
+   * Lists archived `turn_observation` facts for one turn in ascending
+   * `(observed_at_ms, fact_id)` order using strict keyset pagination.
+   */
+  listTurnHistory(
+    turnId: string,
+    query: PaginationQuery = {},
+  ): HubTurnHistoryPageResponse | undefined {
+    const rawTurn = this.#db
+      .prepare("SELECT session_id FROM hub_turns WHERE turn_id = ?")
+      .get(turnId);
+    if (rawTurn === undefined) {
+      return undefined;
+    }
+    const sessionId = reqStr(asPlainRow(rawTurn), "session_id");
+
+    const cursorKey =
+      query.cursor !== undefined
+        ? decodeCursor(query.cursor, turnHistoryCursorSchema)
+        : undefined;
+    if (cursorKey !== undefined && cursorKey.scopeId !== turnId) {
+      throw new InvalidCursorError();
+    }
+
+    const limit = query.limit ?? DEFAULT_PAGE_LIMIT;
+    const params: SQLInputValue[] = [turnId];
+    const cursorClause =
+      cursorKey !== undefined
+        ? " AND (observed_at_ms > ? OR (observed_at_ms = ? AND fact_id > ?))"
+        : "";
+    if (cursorKey !== undefined) {
+      params.push(
+        cursorKey.observedAtMs,
+        cursorKey.observedAtMs,
+        cursorKey.factId,
+      );
+    }
+    params.push(limit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT fact_id, node_id, observed_at, observed_at_ms, content_sha256,
+                turn_seq, status, payload_json
+         FROM hub_turn_observations
+         WHERE turn_id = ?${cursorClause}
+         ORDER BY observed_at_ms ASC, fact_id ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const items: HubTurnHistoryItem[] = pageRows.map((row) => {
+      const payload = parseJsonWithSchema(
+        reqStr(row, "payload_json"),
+        turnObservationPayloadSchema,
+      )!;
+      return {
+        factId: reqStr(row, "fact_id"),
+        nodeId: reqStr(row, "node_id"),
+        observedAt: reqStr(row, "observed_at"),
+        contentSha256: reqStr(row, "content_sha256"),
+        turnSeq: reqNum(row, "turn_seq"),
+        status: turnStatusSchema.parse(reqStr(row, "status")),
+        ...(payload.daemonVersion !== undefined
+          ? { daemonVersion: payload.daemonVersion }
+          : {}),
+        replyDeliveryStatus: payload.replyDeliveryStatus,
+        ...(payload.replyDeliveryDetail !== undefined
+          ? { replyDeliveryDetail: payload.replyDeliveryDetail }
+          : {}),
+        ...(payload.observedTarget !== undefined
+          ? { observedTarget: payload.observedTarget }
+          : {}),
+        ...(payload.error !== undefined ? { error: payload.error } : {}),
+        hasTranscriptGap: payload.hasTranscriptGap,
+        ...(payload.observationGaps !== undefined &&
+        payload.observationGaps.length > 0
+          ? { observationGaps: payload.observationGaps }
+          : {}),
+        startedAt: payload.startedAt,
+        ...(payload.endedAt !== undefined ? { endedAt: payload.endedAt } : {}),
+      };
+    });
+
+    const lastRow = pageRows.at(-1);
+    const nextCursor =
+      hasMore && lastRow !== undefined
+        ? encodeCursor({
+            kind: "turn_history",
+            scopeId: turnId,
+            observedAtMs: reqNum(lastRow, "observed_at_ms"),
+            factId: reqStr(lastRow, "fact_id"),
+          })
+        : undefined;
+
+    return {
+      turnId,
       sessionId,
       items,
       ...(nextCursor !== undefined ? { nextCursor } : {}),
@@ -5628,6 +5843,7 @@ export class HubStorage {
     );
     const endedAt = optStr(row, "ended_at");
     const status = turnStatusSchema.parse(reqStr(row, "status"));
+    const daemonVersion = optStr(row, "daemon_version");
     const hasTranscriptGap = reqBool(row, "has_transcript_gap");
     const storedReplyDelivery = optStr(row, "reply_delivery_status");
     const resultByteLength =
@@ -5662,6 +5878,7 @@ export class HubStorage {
       sessionId: reqStr(row, "session_id"),
       turnSeq: reqNum(row, "turn_seq"),
       status,
+      ...(daemonVersion !== undefined ? { daemonVersion } : {}),
       replyDeliveryStatus,
       ...(replyDeliveryDetail !== undefined ? { replyDeliveryDetail } : {}),
       requestedTarget,

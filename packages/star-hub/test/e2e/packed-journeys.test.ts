@@ -372,6 +372,7 @@ void test(
         "session",
         "session-history",
         "turn",
+        "turn-history",
         "ledger",
         "logs",
         "tools",
@@ -443,6 +444,15 @@ void test(
             c !== null &&
             "command" in c &&
             c.command === "turns",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "name" in c &&
+            c.name === "turn-history",
         ),
       );
       assert.ok(
@@ -533,7 +543,32 @@ void test(
       assert.equal(packedTurnHelp.includes("--cursor"), false);
       assert.equal(packedTurnHelp.includes("--limit"), false);
       assert.equal(packedTurnHelp.includes("nextTranscriptCursor"), false);
+      assert.match(packedTurnHelp, /star-hub turn-history/u);
       assert.match(packedTurnHelp, /star-hub transcript/u);
+
+      const packedTurnHistoryHelp = runExec(
+        packedBin,
+        ["turn-history", "--help"],
+        consumerDir,
+      );
+      assert.match(packedTurnHistoryHelp, /--cursor <nextCursor>/u);
+      assert.match(packedTurnHistoryHelp, /--limit <n>/u);
+      assert.match(packedTurnHistoryHelp, /1000/u);
+      assert.match(packedTurnHistoryHelp, /unconfirmed node-local/u);
+
+      const packedTurnHistorySchemaRaw: unknown = JSON.parse(
+        runExec(packedBin, ["turn-history", "--schema"], consumerDir),
+      );
+      const packedTurnHistorySchema = z
+        .object({
+          examples: z.array(z.unknown()),
+          command: z.string(),
+          name: z.string(),
+        })
+        .parse(packedTurnHistorySchemaRaw);
+      assert.equal(packedTurnHistorySchema.command, "turnHistory");
+      assert.equal(packedTurnHistorySchema.name, "turn-history");
+      assert.ok(packedTurnHistorySchema.examples.length >= 1);
 
       const rejectedSessionLimit = spawnSync(
         packedBin,
@@ -792,6 +827,7 @@ void test(
           ["--schema"],
           ["nodes"],
           ["nodes", "--output", "text"],
+          ["turn-history", "trn_1"],
           ["tool-history", "ses_1", "call_1"],
           ["export", "--out", untouchedExportDir],
         ]) {

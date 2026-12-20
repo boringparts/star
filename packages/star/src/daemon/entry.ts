@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import net from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -42,6 +43,21 @@ import {
 import { StarStorage } from "../storage/sqlite.ts";
 import { createDaemonApp } from "./app.ts";
 import { DaemonCoordinator } from "./coordinator.ts";
+
+function readDaemonPackageVersion(): string | undefined {
+  const require = createRequire(import.meta.url);
+  const manifest: unknown = require("../../package.json");
+  if (
+    typeof manifest === "object" &&
+    manifest !== null &&
+    "version" in manifest &&
+    typeof manifest.version === "string" &&
+    manifest.version.trim().length > 0
+  ) {
+    return manifest.version.trim();
+  }
+  return undefined;
+}
 
 function parseMinFreeDiskBytes(
   env: Readonly<Record<string, string | undefined>>,
@@ -736,11 +752,13 @@ async function runDaemon(): Promise<void> {
           ? initialDiskConfig.config.nodeId
           : (requestedEnvNodeName ?? generateDefaultNodeId());
 
+    const daemonVersion = readDaemonPackageVersion();
     storage = new StarStorage({
       dbPath: paths.dbPath,
       stateDir: realStateDir,
       nodeId: preferredNodeId,
       daemonInstanceId,
+      ...(daemonVersion !== undefined ? { daemonVersion } : {}),
       ...(minFreeDiskBytes !== undefined ? { minFreeDiskBytes } : {}),
     });
 

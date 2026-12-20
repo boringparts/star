@@ -10,6 +10,7 @@ import {
   hubSessionsResponseSchema,
   hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
+  hubTurnHistoryPageResponseSchema,
   ledgerPageResponseSchema,
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
@@ -27,6 +28,7 @@ import {
   type HubSessionsResponse,
   type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
+  type HubTurnHistoryPageResponse,
   type LedgerPageResponse,
   type MilestoneEvent,
   type ToolCallDetailResponse,
@@ -616,6 +618,39 @@ export async function executeTurnCommand(
         baseUrl,
         signal,
         schema: hubTurnDetailResponseSchema,
+      });
+    },
+  );
+}
+
+/** Queries `GET /api/v2/turns/:turnId/history` via `hc<HubApi>`. */
+export async function executeTurnHistoryCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly turnId: string;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubTurnHistoryPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v2.turns[":turnId"].history.$get(
+        {
+          param: { turnId: input.turnId },
+          query: {
+            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          },
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: hubTurnHistoryPageResponseSchema,
       });
     },
   );
