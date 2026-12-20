@@ -211,7 +211,6 @@ export const invokeResponseSchema = z.object({
   turn: turnSchema,
   idempotentReplay: z.boolean(),
   reused: z.boolean().optional(),
-  archiveSync: sessionArchiveSyncStatusSchema.optional(),
   archiveNotice: archiveNoticeSchema.optional(),
 });
 export type InvokeResponse = z.output<typeof invokeResponseSchema>;
@@ -277,7 +276,6 @@ export const turnsPageResponseSchema = z.object({
   sessionId: sessionIdSchema,
   items: z.array(turnSummarySchema),
   nextCursor: z.string().min(1).optional(),
-  archiveSync: sessionArchiveSyncStatusSchema.optional(),
 });
 export type TurnsPageResponse = z.output<typeof turnsPageResponseSchema>;
 
@@ -330,9 +328,6 @@ export const waitResponseSchema = z.object({
   pendingTurnIds: z.array(turnIdSchema),
   blockedByUnknown: z.boolean(),
   timedOut: z.boolean(),
-  archiveSyncBySessionId: z
-    .record(sessionIdSchema, sessionArchiveSyncStatusSchema)
-    .optional(),
 });
 export type WaitResponse = z.output<typeof waitResponseSchema>;
 

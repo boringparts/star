@@ -591,8 +591,6 @@ async function exerciseTypes(): Promise<void> {
     void firstTurnSummary?.replyDeliveryStatus;
     void firstTurnSummary?.replyDeliveryDetail;
     void firstTurnSummary?.observationGaps;
-    void turnsPage.archiveSync;
-    void invokedAndWaited.archiveSync;
     void invokedAndWaited.turn.daemonVersion;
     void invokedAndWaited.turn.replyDeliveryStatus;
     void invokedAndWaited.turn.observationGaps;
@@ -1569,7 +1567,10 @@ const sentJson = JSON.parse(
     { cwd: repoDir, encoding: "utf8" },
   ),
 );
+assert.equal("archiveSync" in sentJson.data, false);
 const turnId = sentJson.data.turnId;
+const waitedTurn = await sdk.waitForTurns({ ids: [turnId] });
+assert.equal("archiveSyncBySessionId" in waitedTurn, false);
 const idleStatus = await sdk.getStatus({ id: sessionId });
 assert.equal(idleStatus.kind, "session");
 assert.equal(idleStatus.session.summaryStatus, "idle");
@@ -1587,6 +1588,7 @@ assert.equal(closedTurn.kind, "turn");
 assert.equal(closedTurn.session.summaryStatus, "closed");
 assert.equal(closedTurn.turn.status, "completed");
 assert.equal(closedTurn.turn.resultText, "PACKED_SDK_RESULT");
+assert.equal(closedTurn.archiveSync?.scope, "session");
 
 const closedTurnsCli = JSON.parse(
   execFileSync(packedBin, ["turns", sessionId], {
@@ -1594,6 +1596,7 @@ const closedTurnsCli = JSON.parse(
     encoding: "utf8",
   }),
 );
+assert.equal("archiveSync" in closedTurnsCli.data, false);
 const closedTurnsSdk = await sdk.listTurns({ sessionId });
 assert.deepStrictEqual(closedTurnsCli.data, closedTurnsSdk);
 assert.equal(closedTurnsSdk.items.length, 1);

@@ -106,6 +106,28 @@ function formatQuotaSnapshotLines(
   return lines;
 }
 
+function formatWorktreeReclamationSummary(
+  payload: Readonly<Record<string, unknown>>,
+): string {
+  const outcome =
+    typeof payload.outcome === "string"
+      ? toSingleSafeLine(payload.outcome, "-")
+      : "-";
+  if (outcome !== "retained") {
+    return ` outcome=${outcome}`;
+  }
+  const parts = [`outcome=${outcome}`];
+  if (payload.final === true) {
+    parts.push("final=true");
+  }
+  if (typeof payload.retentionReason === "string") {
+    parts.push(
+      `retentionReason=${toSingleSafeLine(payload.retentionReason, "-")}`,
+    );
+  }
+  return ` ${parts.join(" ")}`;
+}
+
 function formatWorkspaceLines(ws: Workspace): string[] {
   const lines: string[] = [
     `Workspace: mode=${ws.mode} effectiveCwd=${toSingleSafeLine(ws.effectiveCwd, "-")} worktreeRetained=${String(ws.worktreeRetained)} keepWorktree=${String(ws.keepWorktree)}`,
@@ -118,6 +140,11 @@ function formatWorkspaceLines(ws: Workspace): string[] {
   }
   if (ws.worktreeRetained && ws.worktreeRetainedReason !== undefined) {
     lines.push(`WorktreeRetainedReason: ${ws.worktreeRetainedReason}`);
+  }
+  if (ws.worktreeRetained && ws.worktreeRetainedFinal === true) {
+    lines.push(
+      `WorktreeReclamation: outcome=retained final=true retentionReason=${ws.worktreeRetainedReason ?? "explicit_keep"}`,
+    );
   }
   if (ws.worktreeRetained && ws.worktreeRetainedDetail !== undefined) {
     lines.push(
@@ -1048,7 +1075,7 @@ export function presentExecutionEventsText(
           ? ` lifecycle=${toSingleSafeLine(item.payload.lifecycle, "-")}`
           : item.factType === "worktree_reclamation" &&
               typeof item.payload.outcome === "string"
-            ? ` outcome=${toSingleSafeLine(item.payload.outcome, "-")}`
+            ? formatWorktreeReclamationSummary(item.payload)
             : (item.factType === "turn_observation" ||
                   item.factType === "tool_call_observation") &&
                 typeof item.payload.status === "string"

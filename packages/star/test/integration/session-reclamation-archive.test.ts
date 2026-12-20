@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import {
+  createServer as createHttpServer,
+  request as httpRequest,
+} from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -22,6 +33,7 @@ import {
 } from "@star/protocol";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
+import { inspectHubWorkReadOnly } from "../../src/shared/state-generation.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import { withIsolatedTestEnv } from "../support/test-harness.ts";
 
@@ -250,6 +262,120 @@ async function postFacts(
     HUB_ARCHIVE_PROTOCOL_VERSION,
   );
   return hubIngestBatchAckSchema.parse(await res.json());
+}
+
+async function startDroppingIngestProxy(targetBaseUrl: string): Promise<{
+  readonly url: string;
+  readonly state: {
+    dropAndBlockNextIngestAck: boolean;
+    blockIngest: boolean;
+    droppedAckCount: number;
+    forwardedIngestCount: number;
+  };
+  readonly stop: () => Promise<void>;
+}> {
+  const target = new URL(targetBaseUrl);
+  const state = {
+    dropAndBlockNextIngestAck: false,
+    blockIngest: false,
+    droppedAckCount: 0,
+    forwardedIngestCount: 0,
+  };
+  const proxy = createHttpServer((req, res) => {
+    const isIngest =
+      req.method === "POST" && req.url?.startsWith("/api/v2/ingest/batch");
+    if (isIngest && state.blockIngest) {
+      res.writeHead(503, {
+        "content-type": "application/json",
+        [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+      });
+      res.end(JSON.stringify({ code: "UNAVAILABLE", message: "blocked" }));
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      const shouldDrop =
+        isIngest &&
+        state.dropAndBlockNextIngestAck &&
+        body.toString("utf8").includes("worktree_reclamation");
+      if (isIngest) {
+        state.forwardedIngestCount += 1;
+      }
+      const upstream = httpRequest(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          method: req.method,
+          path: req.url,
+          headers: req.headers,
+        },
+        (upRes) => {
+          const upChunks: Buffer[] = [];
+          upRes.on("data", (c: Buffer) => {
+            upChunks.push(c);
+          });
+          upRes.on("end", () => {
+            if (shouldDrop) {
+              // Forwarded and committed on Hub A, then block retries and sever socket atomically so node sees lost ack.
+              state.dropAndBlockNextIngestAck = false;
+              state.blockIngest = true;
+              state.droppedAckCount += 1;
+              res.socket?.destroy();
+              return;
+            }
+            res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+            res.end(Buffer.concat(upChunks));
+          });
+        },
+      );
+      upstream.on("error", () => {
+        if (!res.headersSent) {
+          res.writeHead(502);
+        }
+        res.end();
+      });
+      upstream.end(body);
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    proxy.once("error", reject);
+    proxy.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = proxy.address();
+  assert.ok(addr !== null && typeof addr !== "string");
+  return {
+    url: `http://127.0.0.1:${String(addr.port)}`,
+    state,
+    stop: async () => {
+      await new Promise<void>((resolve) => {
+        proxy.close(() => resolve());
+      });
+    },
+  };
+}
+
+async function expectHubSwitchBlocked(
+  client: ReturnType<typeof createStarClient>,
+  targetHubUrl: string,
+): Promise<void> {
+  try {
+    await client.configureNode({
+      hubUrl: targetHubUrl,
+      ingestToken: INGEST_TOKEN,
+    });
+    assert.fail(
+      `Expected configureNode switch to '${targetHubUrl}' to fail with HUB_SWITCH_BLOCKED`,
+    );
+  } catch (error) {
+    assert.ok(isStarClientError(error));
+    assert.equal(error.code, "HUB_SWITCH_BLOCKED");
+  }
 }
 
 void describe("Session close and independent worktree reclamation archive facts", () => {
@@ -523,6 +649,7 @@ void describe("Session close and independent worktree reclamation archive facts"
               keepRec.payload.outcome === "retained",
           );
           assert.equal(keepRec.payload.retentionReason, "explicit_keep");
+          assert.equal(keepRec.payload.final, true);
           assert.equal("reclamation" in keepRec.payload, false);
 
           // 3b. Dirty worktree after last shared user releases -> retained / dirty_workspace, no reclamation.
@@ -765,6 +892,603 @@ void describe("Session close and independent worktree reclamation archive facts"
               ?.session.workspace.worktreeRetainedReason,
             "active_session",
           );
+        },
+      );
+    },
+  );
+
+  void it(
+    "allows Hub switch after Hub A acknowledges final explicit_keep, retries lost ack idempotently, keeps online/offline parity, and seals repeat close, move/gc, and re-inherit",
+    { timeout: 120_000 },
+    async (t) => {
+      const hubRoot = mkdtempSync(path.join(tmpdir(), "star-wt-switch-hubs-"));
+      const hubA = await startHubServer({
+        dbPath: path.join(hubRoot, "hub-a.sqlite"),
+        port: 0,
+      });
+      const hubB = await startHubServer({
+        dbPath: path.join(hubRoot, "hub-b.sqlite"),
+        port: 0,
+      });
+      const proxyA = await startDroppingIngestProxy(hubA.baseUrl);
+      t.after(async () => {
+        await proxyA.stop();
+        await hubA.stop();
+        await hubB.stop();
+        rmSync(hubRoot, { recursive: true, force: true });
+      });
+
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_NODE_NAME: "node-wt-switch-a",
+            STAR_HUB_SYNC_INTERVAL_MS: "40",
+            STAR_HUB_RETRY_BASE_MS: "40",
+            STAR_HUB_RETRY_MAX_MS: "80",
+          },
+        },
+        async (ctx) => {
+          const client = createStarClient({ cwd: ctx.repoDir, env: ctx.env });
+          const starPaths = resolveStarPaths(ctx.env, ctx.rootDir);
+          await client.configureNode({
+            hubUrl: proxyA.url,
+            ingestToken: INGEST_TOKEN,
+          });
+
+          // Create creator (worktree) and borrower (inherit) sharing the same real Git worktree.
+          const creator = await client.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+          });
+          const creatorId = creator.session.sessionId;
+          const keptWt = creator.session.workspace.worktreePath;
+          assert.ok(keptWt !== undefined);
+
+          const borrower = await client.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: keptWt,
+          });
+          const borrowerId = borrower.session.sessionId;
+
+          // Uncommitted file must NOT prevent explicit_keep finalization.
+          writeFileSync(path.join(keptWt, "unsaved.txt"), "keep-me\n", "utf8");
+
+          // Creator closes first with keepWorktree while borrower is still active.
+          const creatorClose = await client.closeSession({
+            sessionId: creatorId,
+            keepWorktree: true,
+          });
+          assert.equal(creatorClose.worktreeRetained, true);
+          assert.equal(creatorClose.reclamation, undefined);
+          assert.equal(existsSync(keptWt), true);
+
+          await new Promise((r) => setTimeout(r, 150));
+          const midHist = await fetchSessionHistory(hubA.baseUrl, creatorId);
+          assert.equal(
+            midHist?.items.some((i) => i.factType === "worktree_reclamation") ??
+              false,
+            false,
+          );
+
+          // Online and offline Hub switch must both stay blocked while borrower is active.
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+          await ctx.stopDaemonGracefully();
+          assert.ok(inspectHubWorkReadOnly(starPaths.stateDir).length > 0);
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+
+          // Wait for existing queue to drain before testing lost ack on final explicit_keep.
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "initial drain before borrower close",
+          );
+
+          // Simulate Hub A storing final worktree_reclamation while the HTTP ack is dropped.
+          proxyA.state.dropAndBlockNextIngestAck = true;
+          const borrowerClose = await client.closeSession({
+            sessionId: borrowerId,
+          });
+          assert.equal(borrowerClose.worktreeRetained, true);
+          assert.equal(borrowerClose.worktreeRetainedReason, "explicit_keep");
+          assert.equal(borrowerClose.reclamation, undefined);
+          assert.equal(existsSync(keptWt), true);
+
+          await waitFor(
+            async () => (proxyA.state.droppedAckCount >= 1 ? true : undefined),
+            15_000,
+            "dropped ack on final worktree_reclamation",
+          );
+
+          // Hub A already received and stored the final fact, yet node still lacks ack -> blocked!
+          const storedBeforeRetry = await fetchSessionHistory(
+            hubA.baseUrl,
+            creatorId,
+          );
+          assert.equal(
+            storedBeforeRetry?.items.filter(
+              (i) => i.factType === "worktree_reclamation",
+            ).length,
+            1,
+          );
+          const beforeRetryDiag = await client.doctor();
+          assert.ok(
+            (beforeRetryDiag.diagnostics?.outbox.pendingCount ?? 0) > 0,
+          );
+
+          // Pausing with --no-hub must neither clear outbox nor allow switching to Hub B.
+          const paused = await client.configureNode({ noHub: true });
+          assert.equal(paused.archiveMode, "local_only");
+          assert.ok((paused.pendingOutboxCount ?? 0) > 0);
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+          await ctx.stopDaemonGracefully();
+          assert.ok(inspectHubWorkReadOnly(starPaths.stateDir).length > 0);
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+
+          // Re-point to original Hub A, allow retry to complete, and verify no duplicate fact.
+          await client.configureNode({
+            hubUrl: proxyA.url,
+            ingestToken: INGEST_TOKEN,
+          });
+          proxyA.state.blockIngest = false;
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain after lost-ack retry",
+          );
+
+          const hubAHistAfterAck = await fetchSessionHistory(
+            hubA.baseUrl,
+            creatorId,
+          );
+          assert.ok(hubAHistAfterAck !== undefined);
+          const finalReclaimFacts = hubAHistAfterAck.items.filter(
+            (i) => i.factType === "worktree_reclamation",
+          );
+          assert.equal(finalReclaimFacts.length, 1);
+          assert.equal(finalReclaimFacts[0]?.payload.outcome, "retained");
+          assert.equal(
+            finalReclaimFacts[0]?.payload.retentionReason,
+            "explicit_keep",
+          );
+          assert.equal(finalReclaimFacts[0]?.payload.final, true);
+          assert.equal("reclamation" in finalReclaimFacts[0]!.payload, false);
+
+          const hubASessionAfterAck = await fetchSessionDetail(
+            hubA.baseUrl,
+            creatorId,
+          );
+          assert.equal(
+            hubASessionAfterAck?.session.workspace.worktreeRetained,
+            true,
+          );
+          assert.equal(
+            hubASessionAfterAck?.session.workspace.worktreeRetainedFinal,
+            true,
+          );
+          assert.equal(
+            hubASessionAfterAck?.session.workspace.worktreeRetainedReason,
+            "explicit_keep",
+          );
+          assert.equal(
+            hubASessionAfterAck?.session.workspace.reclamation,
+            undefined,
+          );
+
+          // Parity: offline inspection shows zero blockers, and online switch succeeds without deleting keptWt!
+          await ctx.stopDaemonGracefully();
+          assert.deepStrictEqual(
+            inspectHubWorkReadOnly(starPaths.stateDir),
+            [],
+          );
+          await client.doctor(); // bring daemon back online
+          const switched = await client.configureNode({
+            hubUrl: hubB.baseUrl,
+            ingestToken: INGEST_TOKEN,
+          });
+          assert.equal(switched.archiveMode, "hub");
+          assert.equal(switched.archiveHubUrl, hubB.baseUrl);
+          assert.equal(existsSync(keptWt), true);
+          assert.equal(
+            readFileSync(path.join(keptWt, "unsaved.txt"), "utf8"),
+            "keep-me\n",
+          );
+
+          const hubACountBeforeSealing = hubAHistAfterAck.items.length;
+
+          // 1) Repeat close on sealed retained_final creator: idempotent, zero enqueue to Hub A or B.
+          const repeatClose1 = await client.closeSession({
+            sessionId: creatorId,
+          });
+          assert.equal(repeatClose1.worktreeRetained, true);
+          assert.equal(repeatClose1.worktreeRetainedReason, "explicit_keep");
+          assert.equal(repeatClose1.reclamation, undefined);
+          const repeatClose2 = await client.closeSession({
+            sessionId: creatorId,
+            keepWorktree: true,
+          });
+          assert.equal(repeatClose2.worktreeRetained, true);
+          assert.equal(repeatClose2.worktreeRetainedReason, "explicit_keep");
+          assert.equal(repeatClose2.reclamation, undefined);
+
+          // 2) Reusing keptWt via --workspace inherit decouples from old managed_worktrees.
+          const reused = await client.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: keptWt,
+          });
+          assert.equal(reused.session.archiveHubUrl, hubB.baseUrl);
+          assert.equal(reused.session.workspace.creatorSessionId, undefined);
+          const reusedClose = await client.closeSession({
+            sessionId: reused.session.sessionId,
+          });
+          assert.equal(reusedClose.worktreeRetained, false);
+
+          // 3) Moving keptWt away and running gc prunes locally without mutating state or appending to any Hub.
+          const movedWt = path.join(ctx.rootDir, "moved-kept-wt");
+          renameSync(keptWt, movedWt);
+          const gcRes = await client.gc({ idleMs: 0 });
+          assert.equal(gcRes.retainedWorktreePaths.includes(keptWt), false);
+          assert.equal(gcRes.removedWorktreePaths.includes(keptWt), false);
+          assert.equal(
+            readFileSync(path.join(movedWt, "unsaved.txt"), "utf8"),
+            "keep-me\n",
+          );
+
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain reused session on Hub B",
+          );
+          await new Promise((r) => setTimeout(r, 150));
+
+          const hubAHistFinal = await fetchSessionHistory(
+            hubA.baseUrl,
+            creatorId,
+          );
+          assert.equal(hubAHistFinal?.items.length, hubACountBeforeSealing);
+          assert.equal(
+            await fetchSessionDetail(hubA.baseUrl, reused.session.sessionId),
+            undefined,
+          );
+          assert.equal(
+            await fetchSessionDetail(hubB.baseUrl, creatorId),
+            undefined,
+          );
+          const hubBReusedHist = await fetchSessionHistory(
+            hubB.baseUrl,
+            reused.session.sessionId,
+          );
+          assert.equal(
+            hubBReusedHist?.items.some(
+              (i) => i.factType === "worktree_reclamation",
+            ) ?? false,
+            false,
+          );
+
+          // Verify managed_worktrees.state stayed retained_final locally after move + gc.
+          await ctx.stopDaemonGracefully();
+          const verifyDb = new StarStorage({
+            dbPath: starPaths.dbPath,
+            stateDir: starPaths.stateDir,
+            nodeId: "node-wt-switch-a",
+          });
+          try {
+            assert.equal(
+              verifyDb.getManagedWorktreeByCreator(creatorId)?.state,
+              "retained_final",
+            );
+          } finally {
+            verifyDb.close();
+          }
+        },
+      );
+    },
+  );
+
+  void it(
+    "blocks Hub switch online and offline for open hub sessions, dirty/git_inspection_failed/ownership_unverified worktrees, and unconfirmed stops, while allowing pure local work",
+    { timeout: 120_000 },
+    async (t) => {
+      const hubRoot = mkdtempSync(path.join(tmpdir(), "star-wt-block-hubs-"));
+      const hubA = await startHubServer({
+        dbPath: path.join(hubRoot, "hub-a.sqlite"),
+        port: 0,
+      });
+      const hubB = await startHubServer({
+        dbPath: path.join(hubRoot, "hub-b.sqlite"),
+        port: 0,
+      });
+      t.after(async () => {
+        await hubA.stop();
+        await hubB.stop();
+        rmSync(hubRoot, { recursive: true, force: true });
+      });
+
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_NODE_NAME: "node-wt-block-a",
+            STAR_HUB_SYNC_INTERVAL_MS: "40",
+            STAR_HUB_RETRY_BASE_MS: "40",
+            STAR_HUB_RETRY_MAX_MS: "80",
+          },
+        },
+        async (ctx) => {
+          const client = createStarClient({ cwd: ctx.repoDir, env: ctx.env });
+          const starPaths = resolveStarPaths(ctx.env, ctx.rootDir);
+
+          // Pure local open session with worktree must NOT block switching Hub.
+          const localOpen = await client.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+          });
+          assert.equal(localOpen.session.archiveMode, "local_only");
+
+          const initHubA = await client.configureNode({
+            hubUrl: hubA.baseUrl,
+            ingestToken: INGEST_TOKEN,
+          });
+          assert.equal(initHubA.archiveMode, "hub");
+
+          // Switching to Hub B with only pure local open work succeeds offline!
+          await ctx.stopDaemonGracefully();
+          assert.deepStrictEqual(
+            inspectHubWorkReadOnly(starPaths.stateDir),
+            [],
+          );
+          const switchedWithLocal = await client.configureNode({
+            hubUrl: hubB.baseUrl,
+            ingestToken: INGEST_TOKEN,
+          });
+          assert.equal(switchedWithLocal.archiveHubUrl, hubB.baseUrl);
+          // Switch back to Hub A (Hub B has no work yet).
+          await client.configureNode({
+            hubUrl: hubA.baseUrl,
+            ingestToken: INGEST_TOKEN,
+          });
+
+          // 1) Open Hub session blocks online and offline switch.
+          const openHub = await client.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+          });
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+          await ctx.stopDaemonGracefully();
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+
+          // Close openHub cleanly with keepWorktree and drain -> switch unblocks.
+          const openHubClose = await client.closeSession({
+            sessionId: openHub.session.sessionId,
+            keepWorktree: true,
+          });
+          assert.equal(openHubClose.worktreeRetained, true);
+          assert.equal(openHubClose.worktreeRetainedReason, "explicit_keep");
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain openHub final explicit_keep",
+          );
+
+          // 2) Dirty worktree closed without keepWorktree -> non-final retained blocks online/offline.
+          const dirty = await client.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+          });
+          const dirtyWt = dirty.session.workspace.worktreePath;
+          assert.ok(dirtyWt !== undefined);
+          writeFileSync(path.join(dirtyWt, "dirty.txt"), "unsaved\n", "utf8");
+          const dirtyClose = await client.closeSession({
+            sessionId: dirty.session.sessionId,
+          });
+          assert.equal(dirtyClose.worktreeRetainedReason, "dirty_workspace");
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain dirty_workspace non-final fact",
+          );
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+          await ctx.stopDaemonGracefully();
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+
+          // Explicit close with keepWorktree upgrades retained -> retained_final (even while dirty).
+          const dirtyFinal = await client.closeSession({
+            sessionId: dirty.session.sessionId,
+            keepWorktree: true,
+          });
+          assert.equal(dirtyFinal.worktreeRetainedReason, "explicit_keep");
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain dirty upgraded to explicit_keep final",
+          );
+
+          // 3) Corrupted .git with keepWorktree=true -> git_inspection_failed (non-final) blocks online/offline.
+          const badGit = await client.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+          });
+          const badGitWt = badGit.session.workspace.worktreePath;
+          assert.ok(badGitWt !== undefined);
+          const gitFilePath = path.join(badGitWt, ".git");
+          const originalGitFile = readFileSync(gitFilePath, "utf8");
+          writeFileSync(
+            gitFilePath,
+            "gitdir: /nonexistent/invalid/gitdir\n",
+            "utf8",
+          );
+          const badGitClose = await client.closeSession({
+            sessionId: badGit.session.sessionId,
+            keepWorktree: true,
+          });
+          assert.equal(
+            badGitClose.worktreeRetainedReason,
+            "git_inspection_failed",
+          );
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain git_inspection_failed non-final fact",
+          );
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+          await ctx.stopDaemonGracefully();
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+          const badGitHist = await fetchSessionHistory(
+            hubA.baseUrl,
+            badGit.session.sessionId,
+          );
+          const badGitRec = badGitHist?.items.find(
+            (i) => i.factType === "worktree_reclamation",
+          );
+          assert.ok(
+            badGitRec !== undefined &&
+              badGitRec.factType === "worktree_reclamation" &&
+              badGitRec.payload.outcome === "retained",
+          );
+          assert.equal(badGitRec.payload.final, undefined);
+
+          // Repair .git and repeat close with keepWorktree -> transitions to retained_final.
+          writeFileSync(gitFilePath, originalGitFile, "utf8");
+          const repairedClose = await client.closeSession({
+            sessionId: badGit.session.sessionId,
+            keepWorktree: true,
+          });
+          assert.equal(repairedClose.worktreeRetainedReason, "explicit_keep");
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain repaired git explicit_keep final",
+          );
+
+          // 4) Unverified worktreesDir ownership with keepWorktree=true -> ownership_unverified blocks switch.
+          const ownerBad = await client.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+          });
+          const ownerMarkerPath = path.join(
+            starPaths.worktreesDir,
+            ".star-worktree-owner.json",
+          );
+          const originalOwnerMarker = readFileSync(ownerMarkerPath, "utf8");
+          writeFileSync(ownerMarkerPath, "{corrupt", "utf8");
+          const ownerBadClose = await client.closeSession({
+            sessionId: ownerBad.session.sessionId,
+            keepWorktree: true,
+          });
+          assert.equal(
+            ownerBadClose.worktreeRetainedReason,
+            "ownership_unverified",
+          );
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain ownership_unverified non-final fact",
+          );
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+          await ctx.stopDaemonGracefully();
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+
+          // Restore owner marker and finalize ownerBad.
+          writeFileSync(ownerMarkerPath, originalOwnerMarker, "utf8");
+          const ownerFixedClose = await client.closeSession({
+            sessionId: ownerBad.session.sessionId,
+            keepWorktree: true,
+          });
+          assert.equal(ownerFixedClose.worktreeRetainedReason, "explicit_keep");
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain ownership fixed explicit_keep final",
+          );
+
+          // 5) Unconfirmed stop (unknown turn refusing force close) blocks online and offline switch.
+          const unconf = await client.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+          });
+          await ctx.stopDaemonGracefully();
+          const seedDb = new StarStorage({
+            dbPath: starPaths.dbPath,
+            stateDir: starPaths.stateDir,
+            nodeId: "node-wt-block-a",
+          });
+          try {
+            const accepted = seedDb.acceptSend({
+              sessionId: unconf.session.sessionId,
+              prompt: "stuck turn",
+              requestHash: "b".repeat(64),
+            });
+            assert.equal(accepted.kind, "accepted");
+            seedDb.markTurnDispatchUncertain({
+              turnId: accepted.turn.turnId,
+              unknownReason: "dispatch_ack_timeout",
+              unknownDetail: "Simulated unconfirmed stop for ticket 09.",
+            });
+          } finally {
+            seedDb.close();
+          }
+          try {
+            await client.closeSession({
+              sessionId: unconf.session.sessionId,
+              force: true,
+            });
+            assert.fail("Expected closeSession(force: true) to refuse");
+          } catch (error) {
+            assert.ok(isStarClientError(error));
+            assert.equal(error.code, "ACTIVE_TURN_UNCONFIRMED");
+          }
+          await waitFor(
+            async () => {
+              const d = await client.doctor();
+              return d.diagnostics?.outbox.pendingCount === 0 ? d : undefined;
+            },
+            15_000,
+            "drain unconfirmed stop retention",
+          );
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
+          await ctx.stopDaemonGracefully();
+          await expectHubSwitchBlocked(client, hubB.baseUrl);
         },
       );
     },

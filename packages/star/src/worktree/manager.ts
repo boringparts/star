@@ -681,6 +681,23 @@ export async function prepareWorkspace(options: {
   };
 }
 
+/**
+ * Runs a best-effort `git worktree prune` on `repoRoot` when a repository still
+ * exists on disk. Never throws or mutates Star database or outbox state.
+ */
+export async function pruneRepoWorktreesBestEffort(
+  repoRoot: string,
+): Promise<void> {
+  if (!existsSync(repoRoot)) {
+    return;
+  }
+  try {
+    await runGit(repoRoot, ["worktree", "prune"]);
+  } catch {
+    // Best-effort git admin metadata prune.
+  }
+}
+
 export type ReclaimWorktreeResult = {
   readonly worktreeRetained: boolean;
   readonly removed: boolean;
@@ -729,6 +746,7 @@ export async function reclaimWorktreeIfSafe(options: {
     }
   }
 
+  const keep = Boolean(options.forceKeepWorktree) || workspace.keepWorktree;
   const worktreePath = workspace.worktreePath;
   if (worktreePath === undefined || !existsSync(worktreePath)) {
     if (workspace.reclamation !== undefined) {
@@ -738,26 +756,23 @@ export async function reclaimWorktreeIfSafe(options: {
         reclamation: workspace.reclamation,
       };
     }
-    if (workspace.repoRoot !== undefined && existsSync(workspace.repoRoot)) {
-      try {
-        await runGit(workspace.repoRoot, ["worktree", "prune"]);
-      } catch {
-        // Best-effort git admin metadata prune.
-      }
+    if (keep) {
+      return {
+        worktreeRetained: true,
+        removed: false,
+        retentionReason: "git_inspection_failed",
+        retentionDetail:
+          worktreePath === undefined
+            ? "Retained worktree: missing worktree path before explicit keep could be verified."
+            : `Retained worktree at '${worktreePath}': directory is missing before explicit keep could be verified; verify manually.`,
+      };
+    }
+    if (workspace.repoRoot !== undefined) {
+      await pruneRepoWorktreesBestEffort(workspace.repoRoot);
     }
     return {
       worktreeRetained: false,
       removed: false,
-    };
-  }
-
-  const keep = Boolean(options.forceKeepWorktree) || workspace.keepWorktree;
-  if (keep) {
-    return {
-      worktreeRetained: true,
-      removed: false,
-      retentionReason: "explicit_keep",
-      retentionDetail: `Retained worktree at '${worktreePath}': keepWorktree is enabled; verify manually with \`git -C ${worktreePath} status\`.`,
     };
   }
 
@@ -769,6 +784,17 @@ export async function reclaimWorktreeIfSafe(options: {
       removed: false,
       retentionReason: "git_inspection_failed",
       retentionDetail: detail,
+    };
+  }
+
+  // Explicit keep still requires ownership and live Git verification above,
+  // but intentionally permits uncommitted changes inside the retained directory.
+  if (keep) {
+    return {
+      worktreeRetained: true,
+      removed: false,
+      retentionReason: "explicit_keep",
+      retentionDetail: `Retained worktree at '${worktreePath}': keepWorktree is enabled; verify manually with \`git -C ${worktreePath} status\`.`,
     };
   }
 

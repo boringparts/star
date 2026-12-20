@@ -442,7 +442,6 @@ export type SendTurnAndWaitResult = {
   readonly turn: Turn;
   readonly reused: boolean;
   readonly wait: WaitResponse;
-  readonly archiveSync?: SessionArchiveSyncStatus;
 };
 
 /** Input for creating a session and dispatching its first turn. */
@@ -463,7 +462,6 @@ export type InvokeResult = {
   readonly session: AgentSession;
   readonly turn: Turn;
   readonly reused: boolean;
-  readonly archiveSync?: SessionArchiveSyncStatus;
   readonly archiveNotice?: ArchiveNotice;
 };
 
@@ -485,7 +483,6 @@ export type InvokeAndWaitResult = {
   readonly turn: Turn;
   readonly reused: boolean;
   readonly wait: WaitResponse;
-  readonly archiveSync?: SessionArchiveSyncStatus;
   readonly archiveNotice?: ArchiveNotice;
 };
 
