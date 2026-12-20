@@ -39,6 +39,7 @@ import {
   type LedgerPageResponse,
   type MilestoneEvent,
   type ModelsResponse,
+  type ObservationGap,
   type ObservedTarget,
   type PaginationQuery,
   type PortableExportRecord,
@@ -340,7 +341,32 @@ function buildWaitBody(
     pendingTurnIds: state.pendingTurnIds,
     blockedByUnknown: state.blockedByUnknown,
     timedOut,
+    ...(state.archiveSyncBySessionId !== undefined
+      ? { archiveSyncBySessionId: state.archiveSyncBySessionId }
+      : {}),
   };
+}
+
+function recordRuntimeObservationGap(
+  gaps: ObservationGap[],
+  next: ObservationGap,
+): void {
+  const existingIdx = gaps.findIndex(
+    (g) => g.scope === next.scope && g.code === next.code,
+  );
+  if (existingIdx < 0) {
+    gaps.push(next);
+    return;
+  }
+  const prev = gaps[existingIdx]!;
+  if (next.omittedBytes !== undefined || prev.omittedBytes !== undefined) {
+    gaps[existingIdx] = {
+      scope: prev.scope,
+      code: prev.code,
+      message: prev.message,
+      omittedBytes: (prev.omittedBytes ?? 0) + (next.omittedBytes ?? 0),
+    };
+  }
 }
 
 function shouldReturnWaitImmediately(
@@ -1149,7 +1175,10 @@ export class DaemonCoordinator {
 
   #upsertToolCallSafely(
     input: Parameters<StarStorage["upsertToolCall"]>[0],
-    turnRuntime: { hasTranscriptGap: boolean },
+    turnRuntime: {
+      hasTranscriptGap: boolean;
+      observationGaps: ObservationGap[];
+    },
     alreadyRecordedGap: boolean,
     observedAt: string,
   ): boolean {
@@ -1161,12 +1190,18 @@ export class DaemonCoordinator {
         throw error;
       }
       turnRuntime.hasTranscriptGap = true;
+      const message = `Tool call '${input.toolName}' metadata omitted after disk write failure.`;
+      recordRuntimeObservationGap(turnRuntime.observationGaps, {
+        scope: "transcript",
+        code: "tool_call_write_failed",
+        message,
+      });
       if (!alreadyRecordedGap) {
         this.#storage.recordDeferredCapacityGap({
           sessionId: input.sessionId,
           turnId: input.turnId,
           observedAt,
-          summary: `Tool call '${input.toolName}' metadata omitted after disk write failure.`,
+          summary: message,
         });
       }
       return false;
@@ -3633,6 +3668,9 @@ export class DaemonCoordinator {
               session: accepted.session,
               idempotentReplay: false,
               reused: false,
+              archiveSync: this.#resolveSessionArchiveSyncStatus(
+                accepted.session,
+              ),
               ...(archiveResolution.archiveNotice !== undefined
                 ? { archiveNotice: archiveResolution.archiveNotice }
                 : {}),
@@ -3917,6 +3955,9 @@ export class DaemonCoordinator {
               turn: accepted.turn,
               idempotentReplay: true,
               reused: true,
+              archiveSync: this.#resolveSessionArchiveSyncStatus(
+                accepted.session,
+              ),
             },
           };
         }
@@ -3933,6 +3974,9 @@ export class DaemonCoordinator {
             turn: accepted.turn,
             idempotentReplay: false,
             reused: false,
+            archiveSync: this.#resolveSessionArchiveSyncStatus(
+              accepted.session,
+            ),
           },
         };
       });
@@ -4212,6 +4256,9 @@ export class DaemonCoordinator {
                 turn: accepted.turn,
                 idempotentReplay: true,
                 reused: true,
+                archiveSync: this.#resolveSessionArchiveSyncStatus(
+                  accepted.session,
+                ),
               },
             };
           }
@@ -4234,6 +4281,9 @@ export class DaemonCoordinator {
               turn: accepted.turn,
               idempotentReplay: false,
               reused: false,
+              archiveSync: this.#resolveSessionArchiveSyncStatus(
+                accepted.session,
+              ),
               ...(archiveResolution.archiveNotice !== undefined
                 ? { archiveNotice: archiveResolution.archiveNotice }
                 : {}),
@@ -4288,6 +4338,7 @@ export class DaemonCoordinator {
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
+      observationGaps: ObservationGap[];
       dispatchConfirmed: boolean;
       dispatchUncertain: boolean;
     } = {
@@ -4297,6 +4348,7 @@ export class DaemonCoordinator {
       workerHarnessVersion: undefined,
       latestQuotaSnapshotId: undefined,
       hasTranscriptGap: false,
+      observationGaps: [],
       dispatchConfirmed: false,
       dispatchUncertain: false,
     };
@@ -4479,6 +4531,9 @@ export class DaemonCoordinator {
           ...(outcome.hasTranscriptGap === true || turnRuntime.hasTranscriptGap
             ? { hasTranscriptGap: true }
             : {}),
+          ...(turnRuntime.observationGaps.length > 0
+            ? { observationGaps: turnRuntime.observationGaps }
+            : {}),
         };
 
         if (outcome.status === "lost" && !this.#shuttingDown) {
@@ -4522,6 +4577,9 @@ export class DaemonCoordinator {
                   outcome.hasTranscriptGap === true ||
                   turnRuntime.hasTranscriptGap
                     ? { hasTranscriptGap: true }
+                    : {}),
+                  ...(turnRuntime.observationGaps.length > 0
+                    ? { observationGaps: turnRuntime.observationGaps }
                     : {}),
                 };
               }
@@ -4605,6 +4663,9 @@ export class DaemonCoordinator {
           },
           nativeContextRecoverable: false,
           ...(turnRuntime.hasTranscriptGap ? { hasTranscriptGap: true } : {}),
+          ...(turnRuntime.observationGaps.length > 0
+            ? { observationGaps: turnRuntime.observationGaps }
+            : {}),
         });
         if (settled.milestone !== undefined) {
           this.#notifySessionMilestones(session.sessionId);
@@ -4632,6 +4693,7 @@ export class DaemonCoordinator {
       workerHarnessVersion: string | undefined;
       latestQuotaSnapshotId: string | undefined;
       hasTranscriptGap: boolean;
+      observationGaps: ObservationGap[];
       dispatchConfirmed: boolean;
       dispatchUncertain: boolean;
     },
@@ -4661,6 +4723,11 @@ export class DaemonCoordinator {
     if (event.kind === "dispatch_uncertain") {
       turnRuntime.dispatchUncertain = true;
       turnRuntime.hasTranscriptGap = true;
+      recordRuntimeObservationGap(turnRuntime.observationGaps, {
+        scope: "transcript",
+        code: "dispatch_uncertain",
+        message: event.detail,
+      });
       this.#markTurnUncertainSafely({
         turnId: turn.turnId,
         unknownReason: event.reason,
@@ -4755,6 +4822,12 @@ export class DaemonCoordinator {
           throw error;
         }
         turnRuntime.hasTranscriptGap = true;
+        recordRuntimeObservationGap(turnRuntime.observationGaps, {
+          scope: "usage",
+          code: "usage_write_failed",
+          message:
+            "Native usage ledger entry omitted after disk write failure.",
+        });
         this.#storage.recordDeferredCapacityGap({
           sessionId: session.sessionId,
           turnId: turn.turnId,
@@ -5008,6 +5081,15 @@ export class DaemonCoordinator {
         });
       }
       if (toolHadGap) {
+        const message = `Tool ${event.toolName} output omitted due to insufficient storage capacity`;
+        recordRuntimeObservationGap(turnRuntime.observationGaps, {
+          scope: "transcript",
+          code: "transcript_capacity_gap",
+          message,
+          ...(event.omittedBytes !== undefined
+            ? { omittedBytes: event.omittedBytes }
+            : {}),
+        });
         this.#appendMilestoneSafely({
           sessionId: session.sessionId,
           turnId: turn.turnId,
@@ -5016,7 +5098,7 @@ export class DaemonCoordinator {
           completeness: "missing_gap",
           toolCallId: event.toolCallId,
           toolName: event.toolName,
-          summary: `Tool ${event.toolName} output omitted due to insufficient storage capacity`,
+          summary: message,
         });
       }
       return;
@@ -5124,15 +5206,31 @@ export class DaemonCoordinator {
 
     if (event.itemKind === "gap" || appended.degradedToGap) {
       turnRuntime.hasTranscriptGap = true;
+      const message = appended.degradedToGap
+        ? "Transcript content omitted due to insufficient storage capacity"
+        : (event.summary ?? "Transcript gap detected");
+      const omittedBytes =
+        event.omittedBytes ??
+        (appended.degradedToGap && event.contentText !== undefined
+          ? Buffer.byteLength(event.contentText, "utf8")
+          : undefined);
+      recordRuntimeObservationGap(turnRuntime.observationGaps, {
+        scope: "transcript",
+        code: appended.degradedToGap
+          ? "transcript_capacity_gap"
+          : "transcript_gap",
+        message,
+        ...(omittedBytes !== undefined && omittedBytes > 0
+          ? { omittedBytes }
+          : {}),
+      });
       this.#appendMilestoneSafely({
         sessionId: session.sessionId,
         turnId: turn.turnId,
         kind: "transcript.gap_detected",
         observedAt,
         completeness: "missing_gap",
-        summary: appended.degradedToGap
-          ? "Transcript content omitted due to insufficient storage capacity"
-          : (event.summary ?? "Transcript gap detected"),
+        summary: message,
       });
     } else if (
       event.itemKind === "assistant_message" &&
@@ -5300,6 +5398,7 @@ export class DaemonCoordinator {
         },
       };
     }
+    const session = this.#storage.getSession(sessionId);
     return {
       ok: true,
       body: {
@@ -5307,6 +5406,9 @@ export class DaemonCoordinator {
         items: [...page.items],
         ...(page.nextCursor !== undefined
           ? { nextCursor: page.nextCursor }
+          : {}),
+        ...(session !== undefined
+          ? { archiveSync: this.#resolveSessionArchiveSyncStatus(session) }
           : {}),
       },
     };
@@ -6108,6 +6210,18 @@ export class DaemonCoordinator {
         unknownTurnIds,
         hasPendingRunning,
       });
+      const archiveSyncBySessionId: Record<string, SessionArchiveSyncStatus> =
+        {};
+      for (const turn of turns) {
+        if (archiveSyncBySessionId[turn.sessionId] !== undefined) {
+          continue;
+        }
+        const session = this.#storage.getSession(turn.sessionId);
+        if (session !== undefined) {
+          archiveSyncBySessionId[turn.sessionId] =
+            this.#resolveSessionArchiveSyncStatus(session);
+        }
+      }
 
       return {
         satisfied,
@@ -6118,6 +6232,9 @@ export class DaemonCoordinator {
         pendingTurnIds,
         blockedByUnknown,
         timedOut: false,
+        ...(Object.keys(archiveSyncBySessionId).length > 0
+          ? { archiveSyncBySessionId }
+          : {}),
         hasPendingRunning,
       };
     };

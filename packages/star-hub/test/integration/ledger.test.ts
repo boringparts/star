@@ -97,6 +97,7 @@ function makeTurn(
     status: "completed",
     requestedTarget: { harness: "opencode", model: "minimax/m2" },
     effortSelection: "harness_default",
+    replyDeliveryStatus: "no_reply_body",
     hasTranscriptGap: false,
     startedAt,
     endedAt: startedAt,

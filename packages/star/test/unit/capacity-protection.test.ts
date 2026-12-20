@@ -120,12 +120,27 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       });
       assert.equal(recoveredSend.kind, "accepted");
 
-      storage.settleTurn({
+      // Drop capacity again while a turn is active -> interrupt still works and prior reply remains intact.
+      availableFreeBytes = 4000;
+      const priorTurn = storage.getTurn(openSession.turn.turnId);
+      assert.equal(priorTurn?.replyDeliveryStatus, "delivered");
+      assert.equal(priorTurn?.resultText, "ok");
+      const interruptedWhileFull = storage.markTurnStopping(
+        recoveredSend.turn.turnId,
+      );
+      assert.equal(interruptedWhileFull?.status, "stopping");
+      assert.equal(interruptedWhileFull?.replyDeliveryStatus, "pending");
+      const settledInterrupted = storage.settleTurn({
         turnId: recoveredSend.turn.turnId,
-        status: "completed",
-        resultText: "all good",
+        status: "interrupted",
+        error: { code: "interrupted", message: "Interrupted under low disk." },
         nativeContextRecoverable: true,
       });
+      assert.equal(settledInterrupted.turn.status, "interrupted");
+      assert.equal(
+        settledInterrupted.turn.replyDeliveryStatus,
+        "no_reply_body",
+      );
       const closed = storage.closeSession("ses_cap_hub");
       assert.equal(closed.kind, "closed");
     } finally {
@@ -242,8 +257,16 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       const settledTurn = waited.body.turns[0]!;
       assert.equal(settledTurn.status, "completed");
       assert.equal(settledTurn.hasTranscriptGap, true);
-      // Missing result body must NOT be stored/reported as complete.
-      assert.equal(settledTurn.resultText, undefined);
+      // ADR-0022: below soft minFreeDiskBytes, incremental transcript entries degrade
+      // to gaps while the final reply body is prioritized and preserved.
+      assert.equal(settledTurn.replyDeliveryStatus, "delivered");
+      assert.equal(
+        settledTurn.resultText,
+        "large-assistant-output-".repeat(500),
+      );
+      assert.ok(
+        settledTurn.observationGaps?.some((g) => g.scope === "transcript"),
+      );
 
       const turnTools = coordinator.listTurnToolCallsChecked(
         settledTurn.turnId,
@@ -471,8 +494,14 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       assert.equal(wait1.ok, true);
       if (!wait1.ok) return;
       assert.equal(wait1.body.turns[0]?.status, "completed");
+      assert.equal(wait1.body.turns[0]?.replyDeliveryStatus, "delivery_failed");
       assert.equal(wait1.body.turns[0]?.hasTranscriptGap, true);
       assert.equal(wait1.body.turns[0]?.resultText, undefined);
+      assert.ok(
+        wait1.body.turns[0]?.observationGaps?.some(
+          (g) => g.scope === "reply" && g.code === "reply_write_failed",
+        ),
+      );
 
       dropFullTriggers();
       storage.flushDeferredGapsIfSpaceAvailable();
@@ -527,12 +556,22 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       assert.equal(wait2.ok, true);
       if (!wait2.ok) return;
       assert.equal(wait2.body.turns[0]?.status, "completed");
+      assert.equal(wait2.body.turns[0]?.replyDeliveryStatus, "delivery_failed");
       assert.equal(wait2.body.turns[0]?.hasTranscriptGap, true);
+      assert.ok(
+        wait2.body.turns[0]?.observationGaps?.some(
+          (g) => g.scope === "reply" && g.code === "reply_write_failed",
+        ),
+      );
 
       dropFullTriggers();
       storage.flushDeferredGapsIfSpaceAvailable();
       const settledAfterFlush = storage.getTurnStatus(inv2.body.turn.turnId);
       assert.equal(settledAfterFlush?.turn.status, "completed");
+      assert.equal(
+        settledAfterFlush?.turn.replyDeliveryStatus,
+        "delivery_failed",
+      );
       assert.equal(settledAfterFlush?.turn.hasTranscriptGap, true);
       const tx2 = storage.listTranscriptPage({
         scope: "turn",

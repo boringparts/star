@@ -252,6 +252,7 @@ void describe("Standalone Hub Compose deployment", () => {
               sessionId,
               turnSeq: 1,
               status: "completed",
+              replyDeliveryStatus: "delivered",
               requestedTarget: {
                 harness: "mcode",
                 model: FAKE_ACP_MODEL,
