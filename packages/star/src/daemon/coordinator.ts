@@ -150,6 +150,7 @@ import {
 import {
   ensureWorktreesDirOwnership,
   prepareWorkspace,
+  pruneRepoWorktreesBestEffort,
   reclaimOrphanWorktrees,
   reclaimWorktreeIfSafe,
   type ReclaimWorktreeResult,
@@ -3076,13 +3077,14 @@ export class DaemonCoordinator {
       options.workspace === "inherit"
         ? findManagedWorktreeRoot(options.effectiveCwd, this.#worktreesDir)
         : undefined;
+    let effectiveInheritedRoot = inheritedRoot;
     let releaseRef: (() => void) | undefined;
 
     if (inheritedRoot !== undefined) {
       const precheck = await this.#withWorktreePathLock(
         inheritedRoot,
         async (): Promise<
-          | { readonly ok: true }
+          | { readonly ok: true; readonly decoupled: boolean }
           | {
               readonly ok: false;
               readonly reason:
@@ -3110,8 +3112,11 @@ export class DaemonCoordinator {
               creatorSessionId: existingManaged.creatorSessionId,
             };
           }
+          if (existingManaged?.state === "retained_final") {
+            return { ok: true, decoupled: true };
+          }
           releaseRef = this.#acquireInFlightWorktreeRef(inheritedRoot);
-          return { ok: true };
+          return { ok: true, decoupled: false };
         },
       );
       if (!precheck.ok) {
@@ -3140,6 +3145,9 @@ export class DaemonCoordinator {
             },
           },
         };
+      }
+      if (precheck.decoupled) {
+        effectiveInheritedRoot = undefined;
       }
     }
 
@@ -3174,7 +3182,7 @@ export class DaemonCoordinator {
       handedOff = true;
       return {
         ok: true,
-        inheritedWorktreePath: inheritedRoot,
+        inheritedWorktreePath: effectiveInheritedRoot,
         ...(releaseRef !== undefined ? { releaseRef } : {}),
       };
     } finally {
@@ -3350,6 +3358,7 @@ export class DaemonCoordinator {
           ...(reclaim.reclamation !== undefined
             ? { reclamation: reclaim.reclamation }
             : {}),
+          allowRetainedFinal: reclaim.deferred !== true,
           emitWorktreeReclamation: reclaim.deferred !== true,
         },
       );
@@ -7398,9 +7407,15 @@ export class DaemonCoordinator {
               };
             }
 
+            const creatorManaged =
+              existingSession.workspace.mode === "worktree"
+                ? this.#storage.getManagedWorktreeByCreator(sessionId)
+                : undefined;
             if (
               existingSession.lifecycle !== "open" &&
-              !existingSession.workspace.worktreeRetained
+              (!existingSession.workspace.worktreeRetained ||
+                creatorManaged?.state === "retained_final" ||
+                creatorManaged?.state === "reclaimed")
             ) {
               if (existingSession.workspace.mode === "inherit") {
                 inheritedWorktreeToCheck =
@@ -7409,12 +7424,27 @@ export class DaemonCoordinator {
                     this.#worktreesDir,
                   );
               }
+              const retainedFinal = creatorManaged?.state === "retained_final";
               return {
                 ok: true,
                 body: {
                   session: existingSession,
-                  worktreeRetained: false,
-                  ...(existingSession.workspace.reclamation !== undefined
+                  worktreeRetained: retainedFinal,
+                  ...(retainedFinal && creatorManaged !== undefined
+                    ? {
+                        worktreePath: creatorManaged.worktreePath,
+                        worktreeRetainedReason:
+                          creatorManaged.retentionReason ?? "explicit_keep",
+                        ...(creatorManaged.retentionDetail !== undefined
+                          ? {
+                              worktreeRetainedDetail:
+                                creatorManaged.retentionDetail,
+                            }
+                          : {}),
+                      }
+                    : {}),
+                  ...(!retainedFinal &&
+                  existingSession.workspace.reclamation !== undefined
                     ? {
                         preservedGitRef:
                           existingSession.workspace.reclamation.preservedGitRef,
@@ -7815,6 +7845,7 @@ export class DaemonCoordinator {
                 ? { reclamation: reclaim.reclamation }
                 : {}),
               settleUnknownTurn,
+              allowRetainedFinal: reclaim.deferred !== true,
               emitWorktreeReclamation: reclaim.deferred !== true,
             });
             if (finalized.kind === "not_found") {
@@ -8020,6 +8051,25 @@ export class DaemonCoordinator {
                 detail: `Retained worktree at '${wtPath}': owner session '${session.sessionId}' is still open or has an active/unconfirmed turn.`,
                 sessionId: session.sessionId,
               });
+              return;
+            }
+
+            const managedWorktree = this.#storage.getManagedWorktreeByCreator(
+              session.sessionId,
+            );
+            if (managedWorktree?.state === "retained_final") {
+              if (existsSync(wtPath)) {
+                recordRetained({
+                  path: wtPath,
+                  reason: managedWorktree.retentionReason ?? "explicit_keep",
+                  detail:
+                    managedWorktree.retentionDetail ??
+                    `Retained worktree at '${wtPath}': keepWorktree is enabled.`,
+                  sessionId: session.sessionId,
+                });
+              } else if (session.workspace.repoRoot !== undefined) {
+                await pruneRepoWorktreesBestEffort(session.workspace.repoRoot);
+              }
               return;
             }
 

@@ -1300,6 +1300,55 @@ void describe("@star/protocol domain contracts", () => {
       retentionDetail: "keepWorktree enabled",
     });
     assert.equal(retainedPayload.outcome, "retained");
+    assert.equal(retainedPayload.final, undefined);
+
+    const finalRetainedPayload = worktreeReclamationFactPayloadSchema.parse({
+      worktreePath: "/tmp/wt/ses_hub_1",
+      outcome: "retained",
+      retentionReason: "explicit_keep",
+      retentionDetail: "keepWorktree finalized",
+      final: true,
+    });
+    assert.equal(finalRetainedPayload.outcome, "retained");
+    assert.equal(finalRetainedPayload.final, true);
+
+    assert.equal(
+      worktreeReclamationFactPayloadSchema.safeParse({
+        worktreePath: "/tmp/wt/ses_hub_1",
+        outcome: "retained",
+        retentionReason: "dirty_workspace",
+        retentionDetail: "uncommitted changes",
+        final: true,
+      }).success,
+      false,
+    );
+
+    assert.equal(
+      worktreeReclamationFactPayloadSchema.safeParse({
+        worktreePath: "/tmp/wt/ses_hub_1",
+        outcome: "retained",
+        retentionReason: "explicit_keep",
+        retentionDetail: "deferred while shared",
+        final: false,
+      }).success,
+      true,
+    );
+
+    assert.equal(
+      worktreeReclamationFactPayloadSchema.safeParse({
+        worktreePath: "/tmp/wt/ses_hub_1",
+        outcome: "retained",
+        retentionReason: "explicit_keep",
+        retentionDetail: "keepWorktree finalized",
+        final: true,
+        reclamation: {
+          reclaimedAt: now,
+          commitHash: "def456",
+          preservedGitRef: "refs/star/sessions/ses_hub_1",
+        },
+      }).success,
+      false,
+    );
 
     assert.equal(
       worktreeReclamationFactPayloadSchema.safeParse({

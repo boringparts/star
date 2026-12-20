@@ -713,7 +713,7 @@ function readHubWorkFromOpenedSqlite(db: DatabaseSync): HubWorkSummary[] {
          FROM managed_worktrees
          WHERE archive_mode = 'hub'
            AND archive_hub_url IS NOT NULL
-           AND state != 'reclaimed'
+           AND state NOT IN ('reclaimed', 'retained_final')
          ORDER BY creator_session_id ASC`,
       )
       .all() as readonly {
