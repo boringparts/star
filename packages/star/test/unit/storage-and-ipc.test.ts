@@ -773,7 +773,7 @@ void describe("IPC endpoint and SQLite storage", () => {
     }
   });
 
-  void it("migrates legacy v1 turns, tracks daemon ownership and start ticks, reconciles existing unknown turns, prevents PID reuse, and keeps re-verification idempotent", async () => {
+  void it("tracks daemon ownership and start ticks, reconciles existing unknown turns, prevents PID reuse, and keeps re-verification idempotent", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-storage-v1-"));
     const liveProcessesToCleanup: number[] = [];
 
@@ -791,121 +791,16 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.ok(legacyLive.pid !== undefined && legacyLive.pid > 0);
       liveProcessesToCleanup.push(legacyLive.pid);
 
-      // Build an exact v1 SQLite database without turn ownership and recovery columns.
+      // Bootstrap a current generation-3 database, then seed turn rows lacking ownership/start_ticks/pgid metadata.
+      const bootstrapStorage = new StarStorage({
+        dbPath,
+        stateDir: dir,
+        nodeId: "v1-node",
+        daemonInstanceId: "dmn_bootstrap",
+        minFreeDiskBytes: 0,
+      });
+      bootstrapStorage.close();
       const rawDb = new DatabaseSync(dbPath);
-      rawDb.exec(`
-        CREATE TABLE node_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-        CREATE TABLE sessions (
-          session_id TEXT PRIMARY KEY,
-          node_id TEXT NOT NULL,
-          lifecycle TEXT NOT NULL,
-          harness TEXT NOT NULL,
-          model TEXT NOT NULL,
-          effort TEXT,
-          effort_selection TEXT NOT NULL,
-          observed_harness_version TEXT,
-          observed_provider TEXT,
-          observed_model TEXT,
-          observed_effort TEXT,
-          observed_native_session_id TEXT,
-          workspace_mode TEXT NOT NULL,
-          requested_cwd TEXT NOT NULL,
-          effective_cwd TEXT NOT NULL,
-          repo_root TEXT,
-          repo_relative_cwd TEXT,
-          worktree_path TEXT,
-          base_commit TEXT,
-          head_commit TEXT,
-          dirty_json TEXT,
-          keep_worktree INTEGER NOT NULL,
-          worktree_retained INTEGER NOT NULL,
-          preserved_git_ref TEXT,
-          archive_mode TEXT NOT NULL,
-          archive_hub_url TEXT,
-          native_context_recoverable INTEGER NOT NULL,
-          turn_seq_counter INTEGER NOT NULL DEFAULT 0,
-          transcript_seq_counter INTEGER NOT NULL DEFAULT 0,
-          milestone_seq_counter INTEGER NOT NULL DEFAULT 0,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          closed_at TEXT
-        ) STRICT;
-        CREATE TABLE turns (
-          turn_id TEXT PRIMARY KEY,
-          session_id TEXT NOT NULL REFERENCES sessions(session_id),
-          turn_seq INTEGER NOT NULL,
-          status TEXT NOT NULL,
-          requested_harness TEXT NOT NULL,
-          requested_model TEXT NOT NULL,
-          requested_effort TEXT,
-          effort_selection TEXT NOT NULL,
-          observed_harness_version TEXT,
-          observed_provider TEXT,
-          observed_model TEXT,
-          observed_effort TEXT,
-          observed_native_session_id TEXT,
-          target_divergence_json TEXT,
-          prompt_blob_hash TEXT,
-          result_blob_hash TEXT,
-          error_json TEXT,
-          has_transcript_gap INTEGER NOT NULL DEFAULT 0,
-          worker_pid INTEGER,
-          worker_pgid INTEGER,
-          started_at TEXT NOT NULL,
-          ended_at TEXT,
-          UNIQUE(session_id, turn_seq)
-        ) STRICT;
-        CREATE TABLE transcript_entries (
-          entry_id TEXT PRIMARY KEY,
-          session_id TEXT NOT NULL REFERENCES sessions(session_id),
-          sequence INTEGER NOT NULL,
-          turn_id TEXT,
-          observed_at TEXT NOT NULL,
-          source TEXT NOT NULL,
-          harness TEXT,
-          harness_version TEXT,
-          kind TEXT NOT NULL,
-          native_type TEXT,
-          native_item_id TEXT,
-          tool_call_id TEXT,
-          parent_tool_call_id TEXT,
-          role TEXT NOT NULL,
-          blob_hash TEXT,
-          replaces_entry_ids_json TEXT,
-          byte_length INTEGER NOT NULL,
-          completeness TEXT NOT NULL,
-          omitted_bytes INTEGER,
-          summary TEXT,
-          attachment_id TEXT,
-          native_payload_json TEXT,
-          extra_json TEXT,
-          outbox_locked INTEGER NOT NULL DEFAULT 0,
-          hub_confirmed INTEGER NOT NULL DEFAULT 0,
-          UNIQUE(session_id, sequence)
-        ) STRICT;
-        CREATE TABLE milestones (
-          milestone_id TEXT PRIMARY KEY,
-          session_id TEXT NOT NULL REFERENCES sessions(session_id),
-          sequence INTEGER NOT NULL,
-          turn_id TEXT,
-          kind TEXT NOT NULL,
-          observed_at TEXT NOT NULL,
-          summary TEXT NOT NULL,
-          byte_length INTEGER,
-          duration_ms INTEGER,
-          completeness TEXT,
-          turn_status TEXT,
-          tool_call_id TEXT,
-          tool_name TEXT,
-          error_code TEXT,
-          UNIQUE(session_id, sequence)
-        ) STRICT;
-      `);
-      rawDb
-        .prepare(
-          "INSERT INTO node_meta (key, value) VALUES ('storage_generation', '3'), ('schema_version', '3'), ('node_id', 'v1-node')",
-        )
-        .run();
 
       const insertLegacySession = (sid: string, recoverable = 0) => {
         rawDb
@@ -983,7 +878,7 @@ void describe("IPC endpoint and SQLite storage", () => {
         .run(deadRun.pid, now);
       rawDb.close();
 
-      // Open StarStorage -> idempotent migration + reconcileInflightTurnsOnStartup covers running, stopping, AND unknown!
+      // Reopen StarStorage -> reconcileInflightTurnsOnStartup covers running, stopping, AND unknown!
       const storage = new StarStorage({
         dbPath,
         stateDir: dir,
@@ -2080,34 +1975,6 @@ void describe("IPC endpoint and SQLite storage", () => {
       const dbPath = path.join(dir, "state.db");
       const hubA = "http://127.0.0.1:4310";
 
-      // Simulate a generation-2 DB lacking the `origin_scope` column on `quota_snapshots`.
-      const legacyDb = new DatabaseSync(dbPath);
-      legacyDb.exec(`
-        CREATE TABLE node_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-        INSERT INTO node_meta (key, value) VALUES ('storage_generation', '3'), ('schema_version', '3');
-        CREATE TABLE quota_snapshots (
-          snapshot_id TEXT PRIMARY KEY,
-          node_id TEXT NOT NULL,
-          harness TEXT NOT NULL,
-          observed_at TEXT NOT NULL,
-          auth_error TEXT,
-          rate_limit_error TEXT,
-          windows_json TEXT NOT NULL
-        );
-        INSERT INTO quota_snapshots (
-          snapshot_id, node_id, harness, observed_at, auth_error, rate_limit_error, windows_json
-        ) VALUES (
-          'q_legacy_1',
-          'node-scope-test',
-          'codex',
-          '2026-12-13T00:00:00.000Z',
-          NULL,
-          NULL,
-          '[]'
-        );
-      `);
-      legacyDb.close();
-
       const storage = new StarStorage({
         dbPath,
         stateDir: dir,
@@ -2181,7 +2048,7 @@ void describe("IPC endpoint and SQLite storage", () => {
 
       storage.close();
 
-      // Verify persisted column + migrated legacy default directly in SQLite.
+      // Verify persisted origin_scope values directly in SQLite.
       const inspectDb = new DatabaseSync(dbPath, { readOnly: true });
       const rows = inspectDb
         .prepare(
@@ -2195,7 +2062,6 @@ void describe("IPC endpoint and SQLite storage", () => {
           origin_scope: r.origin_scope,
         })),
         [
-          { snapshot_id: "q_legacy_1", origin_scope: "node_probe" },
           { snapshot_id: probeSnap.snapshotId, origin_scope: "node_probe" },
           {
             snapshot_id: archiveableTurnSnap.snapshotId,

@@ -1076,11 +1076,15 @@ export class StarStorage {
         milestone_seq_counter INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        closed_at TEXT
+        closed_at TEXT,
+        inherited_worktree_path TEXT
       ) STRICT;
 
       CREATE INDEX IF NOT EXISTS idx_sessions_repo_lifecycle
         ON sessions (repo_root, lifecycle, created_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_sessions_inherited_worktree
+        ON sessions (inherited_worktree_path);
 
       CREATE TABLE IF NOT EXISTS managed_worktrees (
         worktree_id TEXT PRIMARY KEY,
@@ -1147,6 +1151,13 @@ export class StarStorage {
         dispatch_origin_archive_hub_url TEXT,
         started_at TEXT NOT NULL,
         ended_at TEXT,
+        owner_daemon_instance_id TEXT,
+        dispatch_state TEXT NOT NULL DEFAULT 'confirmed',
+        unknown_reason TEXT,
+        unknown_detail TEXT,
+        worker_start_ticks INTEGER,
+        worker_started_at TEXT,
+        native_turn_id TEXT,
         UNIQUE(session_id, turn_seq)
       ) STRICT;
 
@@ -1321,7 +1332,10 @@ export class StarStorage {
         target_hub_url TEXT PRIMARY KEY,
         acked_count INTEGER NOT NULL DEFAULT 0,
         last_sync_at TEXT,
-        last_sync_error TEXT
+        last_sync_error TEXT,
+        last_fact_ack_at TEXT,
+        last_heartbeat_at TEXT,
+        auth_state TEXT NOT NULL DEFAULT 'ok'
       ) STRICT;
 
       CREATE TABLE IF NOT EXISTS hub_acked_blobs (
@@ -1336,78 +1350,10 @@ export class StarStorage {
 
       CREATE INDEX IF NOT EXISTS idx_outbox_session
         ON outbox (session_id, conflict_error);
-    `);
-    this.#ensureColumn(
-      "transcript_attachments",
-      "relative_export_path",
-      "TEXT",
-    );
-    this.#ensureColumn("outbox", "session_id", "TEXT");
-    this.#ensureColumn("outbox", "conflict_error", "TEXT");
-    this.#ensureColumn("outbox", "object_id", "TEXT");
-    this.#ensureColumn("outbox", "object_hash", "TEXT");
-    this.#db.exec(
-      "CREATE INDEX IF NOT EXISTS idx_outbox_hub_kind_object ON outbox (target_hub_url, fact_kind, object_id)",
-    );
-    this.#ensureColumn("turns", "target_divergence_json", "TEXT");
-    this.#ensureColumn("turns", "daemon_version", "TEXT");
-    this.#ensureColumn(
-      "turns",
-      "reply_delivery_status",
-      "TEXT NOT NULL DEFAULT 'pending'",
-    );
-    this.#ensureColumn("turns", "reply_delivery_detail", "TEXT");
-    this.#ensureColumn("turns", "observation_gaps_json", "TEXT");
-    this.#ensureColumn("hub_sync_state", "last_fact_ack_at", "TEXT");
-    this.#ensureColumn("hub_sync_state", "last_heartbeat_at", "TEXT");
-    this.#ensureColumn(
-      "hub_sync_state",
-      "auth_state",
-      "TEXT NOT NULL DEFAULT 'ok'",
-    );
-    this.#ensureColumn("sessions", "inherited_worktree_path", "TEXT");
-    this.#db.exec(
-      "CREATE INDEX IF NOT EXISTS idx_sessions_inherited_worktree ON sessions (inherited_worktree_path)",
-    );
-    this.#ensureColumn("sessions", "reclaimed_at", "TEXT");
-    this.#ensureColumn("sessions", "reclaimed_commit_hash", "TEXT");
-    this.#ensureColumn("sessions", "preserved_git_ref", "TEXT");
-    this.#ensureColumn("turns", "owner_daemon_instance_id", "TEXT");
-    this.#ensureColumn(
-      "turns",
-      "dispatch_state",
-      "TEXT NOT NULL DEFAULT 'confirmed'",
-    );
-    this.#ensureColumn("turns", "unknown_reason", "TEXT");
-    this.#ensureColumn("turns", "unknown_detail", "TEXT");
-    this.#ensureColumn("turns", "worker_start_ticks", "INTEGER");
-    this.#ensureColumn("turns", "worker_started_at", "TEXT");
-    this.#ensureColumn("turns", "native_turn_id", "TEXT");
-    this.#ensureColumn(
-      "quota_snapshots",
-      "origin_scope",
-      "TEXT NOT NULL DEFAULT 'node_probe'",
-    );
-    this.#ensureColumn(
-      "transcript_entries",
-      "has_content_text",
-      "INTEGER NOT NULL DEFAULT 0",
-    );
-    this.#ensureColumn(
-      "sessions",
-      "allow_nested_dispatch",
-      "INTEGER NOT NULL DEFAULT 0",
-    );
-    this.#ensureColumn("sessions", "dispatch_origin_session_id", "TEXT");
-    this.#ensureColumn("sessions", "dispatch_origin_turn_id", "TEXT");
-    this.#ensureColumn("sessions", "dispatch_origin_archive_mode", "TEXT");
-    this.#ensureColumn("sessions", "dispatch_origin_archive_hub_url", "TEXT");
-    this.#ensureColumn("turns", "dispatch_origin_session_id", "TEXT");
-    this.#ensureColumn("turns", "dispatch_origin_turn_id", "TEXT");
-    this.#ensureColumn("turns", "dispatch_origin_archive_mode", "TEXT");
-    this.#ensureColumn("turns", "dispatch_origin_archive_hub_url", "TEXT");
 
-    this.#db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_outbox_hub_kind_object
+        ON outbox (target_hub_url, fact_kind, object_id);
+
       CREATE INDEX IF NOT EXISTS idx_tool_calls_session_order
         ON tool_calls (session_id, started_at_ms ASC, tool_call_id ASC);
 
@@ -1426,16 +1372,6 @@ export class StarStorage {
       CREATE INDEX IF NOT EXISTS idx_usage_ledger_turn_order
         ON usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
     `);
-  }
-
-  #ensureColumn(table: string, column: string, definition: string): void {
-    const columns = this.#db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all()
-      .map((row) => optStr(asPlainRow(row), "name"));
-    if (!columns.includes(column)) {
-      this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-    }
   }
 
   #resolveOrPersistNodeId(preferredNodeId: string): {

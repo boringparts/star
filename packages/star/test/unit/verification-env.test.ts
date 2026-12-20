@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -288,6 +291,47 @@ void describe("isolated verification harness environment helpers", () => {
           assert.match(error.message, /setup:verification-env/u);
           return true;
         },
+      );
+    });
+  });
+
+  void it("resolves symlink targets to absolute paths when mirroring relative PATH entries", () => {
+    withTempDir((rootDir) => {
+      const relativeBin = path.join(rootDir, "relative-bin");
+      const scratchRoot = path.join(rootDir, "scratch");
+      mkdirSync(scratchRoot, { recursive: true });
+
+      writeExecutableScript(relativeBin, "codex", "echo 'daily 99.99.99'");
+      writeExecutableScript(relativeBin, "neighbor-tool", "echo 'neighbor-ok'");
+
+      const relativeEntry = path.relative(process.cwd(), relativeBin);
+      assert.equal(path.isAbsolute(relativeEntry), false);
+
+      const isolatedPath = buildIsolatedVerificationPath({
+        env: { PATH: relativeEntry },
+        allowedHarnesses: new Set(),
+        scratchRoot,
+      });
+      const entries = isolatedPath
+        .split(path.delimiter)
+        .filter((entry) => entry.length > 0);
+      assert.equal(entries.length, 1);
+      const mirrorDir = entries[0]!;
+      assert.notEqual(mirrorDir, relativeEntry);
+      assert.equal(existsSync(path.join(mirrorDir, "codex")), false);
+
+      const mirroredTool = path.join(mirrorDir, "neighbor-tool");
+      assert.equal(lstatSync(mirroredTool).isSymbolicLink(), true);
+      assert.equal(
+        readlinkSync(mirroredTool),
+        path.resolve(relativeEntry, "neighbor-tool"),
+      );
+      assert.equal(
+        execFileSync(mirroredTool, [], {
+          cwd: scratchRoot,
+          encoding: "utf8",
+        }),
+        "neighbor-ok\n",
       );
     });
   });

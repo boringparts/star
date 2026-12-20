@@ -309,7 +309,7 @@ export function buildIsolatedPathWithoutHarnesses(
       if (excludedCommands.has(base)) {
         continue;
       }
-      symlinkSync(path.join(dir, name), path.join(mirrorDir, name));
+      symlinkSync(path.resolve(dir, name), path.join(mirrorDir, name));
     }
     outDirs.push(mirrorDir);
   }
