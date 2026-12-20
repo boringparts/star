@@ -311,7 +311,7 @@ void describe("Public CLI & Hub generation isolation journey", () => {
         let archived = false;
         while (Date.now() < waitDeadline) {
           const res = await fetch(
-            `${hub.url}/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+            `${hub.url}/api/v2/sessions/${encodeURIComponent(sessionId)}`,
             { headers: authHeaders },
           );
           if (res.status === 200) {
@@ -324,7 +324,7 @@ void describe("Public CLI & Hub generation isolation journey", () => {
 
         // Legacy session and outbox must never be sent into the new Hub.
         const legacyHubCheck = await fetch(
-          `${hub.url}/api/v1/sessions/ses_legacy_020`,
+          `${hub.url}/api/v2/sessions/ses_legacy_020`,
           { headers: authHeaders },
         );
         assert.equal(legacyHubCheck.status, 404);
@@ -345,7 +345,7 @@ void describe("Public CLI & Hub generation isolation journey", () => {
         });
 
         const afterRestartHub = await fetch(
-          `${hub.url}/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+          `${hub.url}/api/v2/sessions/${encodeURIComponent(sessionId)}`,
           { headers: authHeaders },
         );
         assert.equal(afterRestartHub.status, 200);
