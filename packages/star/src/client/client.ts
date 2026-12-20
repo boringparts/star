@@ -740,6 +740,8 @@ async function readHttpError(
     if (
       response.status === 409 &&
       (code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
+        code === "LEGACY_STATE_DIR_UNSUPPORTED" ||
+        code === "STATE_DIR_GENERATION_MISMATCH" ||
         code === "NODE_ALREADY_INITIALIZED" ||
         code === "NODE_IDENTITY_CONFLICT")
     ) {

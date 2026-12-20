@@ -1144,7 +1144,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           // Simulate unapplied manual edit + overly broad 0644 permissions on config.json.
           const configPath = path.join(envCtx.stateDir, "config.json");
           const parsedCfg = JSON.parse(readFileSync(configPath, "utf8")) as {
-            readonly schemaVersion: 1;
+            readonly schemaVersion: 2;
             readonly nodeId?: string;
             readonly defaultHubUrl: string | null;
             readonly hubs: Record<
@@ -1301,7 +1301,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           const bareSyntaxSecret = "TOP_SECRET_SYNTAX_9911";
           writeFileSync(
             configPath,
-            `{"schemaVersion":1,"defaultHubUrl":null,"hubs":{"http://127.0.0.1:4310":{"ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"}},"updatedAt":"2026-01-01T00:00:00.000Z"}`,
+            `{"schemaVersion":2,"defaultHubUrl":null,"hubs":{"http://127.0.0.1:4310":{"ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"}},"updatedAt":"2026-01-01T00:00:00.000Z"}`,
             "utf8",
           );
           for (const args of [
@@ -1326,7 +1326,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             configPath,
             JSON.stringify(
               {
-                schemaVersion: 1,
+                schemaVersion: 2,
                 defaultHubUrl: null,
                 hubs: {
                   [badHubUrlKey]: {
@@ -2638,7 +2638,7 @@ rl.on("line", (line) => {
         writeFileSync(
           path.join(worktreesDir, ".star-worktree-owner.json"),
           JSON.stringify({
-            schemaVersion: 1,
+            schemaVersion: 2,
             stateDirRealpathHash: "0123456789abcdef0123456789abcdef",
             stateDirRealpath: "/tmp/foreign-state-dir",
             nodeId: "foreign-node",

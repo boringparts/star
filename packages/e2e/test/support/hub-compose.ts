@@ -581,7 +581,7 @@ export async function startIsolatedHubCompose(options: {
         idOutput: idRes.stdout.trim(),
         pid1CommandLine: pid1Res.stdout.trim(),
         dataDirListing: dataRes.stdout.trim(),
-        sqliteExists: dataRes.stdout.includes("hub.sqlite"),
+        sqliteExists: dataRes.stdout.includes("hub-v2.sqlite"),
         inspectUser,
         healthStatus,
       };

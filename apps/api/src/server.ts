@@ -1,11 +1,11 @@
 import { serve } from "@hono/node-server";
 
 import { createHubApp } from "./runtime.ts";
-import { HubStorage } from "./storage.ts";
+import { HubStorage, HubStorageError } from "./storage.ts";
 
 const DEFAULT_PORT = 4310;
 const DEFAULT_HOST = "0.0.0.0";
-const DEFAULT_DB_PATH = "/data/hub.sqlite";
+const DEFAULT_DB_PATH = "/data/hub-v2.sqlite";
 const SHUTDOWN_FORCE_CLOSE_MS = 1500;
 
 function parsePort(raw: string | undefined): number {
@@ -107,8 +107,9 @@ function startHubServer(): void {
 try {
   startHubServer();
 } catch (error) {
+  const prefix = error instanceof HubStorageError ? `[${error.code}] ` : "";
   console.error(
-    `Failed to start Hub API: ${error instanceof Error ? error.message : String(error)}`,
+    `Failed to start Hub API: ${prefix}${error instanceof Error ? error.message : String(error)}`,
   );
   process.exitCode = 1;
 }

@@ -616,7 +616,7 @@ void describe("External Git worktree manager", () => {
     }
   });
 
-  void it("enforces worktreesDir ownership markers, resolves symlink aliases, rejects corrupt/foreign dirs, and upgrades legacy DB-matched dirs", async () => {
+  void it("enforces schemaVersion 2 worktreesDir ownership markers, resolves symlink aliases, and refuses corrupt/foreign/legacy dirs", async () => {
     const rootDir = mkdtempSync(path.join(tmpdir(), "star-wt-owner-"));
     try {
       const repoDir = initGitRepo(rootDir);
@@ -670,7 +670,7 @@ void describe("External Git worktree manager", () => {
       assert.deepStrictEqual(sweepB.removedPaths, []);
       assert.equal(existsSync(prepA.workspace.worktreePath!), true);
 
-      // Legacy directory without marker: unknown dirs rejected, known DB dirs upgraded cleanly.
+      // Non-empty directory without a v2 marker is never auto-adopted (even if known in a DB callback).
       const legacyWtDir = path.join(rootDir, "legacy-worktrees");
       const legacyPrep = await prepareWorkspace({
         mode: "worktree",
@@ -693,7 +693,7 @@ void describe("External Git worktree manager", () => {
       assert.equal(rejectedLegacy.ok, false);
       assert.equal(existsSync(legacyPath), true);
 
-      const upgradedLegacy = ensureWorktreesDirOwnership({
+      const refusedAdoption = ensureWorktreesDirOwnership({
         worktreesDir: legacyWtDir,
         ownership: {
           stateDir: stateA,
@@ -702,11 +702,63 @@ void describe("External Git worktree manager", () => {
             candidate === path.resolve(legacyPath),
         },
       });
-      assert.equal(upgradedLegacy.ok, true);
+      assert.equal(refusedAdoption.ok, false);
+      if (!refusedAdoption.ok) {
+        assert.equal(refusedAdoption.code, "WORKTREES_DIR_OWNED_BY_OTHER_NODE");
+      }
       assert.equal(
         existsSync(path.join(legacyWtDir, ".star-worktree-owner.json")),
-        true,
+        false,
       );
+      assert.equal(existsSync(legacyPath), true);
+
+      // Legacy v1 owner marker is rejected with LEGACY_STATE_DIR_UNSUPPORTED and left untouched.
+      const v1MarkerBody = JSON.stringify({
+        schemaVersion: 1,
+        stateDirRealpathHash: "0".repeat(32),
+        stateDirRealpath: stateA,
+        nodeId: "node-a",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+      writeFileSync(
+        path.join(legacyWtDir, ".star-worktree-owner.json"),
+        v1MarkerBody,
+        "utf8",
+      );
+      const legacyMarkerCheck = inspectWorktreesDirOwnership({
+        worktreesDir: legacyWtDir,
+        ownership: { stateDir: stateA, nodeId: "node-a" },
+      });
+      assert.equal(legacyMarkerCheck.status, "conflict");
+      if (legacyMarkerCheck.status === "conflict") {
+        assert.equal(legacyMarkerCheck.code, "LEGACY_STATE_DIR_UNSUPPORTED");
+      }
+      assert.equal(
+        readFileSync(
+          path.join(legacyWtDir, ".star-worktree-owner.json"),
+          "utf8",
+        ),
+        v1MarkerBody,
+      );
+      assert.equal(existsSync(legacyPath), true);
+
+      const legacyReclaim = await reclaimWorktreeIfSafe({
+        sessionId: "ses_legacy_1",
+        workspace: legacyPrep.workspace,
+        worktreesDir: legacyWtDir,
+        ownership: { stateDir: stateA, nodeId: "node-a" },
+      });
+      assert.equal(legacyReclaim.removed, false);
+      assert.equal(legacyReclaim.worktreeRetained, true);
+      assert.equal(existsSync(legacyPath), true);
+
+      const legacyOrphanSweep = await reclaimOrphanWorktrees({
+        worktreesDir: legacyWtDir,
+        ownership: { stateDir: stateA, nodeId: "node-a" },
+        isTrackedSession: () => false,
+      });
+      assert.deepStrictEqual(legacyOrphanSweep.removedPaths, []);
+      assert.equal(existsSync(legacyPath), true);
 
       // Corrupt marker is rejected without overwriting or deleting existing worktrees.
       writeFileSync(
@@ -803,6 +855,13 @@ void describe("External Git worktree manager", () => {
         existsSync(path.join(uncreatedTarget, ".star-worktree-owner.json")),
         true,
       );
+      const writtenMarker = JSON.parse(
+        readFileSync(
+          path.join(uncreatedTarget, ".star-worktree-owner.json"),
+          "utf8",
+        ),
+      ) as { schemaVersion?: unknown };
+      assert.equal(writtenMarker.schemaVersion, 2);
 
       const rejectedB = ensureWorktreesDirOwnership({
         worktreesDir: aliasTwo,
