@@ -17,7 +17,7 @@ import {
   archiveExportOutputSchema,
   computeArchiveFactContentSha256,
   HUB_ARCHIVE_PROTOCOL_HEADER,
-  hubTicketObservationsPageResponseSchema,
+  hubTicketHistoryPageResponseSchema,
   ticketExportRecordSchema,
   type ArchiveFact,
 } from "@star/protocol";
@@ -303,11 +303,11 @@ void describe("star-hub tickets export command", () => {
       assert.ok(schemaRes.stdout.includes("graph"));
       assert.ok(schemaRes.stdout.includes("strict"));
 
-      // Paginated observations by node, replica, and original observedAt window
+      // Paginated history by node, replica, and original observedAt window
       const p1 = await runStarHub({
         args: [
           "tickets",
-          "observations",
+          "history",
           "--node",
           "node-x",
           "--graph",
@@ -325,7 +325,7 @@ void describe("star-hub tickets export command", () => {
         cwd: dir,
       });
       assert.equal(p1.exitCode, 0, p1.stderr);
-      const page1 = hubTicketObservationsPageResponseSchema.parse(
+      const page1 = hubTicketHistoryPageResponseSchema.parse(
         (JSON.parse(p1.stdout) as { data: unknown }).data,
       );
       assert.equal(page1.items[0]?.factId, obsComplete.factId);
@@ -334,7 +334,7 @@ void describe("star-hub tickets export command", () => {
       const p2 = await runStarHub({
         args: [
           "tickets",
-          "observations",
+          "history",
           "--node",
           "node-x",
           "--graph",
@@ -354,7 +354,7 @@ void describe("star-hub tickets export command", () => {
         cwd: dir,
       });
       assert.equal(p2.exitCode, 0, p2.stderr);
-      const page2 = hubTicketObservationsPageResponseSchema.parse(
+      const page2 = hubTicketHistoryPageResponseSchema.parse(
         (JSON.parse(p2.stdout) as { data: unknown }).data,
       );
       assert.equal(page2.items[0]?.factId, obsGap.factId);

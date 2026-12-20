@@ -2142,22 +2142,50 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
     },
   );
 
-  void it("exposes ticket-changes in root --schema, --help, --schema=input, and rejects unknown options with exit 2", async () => {
+  void it("exposes unified tickets history in root --schema, removes ticket-changes and tickets observations, and rejects unknown options with exit 2", async () => {
     const rootSchema = testRuntime({ args: ["--schema"] });
     assert.equal(await runCli(rootSchema.runtime), 0, rootSchema.stderr());
     const rootDoc = JSON.parse(rootSchema.stdout()) as {
       readonly children: readonly {
         readonly command?: string;
         readonly name?: string;
+        readonly children?: readonly {
+          readonly command?: string;
+          readonly name?: string;
+        }[];
       }[];
     };
-    assert.ok(
+    assert.equal(
       rootDoc.children.some(
-        (c) => c.command === "ticketChanges" && c.name === "ticket-changes",
+        (c) => c.command === "ticketChanges" || c.name === "ticket-changes",
+      ),
+      false,
+    );
+    const ticketsSchema = testRuntime({ args: ["tickets", "--schema"] });
+    assert.equal(
+      await runCli(ticketsSchema.runtime),
+      0,
+      ticketsSchema.stderr(),
+    );
+    const ticketsGroup = JSON.parse(ticketsSchema.stdout()) as {
+      readonly children: readonly {
+        readonly command?: string;
+        readonly name?: string;
+      }[];
+    };
+    assert.equal(
+      ticketsGroup.children.some(
+        (c) => c.command === "ticketsObservations" || c.name === "observations",
+      ),
+      false,
+    );
+    assert.ok(
+      ticketsGroup.children.some(
+        (c) => c.command === "ticketsHistory" && c.name === "history",
       ),
     );
 
-    const summary = testRuntime({ args: ["ticket-changes", "--schema"] });
+    const summary = testRuntime({ args: ["tickets", "history", "--schema"] });
     assert.equal(await runCli(summary.runtime), 0, summary.stderr());
     const summaryDoc = schemaSummaryDocSchema.parse(
       JSON.parse(summary.stdout()),
@@ -2165,27 +2193,54 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
     assert.ok(summaryDoc.examples.length >= 1);
 
     const inputSchema = testRuntime({
-      args: ["ticket-changes", "--schema=input"],
+      args: ["tickets", "history", "--schema=input"],
     });
     assert.equal(await runCli(inputSchema.runtime), 0, inputSchema.stderr());
     const inputDoc = schemaInputDocSchema.parse(
       JSON.parse(inputSchema.stdout()),
     );
-    assert.ok(inputDoc.fields.some((f) => f.key === "includeContent"));
-    assert.ok(inputDoc.fields.some((f) => f.key === "cursor"));
-    assert.ok(inputDoc.fields.some((f) => f.key === "limit"));
+    for (const key of [
+      "graph",
+      "ticket",
+      "node",
+      "replica",
+      "operation",
+      "from",
+      "to",
+      "session",
+      "turn",
+      "includeContent",
+      "cursor",
+      "limit",
+    ]) {
+      assert.ok(
+        inputDoc.fields.some((f) => f.key === key),
+        `Missing field '${key}' in tickets history input schema`,
+      );
+    }
 
-    const help = testRuntime({ args: ["ticket-changes", "--help"] });
+    const help = testRuntime({ args: ["tickets", "history", "--help"] });
     assert.equal(await runCli(help.runtime), 0, help.stderr());
-    assert.match(help.stdout(), /ticketChangeOrigin/u);
-    assert.match(help.stdout(), /dispatchOrigin/u);
+    assert.match(help.stdout(), /--session/u);
+    assert.match(help.stdout(), /--turn/u);
     assert.match(help.stdout(), /--include-content/u);
+    assert.match(help.stdout(), /tickets observation/u);
 
     const badFlag = testRuntime({
-      args: ["ticket-changes", "trn_1", "--unknown-flag"],
+      args: ["tickets", "history", "--unknown-flag"],
     });
     assert.equal(await runCli(badFlag.runtime), 2);
     assert.equal(badFlag.stdout(), "");
+
+    const removedTicketChanges = testRuntime({
+      args: ["ticket-changes", "trn_1"],
+    });
+    assert.equal(await runCli(removedTicketChanges.runtime), 2);
+
+    const removedObs = testRuntime({
+      args: ["tickets", "observations"],
+    });
+    assert.equal(await runCli(removedObs.runtime), 2);
   });
 
   void it("exposes dispatched help, schema, and input validation contracts", async () => {

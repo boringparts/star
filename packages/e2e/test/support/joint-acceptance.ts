@@ -22,13 +22,11 @@ import {
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
-  hubOriginTicketChangesPageResponseSchema,
   hubSessionDetailResponseSchema,
   hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
-  hubTicketObservationsPageResponseSchema,
   hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
   hubTurnHistoryPageResponseSchema,
@@ -5071,18 +5069,20 @@ export async function runJointArtifactAcceptance(
 
       // Bidirectional ticketChangeOrigin checks (4 tickets written; 09/14/15 excluded).
       const turnTicketChanges = await runEnvHub(
-        ["ticket-changes", outerTurn1Id],
-        "ticket-changes outerTurn1",
-        (raw) => hubOriginTicketChangesPageResponseSchema.parse(raw),
+        ["tickets", "history", "--turn", outerTurn1Id],
+        "tickets history outerTurn1",
+        (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
       );
       assert.deepStrictEqual(
-        turnTicketChanges.items.map((i) => i.ticketId).toSorted(),
+        turnTicketChanges.items
+          .flatMap((obs) => obs.items.map((i) => i.ticketId))
+          .toSorted(),
         ["10", "11", "12", "13"],
       );
       const childPauseChanges = await runEnvHub(
-        ["ticket-changes", childPauseTurnId],
-        "ticket-changes childPauseTurn",
-        (raw) => hubOriginTicketChangesPageResponseSchema.parse(raw),
+        ["tickets", "history", "--turn", childPauseTurnId],
+        "tickets history childPauseTurn",
+        (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
       );
       assert.equal(childPauseChanges.items.length, 0);
 
@@ -5113,21 +5113,29 @@ export async function runJointArtifactAcceptance(
       assert.equal(archivedTicketIds.has("15"), false);
 
       const ticket05HubHistory = await runEnvHub(
-        ["tickets", "history", ticketGraphId, "05", "--include-content"],
+        [
+          "tickets",
+          "history",
+          "--graph",
+          ticketGraphId,
+          "--ticket",
+          "05",
+          "--include-content",
+        ],
         "tickets history 05",
         (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
       );
       const ticket05Contents = ticket05HubHistory.items
-        .map((i) => i.content ?? "")
+        .flatMap((obs) => obs.items.map((i) => i.content ?? ""))
         .join("\n");
       assert.ok(ticket05Contents.includes("BODY_GAMMA_POST_ENABLE"));
       assert.equal(ticket05Contents.includes("BODY_ALPHA_PRE_ENABLE"), false);
       assert.equal(ticket05Contents.includes("BODY_BETA_PRE_ENABLE"), false);
 
       const graphObservations = await runEnvHub(
-        ["tickets", "observations", "--graph", ticketGraphId],
-        "tickets observations",
-        (raw) => hubTicketObservationsPageResponseSchema.parse(raw),
+        ["tickets", "history", "--graph", ticketGraphId],
+        "tickets history graph observations",
+        (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
       );
       assert.ok(
         graphObservations.items.some(

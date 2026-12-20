@@ -1181,10 +1181,6 @@ export type ResolveWriteOriginResponse = z.output<
 export const ticketGraphIdParamSchema = z.object({
   ticketGraphId: ticketGraphIdSchema,
 });
-export const ticketGraphTicketParamSchema = z.object({
-  ticketGraphId: ticketGraphIdSchema,
-  ticketId: ticketIdSchema,
-});
 export const factIdParamSchema = z.object({
   factId: factIdSchema,
 });
@@ -1270,30 +1266,39 @@ export type HubGraphTicketsPageResponse = z.output<
   typeof hubGraphTicketsPageResponseSchema
 >;
 
-export const hubTicketHistoryQuerySchema = z.object({
-  nodeId: nodeIdSchema.optional(),
-  copyRoot: z.string().min(1).optional(),
-  includeContent: z.enum(["true", "false"]).optional(),
-  cursor: z.string().min(1).optional(),
-  limit: pageLimitQuerySchema,
-});
+export const hubTicketHistoryQuerySchema = z
+  .strictObject({
+    ticketGraphId: ticketGraphIdSchema.optional(),
+    ticketId: ticketIdSchema.optional(),
+    nodeId: nodeIdSchema.optional(),
+    copyRoot: z.string().min(1).optional(),
+    operation: ticketObservationOperationSchema.optional(),
+    from: isoTimestampSchema.optional(),
+    to: isoTimestampSchema.optional(),
+    originSessionId: sessionIdSchema.optional(),
+    originTurnId: turnIdSchema.optional(),
+    includeContent: z.enum(["true", "false"]).optional(),
+    cursor: z.string().min(1).optional(),
+    limit: pageLimitQuerySchema,
+  })
+  .refine(
+    (query) =>
+      query.from === undefined ||
+      query.to === undefined ||
+      Date.parse(query.from) <= Date.parse(query.to),
+    {
+      message: "`from` timestamp must be earlier than or equal to `to`.",
+      path: ["from"],
+    },
+  );
 export type HubTicketHistoryQuery = z.output<
   typeof hubTicketHistoryQuerySchema
 >;
 
 export const hubTicketHistoryItemSchema = z.strictObject({
   changeId: urlSafeIdSchema,
-  observationFactId: factIdSchema,
-  observationId: ticketObservationIdSchema,
-  nodeId: nodeIdSchema,
-  ticketGraphId: ticketGraphIdSchema,
-  ticketId: ticketIdSchema,
-  copyRoot: z.string().min(1),
-  operation: ticketObservationOperationSchema,
-  completeness: archivedTicketObservationCompletenessSchema,
-  observedAt: isoTimestampSchema,
   seq: z.number().int().positive(),
-  ref: ticketBatchRefSchema.optional(),
+  ticketId: ticketIdSchema,
   filePath: z.string().min(1).optional(),
   fileState: archivedTicketFileStateSchema,
   historyState: ticketHistoryStateSchema,
@@ -1308,44 +1313,7 @@ export const hubTicketHistoryItemSchema = z.strictObject({
 });
 export type HubTicketHistoryItem = z.output<typeof hubTicketHistoryItemSchema>;
 
-export const hubTicketHistoryPageResponseSchema = z.strictObject({
-  ticketGraphId: ticketGraphIdSchema,
-  ticketId: ticketIdSchema,
-  items: z.array(hubTicketHistoryItemSchema),
-  totalCount: z.number().int().nonnegative(),
-  nextCursor: z.string().min(1).optional(),
-});
-export type HubTicketHistoryPageResponse = z.output<
-  typeof hubTicketHistoryPageResponseSchema
->;
-
-export const hubTicketObservationsQuerySchema = z
-  .object({
-    ticketGraphId: ticketGraphIdSchema.optional(),
-    ticketId: ticketIdSchema.optional(),
-    nodeId: nodeIdSchema.optional(),
-    copyRoot: z.string().min(1).optional(),
-    operation: ticketObservationOperationSchema.optional(),
-    from: isoTimestampSchema.optional(),
-    to: isoTimestampSchema.optional(),
-    cursor: z.string().min(1).optional(),
-    limit: pageLimitQuerySchema,
-  })
-  .refine(
-    (query) =>
-      query.from === undefined ||
-      query.to === undefined ||
-      Date.parse(query.from) <= Date.parse(query.to),
-    {
-      message: "`from` timestamp must be earlier than or equal to `to`.",
-      path: ["from"],
-    },
-  );
-export type HubTicketObservationsQuery = z.output<
-  typeof hubTicketObservationsQuerySchema
->;
-
-export const hubTicketObservationSummarySchema = z.strictObject({
+export const hubTicketHistoryObservationSchema = z.strictObject({
   factId: factIdSchema,
   observationId: ticketObservationIdSchema,
   nodeId: nodeIdSchema,
@@ -1353,27 +1321,27 @@ export const hubTicketObservationSummarySchema = z.strictObject({
   operation: ticketObservationOperationSchema,
   replica: ticketObservationReplicaSchema,
   graphConfig: ticketObservationGraphConfigSchema.optional(),
-  previousTicketGraphId: ticketGraphIdSchema.optional(),
   observedAt: isoTimestampSchema,
   receivedAt: isoTimestampSchema,
   contentSha256: sha256HexSchema,
   completeness: archivedTicketObservationCompletenessSchema,
   manifestTicketIdsCount: z.number().int().nonnegative().optional(),
-  itemsCount: z.number().int().nonnegative(),
-  gapsCount: z.number().int().nonnegative(),
+  totalItemsCount: z.number().int().nonnegative(),
+  gaps: z.array(archivedTicketGapSchema).optional(),
   ticketChangeOrigin: archivedTicketChangeOriginSchema.optional(),
+  items: z.array(hubTicketHistoryItemSchema),
 });
-export type HubTicketObservationSummary = z.output<
-  typeof hubTicketObservationSummarySchema
+export type HubTicketHistoryObservation = z.output<
+  typeof hubTicketHistoryObservationSchema
 >;
 
-export const hubTicketObservationsPageResponseSchema = z.strictObject({
-  items: z.array(hubTicketObservationSummarySchema),
+export const hubTicketHistoryPageResponseSchema = z.strictObject({
+  items: z.array(hubTicketHistoryObservationSchema),
   totalCount: z.number().int().nonnegative(),
   nextCursor: z.string().min(1).optional(),
 });
-export type HubTicketObservationsPageResponse = z.output<
-  typeof hubTicketObservationsPageResponseSchema
+export type HubTicketHistoryPageResponse = z.output<
+  typeof hubTicketHistoryPageResponseSchema
 >;
 
 export const hubTicketObservationDetailQuerySchema = z.object({
@@ -1423,48 +1391,4 @@ export const hubTicketObservationDetailResponseSchema = z.strictObject({
 });
 export type HubTicketObservationDetailResponse = z.output<
   typeof hubTicketObservationDetailResponseSchema
->;
-
-export const hubOriginTicketChangesQuerySchema = z.object({
-  includeContent: z.enum(["true", "false"]).optional(),
-  cursor: z.string().min(1).optional(),
-  limit: pageLimitQuerySchema,
-});
-export type HubOriginTicketChangesQuery = z.output<
-  typeof hubOriginTicketChangesQuerySchema
->;
-
-export const hubOriginTicketChangeItemSchema = z.strictObject({
-  changeId: urlSafeIdSchema,
-  observationFactId: factIdSchema,
-  nodeId: nodeIdSchema,
-  ticketGraphId: ticketGraphIdSchema,
-  ticketId: ticketIdSchema,
-  operation: ticketObservationOperationSchema,
-  observedAt: isoTimestampSchema,
-  replica: ticketObservationReplicaSchema,
-  filePath: z.string().min(1).optional(),
-  fileState: archivedTicketFileStateSchema,
-  historyState: ticketHistoryStateSchema,
-  statusBefore: z.string().min(1).optional(),
-  statusAfter: z.string().min(1).optional(),
-  blockedByBefore: z.array(ticketIdSchema).optional(),
-  blockedByAfter: z.array(ticketIdSchema).optional(),
-  contentBlobHash: sha256HexSchema.optional(),
-  content: z.string().optional(),
-  ticketChangeOrigin: archivedTicketChangeOriginSchema,
-});
-export type HubOriginTicketChangeItem = z.output<
-  typeof hubOriginTicketChangeItemSchema
->;
-
-export const hubOriginTicketChangesPageResponseSchema = z.strictObject({
-  scope: z.enum(["turn", "session"]),
-  scopeId: z.string().min(1),
-  items: z.array(hubOriginTicketChangeItemSchema),
-  totalCount: z.number().int().nonnegative(),
-  nextCursor: z.string().min(1).optional(),
-});
-export type HubOriginTicketChangesPageResponse = z.output<
-  typeof hubOriginTicketChangesPageResponseSchema
 >;

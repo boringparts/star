@@ -11,10 +11,8 @@ import {
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
   hubIngestBatchAckSchema,
-  hubOriginTicketChangesPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
-  hubTicketObservationsPageResponseSchema,
   type ArchiveFact,
 } from "@star/protocol";
 
@@ -126,29 +124,39 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
       const blob07 = makeBlob(md07V1);
       const blob08 = makeBlob(md08V1);
 
-      // 1. Unknown IDs absent from both main tables and hub_ticket_items return 404 with v2 header.
+      // 1. Unknown IDs return 200 empty page on unified ticket-history with protocol header.
       const missingTurnRes = await hub.app.request(
-        `/api/v2/turns/${absentTurnId}/ticket-changes`,
+        `/api/v2/ticket-history?originTurnId=${absentTurnId}`,
         { headers: auth(READ_TOKEN) },
       );
-      assert.equal(missingTurnRes.status, 404);
+      assert.equal(missingTurnRes.status, 200);
       assert.equal(
         missingTurnRes.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
+      assert.deepStrictEqual(
+        hubTicketHistoryPageResponseSchema.parse(await missingTurnRes.json())
+          .items,
+        [],
+      );
       const missingSessionRes = await hub.app.request(
-        `/api/v2/sessions/${absentSessionId}/ticket-changes`,
+        `/api/v2/ticket-history?originSessionId=${absentSessionId}`,
         { headers: auth(READ_TOKEN) },
       );
-      assert.equal(missingSessionRes.status, 404);
+      assert.equal(missingSessionRes.status, 200);
       assert.equal(
         missingSessionRes.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
+      assert.deepStrictEqual(
+        hubTicketHistoryPageResponseSchema.parse(await missingSessionRes.json())
+          .items,
+        [],
+      );
 
       // 2. Auth enforcement: missing token -> 401, ingest token -> 403.
       const unauthRes = await hub.app.request(
-        `/api/v2/turns/${turnId}/ticket-changes`,
+        `/api/v2/ticket-history?originTurnId=${turnId}`,
       );
       assert.equal(unauthRes.status, 401);
       assert.equal(
@@ -156,7 +164,7 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
       const forbiddenRes = await hub.app.request(
-        `/api/v2/sessions/${sessionId}/ticket-changes`,
+        `/api/v2/ticket-history?originSessionId=${sessionId}`,
         { headers: auth(INGEST_TOKEN) },
       );
       assert.equal(forbiddenRes.status, 403);
@@ -311,7 +319,7 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
 
       // Reverse lookup succeeds even before session/turn arrive, returning only written items.
       const page1Res = await hub.app.request(
-        `/api/v2/turns/${turnId}/ticket-changes?limit=1&includeContent=true`,
+        `/api/v2/ticket-history?originTurnId=${turnId}&limit=1&includeContent=true`,
         { headers: auth(READ_TOKEN) },
       );
       assert.equal(page1Res.status, 200);
@@ -319,24 +327,23 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         page1Res.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
-      const page1 = hubOriginTicketChangesPageResponseSchema.parse(
+      const page1 = hubTicketHistoryPageResponseSchema.parse(
         await page1Res.json(),
       );
-      assert.equal(page1.scope, "turn");
-      assert.equal(page1.scopeId, turnId);
       assert.equal(page1.totalCount, 2);
       assert.equal(page1.items.length, 1);
-      assert.equal(page1.items[0]?.ticketId, "07");
-      assert.equal(page1.items[0]?.content, md07V1);
-      assert.deepStrictEqual(page1.items[0]?.ticketChangeOrigin, {
+      assert.equal(page1.items[0]?.items.length, 1);
+      assert.equal(page1.items[0]?.items[0]?.ticketId, "07");
+      assert.equal(page1.items[0]?.items[0]?.content, md07V1);
+      assert.deepStrictEqual(page1.items[0]?.items[0]?.ticketChangeOrigin, {
         sessionId,
         turnId,
       });
       assert.ok(page1.nextCursor !== undefined);
 
-      // Reusing turn cursor on session endpoint must return 400 VALIDATION_ERROR.
+      // Reusing turn cursor with session filter must return 400 VALIDATION_ERROR.
       const badScopeCursorRes = await hub.app.request(
-        `/api/v2/sessions/${sessionId}/ticket-changes?cursor=${encodeURIComponent(page1.nextCursor)}`,
+        `/api/v2/ticket-history?originSessionId=${sessionId}&cursor=${encodeURIComponent(page1.nextCursor)}`,
         { headers: auth(READ_TOKEN) },
       );
       assert.equal(badScopeCursorRes.status, 400);
@@ -347,31 +354,32 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
 
       // Page 2 yields ticket 08 (excluding observed 09, failed 10, not_attempted 11, originless 12).
       const page2Res = await hub.app.request(
-        `/api/v2/turns/${turnId}/ticket-changes?limit=1&cursor=${encodeURIComponent(page1.nextCursor)}`,
+        `/api/v2/ticket-history?originTurnId=${turnId}&limit=1&cursor=${encodeURIComponent(page1.nextCursor)}`,
         { headers: auth(READ_TOKEN) },
       );
       assert.equal(page2Res.status, 200);
-      const page2 = hubOriginTicketChangesPageResponseSchema.parse(
+      const page2 = hubTicketHistoryPageResponseSchema.parse(
         await page2Res.json(),
       );
       assert.equal(page2.items.length, 1);
-      assert.equal(page2.items[0]?.ticketId, "08");
-      assert.equal(page2.items[0]?.content, undefined);
+      assert.equal(page2.items[0]?.items.length, 1);
+      assert.equal(page2.items[0]?.items[0]?.ticketId, "08");
+      assert.equal(page2.items[0]?.items[0]?.content, undefined);
       assert.equal(page2.nextCursor, undefined);
 
       // Session reverse lookup matches too (before session arrives).
       const sesBeforeRes = await hub.app.request(
-        `/api/v2/sessions/${sessionId}/ticket-changes`,
+        `/api/v2/ticket-history?originSessionId=${sessionId}`,
         { headers: auth(READ_TOKEN) },
       );
       assert.equal(sesBeforeRes.status, 200);
-      const sesBefore = hubOriginTicketChangesPageResponseSchema.parse(
+      const sesBefore = hubTicketHistoryPageResponseSchema.parse(
         await sesBeforeRes.json(),
       );
-      assert.equal(sesBefore.scope, "session");
-      assert.equal(sesBefore.scopeId, sessionId);
       assert.deepStrictEqual(
-        sesBefore.items.map((item) => item.ticketId),
+        sesBefore.items.flatMap((obs) =>
+          obs.items.map((item) => item.ticketId),
+        ),
         ["07", "08"],
       );
 
@@ -509,7 +517,7 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
 
       // Reusing cursor from turnId on another existing turnId must return 400 VALIDATION_ERROR.
       const badIdCursorRes = await hub.app.request(
-        `/api/v2/turns/${otherTurnId}/ticket-changes?cursor=${encodeURIComponent(page1.nextCursor)}`,
+        `/api/v2/ticket-history?originTurnId=${otherTurnId}&cursor=${encodeURIComponent(page1.nextCursor)}`,
         { headers: auth(READ_TOKEN) },
       );
       assert.equal(badIdCursorRes.status, 400);
@@ -518,13 +526,13 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
 
-      // Existing turn with zero writes returns 200 empty page (not 404).
+      // Existing turn with zero writes returns 200 empty page.
       const emptyTurnRes = await hub.app.request(
-        `/api/v2/turns/${otherTurnId}/ticket-changes`,
+        `/api/v2/ticket-history?originTurnId=${otherTurnId}`,
         { headers: auth(READ_TOKEN) },
       );
       assert.equal(emptyTurnRes.status, 200);
-      const emptyTurn = hubOriginTicketChangesPageResponseSchema.parse(
+      const emptyTurn = hubTicketHistoryPageResponseSchema.parse(
         await emptyTurnRes.json(),
       );
       assert.equal(emptyTurn.totalCount, 0);
@@ -532,7 +540,7 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
 
       // Forward queries preserve ticketChangeOrigin and keep conflict untouched.
       const histRes = await hub.app.request(
-        `/api/v2/ticket-graphs/${graphId}/tickets/07/history`,
+        `/api/v2/ticket-history?ticketGraphId=${graphId}&ticketId=07`,
         { headers: auth(READ_TOKEN) },
       );
       assert.equal(histRes.status, 200);
@@ -540,8 +548,8 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         await histRes.json(),
       );
       assert.equal(hist.items.length, 1);
-      assert.equal(hist.items[0]?.statusAfter, "in_progress");
-      assert.deepStrictEqual(hist.items[0]?.ticketChangeOrigin, {
+      assert.equal(hist.items[0]?.items[0]?.statusAfter, "in_progress");
+      assert.deepStrictEqual(hist.items[0]?.items[0]?.ticketChangeOrigin, {
         sessionId,
         turnId,
       });
@@ -560,11 +568,11 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
       });
 
       const obsListRes = await hub.app.request(
-        `/api/v2/ticket-observations?ticketGraphId=${graphId}`,
+        `/api/v2/ticket-history?ticketGraphId=${graphId}`,
         { headers: auth(READ_TOKEN) },
       );
       assert.equal(obsListRes.status, 200);
-      const obsList = hubTicketObservationsPageResponseSchema.parse(
+      const obsList = hubTicketHistoryPageResponseSchema.parse(
         await obsListRes.json(),
       );
       const listedStatus = obsList.items.find(
@@ -581,15 +589,17 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
 
       // Re-check reverse count after retry & conflict: still exactly 2 unique changes.
       const finalTurnRes = await hub.app.request(
-        `/api/v2/turns/${turnId}/ticket-changes`,
+        `/api/v2/ticket-history?originTurnId=${turnId}`,
         { headers: auth(READ_TOKEN) },
       );
-      const finalTurn = hubOriginTicketChangesPageResponseSchema.parse(
+      const finalTurn = hubTicketHistoryPageResponseSchema.parse(
         await finalTurnRes.json(),
       );
       assert.equal(finalTurn.totalCount, 2);
       assert.deepStrictEqual(
-        finalTurn.items.map((item) => item.ticketId),
+        finalTurn.items.flatMap((obs) =>
+          obs.items.map((item) => item.ticketId),
+        ),
         ["07", "08"],
       );
     } finally {

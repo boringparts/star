@@ -10,7 +10,8 @@ import {
   archiveFactSchema,
   computeArchiveFactContentSha256,
   HUB_ARCHIVE_PROTOCOL_HEADER,
-  hubOriginTicketChangesPageResponseSchema,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
+  hubTicketHistoryPageResponseSchema,
   type ArchiveFact,
 } from "@star/protocol";
 
@@ -93,8 +94,8 @@ function listenNodeServer(
   });
 }
 
-void describe("star-hub ticket-changes reverse lookup CLI", () => {
-  void it("routes trn_/ses_ prefixes, supports pagination/--include-content/text output/InspectMore, rejects managed callers, and enforces protocol v2 header", async () => {
+void describe("star-hub tickets history origin reverse lookup CLI", () => {
+  void it("filters by --turn/--session without requiring --graph, supports pagination/--include-content/text output/InspectMore, rejects managed callers, and enforces protocol header", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-hub-cli-origin-"));
     const hub = await startBuiltHubServer({
       ingestToken: INGEST_TOKEN,
@@ -262,24 +263,33 @@ void describe("star-hub ticket-changes reverse lookup CLI", () => {
         STAR_HUB_READ_TOKEN: READ_TOKEN,
       };
 
-      // Turn prefix routing + pagination + --include-content.
+      // Turn origin filtering without --graph + pagination + --include-content.
       const p1 = await runStarHub({
-        args: ["ticket-changes", turnId, "--limit", "1", "--include-content"],
+        args: [
+          "tickets",
+          "history",
+          "--turn",
+          turnId,
+          "--limit",
+          "1",
+          "--include-content",
+        ],
         env,
         cwd: dir,
       });
       assert.equal(p1.exitCode, 0, p1.stderr);
       const p1Env = JSON.parse(p1.stdout) as { readonly data: unknown };
-      const p1Data = hubOriginTicketChangesPageResponseSchema.parse(p1Env.data);
-      assert.equal(p1Data.scope, "turn");
+      const p1Data = hubTicketHistoryPageResponseSchema.parse(p1Env.data);
       assert.equal(p1Data.totalCount, 2);
-      assert.equal(p1Data.items[0]?.ticketId, "07");
-      assert.equal(p1Data.items[0]?.content, md07);
+      assert.equal(p1Data.items[0]?.items[0]?.ticketId, "07");
+      assert.equal(p1Data.items[0]?.items[0]?.content, md07);
       assert.ok(p1Data.nextCursor !== undefined);
 
       const p2Text = await runStarHub({
         args: [
-          "ticket-changes",
+          "tickets",
+          "history",
+          "--turn",
           turnId,
           "--limit",
           "1",
@@ -292,25 +302,42 @@ void describe("star-hub ticket-changes reverse lookup CLI", () => {
         cwd: dir,
       });
       assert.equal(p2Text.exitCode, 0, p2Text.stderr);
-      assert.match(p2Text.stdout, /ticket=08/u);
+      assert.match(p2Text.stdout, /08\s+tch_/u);
       assert.match(
         p2Text.stdout,
         new RegExp(`ticketChangeOrigin=${sessionId}/${turnId}`, "u"),
       );
-      assert.match(p2Text.stdout, /distinct from dispatchOrigin/u);
 
       const p1Text = await runStarHub({
-        args: ["ticket-changes", sessionId, "--limit", "1", "--output", "text"],
+        args: [
+          "tickets",
+          "history",
+          "--session",
+          sessionId,
+          "--limit",
+          "1",
+          "--output",
+          "text",
+        ],
         env,
         cwd: dir,
       });
       assert.equal(p1Text.exitCode, 0, p1Text.stderr);
-      assert.match(p1Text.stdout, /scope=session/u);
+      assert.match(p1Text.stdout, /TicketHistory:/u);
       assert.match(p1Text.stdout, /NextCursor:/u);
 
       // Forward & overview presenters show ticketChangeOrigin and InspectMore hints.
       const histText = await runStarHub({
-        args: ["tickets", "history", graphId, "07", "--output", "text"],
+        args: [
+          "tickets",
+          "history",
+          "--graph",
+          graphId,
+          "--ticket",
+          "07",
+          "--output",
+          "text",
+        ],
         env,
         cwd: dir,
       });
@@ -341,7 +368,7 @@ void describe("star-hub ticket-changes reverse lookup CLI", () => {
       );
       assert.match(
         obsDetailText.stdout,
-        new RegExp(`star-hub ticket-changes ${turnId}`, "u"),
+        new RegExp(`star-hub tickets history --turn ${turnId}`, "u"),
       );
 
       const turnText = await runStarHub({
@@ -352,7 +379,7 @@ void describe("star-hub ticket-changes reverse lookup CLI", () => {
       assert.equal(turnText.exitCode, 0, turnText.stderr);
       assert.match(
         turnText.stdout,
-        new RegExp(`star-hub ticket-changes ${turnId}`, "u"),
+        new RegExp(`star-hub tickets history --turn ${turnId}`, "u"),
       );
 
       const sesText = await runStarHub({
@@ -363,35 +390,36 @@ void describe("star-hub ticket-changes reverse lookup CLI", () => {
       assert.equal(sesText.exitCode, 0, sesText.stderr);
       assert.match(
         sesText.stdout,
-        new RegExp(`star-hub ticket-changes ${sessionId}`, "u"),
+        new RegExp(`star-hub tickets history --session ${sessionId}`, "u"),
       );
 
-      // Missing turn/session returns exit 1 notFound.
+      // Unmatched turn returns exit 0 with empty items.
       const missingRes = await runStarHub({
-        args: ["ticket-changes", "trn_does_not_exist"],
+        args: ["tickets", "history", "--turn", "trn_does_not_exist"],
         env,
         cwd: dir,
       });
-      assert.equal(missingRes.exitCode, 1);
-      const missingJson = JSON.parse(missingRes.stderr) as {
-        readonly variant: string;
-        readonly data: { readonly code: string };
-      };
-      assert.equal(missingJson.variant, "notFound");
-      assert.equal(missingJson.data.code, "NOT_FOUND");
+      assert.equal(missingRes.exitCode, 0, missingRes.stderr);
+      const missingData = hubTicketHistoryPageResponseSchema.parse(
+        (JSON.parse(missingRes.stdout) as { readonly data: unknown }).data,
+      );
+      assert.equal(missingData.totalCount, 0);
+      assert.deepStrictEqual(missingData.items, []);
 
       // Help and schema checks.
       const helpRes = await runStarHub({
-        args: ["ticket-changes", "--help"],
+        args: ["tickets", "history", "--help"],
         env: {},
         cwd: dir,
       });
       assert.equal(helpRes.exitCode, 0, helpRes.stderr);
       assert.match(helpRes.stdout, /--include-content/u);
-      assert.match(helpRes.stdout, /dispatchOrigin/u);
+      assert.match(helpRes.stdout, /--turn/u);
+      assert.match(helpRes.stdout, /--session/u);
+      assert.match(helpRes.stdout, /tickets observation/u);
 
       const schemaRes = await runStarHub({
-        args: ["ticket-changes", "--schema"],
+        args: ["tickets", "history", "--schema"],
         env: {},
         cwd: dir,
       });
@@ -400,19 +428,21 @@ void describe("star-hub ticket-changes reverse lookup CLI", () => {
         readonly command: string;
         readonly name: string;
       };
-      assert.equal(schemaDoc.command, "ticketChanges");
-      assert.equal(schemaDoc.name, "ticket-changes");
+      assert.equal(schemaDoc.command, "ticketsHistory");
+      assert.equal(schemaDoc.name, "history");
 
       // Managed callers remain forbidden before any network request.
       let managedHit = false;
       const trapServer = await listenNodeServer((_req, res) => {
         managedHit = true;
-        res.writeHead(200, { [HUB_ARCHIVE_PROTOCOL_HEADER]: "2" });
+        res.writeHead(200, {
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+        });
         res.end("{}");
       });
       try {
         const managedRes = await runStarHub({
-          args: ["ticket-changes", turnId],
+          args: ["tickets", "history", "--turn", turnId],
           env: {
             STAR_MANAGED: "1",
             STAR_HUB_READ_URL: trapServer.url,
@@ -430,13 +460,11 @@ void describe("star-hub ticket-changes reverse lookup CLI", () => {
         await trapServer.close();
       }
 
-      // Missing protocol v2 header fails with PROTOCOL_INCOMPATIBLE.
+      // Missing protocol header fails with PROTOCOL_INCOMPATIBLE.
       const legacyServer = await listenNodeServer((_req, res) => {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
-            scope: "turn",
-            scopeId: turnId,
             items: [],
             totalCount: 0,
           }),
@@ -444,7 +472,7 @@ void describe("star-hub ticket-changes reverse lookup CLI", () => {
       });
       try {
         const compatRes = await runStarHub({
-          args: ["ticket-changes", turnId],
+          args: ["tickets", "history", "--turn", turnId],
           env: {
             STAR_HUB_READ_URL: legacyServer.url,
             STAR_HUB_READ_TOKEN: READ_TOKEN,

@@ -393,7 +393,6 @@ void test(
         "tools",
         "tool",
         "tool-history",
-        "ticket-changes",
         "entry",
         "attachment",
         "diagnostics",
@@ -512,16 +511,16 @@ void test(
             c.name === "execution-events",
         ),
       );
-      assert.ok(
+      assert.equal(
         schemaDoc.children.some(
           (c) =>
             typeof c === "object" &&
             c !== null &&
             "command" in c &&
-            c.command === "ticketChanges" &&
-            "name" in c &&
-            c.name === "ticket-changes",
+            (c.command === "ticketChanges" ||
+              ("name" in c && c.name === "ticket-changes")),
         ),
+        false,
       );
       assert.ok(
         schemaDoc.children.some(
@@ -699,27 +698,28 @@ void test(
         .parse(packedToolHistorySchemaRaw);
       assert.equal(packedToolHistorySchema.schemaVersion, "7");
 
-      const packedTicketChangesHelp = runExec(
+      const packedTicketsHistoryHelp = runExec(
         packedBin,
-        ["ticket-changes", "--help"],
+        ["tickets", "history", "--help"],
         consumerDir,
       );
-      assert.match(packedTicketChangesHelp, /--include-content/u);
-      assert.match(packedTicketChangesHelp, /--cursor <nextCursor>/u);
-      assert.match(packedTicketChangesHelp, /dispatchOrigin/u);
-      assert.match(packedTicketChangesHelp, /\nExamples\n/u);
+      assert.match(packedTicketsHistoryHelp, /--include-content/u);
+      assert.match(packedTicketsHistoryHelp, /--cursor <nextCursor>/u);
+      assert.match(packedTicketsHistoryHelp, /--turn/u);
+      assert.match(packedTicketsHistoryHelp, /--session/u);
+      assert.match(packedTicketsHistoryHelp, /\nExamples\n/u);
 
-      const packedTicketChangesSchemaRaw: unknown = JSON.parse(
-        runExec(packedBin, ["ticket-changes", "--schema"], consumerDir),
+      const packedTicketsHistorySchemaRaw: unknown = JSON.parse(
+        runExec(packedBin, ["tickets", "history", "--schema"], consumerDir),
       );
-      const packedTicketChangesSchema = z
+      const packedTicketsHistorySchema = z
         .object({
-          command: z.literal("ticketChanges"),
-          name: z.literal("ticket-changes"),
+          command: z.literal("ticketsHistory"),
+          name: z.literal("history"),
           examples: z.array(z.unknown()),
         })
-        .parse(packedTicketChangesSchemaRaw);
-      assert.ok(packedTicketChangesSchema.examples.length >= 1);
+        .parse(packedTicketsHistorySchemaRaw);
+      assert.ok(packedTicketsHistorySchema.examples.length >= 1);
 
       const packedDispatchedHelp = runExec(
         packedBin,

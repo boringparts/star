@@ -14,7 +14,6 @@ import {
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
-  hubTicketObservationsPageResponseSchema,
   type ArchiveFact,
 } from "@star/protocol";
 
@@ -380,9 +379,9 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
       assert.equal(ticketsP2.items[0]?.fileState, "not_attempted");
       assert.equal(ticketsP2.items[1]?.status, "open");
 
-      // 3. GET /api/v2/ticket-graphs/:id/tickets/01/history?includeContent=true (paginated)
+      // 3. GET /api/v2/ticket-history?ticketGraphId=:id&ticketId=01&includeContent=true (paginated)
       const histP1Res = await hub.app.request(
-        `/api/v2/ticket-graphs/${graphId}/tickets/01/history?includeContent=true&limit=1`,
+        `/api/v2/ticket-history?ticketGraphId=${graphId}&ticketId=01&includeContent=true&limit=1`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(histP1Res.status, 200);
@@ -390,27 +389,27 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         await histP1Res.json(),
       );
       assert.equal(histP1.totalCount, 2);
-      assert.equal(histP1.items[0]?.statusAfter, "open");
-      assert.equal(histP1.items[0]?.content, md01V1);
+      assert.equal(histP1.items[0]?.items[0]?.statusAfter, "open");
+      assert.equal(histP1.items[0]?.items[0]?.content, md01V1);
       assert.ok(histP1.nextCursor !== undefined);
       const histP2Res = await hub.app.request(
-        `/api/v2/ticket-graphs/${graphId}/tickets/01/history?includeContent=true&limit=1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
+        `/api/v2/ticket-history?ticketGraphId=${graphId}&ticketId=01&includeContent=true&limit=1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       const histP2 = hubTicketHistoryPageResponseSchema.parse(
         await histP2Res.json(),
       );
-      assert.equal(histP2.items[0]?.statusBefore, "open");
-      assert.equal(histP2.items[0]?.statusAfter, "resolved");
-      assert.equal(histP2.items[0]?.content, md01V2);
+      assert.equal(histP2.items[0]?.items[0]?.statusBefore, "open");
+      assert.equal(histP2.items[0]?.items[0]?.statusAfter, "resolved");
+      assert.equal(histP2.items[0]?.items[0]?.content, md01V2);
 
-      // 4. GET /api/v2/ticket-observations (filtered by time window and operation)
+      // 4. GET /api/v2/ticket-history (filtered by time window)
       const obsRes = await hub.app.request(
-        `/api/v2/ticket-observations?ticketGraphId=${graphId}&from=2026-12-20T01:02:00.000Z&to=2026-12-20T01:03:00.000Z`,
+        `/api/v2/ticket-history?ticketGraphId=${graphId}&from=2026-12-20T01:02:00.000Z&to=2026-12-20T01:03:00.000Z`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(obsRes.status, 200);
-      const obsPage = hubTicketObservationsPageResponseSchema.parse(
+      const obsPage = hubTicketHistoryPageResponseSchema.parse(
         await obsRes.json(),
       );
       assert.deepStrictEqual(
@@ -435,7 +434,7 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
       assert.equal(detail.items[1]?.error?.code, "TICKET_STORAGE_ERROR");
       assert.equal(detail.items[2]?.fileState, "not_attempted");
 
-      // Missing graph / ticket / observation return 404 with v2 header.
+      // Missing graph list & observation detail return 404; unmatched ticket-history filter returns 200 empty list.
       assert.equal(
         (
           await hub.app.request("/api/v2/ticket-graphs/tg_missing/tickets", {
@@ -444,14 +443,15 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         ).status,
         404,
       );
-      assert.equal(
-        (
-          await hub.app.request(
-            `/api/v2/ticket-graphs/${graphId}/tickets/999/history`,
-            { headers: authHeaders(READ_TOKEN) },
-          )
-        ).status,
-        404,
+      const missingTicketRes = await hub.app.request(
+        `/api/v2/ticket-history?ticketGraphId=${graphId}&ticketId=999`,
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(missingTicketRes.status, 200);
+      assert.deepStrictEqual(
+        hubTicketHistoryPageResponseSchema.parse(await missingTicketRes.json())
+          .items,
+        [],
       );
       assert.equal(
         (
@@ -464,7 +464,7 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
 
       // Mismatched cursor returns 400 VALIDATION_ERROR.
       const badCursorRes = await hub.app.request(
-        `/api/v2/ticket-graphs/${graphId}/tickets/01/history?cursor=${encodeURIComponent(ticketsP1.nextCursor)}`,
+        `/api/v2/ticket-history?ticketGraphId=${graphId}&ticketId=01&cursor=${encodeURIComponent(ticketsP1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(badCursorRes.status, 400);

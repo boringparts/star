@@ -11,7 +11,6 @@ import {
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
-  hubOriginTicketChangesPageResponseSchema,
   hubQuotasResponseSchema,
   hubSessionDetailResponseSchema,
   hubSessionHistoryPageResponseSchema,
@@ -19,7 +18,6 @@ import {
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
-  hubTicketObservationsPageResponseSchema,
   hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
   hubTurnHistoryPageResponseSchema,
@@ -301,17 +299,6 @@ export const ticketsListInputSchema = z.object({
 });
 
 export const ticketsHistoryInputSchema = z.object({
-  ticketGraphId: ticketGraphIdSchema,
-  ticketId: ticketIdSchema,
-  node: nodeIdSchema.optional(),
-  replica: z.string().min(1).optional(),
-  includeContent: z.boolean().default(false),
-  cursor: z.string().min(1).optional(),
-  limit: positiveIntStringSchema.optional(),
-  ...connectionInputShape,
-});
-
-export const ticketsObservationsInputSchema = z.object({
   graph: ticketGraphIdSchema.optional(),
   ticket: ticketIdSchema.optional(),
   node: nodeIdSchema.optional(),
@@ -319,6 +306,9 @@ export const ticketsObservationsInputSchema = z.object({
   operation: ticketObservationOperationSchema.optional(),
   from: isoTimestampSchema.optional(),
   to: isoTimestampSchema.optional(),
+  session: sessionIdSchema.optional(),
+  turn: turnIdSchema.optional(),
+  includeContent: z.boolean().default(false),
   cursor: z.string().min(1).optional(),
   limit: positiveIntStringSchema.optional(),
   ...connectionInputShape,
@@ -344,19 +334,6 @@ export const ticketsExportInputSchema = z.object({
 export const ticketsGraphsOutputSchema = hubTicketGraphsPageResponseSchema;
 export const ticketsListOutputSchema = hubGraphTicketsPageResponseSchema;
 export const ticketsHistoryOutputSchema = hubTicketHistoryPageResponseSchema;
-export const ticketsObservationsOutputSchema =
-  hubTicketObservationsPageResponseSchema;
 export const ticketsObservationDetailOutputSchema =
   hubTicketObservationDetailResponseSchema;
 export const ticketsExportOutputSchema = archiveExportOutputSchema;
-
-export const ticketChangesInputSchema = z.object({
-  id: urlSafeIdSchema,
-  includeContent: z.boolean().default(false),
-  cursor: z.string().min(1).optional(),
-  limit: positiveIntStringSchema.optional(),
-  ...connectionInputShape,
-});
-
-export const ticketChangesOutputSchema =
-  hubOriginTicketChangesPageResponseSchema;
