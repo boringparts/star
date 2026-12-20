@@ -9594,7 +9594,7 @@ export class StarStorage {
           : options.ack.unconfirmed.length > 0
             ? `Unconfirmed facts waiting for blobs/attachments (${options.ack.unconfirmed.map((u) => `${u.factType}:${u.factId}`).join(", ")})`
             : options.sentRows.length > 0 && deletedCount === 0
-              ? "Hub receipt did not confirm pending outbox items (missing or mismatched factId, factType, or contentSha256)."
+              ? "Hub receipt did not confirm pending archive queue items (missing or mismatched factId, factType, or contentSha256)."
               : null;
 
       // Only advance last_fact_ack_at when session/turn archive facts or blobs

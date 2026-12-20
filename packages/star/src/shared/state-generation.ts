@@ -39,7 +39,7 @@ export const STATE_DIR_GENERATION_MISMATCH =
   "STATE_DIR_GENERATION_MISMATCH" as const;
 
 export const UPGRADE_ORDER_HINT =
-  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending outbox entries with Star 0.2.0, then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v2) and configure reporting; (4) switch readers to the new star-hub client.";
+  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending archive uploads with Star 0.2.0, then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v2) and configure reporting; (4) switch readers to the new star-hub client.";
 
 const legacyNodeTableNames = new Set([
   "sessions",
@@ -183,12 +183,12 @@ function inspectOpenedNodeSqlite(
     if (generation === undefined || generation === "1") {
       return {
         status: "legacy_v1",
-        reason: `'${dbPath}' node_meta is missing storage_generation='${STAR_STORAGE_GENERATION}' (found ${generation === undefined ? "none" : `'${generation}'`})`,
+        reason: `'${dbPath}' uses an unsupported legacy storage generation (${generation === undefined ? "missing" : `'${generation}'`}; expected '${STAR_STORAGE_GENERATION}')`,
       };
     }
     return {
       status: "generation_mismatch",
-      reason: `'${dbPath}' uses unsupported storage_generation='${generation}' (expected '${STAR_STORAGE_GENERATION}')`,
+      reason: `'${dbPath}' uses an incompatible storage generation ('${generation}'; expected '${STAR_STORAGE_GENERATION}')`,
     };
   }
 
@@ -196,14 +196,14 @@ function inspectOpenedNodeSqlite(
     if (legacyNodeTableNames.has(table)) {
       return {
         status: "legacy_v1",
-        reason: `'${dbPath}' contains Star 0.2.0 table '${table}' without node_meta`,
+        reason: `'${dbPath}' uses an unsupported Star 0.2.0 storage format`,
       };
     }
   }
 
   return {
     status: "generation_mismatch",
-    reason: `'${dbPath}' contains unknown tables without node_meta`,
+    reason: `'${dbPath}' contains an unrecognized storage layout`,
   };
 }
 
@@ -261,7 +261,7 @@ function inspectNodeSqliteReadOnly(dbPath: string): SqliteProbeOutcome {
     return immutableOutcome.status === "inconclusive"
       ? {
           status: "generation_mismatch",
-          reason: `'${dbPath}' is non-empty but contains no Star node_meta table`,
+          reason: `'${dbPath}' is non-empty but does not match a supported Star storage generation`,
         }
       : immutableOutcome;
   }
@@ -279,7 +279,7 @@ function inspectNodeSqliteReadOnly(dbPath: string): SqliteProbeOutcome {
     return walOutcome.status === "inconclusive"
       ? {
           status: "generation_mismatch",
-          reason: `'${dbPath}' (with WAL) contains no Star node_meta table`,
+          reason: `'${dbPath}' (with WAL) does not match a supported Star storage generation`,
         }
       : walOutcome;
   } catch (error) {
@@ -574,8 +574,8 @@ function readHubWorkFromOpenedSqlite(db: DatabaseSync): HubWorkSummary[] {
 }
 
 /**
- * Passively inspects `star.sqlite` for unfinished per-hub archival work
- * (pending outbox entries, open hub sessions, and unreclaimed hub worktrees)
+ * Passively inspects `star.sqlite` for unfinished single-hub archival work
+ * (pending archive uploads, open hub sessions, and unreclaimed hub worktrees)
  * without creating directories, modifying files, or leaving `-wal`/`-shm` artifacts.
  */
 export function inspectHubWorkReadOnly(

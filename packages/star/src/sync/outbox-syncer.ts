@@ -352,7 +352,7 @@ export class OutboxSyncer {
         respectBackoff: true,
       });
     } catch {
-      // Errors are captured per-hub in storage and retry state.
+      // Errors are captured in storage and retry state for the configured Hub.
     }
 
     if (this.#stopped || this.#isSuspended()) {
@@ -648,7 +648,7 @@ export class OutboxSyncer {
     }
 
     try {
-      // Bind authorization strictly to the resolved per-hub token for this request.
+      // Bind authorization strictly to the resolved ingest token for the target Hub.
       const client = hc<HubApi>(targetHubUrl, {
         fetch: this.#fetch,
         headers: {

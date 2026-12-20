@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import {
   attachmentIdParamSchema,
+  callerArchiveIntentSchema,
   closeRequestSchema,
   configApplyRequestSchema,
   createSessionRequestSchema,
@@ -31,6 +32,7 @@ import {
 import { createNdjsonExportStream } from "@star/protocol/export-delivery";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
+import { z } from "zod";
 
 import { isAbortError } from "../shared/abort.ts";
 import {
@@ -47,6 +49,10 @@ type DaemonAppEnv = {
     managedDispatchOrigin: DispatchOriginRecordInput | undefined;
   };
 };
+
+const resolveTicketArchiveRequestSchema = z.strictObject({
+  callerArchiveIntent: callerArchiveIntentSchema.optional(),
+});
 
 function isManagedRequestHeaders(headers: Headers): boolean {
   const rawManaged = headers.get(MANAGED_CALLER_HEADER)?.trim().toLowerCase();
@@ -323,6 +329,7 @@ export function createDaemonApp(
       if (
         reqPath === "/healthz" ||
         reqPath === "/v1/managed/resolve-write-origin" ||
+        reqPath === "/v1/tickets/resolve-archive" ||
         reqPath === "/v1/outbox/wake"
       ) {
         await next();
@@ -428,6 +435,18 @@ export function createDaemonApp(
         200,
       );
     })
+    .post(
+      "/v1/tickets/resolve-archive",
+      zValidator("json", resolveTicketArchiveRequestSchema),
+      (c) => {
+        const body = c.req.valid("json");
+        const resolution = coordinator.resolveArchiveIntent({
+          callerArchiveIntent: body.callerArchiveIntent,
+          headers: c.req.raw.headers,
+        });
+        return c.json(resolution, 200);
+      },
+    )
     .post("/v1/outbox/wake", (c) => {
       coordinator.wakeOutboxSyncer();
       return c.json({ ok: true as const }, 200);

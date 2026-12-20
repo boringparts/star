@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
@@ -8,10 +8,19 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
 import { createStarClient } from "@boringparts/star/client";
-import { hubIngestBatchRequestSchema, type ArchiveFact } from "@star/protocol";
+import type { HubApi } from "@star/api/rpc";
+import {
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
+  hubDispatchedPageResponseSchema,
+  hubIngestBatchRequestSchema,
+  hubSessionDetailResponseSchema,
+  hubTurnDetailResponseSchema,
+  type ArchiveFact,
+} from "@star/protocol";
+import { hc } from "hono/client";
 
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
@@ -20,44 +29,21 @@ import {
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
 
-const execFileAsync = promisify(execFile);
 const INGEST_TOKEN = "do-ingest-token-22";
 const READ_TOKEN = "do-read-token-22";
 const STAR_CLI_PATH = path.join(packageRoot, "src/cli.ts");
-const STAR_HUB_CLI_PATH = path.resolve(packageRoot, "../star-hub/src/cli.ts");
 
-async function runStarHubCli(options: {
-  readonly args: readonly string[];
-  readonly cwd: string;
-  readonly env: Readonly<Record<string, string | undefined>>;
-}): Promise<{
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}> {
-  try {
-    const { stdout, stderr } = await execFileAsync(
-      process.execPath,
-      ["--conditions=source", STAR_HUB_CLI_PATH, ...options.args],
-      {
-        cwd: options.cwd,
-        env: options.env as NodeJS.ProcessEnv,
-        timeout: 30_000,
-      },
-    );
-    return { exitCode: 0, stdout, stderr };
-  } catch (error) {
-    const err = error as {
-      readonly code?: number | string;
-      readonly stdout?: string;
-      readonly stderr?: string;
-    };
-    return {
-      exitCode: typeof err.code === "number" ? err.code : 1,
-      stdout: err.stdout ?? "",
-      stderr: err.stderr ?? "",
-    };
-  }
+function createHubReadClient(baseUrl: string, readToken: string) {
+  return hc<HubApi>(baseUrl, {
+    headers: { authorization: `Bearer ${readToken}` },
+  });
+}
+
+function assertHubProtocolV2(res: Response): void {
+  assert.equal(
+    res.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+    HUB_ARCHIVE_PROTOCOL_VERSION,
+  );
 }
 
 function parseJson<T>(raw: string): T {
@@ -309,11 +295,6 @@ void describe("nested dispatch origin archive destination rules and dual-end fil
             "out",
             "hub-child-invoke.json",
           );
-          const managedHubCallOut = path.join(
-            ctx.rootDir,
-            "out",
-            "managed-hub-call.json",
-          );
           const localChildAfterPauseOut = path.join(
             ctx.rootDir,
             "out",
@@ -380,15 +361,6 @@ void describe("nested dispatch origin archive destination rules and dual-end fil
                     ],
                     outputFile: hubChildInvokeOut,
                   },
-                  {
-                    bin: process.execPath,
-                    args: [
-                      "--conditions=source",
-                      STAR_HUB_CLI_PATH,
-                      "sessions",
-                    ],
-                    outputFile: managedHubCallOut,
-                  },
                 ],
               },
               {
@@ -437,15 +409,6 @@ void describe("nested dispatch origin archive destination rules and dual-end fil
             mode: "all",
           });
           await waitForFile(hubChildInvokeOut);
-          await waitForFile(managedHubCallOut);
-
-          // Managed star-hub call must be rejected with zero HTTP requests to Hub.
-          const managedHubCall = parseJson<{
-            readonly status: number;
-            readonly stderr: string;
-          }>(readFileSync(managedHubCallOut, "utf8"));
-          assert.equal(managedHubCall.status, 1);
-          assert.match(managedHubCall.stderr, /MANAGED_RECURSION_FORBIDDEN/u);
           assert.equal(hub.getReadRequestCount(), 0);
 
           const hubChildInvoke = parseJson<{
@@ -1299,158 +1262,114 @@ void describe("nested dispatch origin archive destination rules and dual-end fil
           });
           assert.ok(hub.getDroppedAckCount() >= 1);
 
-          // Isolated read environment #2: star-hub with read token only and NO node state dir or ingest token.
-          const readDir = mkdtempSync(path.join(tmpdir(), "star-do-read-env-"));
-          try {
-            const isolatedReadEnv: Record<string, string | undefined> = {
-              PATH: process.env.PATH,
-              HOME: readDir,
-              STAR_HUB_READ_URL: hub.hubUrl,
-              STAR_HUB_READ_TOKEN: READ_TOKEN,
-            };
+          // Isolated Hub API v2 read client using read token only (star-hub CLI itself is covered in packages/star-hub and packages/e2e).
+          const hubReadClient = createHubReadClient(hub.hubUrl, READ_TOKEN);
 
-            const hubChildSesRun = await runStarHubCli({
-              args: ["session", childData.sessionId],
-              cwd: readDir,
-              env: isolatedReadEnv,
-            });
-            assert.equal(hubChildSesRun.exitCode, 0, hubChildSesRun.stderr);
-            const hubChildSes = parseJson<{
-              readonly data: {
-                readonly session: {
-                  readonly dispatchOrigin?: {
-                    readonly sessionId: string;
-                    readonly turnId?: string;
-                  };
-                };
-              };
-            }>(hubChildSesRun.stdout).data;
-            assert.deepStrictEqual(hubChildSes.session.dispatchOrigin, {
-              sessionId: authParent.session.sessionId,
-              turnId: parentTurn1.turn.turnId,
-            });
+          const hubChildSesRes = await hubReadClient.api.v2.sessions[
+            ":sessionId"
+          ].$get({ param: { sessionId: childData.sessionId } });
+          assertHubProtocolV2(hubChildSesRes);
+          assert.equal(hubChildSesRes.status, 200);
+          const hubChildSes = hubSessionDetailResponseSchema.parse(
+            await hubChildSesRes.json(),
+          );
+          assert.deepStrictEqual(hubChildSes.session.dispatchOrigin, {
+            sessionId: authParent.session.sessionId,
+            turnId: parentTurn1.turn.turnId,
+          });
 
-            const hubChildTurnRun = await runStarHubCli({
-              args: ["turn", childData.turnId],
-              cwd: readDir,
-              env: isolatedReadEnv,
-            });
-            assert.equal(hubChildTurnRun.exitCode, 0, hubChildTurnRun.stderr);
-            const hubChildTurn = parseJson<{
-              readonly data: {
-                readonly turn: {
-                  readonly status: string;
-                  readonly promptText?: string;
-                  readonly dispatchOrigin?: {
-                    readonly sessionId: string;
-                    readonly turnId?: string;
-                  };
-                };
-              };
-            }>(hubChildTurnRun.stdout).data;
-            assert.equal(hubChildTurn.turn.status, "completed");
-            assert.equal(hubChildTurn.turn.promptText, verbatimChildPrompt);
-            assert.deepStrictEqual(hubChildTurn.turn.dispatchOrigin, {
-              sessionId: authParent.session.sessionId,
-              turnId: parentTurn1.turn.turnId,
-            });
+          const hubChildTurnRes = await hubReadClient.api.v2.turns[
+            ":turnId"
+          ].$get({ param: { turnId: childData.turnId } });
+          assertHubProtocolV2(hubChildTurnRes);
+          assert.equal(hubChildTurnRes.status, 200);
+          const hubChildTurn = hubTurnDetailResponseSchema.parse(
+            await hubChildTurnRes.json(),
+          );
+          assert.equal(hubChildTurn.turn.status, "completed");
+          assert.equal(hubChildTurn.turn.promptText, verbatimChildPrompt);
+          assert.deepStrictEqual(hubChildTurn.turn.dispatchOrigin, {
+            sessionId: authParent.session.sessionId,
+            turnId: parentTurn1.turn.turnId,
+          });
 
-            // Reverse lookup from parent session returns all dual-Hub dispatches without duplicates,
-            // and excludes existingLocalTarget's local_only send!
-            const parentDispatchedRun = await runStarHubCli({
-              args: ["dispatched", authParent.session.sessionId],
-              cwd: readDir,
-              env: isolatedReadEnv,
-            });
-            assert.equal(
-              parentDispatchedRun.exitCode,
-              0,
-              parentDispatchedRun.stderr,
-            );
-            const parentDispatched = parseJson<{
-              readonly data: {
-                readonly items: readonly {
-                  readonly childSessionId: string;
-                  readonly childTurnId?: string;
-                  readonly parentTurnId?: string;
-                  readonly childArchived: boolean;
-                }[];
-              };
-            }>(parentDispatchedRun.stdout).data;
-            assert.ok(
-              parentDispatched.items.some(
-                (i) =>
-                  i.childSessionId === childData.sessionId &&
-                  i.childTurnId === undefined &&
-                  i.parentTurnId === parentTurn1.turn.turnId &&
-                  i.childArchived === true,
-              ),
-            );
-            assert.ok(
-              parentDispatched.items.some(
-                (i) =>
-                  i.childSessionId === existingHubTarget.session.sessionId &&
-                  i.childTurnId === hubSendData.turnId &&
-                  i.parentTurnId === parentTurn2.turn.turnId &&
-                  i.childArchived === true,
-              ),
-            );
-            assert.ok(
-              parentDispatched.items.some(
-                (i) =>
-                  i.childSessionId === sessionOnlyChild.sessionId &&
-                  i.childTurnId === undefined &&
-                  i.parentTurnId === undefined &&
-                  i.childArchived === true,
-              ),
-            );
-            assert.equal(
-              parentDispatched.items.some(
-                (i) =>
-                  i.childSessionId === existingLocalTarget.session.sessionId,
-              ),
-              false,
-            );
-            // Ensure no duplicate (childSessionId, childTurnId) keys after ack-drop retry.
-            const keys = parentDispatched.items.map(
-              (i) => `${i.childSessionId}::${i.childTurnId ?? ""}`,
-            );
-            assert.equal(new Set(keys).size, keys.length);
+          // Reverse lookup from parent session returns all dual-Hub dispatches without duplicates,
+          // and excludes existingLocalTarget's local_only send!
+          const parentDispatchedRes = await hubReadClient.api.v2.sessions[
+            ":sessionId"
+          ].dispatched.$get({
+            param: { sessionId: authParent.session.sessionId },
+            query: {},
+          });
+          assertHubProtocolV2(parentDispatchedRes);
+          assert.equal(parentDispatchedRes.status, 200);
+          const parentDispatched = hubDispatchedPageResponseSchema.parse(
+            await parentDispatchedRes.json(),
+          );
+          assert.ok(
+            parentDispatched.items.some(
+              (i) =>
+                i.childSessionId === childData.sessionId &&
+                i.childTurnId === undefined &&
+                i.parentTurnId === parentTurn1.turn.turnId &&
+                i.childArchived === true,
+            ),
+          );
+          assert.ok(
+            parentDispatched.items.some(
+              (i) =>
+                i.childSessionId === existingHubTarget.session.sessionId &&
+                i.childTurnId === hubSendData.turnId &&
+                i.parentTurnId === parentTurn2.turn.turnId &&
+                i.childArchived === true,
+            ),
+          );
+          assert.ok(
+            parentDispatched.items.some(
+              (i) =>
+                i.childSessionId === sessionOnlyChild.sessionId &&
+                i.childTurnId === undefined &&
+                i.parentTurnId === undefined &&
+                i.childArchived === true,
+            ),
+          );
+          assert.equal(
+            parentDispatched.items.some(
+              (i) => i.childSessionId === existingLocalTarget.session.sessionId,
+            ),
+            false,
+          );
+          // Ensure no duplicate (childSessionId, childTurnId) keys after ack-drop retry.
+          const keys = parentDispatched.items.map(
+            (i) => `${i.childSessionId}::${i.childTurnId ?? ""}`,
+          );
+          assert.equal(new Set(keys).size, keys.length);
 
-            // Reverse lookup from parentTurn1 excludes the session-only child.
-            const turn1DispatchedRun = await runStarHubCli({
-              args: ["dispatched", parentTurn1.turn.turnId],
-              cwd: readDir,
-              env: isolatedReadEnv,
-            });
-            assert.equal(
-              turn1DispatchedRun.exitCode,
-              0,
-              turn1DispatchedRun.stderr,
-            );
-            const turn1Dispatched = parseJson<{
-              readonly data: {
-                readonly items: readonly { readonly childSessionId: string }[];
-              };
-            }>(turn1DispatchedRun.stdout).data;
-            assert.equal(
-              turn1Dispatched.items.some(
-                (i) => i.childSessionId === sessionOnlyChild.sessionId,
-              ),
-              false,
-            );
+          // Reverse lookup from parentTurn1 excludes the session-only child.
+          const turn1DispatchedRes = await hubReadClient.api.v2.turns[
+            ":turnId"
+          ].dispatched.$get({
+            param: { turnId: parentTurn1.turn.turnId },
+            query: {},
+          });
+          assertHubProtocolV2(turn1DispatchedRes);
+          assert.equal(turn1DispatchedRes.status, 200);
+          const turn1Dispatched = hubDispatchedPageResponseSchema.parse(
+            await turn1DispatchedRes.json(),
+          );
+          assert.equal(
+            turn1Dispatched.items.some(
+              (i) => i.childSessionId === sessionOnlyChild.sessionId,
+            ),
+            false,
+          );
 
-            // Local-only send must be 404 on Hub.
-            const localSendHubRun = await runStarHubCli({
-              args: ["turn", localSendData.turnId],
-              cwd: readDir,
-              env: isolatedReadEnv,
-            });
-            assert.equal(localSendHubRun.exitCode, 1);
-            assert.match(localSendHubRun.stderr, /NOT_FOUND/u);
-          } finally {
-            rmSync(readDir, { recursive: true, force: true });
-          }
+          // Local-only send must be 404 on Hub.
+          const localSendHubRes = await hubReadClient.api.v2.turns[
+            ":turnId"
+          ].$get({ param: { turnId: localSendData.turnId } });
+          assertHubProtocolV2(localSendHubRes);
+          assert.equal(localSendHubRes.status, 404);
 
           // Local star readback retains localSendData and its origin too.
           const localSendStatus = await client.getTurnStatus({

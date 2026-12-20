@@ -763,7 +763,7 @@ export type HubStorageErrorCode =
   | "HUB_STORAGE_GENERATION_MISMATCH";
 
 const HUB_UPGRADE_ORDER_HINT =
-  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending outbox entries with Star 0.2.0, then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v2) and configure reporting; (4) switch readers to the new star-hub client.";
+  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending archive uploads with Star 0.2.0, then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v2) and configure reporting; (4) switch readers to the new star-hub client.";
 
 const legacyHubTableNames = new Set([
   "hub_blobs",
@@ -854,13 +854,13 @@ function classifyOpenedHubSqlite(
       if (legacyHubTableNames.has(table)) {
         throw new HubStorageError(
           "LEGACY_HUB_STORAGE_UNSUPPORTED",
-          `Refusing to open Star 0.2.0 (v1) Hub database '${dbPath}' (detected legacy table '${table}' without hub_meta). The existing database, WAL, and inline attachments were left untouched. ${HUB_UPGRADE_ORDER_HINT}`,
+          `Refusing to open Star 0.2.0 (v1) Hub database '${dbPath}' because it uses an unsupported legacy storage format. The existing database, WAL, and inline attachments were left untouched. ${HUB_UPGRADE_ORDER_HINT}`,
         );
       }
     }
     throw new HubStorageError(
       "HUB_STORAGE_GENERATION_MISMATCH",
-      `Refusing to open Hub database '${dbPath}': database contains unrecognized tables without hub_meta. Use a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite).`,
+      `Refusing to open Hub database '${dbPath}': database contains an unrecognized storage layout. Use a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite).`,
     );
   }
 
@@ -880,7 +880,7 @@ function classifyOpenedHubSqlite(
   if (storageGeneration !== "2" || protocolVersion !== "2") {
     throw new HubStorageError(
       "HUB_STORAGE_GENERATION_MISMATCH",
-      `Refusing to open Hub database '${dbPath}': expected hub_meta storage_generation='2' and archive_protocol_version='2' (found storage_generation=${storageGeneration === undefined ? "missing" : `'${storageGeneration}'`}, archive_protocol_version=${protocolVersion === undefined ? "missing" : `'${protocolVersion}'`}). Existing files were left untouched.`,
+      `Refusing to open Hub database '${dbPath}': incompatible Hub storage generation or archive protocol version (expected generation 2 and protocol 2; found generation ${storageGeneration === undefined ? "missing" : `'${storageGeneration}'`}, protocol ${protocolVersion === undefined ? "missing" : `'${protocolVersion}'`}). Existing files were left untouched.`,
     );
   }
   return { status: "current_v2" };
@@ -969,7 +969,7 @@ export function inspectHubStorageGeneration(
   if (walSize === 0) {
     throw new HubStorageError(
       "HUB_STORAGE_GENERATION_MISMATCH",
-      `Refusing to open Hub database '${dbPath}': file is non-empty but contains no hub_meta table.`,
+      `Refusing to open Hub database '${dbPath}': file is non-empty but does not match a supported Hub storage generation.`,
     );
   }
 
@@ -988,7 +988,7 @@ export function inspectHubStorageGeneration(
     }
     throw new HubStorageError(
       "HUB_STORAGE_GENERATION_MISMATCH",
-      `Refusing to open Hub database '${dbPath}': database and WAL contain no hub_meta table.`,
+      `Refusing to open Hub database '${dbPath}': database and WAL do not match a supported Hub storage generation.`,
     );
   } catch (error) {
     if (error instanceof HubStorageError) {
@@ -1124,6 +1124,7 @@ export class HubStorage {
         preserved_git_ref TEXT,
         archive_mode TEXT NOT NULL,
         archive_hub_url TEXT,
+        allow_nested_dispatch INTEGER NOT NULL DEFAULT 0,
         dispatch_origin_json TEXT,
         native_context_recoverable INTEGER NOT NULL,
         reported_turn_count INTEGER NOT NULL,
@@ -1481,6 +1482,11 @@ export class HubStorage {
     this.#ensureColumn("hub_sessions", "reclaimed_at", "TEXT");
     this.#ensureColumn("hub_sessions", "reclaimed_commit_hash", "TEXT");
     this.#ensureColumn("hub_sessions", "preserved_git_ref", "TEXT");
+    this.#ensureColumn(
+      "hub_sessions",
+      "allow_nested_dispatch",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
     this.#ensureColumn("hub_sessions", "dispatch_origin_json", "TEXT");
     this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
     this.#ensureColumn("hub_turns", "daemon_version", "TEXT");
@@ -3233,11 +3239,11 @@ export class HubStorage {
             effort_selection, observed_harness_version, observed_provider,
             observed_model, observed_effort, observed_native_session_id,
             workspace_json, reclaimed_at, reclaimed_commit_hash, preserved_git_ref,
-            archive_mode, archive_hub_url, dispatch_origin_json,
+            archive_mode, archive_hub_url, allow_nested_dispatch, dispatch_origin_json,
             native_context_recoverable, reported_turn_count,
             reported_latest_turn_id, reported_latest_turn_status,
             created_at, updated_at, closed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           session.sessionId,
@@ -3260,6 +3266,7 @@ export class HubStorage {
           persistedWorkspace.reclamation?.preservedGitRef ?? null,
           session.archiveMode,
           session.archiveHubUrl ?? null,
+          session.allowNestedDispatch ? 1 : 0,
           incomingDispatchOriginJson ?? null,
           session.nativeContextRecoverable ? 1 : 0,
           session.turnCount,
@@ -3324,6 +3331,7 @@ export class HubStorage {
       existingSession.archiveMode !== session.archiveMode ||
       (existingSession.archiveHubUrl ?? undefined) !==
         (session.archiveHubUrl ?? undefined) ||
+      existingSession.allowNestedDispatch !== session.allowNestedDispatch ||
       existingSession.createdAt !== session.createdAt ||
       (existingSession.lifecycle !== "open" &&
         session.lifecycle !== "open" &&
@@ -4859,6 +4867,7 @@ export class HubStorage {
           t.error_json,
           t.has_transcript_gap,
           t.observation_gaps_json,
+          t.dispatch_origin_json,
           t.started_at,
           t.ended_at,
           COALESCE(pb.raw_byte_length, 0) AS prompt_byte_length,
@@ -6459,6 +6468,7 @@ export class HubStorage {
           t.error_json,
           t.has_transcript_gap,
           t.observation_gaps_json,
+          t.dispatch_origin_json,
           t.started_at,
           t.ended_at,
           COALESCE(pb.raw_byte_length, 0) AS prompt_byte_length,
@@ -7756,7 +7766,7 @@ export class HubStorage {
       workspace,
       archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
-      allowNestedDispatch: false,
+      allowNestedDispatch: reqBool(row, "allow_nested_dispatch"),
       ...(dispatchOrigin !== undefined ? { dispatchOrigin } : {}),
       nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
       turnCount: reportedTurnCount,
@@ -7884,7 +7894,7 @@ export class HubStorage {
       workspace,
       archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
-      allowNestedDispatch: false,
+      allowNestedDispatch: reqBool(row, "allow_nested_dispatch"),
       ...(dispatchOrigin !== undefined ? { dispatchOrigin } : {}),
       nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
       turnCount,

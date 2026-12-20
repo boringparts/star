@@ -56,8 +56,13 @@ export type SessionArchiveIntentResolution =
 export function resolveSessionArchiveIntent(options: {
   readonly callerArchiveIntent?: CallerArchiveIntent;
   readonly daemon: ArchiveIntentDaemonState;
+  readonly allowUnsetCallerForEphemeralEnv?: boolean;
 }): SessionArchiveIntentResolution {
-  const { daemon, callerArchiveIntent: caller } = options;
+  const {
+    daemon,
+    callerArchiveIntent: caller,
+    allowUnsetCallerForEphemeralEnv = false,
+  } = options;
 
   if (daemon.configState === "corrupt") {
     const detail =
@@ -226,6 +231,16 @@ export function resolveSessionArchiveIntent(options: {
 
   // Caller provided no Hub archival environment variables.
   if (daemon.effectiveSource === "ephemeral_env") {
+    if (
+      allowUnsetCallerForEphemeralEnv &&
+      daemon.effectiveHubUrl !== undefined
+    ) {
+      return {
+        ok: true,
+        archiveMode: "hub",
+        archiveHubUrl: daemon.effectiveHubUrl,
+      };
+    }
     return {
       ok: true,
       archiveMode: "local_only",

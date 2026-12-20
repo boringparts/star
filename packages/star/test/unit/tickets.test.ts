@@ -18,12 +18,17 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { createStarClient } from "../../src/client/client.ts";
 import {
   createTicketsClient,
   isStarTicketsError,
 } from "../../src/tickets/index.ts";
+
+const TICKETS_SDK_ENTRY = fileURLToPath(
+  new URL("../../src/tickets/index.ts", import.meta.url),
+);
 
 function withTempDir(
   fn: (dir: string, stateDir: string) => Promise<void> | void,
@@ -2591,7 +2596,7 @@ void describe("local ticket graph SDK", () => {
         };
       } => {
         const script = [
-          `import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(path.resolve("packages/star/src/tickets/index.ts"))};`,
+          `import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
           `const client = createTicketsClient({ cwd: ${JSON.stringify(root)}, stateDir: ${JSON.stringify(stateDir)} });`,
           "try {",
           '  await client.updateTicketStatus({ ticketIds: ["01", "02", "03"], status: "resolved" });',
@@ -3058,7 +3063,7 @@ void describe("local ticket graph SDK", () => {
       }
       try {
         const script = [
-          'import { createTicketsClient } from "./packages/star/src/tickets/index.ts";',
+          `import { createTicketsClient } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
           `const client = createTicketsClient({ cwd: ${JSON.stringify(copyC)}, stateDir: ${JSON.stringify(roStateDir)} });`,
           "const res = await client.forkGraphId();",
           "process.stdout.write(JSON.stringify(res));",
@@ -3377,7 +3382,7 @@ void describe("local ticket graph SDK", () => {
       }
       try {
         const permScript = [
-          'import { createTicketsClient } from "./packages/star/src/tickets/index.ts";',
+          `import { createTicketsClient } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
           `const client = createTicketsClient({ cwd: ${JSON.stringify(copyPerm)}, stateDir: ${JSON.stringify(stateDir)} });`,
           "const res = await client.syncGraph();",
           "process.stdout.write(JSON.stringify(res));",
@@ -3431,7 +3436,7 @@ void describe("local ticket graph SDK", () => {
         );
 
         const roScript = [
-          'import { createTicketsClient } from "./packages/star/src/tickets/index.ts";',
+          `import { createTicketsClient } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
           `const client = createTicketsClient({ cwd: ${JSON.stringify(copyEmpty)}, stateDir: ${JSON.stringify(roStateDir)} });`,
           "const res = await client.syncGraph();",
           "process.stdout.write(JSON.stringify(res));",
@@ -3811,6 +3816,143 @@ void describe("local ticket graph SDK", () => {
           server.close(() => resolve());
         });
       }
+    });
+  });
+
+  void it("rejects self-dependency in createTicket and allows backfilling missing prerequisites despite unrelated broken or duplicate tickets", async () => {
+    await withTempDir(async (root, stateDir) => {
+      const client = createTicketsClient({ cwd: root, stateDir });
+      const graph = await client.initGraph({
+        ticketsDir: "issues",
+        completedStatuses: ["done"],
+      });
+      const issuesDir = path.join(root, "issues");
+
+      // Self-dependency on explicit ID must reject before writing.
+      await assert.rejects(
+        () =>
+          client.createTicket({
+            id: "01",
+            status: "open",
+            blockedBy: ["01"],
+            body: "# Self\n",
+          }),
+        (error: unknown) =>
+          isStarTicketsError(error) &&
+          error.category === "state_conflict" &&
+          error.code === "SELF_DEPENDENCY",
+      );
+      assert.equal(existsSync(path.join(issuesDir, "01.md")), false);
+
+      // Seed valid ticket 02 referencing missing prerequisite 01, plus unrelated corrupt and duplicate tickets.
+      const t02 = await client.createTicket({
+        id: "02",
+        status: "open",
+        blockedBy: ["01"],
+        body: "# Blocked\n",
+      });
+      assert.equal(t02.ticket.id, "02");
+      writeFileSync(
+        path.join(issuesDir, "corrupt.md"),
+        "---\nid: bad-corrupt\nstatus: \n---\n# Broken\n",
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "dup-a.md"),
+        "---\nid: 99\nstatus: open\n---\n# Dup A\n",
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "dup-b.md"),
+        "---\nid: 99\nstatus: open\n---\n# Dup B\n",
+        "utf8",
+      );
+
+      // createTicket can still backfill missing prerequisite 01.
+      const backfilled01 = await client.createTicket({
+        id: "01",
+        status: "done",
+        body: "# Prereq\n",
+      });
+      assert.equal(backfilled01.ticket.id, "01");
+
+      // createTicket still rejects colliding with existing or duplicate ticket IDs.
+      await assert.rejects(
+        () =>
+          client.createTicket({
+            id: "01",
+            status: "open",
+            body: "# Dup 01\n",
+          }),
+        (error: unknown) =>
+          isStarTicketsError(error) &&
+          error.code === "TICKET_ID_ALREADY_EXISTS",
+      );
+      await assert.rejects(
+        () =>
+          client.createTicket({
+            id: "99",
+            status: "open",
+            body: "# Dup 99\n",
+          }),
+        (error: unknown) =>
+          isStarTicketsError(error) && error.code === "DUPLICATE_TICKET_ID",
+      );
+      // Corrupt file with readable id `bad-corrupt` still reserves that ID against collision.
+      await assert.rejects(
+        () =>
+          client.createTicket({
+            id: "bad-corrupt",
+            status: "open",
+            body: "# Collide corrupt\n",
+          }),
+        (error: unknown) =>
+          isStarTicketsError(error) &&
+          error.code === "TICKET_ID_ALREADY_EXISTS",
+      );
+
+      // batchCreateTickets can also backfill missing prerequisite 03 despite unrelated corrupt/duplicate files.
+      const batchBackfill = await client.batchCreateTickets({
+        tickets: [
+          { id: "03", status: "open", blockedBy: ["01"], body: "# Batch 03\n" },
+        ],
+      });
+      assert.equal(batchBackfill.items.length, 1);
+      assert.equal(batchBackfill.items[0]?.ticketId, "03");
+
+      // batchCreateTickets still rejects colliding ID and ambiguous prerequisite references.
+      await assert.rejects(
+        () =>
+          client.batchCreateTickets({
+            tickets: [{ id: "99", status: "open", body: "# Collide 99\n" }],
+          }),
+        (error: unknown) =>
+          isStarTicketsError(error) &&
+          error.code === "TICKET_ID_ALREADY_EXISTS",
+      );
+      await assert.rejects(
+        () =>
+          client.batchCreateTickets({
+            tickets: [
+              {
+                id: "04",
+                status: "open",
+                blockedBy: ["99"],
+                body: "# Ambiguous dep\n",
+              },
+            ],
+          }),
+        (error: unknown) =>
+          isStarTicketsError(error) && error.code === "DUPLICATE_TICKET_ID",
+      );
+
+      // Graph check still reports all remaining unrelated issues accurately.
+      const checkRes = await client.checkGraph({
+        configPath: graph.configPath,
+      });
+      assert.equal(checkRes.ok, false);
+      assert.ok(checkRes.issues.some((i) => i.code === "DUPLICATE_TICKET_ID"));
+      assert.ok(checkRes.issues.some((i) => i.code === "TICKET_FILE_INVALID"));
     });
   });
 });

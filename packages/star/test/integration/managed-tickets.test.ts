@@ -40,7 +40,6 @@ type CapturedCommandResult = {
 };
 
 const STAR_CLI_PATH = path.join(packageRoot, "src/cli.ts");
-const STAR_HUB_CLI_PATH = path.resolve(packageRoot, "../star-hub/src/cli.ts");
 const TICKETS_SDK_PATH = path.join(packageRoot, "src/tickets/index.ts");
 const STAR_CLIENT_SDK_PATH = path.join(packageRoot, "src/client/index.ts");
 
@@ -224,7 +223,7 @@ function assertManagedForbiddenResult(
 }
 
 void describe("managed sub-agent independent ticket read/write and dispatch decoupling", () => {
-  void it("allows an unauthorized managed sub-agent to read and write local tickets via CLI and SDK while rejecting session controls, node setup, daemon controls, discovery flags, and star-hub", async (t) => {
+  void it("allows an unauthorized managed sub-agent to read and write local tickets via CLI and SDK while stripping STAR_HUB_* and rejecting session controls, node setup, daemon controls, and discovery flags", async (t) => {
     await withIsolatedTestEnv(
       t,
       {
@@ -357,7 +356,6 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
           setup: path.join(outDir, "setup.json"),
           daemonStatus: path.join(outDir, "daemon-status.json"),
           daemonStop: path.join(outDir, "daemon-stop.json"),
-          starHub: path.join(outDir, "star-hub.json"),
         };
 
         const exportNeverDir = path.join(outDir, "never-exported");
@@ -365,11 +363,6 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
           "--disable-warning=ExperimentalWarning",
           "--conditions=source",
           STAR_CLI_PATH,
-        ];
-        const hubPrefix = [
-          "--disable-warning=ExperimentalWarning",
-          "--conditions=source",
-          STAR_HUB_CLI_PATH,
         ];
         const otherId = otherSession.session.sessionId;
 
@@ -388,6 +381,11 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
           turns: [
             {
               matchPrompt: "MANAGE_TICKETS_WITHOUT_NESTED",
+              observedTarget: {
+                provider: "acme",
+                model: "acme/shared-model",
+                effort: "medium",
+              },
               resultText: "managed-tickets-done",
               runCommands: [
                 {
@@ -626,7 +624,7 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
                   args: [...cliPrefix, "quota"],
                   outputFile: cliOutputs.quota!,
                 },
-                // Denied node config, daemon control, and star-hub
+                // Denied node config and daemon control (star-hub managed rejection is covered in packages/star-hub and packages/e2e).
                 {
                   bin: process.execPath,
                   args: [...cliPrefix, "setup", "--no-hub"],
@@ -641,11 +639,6 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
                   bin: process.execPath,
                   args: [...cliPrefix, "daemon", "stop"],
                   outputFile: cliOutputs.daemonStop!,
-                },
-                {
-                  bin: process.execPath,
-                  args: [...hubPrefix, "--help"],
-                  outputFile: cliOutputs.starHub!,
                 },
               ],
             },
@@ -766,7 +759,6 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
           "setup",
           "daemonStatus",
           "daemonStop",
-          "starHub",
         ] as const) {
           assertManagedForbiddenResult(
             readCapturedResult(cliOutputs[key]!),
@@ -1458,7 +1450,7 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
     });
   });
 
-  void it("allows tickets while continuing to block setup, daemon controls, and star-hub even when allowNestedDispatch is enabled", async (t) => {
+  void it("allows tickets while continuing to block setup and daemon controls even when allowNestedDispatch is enabled", async (t) => {
     await withIsolatedTestEnv(t, {}, async (ctx) => {
       const graphDir = path.join(ctx.rootDir, "graph-nested");
       const configPath = path.join(graphDir, "star-tickets.json");
@@ -1484,15 +1476,9 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
         "--conditions=source",
         STAR_CLI_PATH,
       ];
-      const hubPrefix = [
-        "--disable-warning=ExperimentalWarning",
-        "--conditions=source",
-        STAR_HUB_CLI_PATH,
-      ];
       const ticketsOut = path.join(outDir, "tickets.json");
       const setupOut = path.join(outDir, "setup.json");
       const daemonOut = path.join(outDir, "daemon.json");
-      const hubOut = path.join(outDir, "hub.json");
 
       ctx.writeFakeConfig({
         harnessVersion: "0.8.8",
@@ -1535,11 +1521,6 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
                 args: [...cliPrefix, "daemon", "status"],
                 outputFile: daemonOut,
               },
-              {
-                bin: process.execPath,
-                args: [...hubPrefix, "--help"],
-                outputFile: hubOut,
-              },
             ],
           },
         ],
@@ -1573,10 +1554,6 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
       assertManagedForbiddenResult(
         readCapturedResult(daemonOut),
         "nested daemon status",
-      );
-      assertManagedForbiddenResult(
-        readCapturedResult(hubOut),
-        "nested star-hub",
       );
 
       await closeAllOpenSessions(client);

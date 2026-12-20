@@ -31,17 +31,19 @@ import {
   type ArchiveFact,
   type TicketExportRecord,
 } from "@star/protocol";
+import { deliverTicketArchiveExport } from "@star/protocol/export-delivery";
 
 import { createStarClient } from "../../src/client/index.ts";
 import { createTicketsClient } from "../../src/tickets/index.ts";
+import {
+  assertHubProtocolV2,
+  createHubReadClient,
+} from "../support/hub-api-helper.ts";
 
 const execFileAsync = promisify(execFile);
 
 const STAR_CLI_ENTRY = fileURLToPath(
   new URL("../../src/cli.ts", import.meta.url),
-);
-const STAR_HUB_CLI_ENTRY = fileURLToPath(
-  new URL("../../../star-hub/src/cli.ts", import.meta.url),
 );
 
 const INGEST_TOKEN = "tok_ingest_ticket21_secret";
@@ -753,71 +755,51 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
         "source node daemon stopped",
       );
 
-      const readEnv = {
-        HOME: root,
-        PATH: emptyBin,
-        STAR_HUB_READ_URL: realHub.baseUrl,
-        STAR_HUB_READ_TOKEN: READ_TOKEN,
-      };
+      const hubRead = createHubReadClient(realHub.baseUrl, READ_TOKEN);
 
       // Verify AC1: Hub only received gamma version of 01, never alpha or beta.
-      const hist01Res = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: ["tickets", "history", graphId, "01", "--include-content"],
-        env: readEnv,
-        cwd: root,
+      const hist01Res = await hubRead.api.v2["ticket-graphs"][
+        ":ticketGraphId"
+      ].tickets[":ticketId"].history.$get({
+        param: { ticketGraphId: graphId, ticketId: "01" },
+        query: { includeContent: "true" },
       });
-      assert.equal(hist01Res.code, 0, hist01Res.stderr);
-      const hist01Body = hist01Res.stdout;
+      assertHubProtocolV2(hist01Res);
+      assert.equal(hist01Res.status, 200);
+      const hist01Body = await hist01Res.text();
       assert.match(hist01Body, /VERSION_GAMMA_丙/u);
       assert.equal(hist01Body.includes("VERSION_ALPHA_甲"), false);
       assert.equal(hist01Body.includes("VERSION_BETA_乙"), false);
 
       // Verify AC2: sync1 and sync2 remain two distinct sync observations.
-      const syncObsRes = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: [
-          "tickets",
-          "observations",
-          "--node",
-          "node-t21",
-          "--graph",
-          graphId,
-          "--operation",
-          "sync",
-          "--limit",
-          "2",
-        ],
-        env: readEnv,
-        cwd: root,
+      const syncObsRes = await hubRead.api.v2["ticket-observations"].$get({
+        query: {
+          nodeId: "node-t21",
+          ticketGraphId: graphId,
+          operation: "sync",
+          limit: "2",
+        },
       });
-      assert.equal(syncObsRes.code, 0, syncObsRes.stderr);
+      assertHubProtocolV2(syncObsRes);
+      assert.equal(syncObsRes.status, 200);
       const syncObsP1 = hubTicketObservationsPageResponseSchema.parse(
-        (JSON.parse(syncObsRes.stdout) as { data: unknown }).data,
+        await syncObsRes.json(),
       );
       assert.equal(syncObsP1.totalCount, 5); // wtA sync1, sync2, syncWithout08 + wtB healthy + syncCorrupt
       assert.ok(syncObsP1.nextCursor !== undefined);
-      const syncObsP2Res = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: [
-          "tickets",
-          "observations",
-          "--node",
-          "node-t21",
-          "--graph",
-          graphId,
-          "--operation",
-          "sync",
-          "--limit",
-          "3",
-          "--cursor",
-          syncObsP1.nextCursor,
-        ],
-        env: readEnv,
-        cwd: root,
+      const syncObsP2Res = await hubRead.api.v2["ticket-observations"].$get({
+        query: {
+          nodeId: "node-t21",
+          ticketGraphId: graphId,
+          operation: "sync",
+          limit: "3",
+          cursor: syncObsP1.nextCursor,
+        },
       });
+      assertHubProtocolV2(syncObsP2Res);
+      assert.equal(syncObsP2Res.status, 200);
       const syncObsP2 = hubTicketObservationsPageResponseSchema.parse(
-        (JSON.parse(syncObsP2Res.stdout) as { data: unknown }).data,
+        await syncObsP2Res.json(),
       );
       const syncIds = [...syncObsP1.items, ...syncObsP2.items].map(
         (o) => o.factId,
@@ -827,20 +809,18 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       assert.equal(new Set(syncIds).size, 5);
 
       // Verify AC3: compare partial_write (07 only), complete_manifest without 08, and incomplete_gap (corrupt + EACCES).
-      const partial07Detail = hubTicketObservationDetailResponseSchema.parse(
-        (
-          JSON.parse(
-            (
-              await runNodeCli({
-                entry: STAR_HUB_CLI_ENTRY,
-                args: ["tickets", "observation", partial07FactId],
-                env: readEnv,
-                cwd: root,
-              })
-            ).stdout,
-          ) as { data: unknown }
-        ).data,
-      );
+      const getObsDetail = async (factId: string) => {
+        const res = await hubRead.api.v2["ticket-observations"][":factId"].$get(
+          {
+            param: { factId },
+          },
+        );
+        assertHubProtocolV2(res);
+        assert.equal(res.status, 200);
+        return hubTicketObservationDetailResponseSchema.parse(await res.json());
+      };
+
+      const partial07Detail = await getObsDetail(partial07FactId);
       assert.equal(partial07Detail.completeness, "partial_write");
       assert.equal(partial07Detail.manifestTicketIds, undefined);
       assert.deepStrictEqual(
@@ -848,21 +828,7 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
         ["07"],
       );
 
-      const syncWithout08Detail =
-        hubTicketObservationDetailResponseSchema.parse(
-          (
-            JSON.parse(
-              (
-                await runNodeCli({
-                  entry: STAR_HUB_CLI_ENTRY,
-                  args: ["tickets", "observation", syncWithout08.factId],
-                  env: readEnv,
-                  cwd: root,
-                })
-              ).stdout,
-            ) as { data: unknown }
-          ).data,
-        );
+      const syncWithout08Detail = await getObsDetail(syncWithout08.factId);
       assert.equal(syncWithout08Detail.completeness, "complete_manifest");
       assert.deepStrictEqual(syncWithout08Detail.manifestTicketIds, [
         "01",
@@ -870,39 +836,13 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       ]);
       assert.ok(syncWithout08Detail.graphConfig !== undefined);
 
-      const syncCorruptDetail = hubTicketObservationDetailResponseSchema.parse(
-        (
-          JSON.parse(
-            (
-              await runNodeCli({
-                entry: STAR_HUB_CLI_ENTRY,
-                args: ["tickets", "observation", syncCorrupt.factId],
-                env: readEnv,
-                cwd: root,
-              })
-            ).stdout,
-          ) as { data: unknown }
-        ).data,
-      );
+      const syncCorruptDetail = await getObsDetail(syncCorrupt.factId);
       assert.equal(syncCorruptDetail.completeness, "incomplete_gap");
       assert.equal(syncCorruptDetail.manifestTicketIds, undefined);
       assert.ok((syncCorruptDetail.gaps?.length ?? 0) >= 1);
 
       if (eaccesFactId !== undefined) {
-        const eaccesDetail = hubTicketObservationDetailResponseSchema.parse(
-          (
-            JSON.parse(
-              (
-                await runNodeCli({
-                  entry: STAR_HUB_CLI_ENTRY,
-                  args: ["tickets", "observation", eaccesFactId],
-                  env: readEnv,
-                  cwd: root,
-                })
-              ).stdout,
-            ) as { data: unknown }
-          ).data,
-        );
+        const eaccesDetail = await getObsDetail(eaccesFactId);
         assert.equal(eaccesDetail.completeness, "incomplete_gap");
         assert.equal(eaccesDetail.manifestTicketIds, undefined);
         assert.ok(
@@ -916,38 +856,29 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       }
 
       // Verify AC4: wtA marks 08 absent_in_latest_manifest=true while wtB stays false; fork graph is independently queryable.
+      const graphsRes = await hubRead.api.v2["ticket-graphs"].$get({
+        query: {},
+      });
+      assertHubProtocolV2(graphsRes);
+      assert.equal(graphsRes.status, 200);
       const graphsOut = hubTicketGraphsPageResponseSchema.parse(
-        (
-          JSON.parse(
-            (
-              await runNodeCli({
-                entry: STAR_HUB_CLI_ENTRY,
-                args: ["tickets", "graphs"],
-                env: readEnv,
-                cwd: root,
-              })
-            ).stdout,
-          ) as { data: unknown }
-        ).data,
+        await graphsRes.json(),
       );
       assert.deepStrictEqual(
         graphsOut.items.map((g) => g.ticketGraphId).toSorted(),
         [graphId, forked.ticketGraphId].toSorted(),
       );
 
+      const headsRes = await hubRead.api.v2["ticket-graphs"][
+        ":ticketGraphId"
+      ].tickets.$get({
+        param: { ticketGraphId: graphId },
+        query: {},
+      });
+      assertHubProtocolV2(headsRes);
+      assert.equal(headsRes.status, 200);
       const headsOut = hubGraphTicketsPageResponseSchema.parse(
-        (
-          JSON.parse(
-            (
-              await runNodeCli({
-                entry: STAR_HUB_CLI_ENTRY,
-                args: ["tickets", "list", graphId],
-                env: readEnv,
-                cwd: root,
-              })
-            ).stdout,
-          ) as { data: unknown }
-        ).data,
+        await headsRes.json(),
       );
       const wtA08 = headsOut.items.find(
         (h) => h.copyRoot === wtA && h.ticketId === "08",
@@ -961,28 +892,23 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       // Verify AC5: offline export by node + original observedAt window includes backfilled offline writes
       // and excludes adjacent execution records.
       const offlineWindowOut = path.join(root, "exp-window");
-      const offlineExpRes = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: [
-          "tickets",
-          "export",
-          "--out",
-          offlineWindowOut,
-          "--node",
-          "node-t21",
-          "--graph",
-          graphId,
-          "--from",
-          sync1.observedAt,
-          "--to",
-          windowEndBeforeRecovery,
-        ],
-        env: readEnv,
-        cwd: root,
+      const offlineExpHttp = await hubRead.api.v2.export.tickets.$get({
+        query: {
+          nodeId: "node-t21",
+          ticketGraphId: graphId,
+          from: sync1.observedAt,
+          to: windowEndBeforeRecovery,
+        },
       });
-      assert.equal(offlineExpRes.code, 0, offlineExpRes.stderr);
+      assertHubProtocolV2(offlineExpHttp);
+      assert.equal(offlineExpHttp.status, 200);
+      assert.ok(offlineExpHttp.body !== null);
       const expSummary = archiveExportOutputSchema.parse(
-        (JSON.parse(offlineExpRes.stdout) as { data: unknown }).data,
+        await deliverTicketArchiveExport({
+          stream: offlineExpHttp.body,
+          outputDir: offlineWindowOut,
+          cwd: root,
+        }),
       );
       assert.equal(expSummary.complete, true);
       const exportedRecords: TicketExportRecord[] = readFileSync(
@@ -1018,45 +944,47 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
 
       // Verify AC6: --strict blocks gap observation, empty export writes 0 bytes, and reserved names refuse overwrite.
       const strictGapDir = path.join(root, "exp-strict-gap");
-      const strictGapRes = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: [
-          "tickets",
-          "export",
-          "--out",
-          strictGapDir,
-          "--node",
-          "node-t21",
-          "--graph",
-          graphId,
-          "--strict",
-        ],
-        env: readEnv,
-        cwd: root,
+      const strictGapHttp = await hubRead.api.v2.export.tickets.$get({
+        query: {
+          nodeId: "node-t21",
+          ticketGraphId: graphId,
+        },
       });
-      assert.equal(strictGapRes.code, 1);
-      assert.match(strictGapRes.stderr, /EXPORT_INCOMPLETE/u);
+      assertHubProtocolV2(strictGapHttp);
+      assert.equal(strictGapHttp.status, 200);
+      assert.ok(strictGapHttp.body !== null);
+      await assert.rejects(
+        () =>
+          deliverTicketArchiveExport({
+            stream: strictGapHttp.body!,
+            outputDir: strictGapDir,
+            cwd: root,
+            strict: true,
+          }),
+        (error: unknown) =>
+          typeof error === "object" &&
+          error !== null &&
+          (error as { readonly code?: string }).code === "EXPORT_INCOMPLETE",
+      );
       assert.equal(existsSync(strictGapDir), false);
 
       const emptyDir = path.join(root, "exp-empty");
       mkdirSync(emptyDir, { recursive: true });
       writeFileSync(path.join(emptyDir, "keep-note.txt"), "intact", "utf8");
-      const emptyRes = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: [
-          "tickets",
-          "export",
-          "--out",
-          emptyDir,
-          "--from",
-          "2027-06-01T00:00:00Z",
-          "--to",
-          "2027-06-02T00:00:00Z",
-        ],
-        env: readEnv,
+      const emptyHttp = await hubRead.api.v2.export.tickets.$get({
+        query: {
+          from: "2027-06-01T00:00:00Z",
+          to: "2027-06-02T00:00:00Z",
+        },
+      });
+      assertHubProtocolV2(emptyHttp);
+      assert.equal(emptyHttp.status, 200);
+      assert.ok(emptyHttp.body !== null);
+      await deliverTicketArchiveExport({
+        stream: emptyHttp.body,
+        outputDir: emptyDir,
         cwd: root,
       });
-      assert.equal(emptyRes.code, 0, emptyRes.stderr);
       assert.equal(
         readFileSync(path.join(emptyDir, "archive.jsonl"), "utf8"),
         "",
@@ -1065,23 +993,28 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
         readFileSync(path.join(emptyDir, "keep-note.txt"), "utf8"),
         "intact",
       );
-      const conflictRes = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: [
-          "tickets",
-          "export",
-          "--out",
-          emptyDir,
-          "--from",
-          "2027-06-01T00:00:00Z",
-          "--to",
-          "2027-06-02T00:00:00Z",
-        ],
-        env: readEnv,
-        cwd: root,
+      const conflictHttp = await hubRead.api.v2.export.tickets.$get({
+        query: {
+          from: "2027-06-01T00:00:00Z",
+          to: "2027-06-02T00:00:00Z",
+        },
       });
-      assert.equal(conflictRes.code, 1);
-      assert.match(conflictRes.stderr, /EXPORT_DESTINATION_EXISTS/u);
+      assertHubProtocolV2(conflictHttp);
+      assert.equal(conflictHttp.status, 200);
+      assert.ok(conflictHttp.body !== null);
+      await assert.rejects(
+        () =>
+          deliverTicketArchiveExport({
+            stream: conflictHttp.body!,
+            outputDir: emptyDir,
+            cwd: root,
+          }),
+        (error: unknown) =>
+          typeof error === "object" &&
+          error !== null &&
+          (error as { readonly code?: string }).code ===
+            "EXPORT_DESTINATION_EXISTS",
+      );
       assert.equal(
         readFileSync(path.join(emptyDir, "keep-note.txt"), "utf8"),
         "intact",

@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
 import {
   hubOriginTicketChangesPageResponseSchema,
@@ -19,14 +18,13 @@ import {
 
 import { createStarClient } from "../../src/client/index.ts";
 import { createTicketsClient } from "../../src/tickets/index.ts";
+import {
+  assertHubProtocolV2,
+  createHubReadClient,
+} from "../support/hub-api-helper.ts";
 import { packageRoot, withIsolatedTestEnv } from "../support/test-harness.ts";
 
-const execFileAsync = promisify(execFile);
-
 const STAR_CLI_PATH = path.join(packageRoot, "src/cli.ts");
-const STAR_HUB_CLI_PATH = fileURLToPath(
-  new URL("../../../star-hub/src/cli.ts", import.meta.url),
-);
 
 const CLI_PREFIX = [
   "--disable-warning=ExperimentalWarning",
@@ -190,46 +188,6 @@ async function createControllableHubProxy(upstreamBaseUrl: string): Promise<{
   };
 }
 
-async function runNodeCli(options: {
-  readonly entry: string;
-  readonly args: readonly string[];
-  readonly cwd: string;
-  readonly env: Readonly<Record<string, string | undefined>>;
-}): Promise<{
-  readonly code: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}> {
-  try {
-    const res = await execFileAsync(
-      process.execPath,
-      [
-        "--disable-warning=ExperimentalWarning",
-        "--conditions=source",
-        options.entry,
-        ...options.args,
-      ],
-      {
-        cwd: options.cwd,
-        env: { ...options.env } as NodeJS.ProcessEnv,
-        timeout: 30_000,
-      },
-    );
-    return { code: 0, stdout: res.stdout, stderr: res.stderr };
-  } catch (error) {
-    const err = error as {
-      readonly code?: unknown;
-      readonly stdout?: unknown;
-      readonly stderr?: unknown;
-    };
-    return {
-      code: typeof err.code === "number" ? err.code : 1,
-      stdout: typeof err.stdout === "string" ? err.stdout : "",
-      stderr: typeof err.stderr === "string" ? err.stderr : "",
-    };
-  }
-}
-
 async function waitFor<T>(
   fn: () => Promise<T | undefined>,
   timeoutMs = 15_000,
@@ -305,10 +263,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           readToken: READ_TOKEN,
         });
         const proxy = await createControllableHubProxy(hub.baseUrl);
-        const readEnv = {
-          STAR_HUB_READ_URL: hub.baseUrl,
-          STAR_HUB_READ_TOKEN: READ_TOKEN,
-        };
 
         try {
           const starClient = createStarClient({
@@ -560,20 +514,22 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           const writerSessionId = writerRun.session.sessionId;
           const writerTurnId = writerRun.turn.turnId;
+          const hubRead = createHubReadClient(hub.baseUrl, READ_TOKEN);
 
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["ticket-changes", writerTurnId],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2.turns[":turnId"][
+                "ticket-changes"
+              ].$get({
+                param: { turnId: writerTurnId },
+                query: {},
               });
-              if (res.code !== 0) {
+              if (res.status !== 200) {
                 return undefined;
               }
+              assertHubProtocolV2(res);
               const parsed = hubOriginTicketChangesPageResponseSchema.parse(
-                (JSON.parse(res.stdout) as { data: unknown }).data,
+                await res.json(),
               );
               return parsed.totalCount >= 2 ? parsed : undefined;
             },
@@ -583,18 +539,17 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["transcript", writerTurnId],
-                cwd: ctx.rootDir,
-                env: readEnv,
-              });
-              if (res.code !== 0) {
+              const res = await hubRead.api.v2.turns[":turnId"].transcript.$get(
+                {
+                  param: { turnId: writerTurnId },
+                  query: {},
+                },
+              );
+              if (res.status !== 200) {
                 return undefined;
               }
-              const page = transcriptPageResponseSchema.parse(
-                (JSON.parse(res.stdout) as { data: unknown }).data,
-              );
+              assertHubProtocolV2(res);
+              const page = transcriptPageResponseSchema.parse(await res.json());
               return page.items.length >= 2 ? page : undefined;
             },
             15_000,
@@ -604,17 +559,15 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           // Wait for forked graph observation and codeOnlyRun turn to land as well.
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["tickets", "observations", "--limit", "100"],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2["ticket-observations"].$get({
+                query: { limit: "100" },
               });
-              if (res.code !== 0) {
+              if (res.status !== 200) {
                 return undefined;
               }
+              assertHubProtocolV2(res);
               const obs = hubTicketObservationsPageResponseSchema.parse(
-                (JSON.parse(res.stdout) as { data: unknown }).data,
+                await res.json(),
               );
               const hasFork = obs.items.some((o) => o.operation === "fork_id");
               const hasSync = obs.items.some((o) => o.operation === "sync");
@@ -628,32 +581,33 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["ticket-changes", codeOnlyRun.turn.turnId],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2.turns[":turnId"][
+                "ticket-changes"
+              ].$get({
+                param: { turnId: codeOnlyRun.turn.turnId },
+                query: {},
               });
-              return res.code === 0 ? true : undefined;
+              return res.status === 200 ? true : undefined;
             },
             15_000,
             "code-only turn synced",
           );
 
-          // AC 6: Close session and stop source node daemon cleanly before independent star-hub verification.
+          // AC 6: Close session and stop source node daemon cleanly before independent Hub API v2 verification.
           await starClient.closeSession({ sessionId: writerSessionId });
           await starClient.stopDaemon();
 
           // Reverse lookup by turnId and sessionId returns only actual written changes (07 and 08).
-          const byTurnOut = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["ticket-changes", writerTurnId, "--include-content"],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const byTurnRes = await hubRead.api.v2.turns[":turnId"][
+            "ticket-changes"
+          ].$get({
+            param: { turnId: writerTurnId },
+            query: { includeContent: "true" },
           });
-          assert.equal(byTurnOut.code, 0, byTurnOut.stderr);
+          assertHubProtocolV2(byTurnRes);
+          assert.equal(byTurnRes.status, 200);
           const byTurn = hubOriginTicketChangesPageResponseSchema.parse(
-            (JSON.parse(byTurnOut.stdout) as { data: unknown }).data,
+            await byTurnRes.json(),
           );
           assert.equal(byTurn.scope, "turn");
           assert.equal(byTurn.totalCount, 2);
@@ -677,15 +631,16 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             turnId: writerTurnId,
           });
 
-          const bySessionOut = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["ticket-changes", writerSessionId],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const bySessionRes = await hubRead.api.v2.sessions[":sessionId"][
+            "ticket-changes"
+          ].$get({
+            param: { sessionId: writerSessionId },
+            query: {},
           });
-          assert.equal(bySessionOut.code, 0, bySessionOut.stderr);
+          assertHubProtocolV2(bySessionRes);
+          assert.equal(bySessionRes.status, 200);
           const bySession = hubOriginTicketChangesPageResponseSchema.parse(
-            (JSON.parse(bySessionOut.stdout) as { data: unknown }).data,
+            await bySessionRes.json(),
           );
           assert.deepStrictEqual(
             bySession.items.map((item) => item.ticketId),
@@ -693,29 +648,31 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           );
 
           // Code-only turn mentioning 04 has zero ticket changes.
-          const codeOnlyChangesOut = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["ticket-changes", codeOnlyRun.turn.turnId],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const codeOnlyChangesRes = await hubRead.api.v2.turns[":turnId"][
+            "ticket-changes"
+          ].$get({
+            param: { turnId: codeOnlyRun.turn.turnId },
+            query: {},
           });
-          assert.equal(codeOnlyChangesOut.code, 0, codeOnlyChangesOut.stderr);
+          assertHubProtocolV2(codeOnlyChangesRes);
+          assert.equal(codeOnlyChangesRes.status, 200);
           const codeOnlyChanges =
             hubOriginTicketChangesPageResponseSchema.parse(
-              (JSON.parse(codeOnlyChangesOut.stdout) as { data: unknown }).data,
+              await codeOnlyChangesRes.json(),
             );
           assert.equal(codeOnlyChanges.totalCount, 0);
 
           // Forward lookup on 07 shows origin only on the written status change (not initial create, not no-op status, not sync).
-          const hist07Out = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["tickets", "history", graph.ticketGraphId, "07"],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const hist07Res = await hubRead.api.v2["ticket-graphs"][
+            ":ticketGraphId"
+          ].tickets[":ticketId"].history.$get({
+            param: { ticketGraphId: graph.ticketGraphId, ticketId: "07" },
+            query: {},
           });
-          assert.equal(hist07Out.code, 0, hist07Out.stderr);
+          assertHubProtocolV2(hist07Res);
+          assert.equal(hist07Res.status, 200);
           const hist07 = hubTicketHistoryPageResponseSchema.parse(
-            (JSON.parse(hist07Out.stdout) as { data: unknown }).data,
+            await hist07Res.json(),
           );
           const attributed07 = hist07.items.filter(
             (item) => item.ticketChangeOrigin !== undefined,
@@ -729,15 +686,13 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           });
 
           // Observation detail for sync, fork_id, init, and no-op status must omit ticketChangeOrigin.
-          const allObsOut = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["tickets", "observations", "--limit", "100"],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const allObsRes = await hubRead.api.v2["ticket-observations"].$get({
+            query: { limit: "100" },
           });
-          assert.equal(allObsOut.code, 0, allObsOut.stderr);
+          assertHubProtocolV2(allObsRes);
+          assert.equal(allObsRes.status, 200);
           const allObs = hubTicketObservationsPageResponseSchema.parse(
-            (JSON.parse(allObsOut.stdout) as { data: unknown }).data,
+            await allObsRes.json(),
           );
           for (const obs of allObs.items) {
             if (
@@ -761,19 +716,15 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             noopObs !== undefined,
             "Expected no-op status observation without ticketChangeOrigin",
           );
-          const statusDetailOut = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: [
-              "tickets",
-              "observation",
-              attributed07[0]!.observationFactId,
-            ],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const statusDetailRes = await hubRead.api.v2["ticket-observations"][
+            ":factId"
+          ].$get({
+            param: { factId: attributed07[0]!.observationFactId },
           });
-          assert.equal(statusDetailOut.code, 0, statusDetailOut.stderr);
+          assertHubProtocolV2(statusDetailRes);
+          assert.equal(statusDetailRes.status, 200);
           const statusDetail = hubTicketObservationDetailResponseSchema.parse(
-            (JSON.parse(statusDetailOut.stdout) as { data: unknown }).data,
+            await statusDetailRes.json(),
           );
           assert.deepStrictEqual(statusDetail.ticketChangeOrigin, {
             sessionId: writerSessionId,
@@ -782,44 +733,44 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           assert.equal(forkedGraph.ticketGraphId.startsWith("tg_"), true);
 
           // Ticket 04 (mentioned in prompt, pasted, read, emitted in tool output) has zero origin links.
-          const hist04Out = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["tickets", "history", graph.ticketGraphId, "04"],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const hist04Res = await hubRead.api.v2["ticket-graphs"][
+            ":ticketGraphId"
+          ].tickets[":ticketId"].history.$get({
+            param: { ticketGraphId: graph.ticketGraphId, ticketId: "04" },
+            query: {},
           });
-          assert.equal(hist04Out.code, 0, hist04Out.stderr);
+          assertHubProtocolV2(hist04Res);
+          assert.equal(hist04Res.status, 200);
           const hist04 = hubTicketHistoryPageResponseSchema.parse(
-            (JSON.parse(hist04Out.stdout) as { data: unknown }).data,
+            await hist04Res.json(),
           );
           assert.ok(
             hist04.items.every((item) => item.ticketChangeOrigin === undefined),
           );
 
           // AC 5: Verify pasted prompt text and tool output ticket text arrived verbatim in Hub transcript without rewriting.
-          const transcriptOut = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["transcript", writerTurnId, "--limit", "100"],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const transcriptRes = await hubRead.api.v2.turns[
+            ":turnId"
+          ].transcript.$get({
+            param: { turnId: writerTurnId },
+            query: { limit: "100" },
           });
-          assert.equal(transcriptOut.code, 0, transcriptOut.stderr);
+          assertHubProtocolV2(transcriptRes);
+          assert.equal(transcriptRes.status, 200);
           const transcriptPage = transcriptPageResponseSchema.parse(
-            (JSON.parse(transcriptOut.stdout) as { data: unknown }).data,
+            await transcriptRes.json(),
           );
           let foundPastedPrompt = false;
           let foundToolOutput = false;
           for (const entry of transcriptPage.items) {
-            const entryOut = await runNodeCli({
-              entry: STAR_HUB_CLI_PATH,
-              args: ["entry", entry.entryId],
-              cwd: ctx.rootDir,
-              env: readEnv,
+            const entryRes = await hubRead.api.v2["transcript-entries"][
+              ":entryId"
+            ].$get({
+              param: { entryId: entry.entryId },
             });
-            assert.equal(entryOut.code, 0, entryOut.stderr);
-            const record = transcriptRecordSchema.parse(
-              (JSON.parse(entryOut.stdout) as { data: unknown }).data,
-            );
+            assertHubProtocolV2(entryRes);
+            assert.equal(entryRes.status, 200);
+            const record = transcriptRecordSchema.parse(await entryRes.json());
             if (record.contentText?.includes(pastedTicketText)) {
               foundPastedPrompt = true;
             }
@@ -842,17 +793,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             true,
             "Tool output ticket text must be archived verbatim",
           );
-
-          // Text output explicitly distinguishes ticketChangeOrigin from dispatchOrigin.
-          const textTurnChanges = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["ticket-changes", writerTurnId, "--output", "text"],
-            cwd: ctx.rootDir,
-            env: readEnv,
-          });
-          assert.equal(textTurnChanges.code, 0, textTurnChanges.stderr);
-          assert.match(textTurnChanges.stdout, /ticketChangeOrigin=/u);
-          assert.match(textTurnChanges.stdout, /distinct from dispatchOrigin/u);
         } finally {
           await proxy.close();
           await hub.stop();
@@ -878,10 +818,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           ingestToken: INGEST_TOKEN,
           readToken: READ_TOKEN,
         });
-        const readEnv = {
-          STAR_HUB_READ_URL: hub.baseUrl,
-          STAR_HUB_READ_TOKEN: READ_TOKEN,
-        };
 
         try {
           const starClient = createStarClient({
@@ -1071,15 +1007,17 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             ingestToken: INGEST_TOKEN,
           });
 
+          const hubRead = createHubReadClient(hub.baseUrl, READ_TOKEN);
+
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["tickets", "history", graph.ticketGraphId, "09"],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2["ticket-graphs"][
+                ":ticketGraphId"
+              ].tickets[":ticketId"].history.$get({
+                param: { ticketGraphId: graph.ticketGraphId, ticketId: "09" },
+                query: {},
               });
-              return res.code === 0 ? res : undefined;
+              return res.status === 200 ? res : undefined;
             },
             15_000,
             "ticket 09 uploaded",
@@ -1087,13 +1025,13 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["ticket-changes", hubSession.session.sessionId],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2.sessions[":sessionId"][
+                "ticket-changes"
+              ].$get({
+                param: { sessionId: hubSession.session.sessionId },
+                query: {},
               });
-              return res.code === 0 ? res : undefined;
+              return res.status === 200 ? res : undefined;
             },
             15_000,
             "hub session uploaded",
@@ -1102,28 +1040,26 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           // Wait briefly for pausedRun turn to confirm too.
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["turn", pausedRun.turn.turnId],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2.turns[":turnId"].$get({
+                param: { turnId: pausedRun.turn.turnId },
               });
-              return res.code === 0 ? res : undefined;
+              return res.status === 200 ? res : undefined;
             },
             15_000,
             "hub session paused turn uploaded",
           );
 
           // Ticket 09 is on Hub with NO ticketChangeOrigin, while local tickets.sqlite retains it.
-          const hub09Out = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["tickets", "history", graph.ticketGraphId, "09"],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const hub09Res = await hubRead.api.v2["ticket-graphs"][
+            ":ticketGraphId"
+          ].tickets[":ticketId"].history.$get({
+            param: { ticketGraphId: graph.ticketGraphId, ticketId: "09" },
+            query: {},
           });
-          assert.equal(hub09Out.code, 0, hub09Out.stderr);
+          assertHubProtocolV2(hub09Res);
+          assert.equal(hub09Res.status, 200);
           const hub09 = hubTicketHistoryPageResponseSchema.parse(
-            (JSON.parse(hub09Out.stdout) as { data: unknown }).data,
+            await hub09Res.json(),
           );
           assert.equal(hub09.items.length, 1);
           assert.equal(hub09.items[0]?.ticketChangeOrigin, undefined);
@@ -1137,29 +1073,30 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           );
 
           // Tickets 10 and 11 are absent on Hub, and hub session has zero ticket-changes.
-          const hub10Out = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["tickets", "history", graph.ticketGraphId, "10"],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const hub10Res = await hubRead.api.v2["ticket-graphs"][
+            ":ticketGraphId"
+          ].tickets[":ticketId"].history.$get({
+            param: { ticketGraphId: graph.ticketGraphId, ticketId: "10" },
+            query: {},
           });
-          assert.equal(hub10Out.code, 1);
-          const hub11Out = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["tickets", "history", graph.ticketGraphId, "11"],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          assert.equal(hub10Res.status, 404);
+          const hub11Res = await hubRead.api.v2["ticket-graphs"][
+            ":ticketGraphId"
+          ].tickets[":ticketId"].history.$get({
+            param: { ticketGraphId: graph.ticketGraphId, ticketId: "11" },
+            query: {},
           });
-          assert.equal(hub11Out.code, 1);
-          const hubChangesOut = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["ticket-changes", hubSession.session.sessionId],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          assert.equal(hub11Res.status, 404);
+          const hubChangesRes = await hubRead.api.v2.sessions[":sessionId"][
+            "ticket-changes"
+          ].$get({
+            param: { sessionId: hubSession.session.sessionId },
+            query: {},
           });
-          assert.equal(hubChangesOut.code, 0, hubChangesOut.stderr);
+          assertHubProtocolV2(hubChangesRes);
+          assert.equal(hubChangesRes.status, 200);
           const hubChanges = hubOriginTicketChangesPageResponseSchema.parse(
-            (JSON.parse(hubChangesOut.stdout) as { data: unknown }).data,
+            await hubChangesRes.json(),
           );
           assert.equal(hubChanges.totalCount, 0);
 
@@ -1194,10 +1131,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           ingestToken: INGEST_TOKEN,
           readToken: READ_TOKEN,
         });
-        const readEnv = {
-          STAR_HUB_READ_URL: hub.baseUrl,
-          STAR_HUB_READ_TOKEN: READ_TOKEN,
-        };
 
         try {
           const starClient = createStarClient({
@@ -1304,20 +1237,20 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           });
           assert.equal(readCapturedStatus(write31Out).status, 0);
 
+          const hubRead = createHubReadClient(hub.baseUrl, READ_TOKEN);
           const hub31 = await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["tickets", "history", graph.ticketGraphId, "31"],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2["ticket-graphs"][
+                ":ticketGraphId"
+              ].tickets[":ticketId"].history.$get({
+                param: { ticketGraphId: graph.ticketGraphId, ticketId: "31" },
+                query: {},
               });
-              if (res.code !== 0) {
+              if (res.status !== 200) {
                 return undefined;
               }
-              return hubTicketHistoryPageResponseSchema.parse(
-                (JSON.parse(res.stdout) as { data: unknown }).data,
-              );
+              assertHubProtocolV2(res);
+              return hubTicketHistoryPageResponseSchema.parse(await res.json());
             },
             15_000,
             "ticket 31 archived",

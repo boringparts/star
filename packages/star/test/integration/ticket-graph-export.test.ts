@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
 import {
   archiveExportOutputSchema,
@@ -13,19 +12,20 @@ import {
   hubExecutionEventsPageResponseSchema,
   hubOriginTicketChangesPageResponseSchema,
   hubTicketObservationsPageResponseSchema,
+  ledgerPageResponseSchema,
   turnsPageResponseSchema,
 } from "@star/protocol";
+import { deliverArchiveExportBundleToDirectory } from "@star/protocol/export-delivery";
 
 import { createStarClient } from "../../src/client/index.ts";
 import { createTicketsClient } from "../../src/tickets/index.ts";
+import {
+  assertHubProtocolV2,
+  createHubReadClient,
+} from "../support/hub-api-helper.ts";
 import { packageRoot, withIsolatedTestEnv } from "../support/test-harness.ts";
 
-const execFileAsync = promisify(execFile);
-
 const STAR_CLI_PATH = path.join(packageRoot, "src/cli.ts");
-const STAR_HUB_CLI_PATH = fileURLToPath(
-  new URL("../../../star-hub/src/cli.ts", import.meta.url),
-);
 
 const CLI_PREFIX = [
   "--disable-warning=ExperimentalWarning",
@@ -134,46 +134,6 @@ async function startBuiltHubServer(options: {
   };
 }
 
-async function runNodeCli(options: {
-  readonly entry: string;
-  readonly args: readonly string[];
-  readonly cwd: string;
-  readonly env: Readonly<Record<string, string | undefined>>;
-}): Promise<{
-  readonly code: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}> {
-  try {
-    const res = await execFileAsync(
-      process.execPath,
-      [
-        "--disable-warning=ExperimentalWarning",
-        "--conditions=source",
-        options.entry,
-        ...options.args,
-      ],
-      {
-        cwd: options.cwd,
-        env: { ...options.env } as NodeJS.ProcessEnv,
-        timeout: 30_000,
-      },
-    );
-    return { code: 0, stdout: res.stdout, stderr: res.stderr };
-  } catch (error) {
-    const err = error as {
-      readonly code?: unknown;
-      readonly stdout?: unknown;
-      readonly stderr?: unknown;
-    };
-    return {
-      code: typeof err.code === "number" ? err.code : 1,
-      stdout: typeof err.stdout === "string" ? err.stdout : "",
-      stderr: typeof err.stderr === "string" ? err.stderr : "",
-    };
-  }
-}
-
 async function waitFor<T>(
   fn: () => Promise<T | undefined>,
   timeoutMs = 15_000,
@@ -235,10 +195,6 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
           ingestToken: INGEST_TOKEN,
           readToken: READ_TOKEN,
         });
-        const readEnv = {
-          STAR_HUB_READ_URL: hub.baseUrl,
-          STAR_HUB_READ_TOKEN: READ_TOKEN,
-        };
 
         try {
           const starClient = createStarClient({
@@ -343,19 +299,22 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
           });
           assert.equal(reviewRun.turn.status, "completed");
 
+          const hubRead = createHubReadClient(hub.baseUrl, READ_TOKEN);
+
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["ticket-changes", writeRun.turn.turnId],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2.turns[":turnId"][
+                "ticket-changes"
+              ].$get({
+                param: { turnId: writeRun.turn.turnId },
+                query: {},
               });
-              if (res.code !== 0) {
+              if (res.status !== 200) {
                 return undefined;
               }
+              assertHubProtocolV2(res);
               const page = hubOriginTicketChangesPageResponseSchema.parse(
-                (JSON.parse(res.stdout) as { data: unknown }).data,
+                await res.json(),
               );
               return page.totalCount === 4 ? page : undefined;
             },
@@ -365,22 +324,15 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
 
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: [
-                  "tickets",
-                  "observations",
-                  "--graph",
-                  graph.ticketGraphId,
-                ],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2["ticket-observations"].$get({
+                query: { ticketGraphId: graph.ticketGraphId },
               });
-              if (res.code !== 0) {
+              if (res.status !== 200) {
                 return undefined;
               }
+              assertHubProtocolV2(res);
               const obs = hubTicketObservationsPageResponseSchema.parse(
-                (JSON.parse(res.stdout) as { data: unknown }).data,
+                await res.json(),
               );
               return obs.items.length >= 3 ? obs : undefined;
             },
@@ -390,18 +342,17 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
 
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["turns", writeRun.session.sessionId],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2.sessions[
+                ":sessionId"
+              ].turns.$get({
+                param: { sessionId: writeRun.session.sessionId },
+                query: {},
               });
-              if (res.code !== 0) {
+              if (res.status !== 200) {
                 return undefined;
               }
-              const page = turnsPageResponseSchema.parse(
-                (JSON.parse(res.stdout) as { data: unknown }).data,
-              );
+              assertHubProtocolV2(res);
+              const page = turnsPageResponseSchema.parse(await res.json());
               const bothDone =
                 page.items.some(
                   (turn) =>
@@ -421,19 +372,16 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
 
           await waitFor(
             async () => {
-              const res = await runNodeCli({
-                entry: STAR_HUB_CLI_PATH,
-                args: ["ledger", writeRun.turn.turnId],
-                cwd: ctx.rootDir,
-                env: readEnv,
+              const res = await hubRead.api.v2.turns[":turnId"].ledger.$get({
+                param: { turnId: writeRun.turn.turnId },
+                query: {},
               });
-              if (res.code !== 0) {
+              if (res.status !== 200) {
                 return undefined;
               }
-              const body = JSON.parse(res.stdout) as {
-                readonly data: { readonly items: readonly unknown[] };
-              };
-              return body.data.items.length === 1 ? true : undefined;
+              assertHubProtocolV2(res);
+              const body = ledgerPageResponseSchema.parse(await res.json());
+              return body.items.length === 1 ? true : undefined;
             },
             15_000,
             "write turn usage ledger synced",
@@ -448,21 +396,44 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
           const exportDir = path.join(ctx.rootDir, "offline-export");
           mkdirSync(exportDir);
           writeFileSync(path.join(exportDir, "notes.txt"), "keep", "utf8");
-          const exportRun = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: [
-              "tickets",
-              "export-graph",
-              graph.ticketGraphId,
-              "--out",
-              exportDir,
-            ],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const exportHttp = await hubRead.api.v2.export["ticket-graph"][
+            ":ticketGraphId"
+          ].$get({
+            param: { ticketGraphId: graph.ticketGraphId },
           });
-          assert.equal(exportRun.code, 0, exportRun.stderr);
+          assertHubProtocolV2(exportHttp);
+          assert.equal(exportHttp.status, 200);
+          assert.ok(exportHttp.body !== null);
+          const fetchAttachment = async (att: {
+            readonly attachmentId: string;
+            readonly byteLength?: number | undefined;
+            readonly sha256?: string | undefined;
+          }) => {
+            const attRes = await hubRead.api.v2.attachments[
+              ":attachmentId"
+            ].$get({ param: { attachmentId: att.attachmentId } });
+            assertHubProtocolV2(attRes);
+            if (attRes.status !== 200 || attRes.body === null) {
+              throw new Error(
+                `Failed fetching attachment ${att.attachmentId}: HTTP ${String(attRes.status)}`,
+              );
+            }
+            return {
+              bytes: attRes.body,
+              ...(att.byteLength !== undefined
+                ? { byteLength: att.byteLength }
+                : {}),
+              ...(att.sha256 !== undefined ? { sha256: att.sha256 } : {}),
+            };
+          };
           const summary = archiveExportOutputSchema.parse(
-            (JSON.parse(exportRun.stdout) as { data: unknown }).data,
+            await deliverArchiveExportBundleToDirectory({
+              stream: exportHttp.body,
+              outputDir: exportDir,
+              exportKind: "ticket_graph",
+              cwd: ctx.rootDir,
+              fetchAttachment,
+            }),
           );
           assert.equal(summary.exportKind, "ticket_graph");
 
@@ -471,26 +442,28 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
             path.join(exportDir, "archive.jsonl"),
             "utf8",
           );
-          const collideRun = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: [
-              "tickets",
-              "export-graph",
-              graph.ticketGraphId,
-              "--out",
-              exportDir,
-            ],
-            cwd: ctx.rootDir,
-            env: readEnv,
+          const collideHttp = await hubRead.api.v2.export["ticket-graph"][
+            ":ticketGraphId"
+          ].$get({
+            param: { ticketGraphId: graph.ticketGraphId },
           });
-          assert.equal(collideRun.code, 1);
-          assert.equal(
-            (
-              JSON.parse(collideRun.stderr) as {
-                readonly data: { readonly code: string };
-              }
-            ).data.code,
-            "EXPORT_DESTINATION_EXISTS",
+          assertHubProtocolV2(collideHttp);
+          assert.equal(collideHttp.status, 200);
+          assert.ok(collideHttp.body !== null);
+          await assert.rejects(
+            () =>
+              deliverArchiveExportBundleToDirectory({
+                stream: collideHttp.body!,
+                outputDir: exportDir,
+                exportKind: "ticket_graph",
+                cwd: ctx.rootDir,
+                fetchAttachment,
+              }),
+            (error: unknown) =>
+              typeof error === "object" &&
+              error !== null &&
+              (error as { readonly code?: string }).code ===
+                "EXPORT_DESTINATION_EXISTS",
           );
           assert.equal(
             readFileSync(path.join(exportDir, "archive.jsonl"), "utf8"),
@@ -502,15 +475,15 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
           );
 
           // Excluded read-only review turn remains reachable via execution-events.
-          const reviewEventsRun = await runNodeCli({
-            entry: STAR_HUB_CLI_PATH,
-            args: ["execution-events", "--turn", reviewRun.turn.turnId],
-            cwd: ctx.rootDir,
-            env: readEnv,
-          });
-          assert.equal(reviewEventsRun.code, 0, reviewEventsRun.stderr);
+          const reviewEventsRes = await hubRead.api.v2["execution-events"].$get(
+            {
+              query: { turnId: reviewRun.turn.turnId },
+            },
+          );
+          assertHubProtocolV2(reviewEventsRes);
+          assert.equal(reviewEventsRes.status, 200);
           const reviewEvents = hubExecutionEventsPageResponseSchema.parse(
-            (JSON.parse(reviewEventsRun.stdout) as { data: unknown }).data,
+            await reviewEventsRes.json(),
           );
           assert.ok(
             reviewEvents.items.some((e) => e.turnId === reviewRun.turn.turnId),

@@ -89,12 +89,14 @@ export type PendingArchiveObservationHook = {
   readonly archiveMode: "local_only" | "hub";
   readonly archiveHubUrl?: string | undefined;
   readonly archiveNotice?: ArchiveNotice | undefined;
+  readonly archiveError?: string | undefined;
 };
 
 export type TicketHistoryContext = {
   readonly stateDirRealpath: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly writeOrigin?: TicketWriteOrigin | undefined;
+  readonly resolvedArchiveMeta?: ResolvedObservationArchiveMeta | undefined;
   readonly onObservationRecorded?: (obs: PendingArchiveObservationHook) => void;
 };
 
@@ -478,6 +480,7 @@ export type ResolvedObservationArchiveMeta = {
   readonly archiveHubUrl?: string;
   readonly archiveConflictReason?: string;
   readonly archiveNotice?: ArchiveNotice;
+  readonly archiveError?: string;
 };
 
 /**
@@ -503,6 +506,7 @@ export function resolveTicketObservationArchiveMeta(
     return {
       archiveMode: "local_only",
       archiveConflictReason: "NODE_CONFIG_CORRUPT",
+      archiveError: `${disk.error} Run \`star setup\` to repair config.json.`,
     };
   }
   if (disk.kind === "ok" && !disk.config.paused && disk.config.hub !== null) {
@@ -529,6 +533,7 @@ export function resolveTicketObservationArchiveMeta(
       return {
         archiveMode: "local_only",
         archiveConflictReason: envArchive.code,
+        archiveError: envArchive.message,
       };
     }
     if (
@@ -571,22 +576,24 @@ export function resolveTicketObservationArchiveMeta(
       return {
         archiveMode: "local_only",
         archiveConflictReason: envArchive.code,
+        archiveError: envArchive.message,
       };
     }
     return { archiveMode: "local_only" };
-  }
-  // Missing config.json or node-identity-only config.json (hub: null, paused: false):
-  // allow explicit ephemeral STAR_HUB_INGEST_* pairs to select hub mode.
-  if (envArchive.ok && envArchive.archiveMode === "hub") {
-    return {
-      archiveMode: "hub",
-      archiveHubUrl: envArchive.archiveHubUrl,
-    };
   }
   if (!envArchive.ok) {
     return {
       archiveMode: "local_only",
       archiveConflictReason: envArchive.code,
+      archiveError: envArchive.message,
+    };
+  }
+  // Missing config.json or node-identity-only config.json (hub: null, paused: false):
+  // allow explicit ephemeral STAR_HUB_INGEST_* pairs to select hub mode.
+  if (envArchive.archiveMode === "hub") {
+    return {
+      archiveMode: "hub",
+      archiveHubUrl: envArchive.archiveHubUrl,
     };
   }
   return { archiveMode: "local_only" };
@@ -744,10 +751,9 @@ export function recordTicketObservation(
     }
   }
 
-  const archiveMeta = resolveTicketObservationArchiveMeta(
-    stateDirRealpath,
-    env,
-  );
+  const archiveMeta =
+    context.resolvedArchiveMeta ??
+    resolveTicketObservationArchiveMeta(stateDirRealpath, env);
   const observationId = input.observationId ?? generateObservationId();
   const factId = observationId;
   const observedAt = input.observedAt ?? new Date().toISOString();

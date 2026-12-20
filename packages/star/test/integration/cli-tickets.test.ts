@@ -15,12 +15,17 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { createTicketsClient } from "../../src/tickets/index.ts";
 import {
   runSourceCliCommand,
   withIsolatedTestEnv,
 } from "../support/test-harness.ts";
+
+const STAR_CLI_ENTRY = fileURLToPath(
+  new URL("../../src/cli.ts", import.meta.url),
+);
 
 function parseJson<T>(raw: string): {
   readonly schemaVersion: string;
@@ -1375,7 +1380,7 @@ void describe("star tickets CLI", () => {
         });
 
         const isRoot = process.getuid?.() === 0;
-        const cliEntry = path.resolve("packages/star/src/cli.ts");
+        const cliEntry = STAR_CLI_ENTRY;
         const issuesDir = path.join(envCtx.repoDir, "issues");
         const dbPath = path.join(envCtx.stateDir, "tickets.sqlite");
         const originalMode = statSync(s2.ticket.filePath).mode & 0o777;
@@ -1851,7 +1856,7 @@ void describe("star tickets CLI", () => {
             [
               "--disable-warning=ExperimentalWarning",
               "--conditions=source",
-              path.resolve("packages/star/src/cli.ts"),
+              STAR_CLI_ENTRY,
               "tickets",
               "sync",
               "--config",

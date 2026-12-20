@@ -26,23 +26,27 @@ Standalone read-only Hub client requiring no local `star` daemon, node config, o
   - `star-hub ledger <id> [--limit N] [--cursor <c>]` — sparse usage ledger and linked quota snapshots
   - `star-hub tools <id> [--limit N] [--cursor <c>]` and `star-hub tool <id> <toolCallId>` — tool call index and evidence-backed detail
   - `star-hub transcript <id> [--limit N] [--cursor <c>]`, `star-hub entry <entryId>`, and `star-hub attachment <attachmentId> --out <file>` (inline bytes only; `external_reference` fails 422 `UNPROCESSABLE_ENTITY`)
+  - `star-hub session-history <sessionId> [--limit N] [--cursor <c>]`, `star-hub turn-history <turnId> [--limit N] [--cursor <c>]`, and `star-hub tool-history <sessionId> <toolCallId> [--limit N] [--cursor <c>]` — archived state-change observation histories distinct from projected current state
+  - `star-hub execution-events [--node <id>] [--session <id>] [--turn <id>] [--from <iso> --to <iso>] [--limit N] [--cursor <c>]` — paginated execution fact observations filtered by original `observedAt`
+  - `star-hub dispatched <id> [--limit N] [--cursor <c>]` — reverse lookup of nested dispatches originating from a session or turn via `dispatchOrigin`
+  - `star-hub quotas [--node <id>] [--harness <h>] [--from <iso> --to <iso>] [--limit N] [--cursor <c>]` — archived quota snapshot history
   - `star-hub ticket-changes <turnId|sessionId> [--include-content] [--limit N] [--cursor <c>]` — reverse lookup of confirmed written ticket changes (`fileState: "written"`) linked via `ticketChangeOrigin` (distinct from `dispatchOrigin`, which records nested dispatch)
-  - `star-hub tickets graphs|list|history|observations|observation` — read-only ticket graph history and observations (showing `ticketChangeOrigin` when both the originating turn/session and ticket write reported to this Hub at write time). Ticket text pasted into prompts or returned by harness tool output is archived verbatim inside that session's transcript under the session's archive destination; Star never rewrites transcript text or infers `ticketChangeOrigin` from it.
+  - `star-hub tickets graphs|list|history|observations|observation|export|export-graph` — read-only ticket graph queries and offline exports (preserving leading zeros verbatim and showing `ticketChangeOrigin` when both the originating turn/session and ticket write reported to this Hub at write time). Ticket text pasted into prompts or returned by harness tool output is archived verbatim inside that session's transcript under the session's archive destination; Star never rewrites transcript text or infers `ticketChangeOrigin` from it.
 - Pass each returned `nextCursor` (`NextCursor:` in text mode) verbatim to `--cursor`. Preserve missing usage/cost fields as unknown and treat quotas as advisory only.
 
 ## Freshness, Git boundaries, and Hub export
 
 - Distinguish Hub timestamps carefully: `lastHeartbeatAt` (node heartbeat), `catalogObservedAt` and `diagnosticsObservedAt` (latest acknowledged catalog/diagnostics snapshots), item/query `observedAt`, and session `updatedAt`. `diagnostics.observedAt` dates the Hub query itself.
 - Hub queries reflect acknowledged archives only: missing sessions may be `local_only` or pending upload, and stale `running`/`unknown` turns may already have finished on the node. Verify live turn state, pending uploads, and live Git working-tree edits/commits directly with native `git` and `star` on the originating node (`baseCommit` and `reclamation` evidence are historical markers, not live Git state).
-- Export offline bundles with `star-hub export (--session <id> | --node <id>) --out <dir> [--from <iso> --to <iso>] [--strict]`:
-  - Never overwrites existing `transcript.jsonl` or `attachments` (`EXPORT_DESTINATION_EXISTS`), even on 0-record exports; unrelated sibling files stay intact. Only inline attachments are materialized.
-  - `--from` and `--to` require explicit timezone offsets, are inclusive on `observedAt`, and should be reported alongside `recordsCount` (`0` matches still succeed). `--strict` checks completeness of matching archived records (`transcriptGapsCount`, `completeness`, `omittedBytes`).
+- Export offline v2 bundles with `star-hub export --out <dir> [--node <id>] [--session <id>] [--turn <id>] [--from <iso> --to <iso>] [--strict]`, `star-hub tickets export --out <dir> [--node <id>] [--graph <id>] [--from <iso> --to <iso>] [--strict]`, and `star-hub tickets export-graph <ticketGraphId> --out <dir> [--strict]`:
+  - Streams multi-record-type `archive.jsonl` (v2 NDJSON) and materializes inline attachments only; never overwrites reserved names `archive.jsonl`, `transcript.jsonl`, or `attachments` (`EXPORT_DESTINATION_EXISTS`), even on 0-record exports, while keeping unrelated sibling files intact.
+  - `--from` and `--to` require explicit timezone offsets, are inclusive on original `observedAt`, and should be reported alongside `recordsCount` (`0` matches still succeed). `--strict` checks completeness of matching archived records (`transcriptGapsCount`, `completeness`, `omittedBytes`).
 
 ## Upgrading from Star 0.2.0
 
 New Hub deployments default to `/data/hub-v2.sqlite` and reject Star 0.2.0 Hub SQLite databases (`LEGACY_HUB_STORAGE_UNSUPPORTED`) without modifying existing data, WAL files, or inline attachments. Follow this order:
 
-1. Finish active turns, handle worktrees, and flush pending outbox entries with Star 0.2.0, then stop the old daemon and Hub.
+1. Finish active turns, handle worktrees, and flush pending archive uploads with Star 0.2.0, then stop the old daemon and Hub.
 2. Deploy the new Hub with a fresh `STAR_HUB_DB_PATH` (default `/data/hub-v2.sqlite`).
 3. Start the new node with a fresh `STAR_STATE_DIR` (default `<xdgData>/star-v2`) and configure Hub reporting.
 4. Switch archive readers to the new `star-hub` client.

@@ -1786,7 +1786,7 @@ export async function fetchConnectedDaemonStatus(options: {
 }
 
 /**
- * Reads unfinished per-hub archival work from an already running daemon via
+ * Reads unfinished archival work for the configured Hub from an already running daemon via
  * `GET /v1/config/hub-work` without modifying disk config or spawning a daemon.
  */
 export async function fetchRunningDaemonHubWork(options: {

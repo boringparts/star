@@ -513,6 +513,20 @@ export async function finalizeTicketArchiveObservation(
     return {};
   }
   if (obs.archiveMode !== "hub" || obs.archiveHubUrl === undefined) {
+    if (obs.archiveError !== undefined) {
+      return {
+        archiveStatus: {
+          archiveMode: "local_only",
+          state: "failed",
+          queued: false,
+          observedAt: obs.observedAt,
+          error: obs.archiveError,
+        },
+        ...(obs.archiveNotice !== undefined
+          ? { archiveNotice: obs.archiveNotice }
+          : {}),
+      };
+    }
     if (obs.archiveNotice !== undefined) {
       return {
         archiveStatus: {

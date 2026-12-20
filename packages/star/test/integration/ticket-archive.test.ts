@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -27,15 +28,18 @@ import {
 } from "@star/protocol";
 
 import { createStarClient } from "../../src/client/index.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
 import { createTicketsClient } from "../../src/tickets/index.ts";
+import {
+  assertHubProtocolV2,
+  createHubReadClient,
+} from "../support/hub-api-helper.ts";
+import { withIsolatedTestEnv } from "../support/test-harness.ts";
 
 const execFileAsync = promisify(execFile);
 
 const STAR_CLI_ENTRY = fileURLToPath(
   new URL("../../src/cli.ts", import.meta.url),
-);
-const STAR_HUB_CLI_ENTRY = fileURLToPath(
-  new URL("../../../star-hub/src/cli.ts", import.meta.url),
 );
 
 const INGEST_TOKEN = "tok_ingest_ticket20_secret";
@@ -675,23 +679,16 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       // Verify zero external fetches occurred against decoyRefUrl.
       assert.equal(externalFetchHit, false);
 
-      // --- AC6: Read back offline via standalone star-hub CLI after source node stopped ---
-      const readEnv = {
-        HOME: root,
-        PATH: emptyBin,
-        STAR_HUB_READ_URL: realHub.baseUrl,
-        STAR_HUB_READ_TOKEN: READ_TOKEN,
-      };
+      // --- AC6: Read back offline via Hub API v2 read client after source node stopped ---
+      const hubRead = createHubReadClient(realHub.baseUrl, READ_TOKEN);
 
-      const graphsOut = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: ["tickets", "graphs"],
-        env: readEnv,
-        cwd: root,
+      const graphsRes = await hubRead.api.v2["ticket-graphs"].$get({
+        query: {},
       });
-      assert.equal(graphsOut.code, 0, graphsOut.stderr);
+      assertHubProtocolV2(graphsRes);
+      assert.equal(graphsRes.status, 200);
       const graphs = hubTicketGraphsPageResponseSchema.parse(
-        (JSON.parse(graphsOut.stdout) as { data: unknown }).data,
+        await graphsRes.json(),
       );
       assert.deepStrictEqual(
         graphs.items.map((g) => g.ticketGraphId).toSorted(),
@@ -699,15 +696,16 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       );
 
       // Graph A: ticket 07 exists, while local-only 08, conflicted 90, and paused 91 MUST be absent!
-      const graphATicketsOut = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: ["tickets", "list", graphA],
-        env: readEnv,
-        cwd: root,
+      const graphATicketsRes = await hubRead.api.v2["ticket-graphs"][
+        ":ticketGraphId"
+      ].tickets.$get({
+        param: { ticketGraphId: graphA },
+        query: {},
       });
-      assert.equal(graphATicketsOut.code, 0, graphATicketsOut.stderr);
+      assertHubProtocolV2(graphATicketsRes);
+      assert.equal(graphATicketsRes.status, 200);
       const graphATickets = hubGraphTicketsPageResponseSchema.parse(
-        (JSON.parse(graphATicketsOut.stdout) as { data: unknown }).data,
+        await graphATicketsRes.json(),
       );
       assert.deepStrictEqual(
         graphATickets.items.map((i) => i.ticketId),
@@ -722,24 +720,20 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       }[] = [];
       let cursor: string | undefined;
       for (let i = 0; i < 20; i += 1) {
-        const histOut = await runNodeCli({
-          entry: STAR_HUB_CLI_ENTRY,
-          args: [
-            "tickets",
-            "history",
-            graphA,
-            "07",
-            "--include-content",
-            "--limit",
-            "2",
-            ...(cursor !== undefined ? ["--cursor", cursor] : []),
-          ],
-          env: readEnv,
-          cwd: root,
+        const histRes = await hubRead.api.v2["ticket-graphs"][
+          ":ticketGraphId"
+        ].tickets[":ticketId"].history.$get({
+          param: { ticketGraphId: graphA, ticketId: "07" },
+          query: {
+            includeContent: "true",
+            limit: "2",
+            ...(cursor !== undefined ? { cursor } : {}),
+          },
         });
-        assert.equal(histOut.code, 0, histOut.stderr);
+        assertHubProtocolV2(histRes);
+        assert.equal(histRes.status, 200);
         const page = hubTicketHistoryPageResponseSchema.parse(
-          (JSON.parse(histOut.stdout) as { data: unknown }).data,
+          await histRes.json(),
         );
         collected07.push(...page.items);
         if (page.nextCursor === undefined) {
@@ -754,20 +748,16 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       );
 
       // Graph B partial batch observation preserves written / failed / not_attempted
-      const batchDetailOut = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: [
-          "tickets",
-          "observation",
-          partialBatchFactId,
-          "--include-content",
-        ],
-        env: readEnv,
-        cwd: root,
+      const batchDetailRes = await hubRead.api.v2["ticket-observations"][
+        ":factId"
+      ].$get({
+        param: { factId: partialBatchFactId },
+        query: { includeContent: "true" },
       });
-      assert.equal(batchDetailOut.code, 0, batchDetailOut.stderr);
+      assertHubProtocolV2(batchDetailRes);
+      assert.equal(batchDetailRes.status, 200);
       const batchDetail = hubTicketObservationDetailResponseSchema.parse(
-        (JSON.parse(batchDetailOut.stdout) as { data: unknown }).data,
+        await batchDetailRes.json(),
       );
       assert.deepStrictEqual(
         batchDetail.items.map((item) => ({
@@ -805,15 +795,16 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
 
       // Local history gap observation recorded as incomplete_gap with historyState=failed
       assert.ok(gapRes.archiveStatus?.factId !== undefined);
-      const gapDetailOut = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: ["tickets", "observation", gapRes.archiveStatus.factId],
-        env: readEnv,
-        cwd: root,
+      const gapDetailRes = await hubRead.api.v2["ticket-observations"][
+        ":factId"
+      ].$get({
+        param: { factId: gapRes.archiveStatus.factId },
+        query: {},
       });
-      assert.equal(gapDetailOut.code, 0, gapDetailOut.stderr);
+      assertHubProtocolV2(gapDetailRes);
+      assert.equal(gapDetailRes.status, 200);
       const gapDetail = hubTicketObservationDetailResponseSchema.parse(
-        (JSON.parse(gapDetailOut.stdout) as { data: unknown }).data,
+        await gapDetailRes.json(),
       );
       assert.equal(gapDetail.completeness, "incomplete_gap");
       assert.equal(gapDetail.items[0]?.historyState, "failed");
@@ -821,15 +812,16 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
 
       // Graph B init observation kept complete_manifest with empty manifestTicketIds
       assert.ok(repoBInit.data.archiveStatus?.factId !== undefined);
-      const initDetailOut = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: ["tickets", "observation", repoBInit.data.archiveStatus.factId],
-        env: readEnv,
-        cwd: root,
+      const initDetailRes = await hubRead.api.v2["ticket-observations"][
+        ":factId"
+      ].$get({
+        param: { factId: repoBInit.data.archiveStatus.factId },
+        query: {},
       });
-      assert.equal(initDetailOut.code, 0, initDetailOut.stderr);
+      assertHubProtocolV2(initDetailRes);
+      assert.equal(initDetailRes.status, 200);
       const initDetail = hubTicketObservationDetailResponseSchema.parse(
-        (JSON.parse(initDetailOut.stdout) as { data: unknown }).data,
+        await initDetailRes.json(),
       );
       assert.equal(initDetail.completeness, "complete_manifest");
       assert.deepStrictEqual(initDetail.manifestTicketIds, []);
@@ -838,28 +830,27 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       ]);
 
       // Graph B ticket 01 preserves verbatim links without fetching
-      const b01HistOut = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: ["tickets", "history", graphB, "01", "--include-content"],
-        env: readEnv,
-        cwd: root,
+      const b01HistRes = await hubRead.api.v2["ticket-graphs"][
+        ":ticketGraphId"
+      ].tickets[":ticketId"].history.$get({
+        param: { ticketGraphId: graphB, ticketId: "01" },
+        query: { includeContent: "true" },
       });
-      assert.equal(b01HistOut.code, 0, b01HistOut.stderr);
+      assertHubProtocolV2(b01HistRes);
+      assert.equal(b01HistRes.status, 200);
       const b01Hist = hubTicketHistoryPageResponseSchema.parse(
-        (JSON.parse(b01HistOut.stdout) as { data: unknown }).data,
+        await b01HistRes.json(),
       );
       assert.ok(b01Hist.items[0]?.content?.includes(repoBBody.trim()));
 
       // Confirm zero duplicates and zero credentials/argv/env leaks across all archived facts
-      const allObsOut = await runNodeCli({
-        entry: STAR_HUB_CLI_ENTRY,
-        args: ["tickets", "observations", "--limit", "100"],
-        env: readEnv,
-        cwd: root,
+      const allObsRes = await hubRead.api.v2["ticket-observations"].$get({
+        query: { limit: "100" },
       });
-      assert.equal(allObsOut.code, 0, allObsOut.stderr);
+      assertHubProtocolV2(allObsRes);
+      assert.equal(allObsRes.status, 200);
       const allObs = hubTicketObservationsPageResponseSchema.parse(
-        (JSON.parse(allObsOut.stdout) as { data: unknown }).data,
+        await allObsRes.json(),
       );
       assert.equal(
         new Set(allObs.items.map((o) => o.factId)).size,
@@ -892,6 +883,387 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         decoyServer.close(() => resolve());
       });
       await realHub.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  void it("rejects conflicting caller Hub env against running ephemeral_env and local_only daemons without queuing into star.sqlite", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "star-ticket-conflict-"));
+    const repo = path.join(root, "repo");
+    const stateEph = path.join(root, "state-eph");
+    const stateLocal = path.join(root, "state-local");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(stateEph, { recursive: true });
+    mkdirSync(stateLocal, { recursive: true });
+    const hubA = await startBuiltHubServer({
+      dbPath: path.join(root, "hub-a.sqlite"),
+      ingestToken: "tok_eph_a",
+      readToken: "read_eph_a",
+    });
+    const hubB = await startBuiltHubServer({
+      dbPath: path.join(root, "hub-b.sqlite"),
+      ingestToken: "tok_eph_b",
+      readToken: "read_eph_b",
+    });
+    const ephClient = createStarClient({
+      cwd: repo,
+      env: {
+        HOME: root,
+        PATH: process.env.PATH,
+        STAR_STATE_DIR: stateEph,
+        STAR_NODE_NAME: "node-eph-conflict",
+        STAR_HUB_INGEST_URL: hubA.baseUrl,
+        STAR_HUB_INGEST_TOKEN: "tok_eph_a",
+      },
+    });
+    const localClient = createStarClient({
+      cwd: repo,
+      env: {
+        HOME: root,
+        PATH: process.env.PATH,
+        STAR_STATE_DIR: stateLocal,
+        STAR_NODE_NAME: "node-local-conflict",
+      },
+    });
+    try {
+      // Boot both daemons actively (no disk hub configured on either).
+      await ephClient.listModels();
+      await localClient.listModels();
+
+      const ticketsEph = createTicketsClient({
+        cwd: repo,
+        stateDir: stateEph,
+        env: {
+          HOME: root,
+          PATH: process.env.PATH,
+          STAR_STATE_DIR: stateEph,
+          STAR_HUB_INGEST_URL: hubB.baseUrl,
+          STAR_HUB_INGEST_TOKEN: "tok_eph_b",
+        },
+      });
+      const graphEph = await ticketsEph.initGraph({
+        ticketsDir: "issues-eph",
+        completedStatuses: ["done"],
+      });
+      assert.equal(graphEph.archiveStatus?.archiveMode, "local_only");
+      assert.equal(graphEph.archiveStatus?.state, "local_only");
+      assert.equal(graphEph.archiveStatus?.queued, false);
+      assert.equal(
+        graphEph.archiveNotice?.code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+      assert.equal(graphEph.archiveNotice?.queued, false);
+      assert.equal(graphEph.archiveNotice?.callerHubUrl, hubB.baseUrl);
+      assert.equal(graphEph.archiveNotice?.nodeHubUrl, hubA.baseUrl);
+
+      const ephDb = new StarStorage({
+        dbPath: path.join(stateEph, "star.sqlite"),
+        stateDir: stateEph,
+        nodeId: "node-eph-conflict",
+      });
+      try {
+        assert.equal(ephDb.hasPendingOutboxForHub(hubB.baseUrl), false);
+      } finally {
+        ephDb.close();
+      }
+
+      const ticketsLocal = createTicketsClient({
+        cwd: repo,
+        stateDir: stateLocal,
+        env: {
+          HOME: root,
+          PATH: process.env.PATH,
+          STAR_STATE_DIR: stateLocal,
+          STAR_HUB_INGEST_URL: hubB.baseUrl,
+          STAR_HUB_INGEST_TOKEN: "tok_eph_b",
+        },
+      });
+      const localWrite = await ticketsLocal.createTicket({
+        configPath: graphEph.configPath,
+        id: "01",
+        status: "open",
+        body: "# Conflict against local_only daemon\n",
+      });
+      assert.equal(localWrite.fileWritten, true);
+      assert.equal(localWrite.archiveStatus?.archiveMode, "local_only");
+      assert.equal(localWrite.archiveStatus?.state, "local_only");
+      assert.equal(localWrite.archiveStatus?.queued, false);
+      assert.equal(
+        localWrite.archiveNotice?.code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+      assert.equal(localWrite.archiveNotice?.callerHubUrl, hubB.baseUrl);
+      assert.equal(localWrite.archiveNotice?.nodeHubUrl, undefined);
+
+      const localDb = new StarStorage({
+        dbPath: path.join(stateLocal, "star.sqlite"),
+        stateDir: stateLocal,
+        nodeId: "node-local-conflict",
+      });
+      try {
+        assert.equal(localDb.hasPendingOutboxForHub(hubB.baseUrl), false);
+      } finally {
+        localDb.close();
+      }
+
+      const hubBRead = createHubReadClient(hubB.baseUrl, "read_eph_b");
+      const hubBObs = await hubBRead.api.v2["ticket-observations"].$get({
+        query: {},
+      });
+      assertHubProtocolV2(hubBObs);
+      assert.equal(hubBObs.status, 200);
+      assert.equal(
+        hubTicketObservationsPageResponseSchema.parse(await hubBObs.json())
+          .items.length,
+        0,
+      );
+    } finally {
+      await ephClient.stopDaemon().catch(() => {});
+      await localClient.stopDaemon().catch(() => {});
+      await hubA.stop();
+      await hubB.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  void it("archives managed sub-agent ticket writes with ticketChangeOrigin when daemon runs with ephemeral_env", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (ctx) => {
+      const hub = await startBuiltHubServer({
+        dbPath: path.join(ctx.rootDir, "hub-eph-managed.sqlite"),
+        ingestToken: "tok_managed_eph",
+        readToken: "read_managed_eph",
+      });
+      const ephEnv: Record<string, string | undefined> = {
+        ...ctx.env,
+        STAR_HUB_INGEST_URL: hub.baseUrl,
+        STAR_HUB_INGEST_TOKEN: "tok_managed_eph",
+      };
+      const starClient = createStarClient({ cwd: ctx.repoDir, env: ephEnv });
+      try {
+        const tickets = createTicketsClient({
+          cwd: ctx.repoDir,
+          stateDir: ctx.stateDir,
+          env: ephEnv,
+        });
+        const graph = await tickets.initGraph({
+          ticketsDir: "issues",
+          completedStatuses: ["done"],
+        });
+        const createOut = path.join(ctx.rootDir, "managed-create.json");
+        ctx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              displayName: "shared-model",
+              supportedEfforts: ["low", "medium", "high"],
+              defaultEffort: "medium",
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "WRITE_TICKET_UNDER_EPHEMERAL_HUB",
+              resultText: "done",
+              runCommands: [
+                {
+                  bin: process.execPath,
+                  args: [
+                    "--disable-warning=ExperimentalWarning",
+                    "--conditions=source",
+                    STAR_CLI_ENTRY,
+                    "tickets",
+                    "create",
+                    "--id",
+                    "42",
+                    "--status",
+                    "open",
+                    "--body",
+                    "# Written under ephemeral env\n",
+                    "--config",
+                    graph.configPath,
+                  ],
+                  outputFile: createOut,
+                },
+              ],
+            },
+          ],
+        });
+
+        const run = await starClient.invokeAndWait({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          cwd: ctx.repoDir,
+          prompt: "WRITE_TICKET_UNDER_EPHEMERAL_HUB",
+        });
+        assert.equal(run.turn.status, "completed");
+
+        const childCapture = JSON.parse(readFileSync(createOut, "utf8")) as {
+          readonly status: number;
+          readonly stdout: string;
+          readonly stderr: string;
+        };
+        assert.equal(childCapture.status, 0, childCapture.stderr);
+        const childData = (
+          JSON.parse(childCapture.stdout) as {
+            readonly data: {
+              readonly archiveStatus?: {
+                readonly archiveMode: string;
+                readonly archiveHubUrl?: string;
+                readonly state: string;
+                readonly queued: boolean;
+              };
+            };
+          }
+        ).data;
+        assert.equal(childData.archiveStatus?.archiveMode, "hub");
+        assert.equal(childData.archiveStatus?.archiveHubUrl, hub.baseUrl);
+        assert.equal(childData.archiveStatus?.state, "queued");
+        assert.equal(childData.archiveStatus?.queued, true);
+
+        const hubRead = createHubReadClient(hub.baseUrl, "read_managed_eph");
+        const history = await waitFor(
+          async () => {
+            const res = await hubRead.api.v2["ticket-graphs"][
+              ":ticketGraphId"
+            ].tickets[":ticketId"].history.$get({
+              param: { ticketGraphId: graph.ticketGraphId, ticketId: "42" },
+              query: {},
+            });
+            if (res.status !== 200) {
+              return undefined;
+            }
+            assertHubProtocolV2(res);
+            const page = hubTicketHistoryPageResponseSchema.parse(
+              await res.json(),
+            );
+            return page.items.length >= 1 ? page : undefined;
+          },
+          15_000,
+          "managed ticket write archived under ephemeral_env",
+        );
+        assert.deepStrictEqual(history.items[0]?.ticketChangeOrigin, {
+          sessionId: run.session.sessionId,
+          turnId: run.turn.turnId,
+        });
+      } finally {
+        await starClient.stopDaemon().catch(() => {});
+        await hub.stop();
+      }
+    });
+  });
+
+  void it("succeeds locally and reports archiveStatus.state=failed on incomplete env, corrupt config.json, and unapplied node config", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "star-ticket-errors-"));
+    const repo = path.join(root, "repo");
+    const stateIncomplete = path.join(root, "state-incomplete");
+    const stateCorrupt = path.join(root, "state-corrupt");
+    const stateUnapplied = path.join(root, "state-unapplied");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(stateIncomplete, { recursive: true });
+    mkdirSync(stateCorrupt, { recursive: true });
+    mkdirSync(stateUnapplied, { recursive: true });
+    writeFileSync(
+      path.join(stateCorrupt, "config.json"),
+      "{not valid json",
+      "utf8",
+    );
+
+    const unappliedClient = createStarClient({
+      cwd: repo,
+      env: {
+        HOME: root,
+        PATH: process.env.PATH,
+        STAR_STATE_DIR: stateUnapplied,
+        STAR_NODE_NAME: "node-unapplied",
+      },
+    });
+    try {
+      // 1. Stopped daemon + incomplete STAR_HUB_INGEST_* env: succeeds locally, explicit failed status, no star.sqlite or daemon.
+      const incompleteTickets = createTicketsClient({
+        cwd: repo,
+        stateDir: stateIncomplete,
+        env: {
+          HOME: root,
+          PATH: process.env.PATH,
+          STAR_STATE_DIR: stateIncomplete,
+          STAR_HUB_INGEST_URL: "http://127.0.0.1:9999",
+        },
+      });
+      const graph = await incompleteTickets.initGraph({
+        ticketsDir: "issues",
+        completedStatuses: ["done"],
+      });
+      assert.equal(graph.archiveStatus?.archiveMode, "local_only");
+      assert.equal(graph.archiveStatus?.state, "failed");
+      assert.equal(graph.archiveStatus?.queued, false);
+      assert.match(graph.archiveStatus?.error ?? "", /STAR_HUB_INGEST_TOKEN/u);
+      assert.equal(
+        existsSync(path.join(stateIncomplete, "star.sqlite")),
+        false,
+      );
+
+      // 2. Stopped daemon + corrupt config.json: succeeds locally, explicit failed status.
+      const corruptTickets = createTicketsClient({
+        cwd: repo,
+        stateDir: stateCorrupt,
+        env: {
+          HOME: root,
+          PATH: process.env.PATH,
+          STAR_STATE_DIR: stateCorrupt,
+        },
+      });
+      const corruptWrite = await corruptTickets.createTicket({
+        configPath: graph.configPath,
+        id: "01",
+        status: "open",
+        body: "# Corrupt config write\n",
+      });
+      assert.equal(corruptWrite.fileWritten, true);
+      assert.equal(corruptWrite.archiveStatus?.archiveMode, "local_only");
+      assert.equal(corruptWrite.archiveStatus?.state, "failed");
+      assert.equal(corruptWrite.archiveStatus?.queued, false);
+      assert.match(corruptWrite.archiveStatus?.error ?? "", /config\.json/u);
+
+      // 3. Running daemon + unapplied config.json edit on disk: succeeds locally, explicit failed status.
+      await unappliedClient.listModels();
+      writeFileSync(
+        path.join(stateUnapplied, "config.json"),
+        JSON.stringify({
+          schemaVersion: 2,
+          nodeId: "node-unapplied",
+          paused: false,
+          hub: {
+            url: "http://127.0.0.1:19999",
+            ingestToken: "tok_unapplied",
+          },
+        }),
+        "utf8",
+      );
+      const unappliedTickets = createTicketsClient({
+        cwd: repo,
+        stateDir: stateUnapplied,
+        env: {
+          HOME: root,
+          PATH: process.env.PATH,
+          STAR_STATE_DIR: stateUnapplied,
+        },
+      });
+      const unappliedWrite = await unappliedTickets.createTicket({
+        configPath: graph.configPath,
+        id: "02",
+        status: "open",
+        body: "# Unapplied config write\n",
+      });
+      assert.equal(unappliedWrite.fileWritten, true);
+      assert.equal(unappliedWrite.archiveStatus?.archiveMode, "local_only");
+      assert.equal(unappliedWrite.archiveStatus?.state, "failed");
+      assert.equal(unappliedWrite.archiveStatus?.queued, false);
+      assert.match(unappliedWrite.archiveStatus?.error ?? "", /unapplied/iu);
+    } finally {
+      await unappliedClient.stopDaemon().catch(() => {});
       rmSync(root, { recursive: true, force: true });
     }
   });
