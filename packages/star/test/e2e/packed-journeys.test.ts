@@ -768,13 +768,19 @@ async function exerciseTypes(): Promise<void> {
   void maybeGap;
   const historyPage: ListTicketHistoryResult = await ticketsClient.listHistory({
     graphId: initializedGraph.ticketGraphId,
+    turnId: "trn_0123456789abcdef01234567",
     copyRoot: "/tmp",
     ticketId: "01",
     includeContent: true,
     limit: 10,
   });
+  void historyPage.turnId;
   const firstObs: TicketHistoryObservation | undefined = historyPage.items[0];
   void firstObs?.factId;
+  void firstObs?.originSessionId;
+  void firstObs?.originTurnId;
+  void firstObs?.originArchiveMode;
+  void firstObs?.originArchiveHubUrl;
   void firstObs?.details?.manifestTicketIds;
   const forkedGraph: ForkTicketGraphIdResult =
     await ticketsClient.forkGraphId();
