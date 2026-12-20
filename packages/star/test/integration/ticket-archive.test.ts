@@ -716,9 +716,9 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
 
       // Paginate Graph A ticket 07 history and verify all 8 versions (1 create + 2 deps + 5 faulted status updates)
       const collected07: {
-        statusAfter?: string;
-        content?: string;
-        filePath?: string;
+        statusAfter?: string | undefined;
+        content?: string | undefined;
+        filePath?: string | undefined;
       }[] = [];
       let cursor: string | undefined;
       for (let i = 0; i < 20; i += 1) {
