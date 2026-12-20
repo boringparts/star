@@ -2208,4 +2208,52 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
     assert.equal(await runCli(badLimitRes.runtime), 2);
     assert.equal(badLimitRes.stdout(), "");
   });
+
+  void it("exposes tickets export-graph help, schema, and input validation contracts", async () => {
+    const groupSchema = testRuntime({ args: ["tickets", "--schema"] });
+    assert.equal(await runCli(groupSchema.runtime), 0, groupSchema.stderr());
+    const groupDoc = JSON.parse(groupSchema.stdout()) as {
+      readonly children: readonly {
+        readonly command?: string;
+        readonly name?: string;
+      }[];
+    };
+    assert.ok(
+      groupDoc.children.some(
+        (c) => c.command === "exportGraph" && c.name === "export-graph",
+      ),
+    );
+
+    const helpRes = testRuntime({
+      args: ["tickets", "export-graph", "--help"],
+    });
+    assert.equal(await runCli(helpRes.runtime), 0, helpRes.stderr());
+    assert.match(helpRes.stdout(), /ticketChangeOrigin/u);
+    assert.match(helpRes.stdout(), /EXPORT_DESTINATION_EXISTS/u);
+    assert.match(helpRes.stdout(), /--strict/u);
+
+    const schemaRes = testRuntime({
+      args: ["tickets", "export-graph", "--schema"],
+    });
+    assert.equal(await runCli(schemaRes.runtime), 0, schemaRes.stderr());
+    const summary = schemaSummaryDocSchema.parse(
+      JSON.parse(schemaRes.stdout()),
+    );
+    assert.ok(summary.examples.length >= 1);
+
+    const inputRes = testRuntime({
+      args: ["tickets", "export-graph", "--schema=input"],
+    });
+    assert.equal(await runCli(inputRes.runtime), 0, inputRes.stderr());
+    const inputDoc = schemaInputDocSchema.parse(JSON.parse(inputRes.stdout()));
+    assert.ok(inputDoc.fields.some((f) => f.key === "ticketGraphId"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "out"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "strict"));
+
+    const badGraphRes = testRuntime({
+      args: ["tickets", "export-graph", "not-a-graph", "--out", "./out"],
+    });
+    assert.equal(await runCli(badGraphRes.runtime), 2);
+    assert.equal(badGraphRes.stdout(), "");
+  });
 });

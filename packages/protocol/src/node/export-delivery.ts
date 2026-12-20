@@ -973,6 +973,11 @@ type NdjsonBundleAdapter<TRecord> = {
         readonly attachment: TranscriptAttachmentRef;
       }
     | undefined;
+  readonly onRecord?: (record: TRecord) => void;
+  readonly finalize?: (strict: boolean) => {
+    readonly additionalGapsCount: number;
+    readonly incomplete: boolean;
+  };
 };
 
 type DeliveredNdjsonBundleResult = {
@@ -1102,6 +1107,7 @@ async function deliverNdjsonBundleToDirectory<TRecord>(
         );
       }
       const record = parsedRecord.data;
+      adapter.onRecord?.(record);
 
       if (adapter.getRecordType !== undefined) {
         const recordType = adapter.getRecordType(record);
@@ -1335,6 +1341,14 @@ async function deliverNdjsonBundleToDirectory<TRecord>(
     await jsonlHandle.close();
     jsonlHandle = undefined;
 
+    if (adapter.finalize !== undefined) {
+      const finalized = adapter.finalize(options.strict === true);
+      gapsCount += finalized.additionalGapsCount;
+      if (finalized.incomplete) {
+        complete = false;
+      }
+    }
+
     const attachmentPaths: string[] = [];
     let totalAttachmentBytes = 0;
 
@@ -1549,6 +1563,10 @@ function describeIncompleteArchiveRecord(record: ArchiveExportRecord): string {
       return `Strict export rejected incomplete tool_call '${record.toolCallId}' (status=${record.status}, completeness=${record.completeness}).`;
     case "tool_call_observation":
       return `Strict export rejected incomplete tool_call_observation '${record.toolCallId}' (status=${record.toolCall.status}, completeness=${record.toolCall.completeness}).`;
+    case "ticket_graph_observation":
+      return `Strict export rejected incomplete ticket_graph_observation '${record.factId}' (completeness=${record.completeness}).`;
+    case "ticket_change":
+      return `Strict export rejected incomplete ticket_change '${record.changeId}' (fileState=${record.fileState}, historyState=${record.historyState}).`;
     default:
       return `Strict export rejected incomplete ${record.recordType} record.`;
   }
@@ -1620,6 +1638,32 @@ export async function deliverExportBundleToDirectory(
 export async function deliverArchiveExportBundleToDirectory(
   options: DeliverArchiveExportBundleOptions,
 ): Promise<ArchiveExportOutput> {
+  const seenFactIds = new Set<string>();
+  const seenSessionIds = new Set<string>();
+  const seenTurnIds = new Set<string>();
+  const seenToolCallKeys = new Set<string>();
+  const seenMilestoneIds = new Set<string>();
+  const seenEntryIds = new Set<string>();
+  const seenLedgerIds = new Set<string>();
+  const seenSnapshotIds = new Set<string>();
+  const seenChangeIds = new Set<string>();
+  const writtenOriginTurnIds = new Set<string>();
+
+  const claimUniqueId = (
+    set: Set<string>,
+    value: string,
+    label: string,
+  ): void => {
+    if (set.has(value)) {
+      throw new ExportDeliveryError(
+        "invalid_response",
+        "INVALID_EXPORT_RECORD",
+        `Duplicate ${label} '${value}' in archive export stream.`,
+      );
+    }
+    set.add(value);
+  };
+
   const result = await deliverNdjsonBundleToDirectory(options, {
     fileName: "archive.jsonl",
     parseRecord: (raw) => {
@@ -1638,6 +1682,100 @@ export async function deliverArchiveExportBundleToDirectory(
     isIncomplete: isArchiveExportRecordIncomplete,
     describeIncomplete: describeIncompleteArchiveRecord,
     getRecordType: (record) => record.recordType,
+    onRecord: (record) => {
+      if ("factId" in record) {
+        claimUniqueId(
+          seenFactIds,
+          record.factId,
+          `${record.recordType} factId`,
+        );
+      }
+      switch (record.recordType) {
+        case "session":
+          claimUniqueId(seenSessionIds, record.sessionId, "session sessionId");
+          break;
+        case "turn":
+          claimUniqueId(seenTurnIds, record.turnId, "turn turnId");
+          break;
+        case "tool_call":
+          claimUniqueId(
+            seenToolCallKeys,
+            `${record.sessionId}\0${record.toolCallId}`,
+            `tool_call (sessionId=${record.sessionId}, toolCallId=${record.toolCallId})`,
+          );
+          break;
+        case "milestone":
+          claimUniqueId(
+            seenMilestoneIds,
+            record.milestoneId,
+            "milestone milestoneId",
+          );
+          break;
+        case "transcript_entry":
+          claimUniqueId(
+            seenEntryIds,
+            record.entryId,
+            "transcript_entry entryId",
+          );
+          break;
+        case "usage_ledger":
+          claimUniqueId(
+            seenLedgerIds,
+            record.ledgerId,
+            "usage_ledger ledgerId",
+          );
+          break;
+        case "quota_snapshot":
+          claimUniqueId(
+            seenSnapshotIds,
+            record.snapshotId,
+            "quota_snapshot snapshotId",
+          );
+          break;
+        case "ticket_change":
+          claimUniqueId(
+            seenChangeIds,
+            record.changeId,
+            "ticket_change changeId",
+          );
+          if (
+            options.exportKind === "ticket_graph" &&
+            record.fileState === "written" &&
+            record.ticketChangeOrigin !== undefined
+          ) {
+            writtenOriginTurnIds.add(record.ticketChangeOrigin.turnId);
+          }
+          break;
+        case "session_observation":
+        case "worktree_reclamation":
+        case "turn_observation":
+        case "tool_call_observation":
+        case "ticket_graph_observation":
+          break;
+      }
+    },
+    finalize: (strict) => {
+      if (options.exportKind !== "ticket_graph") {
+        return { additionalGapsCount: 0, incomplete: false };
+      }
+      const missingTurnIds = [...writtenOriginTurnIds].filter(
+        (turnId) => !seenTurnIds.has(turnId),
+      );
+      if (missingTurnIds.length === 0) {
+        return { additionalGapsCount: 0, incomplete: false };
+      }
+      if (strict) {
+        throw new ExportDeliveryError(
+          "state_conflict",
+          "EXPORT_INCOMPLETE",
+          `Strict ticket_graph export rejected missing archived write turn(s): ${missingTurnIds.join(", ")}.`,
+        );
+      }
+      return {
+        additionalGapsCount: missingTurnIds.length,
+        incomplete: true,
+      };
+    },
     getAttachment: (record) =>
       record.recordType === "transcript_entry" &&
       record.attachment !== undefined

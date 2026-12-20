@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -7,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -17,9 +19,17 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import {
+  archiveExportOutputSchema,
+  archiveExportRecordSchema,
+  buildSafeAttachmentExportPath,
+  computeArchiveFactContentSha256,
+  type ArchiveFact,
+} from "@star/protocol";
 import { z } from "zod";
 
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
+import { startBuiltHubServer } from "../support/hub-test-harness.ts";
 import { runJourneys } from "./run-journeys.ts";
 
 const packageRoot = path.resolve(
@@ -781,6 +791,32 @@ void test(
         .parse(packedTicketsExportSchemaRaw);
       assert.ok(packedTicketsExportSchema.examples.length >= 1);
 
+      const packedTicketsExportGraphHelp = runExec(
+        packedBin,
+        ["tickets", "export-graph", "--help"],
+        consumerDir,
+      );
+      assert.match(packedTicketsExportGraphHelp, /ticketChangeOrigin/u);
+      assert.match(packedTicketsExportGraphHelp, /EXPORT_DESTINATION_EXISTS/u);
+      assert.match(packedTicketsExportGraphHelp, /--strict/u);
+      assert.match(packedTicketsExportGraphHelp, /\nExamples\n/u);
+
+      const packedTicketsExportGraphSchemaRaw: unknown = JSON.parse(
+        runExec(
+          packedBin,
+          ["tickets", "export-graph", "--schema"],
+          consumerDir,
+        ),
+      );
+      const packedTicketsExportGraphSchema = z
+        .object({
+          command: z.literal("exportGraph"),
+          name: z.literal("export-graph"),
+          examples: z.array(z.unknown()),
+        })
+        .parse(packedTicketsExportGraphSchemaRaw);
+      assert.ok(packedTicketsExportGraphSchema.examples.length >= 1);
+
       // Artifact-level X-Star-Archive-Protocol v2 guard: reject legacy/headerless responses without writing files,
       // and distinguish valid v2 404 (NOT_FOUND) across different component versions.
       let compatMode:
@@ -811,6 +847,17 @@ void test(
         if (
           compatMode === "v1_export" &&
           reqPath === "/api/v2/export/tickets"
+        ) {
+          res.writeHead(200, {
+            "content-type": "application/x-ndjson",
+            "x-star-archive-protocol": "1",
+          });
+          res.end('{"shouldNot":"write"}\n');
+          return;
+        }
+        if (
+          compatMode === "v1_export" &&
+          reqPath.startsWith("/api/v2/export/ticket-graph/")
         ) {
           res.writeHead(200, {
             "content-type": "application/x-ndjson",
@@ -929,6 +976,28 @@ void test(
           "PROTOCOL_INCOMPATIBLE",
         );
 
+        const untouchedV1GraphExportDir = path.join(
+          consumerDir,
+          "never-v1-graph-export",
+        );
+        const v1GraphExportRun = await runPackedAsync([
+          "tickets",
+          "export-graph",
+          "tg_1234567890abcdef12345678",
+          "--out",
+          untouchedV1GraphExportDir,
+        ]);
+        assert.equal(v1GraphExportRun.status, 1);
+        assert.equal(existsSync(untouchedV1GraphExportDir), false);
+        assert.equal(
+          (
+            JSON.parse(v1GraphExportRun.stderr) as {
+              readonly data: { readonly code: string };
+            }
+          ).data.code,
+          "PROTOCOL_INCOMPATIBLE",
+        );
+
         compatMode = "v1_attachment";
         const existingAttFile = path.join(consumerDir, "existing-v1-att.bin");
         writeFileSync(existingAttFile, "preserve-me", "utf8");
@@ -965,6 +1034,378 @@ void test(
         });
       }
 
+      // Artifact-level offline `tickets export-graph` check against a real built Hub server
+      // (multi-record observations/changes, inline attachment SHA-256 verification, and overwrite protection).
+      const graphExportHub = await startBuiltHubServer({
+        ingestToken: "tok_packed_tg_ingest",
+        readToken: "tok_packed_tg_read",
+      });
+      try {
+        const graphId = "tg_1234567890abcdef12345678";
+        const attBytes = Buffer.from("packed-graph-export-proof", "utf8");
+        const attSha = createHash("sha256").update(attBytes).digest("hex");
+        const mdText = '---\nid: "01"\nstatus: "open"\n---\n\n# Packed 01\n';
+        const mdBytes = Buffer.from(mdText, "utf8");
+        const mdSha = createHash("sha256").update(mdBytes).digest("hex");
+        const t0 = "2026-12-20T07:00:00.000Z";
+        const t1 = "2026-12-20T07:01:00.000Z";
+        const attRelPath = buildSafeAttachmentExportPath(
+          "att_packed_g1",
+          "proof.txt",
+        );
+        const makePackedFact = <T extends ArchiveFact["factType"]>(input: {
+          readonly factId: string;
+          readonly factType: T;
+          readonly observedAt: string;
+          readonly subject: Extract<ArchiveFact, { factType: T }>["subject"];
+          readonly payload: Extract<ArchiveFact, { factType: T }>["payload"];
+        }): ArchiveFact => {
+          const envelope = {
+            factId: input.factId,
+            factType: input.factType,
+            nodeId: "node-packed-g",
+            observedAt: input.observedAt,
+            subject: input.subject,
+            payload: input.payload,
+          };
+          return {
+            ...envelope,
+            contentSha256: computeArchiveFactContentSha256(envelope),
+          } as ArchiveFact;
+        };
+        const ingestRes = await fetch(
+          `${graphExportHub.baseUrl}/api/v2/ingest/batch`,
+          {
+            method: "POST",
+            headers: {
+              authorization: "Bearer tok_packed_tg_ingest",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              nodeId: "node-packed-g",
+              sentAt: t1,
+              blobs: [
+                {
+                  blobHash: mdSha,
+                  byteLength: mdBytes.byteLength,
+                  encoding: "base64",
+                  contentBase64: mdBytes.toString("base64"),
+                },
+                {
+                  blobHash: attSha,
+                  byteLength: attBytes.byteLength,
+                  encoding: "base64",
+                  contentBase64: attBytes.toString("base64"),
+                },
+              ],
+              facts: [
+                makePackedFact({
+                  factId: "fct_pg_s1",
+                  factType: "session_state",
+                  observedAt: t0,
+                  subject: { sessionId: "ses_pg_1" },
+                  payload: {
+                    sessionId: "ses_pg_1",
+                    nodeId: "node-packed-g",
+                    lifecycle: "closed",
+                    summaryStatus: "closed",
+                    executionTarget: { harness: "codex", model: "gpt-5" },
+                    effortSelection: "harness_default",
+                    workspace: {
+                      mode: "inherit",
+                      requestedCwd: "/repo",
+                      effectiveCwd: "/repo",
+                      keepWorktree: false,
+                      worktreeRetained: false,
+                    },
+                    archiveMode: "hub",
+                    archiveHubUrl: graphExportHub.baseUrl,
+                    allowNestedDispatch: false,
+                    nativeContextRecoverable: true,
+                    turnCount: 1,
+                    latestTurnId: "trn_pg_1",
+                    latestTurnStatus: "completed",
+                    createdAt: t0,
+                    updatedAt: t1,
+                    closedAt: t1,
+                  },
+                }),
+                makePackedFact({
+                  factId: "fct_pg_t_run",
+                  factType: "turn_observation",
+                  observedAt: t0,
+                  subject: { sessionId: "ses_pg_1", turnId: "trn_pg_1" },
+                  payload: {
+                    turnId: "trn_pg_1",
+                    sessionId: "ses_pg_1",
+                    turnSeq: 1,
+                    status: "running",
+                    replyDeliveryStatus: "pending",
+                    requestedTarget: { harness: "codex", model: "gpt-5" },
+                    effortSelection: "harness_default",
+                    hasTranscriptGap: false,
+                    startedAt: t0,
+                  },
+                }),
+                makePackedFact({
+                  factId: "fct_pg_t_done",
+                  factType: "turn_observation",
+                  observedAt: t1,
+                  subject: { sessionId: "ses_pg_1", turnId: "trn_pg_1" },
+                  payload: {
+                    turnId: "trn_pg_1",
+                    sessionId: "ses_pg_1",
+                    turnSeq: 1,
+                    status: "completed",
+                    replyDeliveryStatus: "delivered",
+                    requestedTarget: { harness: "codex", model: "gpt-5" },
+                    effortSelection: "harness_default",
+                    hasTranscriptGap: false,
+                    startedAt: t0,
+                    endedAt: t1,
+                  },
+                }),
+                makePackedFact({
+                  factId: "fct_pg_att",
+                  factType: "attachment",
+                  observedAt: t1,
+                  subject: {
+                    sessionId: "ses_pg_1",
+                    turnId: "trn_pg_1",
+                    attachmentId: "att_packed_g1",
+                  },
+                  payload: {
+                    attachmentId: "att_packed_g1",
+                    sessionId: "ses_pg_1",
+                    turnId: "trn_pg_1",
+                    delivery: "inline_bytes",
+                    blobHash: attSha,
+                    mediaType: "text/plain",
+                    originalName: "proof.txt",
+                    byteLength: attBytes.byteLength,
+                    sha256: attSha,
+                  },
+                }),
+                makePackedFact({
+                  factId: "fct_pg_tx_att",
+                  factType: "transcript_entry",
+                  observedAt: t1,
+                  subject: {
+                    sessionId: "ses_pg_1",
+                    turnId: "trn_pg_1",
+                    entryId: "ent_pg_att",
+                  },
+                  payload: {
+                    entryId: "ent_pg_att",
+                    sessionId: "ses_pg_1",
+                    turnId: "trn_pg_1",
+                    sequence: 1,
+                    observedAt: t1,
+                    source: "harness",
+                    kind: "attachment",
+                    role: "standalone",
+                    byteLength: attBytes.byteLength,
+                    completeness: "complete",
+                    attachment: {
+                      attachmentId: "att_packed_g1",
+                      delivery: "inline_bytes",
+                      mediaType: "text/plain",
+                      originalName: "proof.txt",
+                      byteLength: attBytes.byteLength,
+                      sha256: attSha,
+                    },
+                  },
+                }),
+                makePackedFact({
+                  factId: "fct_pg_led",
+                  factType: "usage_ledger",
+                  observedAt: t1,
+                  subject: {
+                    sessionId: "ses_pg_1",
+                    turnId: "trn_pg_1",
+                    ledgerId: "led_pg_1",
+                  },
+                  payload: {
+                    ledgerId: "led_pg_1",
+                    nodeId: "node-packed-g",
+                    sessionId: "ses_pg_1",
+                    turnId: "trn_pg_1",
+                    harness: "codex",
+                    observedAt: t1,
+                    tokens: { inputTokens: 42 },
+                  },
+                }),
+                makePackedFact({
+                  factId: "obs_pg_1",
+                  factType: "ticket_graph_observation",
+                  observedAt: t1,
+                  subject: { ticketGraphId: graphId },
+                  payload: {
+                    observationId: "obs_pg_1",
+                    operation: "batch",
+                    replica: {
+                      copyRoot: "/repo",
+                      configPath: "star-tickets.json",
+                    },
+                    completeness: "partial_write",
+                    ticketChangeOrigin: {
+                      sessionId: "ses_pg_1",
+                      turnId: "trn_pg_1",
+                    },
+                    items: [
+                      {
+                        changeId: "tch_pg_01",
+                        seq: 1,
+                        ticketId: "01",
+                        filePath: "issues/01.md",
+                        fileState: "written",
+                        historyState: "recorded",
+                        statusAfter: "open",
+                        blockedByAfter: [],
+                        contentBlobHash: mdSha,
+                      },
+                      {
+                        changeId: "tch_pg_02",
+                        seq: 2,
+                        ticketId: "02",
+                        filePath: "issues/02.md",
+                        fileState: "written",
+                        historyState: "recorded",
+                        statusAfter: "open",
+                        blockedByAfter: [],
+                        contentBlobHash: mdSha,
+                      },
+                    ],
+                  },
+                }),
+              ],
+            }),
+          },
+        );
+        assert.equal(ingestRes.status, 200, await ingestRes.text());
+
+        const packedGraphOut = path.join(consumerDir, "packed-graph-export");
+        mkdirSync(packedGraphOut);
+        writeFileSync(path.join(packedGraphOut, "keep.txt"), "safe", "utf8");
+        const packedGraphEnv = {
+          ...isolatedEnv,
+          STAR_HUB_READ_URL: graphExportHub.baseUrl,
+          STAR_HUB_READ_TOKEN: "tok_packed_tg_read",
+        };
+        const runPackedGraphAsync = async (
+          args: readonly string[],
+        ): Promise<{
+          readonly status: number | null;
+          readonly stdout: string;
+          readonly stderr: string;
+        }> =>
+          await new Promise((resolve, reject) => {
+            const child = spawn(packedBin, args, {
+              cwd: consumerDir,
+              env: packedGraphEnv,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            let stdout = "";
+            let stderr = "";
+            child.stdout.setEncoding("utf8");
+            child.stderr.setEncoding("utf8");
+            child.stdout.on("data", (chunk: string) => {
+              stdout += chunk;
+            });
+            child.stderr.on("data", (chunk: string) => {
+              stderr += chunk;
+            });
+            child.once("error", reject);
+            child.once("close", (status) => {
+              resolve({ status, stdout, stderr });
+            });
+          });
+        const exportRes = await runPackedGraphAsync([
+          "tickets",
+          "export-graph",
+          graphId,
+          "--out",
+          packedGraphOut,
+          "--strict",
+        ]);
+        assert.equal(exportRes.status, 0, exportRes.stderr);
+        const exportSummary = archiveExportOutputSchema.parse(
+          (JSON.parse(exportRes.stdout) as { readonly data: unknown }).data,
+        );
+        assert.equal(exportSummary.exportKind, "ticket_graph");
+        assert.equal(exportSummary.inlineAttachmentsDownloaded, 1);
+
+        const origArchive = readFileSync(
+          path.join(packedGraphOut, "archive.jsonl"),
+          "utf8",
+        );
+        const reexportRes = await runPackedGraphAsync([
+          "tickets",
+          "export-graph",
+          graphId,
+          "--out",
+          packedGraphOut,
+        ]);
+        assert.equal(reexportRes.status, 1);
+        assert.equal(
+          (
+            JSON.parse(reexportRes.stderr) as {
+              readonly data: { readonly code: string };
+            }
+          ).data.code,
+          "EXPORT_DESTINATION_EXISTS",
+        );
+        assert.equal(
+          readFileSync(path.join(packedGraphOut, "archive.jsonl"), "utf8"),
+          origArchive,
+        );
+        assert.equal(
+          readFileSync(path.join(packedGraphOut, "keep.txt"), "utf8"),
+          "safe",
+        );
+
+        await graphExportHub.stop();
+        const movedPackedGraphOut = path.join(
+          consumerDir,
+          "packed-graph-export-moved",
+        );
+        renameSync(packedGraphOut, movedPackedGraphOut);
+        const offlineRecords = readFileSync(
+          path.join(movedPackedGraphOut, "archive.jsonl"),
+          "utf8",
+        )
+          .trim()
+          .split("\n")
+          .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)));
+        assert.equal(
+          offlineRecords.filter((r) => r.recordType === "ticket_change").length,
+          2,
+        );
+        assert.equal(
+          offlineRecords.filter((r) => r.recordType === "turn").length,
+          1,
+        );
+        assert.equal(
+          offlineRecords.filter((r) => r.recordType === "turn_observation")
+            .length,
+          2,
+        );
+        assert.equal(
+          offlineRecords.filter((r) => r.recordType === "usage_ledger").length,
+          1,
+        );
+        const diskAtt = readFileSync(
+          path.join(movedPackedGraphOut, attRelPath),
+        );
+        assert.equal(Buffer.compare(diskAtt, attBytes), 0);
+        assert.equal(
+          createHash("sha256").update(diskAtt).digest("hex"),
+          attSha,
+        );
+      } finally {
+        await graphExportHub.stop();
+      }
+
       // Artifact-level STAR_MANAGED=1 guard on packed `star-hub`: zero network hits, zero file writes.
       let managedHttpHits = 0;
       const trapServer = http.createServer((_req, res) => {
@@ -991,6 +1432,13 @@ void test(
           ["tool-history", "ses_1", "call_1"],
           ["export", "--out", untouchedExportDir],
           ["tickets", "export", "--out", untouchedExportDir],
+          [
+            "tickets",
+            "export-graph",
+            "tg_1234567890abcdef12345678",
+            "--out",
+            untouchedExportDir,
+          ],
         ]) {
           const managedRes = spawnSync(packedBin, args, {
             cwd: consumerDir,

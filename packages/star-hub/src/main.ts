@@ -35,6 +35,7 @@ import {
   executeSessionsCommand,
   executeTicketChangesCommand,
   executeTicketsExportCommand,
+  executeTicketsExportGraphCommand,
   executeTicketsGraphsCommand,
   executeTicketsHistoryCommand,
   executeTicketsListCommand,
@@ -116,6 +117,8 @@ import {
   sessionsOutputSchema,
   ticketChangesInputSchema,
   ticketChangesOutputSchema,
+  ticketsExportGraphInputSchema,
+  ticketsExportGraphOutputSchema,
   ticketsExportInputSchema,
   ticketsExportOutputSchema,
   ticketsGraphsInputSchema,
@@ -2999,6 +3002,104 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: { exported: presentTicketsExportText },
                 failures: { requestFailed: formatFailureLine },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("exportGraph")({
+        kind: "command",
+        parent: "tickets",
+        name: "export-graph",
+        description:
+          "Export full archived history for one ticket graph together with deduplicated write-origin turns, transcripts, attachments, and sparse usage ledgers.",
+        helpSupplement: text.lines([
+          'Follows only confirmed `ticketChangeOrigin` links for written ticket items (`fileState: "written"`). Same-session read-only turns, `dispatchOrigin` relatives, prompt mentions, overlapping timestamps, and failed write attempts are excluded (inspect excluded execution turns separately via `star-hub execution-events` or `star-hub export`).',
+          "Writes `<out>/archive.jsonl` and downloads inline attachments into `<out>/attachments/...` while preserving external references without fetching them. Each record and usage ledger appears once, linked strictly by original identifiers; missing usage remains unset and is never allocated across tickets.",
+          "Stages output before committing and refuses with EXPORT_DESTINATION_EXISTS if archive.jsonl, transcript.jsonl, or attachments already exists under --out (preserving unrelated sibling files and rejecting symlinks in --out or its ancestors). Exits 1 (notFound / NOT_FOUND) if the ticket graph is absent on this Hub. --strict rejects incomplete ticket observations, failed items, incomplete execution records, and written ticket changes whose write-origin turn has not yet arrived on the Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              ticketGraphId: "tg_1234567890abcdef12345678",
+              out: "./graph-export",
+              strict: true,
+            },
+          },
+          {
+            input: {
+              ticketGraphId: "tg_1234567890abcdef12345678",
+              out: "./graph-export",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          ticketGraphId: {
+            kind: "positional",
+            placeholder: "ticketGraphId",
+            description: "Exact ticket graph identifier (e.g. tg_...).",
+          },
+          out: {
+            kind: "valueOption",
+            longOption: "--out",
+            placeholder: "dir",
+            description:
+              "Output directory where archive.jsonl and attachments/ are written (refuses existing archive.jsonl, transcript.jsonl, or attachments without overwriting; keeps unrelated sibling files; rejects symlinks).",
+          },
+          strict: {
+            kind: "flag",
+            longOption: "--strict",
+            description:
+              "Fail (EXPORT_INCOMPLETE) if any exported ticket or execution record is incomplete, or if a written ticket change references a write turn not yet archived on the Hub.",
+          },
+          ...connectionFields,
+        },
+        input: ticketsExportGraphInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                exported: {
+                  description:
+                    "Verified offline ticket-graph archive export summary",
+                  exitCode: 0,
+                  schema: ticketsExportGraphOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsExportGraphCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.exported({
+                    ...res.data,
+                    attachmentPaths: [...res.data.attachmentPaths],
+                  })
+                : mapHubFailure(res, outcome, input.ticketGraphId);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { exported: presentExportText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
               }),
             },
           };
