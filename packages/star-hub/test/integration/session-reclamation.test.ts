@@ -278,4 +278,193 @@ void describe("star-hub execution-events session facts and upgraded session summ
     assert.equal(await runCli(missingRun.runtime), 1);
     assert.match(missingRun.stderr(), /NOT_FOUND/u);
   });
+
+  void it("distinguishes final explicit_keep from reclaimed and non-final retained in execution-events and session text outputs", async (t) => {
+    const hub = await startBuiltHubServer();
+    t.after(async () => {
+      await hub.stop();
+    });
+
+    const sidFinal = "ses_cli_final_keep_1";
+    const sidNonFinal = "ses_cli_nonfinal_1";
+
+    const finalSession: AgentSession = {
+      sessionId: sidFinal,
+      nodeId: "node-cli-18",
+      lifecycle: "closed",
+      summaryStatus: "closed",
+      executionTarget: { harness: "mcode", model: "acme/shared-model" },
+      effortSelection: "harness_default",
+      workspace: {
+        mode: "worktree",
+        requestedCwd: "/tmp/repo",
+        effectiveCwd: `/tmp/wt/${sidFinal}`,
+        repoRoot: "/tmp/repo",
+        worktreePath: `/tmp/wt/${sidFinal}`,
+        baseCommit: "1111111111111111111111111111111111111111",
+        keepWorktree: true,
+        worktreeRetained: true,
+      },
+      archiveMode: "hub",
+      archiveHubUrl: hub.baseUrl,
+      allowNestedDispatch: false,
+      nativeContextRecoverable: false,
+      turnCount: 0,
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:05:00.000Z",
+      closedAt: "2026-12-01T09:05:00.000Z",
+    };
+    const nonFinalSession: AgentSession = {
+      ...finalSession,
+      sessionId: sidNonFinal,
+      workspace: {
+        ...finalSession.workspace,
+        effectiveCwd: `/tmp/wt/${sidNonFinal}`,
+        worktreePath: `/tmp/wt/${sidNonFinal}`,
+        keepWorktree: false,
+      },
+    };
+
+    const facts = [
+      makeFact({
+        factId: "fct_000000000000000000001801",
+        factType: "session_state",
+        nodeId: "node-cli-18",
+        observedAt: "2026-12-01T09:05:00.000Z",
+        subject: { sessionId: sidFinal },
+        payload: finalSession,
+      }),
+      makeFact({
+        factId: "fct_000000000000000000001802",
+        factType: "worktree_reclamation",
+        nodeId: "node-cli-18",
+        observedAt: "2026-12-01T09:06:00.000Z",
+        subject: { sessionId: sidFinal },
+        payload: {
+          worktreePath: `/tmp/wt/${sidFinal}`,
+          repoRoot: "/tmp/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "retained",
+          retentionReason: "explicit_keep",
+          retentionDetail: "Kept permanently.",
+          final: true,
+        },
+      }),
+      makeFact({
+        factId: "fct_000000000000000000001803",
+        factType: "session_state",
+        nodeId: "node-cli-18",
+        observedAt: "2026-12-01T09:05:00.000Z",
+        subject: { sessionId: sidNonFinal },
+        payload: nonFinalSession,
+      }),
+      makeFact({
+        factId: "fct_000000000000000000001804",
+        factType: "worktree_reclamation",
+        nodeId: "node-cli-18",
+        observedAt: "2026-12-01T09:06:00.000Z",
+        subject: { sessionId: sidNonFinal },
+        payload: {
+          worktreePath: `/tmp/wt/${sidNonFinal}`,
+          repoRoot: "/tmp/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "retained",
+          retentionReason: "dirty_workspace",
+          retentionDetail: "Uncommitted edits.",
+        },
+      }),
+    ];
+
+    const ingestRes = await fetch(`${hub.baseUrl}/api/v2/ingest/batch`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEST_INGEST_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        nodeId: "node-cli-18",
+        sentAt: "2026-12-01T09:06:01.000Z",
+        blobs: [],
+        facts,
+      }),
+    });
+    assert.equal(ingestRes.status, 200);
+
+    const env = {
+      STAR_HUB_READ_URL: hub.baseUrl,
+      STAR_HUB_READ_TOKEN: TEST_READ_TOKEN,
+    };
+
+    const finalEventsRun = testRuntime({
+      args: [
+        "execution-events",
+        "--session",
+        sidFinal,
+        "--kind",
+        "worktree_reclamation",
+        "--output",
+        "text",
+      ],
+      env,
+    });
+    assert.equal(
+      await runCli(finalEventsRun.runtime),
+      0,
+      finalEventsRun.stderr(),
+    );
+    assert.match(
+      finalEventsRun.stdout(),
+      /outcome=retained final=true retentionReason=explicit_keep/u,
+    );
+
+    const nonFinalEventsRun = testRuntime({
+      args: [
+        "execution-events",
+        "--session",
+        sidNonFinal,
+        "--kind",
+        "worktree_reclamation",
+        "--output",
+        "text",
+      ],
+      env,
+    });
+    assert.equal(
+      await runCli(nonFinalEventsRun.runtime),
+      0,
+      nonFinalEventsRun.stderr(),
+    );
+    assert.match(
+      nonFinalEventsRun.stdout(),
+      /outcome=retained retentionReason=dirty_workspace/u,
+    );
+    assert.doesNotMatch(nonFinalEventsRun.stdout(), /final=true/u);
+
+    const finalSesText = testRuntime({
+      args: ["session", sidFinal, "--output", "text"],
+      env,
+    });
+    assert.equal(await runCli(finalSesText.runtime), 0, finalSesText.stderr());
+    assert.match(
+      finalSesText.stdout(),
+      /outcome=retained final=true retentionReason=explicit_keep/u,
+    );
+    assert.doesNotMatch(finalSesText.stdout(), /ReclamationHistory/u);
+
+    const nonFinalSesText = testRuntime({
+      args: ["session", sidNonFinal, "--output", "text"],
+      env,
+    });
+    assert.equal(
+      await runCli(nonFinalSesText.runtime),
+      0,
+      nonFinalSesText.stderr(),
+    );
+    assert.match(
+      nonFinalSesText.stdout(),
+      /WorktreeRetainedReason: dirty_workspace/u,
+    );
+    assert.doesNotMatch(nonFinalSesText.stdout(), /final=true/u);
+    assert.doesNotMatch(nonFinalSesText.stdout(), /ReclamationHistory/u);
+  });
 });

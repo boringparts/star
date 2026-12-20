@@ -484,4 +484,337 @@ void describe("Hub v2 monotonic session reclamation projection", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("treats final explicit_keep as terminal rank 2, prevents non-final regression, deduplicates retries, and rejects mutually exclusive terminal conflicts", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "hub-session-final-keep-"));
+    const dbPath = path.join(dir, "hub-v2.sqlite");
+    const storage = new HubStorage({ dbPath });
+    try {
+      const app = createHubApp({
+        storage,
+        ingestToken: INGEST_TOKEN,
+        readToken: READ_TOKEN,
+      });
+
+      const sid = "ses_final_keep_1";
+      const nonFinalDirty = makeReclamationFact({
+        factId: "fct_000000000000000000000401",
+        sessionId: sid,
+        observedAt: "2026-12-01T13:00:00.000Z",
+        payload: {
+          worktreePath: `/tmp/wt/${sid}`,
+          repoRoot: "/tmp/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "retained",
+          retentionReason: "dirty_workspace",
+          retentionDetail: "Pending dirty edits.",
+        },
+      });
+      const finalKeep = makeReclamationFact({
+        factId: "fct_000000000000000000000402",
+        sessionId: sid,
+        observedAt: "2026-12-01T13:05:00.000Z",
+        payload: {
+          worktreePath: `/tmp/wt/${sid}`,
+          repoRoot: "/tmp/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "retained",
+          retentionReason: "explicit_keep",
+          retentionDetail: "Retained explicitly by operator.",
+          final: true,
+        },
+      });
+      const closeSession = makeArchiveFact({
+        factId: "fct_000000000000000000000403",
+        factType: "session_state",
+        nodeId: "node-a",
+        observedAt: "2026-12-01T13:05:00.000Z",
+        subject: { sessionId: sid },
+        payload: makeWorktreeSession({
+          sessionId: sid,
+          lifecycle: "closed",
+          updatedAt: "2026-12-01T13:05:00.000Z",
+          closedAt: "2026-12-01T13:05:00.000Z",
+          workspace: {
+            mode: "worktree",
+            requestedCwd: "/tmp/repo",
+            effectiveCwd: `/tmp/wt/${sid}`,
+            repoRoot: "/tmp/repo",
+            worktreePath: `/tmp/wt/${sid}`,
+            baseCommit: "1111111111111111111111111111111111111111",
+            keepWorktree: true,
+            worktreeRetained: true,
+          },
+        }),
+      });
+      const lateNonFinal = makeReclamationFact({
+        factId: "fct_000000000000000000000404",
+        sessionId: sid,
+        observedAt: "2026-12-01T13:10:00.000Z",
+        payload: {
+          worktreePath: `/tmp/wt/${sid}`,
+          repoRoot: "/tmp/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "retained",
+          retentionReason: "active_session",
+          retentionDetail: "Late non-final observation.",
+        },
+      });
+
+      assert.equal(
+        (
+          await postFacts(app, "node-a", "2026-12-01T13:00:01.000Z", [
+            nonFinalDirty,
+            closeSession,
+          ])
+        ).status,
+        200,
+      );
+      const beforeFinal = hubSessionDetailResponseSchema.parse(
+        await (
+          await app.request(`/api/v2/sessions/${sid}`, {
+            headers: { authorization: `Bearer ${READ_TOKEN}` },
+          })
+        ).json(),
+      );
+      assert.equal(beforeFinal.session.workspace.worktreeRetained, true);
+      assert.equal(
+        beforeFinal.session.workspace.worktreeRetainedFinal,
+        undefined,
+      );
+      assert.equal(
+        beforeFinal.session.workspace.worktreeRetainedReason,
+        "dirty_workspace",
+      );
+
+      // Advance to terminal final explicit_keep and verify idempotent retry.
+      const adv = await postFacts(app, "node-a", "2026-12-01T13:05:01.000Z", [
+        finalKeep,
+      ]);
+      assert.equal(adv.status, 200);
+      assert.equal(adv.ack.acked[0]?.disposition, "stored");
+      const dup = await postFacts(app, "node-a", "2026-12-01T13:05:02.000Z", [
+        finalKeep,
+      ]);
+      assert.equal(dup.status, 200);
+      assert.equal(dup.ack.acked[0]?.disposition, "duplicate_same_content");
+
+      // Late non-final retained fact (even newer observedAt) must not regress terminal projection.
+      const late = await postFacts(app, "node-a", "2026-12-01T13:10:01.000Z", [
+        lateNonFinal,
+      ]);
+      assert.equal(late.status, 200);
+      const afterFinal = hubSessionDetailResponseSchema.parse(
+        await (
+          await app.request(`/api/v2/sessions/${sid}`, {
+            headers: { authorization: `Bearer ${READ_TOKEN}` },
+          })
+        ).json(),
+      );
+      assert.equal(afterFinal.session.workspace.worktreeRetained, true);
+      assert.equal(afterFinal.session.workspace.worktreeRetainedFinal, true);
+      assert.equal(
+        afterFinal.session.workspace.worktreeRetainedReason,
+        "explicit_keep",
+      );
+      assert.equal(afterFinal.session.workspace.reclamation, undefined);
+
+      // Mutually exclusive terminal conflict: final retained -> reclaimed and session_state reclaimed.
+      const conflictReclaim = makeReclamationFact({
+        factId: "fct_000000000000000000000405",
+        sessionId: sid,
+        observedAt: "2026-12-01T13:12:00.000Z",
+        payload: {
+          worktreePath: `/tmp/wt/${sid}`,
+          repoRoot: "/tmp/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "reclaimed",
+          reclamation: {
+            reclaimedAt: "2026-12-01T13:12:00.000Z",
+            commitHash: "9999999999999999999999999999999999999999",
+            preservedGitRef: `refs/star/sessions/${sid}`,
+          },
+        },
+      });
+      const conflictSessionState = makeArchiveFact({
+        factId: "fct_000000000000000000000406",
+        factType: "session_state",
+        nodeId: "node-a",
+        observedAt: "2026-12-01T13:12:01.000Z",
+        subject: { sessionId: sid },
+        payload: makeWorktreeSession({
+          sessionId: sid,
+          lifecycle: "closed",
+          updatedAt: "2026-12-01T13:12:01.000Z",
+          closedAt: "2026-12-01T13:05:00.000Z",
+          workspace: {
+            mode: "worktree",
+            requestedCwd: "/tmp/repo",
+            effectiveCwd: `/tmp/wt/${sid}`,
+            repoRoot: "/tmp/repo",
+            worktreePath: `/tmp/wt/${sid}`,
+            baseCommit: "1111111111111111111111111111111111111111",
+            keepWorktree: false,
+            worktreeRetained: false,
+            reclamation: {
+              reclaimedAt: "2026-12-01T13:12:00.000Z",
+              commitHash: "9999999999999999999999999999999999999999",
+              preservedGitRef: `refs/star/sessions/${sid}`,
+            },
+          },
+        }),
+      });
+      const conflictRes = await postFacts(
+        app,
+        "node-a",
+        "2026-12-01T13:12:02.000Z",
+        [conflictReclaim, conflictSessionState],
+      );
+      assert.equal(conflictRes.status, 409);
+      assert.deepStrictEqual(
+        conflictRes.ack.conflicts.map((c) => [c.factId, c.reason]),
+        [
+          [conflictReclaim.factId, "OBJECT_INVARIANT_CONFLICT"],
+          [conflictSessionState.factId, "OBJECT_INVARIANT_CONFLICT"],
+        ],
+      );
+
+      // Reverse mutually exclusive terminal conflict: reclaimed -> final retained.
+      const revSid = "ses_final_rev_1";
+      const revReclaimed = makeReclamationFact({
+        factId: "fct_000000000000000000000411",
+        sessionId: revSid,
+        observedAt: "2026-12-01T14:00:00.000Z",
+        payload: {
+          worktreePath: `/tmp/wt/${revSid}`,
+          repoRoot: "/tmp/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "reclaimed",
+          reclamation: {
+            reclaimedAt: "2026-12-01T14:00:00.000Z",
+            commitHash: "8888888888888888888888888888888888888888",
+            preservedGitRef: `refs/star/sessions/${revSid}`,
+          },
+        },
+      });
+      const revFinalKeep = makeReclamationFact({
+        factId: "fct_000000000000000000000412",
+        sessionId: revSid,
+        observedAt: "2026-12-01T14:01:00.000Z",
+        payload: {
+          worktreePath: `/tmp/wt/${revSid}`,
+          repoRoot: "/tmp/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "retained",
+          retentionReason: "explicit_keep",
+          retentionDetail: "Contradicts reclaimed terminal state.",
+          final: true,
+        },
+      });
+      assert.equal(
+        (
+          await postFacts(app, "node-a", "2026-12-01T14:00:01.000Z", [
+            revReclaimed,
+          ])
+        ).status,
+        200,
+      );
+      const revConflict = await postFacts(
+        app,
+        "node-a",
+        "2026-12-01T14:01:01.000Z",
+        [revFinalKeep],
+      );
+      assert.equal(revConflict.status, 409);
+      assert.equal(
+        revConflict.ack.conflicts[0]?.reason,
+        "OBJECT_INVARIANT_CONFLICT",
+      );
+
+      // Reverse via session_state with reclamation only (no hub_session_reclamations row yet).
+      const ssOnlySid = "ses_final_ss_only_1";
+      const ssOnlyReclaimed = makeArchiveFact({
+        factId: "fct_000000000000000000000421",
+        factType: "session_state",
+        nodeId: "node-a",
+        observedAt: "2026-12-01T15:00:00.000Z",
+        subject: { sessionId: ssOnlySid },
+        payload: makeWorktreeSession({
+          sessionId: ssOnlySid,
+          lifecycle: "closed",
+          updatedAt: "2026-12-01T15:00:00.000Z",
+          closedAt: "2026-12-01T15:00:00.000Z",
+          workspace: {
+            mode: "worktree",
+            requestedCwd: "/tmp/repo",
+            effectiveCwd: `/tmp/wt/${ssOnlySid}`,
+            repoRoot: "/tmp/repo",
+            worktreePath: `/tmp/wt/${ssOnlySid}`,
+            baseCommit: "1111111111111111111111111111111111111111",
+            keepWorktree: false,
+            worktreeRetained: false,
+            reclamation: {
+              reclaimedAt: "2026-12-01T15:00:00.000Z",
+              commitHash: "7777777777777777777777777777777777777777",
+              preservedGitRef: `refs/star/sessions/${ssOnlySid}`,
+            },
+          },
+        }),
+      });
+      const ssOnlyFinalKeep = makeReclamationFact({
+        factId: "fct_000000000000000000000422",
+        sessionId: ssOnlySid,
+        observedAt: "2026-12-01T15:01:00.000Z",
+        payload: {
+          worktreePath: `/tmp/wt/${ssOnlySid}`,
+          repoRoot: "/tmp/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "retained",
+          retentionReason: "explicit_keep",
+          retentionDetail: "Contradicts session_state reclamation.",
+          final: true,
+        },
+      });
+      assert.equal(
+        (
+          await postFacts(app, "node-a", "2026-12-01T15:00:01.000Z", [
+            ssOnlyReclaimed,
+          ])
+        ).status,
+        200,
+      );
+      const ssOnlyConflict = await postFacts(
+        app,
+        "node-a",
+        "2026-12-01T15:01:01.000Z",
+        [ssOnlyFinalKeep],
+      );
+      assert.equal(ssOnlyConflict.status, 409);
+      assert.equal(
+        ssOnlyConflict.ack.conflicts[0]?.reason,
+        "OBJECT_INVARIANT_CONFLICT",
+      );
+
+      // History preserves non-final, final, and late non-final facts in observation order without duplicates.
+      const hist = hubExecutionEventsPageResponseSchema.parse(
+        await (
+          await app.request(`/api/v2/execution-events?sessionId=${sid}`, {
+            headers: { authorization: `Bearer ${READ_TOKEN}` },
+          })
+        ).json(),
+      );
+      assert.deepStrictEqual(
+        hist.items.map((item) => item.factId),
+        [
+          nonFinalDirty.factId,
+          finalKeep.factId,
+          closeSession.factId,
+          lateNonFinal.factId,
+        ],
+      );
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

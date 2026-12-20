@@ -521,6 +521,85 @@ void describe("External Git worktree manager", () => {
     }
   });
 
+  void it("runs live Git and directory checks for explicit keep without blocking on dirty files", async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), "star-wt-keep-live-"));
+    try {
+      const repoDir = initGitRepo(rootDir);
+      const worktreesDir = path.join(rootDir, "worktrees");
+
+      // Dirty worktree with explicit keep still succeeds as explicit_keep.
+      const sDirtyKeep = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_dirty_keep",
+        worktreesDir,
+      });
+      assert.equal(sDirtyKeep.ok, true);
+      if (!sDirtyKeep.ok) return;
+      const dirtyWtPath = sDirtyKeep.workspace.worktreePath!;
+      writeFileSync(path.join(dirtyWtPath, "dirty.txt"), "unsaved\n", "utf8");
+      const rDirtyKeep = await reclaimWorktreeIfSafe({
+        sessionId: "ses_dirty_keep",
+        workspace: sDirtyKeep.workspace,
+        forceKeepWorktree: true,
+      });
+      assert.equal(rDirtyKeep.worktreeRetained, true);
+      assert.equal(rDirtyKeep.removed, false);
+      assert.equal(rDirtyKeep.retentionReason, "explicit_keep");
+      assert.equal(rDirtyKeep.reclamation, undefined);
+
+      // Corrupted .git with explicit keep must fail inspection as git_inspection_failed.
+      const sCorruptKeep = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_corrupt_keep",
+        worktreesDir,
+      });
+      assert.equal(sCorruptKeep.ok, true);
+      if (!sCorruptKeep.ok) return;
+      const corruptWtPath = sCorruptKeep.workspace.worktreePath!;
+      writeFileSync(
+        path.join(corruptWtPath, ".git"),
+        "gitdir: /nonexistent/invalid/gitdir\n",
+        "utf8",
+      );
+      const rCorruptKeep = await reclaimWorktreeIfSafe({
+        sessionId: "ses_corrupt_keep",
+        workspace: sCorruptKeep.workspace,
+        forceKeepWorktree: true,
+      });
+      assert.equal(rCorruptKeep.worktreeRetained, true);
+      assert.equal(rCorruptKeep.removed, false);
+      assert.equal(rCorruptKeep.retentionReason, "git_inspection_failed");
+      assert.equal(rCorruptKeep.reclamation, undefined);
+
+      // Missing directory before explicit keep verification must NOT masquerade as reclaimed.
+      const sMissingKeep = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repoDir,
+        sessionId: "ses_missing_keep",
+        worktreesDir,
+      });
+      assert.equal(sMissingKeep.ok, true);
+      if (!sMissingKeep.ok) return;
+      rmSync(sMissingKeep.workspace.worktreePath!, {
+        recursive: true,
+        force: true,
+      });
+      const rMissingKeep = await reclaimWorktreeIfSafe({
+        sessionId: "ses_missing_keep",
+        workspace: sMissingKeep.workspace,
+        forceKeepWorktree: true,
+      });
+      assert.equal(rMissingKeep.worktreeRetained, true);
+      assert.equal(rMissingKeep.removed, false);
+      assert.equal(rMissingKeep.retentionReason, "git_inspection_failed");
+      assert.equal(rMissingKeep.reclamation, undefined);
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
   void it("reclaims clean orphan worktrees with preserved Git refs, keeps dirty orphans, and respects live isTrackedSession re-checks", async () => {
     const rootDir = mkdtempSync(path.join(tmpdir(), "star-wt-orphan-"));
     try {
