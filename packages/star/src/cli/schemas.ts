@@ -19,6 +19,7 @@ import {
   initTicketGraphResultSchema,
   isoTimestampSchema,
   ledgerPageResponseSchema,
+  listTicketHistoryResultSchema,
   listTicketsResultSchema,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
@@ -39,6 +40,8 @@ import {
   sessionStatusResponseSchema,
   showTicketResultSchema,
   targetDivergenceSchema,
+  ticketGraphIdSchema,
+  ticketHistoryGapSchema,
   ticketIdSchema,
   ticketListFilterSchema,
   ticketStatusSchema,
@@ -55,6 +58,7 @@ import {
   turnStatusResponseSchema,
   turnStatusSchema,
   updateTicketDepsResultSchema,
+  updateTicketStatusItemResultSchema,
   updateTicketStatusResultSchema,
   urlSafeIdSchema,
   workspaceModeSchema,
@@ -514,6 +518,17 @@ export const ticketsDepsInputSchema = z.object({
 
 export const ticketsDepsOutputSchema = updateTicketDepsResultSchema;
 
+export const ticketsHistoryInputSchema = z.object({
+  config: z.string().min(1).optional(),
+  graphId: ticketGraphIdSchema.optional(),
+  ticket: ticketIdSchema.optional(),
+  includeContent: z.boolean().default(false),
+  limit: positiveIntStringSchema.optional(),
+  cursor: z.string().min(1).optional(),
+});
+
+export const ticketsHistoryOutputSchema = listTicketHistoryResultSchema;
+
 export const ticketFailurePayloadSchema = z.object({
   code: z.string().min(1),
   message: z.string().min(1),
@@ -523,4 +538,8 @@ export const ticketFailurePayloadSchema = z.object({
   filePath: z.string().min(1).optional(),
   field: z.string().min(1).optional(),
   cyclePath: z.array(ticketIdSchema).min(2).optional(),
+  fileWritten: z.boolean().optional(),
+  historyRecorded: z.boolean().optional(),
+  historyGap: ticketHistoryGapSchema.optional(),
+  items: z.array(updateTicketStatusItemResultSchema).optional(),
 });
